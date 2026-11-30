@@ -2247,8 +2247,13 @@ def _staff_generation_transaction(edit: Callable[
             if (original.schema == 2 and original.current_sessions_recorded and proposed == list(original.all_rows)
                     and pending == set(original.pending_retire) and proofs == original.priority_request_proofs
                     and not generation_changed):
-                # A prior replace may have succeeded before its folder sync failed.
-                atomic_file.sync_folder(path.parent)
+                # A prior replacement can be visible before its sync succeeds.
+                descriptor = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+                try:
+                    os.fsync(descriptor)
+                    atomic_file.sync_folder(path.parent)
+                finally:
+                    os.close(descriptor)
                 print("unchanged", file=sys.stderr)
             else:
                 _store(proposed, pending, proofs)
@@ -2873,7 +2878,8 @@ def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
 
 
 def set_worktree_with_generation(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
-                 expected: PresentWorktree | RemovedWorktree | WorktreeUnfilled) -> StaffRow:
+                 expected: PresentWorktree | RemovedWorktree | WorktreeUnfilled,
+                 expected_session: str | None = None) -> StaffRow:
     """Set one unit's worktree through the existing owner transaction."""
     if not is_owner():
         previous = (["--expected-state", "unfilled"] if isinstance(expected, WorktreeUnfilled) else
@@ -2883,6 +2889,8 @@ def set_worktree_with_generation(unit: StaffId, worktree: PresentWorktree | Remo
                   if isinstance(worktree, RemovedWorktree) and isinstance(worktree.branch, ParkedBranch) else [])
         if isinstance(expected, RemovedWorktree) and isinstance(expected.branch, ParkedBranch):
             previous.extend(("--expected-branch", expected.branch.value))
+        if expected_session is not None:
+            previous.extend(("--expected-session", expected_session))
         generation = ["--generation", worktree_generation(worktree)]
         if not isinstance(expected, WorktreeUnfilled) and (key := worktree_generation(expected)):
             previous.extend(("--expected-generation", key))
@@ -2894,6 +2902,8 @@ def set_worktree_with_generation(unit: StaffId, worktree: PresentWorktree | Remo
         row = _required(rows, unit)
         if row.kind not in ("unit", "producer"):
             raise StaffRefused("set-worktree requires a unit or producer")
+        if expected_session is not None and row.current_session != expected_session:
+            raise StaffRefused(f"{unit}: the retirement session changed")
         current = row.worktree
         current_key = "" if isinstance(current, WorktreeUnfilled) else worktree_generation(current)
         expected_key = "" if isinstance(expected, WorktreeUnfilled) else worktree_generation(expected)
@@ -3813,6 +3823,7 @@ class _PurgeArguments:
     expected_path: str = ""
     expected_branch: str = ""
     expected_generation: str = ""
+    expected_session: str | None = None
     json: bool = False
 
 
@@ -3838,7 +3849,8 @@ def _set_staff_generation(arguments: _PurgeArguments) -> StaffRow:
     if not isinstance(expected, WorktreeUnfilled):
         expected = worktree_with_generation(expected, arguments.expected_generation)
     return set_worktree_with_generation(StaffId(arguments.target),
-                                        worktree_with_generation(worktree, arguments.generation), expected=expected)
+                                        worktree_with_generation(worktree, arguments.generation), expected=expected,
+                                        expected_session=arguments.expected_session)
 
 
 def _purge_staff_command(argv: list[str]) -> int:
@@ -3853,6 +3865,7 @@ def _purge_staff_command(argv: list[str]) -> int:
     if argv[0] == "set-worktree-with-generation":
         _ = parser.add_argument("--state", required=True, choices=("present", "removed"))
         _ = parser.add_argument("--expected-state", required=True, choices=("unfilled", "present", "removed"))
+        _ = parser.add_argument("--expected-session")
         for flag in ("branch", "expected-branch", "expected-machine", "expected-path", "expected-generation"):
             _ = parser.add_argument(f"--{flag}", default="")
     _ = parser.add_argument("--json", action="store_true")

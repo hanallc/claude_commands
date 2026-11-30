@@ -17,7 +17,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import cast
+from typing import BinaryIO, cast
 
 from scripts.agents import remote
 from scripts.disks import cleanup_old_folders as cleanup
@@ -83,6 +83,11 @@ class WorktreeInUse(_CommitStatus):
 
 
 @dataclass(frozen=True)
+class WorktreeIdleUnknown(WorktreeInUse):
+    """A report cannot prove that the checkout and output are idle."""
+
+
+@dataclass(frozen=True)
 class WorktreeNeedsReview(_CommitStatus):
     kept: tuple[Path, ...]
     reasons: tuple[str, ...]
@@ -105,6 +110,10 @@ class _InUse(Exception):
 
 class _Unsafe(ValueError):
     """A required fact does not permit removal."""
+
+
+class _Damaged(_Unsafe):
+    """The saved transaction cannot authorize an action."""
 
 
 @dataclass
@@ -147,6 +156,7 @@ class _Pending:
     ticket: str
     original: Path
     branch: str
+    assigned_output: Path
     hold: _Hold | None = None
     registration_removed: bool = False
     done: bool = False
@@ -165,7 +175,96 @@ def _purge_folder() -> Path:
     return state_folder().parent / "purges"
 
 
-def _pending_file(key: str) -> Path | None:
+_JOURNAL_LOCKED: ContextVar[bool] = ContextVar("purge_journal_locked", default=False)
+
+
+@contextmanager
+def _journal_transaction() -> Generator[None]:
+    """Hold the move lock through validation and all dependent journal actions."""
+    with worktrees.move_lock():
+        token = _JOURNAL_LOCKED.set(True)
+        try:
+            yield
+        finally:
+            _JOURNAL_LOCKED.reset(token)
+
+
+def _require_journal_lock() -> None:
+    if not _JOURNAL_LOCKED.get():
+        raise RuntimeError("the purge transaction requires the move lock")
+
+
+def _sync_state_folders(folder: Path) -> None:
+    # The home directory is the durable root for local state.
+    home = Path.home().resolve()
+    root = home if folder.is_relative_to(home) else Path(folder.anchor)
+    current = folder
+    while True:
+        sync_folder(current)
+        if current == root:
+            return
+        current = current.parent
+
+
+def _durability_unknown(path: Path, error: OSError) -> AtomicDurabilityUnconfirmed:
+    return AtomicDurabilityUnconfirmed(error.errno, f"durability unknown: {error}", str(path))
+
+
+def _read_journal[T](path: Path, decode: Callable[[BinaryIO], T], *, observe: bool = False) -> T | None:
+    if not observe:
+        _require_journal_lock()
+    _canonical(path)
+    try:
+        descriptor = os.open(path, (os.O_RDONLY if observe else os.O_RDWR) | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(descriptor, "rb") as stream:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise _Damaged(f"{path}: invalid journal file")
+        try:
+            state = decode(stream)
+        except (ValueError, RecursionError) as error:
+            raise _Damaged(f"{path}: damaged transaction. {error}") from error
+        if not observe:
+            try:
+                os.fsync(descriptor)
+                _sync_state_folders(path.parent)
+            except OSError as error:
+                raise _durability_unknown(path, error) from error
+        if cleanup.entry_stamp(before) != cleanup.entry_stamp(path.lstat()):
+            raise _Damaged(f"{path}: the journal changed during validation")
+        return state
+
+
+def _write_journal(path: Path, event: object, *, create: bool = False) -> None:
+    _require_journal_lock()
+    _canonical(path)
+    line = json.dumps(event) + "\n"
+    try:
+        if create:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not create_text_atomic(path, line):
+                raise _Unsafe(f"{path}: a checkout generation already exists")
+            _sync_state_folders(path.parent)
+        else:
+            descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(descriptor, "a") as stream:
+                info = os.fstat(descriptor)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise _Damaged(f"{path}: invalid journal file")
+                _ = stream.write(line)
+                stream.flush()
+                os.fsync(descriptor)
+    except OSError as error:
+        raise _durability_unknown(path, error) from error
+
+
+def _pending_file(key: str, *, observe: bool = False) -> Path | None:
+    if not observe:
+        _require_journal_lock()
+    if not re.fullmatch(r"[0-9a-f]{64}", key):
+        raise _Damaged("invalid checkout generation key")
     matches = list(_purge_folder().glob(f"{key}-*.json"))
     if len(matches) > 1:
         raise _Unsafe(f"{key}: more than one purge transaction matches the worktree record")
@@ -212,7 +311,56 @@ class _Transaction:
     purge: _Pending | None = None
     retirement: RetirementEvidence | None = None
     successor: str = ""
-    unknown: bool = False
+
+
+def _saved_path(value: str) -> Path:
+    path = Path(value)
+    if not path.is_absolute() or path == Path("/") or ".." in path.parts or str(path) != value or "\0" in value:
+        raise _Damaged(f"{value!r}: invalid saved path")
+    return path
+
+
+def _saved_output(owner: CheckoutGeneration, fields: dict[str, object]) -> Path:
+    if "assigned_output" in fields:
+        value = fields["assigned_output"]
+        if not isinstance(value, str):
+            raise _Damaged("the saved assignment is invalid")
+        output = _saved_path(value)
+    else:
+        output = _earlier_output(owner, fields)
+    form = build_folders.parse_form(output)
+    if (not isinstance(form, build_folders.WorktreeOutput)
+            or form.repo != build_folders.repo_word(owner.repo)
+            or output != build_folders.output_path(form.repo, form.unit, form.short_name)
+            or worktrees.paths_overlap(owner.original, output) or worktrees.paths_overlap(owner.repo, output)):
+        raise _Damaged("the output is outside the saved assignment")
+    return output
+
+
+def _earlier_output(owner: CheckoutGeneration, fields: dict[str, object]) -> Path:
+    record = checkout_record_with_generation(owner.original)
+    if record is None:
+        with suppress(FileNotFoundError):
+            record = _read_end(_end_folder() / f"{owner.record}.json").record
+    if record is not None:
+        if (_record_key(record) != owner.record or Path(record.path) != owner.original
+                or Path(record.repo) != owner.repo or record.branch != owner.branch
+                or not isinstance(record.layout, RecordedWorktreeOutput)):
+            raise _Damaged("the earlier purge plan has a different output assignment")
+        return worktrees.checked_output(record.layout)
+    names = fields.get("sidecars")
+    if isinstance(names, dict):
+        root = build_folders.build_root()
+        claims = root / _CLAIM_FOLDER
+        outputs: list[Path] = []
+        for name in cast(dict[str, object], names):
+            sidecar = _saved_path(name)
+            if sidecar.is_relative_to(claims) and sidecar.name.endswith(".lock"):
+                relative = sidecar.relative_to(claims)
+                outputs.append(root / relative.with_name(relative.name.removesuffix(".lock")))
+        if len(outputs) == 1:
+            return outputs[0]
+    raise _Damaged("the earlier purge plan has no saved output assignment")
 
 
 def _decode_plan(path: Path, owner: CheckoutGeneration, value: object) -> _Pending:
@@ -224,25 +372,38 @@ def _decode_plan(path: Path, owner: CheckoutGeneration, value: object) -> _Pendi
             fingerprint = fields.get("fingerprint")
             if isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint):
                 return _TreeProof(_saved_identity(path, fields.get("parent")), _saved_identity(path, fields.get("identity")), fingerprint)
-        raise _Unsafe(f"{path}: invalid saved tree proof")
+        raise _Damaged(f"{path}: invalid saved tree proof")
 
-    if isinstance(value, dict):
-        match cast(dict[str, object], value):
-            case {"common": common, "registration": str(registration), "checkout": checkout,
-                  "output": output, "entry": entry, "sidecars": sidecars}:
-                if isinstance(sidecars, dict) and isinstance(proof := tree(entry), _TreeProof):
-                    sides: dict[Path, build_folders.SidecarIdentity] = {}
-                    for name, stamp in cast(dict[str, object], sidecars).items():
-                        match stamp:
-                            case [int(device), int(inode), int(ctime)]:
-                                sides[Path(name)] = device, inode, ctime
-                            case _:
-                                raise _Unsafe(f"{path}: invalid saved sidecar identity")
-                    return _Pending(owner.record, _saved_identity(path, common), Path(registration), tree(checkout),
-                                    tree(output), proof, sides, owner.ticket, owner.original, owner.branch)
-            case _:
-                pass
-    raise _Unsafe(f"{path}: invalid purge plan")
+    if not isinstance(value, dict):
+        raise _Damaged(f"{path}: invalid purge plan")
+    fields = cast(dict[str, object], value)
+    match fields:
+        case {"common": common, "registration": str(registration), "checkout": checkout,
+              "output": output, "entry": entry, "sidecars": sidecars} if isinstance(sidecars, dict):
+            assigned = _saved_output(owner, fields)
+            registered = _saved_path(registration)
+            proof = tree(entry)
+            checkout_proof = tree(checkout)
+            if (registered.parent != owner.repo / ".git/worktrees" or proof is None
+                    or checkout_proof is not None and owner.identity is not None
+                    and checkout_proof.identity != owner.identity):
+                raise _Damaged(f"{path}: the saved tree identities do not match the generation")
+            allowed = {*_sidecar_names(owner.original), *_sidecar_names(assigned),
+                       _claim_file(assigned, build_folders.build_root())}
+            sides: dict[Path, build_folders.SidecarIdentity] = {}
+            for name, stamp in cast(dict[str, object], sidecars).items():
+                sidecar = _saved_path(name)
+                match stamp:
+                    case [int(device), int(inode), int(ctime)] if (
+                            sidecar in allowed and type(device) is int and type(inode) is int and type(ctime) is int
+                            and min(device, inode) >= 0 and ctime > 0):
+                        sides[sidecar] = device, inode, ctime
+                    case _:
+                        raise _Damaged(f"{path}: invalid saved sidecar identity")
+            return _Pending(owner.record, _saved_identity(path, common), registered, checkout_proof,
+                            tree(output), proof, sides, owner.ticket, owner.original, owner.branch, assigned)
+        case _:
+            raise _Damaged(f"{path}: invalid purge plan")
 
 
 def _generation_header(path: Path, value: object) -> _Transaction:
@@ -250,119 +411,149 @@ def _generation_header(path: Path, value: object) -> _Transaction:
         fields = cast(dict[str, object], value)
         match fields:
             case {"version": 3 | 4, "record": str(key), "ticket": str(ticket), "original": str(original), "branch": str(branch)}:
-                if (re.fullmatch(r"[0-9a-f]{64}-[0-9a-f]{32}", path.stem) and path.stem == f"{key}-{ticket}"
-                        and branch and Path(original).is_absolute() and Path(original) != Path("/")
-                        and ".." not in Path(original).parts):
+                if (re.fullmatch(r"[0-9a-f]{64}-[0-9a-f]{32}", path.stem)
+                        and path.stem == f"{key}-{ticket}" and branch and "\0" not in branch):
+                    checkout = _saved_path(original)
                     if fields["version"] == 3:
                         registration = fields.get("registration")
                         if not isinstance(registration, str) or len(Path(registration).parents) < 3:
-                            raise _Unsafe(f"{path}: invalid saved registration path")
-                        owner = CheckoutGeneration(key, Path(original), branch, Path(registration).parents[2], ticket, None)
+                            raise _Damaged("invalid saved registration path")
+                        owner = CheckoutGeneration(key, checkout, branch, Path(registration).parents[2], ticket, None)
                         return _Transaction(owner, _decode_plan(path, owner, fields))
                     repo, identity = fields.get("repo"), fields.get("identity")
-                    if isinstance(repo, str) and Path(repo).is_absolute() and ".." not in Path(repo).parts:
+                    if isinstance(repo, str):
                         return _Transaction(CheckoutGeneration(
-                            key, Path(original), branch, Path(repo), ticket,
+                            key, checkout, branch, _saved_path(repo), ticket,
                             _saved_identity(path, identity) if identity is not None else None))
             case _:
                 pass
-    raise _Unsafe(f"{path}: invalid checkout generation")
+    raise _Damaged(f"{path}: invalid checkout generation")
 
 
-def _read_transaction(path: Path) -> _Transaction | None:
-    if path.is_symlink():
-        raise _Unsafe(f"{path}: the pending record is a link")
-    try:
-        stream = path.open("rb")
-    except FileNotFoundError:
-        return None
-    with stream:
-        header = stream.readline()
-        if not header.endswith(b"\n"):
-            raise _Unsafe(f"{path}: incomplete checkout generation")
-        state = _generation_header(path, cast(object, json.loads(header)))
-        removals: list[tuple[Path, Path | None]] = []
-        for line in stream:
-            try:
-                if not line.endswith(b"\n"):
-                    raise _Unsafe("incomplete transaction event")
-                event = cast(object, json.loads(line))
-                pending = state.purge
-                if isinstance(event, list):
-                    items = cast(list[object], event)
-                    if items and items[0] == "plan":
-                        if pending is not None or state.successor or len(items) != 2:
-                            raise _Unsafe("invalid purge plan event")
-                        state = replace(state, purge=_decode_plan(path, state.generation, items[1]))
-                        continue
-                event = cast(object, event)
-                match event:
-                    case ["retire", str(unit), str(session), str(config), str(date), str(pane_session),
-                          str(pane_id), str(pane_terminal)] if state.retirement is None and unit and session:
-                        state = replace(state, retirement=RetirementEvidence(
-                            unit, session, config, date, pane_session, pane_id, pane_terminal))
-                    case ["retired", bool(retained)] if (evidence := state.retirement) is not None and not evidence.removed:
-                        if retained and (pending is None or not pending.done):
-                            raise _Unsafe("retirement has no completed purge")
-                        state = replace(state, retirement=replace(evidence, removed=True, retains_branch=retained))
-                    case ["successor", str(key)] if (not state.successor and key != state.generation.record
-                                                     and re.fullmatch(r"[0-9a-f]{64}", key)):
-                        state = replace(state, successor=key)
-                    case _ if pending is not None:
-                        pending = _purge_event(pending, event, removals)
-                        state = replace(state, purge=pending)
-                    case _:
-                        raise _Unsafe("invalid transaction event")
-            except ValueError:
-                state = replace(state, unknown=True)
-                break
-        if state.purge is not None:
-            state = replace(state, purge=replace(state.purge, removals=tuple(removals)))
+def _decode_transaction(path: Path, stream: BinaryIO, *, header_only: bool = False) -> _Transaction:
+    header = stream.readline()
+    if not header.endswith(b"\n"):
+        raise _Damaged("incomplete checkout generation")
+    state = _generation_header(path, cast(object, json.loads(header)))
+    if header_only:
         return state
+    removals: list[tuple[Path, Path | None]] = []
+    captured: dict[Path, Path] = {}
+    completed: set[Path] = set()
+    capture_names: set[Path] = set()
+    for line in stream:
+        if not line.endswith(b"\n"):
+            raise _Damaged("incomplete transaction event")
+        event = cast(object, json.loads(line))
+        pending = state.purge
+        evidence = state.retirement
+        if isinstance(event, list):
+            items = cast(list[object], event)
+            if len(items) == 2 and items[0] == "plan":
+                if pending is not None or state.successor:
+                    raise _Damaged("the purge plan is out of order")
+                state = replace(state, purge=_decode_plan(path, state.generation, items[1]))
+                continue
+        event = cast(object, event)
+        match event:
+            case ["retire", str(unit), str(session), str(config), str(date), str(pane_session),
+                  str(pane_id), str(pane_terminal)] if evidence is None and unit and session and not state.successor:
+                state = replace(state, retirement=RetirementEvidence(
+                    unit, session, config, date, pane_session, pane_id, pane_terminal))
+            case ["retired", True] if (evidence is not None and not evidence.removed and pending is not None
+                                      and pending.done and not state.successor):
+                state = replace(state, retirement=replace(evidence, removed=True, retains_branch=True))
+            case ["successor", str(key)] if (not state.successor and evidence is not None and evidence.removed
+                                            and key != state.generation.record and re.fullmatch(r"[0-9a-f]{64}", key)):
+                state = replace(state, successor=key)
+            case [str(original), (str() | None) as capture] if pending is not None and not pending.done:
+                entry = _saved_path(original)
+                roots = (pending.original, pending.assigned_output, pending.registration)
+                allowed = (entry in pending.sidecars if pending.registration_removed else
+                           any(entry.is_relative_to(root) for root in roots))
+                if not allowed or entry in completed:
+                    raise _Damaged(f"{entry}: removal is outside the saved trees or out of order")
+                if capture is None and entry in captured and entry not in pending.sidecars:
+                    completed.add(entry)
+                    removals.append((entry, None))
+                elif isinstance(capture, str):
+                    saved = _saved_path(capture)
+                    if (saved.parent.parent != entry.parent or saved.name != entry.name or saved in capture_names
+                            or not re.fullmatch(r"\.removal-[a-f0-9]{32}", saved.parent.name)):
+                        raise _Damaged(f"{saved}: invalid capture path")
+                    captured[entry] = saved
+                    capture_names.add(saved)
+                    removals.append((entry, saved))
+                else:
+                    raise _Damaged(f"{entry}: removal has no capture record")
+            case _ if pending is not None:
+                state = replace(state, purge=_purge_event(pending, event))
+            case _:
+                raise _Damaged("invalid transaction event")
+    if state.purge is not None:
+        state = replace(state, purge=replace(state.purge, removals=tuple(removals)))
+    return state
 
 
-def _purge_event(pending: _Pending, event: object, removals: list[tuple[Path, Path | None]]) -> _Pending:
+def _read_transaction(path: Path, *, observe: bool = False) -> _Transaction | None:
+    state = _read_journal(path, lambda stream: _decode_transaction(path, stream), observe=observe)
+    if state is None:
+        return None
+    previous = state
+    visited = {state.generation.record}
+    while previous.successor:
+        if previous.successor in visited:
+            raise _Damaged("the successor chain has a cycle")
+        visited.add(previous.successor)
+        successor = _pending_file(previous.successor, observe=observe)
+        if successor is None:
+            raise _Damaged("the successor generation is missing")
+        target = _read_journal(successor, lambda stream, path=successor: _decode_transaction(path, stream),
+                               observe=observe)
+        owner = previous.generation
+        if (target is None or (target.generation.original, target.generation.repo, target.generation.branch)
+                != (owner.original, owner.repo, owner.branch) or target.generation.identity is None
+                or target.generation.identity == owner.identity):
+            raise _Damaged("the successor does not match the retired checkout")
+        previous = target
+    return state
+
+
+def _purge_event(pending: _Pending, event: object) -> _Pending:
     hold = pending.hold
     match event:
-        case ["hold", int(device), int(inode), int(ctime)] if hold is None and ctime > 0 and not pending.registration_removed:
+        case ["hold", int(device), int(inode), int(ctime)] if (
+                hold is None and not pending.registration_removed and pending.checkout is not None
+                and type(device) is int and type(inode) is int and type(ctime) is int
+                and min(device, inode) >= 0 and ctime > 0):
             return replace(pending, hold=_Hold((device, inode), ctime))
-        case ["moved", int(ctime)] if hold is not None and not hold.moved_ctime and ctime > 0:
+        case ["moved", int(ctime)] if (hold is not None and not hold.moved_ctime
+                                      and type(ctime) is int and ctime >= hold.original_ctime):
             return replace(pending, hold=replace(hold, moved_ctime=ctime))
         case "registration removed" if not pending.registration_removed and (hold is None or hold.moved_ctime):
             return replace(pending, registration_removed=True)
         case "done" if pending.registration_removed and not pending.done:
             return replace(pending, done=True)
-        case "hold removed" if pending.registration_removed and hold is not None and not hold.removed:
+        case "hold removed" if pending.registration_removed and hold is not None and hold.moved_ctime and not hold.removed:
             return replace(pending, hold=replace(hold, removed=True))
-        case [str(original), str(capture)]:
-            removals.append((Path(original), Path(capture)))
-        case [str(original), None]:
-            removals.append((Path(original), None))
         case _:
-            raise _Unsafe("invalid purge event")
-    return pending
-
-
-def _require_known(path: Path, state: _Transaction | None) -> _Transaction | None:
-    if state is not None and state.unknown:
-        raise _Unsafe(f"{path}: the transaction has a damaged tail")
-    return state
+            raise _Damaged("invalid purge event")
 
 
 def _read_pending(path: Path) -> _Pending | None:
-    state = _require_known(path, _read_transaction(path))
-    return state.purge if state is not None else None
+    state = _read_transaction(path)
+    if state is None:
+        raise _Damaged(f"{path}: the purge transaction disappeared")
+    return state.purge
 
 
 def _write_generation(path: Path, generation: CheckoutGeneration) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _canonical(path.parent)
     fields = {**asdict(generation), "version": 4, "original": str(generation.original), "repo": str(generation.repo)}
-    write_text_atomic(path, json.dumps(fields) + "\n", new_file_mode=0o600)
+    _write_journal(path, fields, create=True)
 
 
 def _write_pending(path: Path, pending: _Pending) -> None:
-    state = _require_known(path, _read_transaction(path))
+    state = _read_transaction(path)
     if state is None:
         generation = CheckoutGeneration(pending.record, pending.original, pending.branch,
                                         pending.registration.parents[2], pending.ticket,
@@ -372,9 +563,10 @@ def _write_pending(path: Path, pending: _Pending) -> None:
         raise _Unsafe(f"{path}: a purge plan already exists or the generation is superseded")
     fields = {"common": pending.common, "registration": str(pending.registration), "entry": asdict(pending.entry),
               "checkout": asdict(pending.checkout) if pending.checkout is not None else None,
+              "assigned_output": str(pending.assigned_output),
               "output": asdict(pending.output) if pending.output is not None else None,
               "sidecars": {str(name): value for name, value in pending.sidecars.items()}}
-    _append_pending(path, ["plan", fields])
+    _write_journal(path, ["plan", fields])
 
 
 def _canonical(path: Path) -> None:
@@ -848,7 +1040,7 @@ def remove_orphan_claim_locks(root: Path) -> tuple[Path, ...]:
     _canonical(claims)
     _managed_mac_paths(Path.home().resolve(), (root, claims))
     _clear_mounts((claims,), removal_guard.platform_mount_points())
-    with worktrees.move_lock():
+    with _journal_transaction():
         protected: set[Path] = set()
         for file in _purge_folder().glob("*.json"):
             try:
@@ -951,7 +1143,7 @@ def _hold_checkout(target: removal_guard.CleanupTarget, journal: Path, pending: 
         intent = _Hold(wrapper, checked.info.st_ctime_ns)
         if pending.hold is None:
             os.fsync(checked.parent)
-            _append_pending(journal, ["hold", *wrapper, intent.original_ctime])
+            _write_journal(journal, ["hold", *wrapper, intent.original_ctime])
             pending = replace(pending, hold=intent)
         elif pending.hold != intent:
             raise _Unsafe(f"{folder.parent}: the hold intent changed")
@@ -964,7 +1156,7 @@ def _hold_checkout(target: removal_guard.CleanupTarget, journal: Path, pending: 
             _restore_capture(checked.parent, descriptor, pending)
         if cleanup.entry_stamp(moved)[:-1] != cleanup.entry_stamp(checked.info)[:-1]:
             raise _Unsafe(f"{folder}: the checkout changed during the hold rename")
-        _append_pending(journal, ["moved", moved.st_ctime_ns])
+        _write_journal(journal, ["moved", moved.st_ctime_ns])
         return replace(pending, hold=replace(intent, moved_ctime=moved.st_ctime_ns))
     finally:
         os.close(descriptor)
@@ -979,6 +1171,10 @@ def _check_hold(journal: Path, pending: _Pending) -> bool:
     _managed_mac_paths(bounds.home, (folder,))
     _clear_mounts((folder.parent,), removal_guard.platform_mount_points())
     with build_folder_lock.folder_parent(folder.parent, Path("/"), create=False) as parent:
+        if not _present(folder.parent) and hold.moved_ctime and pending.registration_removed:
+            os.fsync(parent)
+            _write_journal(journal, "hold removed")
+            return True
         removal_guard.require_identity(parent, folder.parent.name, hold.wrapper)
         wrapper = os.open(folder.parent.name, removal_guard.DIRECTORY_FLAGS, dir_fd=parent)
         try:
@@ -991,39 +1187,43 @@ def _check_hold(journal: Path, pending: _Pending) -> bool:
                 if not hold.moved_ctime:
                     removal_guard.require_identity(parent, folder.name, previous.identity)
                     return False
-                raise
-            if removal_guard.identity(info) != previous.identity:
-                _restore_capture(parent, wrapper, pending)
-            if not hold.moved_ctime:
-                raise _Unsafe("the checkout rename time is unavailable")
+                if not pending.registration_removed or os.listdir(wrapper):
+                    raise
+                cleanup.require_no_process_use(folder.parent, (parent, wrapper))
+                os.fsync(wrapper)
+            else:
+                if removal_guard.identity(info) != previous.identity:
+                    _restore_capture(parent, wrapper, pending)
+                if not hold.moved_ctime:
+                    raise _Unsafe("the checkout rename time is unavailable")
 
-            guard = cleanup.read_cleanup_guard(frozenset({folder}), bounds)
-            with guard.check(folder) as checked:
-                if removal_guard.identity(checked.info) != previous.identity or checked.parent_identity != hold.wrapper:
-                    raise _Unsafe("the held checkout changed identity")
-                entries: dict[Path, cleanup.CleanupEntry] = {}
-                tree = cleanup.inspect_purge_tree(checked, entries, root_ctime=hold.original_ctime,
-                                                    verify_attributes=True)
-                for path, entry in entries.items():
-                    if entry.stamp.changed_ns > hold.moved_ctime:
-                        raise _Unsafe(f"{path}: an entry changed after the hold rename")
-                if tree.git is not cleanup.CleanupGit.CHECKOUT or tree.fingerprint != previous.fingerprint:
-                    raise _Unsafe("entries changed around the checkout rename")
+                guard = cleanup.read_cleanup_guard(frozenset({folder}), bounds)
+                with guard.check(folder) as checked:
+                    if removal_guard.identity(checked.info) != previous.identity or checked.parent_identity != hold.wrapper:
+                        raise _Unsafe("the held checkout changed identity")
+                    entries: dict[Path, cleanup.CleanupEntry] = {}
+                    tree = cleanup.inspect_purge_tree(checked, entries, root_ctime=hold.original_ctime,
+                                                        verify_attributes=True)
+                    for path, entry in entries.items():
+                        if entry.stamp.changed_ns > hold.moved_ctime:
+                            raise _Unsafe(f"{path}: an entry changed after the hold rename")
+                    if tree.git is not cleanup.CleanupGit.CHECKOUT or tree.fingerprint != previous.fingerprint:
+                        raise _Unsafe("entries changed around the checkout rename")
 
-                def require_idle() -> None:
-                    # The private hold permits our account. Root can bypass any check and is out of scope.
-                    cleanup.require_no_process_use(folder.parent, (parent, wrapper, checked.parent))
+                    def require_idle() -> None:
+                        # Check use of the private hold before removal.
+                        cleanup.require_no_process_use(folder.parent, (parent, wrapper, checked.parent))
 
-                if not pending.registration_removed:
-                    require_idle()
-                    return False
-                approval = removal_guard.ApprovedCleanup(entries, removal_guard.CleanupRemoval.SAVED_CHECKOUT)
-                cleanup.remove_reviewed_purge_entries(checked, approval, before_delete=require_idle)
+                    if not pending.registration_removed:
+                        require_idle()
+                        return False
+                    approval = removal_guard.ApprovedCleanup(entries, removal_guard.CleanupRemoval.SAVED_CHECKOUT)
+                    cleanup.remove_reviewed_purge_entries(checked, approval, before_delete=require_idle)
         finally:
             os.close(wrapper)
         removal_guard.remove_checked_entry(parent, folder.parent, wrapper_info, compare_stamp=False)
         os.fsync(parent)
-    _append_pending(journal, "hold removed")
+    _write_journal(journal, "hold removed")
     return True
 
 
@@ -1050,29 +1250,32 @@ def _sweep_holds() -> None:
     if not directory.is_dir():
         return
     _canonical(directory)
-    with worktrees.move_lock():
+    with _journal_transaction():
         for journal in sorted(directory.glob("*.json")):
             folder, branch = journal, ""
             state = None
             try:
                 state = _read_transaction(journal)
                 if state is None:
-                    continue
+                    raise _Damaged(f"{journal}: the purge transaction disappeared")
                 folder, branch = state.generation.held_folder(), state.generation.branch
                 pending = state.purge
-                _ = _require_known(journal, state)
                 if pending is None or pending.hold is None or pending.hold.removed:
                     continue
                 if _check_hold(journal, pending):
                     _end_report(folder, branch, 0, "Removed the held checkout.")
             except (OSError, ValueError, RuntimeError, removal_guard.Refused) as error:
-                actual = folder
                 with suppress(OSError, ValueError):
-                    if state is not None and not _present(folder) and _present(state.generation.original):
-                        actual = state.generation.original
-                _end_report(actual, branch, 0, f"Kept the checkout from the purge transaction. {error}")
+                    if state is None:
+                        state = _read_journal(journal, lambda stream: _decode_transaction(journal, stream, header_only=True),
+                                              observe=True)
+                    if state is not None:
+                        folder, branch = state.generation.held_folder(), state.generation.branch
+                        if not _present(folder) and _present(state.generation.original):
+                            folder = state.generation.original
+                _end_report(folder, branch, 0, f"Kept the checkout from the purge transaction. {error}")
                 if branch:
-                    _notice_unsafe_hold(journal, actual, branch, str(error))
+                    _notice_unsafe_hold(journal, folder, branch, str(error))
 
 
 def _notice_unsafe_hold(journal: Path, folder: Path, branch: str, reason: str) -> None:
@@ -1099,7 +1302,7 @@ def _finish(record: WorktreeRecord, pending_path: Path, pending: _Pending, check
         with suppress(FileNotFoundError):
             sync_folder(parent)
     if not pending.registration_removed:
-        _append_pending(pending_path, "registration removed")
+        _write_journal(pending_path, "registration removed")
     claim_file = _claim_file(output, root)
     names = tuple(path for path in (*_sidecar_names(checkout), *_sidecar_names(output), claim_file)
                   if path not in _transient_sidecars(leases))
@@ -1130,51 +1333,37 @@ def _finish(record: WorktreeRecord, pending_path: Path, pending: _Pending, check
         if saved != record:
             raise _Unsafe("the saved worktree record changed")
         saved_path.unlink()
+    with suppress(FileNotFoundError):
         sync_folder(saved_path.parent)
-    _append_pending(pending_path, "done")
-    return PurgedWorktree(*paths, pending.held_folder() if pending.hold and not pending.hold.removed else None)
+    _write_journal(pending_path, "done")
+    proven = _read_pending(pending_path)
+    if proven is None:
+        raise _Damaged("the completed purge plan is missing")
+    return PurgedWorktree(*_prove_removed(proven),
+                         proven.held_folder() if proven.hold and not proven.hold.removed else None)
 
 
-def _append_pending(journal: Path, event: object) -> None:
-    line = json.dumps(event) + "\n"
-    descriptor = os.open(journal, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(descriptor, "a") as file:
-        _ = file.write(line)
-        file.flush()
-        os.fsync(file.fileno())
-
-
-def _sync_journal(journal: Path) -> None:
-    descriptor = os.open(journal, os.O_RDWR | os.O_NOFOLLOW)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-    sync_folder(journal.parent)
-
-
-def _recorded_removals(pending: _Pending, paths: tuple[Path, ...]) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+def _recorded_removals(pending: _Pending) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
     completed: dict[Path, None] = {}
-    staged: dict[Path, Path] = {}
-    for path, capture in pending.removals:
-        if ".." in path.parts or (path not in pending.sidecars and not any(path.is_relative_to(root) for root in paths)):
-            raise _Unsafe(f"{path}: a removal is outside the saved trees")
-        if capture is None:
-            if path not in staged:
-                raise _Unsafe(f"{path}: a removal has no capture record")
-            completed[path] = None
-        elif (capture.parent.parent == path.parent and capture.name == path.name
-              and re.fullmatch(r"\.removal-[a-f0-9]{32}", capture.parent.name)):
-            staged[path] = capture
-        else:
-            raise _Unsafe(f"{capture}: the captured path is invalid")
     captures: list[Path] = []
-    for original, capture in staged.items():
-        if _present(capture):
+    for original, capture in pending.removals:
+        if capture is None:
+            completed[original] = None
+        elif _present(capture):
             captures.append(capture)
         elif not _present(original):
             completed[original] = None
     return tuple(completed), tuple(captures)
+
+
+def _prove_removed(pending: _Pending) -> tuple[Path, Path, Path]:
+    paths = pending.original, pending.assigned_output, pending.registration
+    if (not pending.done or not pending.registration_removed or any(_present(path) for path in paths)
+            or _present(worktrees.record_file(pending.original))
+            or removal_guard.identity(pending.registration.parents[1].lstat()) != pending.common
+            or _recorded_removals(pending)[1]):
+        raise _Unsafe("the checkout removal is not confirmed")
+    return paths
 
 
 def _pending_result(paths: tuple[Path, ...], reasons: tuple[str, ...], pending: _Pending,
@@ -1183,32 +1372,11 @@ def _pending_result(paths: tuple[Path, ...], reasons: tuple[str, ...], pending: 
     try:
         if pending.hold is not None and _present(folder := pending.held_folder()):
             kept = (*kept, folder)
-        recorded, captured = _recorded_removals(pending, paths)
+        recorded, captured = _recorded_removals(pending)
     except (OSError, ValueError) as error:
         return WorktreePurgePending(kept, (*reasons, str(error)), removed)
     return WorktreePurgePending((*kept, *captured), (*reasons, *(f"kept at {path}" for path in captured)),
                                 tuple(dict.fromkeys((*recorded, *removed))))
-
-
-def _probe_lease(path: Path, findings: _Findings) -> None:
-    try:
-        if build_folder_lock.probe(path, Path("/"), lambda: build_folder_lock.NO_WAIT) == "held":
-            findings.busy.append(f"folder lock held: {_sidecar_names(path)[1]}")
-        with ExitStack() as probe, suppress(FileNotFoundError):
-            if build_folders.hold_child_leases(path, probe, wait=False) is not None:
-                findings.busy.append(f"{path}: a child folder lock is held or unreadable")
-    except (OSError, ValueError) as error:
-        findings.busy.append(str(error))
-
-
-def _probe_sidecars(names: tuple[Path, ...]) -> dict[Path, build_folders.SidecarIdentity]:
-    present: dict[Path, build_folders.SidecarIdentity] = {}
-    for path in names:
-        with suppress(FileNotFoundError):
-            info = path.lstat()
-            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                present[path] = _sidecar_stamp(info)
-    return present
 
 
 def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
@@ -1256,18 +1424,16 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
     saved = checkout_record_with_generation(checkout)
     if mode is PurgeMode.REMOVE and journal is None and _present(_purge_folder() / worktrees.record_file(checkout).name):
         raise _Unsafe("an earlier purge journal requires review")
-    if pending is not None and (pending.original != checkout or pending.branch != record.branch):
+    if pending is not None and (pending.original, pending.branch, pending.assigned_output) != (checkout, record.branch, output):
         raise _Unsafe("the purge transaction names a different checkout or branch")
     if pending is not None and pending.common != removal_guard.identity(repository.common_dir_status):
         raise _Unsafe("the saved Git repository changed")
     if pending is not None and pending.registration.parent != common / "worktrees":
         raise _Unsafe("the saved registration is outside the exact Git repository")
     if pending is not None and pending.done:
-        paths = checkout, output, pending.registration
-        if any(_present(path) for path in paths):
-            raise _Unsafe("a replacement occupies a completed purge path")
         status.append(_CommitStatus(outside_main=0))
-        return PurgedWorktree(*paths)
+        return PurgedWorktree(*_prove_removed(pending),
+                             pending.held_folder() if pending.hold and not pending.hold.removed else None)
 
     if pending is not None and (hold := pending.hold) is not None and not hold.removed:
         folder = pending.held_folder()
@@ -1299,7 +1465,7 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
         if not target.is_symlink() or target.readlink() != output:
             findings.review.append(f"{target}: the link does not match the assigned output")
     paths = checkout, output, entry
-    if pending is not None and _recorded_removals(pending, paths)[1]:
+    if pending is not None and _recorded_removals(pending)[1]:
         return _pending_result(paths, ("a captured entry needs review",), pending)
     if registration is not None:
         initial[entry] = removal_guard.identity(registration.git_dir_status)
@@ -1318,49 +1484,45 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
     fds: list[int] = []
     leases: list[build_folders.FolderRemovalLease] = []
     marks = scratch.BusyMarkScope()
-    if _present(checkout) and not stack.enter_context(scratch.busy_locks(
-            checkout, create=False, scope=marks, inherited_fds=fds)):
-        findings.busy.append(f"{checkout}: a busy mark is held or unreadable")
     claim: int | None = None
+    sidecars: dict[Path, build_folders.SidecarIdentity] = {}
+    names: tuple[Path, ...] = ()
     claim_file = _claim_file(output, root)
-    _canonical(claim_file)
-    _claim_mounts(claim_file, root, points)
-    with ExitStack() as probe:
+    if mode is PurgeMode.REMOVE:
+        if _present(checkout) and not stack.enter_context(scratch.busy_locks(
+                checkout, create=False, scope=marks, inherited_fds=fds)):
+            findings.busy.append(f"{checkout}: a busy mark is held or unreadable")
+        _canonical(claim_file)
+        _claim_mounts(claim_file, root, points)
         try:
-            locks = stack if mode is PurgeMode.REMOVE else probe
-            claim = locks.enter_context(build_folders.build_folder_claim_lock(
-                output, root, exclusive=True, create=mode is PurgeMode.REMOVE and pending is None))
+            claim = stack.enter_context(build_folders.build_folder_claim_lock(
+                output, root, exclusive=True, create=pending is None))
             if claim is not None:
                 with build_folder_lock.open_folder_parent(_claim_path(output, root), root, create=False) as parent:
                     _check_claim(output, root, claim, parent)
-                if mode is PurgeMode.REMOVE:
-                    fds.append(claim)
+                fds.append(claim)
             elif pending is not None and output in initial:
                 findings.busy.append(f"{output}: the saved claim lock is absent")
         except build_folders.BuildFolderClaimHeld as error:
             findings.busy.append(str(error))
-    if mode is PurgeMode.REMOVE:
         leases.extend(_lease(stack, path, fds, findings) for path in (checkout, output))
-    else:
-        claim = None
-        _probe_lease(checkout, findings)
-    transient = _transient_sidecars(leases)
-    names = tuple(path for path in (*_sidecar_names(checkout), *_sidecar_names(output), claim_file)
-                  if path not in transient)
-    sidecars = (_sidecar_proofs(leases, claim_file, claim) if mode is PurgeMode.REMOVE else _probe_sidecars(names))
-    if pending is not None or not findings.busy:
-        try:
-            _check_sidecars(names, sidecars, pending.sidecars if pending is not None else sidecars)
-        except _Unsafe as error:
-            findings.review.append(str(error))
-    if _present(output):
-        cargo_locks = worktrees.hold_idle_target(output, stack)
-        if isinstance(cargo_locks, str):
-            findings.busy.append(cargo_locks)
-        else:
-            fds.extend(cargo_locks)
-    if not staff.is_owner():
-        findings.busy.append(f"the local purge cannot hold the staff lock on {staff.OWNER_MACHINE}")
+        transient = _transient_sidecars(leases)
+        names = tuple(path for path in (*_sidecar_names(checkout), *_sidecar_names(output), claim_file)
+                      if path not in transient)
+        sidecars = _sidecar_proofs(leases, claim_file, claim)
+        if pending is not None or not findings.busy:
+            try:
+                _check_sidecars(names, sidecars, pending.sidecars if pending is not None else sidecars)
+            except _Unsafe as error:
+                findings.review.append(str(error))
+        if _present(output):
+            cargo_locks = worktrees.hold_idle_target(output, stack)
+            if isinstance(cargo_locks, str):
+                findings.busy.append(cargo_locks)
+            else:
+                fds.extend(cargo_locks)
+        if not staff.is_owner():
+            findings.busy.append(f"the local purge cannot hold the staff lock on {staff.OWNER_MACHINE}")
     owner = _staff_findings(record, layout, reason, paths, findings)
     if registration is not None:
         _git_locks(registration, findings)
@@ -1426,13 +1588,15 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             findings.review.append(str(error))
     if findings.review or findings.busy:
-        if mode is PurgeMode.REPORT:
-            _probe_lease(output, findings)
         result = findings.result(tuple(path for path in paths if _present(path)))
         assert result is not None
         if pending is not None:
             return _pending_result(paths, result.reasons, pending)
         return result
+
+    if mode is PurgeMode.REPORT:
+        cleanup.check_protected_masks()
+        return WorktreeIdleUnknown(paths, ("exclusive inspection requires removal mode",))
 
     def before_delete() -> None:
         _mounts_for(checkout, output, entry, bounds, removal_guard.platform_mount_points())
@@ -1453,18 +1617,15 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
                 removal_guard.identity(current.git_dir_status) != proofs[entry].identity):
             raise _Unsafe("the Git registration changed before removal")
         final = _Findings()
-        if mode is PurgeMode.REMOVE:
-            staff_path = staff.record_path().absolute()
-            hold = BlockingIOError(f"staff lock held: {staff_path}.lock")
-            try:
-                staff_fd = stack.enter_context(build_folder_lock.hold_named_lock(
-                    staff_path, Path("/"), mode=fcntl.LOCK_SH, create=True, busy=hold, changed=hold))
-            except BlockingIOError as error:
-                raise _InUse(str(error)) from error
-            if staff_fd is not None:
-                fds.append(staff_fd)
-        elif isinstance(lock_status := staff.worktree_write_lock_status(), staff.StaffWorktreeWriteLockHeld):
-            final.busy.append(f"staff lock held: {lock_status.lock}")
+        staff_path = staff.record_path().absolute()
+        hold = BlockingIOError(f"staff lock held: {staff_path}.lock")
+        try:
+            staff_fd = stack.enter_context(build_folder_lock.hold_named_lock(
+                staff_path, Path("/"), mode=fcntl.LOCK_SH, create=True, busy=hold, changed=hold))
+        except BlockingIOError as error:
+            raise _InUse(str(error)) from error
+        if staff_fd is not None:
+            fds.append(staff_fd)
         current_owner = _staff_findings(record, layout, reason, paths, final)
         if current is not None:
             _git_locks(current, final)
@@ -1478,8 +1639,7 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
                     not build_folder_lock.parent_current(lease.folder, lease.directory)
                     or not build_folder_lock.lock_current(lease.folder, lease.directory, lease.descriptor)):
                 final.busy.append(f"{lease.folder}: the held lock changed before removal")
-        observed = (_sidecar_proofs(leases, claim_file, claim) if mode is PurgeMode.REMOVE else _probe_sidecars(names))
-        _check_sidecars(names, observed,
+        _check_sidecars(names, _sidecar_proofs(leases, claim_file, claim),
                         pending.sidecars if pending is not None else sidecars)
         if claim is not None:
             with build_folder_lock.open_folder_parent(_claim_path(output, root), root, create=False) as parent:
@@ -1512,7 +1672,7 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
         if pending is None:
             pending = _Pending(key, removal_guard.identity(repository.common_dir_status), entry,
                                proofs.get(checkout), proofs.get(output), proofs[entry],
-                               sidecars, pending_path.stem.rsplit("-", 1)[1], checkout, record.branch)
+                               sidecars, pending_path.stem.rsplit("-", 1)[1], checkout, record.branch, output)
             try:
                 _write_pending(pending_path, pending)
             except AtomicDurabilityUnconfirmed:
@@ -1523,20 +1683,9 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
     def record_removal(original: Path, captured: Path | None = None) -> None:
         if pending is None:
             raise _Unsafe("the pending record was not saved")
-        _append_pending(pending_path, [str(original), str(captured) if captured is not None else None])
+        _write_journal(pending_path, [str(original), str(captured) if captured is not None else None])
 
     try:
-        if mode is PurgeMode.REPORT:
-            cleanup.check_protected_masks()
-            if targets:
-                first, *additional = targets
-                removal_guard.check_cleanup(first.checked, first.approval, *additional)
-            before_delete()
-            cleanup.check_protected_masks()
-            _probe_lease(output, findings)
-            if findings.busy:
-                raise _InUse("\n".join(findings.busy))
-            return WorktreeWouldPurge(*paths)
         if targets:
             progress = removal_guard.RemovalProgress(record_removal, record_removal)
 
@@ -1565,7 +1714,7 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
         if armed and pending is not None:
             removed = error.deleted if isinstance(error, removal_guard.PartialCleanup) else ()
             with suppress(OSError, ValueError):
-                state = _read_transaction(pending_path)
+                state = _read_transaction(pending_path, observe=True)
                 if state is not None and state.purge is not None:
                     pending = state.purge
             return _pending_result(paths, (str(error) or type(error).__name__,), pending, removed)
@@ -1585,7 +1734,7 @@ def purge_finished_worktree(record: WorktreeRecord, reason: EndReason, mode: Pur
     try:
         with ExitStack() as stack:
             if mode is PurgeMode.REMOVE:
-                stack.enter_context(worktrees.move_lock())
+                stack.enter_context(_journal_transaction())
             result = _purge(record, reason, checkout, layout, stack, mode, status)
     except worktrees.WorktreeMoveLockHeld as error:
         result = WorktreeInUse(paths, (str(error),))
@@ -1594,12 +1743,13 @@ def purge_finished_worktree(record: WorktreeRecord, reason: EndReason, mode: Pur
         result = WorktreeNeedsReview(paths, (str(error),))
         if mode is PurgeMode.REMOVE:
             with suppress(OSError, ValueError):
-                journal = _pending_file(_record_key(record))
-                state = _read_transaction(journal) if journal is not None else None
-                pending = state.purge if state is not None else None
-                if (state is not None and pending is not None and (state.unknown or not pending.done)
-                        and pending.registration.parent == Path(record.repo) / ".git" / "worktrees"):
-                    result = _pending_result((*paths, pending.registration), (str(error),), pending)
+                journal = _pending_file(_record_key(record), observe=True)
+                if journal is not None:
+                    result = WorktreePurgePending(paths, (str(error),))
+                    state = _read_transaction(journal, observe=True)
+                    if (state is not None and (pending := state.purge) is not None
+                            and pending.registration.parent == Path(record.repo) / ".git/worktrees"):
+                        result = _pending_result((*paths, pending.registration), (str(error),), pending)
     return replace(result, outside_main=status[-1].outside_main, on_destination=status[-1].on_destination) if status else result
 
 
@@ -1695,9 +1845,29 @@ def _write_end(path: Path, pending: _PendingEnd, *, create: bool = False) -> Non
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     _canonical(path.parent)
     if create:
-        _ = create_text_atomic(path, text)
+        if create_text_atomic(path, text):
+            _sync_state_folders(path.parent)
     else:
         write_text_atomic(path, text, new_file_mode=0o600)
+        _sync_state_folders(path.parent)
+
+
+def _sync_evidence(path: Path) -> None:
+    _canonical(path)
+    try:
+        descriptor = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            before = os.fstat(descriptor)
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+                raise _Damaged(f"{path}: invalid evidence file")
+            os.fsync(descriptor)
+            _sync_state_folders(path.parent)
+            if cleanup.entry_stamp(before) != cleanup.entry_stamp(path.lstat()):
+                raise _Damaged(f"{path}: the evidence changed during sync")
+        finally:
+            os.close(descriptor)
+    except OSError as error:
+        raise _durability_unknown(path, error) from error
 
 
 def _pending_ends(repo: Path | None) -> dict[Path, _PendingEnd]:
@@ -1818,6 +1988,7 @@ def _result_detail(result: PurgeResult, defer: bool) -> str:
                   f"{action} the checkout, output {result.output}, and registration {result.registration}.")
     else:
         action = "Purge pending" if isinstance(result, WorktreePurgePending) else (
+            "Idle status unknown" if isinstance(result, WorktreeIdleUnknown) else
             "In use" if isinstance(result, WorktreeInUse) else "Needs review")
         detail = f"{action}. {'. '.join(result.reasons)}"
     return f"Pending publication on origin/main. {detail}" if defer else detail
@@ -1835,39 +2006,36 @@ class RetirementReceipt:
     evidence: RetirementEvidence | None
     successor: str = ""
     legacy: bool = False
+    plan: _Pending | None = None
 
 
-def read_retirement_json(path: Path) -> dict[str, object] | None:
-    _canonical(path)
-    try:
-        decoded = cast(object, json.loads(path.read_text()))
-    except FileNotFoundError:
-        return None
+def _decode_legacy_receipt(stream: BinaryIO) -> dict[str, object]:
+    decoded = cast(object, json.load(stream))
     if not isinstance(decoded, dict):
-        raise _Unsafe(f"{path}: invalid retirement receipt")
+        raise _Damaged("invalid retirement receipt")
     return cast(dict[str, object], decoded)
 
 
-def read_retirement(row: staff.StaffRow) -> RetirementReceipt | None:
+def _read_retirement(row: staff.StaffRow) -> RetirementReceipt | None:
     location = row.worktree
     if isinstance(location, staff.WorktreeUnfilled):
         return None
-    if staff.worktree_generation(location):
-        path = _pending_file(staff.worktree_generation(location))
-        state = _require_known(path, _read_transaction(path)) if path is not None else None
+    if key := staff.worktree_generation(location):
+        path = _pending_file(key)
+        state = _read_transaction(path) if path is not None else None
         if path is None or state is None or state.generation.original != location.path:
-            raise _Unsafe(f"{location.path}: the checkout generation is unavailable")
+            raise _Damaged(f"{location.path}: the checkout generation is unavailable")
         evidence = state.retirement
         if isinstance(location, staff.RemovedWorktree) and isinstance(location.branch, staff.ParkedBranch):
             if state.generation.branch != location.branch.value:
-                raise _Unsafe(f"{path}: the recorded retirement branch changed")
+                raise _Damaged(f"{path}: the recorded retirement branch changed")
         if evidence is not None and (evidence.unit != row.id or evidence.session != row.current_session):
-            raise _Unsafe(f"{path}: the retirement belongs to another unit or session")
+            raise _Damaged(f"{path}: the retirement belongs to another unit or session")
         if isinstance(location, staff.RemovedWorktree) and (evidence is None or not evidence.removed):
-            raise _Unsafe(f"{path}: the checkout generation has no completed retirement")
-        return RetirementReceipt(path, state.generation, evidence, state.successor)
+            raise _Damaged(f"{path}: the checkout generation has no completed retirement")
+        return RetirementReceipt(path, state.generation, evidence, state.successor, plan=state.purge)
     path = retirement_journal(row)
-    saved = read_retirement_json(path)
+    saved = _read_journal(path, _decode_legacy_receipt)
     if saved is None:
         return None
     match saved:
@@ -1888,11 +2056,8 @@ def read_retirement(row: staff.StaffRow) -> RetirementReceipt | None:
 
 
 def read_durable_retirement(row: staff.StaffRow) -> RetirementReceipt | None:
-    with worktrees.move_lock():
-        receipt = read_retirement(row)
-        if receipt is not None:
-            _sync_journal(receipt.path)
-        return receipt
+    with _journal_transaction():
+        return _read_retirement(row)
 
 
 def _checkout_generation(key: str, path: Path, repo: Path, branch: str) -> CheckoutGeneration:
@@ -1913,12 +2078,11 @@ def _verify_generation(saved: CheckoutGeneration, current: CheckoutGeneration) -
 
 def _save_generation(owner: CheckoutGeneration) -> tuple[Path, _Transaction]:
     path = _generation_path(owner)
-    state = _require_known(path, _read_transaction(path))
+    state = _read_transaction(path)
     if state is None:
         _write_generation(path, owner)
         return path, _Transaction(owner)
     _verify_generation(state.generation, owner)
-    _sync_journal(path)
     return path, state
 
 
@@ -1931,7 +2095,7 @@ def _begin_retirement(row: staff.StaffRow, repo: Path, branch: str, evidence: Re
     location = row.worktree
     if not isinstance(location, staff.PresentWorktree) or not branch:
         raise _Unsafe("retirement requires the current checkout and branch")
-    with staff.row_operation(str(row.id)), worktrees.move_lock():
+    with staff.row_operation(str(row.id)), _journal_transaction():
         current = staff.authority_snapshot().by_id(row.id)
         if (current is None or current != row or not isinstance(current.worktree, staff.PresentWorktree)
                 or staff.worktree_generation(current.worktree) != staff.worktree_generation(location)):
@@ -1954,8 +2118,8 @@ def _begin_retirement(row: staff.StaffRow, repo: Path, branch: str, evidence: Re
         if state.successor:
             raise _Unsafe(f"{path}: the checkout has a successor")
         _save_retirement_start(path, state, evidence)
-        sync_folder(path.parent)
-        return staff.set_worktree_with_generation(row.id, staff.worktree_with_generation(location, key), expected=location)
+        return staff.set_worktree_with_generation(row.id, staff.worktree_with_generation(location, key),
+                                                  expected=location, expected_session=row.current_session)
 
 
 def _save_retirement_start(path: Path, state: _Transaction, evidence: RetirementEvidence) -> None:
@@ -1963,7 +2127,7 @@ def _save_retirement_start(path: Path, state: _Transaction, evidence: Retirement
         raise _Unsafe(f"{path}: retirement requires a unit and session")
     saved = state.retirement
     if saved is None:
-        _append_pending(path, ["retire", evidence.unit, evidence.session, evidence.config, evidence.date,
+        _write_journal(path, ["retire", evidence.unit, evidence.session, evidence.config, evidence.date,
                                evidence.pane_session, evidence.pane_id, evidence.pane_terminal])
     elif (saved.unit, saved.session) != (evidence.unit, evidence.session):
         raise _Unsafe(f"{path}: retirement belongs to another unit or session")
@@ -1971,24 +2135,33 @@ def _save_retirement_start(path: Path, state: _Transaction, evidence: Retirement
 
 def record_successor(row: staff.StaffRow, record: WorktreeRecord) -> str:
     path = Path(record.path)
-    with worktrees.move_lock():
+    with _journal_transaction():
         if checkout_record_with_generation(path) != record:
             raise _Unsafe(f"{path}: the successor worktree record changed")
-        predecessor = read_retirement(row)
-        if predecessor is not None:
-            _sync_journal(predecessor.path)
+        predecessor = _read_retirement(row)
         previous = predecessor.generation.record if predecessor is not None else ""
         current = record.generation if isinstance(record, WorktreeGenerationRecord) else ""
         if predecessor is not None and predecessor.successor and predecessor.successor != current:
             raise _Unsafe("the checkout generation already names another successor")
+        if (current and predecessor is not None and predecessor.evidence is None and current == previous
+                and isinstance(row.worktree, staff.PresentWorktree)):
+            _verify_generation(predecessor.generation,
+                               _checkout_generation(current, path, Path(record.repo), record.branch))
+            _sync_evidence(worktrees.record_file(path))
+            return current
         if not current or current == previous:
             current = secrets.token_hex(32)
             worktrees.write_record(record_with_generation(record, current))
+        _sync_evidence(worktrees.record_file(path))
         owner = _checkout_generation(current, path, Path(record.repo), record.branch)
         _ = _save_generation(owner)
         if predecessor is not None and not predecessor.legacy and not predecessor.successor:
-            _append_pending(predecessor.path, ["successor", owner.record])
-            sync_folder(predecessor.path.parent)
+            if (predecessor.evidence is None or not predecessor.evidence.removed
+                    or (owner.original, owner.repo, owner.branch) !=
+                       (predecessor.generation.original, predecessor.generation.repo, predecessor.generation.branch)
+                    or owner.identity is None or owner.identity == predecessor.generation.identity):
+                raise _Damaged("the successor does not match the retired checkout")
+            _write_journal(predecessor.path, ["successor", owner.record])
     return owner.record
 
 
@@ -2006,76 +2179,84 @@ def _retirement_completion_row(row: staff.StaffRow, key: str) -> staff.PresentWo
     return location
 
 
-def _complete_retirement(row: staff.StaffRow, branch: str, key: str, *,
-                         record: WorktreeRecord | None, requires_completed: bool = False) -> RetirementReceipt:
-    """Publish the completed retirement to the staff row."""
-    with staff.row_operation(str(row.id)), worktrees.move_lock():
-        location = _retirement_completion_row(row, key)
-        receipt = read_retirement(row)
-        if (receipt is None or receipt.legacy or (evidence := receipt.evidence) is None
-                or receipt.successor or receipt.generation.branch != branch):
+def _legacy_removal_proof(location: staff.RemovedWorktree, repo: Path, branch: str, *,
+                          require_absent_refs: bool) -> None:
+    if not branch or location.branch != staff.ParkedBranch(branch):
+        raise _Unsafe("the recorded retirement branch changed")
+    for path in _end_folder().glob("*.json"):
+        pending = _read_end(path)
+        if isinstance(pending.reason, UnitRetirement) and Path(pending.record.path) == location.path:
             raise _Unsafe("the retirement generation is unavailable")
-        pending = _read_pending(receipt.path)
-        if (pending is None or not pending.done or not pending.registration_removed
-                or _present(pending.registration)
-                or record is not None and isinstance(record.layout, RecordedWorktreeOutput)
-                and _present(record.layout.output)):
-            raise _Unsafe("the checkout removal is not confirmed")
-        if requires_completed and not evidence.removed:
-            raise _Unsafe("the retirement completion is pending")
-        if evidence.removed:
-            if not evidence.retains_branch:
-                raise _Unsafe("the retirement branch retention changed")
-            _sync_journal(receipt.path)
+    for journal in _purge_folder().glob("*.json"):
+        state = _read_transaction(journal)
+        if state is None or state.generation.original == location.path:
+            raise _Unsafe("the retirement generation is unavailable")
+    if f"worktree {location.path}" in _git(repo, "worktree", "list", "--porcelain", "-z").split("\0"):
+        raise _Unsafe("the checkout removal is not confirmed")
+    tips = _origin_tips(repo, PublishedCheckpoint(branch, ""), mode=PurgeMode.REMOVE)
+    main = tips["refs/heads/main"]
+    local = _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", accepted=(0, 1)).strip()
+    if any(tip and (require_absent_refs or not _contains(repo, main, tip))
+           for tip in (local, tips.get(f"refs/heads/{branch}"))):
+        raise _Unsafe(f"{branch}: branch removal is not confirmed")
+
+
+def _complete_retirement(row: staff.StaffRow, branch: str, *, repo: Path, record: WorktreeRecord | None = None,
+                         already_removed: bool = False, remote_completion: bool = False) -> RetirementReceipt | None:
+    """Prove removal and publish the retirement under the staff and move locks."""
+    key = staff.worktree_generation(row.worktree) if not isinstance(row.worktree, staff.WorktreeUnfilled) else ""
+    with staff.row_operation(str(row.id)), _journal_transaction():
+        location = _retirement_completion_row(row, key)
+        receipt = _read_retirement(row)
+        if not key:
+            if not already_removed or not isinstance(location, staff.RemovedWorktree):
+                raise _Unsafe("retirement completion requires a checkout generation")
+            if receipt is not None and worktrees.main_checkout(receipt.generation.repo) != repo:
+                raise _Unsafe("the retirement receipt names a different repository")
+            _legacy_removal_proof(location, repo, branch, require_absent_refs=remote_completion)
+            removed = location
         else:
-            _append_pending(receipt.path, ["retired", True])
-            sync_folder(receipt.path.parent)
-            receipt = replace(receipt, evidence=replace(evidence, removed=True, retains_branch=True))
-        removed = staff.RemovedWorktree(location.machine, location.path, staff.ParkedBranch(branch))
-        _ = staff.set_worktree_with_generation(row.id,
-            staff.worktree_with_generation(removed, staff.worktree_generation(location)), expected=location)
+            if (receipt is None or receipt.legacy or (evidence := receipt.evidence) is None
+                    or receipt.successor or receipt.generation.branch != branch or receipt.generation.repo != repo
+                    or (plan := receipt.plan) is None):
+                raise _Damaged("the retirement generation is unavailable")
+            _ = _prove_removed(plan)
+            if record is not None and (not isinstance(record.layout, RecordedWorktreeOutput)
+                                       or record.layout.output != plan.assigned_output or _record_key(record) != key):
+                raise _Unsafe("the retirement and end record name different assignments")
+            if already_removed and not evidence.removed:
+                raise _Unsafe("the retirement completion is pending")
+            if not evidence.removed:
+                _write_journal(receipt.path, ["retired", True])
+                receipt = replace(receipt, evidence=replace(evidence, removed=True, retains_branch=True))
+            removed = staff.worktree_with_generation(
+                staff.RemovedWorktree(location.machine, location.path, staff.ParkedBranch(branch)), key)
+        _ = staff.set_worktree_with_generation(row.id, removed, expected=location,
+                                               expected_session=row.current_session)
+        if remote_completion and receipt is not None and receipt.legacy:
+            receipt.path.unlink()
+            _sync_state_folders(receipt.path.parent)
         return receipt
 
 
-def _confirm_legacy_retirement(row: staff.StaffRow, repo: Path, branch: str) -> None:
-    """Verify a retirement recorded before checkout generations existed."""
-    with staff.row_operation(str(row.id)), worktrees.move_lock():
-        location = _retirement_completion_row(row, "")
-        if (not isinstance(location, staff.RemovedWorktree) or location.branch != staff.ParkedBranch(branch)
-                or not branch):
-            raise _Unsafe("the recorded retirement branch changed")
-        for path in _end_folder().glob("*.json"):
-            pending = _read_end(path)
-            if isinstance(pending.reason, UnitRetirement) and Path(pending.record.path) == location.path:
-                raise _Unsafe("the retirement generation is unavailable")
-        for journal in _purge_folder().glob("*.json"):
-            state = _read_transaction(journal)
-            if state is not None and state.generation.original == location.path:
-                raise _Unsafe("the retirement generation is unavailable")
-        if f"worktree {location.path}" in _git(repo, "worktree", "list", "--porcelain", "-z").split("\0"):
-            raise _Unsafe("the checkout removal is not confirmed")
-        tips = _origin_tips(repo, PublishedCheckpoint(branch, ""), mode=PurgeMode.REMOVE)
-        main = tips["refs/heads/main"]
-        local = _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", accepted=(0, 1)).strip()
-        if any(tip and not _contains(repo, main, tip) for tip in (local, tips.get(f"refs/heads/{branch}"))):
-            raise _Unsafe(f"{branch}: branch removal is not confirmed")
-        if (receipt := read_retirement(row)) is not None:
-            _sync_journal(receipt.path)
-        _ = staff.set_worktree_with_generation(row.id, location, expected=location)
+def _clear_end(path: Path) -> None:
+    path.unlink(missing_ok=True)
+    if path.parent.is_dir():
+        _sync_state_folders(path.parent)
 
 
-def confirm_retirement(row: staff.StaffRow, branch: str, *, repo: Path) -> RetirementReceipt | None:
+def confirm_retirement(row: staff.StaffRow, branch: str, *, repo: Path,
+                       remote_completion: bool = False) -> RetirementReceipt | None:
     """Confirm durable retirement before reporting an already removed worktree."""
     if not isinstance(location := row.worktree, staff.RemovedWorktree):
         raise _Unsafe("retirement completion requires a removed worktree")
     key = staff.worktree_generation(location)
     if not key:
-        _confirm_legacy_retirement(row, repo, branch)
-        return None
+        return _complete_retirement(row, branch, repo=repo, already_removed=True, remote_completion=remote_completion)
     if not re.fullmatch(r"[0-9a-f]{64}", key):
         raise _Unsafe("the retirement generation is unavailable")
     path = _end_folder() / f"{key}.json"
-    with _end_lock(path):
+    with _end_lock(path), staff.row_operation(str(row.id)):
         try:
             pending = _read_end(path)
         except FileNotFoundError:
@@ -2085,11 +2266,9 @@ def confirm_retirement(row: staff.StaffRow, branch: str, *, repo: Path) -> Retir
                 or reason.session and reason.session != row.current_session
                 or Path(pending.record.path) != location.path or pending.record.branch != branch):
             raise _Unsafe(f"{path}: the end record does not match the retirement")
-        receipt = _complete_retirement(row, branch, key, record=pending.record if pending is not None else None,
-                                       requires_completed=True)
-        if pending is not None:
-            path.unlink()
-        sync_folder(path.parent)
+        receipt = _complete_retirement(row, branch, repo=repo, record=pending.record if pending is not None else None,
+                                       already_removed=True, remote_completion=remote_completion)
+        _clear_end(path)
         return receipt
 
 
@@ -2143,14 +2322,17 @@ def _save_end(path: Path, candidate: _PendingEnd) -> _PendingEnd:
     try:
         saved = _read_end(path)
     except FileNotFoundError:
-        if (not isinstance(reason, PublishedCheckpoint) or not reason.source
-                or _contains(Path(record.repo), f"refs/heads/{record.branch}", reason.source)):
-            _write_end(path, candidate)
+        if (isinstance(reason, PublishedCheckpoint) and reason.source
+                and not _contains(Path(record.repo), f"refs/heads/{record.branch}", reason.source)):
+            raise _Unsafe("the branch no longer contains the recorded source commit")
+        _write_end(path, candidate)
         return candidate
     if reason == saved.reason:
+        _sync_evidence(path)
         return saved
     if isinstance(reason, PublishedCheckpoint):
         if isinstance(saved.reason, UnitRetirement) or not _applicable_end(saved.reason, reason, record):
+            _sync_evidence(path)
             return saved
         reason = replace(reason, unit=reason.unit or saved.reason.unit)
         if reason.source == saved.reason.source:
@@ -2199,11 +2381,18 @@ def _save_publication(candidates: dict[Path, _PendingEnd]) -> Path | None:
     _canonical(folder)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     for receipt in folder.glob(f"{tip}-*.json"):
-        with suppress(OSError, ValueError):
-            if rows <= _publication_rows(receipt):
-                return receipt
+        try:
+            if not rows <= _publication_rows(receipt):
+                continue
+        except (FileNotFoundError, ValueError):
+            continue
+        _sync_evidence(receipt)
+        return receipt
     receipt = folder / f"{tip}-{hashlib.sha256(text.encode()).hexdigest()}.json"
     _ = create_text_atomic(receipt, text)
+    if rows != _publication_rows(receipt):
+        raise _Damaged(f"{receipt}: the publication differs from the saved source rows")
+    _sync_evidence(receipt)
     return receipt
 
 
@@ -2220,28 +2409,40 @@ def _replay_publication(receipt: Path) -> set[Path]:
     unresolved: set[Path] = set()
     try:
         rows = _publication_rows(receipt)
+    except FileNotFoundError:
+        return unresolved
+    except (OSError, ValueError) as error:
+        _end_report(receipt, "", None, f"Kept the publication receipt. {error}")
+        return unresolved
+    try:
+        _sync_evidence(receipt)
         saved_at = receipt.stat().st_mtime
+        if rows != _publication_rows(receipt):
+            raise _Damaged(f"{receipt}: the publication changed during sync")
         for key, checkout, destination, tip, unit, source in sorted(rows):
             branch = ""
+            path = _end_folder() / f"{key}.json"
+            reason = PublishedCheckpoint(destination, tip, unit, source)
             try:
-                record = checkout_record_with_generation(Path(checkout))
-                if record is None or _record_key(record) != key:
-                    continue
-                branch = record.branch
-                path = _end_file(record)
                 with _end_lock(path):
-                    current = checkout_record_with_generation(Path(checkout))
-                    if current == record:
-                        _ = _save_end(path, _PendingEnd(record, PublishedCheckpoint(destination, tip, unit, source), saved_at))
+                    record = checkout_record_with_generation(Path(checkout))
+                    if record is None or _record_key(record) != key:
+                        saved = _read_end(path)
+                        if (saved.record.path != checkout
+                                or isinstance(saved.reason, PublishedCheckpoint) and saved.reason != reason):
+                            raise _Damaged(f"{path}: the end record does not cover this publication")
+                        _sync_evidence(path)
+                        continue
+                    branch = record.branch
+                    _ = _save_end(path, _PendingEnd(record, reason, saved_at))
             except (OSError, ValueError, worktrees.Refused, subprocess.SubprocessError) as error:
-                unresolved.add(_end_folder() / f"{key}.json")
+                unresolved.add(path)
                 _end_report(Path(checkout), branch, None, f"Publication pending. {error}")
         if not unresolved:
             receipt.unlink(missing_ok=True)
-            sync_folder(receipt.parent)
-    except FileNotFoundError:
-        pass
+            _sync_state_folders(receipt.parent)
     except (OSError, ValueError, worktrees.Refused) as error:
+        unresolved.update(_end_folder() / f"{key}.json" for key, *_ in rows)
         _end_report(receipt, "", None, f"Kept the publication receipt. {error}")
     return unresolved
 
@@ -2257,8 +2458,7 @@ def _end_one(path: Path, candidate: _PendingEnd, event: EndEvent, mode: PurgeMod
         if effective_mode is PurgeMode.REMOVE:
             stack.enter_context(_end_lock(path))
             pending = (_save_end(path, candidate) if isinstance(event, Retirement) else _read_end(path))
-            if isinstance(pending.reason, UnitRetirement):
-                sync_folder(path.parent)
+            _sync_evidence(path)
         else:
             pending = candidate
         reason = pending.reason
@@ -2286,9 +2486,8 @@ def _end_one(path: Path, candidate: _PendingEnd, event: EndEvent, mode: PurgeMod
         if effective_mode is PurgeMode.REMOVE and removed_checkout(result, checkout):
             if (owner is not None and not isinstance(location := owner.worktree, staff.WorktreeUnfilled)
                     and location.path == checkout):
-                _ = _complete_retirement(owner, record.branch, _record_key(record), record=record)
-            path.unlink()
-            sync_folder(path.parent)
+                _ = _complete_retirement(owner, record.branch, repo=Path(record.repo), record=record)
+            _clear_end(path)
         _end_report(checkout, record.branch, result.outside_main, _result_detail(result, defer))
         if mode is PurgeMode.REMOVE and isinstance(result, WorktreeNeedsReview):
             overdue = isinstance(event, Nightly) and time.time() - pending.saved_at > unused_days * 86400
