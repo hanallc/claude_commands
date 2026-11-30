@@ -331,7 +331,7 @@ natedev 14:39 EST 11-29: the fork pilot (tip 9ff2188669, about 394 lines) on the
 
 ### Phase 28 — A kernel-hidden thread does not count as folder use  · status: done (main 573c18e378)
 
-As built: List 695 is closed. A thread whose /proc entry the kernel refuses (such as kwin_wayland threads) no longer counts as a process that uses a folder, so `worktrees.py migrate` moves folders on natedev again.
+As built (8169f43f7a, 6e38efab9e in `tmp_sweep`): a thread whose /proc entry the kernel refuses (such as kwin_wayland threads) no longer counts as a process that uses a folder, so `worktrees.py migrate` moves folders on natedev again.
 
 ### Phase 29 — The account routing tests read the process start on macOS and quote the ps path  · status: done (main 8a3d939832)
 
