@@ -434,34 +434,21 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 
 ### Phase 15 — Round 14: a failed module reruns only its failed tests (List 887)  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** after the parallel pass, the gate reruns only the tests that failed in a failed module, not the whole module. On today's AWS runs, 148 whole-module reruns took 14,593 s of wall; the failed tests alone took about 1,040 s.
-
-**Spec:**
-1. `module_run.py <start_dir> <pattern> [<class>.<test> ...]` runs only the named tests of the one module that the pattern finds. With no names, it runs the whole module as now. A name that the module does not have fails the run.
-2. The gate reads the failed tests (`fail`, `error`, `unexpected_success`) from the first run's module times. When each failure is a `Class.test` row, the rerun names those tests. A failure at import, at module or class setup or cleanup, a module with no readable times, or a stopped module reruns the whole module.
-3. Nothing else changes: a failed test must pass alone for the run to pass; the limit of eight modules stays; one module at a time stays; a memory-stopped module reruns whole. No config key changes.
-4. The record keeps the first run and the rerun of each module as two attempts, as now. A partial rerun does not change the module's recorded time, history, CPU or memory peak, because it is not a whole module run.
+`module_run.py <start_dir> <pattern> [<class>.<test> ...]` runs only the named tests of the one module that the pattern finds. With no names, it runs the whole module. A name that the module does not have fails the run through the loader. After the parallel pass, `gate.rerun_scope` reads the failed tests (`gate_record.FAILED_STATUSES`: `fail`, `error`, `unexpected_success`) from the first run's module times. When each failure is a `Class.test` row, the rerun request carries `FailedTests(names)`. Otherwise it carries `WHOLE_MODULE`: an import failure (`_FailedTest.<module>`), a fixture row, a module with no readable times and a memory-stopped module rerun whole. A failed test must pass alone. The limit of eight modules, one module at a time and all config keys stay. The record keeps both attempts. A partial rerun writes no CPU or peak record, so the module record keeps the whole first run. In `--affected` run gate-57214877 (748 of 960 modules, green), one failed test of `review_links/test_list_page.py` reran alone in 13.73 s, against 326.41 s for the whole module.
 
 **Files:**
 - `scripts/test_times/module_run.py` — the named tests.
-- `scripts/production/gate.py` — the rerun scope.
-- `scripts/test_times/gate_record.py` — one shared set of failed statuses.
-- `scripts/production/test_gate_suites_reruns.py` — the gate tests.
+- `scripts/production/gate.py` — `rerun_scope`, `WholeModule`, `FailedTests` and `GateJobRequest.tests`.
+- `scripts/test_times/gate_record.py` — `FAILED_STATUSES`.
+- `scripts/production/test_gate_suites_reruns.py` — the partial and whole-module reruns.
 - `docs/as-built/merge-gate-and-test-speed.md` — the rerun scope.
 
-**Workers:** none. The Codex workers have no capacity, so the director does the work as director activities.
-
-**State:** none.
-
-**Constraints from prior phases:**
-- nate 14:45 EST via bob and builds: "yes" to List 887; scope from bob (items 1-3 above). The rule it changes came from ce694840d6 (2026-10-28) with no user words.
-- builds 14:46 EST: List 887 first; the test_list_page split (phase 16) waits behind it. Send builds the time on main as an estimate with the hour.
-
-**Acceptance gate:** a gate fixture with a module of two tests, one failing in the first run, reruns that one test only and passes. A class setup failure reruns the whole module. The existing rerun tests pass. `basedpyright` on the changed files prints `0 errors, 0 warnings, 0 notes`. The Round flow `--affected` run on the tip is green.
-
-**Result:** `--affected` on 282c7887fa (gate-57214877, 748 of 960 modules) is green. In that run, review_links/test_list_page.py failed one test; its rerun ran that test only, 13.73 s against 326.41 s for the whole module. The first run on 5e36c00458 found four tests that expected a whole-module rerun; 282c7887fa updates them.
+**Gotchas:**
+- A partial rerun loads the named tests directly, so the module's `load_tests` does not run.
+- A partial rerun reads fewer files than the first attempt. A reader of the reads record joins the reads of all attempts, as `full_run_reads` does.
+- A subtest failure records under its parent test, so the parent test reruns.
 
 ### Phase 16 — Round 15: test_list_page runs as three modules  · status: todo
 
@@ -489,5 +476,6 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 **Constraints from prior phases:**
 - builds 14:30 EST: "A with 3 parts". Measure both the module CPU and the whole run's tests-to-end time on the box in the AWS pair.
 - builds 14:41 EST: merge main first; the split goes into the merge line behind each of the 9 open branches that edit test_list_page.py and are in a merge line then. testcut ports the hunks of each branch that merges after the split.
+- builds 15:05 EST: hold the split until nate's go on the two `config/mac_gate_modules.txt` lines. Without them, the Mac gate loses two files.
 
 **Acceptance gate:** the same test count and assertion count before and after. `basedpyright` 0/0/0 on the four files. Each module passes through the queue. The Round flow `--affected` run on the tip is green. An AWS pair run by builds shows the module CPU and the box tests-to-end time.
