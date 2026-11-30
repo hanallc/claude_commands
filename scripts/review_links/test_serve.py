@@ -10481,7 +10481,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         entered, release = threading.Event(), threading.Event()
 
-        def slow_send(_recipient: staff.StaffId, _sender: str, _words: str, *, key: str) -> None:
+        def slow_send(_recipient: staff.StaffId, _sender: str, _words: str, *, key: str, **_options: str) -> None:
             self.assertTrue(key.startswith("review:"))
             entered.set()
             self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
@@ -11261,7 +11261,7 @@ addEventListener('DOMContentLoaded', async () => {
         intent = change_review.PendingVerdictCleanup.for_row(case.root, case.fixture.review_list, 'C3')
         save_cleanup = change_review.PendingVerdictCleanup.save
 
-        def send(owner: staff.StaffId, _sender: str, message: str, *, key: str = '') -> None:
+        def send(owner: staff.StaffId, _sender: str, message: str, *, key: str = '', **_options: str) -> None:
             if 'feature log failed' in message:
                 if 'already dropped' in message:
                     self.assertTrue(key)

@@ -1574,7 +1574,8 @@ class ChangePageTests(unittest.TestCase):
         with patch.object(change_page, "send_to_staff", return_value=None) as send:
             change_page.recover_pending(restarted)
             change_page.recover_pending(restarted)
-        send.assert_called_once_with(self.showrunner_id, change_page.SENDER, alert["message"], key=key)
+        send.assert_called_once_with(self.showrunner_id, change_page.SENDER, alert["message"], key=key,
+                                     purpose="alert")
         self.assertEqual(restarted.closeout_fields(self.page, "C1").get("pending_alerts"), [])
 
     def test_submission_message_recovery_reuses_the_claim_and_receipt(self) -> None:
@@ -1676,7 +1677,8 @@ class ChangePageTests(unittest.TestCase):
                     delivery = change_page.MessageDelivery(self.page, "C1", (runner.id,), "Saved answer", attempt,
                                                           (runner.id,))
                     change_page.deliver(delivery, status)
-                    self.assertEqual(run.call_count, 3)
+                    # Three tries, then the kept alert to the only showrunner.
+                    self.assertEqual(run.call_count, 4)
                 self.assert_record_cleared()
                 self.assertIsInstance(status.failed_delivery(self.page, "C1"), change_page.FailedDelivery)
 
@@ -1725,7 +1727,8 @@ class ChangePageTests(unittest.TestCase):
         status = change_page.DeliveryStatus(self.root)
         recipients = (staff.StaffId("another-showrunner"),)
         with patch.object(change_page, "send_to_staff", side_effect=["pending", None]) as send:
-            status.notify_closeout_failure(self.page, "C1", "The verdict was not delivered.", recipients)
+            with self.assertRaises(change_page.UnconfirmedSend):
+                status.notify_closeout_failure(self.page, "C1", "The verdict was not delivered.", recipients)
             status.notify_closeout_failure(self.page, "C1", "The verdict was not delivered.", recipients)
             status.notify_closeout_failure(self.page, "C1", "The verdict was not delivered.", recipients)
         self.assertEqual(send.call_count, 2)
@@ -5169,7 +5172,7 @@ class ChangePageTests(unittest.TestCase):
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome="not works", feedback="Keep these words")), status)
         self.assertIsInstance(delivery, change_page.MessageDelivery)
 
-        def stop_at_alert(recipient: staff.StaffId, _sender: str, message: str, *, key: str = "") -> None:
+        def stop_at_alert(recipient: staff.StaffId, _sender: str, message: str, *, key: str = "", **_options: str) -> None:
             if "delivery needs attention" in message:
                 self.assertTrue(key)
                 raise SystemExit("server stopped")
@@ -5189,7 +5192,8 @@ class ChangePageTests(unittest.TestCase):
         with patch.object(change_page, "send_to_staff", return_value=None) as send:
             change_page.recover_pending(restarted)
             change_page.recover_pending(restarted)
-        send.assert_called_once_with(self.showrunner_id, change_page.SENDER, alert["message"], key=key)
+        send.assert_called_once_with(self.showrunner_id, change_page.SENDER, alert["message"], key=key,
+                                     purpose="alert")
 
     def test_the_showrunner_receives_its_first_attempt_before_the_unit_receives_its_second(self) -> None:
         events: list[str] = []

@@ -4653,7 +4653,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         item = self.studio_team_question()
         alerted = threading.Event()
 
-        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> None:
+        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> None:
             self.assertTrue(key.startswith("review:"))
             if recipient == DWIGHT.id:
                 raise RuntimeError("The owner is offline.")
@@ -4686,7 +4686,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         tries = conf.read("review_links").whole("delivery_tries")
         keys: list[str] = []
 
-        def send_pending(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> str:
+        def send_pending(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> str:
             keys.append(key)
             if len(keys) == tries:
                 pending.set()
@@ -4825,7 +4825,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         _ = the_list.update(MORTY.id, source.id, {"related_to": (item.number,)}, source="morty")
         alerted = threading.Event()
 
-        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> None:
+        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> None:
             self.assertTrue(key.startswith("review:"))
             if recipient == DWIGHT.id:
                 raise RuntimeError("The owner is offline.")
@@ -14020,7 +14020,7 @@ const park=preset=>card=>{
         tries = conf.read("review_links").whole("delivery_tries")
         attempts: dict[tuple[staff.StaffId, str], int] = {}
 
-        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str) -> Literal["pending"] | None:
+        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str, **_options: str) -> Literal["pending"] | None:
             delivery = recipient, key
             attempts[delivery] = attempts.get(delivery, 0) + 1
             pending_tries = tries if "Words for second Park." in message else int(
@@ -15061,9 +15061,10 @@ async function until(condition,message){
                                            return_value=transport, side_effect=error) as send,
                               patch.object(change_page, "alert_delivery_failures", return_value=alert_ok) as alert):
                             list_page.deliver(submission)
-                        count = 3 if error is not None else 1
-                        self.assertEqual(send.call_count, count)
-                        self.assertEqual(alert.call_count, int(error is not None))
+                        # A send still pending after the last try is a failure that alerts.
+                        failed = error is not None or transport == "pending"
+                        self.assertEqual(send.call_count, 3 if failed else 1)
+                        self.assertEqual(alert.call_count, int(failed))
                         saved = the_list.load(MORTY.id, item.id)
                         notice, = the_list.feedback_requests(saved).values()
                         recipient = DWIGHT.id if action in ("read", "tell") else MORTY.id
@@ -15072,7 +15073,7 @@ async function until(condition,message){
                         source = the_list.folder(MORTY.id) / f"{item.id}.md"
                         key = change_page.review_delivery_key(source, item.id, fields["request"])
                         self.assertTrue(all(attempt.kwargs["key"] == key for attempt in send.call_args_list))
-                        expected = "sent" if error is None else "alerted" if alert_ok else "pending"
+                        expected = "sent" if not failed else "alerted" if alert_ok else "pending"
                         self.assertEqual(notice.state, expected)
                         self.assertNotIn("Nate's words:", notice.words)
                         if action == "park":
@@ -15831,7 +15832,7 @@ window.fetch=async(_path,options={})=>{
         other = self.add("Mark this item read")
         delivery = list_page.submit(root, urlencode(self.fields(item, "tell", words="Keep these words.")))
         entered, release = threading.Event(), threading.Event()
-        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> None:
+        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> None:
             self.assertTrue(key.startswith("review:"))
             entered.set()
             if not release.wait(TEST_HANG_GUARD_SECS):
