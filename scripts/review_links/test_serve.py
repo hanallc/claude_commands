@@ -14013,7 +14013,7 @@ addEventListener('DOMContentLoaded', async () => {
                     code, body = self.post(list_page.PAGE_PATH, urlencode(fields))
                     self.assertEqual(code, 200)
                     self.assertTrue(completed.wait(TEST_HANG_GUARD_SECS))
-                    self.assertEqual(json.loads(body)["state"], "read" if action == "read" else "sent")
+                    self.assertEqual(json.loads(body)["state"], {"read": "read", "tell": "saved"}.get(action, "sent"))
                     response = cast(dict[str, str], json.loads(body))
                     self.assertNotIn("request", response)
                     self.assertNotIn("token", response)

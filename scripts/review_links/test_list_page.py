@@ -7118,7 +7118,7 @@ frame.addEventListener('load',async()=>{
         ]
         log = self.legacy_log(*(
             "- 2026-11-16 18:10:00+00:00 Feedback to morty: " + row + " — nate via List" for row in rows))
-        for label in ("Feedback for morty", "Feedback sent to morty", "Feedback could not reach morty"):
+        for label in ("Feedback for morty", "Feedback delivery unconfirmed to morty", "Feedback could not reach morty"):
             self.assertIn(label, without_role_colors(log))
         self.assertEqual(log.count("Read the <strong>result</strong> &lt;today&gt;."), 3)
         self.assertNotIn("&quot;request&quot;", log)
@@ -17196,7 +17196,7 @@ async function until(condition,message){
         setup = '''<script>
 window.fetch=async(_path,options={})=>{
  if(options.method!=='POST') throw new Error('Fixture refresh refused');
- return {headers:new Headers(),ok:true,json:async()=>({unread:'UNREAD'})};
+ return {headers:new Headers(),ok:true,json:async()=>({unread:'UNREAD',tell_delivered:true})};
 };
 </script>'''
         probe = '''<script>
@@ -17308,7 +17308,7 @@ window.fetch=async(_path,options={})=>{
   'With Undo off, Mark read sends directly and Tell requests a hold.');
  check(tell.id===signed.request.value && tell.id.endsWith('~'+RECIPIENT_ID) && tell.token===signed.token.value,
   'Tell uses the request and token for dwight.');
- finishPost({unread:'false'});await flush();
+ finishPost({unread:'false',tell_delivered:true});await flush();
  check(current.querySelector('[data-send-status]').textContent==='sent to dwight',
   'The success message names dwight.');
 '''
@@ -17329,7 +17329,7 @@ window.fetch=async(_path,options={})=>{
        'The refreshed form keeps the server label for the signed Tell retry.');
  const second=submit('tell',current);
  check(second.id===first.id && second.token===first.token,'Tell keeps its original signed route.');
- finishPost({unread:'false'});await flush();
+ finishPost({unread:'false',tell_delivered:true});await flush();
 '''
         refresh_markup = json.dumps(refreshed).replace('</', '<\\/')
         self.browser_action_sequence(retry.replace('REFRESHED', refresh_markup), add_item=False,
@@ -17621,6 +17621,7 @@ window.fetch=async(_path,options={})=>{
    original=page.documentElement.outerHTML;
   }
   const result={headers:new Headers(),ok:true,status:200,json:async()=>({state:'sent',unread:'false',
+   ...(fields.get('action')==='tell' ? {tell_delivered:true} : {}),
    ...(fields.get('action')==='remove' ? {item_state:'Closed'} : {})})};
   if(holdPost) return await new Promise(resolve=>finishPost=(reply=result)=>resolve(reply));
   return result;
