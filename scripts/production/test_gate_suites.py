@@ -28,7 +28,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import affected_modules, checkpoint_gate, gate
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.copies import copies
-from scripts.lib import git_index, process_group
+from scripts.lib import git_index, process_group, scratch
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.test_times import gate_record
 from scripts.production.gate_modules import GateRefused, discover_test_modules, test_module_name
@@ -167,6 +167,33 @@ class MergeGateSuitesTests(GateSuitesFixture):
                     self.assertEqual(received[position:position + 1], [(f"session:{owner.current_session}", report)])
         self.assertEqual(len(received), 2)
 
+    def test_time_limit_notice_uses_caller_when_copy_has_no_owner(self) -> None:
+        from scripts.message import session_send
+        from scripts.production.staff_test_support import fixture_runtime_id
+
+        caller = fixture_runtime_id("gate time limit caller")
+        report = "time limit: limit 10 s; elapsed 11 s; running modules: hooks/test_busy.py"
+        run = gate.GateRun((), 11, 0, time_limit_report=report)
+        args = gate.GateArguments(repo=str(self.checkout), tests_only=True)
+        environment = {**self.environment, "CODEX_THREAD_ID": caller, "CLAUDE_SESSION_NAME": "fixture-caller"}
+
+        with (mock.patch.dict(os.environ, environment),
+              mock.patch.object(copies, "recorded_owner", return_value=""),
+              mock.patch.object(copies, "fallback_owner", return_value="verify"),
+              mock.patch.object(admission_records, "request_owner", wraps=admission_records.request_owner) as request,
+              mock.patch.object(scratch, "copy_lock", return_value=contextlib.nullcontext()),
+              mock.patch.object(gate, "gate_recovery", return_value=contextlib.nullcontext()),
+              mock.patch.object(gate, "run_gate_suites", return_value=run),
+              mock.patch.object(subprocess, "run", return_value=
+                                subprocess.CompletedProcess([], 0, "SENT: fixture caller", "")) as delivery,
+              contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(gate.run_tests_only(args, gate.SuiteMode.GATE, "natedev"), 1)
+
+        request.assert_called_once_with("")
+        delivery.assert_called_once()
+        self.assertEqual(delivery.call_args.args, (session_send.send_argv(
+            "--to", f"session:{caller}", "--from", "gate", "--key", f"gate-time-limit:{self.checkout}", "--text", report),))
+
     def test_cpu_token_wait_returns_to_the_runner_at_its_deadline(self) -> None:
         reader, writer = os.pipe()
         self.addCleanup(os.close, reader)
@@ -206,7 +233,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
                 mock.patch.object(os, "wait4", return_value=(process.pid, signal.SIGTERM, resource.getrusage(resource.RUSAGE_SELF))), \
                 contextlib.redirect_stdout(io.StringIO()):
             report = gate.stop_at_time_limit([job], [failed], 10, 12)
-        self.assertEqual(signals, [(process.pid, signal.SIGTERM), (process.pid, signal.SIGKILL)])
+        self.assertEqual(signals, [(process.pid, signal.SIGTERM), (process.pid, signal.SIGKILL), (process.pid, 0)])
         self.assertIn("limit 2 s; elapsed 3.000 s; running modules: hooks/test_busy.py", report)
         self.assertIn("message/test_red.py", report)
         self.assertIn("Traceback (most recent call last):\nAssertionError: fixture failure", report)
@@ -1125,6 +1152,8 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
                 _ = os.waitpid(launched[0], os.WNOHANG)
         finally:
             for pid in launched:
+                if pid <= 0:
+                    continue
                 with contextlib.suppress(ChildProcessError):
                     if os.waitpid(pid, os.WNOHANG)[0] == 0:
                         process_group.send_process_group(pid, signal.SIGKILL)
@@ -1133,10 +1162,9 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
     def test_modules_run_the_checkout_runner_and_import_from_the_checkout(self) -> None:
         runner = install_test_runner(self.checkout)
         marker = self.state / "checkout-runner"
-        self.write(runner, runner.read_text().replace(
-            'if __name__ == "__main__":',
-            f'Path({str(marker)!r}).write_text(str(Path(__file__).resolve()))\n\n'
-            + 'if __name__ == "__main__":'))
+        # The runner's last main block runs after its imports, so the marker can use Path.
+        head, entry, tail = runner.read_text().rpartition('if __name__ == "__main__":')
+        self.write(runner, head + f'Path({str(marker)!r}).write_text(str(Path(__file__).resolve()))\n\n' + entry + tail)
         self.write(self.checkout / "checkout_identity.py", 'VALUE = "tested checkout"\n')
         self.write(self.checkout / "scripts/hooks/test_first.py", SUITE_MODULE + '''
     def test_imports_use_the_checkout(self):

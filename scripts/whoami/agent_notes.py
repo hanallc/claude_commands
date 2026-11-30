@@ -598,7 +598,7 @@ def positive_poll_seconds(value: str) -> float:
 
 
 def usage_only(*, poll_seconds: float = 0) -> None:
-    """Read each due account, start renewal without waiting for a probe, then complete local group members."""
+    """Read due accounts, start renewal, and complete local group moves."""
     from scripts.accounts import accounts, refusal_watch
 
     for line in _publish_mac_token():
@@ -614,7 +614,8 @@ def usage_only(*, poll_seconds: float = 0) -> None:
         with role_map.stored_role_map():
             selection = accounts.claude_account_selection(usage_only=True)
             workers_home = resolve_workers_home()
-            logins = claude_note_logins(note_file.read_notes())
+            notes = note_file.read_notes()
+            logins = claude_note_logins(notes)
             with usage_store.read_cadence(claude_interval):
                 refreshed = refresh_usage(selection, workers_home, logins,
                     schedule=ScheduledUsageReads(history, claude_interval, codex_interval))

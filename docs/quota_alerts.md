@@ -24,14 +24,16 @@ A known recovery or reset closes it silently.
 Natedev sends both Claude quota pushes.
 The quota check forecasts when each in-use Claude account will run out of weekly usage.
 It divides the weekly percentage left by the hourly usage rate and adds that duration to the current time.
-The rate divides the total usage rise by the observed hours in the window.
+The rate divides the total usage rise by the observed hours in the lookback.
 The setting `rate.lookback_minutes` defaults to 60 minutes.
-The window ends at the current time.
-The rate needs a reading at or before the window start and a newest reading at most 15 minutes old.
-The reading at or before the window start can be any age.
-The rate skips refills and gaps over 15 minutes, including gaps that cross the window start.
+The lookback ends at the current time.
+The rate needs a reading at or before the lookback start and a newest reading at most 15 minutes old.
+The reading at or before the lookback start can be any age.
+The rate includes valid spans on both sides of a weekly reset.
+It skips refills and gaps over 15 minutes, including gaps that cross the lookback start.
 It also skips spans that start at 100% used or have two readings at 0% used.
 The alert needs a positive rate and a known future reset.
+The weekly balance used for the forecast must come from the current weekly window.
 The quota check sends `quota.claude_expiry` when the forecast is before the reset and fewer than `claude_expiry.alert_hours` away.
 Scheduled moves suppress the push when they cover every group on that account.
 Consumed moves give no coverage.
@@ -51,19 +53,90 @@ The expiry template requires current approval before sending.
 Claude sends no weekly session alert, 30-minute repeat, showrunner relay, `Quota restored:` notice or instruction to start no new work. `/quota_ack` and its acknowledgement state are removed. `/quota_refresh` still refreshes readings when the user reports a reset; routing restoration is recorded in the moves journal without a session notice. A scheduled move consumes its entry when its group selection is recorded, keeps the usual safe shutdown/showrunner notices, and sends no phone alert.
 
 When `claude_credit_accounts` excludes an account, the quota pass checks its current weekly reading.
+Numbered account launch preparation uses the same weekly check as the stop.
+Native staff restart, producer admission, and both Claude exec paths also use that check.
+The bare launcher and the natedev stop read `~/.claude/.claude.json` when `CLAUDE_CONFIG_DIR` explicitly selects `~/.claude`.
+The implicit home uses `~/.claude.json`.
+If an alternate `HOME` links `.claude` to a numbered directory, the natedev stop checks the alternate home's `.claude.json`.
+The launch and its preview report a refusal with the reset in the user zone.
+A stale or missing reading permits launch preparation.
+Credit use on also permits launch preparation.
+The bare launcher skips the quota check when a credential or provider override variable is present.
+
 A zero reading for a known future reset triggers the prepared move check for its groups on natedev.
 The move keeps the configured order, hold, and target checks.
-The stop runs on natedev only.
-It stops verified Claude processes on the exhausted account unless an active group move covers them.
-It skips processes with `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY`.
-It checks only whether these variables are present.
+A current weekly or 5-hour zero blocks a destination when paid credits cannot cover the move.
+A fresh zero also blocks the move when the reset time is unknown and credits cannot pay.
+The move check uses the saved Claude balance only when credit use is on.
+The queued move stays in place if this check refuses the destination before the selection changes.
+
+natedev uses Accounts stored status to read the Mac's saved weekly readings by login.
+It validates each account and weekly window independently.
+It uses the newest fresh reading for both the prepared move check and the stop decision.
+When observation times match, a reading above zero prevents a stop.
+If the Mac usage read fails, natedev uses its local readings and defers Mac stops.
+natedev stops verified Claude processes on the exhausted account unless a move covers them.
+natedev stops its local processes first.
+It sends the Mac the account home, login, zero reading time, and protected sessions through the account command transport.
+Both machines need the request format that includes the zero reading time.
+A committed selection away from the exhausted account protects the Mac members of that group.
+An active move claim also protects its members.
+The Mac checks the home and applies the stop. It returns a JSON report.
+Before each signal, the Mac reads the saved weekly usage for that login.
+A newer reading with weekly allowance causes the Mac to refuse the signal and report the reason.
+The Mac uses the Accounts transport rules to validate each window and check its age.
+If the Mac gives no confirmation, natedev records the stop as incomplete and retries on the next eligible pass.
+Both stops skip processes with an authentication, provider, or network override.
+They use the same variable names as the Mac token relay, including `CLAUDE_CODE_USE_FOUNDRY`.
+They check only whether each variable is present.
+
+natedev holds the group selection claims until the SSH process for the request exits.
+At the local time limit, natedev ends and reaps SSH before it releases the claims.
 If a group move holds its lock, the pass defers that group's members while the move can publish its claims.
 If the staff record is unreadable, the pass reports the failure once and defers processes with uncertain move coverage.
-The stop checks the login and credit policy again before it sends signals.
-It uses `CLAUDE_CONFIG_DIR` or the process's default Claude directory and pins the matching process lifetime.
-The pass records the process lifetimes before it sends SIGKILL and logs each signal.
-The shared exit check retains unresolved lifetimes for a later pass.
+natedev checks the credit policy again before each stop request.
+Each machine checks the login before it sends signals.
+Both systems check `CLAUDE_CONFIG_DIR` or the process's default `$HOME/.claude`.
+Linux pins the process with a pidfd.
+Linux excludes processes that no longer exist or belong to another user.
+For an unreadable process, Linux uses the executable link to identify Claude or another program.
+If the link is unreadable or identifies Node, Linux checks the command line.
+The fallback identifies `node` or `nodejs` as Claude when the script's file name is `claude`.
+If the required command line is also unreadable, the identity is unknown.
+Linux excludes processes that it identifies as another program.
+For Claude or an unknown identity, Linux reports the process as unverified if its home matches or the home check fails.
+An unreadable or invalid environment also causes Linux to report the process as unverified.
+A readable environment with no home excludes the process.
+The Mac verifies the executable with `proc_pidpath` and rejects a full `KERN_PROCARGS2` buffer.
+For Node-based Claude, the Mac resolves the script path in the process arguments.
+That path must match a verified Claude Code script.
+The Mac checks executable candidates from `CLAUDE_BIN`, `~/.local/bin`, each PATH directory, and global npm locations.
+The same resolver checks candidates in launch order when a worker starts.
+The Mac checks the start time and signals the verified PID version.
+The local pass records the process lifetimes before it sends SIGKILL.
+Before each signal, the Mac checks its SSH input for EOF without a wait.
+natedev logs each reported signal.
+The Mac uses kqueue to confirm each exit.
+natedev retains unresolved local lifetimes for a later pass.
 Claude stops do not start Codex worker cleanup.
+
+Accepted limits for linked implicit homes
+
+- The stop cannot detect a separate mount of `.claude.json` in the process.
+- The stop skips a session if its alternate `.claude.json` names a different login from the linked directory.
+  Restart refuses that layout, and no tool creates it.
+
+Accepted limits for Mac stops
+
+- A Node process with the matching account home can pass the check if its script symlink now resolves to Claude.
+- A move can claim a member during the SSH EOF delay or between the EOF check and the signal.
+- The Mac stop misses workers that use an assignment-only `CLAUDE_BIN` outside known install locations.
+  The natedev stop and launch refusal still apply.
+- The Mac can stop an unrelated Node script at the Claude package path if it uses the account's config home.
+  Only our tools write to that path and home.
+- If the Mac clock moves backward after it saves a positive reading, the Mac discards it as future-dated.
+  natedev can stop workers based on the older zero.
+  Both clocks use NTP.
 
 ## Claude login reminders
 

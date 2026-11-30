@@ -554,6 +554,7 @@ store._write_all = arm_after_append
         admits = gate.BuildHoldWait.admits
         completed = False
         wait_started: list[float] = []
+        wait_frozen: list[float] = []
         failure = GateRefused("fixture interrupts the hold wait")
 
         def finish_before_hold(job: gate.RunningGateJob, status: int) -> gate.GateJobResult:
@@ -575,6 +576,7 @@ store._write_all = arm_after_append
             wait_started.append(hold.started)
             hold.waiting = True
             frozen = hold.started + 3.0
+            wait_frozen.append(frozen)
             _ = self.enterContext(mock.patch.object(time, "monotonic", return_value=frozen))
             raise failure
 
@@ -588,7 +590,10 @@ store._write_all = arm_after_append
                 _ = gate.run_suites(self.checkout, full=True)
         self.assertIs(caught.exception, failure)
         record = self.only_record()
-        self.assertEqual((record["aborted"], record["status"], record["hold_wait_s"]), (True, 1, 3.0))
+        # The gate records frozen - started. Near a power of two, that float is not exactly 3.0.
+        waited = wait_frozen[0] - wait_started[0]
+        self.assertAlmostEqual(waited, 3.0, delta=1e-9)
+        self.assertEqual((record["aborted"], record["status"], record["hold_wait_s"]), (True, 1, waited))
         self.assertEqual([suite["status"] for suite in record["suites"]], [0])
         self.assertGreaterEqual(record["wall_s"], 0)
         self.assertLessEqual(record["wall_s"], wait_started[0] - before)

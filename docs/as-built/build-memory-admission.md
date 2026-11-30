@@ -266,6 +266,9 @@ A whole-Mac scope overlaps every repository scope on the same target.
 Placement, status, and replay use the same assignment state.
 An eligible request can take over a kept Mac claim for cleanup while the abandoned start stays current.
 A normal step can take the place of a live speculative copy that can give way.
+An older Mac waiter's busy reading expires after its own `probe_timeout_s` plus `waiting_pass_seconds`.
+When both waiters want the same destination, an earlier or equal free reading from another key cannot grant the younger waiter during the hold.
+A strictly newer free reading for the same destination can advance the older waiter.
 
 A missing or stale `mac-linux` reading returns `EvidenceNeeded`.
 Placement waits before it considers any later candidate.
@@ -332,7 +335,10 @@ The Machine cell shows one bright Apple icon with a 🐧 badge.
 The Apple icon has a white fill and a black outline in light and dark modes.
 The cell shows the unconfirmed state next to the icon. A confirmed row shows the icon alone.
 The tooltip shows `Runs on` and `Named targets`.
-The tooltip wraps long fields and fits the visible viewport when it opens, its content changes, or the window changes size.
+The tooltip keeps label and title words intact. Long values wrap or clip in the value column.
+On a viewport 900 px or wider, a step tooltip with a Folder can grow to 36rem, so each label and the title use one line.
+A step tooltip with program memory charts is 36rem wide on such a viewport, and the charts fill that width.
+The tooltip fits the visible viewport when it opens, its content changes, or the window changes size.
 The tooltip clips content that exceeds the available height and lets clicks reach the rows beneath it.
 The memory column shows `on mac-linux`. The vCPU column shows `—`.
 The admission service reads the module counter from the current guest's placement request sidecar.
@@ -389,7 +395,8 @@ The sweep also reads old six-character shell suffixes until 2026-12-03.
 `ExplicitBuildParent` retains an explicit parent.
 `SystemTemporaryParent` uses the short system parent for socket and index folders.
 `UnitRunParent` reads the current root from `unit_runs.run_roots()`.
-The gate checks `/dev/shm` before allocation and uses an explicit parent without a disk fallback.
+The gate checks the checkout’s `test-runs` parent before admission.
+The native Mac gate uses `/private/tmp` until it has a fixed build folder.
 
 Shell callers use these forms:
 
@@ -440,7 +447,7 @@ Not in this repo; listed because the code here reads it.
 | CI slot pool | `/dev/steve-ci`, 14 slots, separate from the sessions' `/dev/steve` (31 slots). Runners: `CARGO_MAKEFLAGS=--jobserver-auth=fifo:/dev/steve-ci`, `BindPaths=-/dev/steve-ci`, `DeviceAllow` `char-rtc r` and `/dev/steve-ci rw`, ordered after `steve-ci.service`. No `CARGO_BUILD_JOBS`. |
 | Build and CI kill order | Build steps and sccache at 500: each step's `builds.slice` scope sets `oom_score_adj=500` before starting the step, and `sccache.service` has `OOMScoreAdjust=500`. Session processes at 200 (rust-analyzer, builds outside `invoke.sh`). CI jobs at 100: `PIPELINE_JOB_OOMSCOREADJ=100` in the runners' `extraEnvironment`. earlyoom kills build steps first, then sessions' processes, then CI, the largest first within each level; the processes `--avoid` names go last. |
 | Swap and earlyoom (`modules/linux/memory.nix`) | zram (zstd, 50%, priority 100), `vm.swappiness=100`. earlyoom decides on available RAM alone (SIGTERM at 5%, free-swap thresholds 100). Its score is roughly usage‰ of RAM plus swap, plus oom_score_adj, so the kill order comes from oom_score_adj. No `--prefer`; `--avoid` takes 300 from remote access, the desktop and the sessions themselves (`sshd`, `tailscaled`, kwin, plasmashell, `claude`, the tmux server and `herdr` among them). |
-| Timers | `buildlog sample` every 60 s, `buildlog disk` every 600 s, `buildlog hourly` every 3600 s, disk-floor every 2 min (`sweep.py --floor-only`). |
+| Timers | `buildlog sample` every 60 s, `buildlog disk` every 600 s, `buildlog hourly` every 3600 s. No disk-floor timer: nixos 03c7c81 removed it on 2026-11-21 (nate: no automatic deletion). |
 
 The two ceilings (44G + 18G) deliberately exceed physical RAM together; decisions rest on kills and stall, not their sum.
 
@@ -516,6 +523,9 @@ An absolute repository path does not supply a project name.
 Matching and history retain the original step name.
 The queue omits a live unowned scope when its run has no reservation and keeps no memory.
 A run with a memory hold shows through that hold.
+One run has one row. When a run's current step runs on another machine, the view leaves out the run's natedev scope row, and only the row on that machine shows.
+A live run that is really between steps and has no memory hold or step row shows as its own row, with its owner and the detail "between steps".
+The "unowned processes" group holds only processes with no live run.
 The services block and the block for processes from ended builds remain visible.
 The memory page keeps this memory in Other.
 `memory_admit.py` owns the readers, pure admission rules, projection, and finalizer.
@@ -594,10 +604,16 @@ A waiting step's hover puts each field on its own line: the wait time, the reaso
 `can run on` is one line that names the targets that can take the step now.
 A local step shows `natedev or Mac`, `natedev only`, or `natedev only (Mac state unknown)`.
 `MacRoutes.fit()` in `target_availability.py` gives the Mac answer, and `memory_feed.local_runs_on()` makes the line.
-AWS runs only the ~/.claude test gate. A cloud gate shows `AWS (natedev only when AWS cannot start the gate)`.
-A step with a Mac Linux guest candidate names its placement candidates in `can run on`, from `memory_feed.gate_placement_notes()`.
-A candidate with a `FixedExclusion` is not named, because placement never uses it.
-When the guest has only a `FixedExclusion`, the line uses the route fit above.
+Claude gate rows show the reason for each excluded machine in the existing Because field.
+The feed reads the gate's target selection and the queue's eligibility for each candidate.
+The feed keeps a busy candidate in the waiting row and shows its reason.
+The feed omits candidates with a `FixedExclusion` from the list of machines.
+A running gate shows its actual machine in the Machine column.
+A named module gate that uses a parent reservation reports `GateTargets` from the gate process.
+The parent row shows natedev while the reporting socket is open.
+The Because field shows `the gate uses its parent reservation` for Mac Linux and AWS.
+The queue restores the parent's targets and reasons when the socket closes.
+The queue groups a wait for one remote gate target with that target.
 When memory holds the first step in line, its hover adds a `First in line` table.
 The table starts at free RAM and subtracts each term that is not zero: the safety net, swap coming back, build reserved, and RAM held for other waiting steps.
 It ends with free and the need.
@@ -1263,7 +1279,8 @@ For raw cargo or `verify.sh` in a folder that has no owner record, add `-E CLAUD
 These callers always give an owner, also under systemd or with no session:
 - The gate and the nightly gate: `default_owner(<unit>)` around the suites.
 - `gate.py --tests-only` and `gate.py --affected` use `default_owner(copies.source_owner(repo))`.
-  Run `gate.py --affected` through `copies.py run` from the unit worktree root.
+  In a Claude session, start the affected gate with `detached_runs.py start` from the unit worktree root.
+  See [Targeted tests](merge-gate-and-test-speed.md#targeted-tests).
   `run_tests_only` reads `copies.source_owner` only when `request_owner("")` gives `OwnerNotGiven`:
   the caller set no owner variable and its process family names no owner, so a run from a terminal keeps `terminal`.
 - `cloud_gate.service_command`: `owner_environment()` passes the owner variables to the systemd unit.
@@ -1365,7 +1382,10 @@ It uses `pthread_sigmask` and installs no handler.
 
 ### Tests outside the queue
 
-The Builds page lists live commands above the direct test CPU limit.
+The Builds page lists live command trees above the direct test CPU limit if they contain a test runner.
+The test runners include Python unittest, pytest, `test_*.py`, `gate.py`, `verify.sh test`, `cargo test`, `cargo nextest run`, and `node --test`.
+The table includes tests that run through `cargo-tile-real`.
+The table excludes `gate.py --promote-only`.
 It scans agent and detached scopes and excludes session launchers, agents, bare shells, and queued work.
 It also excludes commands with waiting or admitted descendants in a separate scope.
 The table shows Command, Owner, Pid, Age, Current CPU, and CPU total.
@@ -2016,10 +2036,16 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   The diagnostic plan requires end evidence from ended workers, an expired scratch task, or a stopped Verify run.
   Review the hourly run's `removal_guard.py` list before manual removal.
   `removal_guard.py remove --list <list.jsonl> --sha256 <hash>` removes only approved build rows.
-  The Mac's hourly `tmp-sweep` job runs `tmp_sweep.py`.
-`modules/darwin/tmp-sweep.nix` in nixos defines this job.
-The separate disk-floor job runs every 120 seconds.
- Each root is a real path, because the Mac's /tmp is a link to /private/tmp and lsof prints real paths. They are `/tmp/claude`, `/tmp/claude/delegate`, `/tmp/claude/unit`, each legacy `-`-prefixed project folder in every `/tmp/claude-<uid>` this user owns, the scratch roots `build_folders.conf` `roots.scratch` and the former `/tmp/claude/scratch` (one entry per direct child; a change review row's folder stays until its verdict), and the temp folders: /tmp, `$TMPDIR` and the Mac's `CS_DARWIN_USER_TEMP_DIR`. In a temp folder only a tempfile folder and a `lint/invoke.sh` log file (`INVOKE_TEMP_NAME`: `lint_invoke.*.log`, `buildlog.*.log`, `.peak` and `.peak.cgroup`; a killed run leaves them, and natedev /tmp held 1,308 and 1,438 on 2026-10-27) are judged. A tempfile folder (`TEMPFILE_NAME`) is `.tmp` and 6 letters or digits (Rust's tempfile crate), `tmp.` and 8 to 10 letters or digits (mktemp), or `tmp` and 8 lower-case letters, digits or `_` (Python's tempfile), the names test runs leave behind (natedev /tmp held 2,662 Rust ones on 2026-10-26 and the Mac's temp folder 273; the first folder audit that day found 3,917 mktemp and Python ones). In /tmp alone (the wide root; `$TMPDIR` and the Mac's temp folder hold app state, and macOS clears its own) every other empty folder this user owns is judged too, whatever its name, and uses `lint.conf` `folder_remove_after_seconds` with the same process-use check. A folder that holds only folders, however deep, counts as empty (`holds_no_file`; a tree of more than 1,000 folders does not), and its idle time is the newest mtime in the tree (2026-10-27: 155 nix-shell folders of empty `hana-runtime` folders stayed). A `direct/verify.sh` run folder (`VERIFY_TEMP_NAME`: `verify-hold.<pid>.XXXXXX`, with the run's `verify-copy.<pid>.XXXXXX` folders inside it) is judged in every temp folder. Its EXIT trap removes it, but a killed run leaves it (natedev /tmp held 47 hold and 6 copy folders on 2026-10-27). The sweep checks `/proc/<pid>/cmdline` or uses `ps` on the Mac to identify `verify.sh`. The folder stays while the named PID runs `verify.sh` and its process start time is at or before the folder's mtime. Otherwise, the sweep lists it for vetted manual removal at the next run if the other checks pass. An old name with no pid takes the 4-hour rule. A folder there that holds something can hold work, so the folder audit judges it, with a git check first (2026-10-27; until then the sweep took any idle folder, and on 2026-10-26 1,103 month-old ones went by hand, an rm the user had to approve). A folder a system tool owns stays (`SYSTEM_TEMP_NAMES`: `claude`, `.X11-unix` and the other X folders; `SYSTEM_TEMP_PREFIXES`: `systemd-private-`, `tmux-`, `nix-`, `ssh-`, `claude-`, `com.apple.`, `powerlog`), except an empty `nix-` one (`EMPTY_PREFIXES`: nix-shell and nix develop leave theirs, 1,321 in natedev /tmp on 2026-10-27), as do another root and a folder that holds one. The sweep does not judge or log other entries in a temp folder. An entry is one top-level file, folder or link under a root. If an entry is idle for 4 hours (`IDLE_SECONDS`) and passes the other checks, the sweep lists it for vetted manual removal. The sweep checks for a working directory, an open file, or a mapped file in the entry. It scans `/proc` once per run. Where `/proc` is absent, it runs `lsof -n -P -w -F pfn` once. A change is the newer of mtime and ctime, over everything inside the entry, except a folder's ctime in a temp folder or a session or run temp root (systemd-tmpfiles-clean moves it daily). The entry's own times count only for a file, a link or an empty folder. The roots stay. A staff row's `OpenRun` pointer keeps its run folder under `unit/` or `delegate/`. A staff worker also keeps the run when its pane state does not prove that it ended. A worktree in `progress_history_state.json` keeps the run when it belongs to a live or paused session. The shutdown mover records paused sessions. These runs and their temp entries stay when the director process stops. A running director recorded in `director` or the opening `run_started` history event also keeps the run. A kept run also keeps any folder that contains a `detached_runs/*.json` record's `cwd`, or is that working folder, only while that record has status `running`. Finished records do not keep worker folders. Only these records name worker folders; pending files are not read. An empty detached run file is not a record. Each current staff worker whose pane state does not prove it ended keeps its `/tmp/claude/session/<session_id>` parent; old entries inside that parent still take the 4-hour rule. An unreadable non-empty detached run record keeps scratch entries and top-level `/tmp/claude` entries and prints its path. It does not keep old temp entries in session roots. The timed sweep and hand cleanup check idle entries for Git worktrees down to three folder levels. The check does not follow links. Uncommitted changes, untracked files, a stash or commits absent from remote and local clone-source refs keep the entry. Git checks use `GIT_OPTIONAL_LOCKS=0`, a 10-second timeout per command, and never fetch. A failed check keeps the entry. The folder audit uses the same git check. The new reasons `a live worker uses it` and `it holds unsaved git work` include kept paths in the log. Unreadable staff, pane evidence, session, shutdown, or run ownership records keep the affected runs; a session folder named for a running session, though an entry of 1 GiB or more in its `scratchpad/` and `tasks/` is judged like any other (`SESSION_ENTRY_MIN_BYTES`; showrunner, 2026-10-25: a live session keeps small files there that it only reads, and a read does not move mtime); each of these when a session record cannot be read; an entry that cannot be read; and everything when neither `/proc` nor lsof can show which processes use the entries. The sweep does not follow links. `disk-floor.nix` excludes `/tmp/claude` and `/tmp/claude-*` from systemd-tmpfiles' age cleanup with `x` rules. Its `q /tmp 10d` rule deletes each file in /tmp older than 10 days, and then each empty folder. On 2026-10-26 that rule had removed an idle unit's run folder and its run marker, one file at a time. The timed sweep prints one line per entry for review and a summary to the disk-floor journal. History: it replaced `remove_session_scratch` (2026-10-21: ended sessions only, 24 h idle) on 2026-10-25. That day /tmp/claude held 122 GiB and /tmp/claude-1000 held 86 GiB, and a one-time cleanup had deleted both `active/` folders. The first dry run used the 1 GiB limit and found 1,891 candidates (20.4 GiB) in about 4 s. The rest stayed because processes used the entries (a 70 GiB target) or because running sessions and unit runs held them.
+  On 2026-11-21, nixos 03c7c81 removed the Mac's scheduled `tmp-sweep` job.
+  The same change removed the disk-floor jobs on both machines.
+  The sweep uses real paths because the Mac links `/tmp` to `/private/tmp`.
+  It checks `/tmp/claude`, `/tmp/claude/delegate`, and `/tmp/claude/unit`.
+  It checks legacy `-`-prefixed project folders in each `/tmp/claude-<uid>` folder the user owns.
+  This leaves Claude Code's `bash-edit-diff/` folder in place.
+  It checks the direct children of `roots.scratch` from `build_folders.conf` and the former `/tmp/claude/scratch` root.
+  A change review keeps its folder until the verdict.
+  The temporary roots include `/tmp`, `$TMPDIR`, and the Mac's `CS_DARWIN_USER_TEMP_DIR`.
+  In a temp folder only a tempfile folder and a `lint/invoke.sh` log file (`INVOKE_TEMP_NAME`: `lint_invoke.*.log`, `buildlog.*.log`, `.peak` and `.peak.cgroup`; a killed run leaves them, and natedev /tmp held 1,308 and 1,438 on 2026-10-27) are judged. A tempfile folder (`TEMPFILE_NAME`) is `.tmp` and 6 letters or digits (Rust's tempfile crate), `tmp.` and 8 to 10 letters or digits (mktemp), or `tmp` and 8 lower-case letters, digits or `_` (Python's tempfile), the names test runs leave behind (natedev /tmp held 2,662 Rust ones on 2026-10-26 and the Mac's temp folder 273; the first folder audit that day found 3,917 mktemp and Python ones). In /tmp alone (the wide root; `$TMPDIR` and the Mac's temp folder hold app state, and macOS clears its own) every other empty folder this user owns is judged too, whatever its name, and uses `lint.conf` `folder_remove_after_seconds` with the same process-use check. A folder that holds only folders, however deep, counts as empty (`holds_no_file`; a tree of more than 1,000 folders does not), and its idle time is the newest mtime in the tree (2026-10-27: 155 nix-shell folders of empty `hana-runtime` folders stayed). A `direct/verify.sh` run folder (`VERIFY_TEMP_NAME`: `verify-hold.<pid>.XXXXXX`, with the run's `verify-copy.<pid>.XXXXXX` folders inside it) is judged in every temp folder. Its EXIT trap removes it, but a killed run leaves it (natedev /tmp held 47 hold and 6 copy folders on 2026-10-27). The sweep checks `/proc/<pid>/cmdline` or uses `ps` on the Mac to identify `verify.sh`. The folder stays while the named PID runs `verify.sh` and its process start time is at or before the folder's mtime. Otherwise, the sweep lists it for vetted manual removal at the next run if the other checks pass. An old name with no pid takes the 4-hour rule. A folder there that holds something can hold work, so the folder audit judges it, with a git check first (2026-10-27; until then the sweep took any idle folder, and on 2026-10-26 1,103 month-old ones went by hand, an rm the user had to approve). A folder a system tool owns stays (`SYSTEM_TEMP_NAMES`: `claude`, `.X11-unix` and the other X folders; `SYSTEM_TEMP_PREFIXES`: `systemd-private-`, `tmux-`, `nix-`, `ssh-`, `claude-`, `com.apple.`, `powerlog`), except an empty `nix-` one (`EMPTY_PREFIXES`: nix-shell and nix develop leave theirs, 1,321 in natedev /tmp on 2026-10-27), as do another root and a folder that holds one. The sweep does not judge or log other entries in a temp folder. An entry is one top-level file, folder or link under a root. If an entry is idle for 4 hours (`IDLE_SECONDS`) and passes the other checks, the sweep lists it for vetted manual removal. The sweep checks for a working directory, an open file, or a mapped file in the entry. It scans `/proc` once per run. Where `/proc` is absent, it runs `lsof -n -P -w -F pfn` once. A change is the newer of mtime and ctime, over everything inside the entry, except a folder's ctime in a temp folder or a session or run temp root (systemd-tmpfiles-clean moves it daily). The entry's own times count only for a file, a link or an empty folder. The roots stay. A staff row's `OpenRun` pointer keeps its run folder under `unit/` or `delegate/`. A staff worker also keeps the run when its pane state does not prove that it ended. A worktree in `progress_history_state.json` keeps the run when it belongs to a live or paused session. The shutdown mover records paused sessions. These runs and their temp entries stay when the director process stops. A running director recorded in `director` or the opening `run_started` history event also keeps the run. A kept run also keeps any folder that contains a `detached_runs/*.json` record's `cwd`, or is that working folder, only while that record has status `running`. Finished records do not keep worker folders. Only these records name worker folders; pending files are not read. An empty detached run file is not a record. Each current staff worker whose pane state does not prove it ended keeps its `/tmp/claude/session/<session_id>` parent; old entries inside that parent still take the 4-hour rule. An unreadable non-empty detached run record keeps scratch entries and top-level `/tmp/claude` entries and prints its path. It does not keep old temp entries in session roots. The sweep and manual cleanup check idle entries for Git worktrees down to three folder levels. The check does not follow links. Uncommitted changes, untracked files, a stash or commits absent from remote and local clone-source refs keep the entry. Git checks use `GIT_OPTIONAL_LOCKS=0`, a 10-second timeout per command, and never fetch. A failed check keeps the entry. The folder audit uses the same git check. The new reasons `a live worker uses it` and `it holds unsaved git work` include kept paths in the log. Unreadable staff, pane evidence, session, shutdown, or run ownership records keep the affected runs; a session folder named for a running session, though an entry of 1 GiB or more in its `scratchpad/` and `tasks/` is judged like any other (`SESSION_ENTRY_MIN_BYTES`; showrunner, 2026-10-25: a live session keeps small files there that it only reads, and a read does not move mtime); each of these when a session record cannot be read; an entry that cannot be read; and everything when neither `/proc` nor lsof can show which processes use the entries. The sweep does not follow links. `modules/linux/pushover-and-tmp.nix` in nixos excludes `/tmp/claude` and `/tmp/claude-*` from systemd-tmpfiles' age cleanup with `x` rules. Its `q /tmp 10d` rule deletes each file in /tmp older than 10 days, and then each empty folder. On 2026-10-26 that rule had removed an idle unit's run folder and its run marker, one file at a time. The sweep prints one line per entry and a summary. History: it replaced `remove_session_scratch` (2026-10-21: ended sessions only, 24 h idle) on 2026-10-25. That day /tmp/claude held 122 GiB and /tmp/claude-1000 held 86 GiB, and a one-time cleanup had deleted both `active/` folders. The first dry run used the 1 GiB limit and found 1,891 candidates (20.4 GiB) in about 4 s. The rest stayed because processes used the entries (a 70 GiB target) or because running sessions and unit runs held them.
 - **Use stamp.** `sweep_workspace()` sets the mtime of `.lint-sweep-used` (`USE_STAMP`) in every root `cargo_roots()` returns, before `lock_trees`, so a step that compiled nothing, or whose sweep was skipped because a build held a lock, still counts as use. A dry run and `--target-dir` (CI) write none; a write failure is ignored.
 - **Target last use.** `target_last_use(root, groups)` is the newest of the stamp's mtime and the target's build units' `last_used`.
 - **Order.** `shrink()` and `choose()` take a `RemovalOrder`, a sort key over `Group`; the smallest key goes first. The workspace budget sweep passes `unit_age` (most whole days unused, then oldest compile). For the floor's target order, see [Build output retained by the sweep](build-targets.md#build-output-retained-by-the-sweep). A scratch target a build holds is left like any held target. Orphaned files (`Scan.orphans`, one group per build tree) go first from any idle target, whatever the order.
@@ -2089,7 +2115,7 @@ Each folder holds `.scratch.json` with its task, maker staff id, and times.
 A Git worktree uses `git worktree remove` for removal.
 A failed removal prints a warning and does not fail the merge or the verdict.
 
-The scratch guard, a `PreToolUse` hook on `Bash` for Claude Code (`settings.json`) and Codex (`codex_hooks.py`), refuses a command that makes a new folder directly in /tmp, `$TMPDIR`, /tmp/claude, ~/rust or ~/rust/scratch (and judges a Write or NotebookEdit file path where its matcher names them): mkdir, mktemp -d, git clone, git worktree add, cp -r/-R/-a, rsync, cargo new/init, and tar extraction into a root. Allowed there: the legacy scratch roots (`/tmp/claude-<uid>`), `/tmp/claude/unit`, `/tmp/claude/delegate`, `/tmp/claude/session` and both scratch roots; ~/worktrees is no root, and a `make_a_worktree` command is never judged. A heredoc body, a quoted argument and a comment are data. A path the hook cannot follow (a variable other than HOME or TMPDIR, a command substitution, a command inside `bash -c` or ssh) is allowed, and the hourly tmp sweep lists eligible folders for vetted manual removal. A `TMPDIR` inside a session scratchpad, a session temp root or a run folder is no root.
+The scratch guard, a `PreToolUse` hook on `Bash` for Claude Code (`settings.json`) and Codex (`codex_hooks.py`), refuses a command that makes a new folder directly in /tmp, `$TMPDIR`, /tmp/claude, ~/rust or ~/rust/scratch (and judges a Write or NotebookEdit file path where its matcher names them): mkdir, mktemp -d, git clone, git worktree add, cp -r/-R/-a, rsync, cargo new/init, and tar extraction into a root. Allowed there: the legacy scratch roots (`/tmp/claude-<uid>`), `/tmp/claude/unit`, `/tmp/claude/delegate`, `/tmp/claude/session` and both scratch roots; ~/worktrees is no root, and a `make_a_worktree` command is never judged. A heredoc body, a quoted argument and a comment are data. A path the hook cannot follow (a variable other than HOME or TMPDIR, a command substitution, a command inside `bash -c` or ssh) is allowed, and the tmp sweep lists eligible folders for vetted manual removal. A `TMPDIR` inside a session scratchpad, a session temp root or a run folder is no root.
 Before its checks, the scratch guard uses the session-start path helper to restore only the input session id's missing temp folder with mode `0700`; an existing folder costs one `os.stat`, a missing or invalid id creates nothing, and a repair error allows the tool call to proceed to the checks.
 
 ### Claude session folders
@@ -2275,11 +2301,16 @@ It prints `verify.sh: example-test is removed: examples carry no tests (user, 20
 
 ### Stop a Builds run
 
-The Running table offers **Kill this run** for a verified natedev Cargo run with a detached run record.
+The Running table offers **Kill this run** for a verified natedev Cargo run or Verify call with a detached run record.
+For Verify, the running `verify.sh` process must lead the recorded command group.
+The server checks that the Verify leader and the step holder belong to the record's run slice.
+Kill uses that record to stop the whole Verify call, including later steps.
+The Verify reference stays the same when a new step starts in the same call.
+All running gate rows show **Kill is not available for this run yet**.
 The confirmation shows the row, process tree, progress, and recorded caller.
 The server identifies the caller from the reservation's session ID and the current staff record.
 
-1. The feed publishes an opaque reference for each eligible reservation.
+1. The feed publishes an opaque reference for each eligible Cargo reservation or Verify call.
 2. The console supplies a handle if the detached record has `completion_after_slice_cleanup` and the server verifies the stop route.
 3. The server checks the handle and reads the run record when the operator confirms.
 4. The server reports **Run already ended** if the record shows completion or is missing on that read.
@@ -2289,6 +2320,13 @@ The server identifies the caller from the reservation's session ID and the curre
 
 The detached helper stages the reason and the pass cancellation before TERM.
 A detached run with a saved slice uses `builds-detached-<id>.slice`.
+For a Builds stop, the helper freezes the slice and checks its members before TERM.
+It thaws the slice for cleanup, then freezes and checks it again before KILL.
+It sends each signal through the pidfds from that check.
+If a process joins after the KILL check and stays, the page reports its PID.
+The helper thaws the slice and refuses the stop if it finds a gate or a copy that needs cleanup.
+The helper refuses a Builds request if another stop owns the record.
+The supervisor and reaper use the same checks for recovery.
 The helper checks `cgroup.events` for `populated 0` to confirm that the slice is empty.
 The supervisor sets `completion_after_slice_cleanup` when it publishes its process identity.
 It writes the completion stamp after the run slice is empty.
@@ -2297,32 +2335,46 @@ The supervisor finishes the record after the slice is empty.
 If the supervisor exits before it finishes the record, the normal reaper owns the result.
 Kill recovery asks the reaper to check the selected record.
 The reaper checks the saved supervisor PID and start time and confirms pending hold stops.
+It confirms pending hold stops after the slice empties, including after a Builds refusal.
 It preserves the saved exit status and checks for a newer run of the same command.
 The page shows **Stopping** until the record confirms the stop.
 The server confirms the saved slice is empty before it sends the notice.
 If the detached record changes identity, the server saves **Stop unconfirmed**.
 The detached helper keeps the original run record until the server acknowledges its stop notice.
+After the server acknowledges a refusal, a fresh Builds request can check the populated slice again.
+If the route changes before the fresh request sends a signal, the earlier refusal keeps the request eligible for retry.
+The Running row shows **Last Kill refused** when it has a fresh offer.
 If the server saved **Stopped**, it resumes only pending delivery.
 The server retains a verified handle for two `page_refresh_seconds` intervals.
 If the live row disappears, the retained handle can report an already ended run.
 The Tests outside the queue table offers **Kill this run** for local commands with a verified starter and stop path.
+Rows with `gate.py` or `copies.py run` in their stop boundary show **Kill is not available for this run yet**.
+The server checks for gate ownership again when the operator confirms.
 The confirmation shows the command, PID, age, and starter.
 The server checks the handle against the current reading when the operator confirms.
 A command with a detached record uses the detached stop path and its slice check.
 For other commands, the server opens a pidfd and checks the PID and start time before it sends any signal.
-The server scans parent IDs to find descendants. It sends TERM to each process through its own pidfd.
+The server scans parent IDs to find descendants.
+It saves the boot ID, PID, and start time before it sends SIGSTOP to a running process.
+It leaves pre-existing stops paused if a check fails.
+It waits for the threads of each process to stop.
+It reads the command lines while the processes are stopped.
+It sends TERM through the checked pidfds.
+It sends SIGCONT only to the processes that received SIGSTOP from this action.
+If a check fails, it skips TERM or KILL.
 It keeps the identities of descendants that reparent during the stop.
-After the grace period, it sends KILL through the pidfds of processes that remain.
+After the grace period, it repeats the stop and the checks before it sends KILL.
 The server saves **Stopped** only when the last scan finds no live process in the observed tree.
 The scan can miss a child that starts and reparents between readings.
 If a process remains, the result names its PID.
-If the server restarts during the stop, it saves **Stop unconfirmed**.
+After a restart, the server checks the saved boot ID, PID, and start time before it sends SIGCONT.
+If a recovery pass fails to resume some processes, it keeps only those processes in the saved record.
+It saves **Stop unconfirmed** after it completes that cleanup.
 The page shows **Stopping** while the command is still present in the reading.
 The row leaves the table when the feed no longer lists the command.
 If the stop fails, the row shows **Not stopped** and the reason.
 The control returns if the server still verifies the command.
 The server sends the keyed notice and the operator's words to the starter after it confirms the stop.
-Verify still has no Kill action because it creates only step scopes.
 The server retries pending actions during its existing maintenance cycle.
 It retries an unclear delivery result with the saved key.
 A queued or kept message appears as **Message queued**.
@@ -2529,17 +2581,12 @@ The sweep checks protection again before each target deletion.
 It takes only the shortfall, in the existing least recently used order.
 The result line reports removed bytes, free bytes before and after, and skipped busy targets.
 `--dry-run` lists proposed takes and removes nothing. It does not run the general tmp sweep.
-The nix-darwin `nate.jobs.disk-floor` job runs this same command every 120 seconds on the Mac.
-`modules/darwin/default.nix` imports the new `modules/darwin/disk-floor.nix` module.
-The job uses mirror leases, short claim reads, and the shared floor lock.
+No job runs this command on a schedule. nixos 03c7c81 removed the nix-darwin `nate.jobs.disk-floor` job on 2026-11-21.
+The command uses mirror leases, short claim reads, and the shared floor lock.
 It trims only the shortfall below `sweep_floor_gib`, without an offload request.
 `ensure_mac_disk_floor()` keeps its 100 GiB on-demand trigger.
 
-Nixos commit `efdf8bf` adds `/usr/sbin` after `/usr/bin:/bin` in the launchd job PATH.
-The loaded folder-audit job includes that PATH at the 2026-11-08 inspection.
-This PATH lets the floor, scratch and folder-audit jobs find the system `lsof`.
-The floor job writes both output streams to `~/Library/Logs/nate-jobs/disk-floor.log`.
-Nix-darwin activation deploys the job definition and its PATH.
+nixos 03c7c81 also removed the Mac folder-audit job and the launchd PATH of the removed jobs.
 The Mac floor finalizer uses the shared crossing path above and saves its receipts on the Mac.
 Its session message goes to natedev; its phone title and body name `Mac`.
 When a crossing delivery is pending, the Mac measures each root's direct folder children and each cargo target the floor pass found.

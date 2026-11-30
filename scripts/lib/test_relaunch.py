@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 # Hang guards allow for load 136 on natedev (2026-10-29).
 
-from scripts.lib.process_group import send_process_group
+from scripts.lib.process_group import send_process_group, stop_process_group
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.lib import relaunch
 from scripts.lib.state_home_test_support import isolate_state_home
@@ -113,25 +113,25 @@ class RelaunchTests(ShutdownTestCase):
         (self.state / "relaunch").mkdir(parents=True)
 
     def start(self, child: str) -> subprocess.Popen[str]:
+        def restore_sigint() -> None:
+            _ = signal.signal(signal.SIGINT, signal.SIG_DFL)
+
         process = subprocess.Popen(
             [sys.executable, str(SUPERVISOR), "run", "--", sys.executable, "-c", child],
             cwd=self.root, env={"PATH": os.defpath, "HOME": str(self.root),
                 "SHUTDOWN_STATE_DIR": str(self.state), "REMOVE_ON_RELAUNCH": "old"},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True, restore_signals=False,
+            text=True, start_new_session=True, restore_signals=False, preexec_fn=restore_sigint,
         )
         self.addCleanup(self.reap, process)
         return process
 
     def reap(self, process: subprocess.Popen[str]) -> None:
-        try:
-            send_process_group(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        stop_process_group(process)
 
-    def wait_for_file(self, path: Path, process: subprocess.Popen[str]) -> None:
-        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+    def wait_for_file(self, path: Path, process: subprocess.Popen[str], *, deadline: float | None = None) -> None:
+        if deadline is None:
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
         while not path.exists():
             self.assertIsNone(process.poll(), "supervisor exited before its child became ready")
             if time.monotonic() >= deadline:
@@ -172,8 +172,9 @@ class RelaunchTests(ShutdownTestCase):
             "note": "restarting fixture on its target account"}), encoding="utf-8")
         return request
 
-    def assert_relaunched(self, process: subprocess.Popen[str], request: Path) -> None:
-        stdout, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+    def assert_relaunched(self, process: subprocess.Popen[str], request: Path, *, deadline: float | None = None) -> None:
+        timeout = TEST_HANG_GUARD_SECS if deadline is None else max(0, deadline - time.monotonic())
+        stdout, stderr = process.communicate(timeout=timeout)
         self.assertEqual(process.returncode, 11, stderr)
         observed = cast(RelaunchObservation, json.loads((self.root / "observation.json").read_text()))
         self.assertEqual(observed["parent"], process.pid)
@@ -555,12 +556,14 @@ class RelaunchTests(ShutdownTestCase):
             "except KeyboardInterrupt:\n"
             " Path('interrupted').write_text(str(signal.SIGINT)); raise SystemExit(17)\n"
         )
+        # Leave time for cleanup before the 60-second watchdog stops the test.
+        deadline = time.monotonic() + 30
         process = self.start(child)
-        self.wait_for_file(self.root / "ready", process)
+        self.wait_for_file(self.root / "ready", process, deadline=deadline)
         self.assertEqual(int((self.root / "ready").read_text()), process.pid)
         request = self.request(process.pid)
         send_process_group(process.pid, signal.SIGINT)
-        self.assert_relaunched(process, request)
+        self.assert_relaunched(process, request, deadline=deadline)
         self.assertEqual((self.root / "interrupted").read_text(), str(signal.SIGINT))
 
     def test_resume_message_keeps_busy_and_idle_claude_children(self) -> None:

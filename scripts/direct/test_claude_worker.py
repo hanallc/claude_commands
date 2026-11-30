@@ -381,8 +381,9 @@ class NativeClaudeWorkerTests(StaffTestCase):
                         with gate.accept()[0] as delivery:
                             delivery.settimeout(TEST_HANG_GUARD_SECS)
                             launcher_pid = int(delivery.recv(32))
+                            self.assertEqual(launcher_pid, launcher.pid)
                             if cancel:
-                                os.kill(launcher_pid, signal.SIGTERM)
+                                launcher.send_signal(signal.SIGTERM)
                                 with suppress(BrokenPipeError, ConnectionResetError):
                                     delivery.sendall(b"1")
                             else:

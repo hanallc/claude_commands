@@ -1121,7 +1121,8 @@ class ConfigFormTests(unittest.TestCase):
                 "aliases=build-mac\nbuild-mac.hosts=Mac-Host\n", encoding="utf-8",
             )
             _ = (root / "config/build_targets.conf").write_text(
-                "targets=cloud-x, cloud-y\npinned_targets=cloud-z\n", encoding="utf-8",
+                "targets=cloud-x, cloud-y\npinned_targets=cloud-z\n"
+                + "# whole: 1..2147483647\nstall_timeout_seconds=120\n", encoding="utf-8",
             )
             path = Path("config/example.conf")
             _ = (root / path).write_text(

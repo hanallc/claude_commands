@@ -357,17 +357,16 @@ class AddShowrunnerFixture(unittest.TestCase):
     def doc(self, production_name: str) -> Path:
         main = self.root / f"{production_name}-checkout"
         legacy = production_name == "top"
-        path = (self.root / f"{production_name}-production.md" if legacy else
-                main / f"{production_name}-production{LIVE_DOCUMENT_SUFFIX}")
+        suffix = ".md" if legacy else LIVE_DOCUMENT_SUFFIX
+        path = main / f"{production_name}-production{suffix}"
         if not path.exists():
             main.mkdir(exist_ok=True)
-            checkout = main
+            _ = subprocess.run(["git", "-C", str(main), "init", "-qb", "main"], check=True, capture_output=True)
             log = f"docs/plans/{production_name}-log.md"
             fields: list[str] = []
             if not legacy:
                 checkout = self.root / f"{production_name}-integration"
                 for command in (
-                    ("init", "-qb", "main"),
                     ("commit", "--allow-empty", "-qm", "Create fixture repository"),
                     ("worktree", "add", "-qb", production_name, str(checkout), "main"),
                 ):
@@ -379,7 +378,7 @@ class AddShowrunnerFixture(unittest.TestCase):
                 fields = [f"- **Repository:** `{main}`", f"- **{MERGE_CHECKOUT_FIELD}:** `{main}`"]
             _ = path.write_text("\n".join([
                 f"# {production_name}", "", f"- **Merge branch:** `{production_name}`",
-                f"- **Showrunner checkout:** `{checkout}`", *fields,
+                *fields,
                 f"- **Log:** `{log}`", "- **User zone:** America/Los_Angeles",
                 "- **Updates:** every 15 minutes", ""]),
                 encoding="utf-8")

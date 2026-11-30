@@ -48,12 +48,14 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.message import sessions
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
 class NativeClaudeShowrunnerTests(StaffTestCase):
     def test_resume_uses_the_row_name_after_rename_and_conversation_change(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.production("demo")
         _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `demo-log.md`\n")
+                                + "- **Log:** `demo-log.md`\n")
         owner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
         current = staff.native_id(fixture_runtime_id("renamed-showrunner-current"))
         _ = staff.update_current_session(owner.current_session, current)
@@ -70,10 +72,11 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         self.assertNotIn("STAFF_ID", cast(dict[str, str], launch.call_args.args[4]))
 
     def test_fresh_showrunner_uses_the_observed_claude_id_before_its_opening_prompt(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"
         _ = document.write_text("# New production\n")
         _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `demo-log.md`\n")
+                                + "- **Log:** `demo-log.md`\n")
         child = read_new_production(document, "demo")
         self.assertIsNone(staff.initial_snapshot().by_path("demo"))
         identity = fixture_runtime_id("fresh-Claude-showrunner")
@@ -135,6 +138,8 @@ class AddShowrunnerTests(AddShowrunnerFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        self.env["CONF_DIR"] = os.environ["CONF_DIR"]
+        _ = write_config_fixture(Path(self.env["CONF_DIR"]) / "accounts.conf", "claude_credit_accounts=all\n")
         self.env["XDG_CONFIG_HOME"] = str(self.root / "config")
         registry = models_registry.registry_path(self.env)
         registry.parent.mkdir(parents=True, exist_ok=True)

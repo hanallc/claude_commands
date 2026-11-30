@@ -114,12 +114,8 @@ def _environment(turn: ClaudeTurn) -> Generator[dict[str, str]]:
 
 
 def _binary(environment: Mapping[str, str]) -> str:
-    override = environment.get("CLAUDE_BIN", "")
-    if not override:
-        path = os.pathsep.join((str(Path.home() / ".local/bin"), environment.get("PATH", os.defpath)))
-        environment = {**environment, "PATH": path}
     try:
-        return agent_program.resolve_program("claude", environment=environment, override=override)
+        return agent_program.resolve_claude_worker_program(environment)
     except PermissionError as error:
         print(f"claude_worker: {error}", file=sys.stderr)
         raise _LaunchFailed(127) from error

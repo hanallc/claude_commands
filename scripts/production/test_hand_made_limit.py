@@ -259,11 +259,22 @@ class LimitTests(unittest.TestCase):
         self.assertFalse(mac_linux.bindable(Path("/run/current-system/sw/bin/sh"), home, read=False))
 
     def test_an_entry_of_a_system_folder_that_root_does_not_own_is_hidden(self) -> None:
-        entry = next(mac_linux.unowned(Path("/etc")), None)
-        if entry is None:
-            self.skipTest("each entry of /etc is owned by root")
-        status, output, _ = self.limited(["sh", "-c", f"ls -A {entry}; cat {entry} 2>/dev/null; echo end"])
-        self.assertEqual((status, output), (0, "end\n"))
+        system = self.root / "system"
+        entry = system / "unowned"
+        entry.mkdir(parents=True)
+        (entry / "visible").touch()
+        command = ["ls", "-A", str(entry)]
+        with (mock.patch.object(mac_linux, "SYSTEM_FOLDERS", (*mac_linux.SYSTEM_FOLDERS, system)),
+              mock.patch.object(mac_linux, "OWNED_FOLDERS", (system,)),
+              mock.patch.object(mac_linux, "unowned", return_value=iter((entry,)))):
+            status, output, started = self.limited(command)
+        self.assertTrue(started)
+        self.assertEqual((status, output), (0, ""))
+        with (mock.patch.object(mac_linux, "SYSTEM_FOLDERS", (*mac_linux.SYSTEM_FOLDERS, system)),
+              mock.patch.object(mac_linux, "OWNED_FOLDERS", ())):
+            status, output, started = self.limited(command)
+        self.assertTrue(started)
+        self.assertEqual((status, output), (0, "visible\n"))
 
     def test_the_root_of_the_limit_is_not_writable(self) -> None:
         home = os.environ["HOME"]

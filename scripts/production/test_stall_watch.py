@@ -14,11 +14,9 @@ import json
 import os
 import select
 import shutil
-import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 from time import monotonic as wall_monotonic
 import unittest
@@ -36,7 +34,7 @@ from scripts.build_hold.build_hold_test_support import write_holder
 from scripts.buildlog.test_holds import write_mac_block
 from scripts.lib import unit_runs
 from scripts.lib.test_models_registry import write_registry
-from scripts.lib.process_group import send_process_group
+from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -224,7 +222,7 @@ class StallWatchTests(unittest.TestCase):
     @classmethod
     @override
     def setUpClass(cls) -> None:
-        cls.listener_root = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="sw-peers-", dir="/tmp")))
+        cls.listener_root = Path(cls.enterClassContext(short_socket_directory("sw-peers-")))
         cls.listeners = []
         cls.addClassCleanup(cls.close_listeners)
 
@@ -263,7 +261,7 @@ class StallWatchTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sw-", dir="/tmp")))
+        self.root = Path(self.enterContext(short_socket_directory("sw-")))
         _ = cast(object, self.enterContext(mock.patch.multiple(
             unit_runs, RUN_ROOT=self.root / "held", FORMER_RUN_ROOT=self.root / "former-held")))
         configuration = {
@@ -2238,8 +2236,15 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(self.tick(START + 3600).returncode, 0)
         self.assertEqual(self.sent(), [])
 
-    def test_missing_watch_override_uses_the_packaged_status_patterns(self) -> None:
-        self.environment["STALL_WATCH_CONFIG"] = str(self.root / "missing-watch.conf")
+    def test_missing_watch_status_patterns_recover_from_committed_config(self) -> None:
+        git_environment = fixture_git_environment(self.root)
+        _ = subprocess.run(["git", "-C", str(self.root), "init", "-q"], env=git_environment, check=True,
+                           capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = commit_repository(self.root, "Save the watch configuration", "stall_watch.conf", env=git_environment)
+        configuration = self.root / "stall_watch.conf"
+        missing = ("paused_status_pattern=", "external_wait_pattern=", "external_owner_pattern=")
+        _ = configuration.write_text("".join(
+            line for line in configuration.read_text().splitlines(keepends=True) if not line.startswith(missing)))
         status = "holding: paused until the showrunner says resume"
         with mock.patch.dict(os.environ, self.environment):
             self.assertTrue(stall_watch.status_defers_bump(status, (), ()))
@@ -3218,8 +3223,10 @@ runpy.run_path(str(script), run_name='__main__')
     def test_sender_timeout_kills_a_grandchild_holding_the_output_pipe(self) -> None:
         script = self.root / "relay.py"
         pid_file = self.root / "grandchild.pid"
+        lifeline = self.root / "grandchild-lifeline"
+        os.mkfifo(lifeline)
         _ = script.write_text("import subprocess, sys\n"
-            + "child = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'])\n"
+            + "child = subprocess.Popen([sys.executable, '-c', 'import sys; open(sys.argv[1], \"rb\").read()', sys.argv[2]])\n"
             + "open(sys.argv[1], 'w').write(str(child.pid))\n"
             + "child.wait()\n")
         state = self.root / "retiring.prompt.json"
@@ -3234,16 +3241,19 @@ runpy.run_path(str(script), run_name='__main__')
             child = original(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True, start_new_session=bool(keywords["start_new_session"]))
             processes.append(child)
+            self.addCleanup(child.wait, timeout=TEST_HANG_GUARD_SECS)
             return child
 
         began = time.monotonic()
         deadline = began + 1.5
-        try:
+        with ExitStack() as cleanup:
+            _ = cleanup.enter_context(lifeline.open("r+b", buffering=0))
+            _ = cleanup.callback(lifeline.unlink)
             with (mock.patch.dict(os.environ, self.environment), redirect_stderr(errors),
                   mock.patch.object(subprocess, "Popen", side_effect=start),
                   mock.patch.object(stall_watch, "retry_cases")):
                 stall_watch.send_all([stall_watch.Delivery(state, "retire",
-                    [sys.executable, str(script), str(pid_file)])], START, deadline=deadline)
+                    [sys.executable, str(script), str(pid_file), str(lifeline)])], START, deadline=deadline)
             self.assertLessEqual(time.monotonic(), deadline)
             self.assertEqual(errors.getvalue(), "stall-watch: retire: send timeout\n")
             self.assertEqual(state.read_text(), "saved retire state\n")
@@ -3263,18 +3273,6 @@ runpy.run_path(str(script), run_name='__main__')
                 capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
             self.assertTrue(not status.stdout.strip() or status.stdout.strip().startswith("Z"), status.stdout)
             self.assertIsNotNone(processes[0].returncode)
-        finally:
-            for child in processes:
-                try:
-                    send_process_group(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
-            if pid_file.exists():
-                try:
-                    os.kill(int(pid_file.read_text()), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
 
     def test_invalid_sender_limits_recover_and_deliver_pending_work(self) -> None:
         git_environment = fixture_git_environment(self.root)

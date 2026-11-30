@@ -26,12 +26,13 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import Enum
+from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast
 
@@ -2061,53 +2062,115 @@ def _exhausted_codex_accounts(state: State, readings: CodexAlertPassReadings,
     return due
 
 
-def _claude_at_weekly_zero(usage: usage_store.StoredUsage, now: datetime, stale_after: timedelta) -> bool:
-    reading = refusals.usage_reading_with_age("claude", usage, now, stale_after)
-    return (isinstance(reading, refusals.FreshReading) and reading.weekly.left == 0
-            and isinstance(reading.weekly.reset, refusals.KnownReset)
-            and reading.weekly.reset.at - run_out.WEEK <= reading.weekly.at <= now < reading.weekly.reset.at)
+def _freshest_claude_weekly(local: usage_store.StoredUsage, mac: usage_store.StoredUsage,
+                           now: datetime, stale_after: timedelta) -> refusals.FreshReading | refusals.NoReading:
+    readings = (refusals.usage_reading_with_age("claude", usage, now, stale_after) for usage in (local, mac))
+    # Prefer a reading above zero when the observation times are equal.
+    return max((reading for reading in readings if isinstance(reading, refusals.FreshReading)),
+               default=refusals.NoReading(), key=lambda reading: (reading.weekly.at, reading.weekly.left != 0))
 
 
-def _stop_exhausted_claude_accounts(notes: list[AgentNote], selection: ClaudeAccountsInUse,
-                                    clock: Callable[[], datetime]) -> list[str]:
-    if not role_map.is_role_map_host():
+class ClaudeStopReadingChanged(Enum):
+    CHANGED = "the stop no longer has the weekly reading that authorized it"
+
+
+@dataclass(frozen=True)
+class ExhaustedClaudeAccount:
+    login: str
+    label: str
+    source: refusals.FreshReading
+    mac_usage: usage_store.StoredUsage
+    stale_after: timedelta
+
+    def current_reset(self, now: datetime) -> (
+        refusals.KnownReset | refusals.NoClaudeWeeklyCreditBlock | ClaudeStopReadingChanged
+    ):
+        credits = agent_accounts.claude_credits_setting(self.label)
+        if not isinstance(credits, agent_accounts.CreditsOff):
+            return refusals.NoClaudeWeeklyCreditBlock()
+        newest = _freshest_claude_weekly(usage_store.load().get(self.login, {}), self.mac_usage, now, self.stale_after)
+        if not isinstance(newest, refusals.FreshReading) or newest.weekly != self.source.weekly:
+            return ClaudeStopReadingChanged.CHANGED
+        return refusals.claude_weekly_credit_block(credits, newest, now)
+
+
+@dataclass(frozen=True)
+class ClaudeStopTarget:
+    config: agent_accounts.ClaudeConfigHome
+    identity: agent_accounts.NumberedAccount
+    evidence: ExhaustedClaudeAccount
+
+    def stop_is_due(self, now: datetime) -> bool:
+        from scripts.accounts import accounts
+
+        return (accounts.account_identity(self.config) == self.identity
+                and isinstance(self.evidence.current_reset(now), refusals.KnownReset))
+
+
+class PreparedClaudeMoveRunner(Protocol):
+    def __call__(self, now: datetime, *, moved_groups: frozenset[role_map.ClaudeGroup],
+                 source_readings: Mapping[str, refusals.FreshReading]) -> list[str]: ...
+
+
+def enforce_claude_credit_use(notes: Sequence[AgentNote], selection: ClaudeAccountsInUse, *,
+                              clock: Callable[[], datetime] = _utc_now) -> list[str]:
+    """Stop verified Claude processes under natedev's group selection claims."""
+    if sys.platform == "darwin" or not role_map.is_role_map_host():
         return []
-    off: dict[str, str] = {}
+    off: dict[str, tuple[str, agent_accounts.CreditsOff]] = {}
     for note in notes:
         label = note_file.parse_account_label(note.label)
         if (isinstance(label, note_file.NumberedAccountLabel) and label.tool == "claude"
-                and isinstance(agent_accounts.claude_credits_setting(label.label), agent_accounts.CreditsOff)
+                and isinstance(credits := agent_accounts.claude_credits_setting(label.label), agent_accounts.CreditsOff)
                 and (login := note.get("login"))):
-            off[login.casefold()] = label.label
+            off[login.casefold()] = (label.label, credits)
     if not off:
         return []
+    from scripts.accounts import accounts
+
     stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
+    mac_available = accounts.is_mac_claude_stop_authority()
+    mac_usage: dict[str, usage_store.StoredUsage] = {}
+    log: list[str] = []
+    if mac_available:
+        try:
+            mac_usage = accounts.read_mac_claude_weekly(off)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            mac_available = False
+            log.append("quota-alert: Mac Claude usage unavailable; Mac stops deferred until the next pass.")
     usage = usage_store.load()
     now = clock()
-    exhausted = {login: label for login, label in off.items()
-                 if _claude_at_weekly_zero(usage.get(login, {}), now, stale_after)}
+    exhausted: dict[str, ExhaustedClaudeAccount] = {}
+    for login, (label, credits) in off.items():
+        peer = mac_usage.get(login, {})
+        reading = _freshest_claude_weekly(usage.get(login, {}), peer, now, stale_after)
+        if (isinstance(reading, refusals.FreshReading)
+                and isinstance(refusals.claude_weekly_credit_block(credits, reading, now), refusals.KnownReset)):
+            exhausted[login] = ExhaustedClaudeAccount(login, label, reading, peer, stale_after)
     if not exhausted:
-        return []
+        return log
 
-    from scripts.accounts import accounts, refusal_watch
-
-    identities = {identity.home: identity for identity in
+    identities = {agent_accounts.claude_home_for_directory(identity.home): identity for identity in
                   (selection.home_directory_account, *(account.identity for account in selection.named_accounts))
                   if isinstance(identity, agent_accounts.NumberedAccount)}
-    for directory in selection.live_directories:
-        if directory not in identities and isinstance(identity := accounts.account_identity(directory),
-                                                       agent_accounts.NumberedAccount):
-            identities[directory] = identity
-    targets = [identity for identity in identities.values() if exhausted.get(identity.login.casefold()) == identity.label]
-    if not targets:
-        return []
-
+    explicit = (agent_accounts.ClaudeConfigHome(directory, agent_accounts.ClaudeConfigLayout.EXPLICIT)
+                for directory in dict.fromkeys((accounts.main_config_dir(), *selection.live_directories)))
+    implicit = codex_hard_stop.linked_implicit_claude_homes(
+        accounts.account_dir(evidence.label) for evidence in exhausted.values())
+    for config in (*explicit, *implicit):
+        if config not in identities and isinstance(identity := accounts.account_identity(config),
+                                                   agent_accounts.NumberedAccount):
+            identities[config] = identity
+    targets = [ClaudeStopTarget(config, identity, evidence) for config, identity in identities.items()
+               if (evidence := exhausted.get(identity.login.casefold())) is not None and evidence.label == identity.label]
+    labels = frozenset(evidence.label for evidence in exhausted.values())
     groups = accounts.group_accounts(fresh=True)
-    labels = {identity.label for identity in targets}
     due = frozenset(group for group in accounts.CLAUDE_GROUPS
                     if isinstance(label := accounts.group_label(groups, group), str) and label in labels)
-    log = (refusal_watch.run_auto_moves(now, moved_groups=frozenset(accounts.CLAUDE_GROUPS) - due)
-           if due else [])
+    if due:
+        run_moves = cast(PreparedClaudeMoveRunner, import_module("scripts.accounts.refusal_watch").run_auto_moves)
+        log.extend(run_moves(now, moved_groups=frozenset(accounts.CLAUDE_GROUPS) - due,
+            source_readings={evidence.label: evidence.source for evidence in exhausted.values()}))
     with ExitStack() as claims:
         busy_groups: set[role_map.ClaudeGroup] = set()
         for group in accounts.CLAUDE_GROUPS:
@@ -2115,66 +2178,77 @@ def _stop_exhausted_claude_accounts(notes: list[AgentNote], selection: ClaudeAcc
                 _ = claims.enter_context(accounts.claim_group_selection(group))
             except accounts.GroupMoveBusy:
                 busy_groups.add(group)
-        protection = _claude_move_protection(busy_groups)
-        with state_file(stop_on_mode_entry=False) as state:
-            for identity in targets:
-                if _claude_stop_is_due(identity, clock(), stale_after):
-                    _stop_claude_account(state, identity, clock, protection.protects)
+        busy = frozenset(busy_groups)
+        if targets:
+            protection = _claude_move_protection(busy)
+            with state_file(stop_on_mode_entry=False) as state:
+                for target in targets:
+                    if target.stop_is_due(clock()):
+                        _stop_claude_account(state, target, clock, protection.protects)
+        if mac_available:
+            log.extend(_stop_exhausted_claude_on_mac(exhausted.values(), clock, busy))
     return log
 
 
-@dataclass(frozen=True)
-class ClaudeMoveProtection:
-    sessions: frozenset[str]
-    staff_coverage_unverified: bool = False
-
-    def protects(self, process: codex_hard_stop.AccountProcess) -> bool:
-        from scripts.production import staff
-
-        if not self.sessions and not self.staff_coverage_unverified:
-            return False
-        try:
-            identity = staff.runtime_id(process.lifetime.pid)
-        except (OSError, ValueError, staff.StaffRefused):
-            identity = ""
-        if identity:
-            return identity in self.sessions or self.staff_coverage_unverified
-        # An explicit print command cannot be a live group member.
-        offset = 2 if Path(process.executable).name in {"node", "nodejs"} else 1
-        return process.arguments[offset:offset + 1] not in {("-p",), ("--print",)}
-
-
-def _claude_move_protection(busy_groups: set[role_map.ClaudeGroup]) -> ClaudeMoveProtection:
+def _claude_move_protection(covered_groups: frozenset[role_map.ClaudeGroup]) -> codex_hard_stop.ClaudeMoveProtection:
     from scripts.production import staff
 
     members = tuple(row for move in moves.read_move_progress() if move.group in role_map.CLAUDE_GROUPS
                     for row in move.members if isinstance(row.state, (moves.MoveQueued, moves.MemberMoving)))
     sessions = {row.member.reference for row in members if row.kind is moves.MoveMemberKind.NATIVE}
     staff_members = {staff.StaffId(row.member.reference) for row in members if row.kind is moves.MoveMemberKind.STAFF}
-    if not busy_groups and not staff_members:
-        return ClaudeMoveProtection(frozenset(sessions))
+    if not covered_groups and not staff_members:
+        return codex_hard_stop.ClaudeMoveProtection(frozenset(sessions))
     try:
         record = staff.local_snapshot()
     except (OSError, ValueError, staff.StaffRefused, RecursionError) as error:
         print(f"quota-alert: cannot check Claude move coverage: {error}", file=sys.stderr)
-        return ClaudeMoveProtection(frozenset(sessions), staff_coverage_unverified=True)
-    busy_kinds = {group.removesuffix("s") for group in busy_groups}
+        return codex_hard_stop.ClaudeMoveProtection(frozenset(sessions), staff_coverage_unverified=True)
+    covered_kinds = {group.removesuffix("s") for group in covered_groups}
     for row in record.rows:
-        if row.id in staff_members or row.kind in busy_kinds:
+        if row.id in staff_members or row.kind in covered_kinds:
             sessions.update((str(row.id), str(row.current_session)))
     unresolved = staff_members.difference(record.rows_by_id)
     if unresolved:
         print("quota-alert: cannot check Claude move coverage: a move member has no staff row", file=sys.stderr)
-    return ClaudeMoveProtection(frozenset(sessions), staff_coverage_unverified=bool(unresolved))
+    return codex_hard_stop.ClaudeMoveProtection(frozenset(sessions), staff_coverage_unverified=bool(unresolved))
 
 
-def _claude_stop_is_due(owner: agent_accounts.NumberedAccount, now: datetime, stale_after: timedelta) -> bool:
-    from scripts.accounts import accounts
-
-    if (not isinstance(agent_accounts.claude_credits_setting(owner.label), agent_accounts.CreditsOff)
-            or accounts.account_identity(owner.home) != owner):
-        return False
-    return _claude_at_weekly_zero(usage_store.load().get(owner.login.casefold(), {}), now, stale_after)
+def _stop_exhausted_claude_on_mac(exhausted: Collection[ExhaustedClaudeAccount], clock: Callable[[], datetime],
+                                 busy_groups: frozenset[role_map.ClaudeGroup]) -> list[str]:
+    selections = role_map.read_role_map(fresh=True).groups
+    protections: dict[frozenset[role_map.ClaudeGroup], codex_hard_stop.ClaudeMoveProtection] = {}
+    log: list[str] = []
+    for evidence in exhausted:
+        label = evidence.label
+        prepared: frozenset[role_map.ClaudeGroup] = frozenset(
+            group for group in role_map.CLAUDE_GROUPS
+            if isinstance(selected := cast(role_map.StoredGroupSelection | str | None, selections.get(group)), dict)
+            and selected.get("source_account") == label and selected["label"] != label)
+        covered = busy_groups | prepared
+        if covered not in protections:
+            protections[covered] = _claude_move_protection(covered)
+        for home in (f".{label}", ".claude"):
+            now = clock()
+            reset = evidence.current_reset(now)
+            if not isinstance(reset, refusals.KnownReset):
+                break
+            weekly_zero = codex_hard_stop.ClaudeWeeklyZero(evidence.login, evidence.source.weekly.at)
+            request = codex_hard_stop.MacClaudeStopRequest(home, weekly_zero, protections[covered])
+            lease = role_map.RequestChannelLease((reset.at - now).total_seconds())
+            try:
+                text = role_map.ssh_role_map(("claude-stop-local", request.encode()), machine="mac", lease=lease)
+                report = codex_hard_stop.decode_mac_stop_report(text)
+            except role_map.RemoteCommandRefused:
+                log.append(f"quota-alert: {label}: Mac stop not done for {home}; retry next pass.")
+                continue
+            except (OSError, ValueError, subprocess.SubprocessError):
+                log.append(f"quota-alert: {label}: Mac stop not confirmed for {home}; retry next pass.")
+                return log
+            _log_account_stop(f"{label} on mac", report)
+            if report.failures or report.awaiting_exit or report.unverified:
+                log.append(f"quota-alert: {label}: Mac stop incomplete for {home}; retry next pass.")
+    return log
 
 
 def _worker_cleanup_target(row: staff.StaffRow, record: staff.StaffSnapshot,
@@ -2417,14 +2491,14 @@ def _log_account_stop(label: str, report: codex_hard_stop.HardStopReport) -> Non
         print(f"quota-alert: {label}: pid {failure.pid}: {failure.reason}", flush=True)
 
 
-def _stop_claude_account(state: State, owner: agent_accounts.NumberedAccount, clock: Callable[[], datetime],
+def _stop_claude_account(state: State, target: ClaudeStopTarget, clock: Callable[[], datetime],
                          move_guard: Callable[[codex_hard_stop.AccountProcess], bool]) -> None:
+    owner = target.identity
     cleanups = state.setdefault("weekly_zero_stop_cleanups", {})
     token = uuid.uuid4().hex
 
     def save_request(processes: tuple[codex_hard_stop.AccountStopProcess, ...]) -> None:
-        stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
-        if not _claude_stop_is_due(owner, clock(), stale_after):
+        if not target.stop_is_due(clock()):
             raise PermissionError("the Claude account no longer needs a stop")
         exits = [PendingProcessExit(pid=process.member.lifetime.pid, start=process.member.lifetime.start)
                  for process in processes]
@@ -2432,7 +2506,7 @@ def _stop_claude_account(state: State, owner: agent_accounts.NumberedAccount, cl
         _write_state(state)
 
     try:
-        report = codex_hard_stop.stop_live(owner.home, agent="claude", before_signal=save_request, move_guard=move_guard)
+        report = codex_hard_stop.stop_live(target.config, agent="claude", before_signal=save_request, move_guard=move_guard)
     except (OSError, ValueError) as error:
         print(f"quota-alert: hard stop failed for {owner.label}: {error}", flush=True)
         return
@@ -2897,17 +2971,15 @@ class WeeklyForecast:
 
 def weekly_forecast(readings: list[run_out.Reading], now: datetime,
                     reset: datetime | None, *, current: run_out.Reading) -> WeeklyForecast | None:
-    """Estimate weekly use from readings in the current window."""
+    """Estimate weekly use from valid spans in the lookback."""
     if not now - run_out.MAX_GAP <= current.at <= now or not 0 <= current.used_percent < 100:
         return None
     latest = next((reading for reading in reversed(readings) if reading.at <= current.at), None)
     if latest is None or now - latest.at > run_out.MAX_GAP:
         return None
-    start = reset - timedelta(weeks=1) if reset is not None else None
-    if (reset is not None and reset <= now) or (start is not None and current.at < start):
+    if reset is not None and (reset <= now or current.at < reset - run_out.WEEK):
         return None
-    readings = [reading for reading in readings
-                if (start is None or start <= reading.at) and reading.at < current.at] + [current]
+    readings = [reading for reading in readings if reading.at < current.at] + [current]
     rate = run_out.hourly_usage_rate(readings, now)
     if isinstance(rate, run_out.NoUsageRate):
         return None
@@ -3093,7 +3165,7 @@ def _alert_for_saved_readings(notes: list[AgentNote], now: datetime, selection: 
     workers_history = workers_pass.history
     codex_readings = workers_pass.readings
     log = _codex_zero_alert(config, codex_readings, clock)
-    log += _stop_exhausted_claude_accounts(notes, selection, clock)
+    log += enforce_claude_credit_use(notes, selection, clock=clock)
     with state_file() as state:
         episodes = state["episodes"]
         _ = close_recovered(state, notes, threshold, selection, now, codex_readings)

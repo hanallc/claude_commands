@@ -39,7 +39,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.accounts import accounts, moves, role_map, worker_names
 from scripts.accounts.move_test_support import write_claude_move_credentials
-from scripts.whoami import account, agent_accounts
+from scripts.whoami import account, agent_accounts, usage_store
 from scripts.whoami.account_test_support import write_codex_auth
 from scripts.agents import member_account, producer_creation, producer_transfer, restart, shutdown_record, stop_resume, stop_results
 from scripts.lib import (agent_program, atomic_file, autocompact, conf, lock_holder, models_registry, operation_deadline,
@@ -621,6 +621,36 @@ class StopResumeTests(unittest.TestCase):
                 self.assertIn(reason, result.reason)
                 self.assertEqual(world.case.client.opened, [])
                 self.assertEqual(world.arguments, [])
+
+    def test_native_restart_and_producer_admission_refuse_the_same_weekly_zero(self) -> None:
+        with producer_first_fixture("claude") as world:
+            login = "fixture-credit@example.invalid"
+            now = datetime.now(timezone.utc)
+            reset = now + timedelta(days=2)
+            _ = write_config_fixture(world.case.root / "configuration/accounts.conf",
+                "claude_credit_accounts=none\nusage_stale_minutes=10\n")
+            usage_store.write({login: {"weekly": {"left": 0, "at": now.isoformat(), "resets": reset.isoformat()}}})
+            world.home.mkdir(exist_ok=True)
+            _ = (world.home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": login}}))
+            identity = staff.StaffId(world.identity)
+            row = staff.StaffRow(identity, "session", "fixture-restart", staff.StaffRoot(), current_session=identity,
+                launch_folder=staff.SessionLaunchFolder(remote.local_machine(), world.folder),
+                home=staff.SessionHome(world.home))
+            reason = ("accounts: claude3 has credit use off and no weekly usage left. "
+                      + f"Weekly usage resets at {reset:%Y-%m-%d %H:%M %z}.")
+            with (patch.object(account, "label_for", return_value="claude3"),
+                  patch.object(accounts, "user_zone", return_value=timezone.utc),
+                  patch.object(restart, "session_launch", return_value=("claude", {}, ["--resume", world.identity])),
+                  patch.object(herdr, "prepare_session_environment",
+                               return_value=herdr.PreparedAgentEnvironment(world.folder, {})),
+                  patch.object(herdr, "launch_prepared_agent") as launch):
+                with self.assertRaises(accounts.AccountsError) as refused:
+                    _ = restart.start_row(row, staff.StaffSnapshot((row,)), world.case.client)
+                self.assertEqual(str(refused.exception), reason)
+                launch.assert_not_called()
+                self.assertEqual(stop_resume.resume("dwight"), stop_resume.ResumeFailed("dwight", reason))
+            self.assertEqual(world.arguments, [])
+            self.assertEqual(staff.initial_snapshot().rows, ())
 
     def test_producer_first_publication_uses_the_selected_launch_configuration(self) -> None:
         with producer_first_fixture("claude") as world:
@@ -1732,9 +1762,10 @@ class StopResumeTests(unittest.TestCase):
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         pane_record.write("agents", self.entry)
+        _ = fixture.fixture_git(fixture.root, "init", "-q")
         doc = fixture.root / "production.md"
         atomic_file.write_text_atomic(doc, f"# Production\n\n- **Merge branch:** `merge`\n"
-            + f"- **Showrunner checkout:** `{fixture.root}`\n- **Log:** `log.md`\n\n## Units\n")
+            + "- **Log:** `log.md`\n\n## Units\n")
         owner = fixture_member("showrunner", name="owner", runtime_id=self.entry["session_id"],
                                doc=staff.LiveDoc(remote.local_machine(), doc))
         _ = staff.set_home(owner.id, staff.SessionHome(self.root / ".claude3"))

@@ -8,6 +8,7 @@ import io
 import fcntl
 import os
 import shutil
+import subprocess
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from collections.abc import Generator
@@ -26,6 +27,7 @@ from scripts.production.rename_test_support import RenameDisplays
 from scripts.production.cli_fixture import production_paths
 from scripts.production.staff_test_support import fixture_member, showrunner_relationship
 from scripts.production.update_registration_test_support import RegistrationFixture, review, registration
+from scripts.console_text.test_support import real_review_question
 
 from scripts.production import footer_counts
 from scripts.production import next_item
@@ -95,6 +97,103 @@ class ProducerQuestionTests(RegistrationFixture):
                                     environment, self.checkout, production_state=True)
             self.assertEqual(result.returncode, 2)
             self.assertIn("pass --unit", result.stdout)
+
+    def use_console_verdicts(self, *failed_lines: tuple[str, ...]) -> None:
+        replies = iter(failed_lines)
+
+        def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
+            request = cast(dict[str, object], json.loads(prompt.split("\n", 2)[2]))
+            pending = cast(dict[str, object], request["parts"])
+            parts: list[dict[str, object]] = [
+                {"number": int(number), "questions": [], "failed_rules": []} for number in pending
+            ]
+            return review.StructuredCall("sonnet", review.StructuredAnswer({
+                "draft": {"questions": [], "failed_rules": [
+                    {"rule": "console-standard-4", "quote": line} for line in next(replies)
+                ]},
+                "parts": parts,
+            }))
+
+        def runner(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            text = "Question rules" if argv[0] == "zsh" else "agent=sonnet effort=high"
+            return subprocess.CompletedProcess(argv, 0, text, "")
+
+        def question_review(key: review.QuestionKey, draft: str, *, console_kind: str) -> review.QuestionOutcome:
+            return real_review_question(key, draft, runner=runner, console_kind=console_kind)
+
+        self.env["NOTIFY_STATE_DIR"] = str(self.state / "notify")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.env)))
+        _ = self.enterContext(mock.patch.object(review, "GUIDE", self.root))
+        _ = self.enterContext(mock.patch.object(review, "reviewer_environment", return_value=({}, "claude2")))
+        _ = self.enterContext(mock.patch.object(review, "reviewer_binary",
+                                                return_value=review.ResolvedReviewerBinary(self.root / "claude")))
+        _ = self.enterContext(mock.patch.object(review, "structured_call", side_effect=judge))
+        _ = self.enterContext(mock.patch.object(review, "review_question", side_effect=question_review))
+
+    def ask_with_review(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return invoke_cli(registration, registration.main, ["ask", *args], self.env, self.checkout,
+                          production_state=True)
+
+    def test_ask_revision_preserves_passed_lines_and_rechecks_the_changed_title(self) -> None:
+        initial = "Try again?"
+        revised = "Retry the download?"
+        fact = "The download stopped."
+        self.use_console_verdicts((initial,), (revised, fact))
+
+        first = self.ask_with_review("--ask", initial, "--context", revised, "--item", fact)
+        self.assertEqual(first.returncode, 2, first.stdout + first.stderr)
+        self.assertIn(f"console-standard-4: {initial}", first.stdout)
+        second = self.ask_with_review("--revise-title", initial, "--ask", revised, "--item", fact)
+        self.assertEqual(second.returncode, 2, second.stdout + second.stderr)
+        self.assertIn(f"console-standard-4: {revised}", second.stdout)
+        self.assertNotIn(f"console-standard-4: {fact}", second.stdout)
+
+    def test_plain_ask_retry_preserves_passed_lines_with_the_same_title(self) -> None:
+        title = "Try again?"
+        fact = "The download stopped."
+        initial = "The first file is new."
+        revised = "The first file is incomplete."
+        self.use_console_verdicts((initial,), (revised, title, fact))
+
+        first = self.ask_with_review("--ask", title, "--context", fact, "--item", initial)
+        self.assertEqual(first.returncode, 2, first.stdout + first.stderr)
+        self.assertIn(f"console-standard-4: {initial}", first.stdout)
+        second = self.ask_with_review("--ask", title, "--context", fact, "--item", revised)
+        self.assertEqual(second.returncode, 2, second.stdout + second.stderr)
+        self.assertIn(f"console-standard-4: {revised}", second.stdout)
+        self.assertNotIn(f"console-standard-4: {title}", second.stdout)
+        self.assertNotIn(f"console-standard-4: {fact}", second.stdout)
+
+    def test_held_ask_names_the_current_title_in_the_retry_hint(self) -> None:
+        title = "Downloads"
+        asked = "Retry the download?"
+        self.use_console_verdicts((asked,))
+
+        result = self.ask_with_review("--text", title, "--ask", asked, "--item", "The download stopped.")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("To change the title on a retry, pass --revise-title 'Downloads'.", result.stdout)
+
+    def test_ask_moves_the_former_title_over_an_existing_record_once(self) -> None:
+        initial = "Try again?"
+        revised = "Retry the download?"
+        fact = "The download stopped."
+        self.use_console_verdicts((initial,), (fact,), (revised, fact), (revised, fact))
+        folder = review.state_path() / "question-verdicts"
+        first = self.ask_with_review("--ask", initial, "--item", fact)
+        self.assertEqual(first.returncode, 2, first.stdout + first.stderr)
+        former_path, = folder.glob("*.json")
+        new_title_args = ("--ask", revised, "--item", fact)
+        split = self.ask_with_review(*new_title_args)
+        self.assertEqual(split.returncode, 2, split.stdout + split.stderr)
+        self.assertIn(f"console-standard-4: {fact}", split.stdout)
+        new_path, = set(folder.glob("*.json")) - {former_path}
+
+        for _ in range(2):
+            result = self.ask_with_review("--revise-title", initial, *new_title_args)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn(f"console-standard-4: {revised}", result.stdout)
+            self.assertNotIn(f"console-standard-4: {fact}", result.stdout)
+            self.assertEqual(list(folder.glob("*.json")), [new_path])
 
     def test_the_producer_page_count_and_next_share_the_question_store(self) -> None:
         self.file_question()
@@ -166,7 +265,7 @@ class ProducerQuestionTests(RegistrationFixture):
         calls: list[str] = []
         keys: list[str] = []
 
-        def sender(recipient: str, name: str, message: str, *, key: str, recipient_key: str, **_options: bool) -> None:
+        def sender(recipient: str, name: str, message: str, *, key: str, recipient_key: str, **_options: str) -> None:
             del name
             alert = "delivery needs attention" in message
             target = runner if alert else self.producer
@@ -896,6 +995,25 @@ class QuestionIdentityTests(RegistrationFixture):
             self.assertEqual(filed.returncode, 0, filed.stdout + filed.stderr)
             reviewer.assert_called_once_with(key, title + "\n\n" + revised, console_kind="question")
             self.assertEqual(len(self.question_rows()), 1)
+
+    def test_ask_path_hold_shows_the_command_hint_after_the_reason(self) -> None:
+        title = "Update the Mac?"
+        context = "On the Mac, type git -C ~/nixos pull in a terminal, then type rebuild."
+        notify = self.state / "notify"
+        with (mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(notify)}),
+              mock.patch.object(review, "review_question") as reviewer):
+            result = self.run_command("ask", "--ask", title, "--context", context, "--unit", "alpha")
+        reviewer.assert_not_called()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        reason = f"question held for review: {title}: omit-file-path: ~/nixos."
+        hint = "Put any path that Nate must type in the backticked command after `Run this command:`."
+        self.assertIn(f"{reason} {hint}", result.stdout)
+        key = review.QuestionKey(self.fixture_owner_name(), title)
+        hold = notify / "questions" / f"{key.digest}.json"
+        self.assertEqual(json.loads(hold.read_text()), {
+            "slug": key.name, "text": title, "question": title + "\n\n" + context,
+            "details": ["omit-file-path: ~/nixos"],
+        })
 
     def test_question_review_and_defer_keep_the_fixed_asker(self) -> None:
         held = review.QuestionAwaitingFacts("Keep the layout?", ("Which layout?",))

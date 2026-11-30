@@ -4830,16 +4830,24 @@ class HerdrTests(unittest.TestCase):
         leader, other, shell = 998075, 998076, 998070
         fake_unit_host.process(os.environ, leader, shell, command, {})
         leader_status = self.proc / str(leader) / "status"
+        (leader_status.parent / "exe").symlink_to(self.fake)
+        private_command = ["codex", "private-argument"]
         cases = (
-            ("separate Codex process", "codex", leader, other, True, False),
-            ("unrelated foreground process", "git", shell, other, True, False),
-            ("Codex thread", "tokio-rt-worker", shell, leader, True, True),
-            ("unverified Codex leader", "tokio-rt-worker", shell, leader, False, False),
+            ("separate Codex process", "codex", leader, other, private_command, self.fake, True, False),
+            ("unrelated foreground process", "git", shell, other, ["git", "private-argument"], self.fake, True, False),
+            ("Codex thread", "tokio-rt-worker", shell, leader, private_command, self.fake, True, True),
+            ("unverified Codex leader", "tokio-rt-worker", shell, leader, private_command, self.fake, False, False),
+            ("forked child before exec", "tokio-rt-worker", leader, other, command, self.fake, True, True),
+            ("unrelated Codex leaders", "tokio-rt-worker", shell, other, command, self.fake, True, False),
+            ("child with a different executable", "tokio-rt-worker", leader, other, command,
+             self.responses_path, True, False),
         )
-        for case, name, parent, group, leader_verified, owner_proved in cases:
+        for case, name, parent, group, args, executable, leader_verified, owner_proved in cases:
             with self.subTest(case=case):
-                args = ["git" if name == "git" else "codex", "private-argument"]
                 fake_unit_host.process(os.environ, other, parent, args, {})
+                child_exe = self.proc / str(other) / "exe"
+                child_exe.unlink(missing_ok=True)
+                child_exe.symlink_to(executable)
                 if leader_verified:
                     _ = leader_status.write_text(f"Tgid:\t{leader}\n")
                 else:
@@ -4861,14 +4869,15 @@ class HerdrTests(unittest.TestCase):
                     scan = self.herdr.scan_row_panes(staff.StaffSnapshot((row,)), [pane])
                 if owner_proved:
                     self.assertEqual(scan.found[row.id], [pane])
+                    descendants = (herdr.CodexForegroundDescendant(other, name, False),) if group == other else ()
                     self.assertEqual(herdr.foreground_pane_owner(info), herdr.ProvedCodexForeground(
-                        leader, command, None, ()))
+                        leader, command, None, descendants))
                     continue
                 self.assertEqual(scan.found, {})
                 self.assertEqual(len(scan.unknown), 1)
                 programs = f"{name}, codex" if group == leader else f"codex, {name}"
                 self.assertIn(f"Foreground programs are {programs}", errors.getvalue())
-                if case == "separate Codex process":
+                if name != "git" and group == other:
                     self.assertIn("expected one foreground codex process, found 2", errors.getvalue())
                 self.assertNotIn("private-argument", errors.getvalue())
                 self.assertNotIn(current, errors.getvalue())

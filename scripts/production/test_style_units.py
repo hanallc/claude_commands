@@ -6,6 +6,7 @@ from scripts.agents import remote
 import json
 import os
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from contextlib import closing
@@ -54,6 +55,7 @@ class StyleUnitsTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
         config = self.root / "table-conf"
         _ = copy_config_fixture(Path(__file__).resolve().parents[2] / "config", config)
         _ = write_config_fixture(config / "production.conf", "units_table_columns=170\n")
@@ -63,7 +65,7 @@ class StyleUnitsTests(unittest.TestCase):
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         self.enterContext(patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}))
         self.doc = self.root / "style-production.md"
-        _ = self.doc.write_text(f"# Production\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n")
+        _ = self.doc.write_text("# Production\n- **Merge branch:** main\n")
         write_style_units(self.doc)
         owner = fixture_member("showrunner", name="style-owner", doc=staff.LiveDoc(remote.local_machine(), self.doc))
         self.owners = {name: fixture_member("unit", name=name, parent=owner.id)

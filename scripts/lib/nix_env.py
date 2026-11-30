@@ -284,20 +284,69 @@ def main(arguments: list[str]) -> int:
 
         print(json.dumps(outcome.env))
         return 0
-    if len(arguments) >= 2 and arguments[0] in ("exec", "exec-claude"):
-        return _exec(arguments)
+    if len(arguments) >= 2:
+        if arguments[0] == "exec":
+            return _exec_in_environment(arguments[1:])
+        if arguments[0] == "exec-claude":
+            return _exec_claude(arguments[1:])
     print("nix_env: usage: nix_env.py ensure DIR | {exec,exec-claude} ABSOLUTE_PROGRAM [ARGS...]", file=sys.stderr)
     return 2
 
 
-def _exec(arguments: list[str]) -> int:
+def _load_exec_environment() -> dict[str, str] | Refused:
+    outcome = ensure(Path.cwd())
+    if isinstance(outcome, Refused):
+        return outcome
+    if isinstance(outcome, Loaded):
+        outcome.env["NIX_ENV_ENVRC"] = str(outcome.envrc.resolve())
+    else:
+        _ = outcome.env.pop("NIX_ENV_ENVRC", None)
+    return outcome.env
+
+
+def _exec_in_environment(arguments: list[str]) -> int:
+    import signal
+
+    from scripts.lib.cancellation import CANCELLATION_SIGNALS
+    from scripts.lib import verify_script_pin
+    from scripts.lib.operation_environment import agent_environment
+
+    program = Path(arguments[0])
+    if not program.is_absolute():
+        print("nix_env: exec requires an absolute program path", file=sys.stderr)
+        return 2
+    pin = verify_script_pin.from_code_root(Path(__file__).resolve().parents[2])
+    verify_reexec = isinstance(pin, verify_script_pin.VerifyScriptPin) and program == pin.folder / verify_script_pin.VERIFY_ENTRY
+    previous_handlers = {number: signal.getsignal(number) for number in CANCELLATION_SIGNALS} if verify_reexec else {}
+
+    def end_setup(number: int, _frame: object) -> None:
+        raise SystemExit(128 + number)
+
+    try:
+        for number in previous_handlers:
+            _ = signal.signal(number, end_setup)
+        environment = _load_exec_environment()
+        if isinstance(environment, Refused):
+            print(environment.reason, file=sys.stderr)
+            return 1
+        if verify_reexec:
+            environment.update({key: os.environ[key] for key in verify_script_pin.PIN_ENV})
+        os.execvpe(str(program), arguments, agent_environment(environment))
+    except OSError as error:
+        print("nix_env: " + last_line(str(error), type(error).__name__), file=sys.stderr)
+        return 1
+    finally:
+        for number, handler in previous_handlers.items():
+            _ = signal.signal(number, handler)
+
+
+def _exec_claude(options: list[str]) -> int:
     from scripts.lib import session_folder
     from scripts.lib.agent_program import resolve_program
-    from scripts.lib.models_registry import agent_environment
+    from scripts.lib.operation_environment import agent_environment
 
-    mode, *options = arguments
     member: session_folder.Member | session_folder.FolderOwner = session_folder.FolderOwner.LOOK_UP_SESSION
-    prepared = mode == "exec-claude" and options[0] == "--prepared"
+    prepared = options[0] == "--prepared"
     if prepared:
         options = options[1:]
         if len(options) >= 3 and options[0] == "--member":
@@ -317,22 +366,15 @@ def _exec(arguments: list[str]) -> int:
     if not Path(program).is_absolute() and not (prepared and program == "claude"):
         print("nix_env: exec requires an absolute program path", file=sys.stderr)
         return 2
-    environment = dict(os.environ)
-    if not prepared:
-        outcome = ensure(Path.cwd())
-        if isinstance(outcome, Refused):
-            print(outcome.reason, file=sys.stderr)
-            return 1
-        environment = outcome.env
-        if isinstance(outcome, Loaded):
-            environment["NIX_ENV_ENVRC"] = str(outcome.envrc.resolve())
-        else:
-            _ = environment.pop("NIX_ENV_ENVRC", None)
+    environment = dict(os.environ) if prepared else _load_exec_environment()
+    if isinstance(environment, Refused):
+        print(environment.reason, file=sys.stderr)
+        return 1
     try:
         environment = agent_environment(environment)
         if program == "claude":
             program = resolve_program(program, environment=environment)
-        if mode == "exec-claude" and session_folder.claude_starts_session(options):
+        if session_folder.claude_starts_session(options):
             launch = session_folder.claude_launch(options)
             with session_folder.prepare_launch(launch, environment, Path.cwd(), member=member) as folder:
                 os.execvpe(program, [program, *launch.arguments], folder)

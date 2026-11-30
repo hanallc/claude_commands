@@ -50,7 +50,7 @@ class RecordTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         checkout = self.root / "checkout"
-        checkout.mkdir()
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
         _ = (checkout / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
         _ = (checkout / "Cargo.lock").write_text(
             'version = 4\n[[package]]\nname = "bevy_ecs"\nversion = "0.19.1"\n'
@@ -59,7 +59,6 @@ class RecordTests(unittest.TestCase):
         doc = checkout / "demo-production.md"
         _ = doc.write_text(
             "# Demo\n\n- **Merge branch:** demo\n"
-            + f"- **Showrunner checkout:** {checkout}\n"
             + "- **Log:** log.md\n- **User zone:** America/New_York\n",
             encoding="utf-8",
         )

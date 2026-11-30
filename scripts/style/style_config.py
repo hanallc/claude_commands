@@ -10,7 +10,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import cast, get_args
 
-from scripts.production import production_doc, staff
+from scripts.production import production_doc, session_staff, staff
 from scripts.lib import conf
 from scripts.style import rules
 
@@ -151,7 +151,7 @@ def read_config(doc: Path) -> StyleRepositoryConfig:
         assignments = _assignments(lines)
         receiving_branch = production_doc.production_field(lines, "Merge branch")
         checkout = (production_doc.read_new_production(doc, doc.stem).checkout if staff.declares_merge_checkout(lines)
-                    else Path(production_doc.production_field(lines, "Showrunner checkout")).expanduser().resolve())
+                    else session_staff.showrunner_folder(doc))
         if production_doc.optional_field(lines, "Kind") == production_doc.FieldPresent("style"):
             branch_point = production_doc.production_field(lines, "Branch point").removeprefix("refs/heads/")
             route = StyleShowrunnerRoute(receiving_branch, branch_point, doc, checkout)

@@ -23,14 +23,14 @@ from unittest import mock
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import build_folders, conf, removal_guard, scratch
 from scripts.lib.checkout_test_support import write_stdlib_tool
-from scripts.lib.process_group import send_process_group
+from scripts.lib.process_group import send_process_group, signal_descendant
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.build_hold import override_guard
 from scripts.build_hold.test_override_guard import installed_script
 from scripts.lint import tmp_sweep
 from scripts.lint import sweep
-from scripts.mac_test import floor_claims, mac_queue_run, mac_test, mac_transport
+from scripts.mac_test import eligibility, floor_claims, mac_queue_run, mac_test, mac_transport
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
@@ -250,6 +250,32 @@ def end_queue_fixture(process: subprocess.Popen[str] | subprocess.Popen[bytes], 
 
 
 class QueueRunTests(unittest.TestCase):
+    def test_stop_remote_fails_when_ssh_stalls(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stalled_stop = SSH.replace("    echo mac_stopped=4567\n", "    exec sleep 2\n")
+            environment = queue_fixture(root, stalled_stop)
+            _ = write_config_fixture(root / "config/mac_gate.conf", "terminate_grace_seconds=0.2\n")
+            _ = write_config_fixture(root / "config/mac_test.conf", "probe_timeout_s=0.3\n")
+            placement = mac_transport.MacPlacement("fake-mac", "episode", "attempt")
+            remote = mac_transport.RemoteRun(mac_transport.RemoteState.LIVE, 4567)
+            with mock.patch.dict(os.environ, environment, clear=True):
+                self.assertFalse(mac_transport.stop_remote(placement, remote))
+            self.assertIn("signal_group TERM", (root / "stop").read_text())
+
+    def test_remote_run_exits_when_the_mac_stops_answering(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            lost_link = SSH.replace(SSH_REMOTE_LINE + "echo mac_group=4567\n", SSH_REMOTE_LINE
+                + 'case " $* " in *" ServerAliveInterval=15 "*) exit 255;; esac\n' + "echo mac_group=4567\n")
+            environment = queue_fixture(root, lost_link)
+            result = subprocess.run(self.command(root), env=environment, capture_output=True,
+                                    text=True, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, 255, result.stdout + result.stderr)
+            self.assertIn("the Mac returned no exit status", result.stderr)
+            self.assertIn("the queue ends it when this run ends", result.stderr)
+            self.assertEqual([event[0] for event in self.events(root)], ["place-step"])
+
     def command(self, root: Path, kind: str = "shot") -> list[str]:
         return [sys.executable, "-m", "scripts.mac_test.mac_queue_run", "--what", "camera shot", "--kind", kind,
                 "--package", "hana", "--worktree", str(root), "--cwd", "/Mac scratch/checkout", "--",
@@ -845,7 +871,10 @@ raise SystemExit(mac_queue_run.main(sys.argv[2:]))
                                 if len(fields) == 3 and fields[1] == str(queue.pid) and " watch-caller " in fields[2]:
                                     watchers.append(int(fields[0]))
                             self.assertEqual(len(watchers), 1)
-                            os.kill(watchers[0], signal.SIGKILL)
+                            if sys.platform == "linux":
+                                signal_descendant(watchers[0], signal.SIGKILL)
+                            else:
+                                os.kill(watchers[0], signal.SIGKILL)
                             output, errors = queue.communicate(timeout=10)
                     finally:
                         end_queue_fixture(queue, caller, queue_group=True)
@@ -1129,7 +1158,9 @@ else:
             self.assertIn("mac_exit=0", result.stdout.splitlines())
             self.assertTrue((root / "status-read").exists())
             ssh_arguments = cast(list[str], json.loads((root / "smoke-ssh.json").read_text()))
-            self.assertEqual(ssh_arguments[:-1], ["-o", "BatchMode=yes", "fake-mac"])
+            with mock.patch.dict(os.environ, environment, clear=True):
+                options = eligibility.mac_ssh_options()
+            self.assertEqual(ssh_arguments[:-1], [*options, "fake-mac"])
             remote_command = shlex.split(ssh_arguments[-1])
             self.assertEqual(remote_command[:-1], ["/bin/zsh", "-f", "-c"])
             self.assertIn("smoke-copy", shlex.split(remote_command[-1]))
@@ -1297,6 +1328,10 @@ esac
             write_stdlib_tool(py, """
 import json, os, sys
 from pathlib import Path
+if sys.argv[1] == "-c":
+    # The SSH option loader of mac_run.sh.
+    print("-o\\nBatchMode=yes")
+    sys.exit(0)
 root = Path(os.environ["FAKE_QUEUE_STATE"])
 with (root / "legacy-actions").open("a") as stream:
     print(json.dumps([Path(sys.argv[1]).name, *sys.argv[2:]]), file=stream)
@@ -1394,6 +1429,41 @@ if sys.argv[2] == "stop-checkout":
                     self.assertFalse(keep.exists())
                     self.assertEqual(status_file.read_text(), f"{int(disconnected)}\n")
 
+    def test_ended_gate_recovery_waits_for_slow_cleanup_and_retains_stalled_records(self) -> None:
+        ssh = python_stub("""\
+import os, select, sys
+
+keepalive = 'ServerAliveInterval=15' in sys.argv
+if keepalive and os.environ['MAC_LINK_LOST'] == '1':
+    select.select([], [], [], 0.1)
+    raise SystemExit(255)
+if not keepalive:
+    raise SystemExit('Missing SSH keepalives')
+select.select([], [], [], 0.9)
+print('mac_gate_cleaned')
+""")
+        for link_lost in (True, False):
+            with self.subTest(link_lost=link_lost), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                environment = {**queue_fixture(root, ssh), "MAC_LINK_LOST": str(int(link_lost))}
+                _ = write_config_fixture(root / "config/mac_gate.conf", "terminate_grace_seconds=0.2\n")
+                _ = write_config_fixture(root / "config/mac_test.conf", "probe_timeout_s=0.25\n")
+                stale = root / mac_queue_run.RUNS / "stale"
+                stale.mkdir(parents=True)
+                (stale / "lock").touch()
+                record = stale / "run.json"
+                _ = record.write_text(json.dumps({"lifecycle_script": "mac_gate.py", "host": "fake-mac",
+                                                  "arguments": [str(root / 'mac-gate-fixture'), '1']}))
+                installed = root / ".claude" / mac_queue_run.MAC_GATE_SCRIPT
+                installed.parent.mkdir(parents=True)
+                installed.symlink_to(Path(__file__).with_name("mac_gate.py").resolve())
+                with (mock.patch.dict(os.environ, environment, clear=True),
+                      redirect_stderr(io.StringIO()) as errors):
+                    mac_queue_run.clean_ended_runs(environment)
+                self.assertEqual(record.exists(), link_lost)
+                if link_lost:
+                    self.assertIn("cleanup of an ended run failed (1)", errors.getvalue())
+
     def test_ended_custom_callback_uses_its_saved_path(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1467,10 +1537,14 @@ if sys.argv[2] == "stop-checkout":
         if zsh is None or setsid is None:
             self.skipTest("zsh or setsid is not installed")
         for closes in (True, False):
-            with self.subTest(closes=closes), tempfile.TemporaryDirectory() as temporary:
+            with self.subTest(closes=closes), tempfile.TemporaryDirectory() as temporary, ExitStack() as cleanup:
                 root = Path(temporary)
+                lifeline = root / "app-lifeline"
+                os.mkfifo(lifeline)
+                _ = cleanup.enter_context(lifeline.open("r+b", buffering=0))
+                _ = cleanup.callback(lifeline.unlink)
                 # The app starts outside the group, as Terminal starts hana on the Mac.
-                work = (f"{setsid} -f sh -c 'echo $$ > {root}/app.new; mv {root}/app.new {root}/app; exec sleep 60' </dev/null >/dev/null 2>&1; "
+                work = (f"{setsid} -f sh -c 'echo $$ > {root}/app.new; mv {root}/app.new {root}/app; exec cat {lifeline}' </dev/null >/dev/null 2>&1; "
                         + f"while [[ ! -s {root}/app ]]; do sleep 0.05; done; echo started $$; "
                         + ("exec sleep 60" if closes else "exit 7"))
                 on_close = (f"kill -0 $(<{root}/work) 2>/dev/null && print alive > {root}/order"
@@ -1502,7 +1576,7 @@ if sys.argv[2] == "stop-checkout":
                             self.assertEqual(output.splitlines()[-1], "mac_exit=7")
                             # A run that ends by itself leaves the close step to its own cleanup.
                             self.assertFalse((root / "order").exists())
-                            os.kill(int((root / "app").read_text()), signal.SIGTERM)
+                            self.assertFalse(select.select([app_end], [], [], 0)[0])
                     finally:
                         if process.poll() is None:
                             send_process_group(process.pid, signal.SIGKILL)

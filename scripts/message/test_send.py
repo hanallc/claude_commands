@@ -293,6 +293,23 @@ send._bound_relay(message, 2, [], {}, attempt)
         self.assertEqual(result.receiver, "session:recipient")
         relay.assert_called_once_with(message, 2)
 
+    def test_a_review_batch_retry_follows_the_staff_member_after_a_clear(self) -> None:
+        address = "uds:/fixture/missing.sock"
+        target = send.StaffClaudeRecipient(staff.StaffId("member"), send.ConversationRecipient(send.machine(), "before-clear"))
+        attempt = send.ClaudeDeliveryAttempt(target, os.getpid(), "fixture-start", address[4:])
+        message = send.Message(address, "fixture", "Preview", "body", None, claude_attempt=attempt)
+        member = staff.StaffRow(staff.StaffId("member"), "unit", "Member", staff.StaffRoot(),
+                                current_session=staff.StaffId("after-clear"), unit_type=staff.UnitDetails("direct"))
+        with (mock.patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())),
+              mock.patch.object(unit_lookup, "checked_conversation", return_value=unit_lookup.ProvedAbsentUnit()),
+              mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((member,))),
+              mock.patch.object(send, "relay", return_value=send.ConfirmedSocketMiss("queued", "ENOENT"))):
+            kept, result = send.relay_socket(message, 2, review_session="before-clear")
+        self.assertEqual(result.outcome, "queued", result.detail)
+        self.assertEqual(result.receiver, "session:after-clear")
+        # The sender queues the batch to this staff mailbox, which the new session reads.
+        self.assertEqual(kept.claude_attempt, attempt)
+
     def test_routing_refuses_two_live_generations_when_one_environment_is_unreadable(self) -> None:
         from scripts.herdr import herdr
 
@@ -2245,6 +2262,22 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(self.held_text().count("Continue where you stopped."), 1)
         self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
         self.assertEqual(self.relayed, [])
+
+    def test_a_queued_review_batch_to_a_staff_name_waits_under_the_staff_id(self) -> None:
+        _ = write_send_config(self.root / "config/send.conf", "review_hold=on\nreview_hold_idle_minutes=1")
+        self.session("recipient", "Recipient")
+        at = send.now()
+        review_hold.set_count("recipient", 2, at.timestamp(), self.fail, record_keys=send.record_released_acceptances)
+        self.assertEqual(send.send(local_options(["--to", "Recipient", "--text", "Held update."])).outcome, "kept")
+        (self.root / "sessions/recipient.json").unlink()
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+            normal = send.send(local_options(["--to", "Recipient", "--text", "An ordinary update."]))
+        self.assertEqual(normal.outcome, "queued")
+        # A /clear before delivery gives a new session id; the staff queue still reaches it.
+        queued = send.queue_path(send.staff_queue_key(staff.StaffId("recipient"))).read_text()
+        self.assertIn('"review_batch": true', queued)
+        self.assertIn("1 held message from the review", queued)
+        self.assertFalse(send.queue_path("session:recipient").exists())
 
     def test_normal_mail_queues_when_an_offline_review_holds_a_continuation(self) -> None:
         _ = write_send_config(self.root / "config/send.conf", "review_hold=on\nreview_hold_idle_minutes=1")

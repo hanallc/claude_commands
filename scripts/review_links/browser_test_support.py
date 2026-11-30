@@ -23,17 +23,36 @@ from urllib.parse import urlsplit
 from unittest.mock import patch
 
 from scripts.lib import conf
-from scripts.lib.process_group import stop_process_group
+from scripts.lib.process_group import group_leader_has_exited, stop_process_group
+from scripts.lib.socket_test_support import (BROWSER_PREFIX, ShortSocketDirectory, browser_socket_variables,
+                                             short_socket_directory)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import console
 
 
+def start_pipe_chrome(command: list[str], log: BinaryIO, environment: Mapping[str, str]
+                      ) -> tuple[subprocess.Popen[bytes], ShortSocketDirectory]:
+    """Start Chrome on its debugging pipe with its sockets in a short private folder."""
+    sockets = short_socket_directory(BROWSER_PREFIX)
+    try:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
+                                   env={**environment, **browser_socket_variables(sockets.name)},
+                                   start_new_session=True)
+    except BaseException:
+        sockets.cleanup()
+        raise
+    return process, sockets
+
+
 class _Browser:
-    def __init__(self, process: subprocess.Popen[bytes]) -> None:
+    def __init__(self, process: subprocess.Popen[bytes], sockets: ShortSocketDirectory | None = None) -> None:
         self.process: subprocess.Popen[bytes] = process
         self.closed: bool = False
         self.resources: ExitStack = ExitStack()
+        # The process stops before its socket folder goes.
+        if sockets is not None:
+            _ = self.resources.callback(sockets.cleanup)
         _ = self.resources.callback(stop_process_group, process)
 
     def close(self) -> None:
@@ -71,14 +90,12 @@ class Chrome(_Browser):
         self.blank: bool = True
         self.session_storage_written: bool = False
         with (root / "chrome.log").open("wb") as log:
-            process = subprocess.Popen(
+            process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
                  "google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-background-networking",
                  "--no-first-run", "--allow-file-access-from-files", "--remote-debugging-pipe",
-                 f"--user-data-dir={root / 'chrome'}", "about:blank"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
-                start_new_session=True)
-        super().__init__(process)
+                 f"--user-data-dir={root / 'chrome'}", "about:blank"], log, os.environ)
+        super().__init__(process, sockets)
         with self.stop_on_error():
             writer = process.stdin
             assert writer is not None
@@ -273,7 +290,7 @@ class Firefox(_Browser):
             port_file = profile / "MarionetteActivePort"
             deadline = time.monotonic() + (30 if timeout is None else timeout)
             while not port_file.exists():
-                if process.poll() is not None or time.monotonic() >= deadline:
+                if group_leader_has_exited(process) or time.monotonic() >= deadline:
                     raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
                 time.sleep(0.02)
             address = ("127.0.0.1", int(port_file.read_text()))
@@ -380,10 +397,13 @@ def private_firefox_command(profile: Path, width: int, height: int, *, dark: boo
 
 
 class Browser:
-    def __init__(self, process: subprocess.Popen[bytes]) -> None:
+    def __init__(self, process: subprocess.Popen[bytes], sockets: ShortSocketDirectory | None = None) -> None:
         self.process: subprocess.Popen[bytes] = process
         self.closed: bool = False
         self.resources: ExitStack = ExitStack()
+        # The process stops before its socket folder goes.
+        if sockets is not None:
+            _ = self.resources.callback(sockets.cleanup)
         _ = self.resources.callback(stop_process_group, process)
 
     def close(self) -> None:
@@ -427,7 +447,7 @@ class MarionetteFirefox(Browser):
             port_file = profile / "MarionetteActivePort"
             deadline = time.monotonic() + 30
             while not port_file.exists():
-                if process.poll() is not None or time.monotonic() >= deadline:
+                if group_leader_has_exited(process) or time.monotonic() >= deadline:
                     raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
                 time.sleep(0.02)
             address = ("127.0.0.1", int(port_file.read_text()))
@@ -533,7 +553,7 @@ def _close_shared_firefox(browser: MarionetteFirefox, root: Path) -> None:
 def shared_firefox() -> MarionetteFirefox:
     """Return the shared Firefox; start it on first use and again after a failure closed it."""
     browser = _SharedFirefox.browser
-    if browser is not None and not browser.closed and browser.process.poll() is None:
+    if browser is not None and not browser.closed and not group_leader_has_exited(browser.process):
         return browser
     if browser is not None:
         browser.close()
@@ -556,13 +576,11 @@ class PageChrome(Browser):
         self.log: Path = self.root / "chrome.log"
         with self.log.open("wb") as log:
             # Chrome reads commands on fd 3 and writes replies on fd 4.
-            process = subprocess.Popen(
+            process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "page-chrome", chrome, "--headless", "--no-sandbox",
                  "--disable-gpu", "--disable-background-networking", *arguments, "--remote-debugging-pipe",
-                 f"--user-data-dir={self.root / 'profile'}", "about:blank"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0, env=shared_browser_environment(),
-                start_new_session=True)
-        super().__init__(process)
+                 f"--user-data-dir={self.root / 'profile'}", "about:blank"], log, shared_browser_environment())
+        super().__init__(process, sockets)
         self.pending: bytearray = bytearray()
         self.sequence: int = 0
         self.loaded: set[tuple[str, str]] = set()
@@ -646,7 +664,7 @@ def chrome_page_dom(chrome: str, destination: str, window_size: tuple[int, int] 
     """Load one page in the module's Chrome for these arguments; start it on first use and again after it stopped."""
     key = (chrome, *arguments)
     browser = _SharedPageChrome.browsers.get(key)
-    if browser is not None and (browser.closed or browser.process.poll() is not None):
+    if browser is not None and (browser.closed or group_leader_has_exited(browser.process)):
         browser.close()
         browser = None
     if browser is None:
