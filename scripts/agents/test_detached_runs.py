@@ -628,8 +628,8 @@ class DetachedRunsTests(unittest.TestCase):
                 spawn.assert_not_called()
                 self.assertFalse((self.session / detached_runs.DETACHED_RUNS_DIR).exists())
                 self.assertEqual(output.getvalue(), "")
-                self.assertEqual(errors.getvalue(), f"detached_runs: {reviewer.name} is a read-only seat. "
-                                 + "Send run work to a seat with write access.\n")
+                self.assertEqual(errors.getvalue(), f"detached_runs: {reviewer.name} is a read-only worker. "
+                                 + "Send run work to a worker with write access.\n")
 
     def test_start_records_a_run_for_a_worker_with_write_access(self) -> None:
         writer = staff.set_worker_role(self.worker_id, staff.KnownWorkerRole("impl"))

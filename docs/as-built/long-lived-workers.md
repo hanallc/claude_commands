@@ -776,7 +776,7 @@ Detached worker results use `detached_runs.deliver` and `send.deliver_worker_tex
 `detached_runs.py start` reads the caller's worker role from staff.
 It refuses `review` and `astra-reviewer` before it creates a folder, takes a lock, or saves a run record.
 The command prints one line to stderr and exits 2.
-Read-only reviewers run single test functions directly. Send detached run work to a seat with write access.
+Read-only reviewers run single test functions directly. Send detached run work to a worker with write access.
 A unit director or showrunner gives `detached_runs.py start` its own folder with `--session-dir`.
 The run record saves the caller's staff ID. The supervisor starts in a separate process session.
 `send.py` uses the saved staff ID to deliver the result to the current session or queue it during a move.

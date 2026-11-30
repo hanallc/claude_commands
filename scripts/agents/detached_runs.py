@@ -2686,7 +2686,7 @@ def command_start(args: argparse.Namespace) -> int:
     environment = dict(os.environ)
     caller = caller_from_environment(environment)
     if isinstance(caller, ReadOnlyReviewerCaller):
-        print(f"detached_runs: {caller.name} is a read-only seat. Send run work to a seat with write access.",
+        print(f"detached_runs: {caller.name} is a read-only worker. Send run work to a worker with write access.",
               file=sys.stderr)
         return 2
     target: PaneRunSeat | DirectorCaller | UnregisteredRunSeat
