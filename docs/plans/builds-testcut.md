@@ -279,7 +279,7 @@ Nothing changed. Two private LRU caches for `folder_name` and `build_keys` in `s
 
 #### As-built
 
-Two test fixtures use less AWS CPU, about 13 CPU s together (normalized by control modules, estimate). One test reads its own behavior review switch. Each test, subTest case and assertion stays.
+Two test fixtures use less AWS CPU, about 10.3 CPU s together (AWS pairs with control ratios near 1.0). One test reads its own behavior review switch. Each test, subTest case and assertion stays.
 
 - The waiting tests copy config, staff and Git files from one class seed. The ETA lock test runs the real command handler in two forked children that contend for the real lock.
 - The style plan fixture makes its staff rows, class catalog and copies config once per class. It looks up `PATH` only for formatter names.
@@ -287,11 +287,44 @@ Two test fixtures use less AWS CPU, about 13 CPU s together (normalized by contr
 
 **Files:**
 - `scripts/production/test_waiting.py` — class seed, forked ETA lock children (+3.45 CPU s)
-- `scripts/style/style_plan_test_support.py` — staff rows, catalog and config once per class (27 users; +10.5 and +15.8 in two pairs with control ratios 0.75 and 0.85)
+- `scripts/style/style_plan_test_support.py` — staff rows, catalog and config once per class (27 users; +6.83 CPU s in a back-to-back pair, control ratio 0.999)
 - `scripts/validate_and_push/test_rerun.py` — private behavior review config (isolation fix, no gain claimed)
 
 **Gotchas:**
 - A test that a direct `unittest` run fails can pass in the gate, because the gate runner sets config overrides. Read `conf_fixture.py` before you call a local failure a regression.
-- A before-run on a slow box gives a control ratio of 0.75 to 0.85. Size a support change by a second pair, and report the range.
+- A before-run on a slow box gives a control ratio of 0.75 to 0.85, and dividing by it overstates the gain. Pairs at 0.75 and 0.85 gave +13.1 and +15.8 for the style fixture; the back-to-back pair gave +6.83. Count only a pair with a control ratio near 1.0.
 
 **Ruled out:** 9 changes under 3 CPU s, reverted: `direct/test_end_session.py` (+2.62), `hooks/test_scratch_guard.py` (+1.10), `validate_and_push/test_rerun.py` stub `-IS` starts (+0.62), `production/test_gate_default_placement.py` (+0.55), `message/test_repeat_guard.py` (+0.07), `direct/test_review_launcher_trees.py`, `direct/test_assign_claude_workers.py` and `direct/test_simplify_lens.py` (0 or less), `build_hold/build_hold_test_support.py` (−0.96 over 4 users). A product change in `message/repeat_guard.py` `drain` (sync wait, not CPU) and a real-index skip in `style/style_footprint.py` (about 0.04 CPU s) were not built.
+
+### Phase 8 — Round 7: one walk of each parsed file in the source scans  · status: todo
+
+#### Work Order
+
+**Goal:** `lib/test_source_scans.py` uses less AWS CPU, with each test and each assertion kept (builds, 06:19 EST: "Continue round 7"). The module costs 37 to 53 CPU s on AWS, and nearly all of it is in `setUpClass`.
+
+**Spec:**
+1. Add `module_nodes(tree)` to a new `scripts/lib/source_scan_test_support.py`. It returns `tuple(ast.walk(tree))` in the same order. A bounded `lru_cache(maxsize=1)` keeps the nodes of the last tree, keyed by the tree's identity.
+2. Use `module_nodes` at each whole-module walk that the source scan pass reaches:
+   - `lib/test_process_group.py` `group_signal_findings`
+   - `lib/test_one_hang_guard.py` `file_violations`
+   - `lint/test_origin_deletion_guard.py` `python_tree_mutations`
+   - `lib/test_process_failure.py` `tree_stream_fallbacks`
+   - `lib/test_source_scans.py` `module_lease_uses` and `module_unheld_readers`
+3. Keep each nested walk of a statement or a function as it is. Keep each selection check (`kill`, `loor`, `local_path`) as it is.
+4. Keep `lib/test_claude_launch_scan.py` as it is: `natedev-typesafe-l747-r16` changes it now.
+5. Run one named test of each changed module. Each test and each assertion stays.
+
+**Files:**
+- `scripts/lib/source_scan_test_support.py`, `scripts/lib/test_source_scans.py`, `scripts/lib/test_process_group.py`, `scripts/lib/test_one_hang_guard.py`, `scripts/lib/test_process_failure.py` — shared (the support file is new)
+- `scripts/lint/test_origin_deletion_guard.py` — queue
+
+**Workers:** none. The Codex workers have no capacity (quota alert, 05:45 EST), so the director does the work as director activities.
+
+**State:** none.
+
+**Constraints from prior phases:**
+- A guard stops a direct test run at 120 s, and the queue path stops a cProfile of this class too. Scope by code reading only (builds, 06:22 EST).
+- The scan pass parses 1,852 files (66.8 MB). The six changed walk sites select 115.2 MB of source together, and 55.5 MB as a union. One shared walk removes about 59.7 MB of `ast.walk`, near one walk of the whole tree.
+- A bounded `lru_cache` on a private pure function gives reuse without a new layer (Phase 6).
+
+**Acceptance gate:** the named single tests pass, and `basedpyright` on the changed files prints `0 errors, 0 warnings, 0 notes`. An AWS pair with a control ratio near 1.0 shows a gain of 3 CPU s or more over the changed modules. The Round flow `--affected` run on the tip is green.
