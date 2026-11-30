@@ -403,7 +403,10 @@ Each group includes the folder, latest role, weighted usage, waiting usage, and 
 The context query orders requests by `(at, turn_key)` and compares `input + cache_read` with each request's model limit.
 The script prints nothing when no alert applies.
 
-- **Units**: each folder's unit comes from the `## Units` tables of every registered showrunner's production doc and of `--production-docs`, longest worktree first, else the folder's last component, else `unknown`.
+- **Units.** The watch first resolves each folder through local staff membership.
+  It then checks staff unit worktrees from registered showrunners and the report's production scope, longest path first.
+  `--production-docs DIR` selects staff document paths for the report scope.
+  The watch uses `unknown` for a missing or unmatched folder.
 - **Wait alert**. A unit needs at least 1,000,000 weighted tokens from Codex workers in the window.
   The watch reads `alert.max_wait_share` from `config/waste_watch.conf` once per pass.
   If the limit is unusable, the watch reports the fault on stderr, skips wait alerts, sends context alerts, and exits with status 1.

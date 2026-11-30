@@ -47,7 +47,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, Mock, ThreadingMock, call, patch
 
 
-from typing import IO, BinaryIO, Literal, TextIO, TypedDict, cast, override
+from typing import IO, BinaryIO, ClassVar, Literal, TextIO, TypedDict, cast, override
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -62,7 +62,7 @@ from scripts.build_queue import admission_wire, kill_action, memory_feed, memory
 from scripts.for_you.action import ActionStore
 from scripts.message import send_result, session_send
 from scripts.review_links.test_page_question import question_outcome
-from scripts.review_links.browser_test_support import Chrome, Firefox, browser_stall_text
+from scripts.review_links.browser_test_support import Chrome, Firefox, browser_stall_text, shared_chrome
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
     list_exchange,
@@ -417,6 +417,15 @@ class ReviewLinksServerTests(unittest.TestCase):
     outside: Path = Path()
     port: int = 0
     _server: serve.ReviewLinksServer | None = None
+    configuration_seed: ClassVar[Path | None] = None
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="review-server-config-"))) / "config"
+        seed.mkdir()
+        _ = write_server_config(seed)
+        _ = cls.enterClassContext(patch.object(cls, "configuration_seed", seed))
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -451,9 +460,19 @@ class ReviewLinksServerTests(unittest.TestCase):
         _ = staff_file.write_text('{"schema":2,"rows":[]}', encoding="utf-8")
         # The class owns its configuration folder, so a subclass in another module writes no live configuration.
         configuration = temporary / "config"
-        configuration.mkdir()
+        seed = self.configuration_seed
+        if seed is None:
+            configuration.mkdir()
+            _ = write_server_config(configuration)
+        else:
+            _ = shutil.copytree(seed, configuration, copy_function=shutil.copyfile)
+            for name, old_root, new_root in (("review_links.conf", seed / "studio-avatars", configuration / "studio-avatars"),
+                                             ("staff.conf", seed.parent / "vault", temporary / "vault")):
+                path = configuration / name
+                text = path.read_text(encoding="utf-8").replace(str(old_root), str(new_root))
+                _ = path.write_text(text, encoding="utf-8")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
-            **write_server_config(configuration),
+            "CONF_DIR": str(configuration), "USER_ZONE": "America/New_York",
             "SHOWRUNNER_STATE_DIR": str(temporary / "investigations-state"),
             "CHANGE_REVIEW_DIR": str(temporary / "change-reviews"),
             "NEXT_STATE_DIR": str(temporary / "next"),
@@ -1680,8 +1699,7 @@ addEventListener('DOMContentLoaded', async () => {
 
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.settings.owner={morty.id}\n")
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         session = browser.session
         _ = browser.command("Emulation.setDeviceMetricsOverride",
                             {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
@@ -1833,8 +1851,7 @@ addEventListener('DOMContentLoaded', async () => {
                 raise OSError("Directory sync failed.")
             sync_folder(folder)
 
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(atomic_file, "sync_folder", side_effect=sync) as sync_mock):
             browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
@@ -1879,8 +1896,7 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_settings_can_undo_an_unconfirmed_save_until_expiry(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         failure = OSError("Directory sync failed.")
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(atomic_file, "sync_folder", side_effect=[failure, None, failure]) as sync):
@@ -1953,8 +1969,7 @@ addEventListener('DOMContentLoaded', async () => {
     def test_collapsed_labels_are_visible_beside_the_scrolling_sidebar(self) -> None:
         pages = tuple(console.ConsolePage(f"page{index}", f"Page {index}", "inbox", f"Page {index}",
                                           console.UnavailablePage()) for index in range(16))
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         _ = browser.command("Emulation.setDeviceMetricsOverride",
                             {"width": 1440, "height": 700, "deviceScaleFactor": 1, "mobile": False}, browser.session)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -2001,8 +2016,7 @@ addEventListener('DOMContentLoaded', async () => {
     def test_collapsed_keyboard_focus_replaces_the_pointer_label(self) -> None:
         pages = tuple(console.ConsolePage(f"page{index}", f"Page {index}", "inbox", f"Page {index}",
                                           console.UnavailablePage()) for index in range(4))
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(console, "read_pages", return_value=pages),
               patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
@@ -2063,8 +2077,7 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_settings_shows_saved_after_undo_expires(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
             result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
@@ -2110,8 +2123,7 @@ addEventListener('DOMContentLoaded', async () => {
         def undo_clock() -> int:
             return time.time_ns() + elapsed
 
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(settings_page, "time", SimpleNamespace(time_ns=undo_clock)),
               patch.object(atomic_file, "sync_folder", side_effect=sync)):
@@ -2151,8 +2163,7 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_opens_settings_and_saves_with_undo_in_dark_mode(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=20\n")
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         session = browser.session
         _ = browser.command("Emulation.setDeviceMetricsOverride",
                             {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
@@ -2359,8 +2370,7 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = self.configure_list_keeper()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         self.server.verified_tailscale_address = self.server.bound_address
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{studio_page.PAGE_PATH}"
         words = "Can the queue show the next check?"
 
@@ -6758,8 +6768,7 @@ addEventListener('DOMContentLoaded', async () => {
         producer = fixture_member("producer", name="dwight")
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
         self.server.verified_tailscale_address = self.server.bound_address
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
         with (patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
               capture_sender("send_message")):

@@ -2539,7 +2539,8 @@ try {
         await start(1);
         await showQueueTop();
         await mouse('mouseMoved', await grip('drag-1'));
-        assert.equal(await movingPlace(), '2');
+        // A head drop goes ahead of the kept place (List 835 service order).
+        assert.equal(await movingPlace(), '1');
         const heldDrop = await release(await point('tr.held .place'));
 
         await start(1);

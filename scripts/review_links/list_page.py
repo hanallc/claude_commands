@@ -975,7 +975,7 @@ def review_summary(item: the_list.ListItem, reviews: Mapping[str, review_items.R
         text = footer_counts.plural(len(ready), kind) + " for you"
     elif waiting:
         text = footer_counts.plural(len(waiting), "review") + " waiting on others"
-    elif not has_all_linked_reviews(item, reviews):
+    elif any(identity not in reviews for identity in keys):
         text = REVIEW_UNAVAILABLE
     else:
         text = "Reviews done — decide: close, keep or park"
@@ -1418,8 +1418,16 @@ type ImmediateReviewRecords = ReviewRecords | Literal[LinkedReviewRead.FROM_DISK
 type ReviewDisplay = ReviewRecords | Literal[LinkedReviewRead.AFTER_RENDER]
 
 
-def has_all_linked_reviews(item: the_list.ListItem, reviews: ReviewRecords) -> bool:
-    return all(identity in reviews for identity in linked_review_keys(item))
+def _review_detail_keys(item: the_list.ListItem) -> tuple[str, ...]:
+    keys = linked_review_keys(item)
+    report = item.report
+    if isinstance(report, the_list.ListReport) and report.evidence_key not in keys:
+        return (*keys, report.evidence_key)
+    return keys
+
+
+def _has_all_review_details(item: the_list.ListItem, reviews: ReviewRecords) -> bool:
+    return all(key in reviews for key in _review_detail_keys(item))
 
 
 def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot) -> list[review_items.ReviewItem]:
@@ -1430,29 +1438,39 @@ def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot) -> list[rev
 def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateReviewRecords,
                    items: Iterable[the_list.ListItem], *, defer_missing: bool = False) -> ReviewRecords:
     if (records is LinkedReviewRead.FROM_DISK
-            or (not defer_missing and any(not has_all_linked_reviews(item, records) for item in items))):
+            or (not defer_missing and any(not _has_all_review_details(item, records) for item in items))):
         return {review.key: review for review in read_linked_reviews(root, members=members)}
     return records
 
 
+def _report_review_details(item: the_list.ListItem, reviews: ReviewRecords) -> str:
+    report = item.report
+    if not isinstance(report, the_list.ListReport) or (review := reviews.get(report.evidence_key)) is None:
+        return ''
+    words = review_items.list_reply(review)
+    if isinstance(source := review.source, review_items.InvestigationSource) and words == source.record.answer:
+        # The report already shows the native investigation answer.
+        words = ''
+    details = review_page.answer_section(words) if words else ''
+    if report.kind is the_list.ReportKind.VALIDATION:
+        if problem := review_items.validation_problem(review, item.number, report.validation_log):
+            details += review_page.section('Validation result', problem)
+    return details
+
+
 def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetime) -> str:
     links = ''
-    keys = linked_review_keys(item)
-    if keys and reviews is not LinkedReviewRead.AFTER_RENDER:
-        cards = (review_card(identity, reviews) for identity in keys)
-        links = '<p>' + review_summary(item, reviews, today) + '</p><p>' + ' · '.join(cards) + '</p>'
-        if isinstance(item.report, the_list.ListReport) and (review := reviews.get(item.report.evidence_key)):
-            if words := review_items.list_reply(review):
-                links += review_page.answer_section(words)
-            if item.report.kind is the_list.ReportKind.VALIDATION and (
-                    problem := review_items.validation_problem(review, item.number, item.report.validation_log)):
-                links += review_page.section('Validation result', problem)
+    if reviews is not LinkedReviewRead.AFTER_RENDER:
+        if keys := linked_review_keys(item):
+            cards = (review_card(identity, reviews) for identity in keys)
+            links = '<p>' + review_summary(item, reviews, today) + '</p><p>' + ' · '.join(cards) + '</p>'
+        links += _report_review_details(item, reviews)
     return '<div data-list-review-links>' + links + '</div>'
 
 
 def render_review_updates(root: Path, members: staff.StaffSnapshot, review_records: ImmediateReviewRecords) -> str:
-    """Render only the linked Review fields for items on the List."""
-    entries = [entry for entry in records() if linked_review_keys(entry.item)]
+    """Render Review links and report details for items on the List."""
+    entries = [entry for entry in records() if _review_detail_keys(entry.item)]
     if not entries:
         return ""
     reviews = linked_reviews(root, members, review_records, (entry.item for entry in entries))
@@ -1466,7 +1484,8 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
 
 
 def review_version(item: the_list.ListItem) -> str:
-    return html.escape(json.dumps((str(item.updated), len(item.log), item.reviews)), quote=True)
+    key = item.report.evidence_key if isinstance(item.report, the_list.ListReport) else ''
+    return html.escape(json.dumps((str(item.updated), len(item.log), item.reviews, key)), quote=True)
 
 
 def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, members: staff.StaffSnapshot, *, unread: bool,
@@ -1576,11 +1595,18 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
         schedule=schedule, linked_items=linked_items)
 
 
-def original_request_words(item: the_list.ListItem) -> str:
+# A pasted file path: in quotes, or bare with backslash spaces. A bare path has two or more parts,
+# so a command such as /new_item stays searchable. A cut title can end inside an open quote.
+_PASTED_PATH = re.compile("|".join((r"""(["'`])(?:file://)?(?:~/|/[^/\s"'`]+/)[^\n]*?(?:\1|$)""",
+                                     r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)(?:\\ |\S)*")))
+
+
+def request_search_words(item: the_list.ListItem) -> str:
+    """Read the request words that the text search matches, without pasted file paths."""
     for change in item.log:
         event = change.what
         if isinstance(event, the_list.FieldChange) and event.action == "Added":
-            return event.fields.get("latest_status", "")
+            return _PASTED_PATH.sub(" ", event.fields.get("latest_status", ""))
     return ""
 
 
@@ -1682,9 +1708,10 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     parking_label = field_html("parked_until", item.parked_until, today, names) if parked else ""
     if parking_label:
         state += '<small data-parked-note>Parked until ' + parking_label + '</small>'
+    if reviews is LinkedReviewRead.AFTER_RENDER and _review_detail_keys(item):
+        attrs += f' data-list-review-version="{review_version(item)}"'
     if keys:
         if reviews is LinkedReviewRead.AFTER_RENDER:
-            attrs += f' data-list-review-version="{review_version(item)}"'
             state += f'<small data-list-review-summary="{REVIEW_UNAVAILABLE}">Checking linked reviews…</small>'
         else:
             state += '<small data-list-review-summary>' + review_summary(item, reviews, today) + '</small>'
@@ -1954,24 +1981,26 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     if report or include_detail:
         saved["next_step_html"] = progress.next_step_html()
         saved["next_step_sort"] = progress.next_step.casefold()
-    if read_closed_detail and saved.get("detail_closed"):
+    closed_detail = read_closed_detail and saved.get("detail_closed", False)
+    reviews: ReviewRecords = {}
+    if (has_detail and _review_detail_keys(item)) or (closed_detail and report):
+        try:
+            reviews = linked_reviews(reading.root, members, review_records, (item,))
+        except (OSError, ValueError, change_review.ChangeReviewError) as error:
+            print(f"review-links List links: {error}", file=sys.stderr)
+            if review_records is not LinkedReviewRead.FROM_DISK:
+                reviews = review_records
+    if closed_detail:
         entry = ListRecord(owner, item)
         can_read = the_list.question_can_mark_read(item, unread_answers)
-        sections = ''
+        sections = _report_review_details(item, reviews)
         if can_read:
-            sections = panel_questions(item, local_today, unread_answers) + waiting_feedback_form(
+            sections += panel_questions(item, local_today, unread_answers) + waiting_feedback_form(
                 entry, form_secret(reading.root), "", members, unread=True, mark=TopPriorityMark.HIDDEN)
         saved["detail_html"] = detail_panel(entry, sections, local_today, names,
                                             unread_answers if can_read else frozenset(), progress)
     if has_detail:
-        reviews: ReviewRecords = {}
         if linked_review_keys(item):
-            try:
-                reviews = linked_reviews(reading.root, members, review_records, (item,))
-            except (OSError, ValueError, change_review.ChangeReviewError) as error:
-                print(f"review-links List links: {error}", file=sys.stderr)
-                if review_records is not LinkedReviewRead.FROM_DISK:
-                    reviews = review_records
             saved["review_summary_html"] = review_summary(item, reviews, today)
         secret = form_secret(reading.root)
         body = details(ListRecord(owner, item), local_today, secret, reviews, names,
@@ -3038,7 +3067,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     if status == "standalone":
         status = change_page.DeliveryStatus(root)
     reviews: ReviewDisplay = {}
-    if any(linked_review_keys(entry.item) for entry in items):
+    if any(_review_detail_keys(entry.item) for entry in items):
         reviews = (review_records if review_records is LinkedReviewRead.AFTER_RENDER
                    else linked_reviews(root, members, review_records, (entry.item for entry in items),
                                        defer_missing=include_counts and defer_counts))
@@ -3101,7 +3130,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                          unread_delivery=the_list.unread_delivery(entry.item), unread_answer=bool(unread_answers))
         owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
         search_text = SearchText(owner_search, normalize_search_text(entry.item.title),
-                                 normalize_search_text(original_request_words(entry.item)))
+                                 normalize_search_text(request_search_words(entry.item)))
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selection.tags <= tags
         matches_other_filters = selection.eligible(entry, search_text, search, parked=parked) and record_table.count_filter_row(
@@ -3114,10 +3143,10 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         linked = not visible and selection.reveals(entry, open_question)
         shown += visible
         row_reviews = reviews
-        if linked_review_keys(entry.item) and (
+        if _review_detail_keys(entry.item) and (
             reviews is LinkedReviewRead.AFTER_RENDER
             or (include_counts and defer_counts and review_records is not LinkedReviewRead.FROM_DISK
-                and not has_all_linked_reviews(entry.item, reviews))
+                and not _has_all_review_details(entry.item, reviews))
         ):
             row_reviews = LinkedReviewRead.AFTER_RENDER
             deferred_links = True
@@ -5129,6 +5158,11 @@ function bindFeedbackForm(form,view=tableView){
    if(!metadataOnly && unpark) unpark.hidden=confirmed.state!=='Scheduled' && (!isParked(confirmed) || confirmed.state==='Closed');
    syncUnread(item,metadataOnly ? null : form,confirmed.unread,confirmed.unreadSort);
   };
+  const showRowState=()=>{
+   const state=item.querySelector('.list-state');state.textContent=item.dataset.state;
+   state.className='list-state '+(''' + json.dumps(STATE_TONES) + r'''[item.dataset.state] || 'muted');
+   return state;
+  };
   const applySavedState=(result,{keepDetailFocus=false,hasDetail=false,metadataOnly=false}={})=>{
    delete item.dataset.listReviewVersion;
    if(typeof result.review_summary_html==='string'){
@@ -5150,8 +5184,7 @@ function bindFeedbackForm(form,view=tableView){
     confirmed.unreadSort=unread ? (result.unread_sort ?? confirmed.unreadSort) : 0;
    }
    syncConfirmed(metadataOnly);
-   const state=item.querySelector('.list-state');state.textContent=item.dataset.state;
-   state.className='list-state '+(''' + json.dumps(STATE_TONES) + r'''[item.dataset.state] || 'muted');
+   const state=showRowState();
    const stamp=item.querySelector('[data-list-state-time]');
    if(stamp && typeof result.state_time_html==='string') stamp.innerHTML=result.state_time_html;
    const sortValues=JSON.parse(item.dataset.sortValues);sortValues[4]=item.dataset.state.toLowerCase();
@@ -5522,8 +5555,12 @@ function bindFeedbackForm(form,view=tableView){
     return view.startAction(item,{redraw:!changesPriority});
    };
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
-   const hold=holdCard(item,hidden=>{if(hidden || rejectsRepair) view.applyAction();},
-    {hideDuringUndo:!versionHost,releaseAtUndoEnd:rejectsRepair});
+   let stateBeforeRepair;
+   const hold=holdCard(item,(hidden,undoEnded)=>{
+    // The server saves Working when the Undo window ends, so the released row must not show Repaired again.
+    if(undoEnded && rejectsRepair){stateBeforeRepair=item.dataset.state;item.dataset.state='Working';showRowState();}
+    if(hidden || rejectsRepair) view.applyAction();
+   },{hideDuringUndo:!versionHost,releaseAtUndoEnd:rejectsRepair});
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
     // The fading Undo message alone confirms a held, cleared Unpark.
@@ -5804,6 +5841,12 @@ function bindFeedbackForm(form,view=tableView){
      void checkActionWords(item,submission,data,{unknown:current?.park_request_saved!==true});
     hold.restore();
     view.preserveRecordRowTop(()=>{
+     if(stateBeforeRepair!==undefined && !saved){
+      // A Not fixed that the server did not save keeps the row in its earlier state.
+      item.dataset.state=stateBeforeRepair;
+      showRowState();
+      view.applyAction();
+     }
      let restore=refused || releasesLink,confirmedByReadback=false;
      if(parkingReceipt || action==='remove'){
       if(current){

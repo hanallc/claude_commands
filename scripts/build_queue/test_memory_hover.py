@@ -1623,39 +1623,108 @@ document.querySelector('#result').textContent = JSON.stringify([
           const positions = reading => queueRows(reading.waiters, reading.held_places)
             .map(row => [row.key, row.position ?? row.place ?? null]);
           const original = positions(data);
-          queueDrag = {reading:data, rows:data.waiters, row:data.waiters[2], pointer:null};
+          queueDrag = {reading:data, items:queueItems(data), row:data.waiters[2], pointer:null};
           previewQueueMove(data.waiters[0]);
           const preview = positions(painted);
-          const previewHover = pageTooltipHtml("held:4242-99", data).includes("place 1");
-          queueReply = {previousRevisions:[data.move_revision], line:{...data.move_line,
-            revision:"confirmed", members:[...data.move_line.members].reverse()}};
+          const previewHover = pageTooltipHtml("held:4242-99", data).includes("place 3");
+          // A head drop goes ahead of the kept place too (List 835): the service orders kept places with the waits.
+          queueReply = {previousRevisions:[data.move_revision], line:{...data.move_line, revision:"confirmed",
+            members:[{row_id:"last", kept_before:0}, {row_id:"first", kept_before:0}]}};
           const confirmed = queueReading(data);
           showWalk(confirmed);
-          const confirmedHover = pageTooltipHtml("held:4242-99", data).includes("place 1");
+          const confirmedHover = pageTooltipHtml("held:4242-99", data).includes("place 3");
           return [original, preview, positions(confirmed), queuePlace(confirmed, "last", "confirmed"),
             previewHover, confirmedHover, snapshot === JSON.stringify(data)];
         })()""", reading, walk=True, queue_move=True)
         self.assertEqual(result, [
             [["fixture-wait-0", 1], ["4242-99", 2], ["fixture-wait-1", None], ["fixture-wait-2", 3]],
-            [["4242-99", 1], ["fixture-wait-2", 2], ["fixture-wait-1", None], ["fixture-wait-0", 3]],
-            [["4242-99", 1], ["fixture-wait-2", 2], ["fixture-wait-1", None], ["fixture-wait-0", 3]],
-            2, True, True, True])
+            [["fixture-wait-2", 1], ["fixture-wait-1", None], ["fixture-wait-0", 2], ["4242-99", 3]],
+            [["fixture-wait-2", 1], ["fixture-wait-1", None], ["fixture-wait-0", 2], ["4242-99", 3]],
+            1, True, True, True])
+
+    def test_kept_place_has_the_move_handle_of_a_waiting_step(self) -> None:
+        # List 835: a kept place draws the grip of a waiting row when it has a movable member.
+        waiting = {"name": "phases", "since": 40, "need": 2, "move": {"row_id": "first"}}
+        cases: tuple[tuple[dict[str, str | bool] | None, bool, list[str]], ...] = (
+                 ({"row_id": "kept-1", "movable": True}, True, ["first", "kept-1"]),
+                 ({"row_id": "kept-1", "movable": False}, True, ["first"]),
+                 (None, True, ["first"]),
+                 ({"row_id": "kept-1", "movable": True}, False, []))
+        for move, can_move, expected in cases:
+            with self.subTest(move=move, can_move=can_move):
+                held = {**self.kept_place_row(), **({"move": move} if move else {})}
+                reading = {"total": 64, "read_at": 200, "queueControls": {"canMove": can_move},
+                           "held_places": [held], "waiters": [waiting]}
+                html = self.page_expression("(renderWalk(data), $('walk').innerHTML)", reading, walk=True)
+                grid = ElementTree.fromstring(f"<root>{html}</root>")
+                grips = grid.findall(".//button[@class='queue-grip']")
+                self.assertEqual([grip.get("data-move-id") for grip in grips], expected)
+                if "kept-1" in expected:
+                    kept = grid.find(".//div[@data-tip='held:4242-99']/button")
+                    assert kept is not None
+                    self.assertEqual(kept.get("aria-label"), "Move queue kept place")
+
+    def test_queue_drag_moves_a_kept_place_and_names_it_in_the_request(self) -> None:
+        first = {"row_id": "first", "kept_before": 0}
+        last = {"row_id": "last", "kept_before": 1}
+        kept = {"row_id": "kept-1", "movable": True, "kept_before": 0}
+        line = {"revision": "original", "members": [first, last], "kept_runs": ["4242-99"], "kept": [kept]}
+        reading = {"total": 64, "read_at": 200, "move_revision": "original", "move_line": line,
+            "held_places": [{**self.kept_place_row(), "move": kept}],
+            "waiters": [{"name": "phases", "since": 70, "place": 1, "move": first},
+                        {"name": "research", "since": 60, "place": 3, "move": last}]}
+        result = self.page_expression("""(() => {
+          const positions = reading => queueRows(reading.waiters, reading.held_places)
+            .map(row => [row.key, row.position ?? row.place]);
+          const keptRow = data.held_places[0];
+          queueDrag = {reading:data, items:queueItems(data), row:keptRow, pointer:null};
+          previewQueueMove(data.waiters[1]);
+          const after = [positions(painted), queueDrag.destination, painted.move_line.kept_runs,
+            painted.move_line.members.map(member => [member.row_id, member.kept_before])];
+          previewQueueMove(data.waiters[0]);
+          const head = [positions(painted), queueDrag.destination, queuePlace(painted, "kept-1", "original")];
+          return [after, head];
+        })()""", reading, walk=True, queue_move=True)
+        self.assertEqual(result, [
+            [[["fixture-wait-0", 1], ["fixture-wait-1", 2], ["4242-99", 3]],
+             {"kind": "QueueDrop", "neighbor": "last", "side": "after"}, ["4242-99"],
+             [["first", 0], ["last", 0]]],
+            [[["4242-99", 1], ["fixture-wait-0", 2], ["fixture-wait-1", 3]],
+             {"kind": "QueueHeadDrop"}, 1]])
+
+    def test_confirmed_line_orders_moved_kept_places(self) -> None:
+        # The service reply names the kept places in their new order; the page follows it.
+        first = {"row_id": "first", "kept_before": 0}
+        second = {**self.kept_place_row(), "key": "5151-1", "failed_run": "5151-1", "position": 3,
+                  "move": {"row_id": "kept-2"}}
+        reading = {"total": 64, "read_at": 200, "move_revision": "original",
+            "held_places": [{**self.kept_place_row(), "move": {"row_id": "kept-1"}}, second],
+            "waiters": [{"name": "phases", "since": 70, "place": 1, "move": first}]}
+        line = {"revision": "confirmed", "members": [{"row_id": "first", "kept_before": 1}],
+                "kept_runs": ["5151-1", "4242-99"], "kept": [{"row_id": "kept-2"}, {"row_id": "kept-1"}]}
+        result = self.page_expression("""(() => {
+          const confirmed = queueWithOrder(data, data.line);
+          return [confirmed.queueReady ?? true, queueRows(confirmed.waiters, confirmed.held_places)
+            .map(row => [row.key, row.position ?? row.place, row.move.row_id])];
+        })()""", {**reading, "line": line}, walk=True, queue_move=True)
+        self.assertEqual(result, [True, [["5151-1", 1, "kept-2"], ["fixture-wait-0", 2, "first"], ["4242-99", 3, "kept-1"]]])
 
     def test_queue_drag_counts_a_hidden_waiter_before_the_kept_place(self) -> None:
         first = {"row_id": "first", "kept_before": 0}
         hidden = {"row_id": "hidden", "kept_before": 0}
         moving = {"row_id": "moving", "kept_before": 1}
         last = {"row_id": "last", "kept_before": 1}
-        line = {"revision": "original", "members": [first, moving, hidden, last], "kept_runs": ["4242-99"]}
+        # The service sends kept_before in queue order, so the hidden wait stands before the kept place.
+        line = {"revision": "original", "members": [first, hidden, moving, last], "kept_runs": ["4242-99"]}
         reading = {"total": 64, "read_at": 200, "move_revision": "original", "move_line": line,
-            "held_places": [self.kept_place_row()],
+            "held_places": [{**self.kept_place_row(), "position": 3}],
             "waiters": [{"name": "first", "since": 35, "place": 1, "move": first},
-                        {"name": "moving", "since": 60, "place": 3, "move": moving},
+                        {"name": "moving", "since": 60, "place": 4, "move": moving},
                         {"name": "last", "since": 55, "place": 5, "move": last}]}
         confirmed = {**line, "revision": "confirmed", "members": [first, hidden, last, moving]}
         result = self.page_expression("""(() => {
           const kept = reading => reading.held_places[0].position;
-          queueDrag = {reading:data, rows:data.waiters, row:data.waiters[1], pointer:null};
+          queueDrag = {reading:data, items:queueItems(data), row:data.waiters[1], pointer:null};
           previewQueueMove(data.waiters[2]);
           const preview = kept(painted);
           queueReply = {previousRevisions:[data.move_revision], line:data.confirmed};

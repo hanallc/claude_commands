@@ -9834,6 +9834,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 self.fixture.world.commands.clear()
                 self.fixture.world.locations["w1:p1"]["agent_status"] = status
                 result = send.deliver_worker_text(self.row, staff.snapshot(), message, sender="detached-runs", timeout=60)
+                self.assertIsInstance(result, send.PaneTextDelivered)
                 assert isinstance(result, send.PaneTextDelivered)
                 self.assertEqual(result.outcome, "sent", result.detail)
                 prompts = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
@@ -9923,6 +9924,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 prompts = [command for command in world.commands if command[:2] == ("agent", "prompt")]
                 if submitted:
                     self.assertIsInstance(result, send.WorkerMessageUnconfirmed)
+                    assert isinstance(result, send.WorkerMessageUnconfirmed)
                     self.assertEqual(result.outcome, "failed", result.detail)
                     self.assertEqual(result.detail,
                                      f"worker message delivery unconfirmed: {reason}. "
@@ -9931,6 +9933,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                     self.assertEqual(prompts, [("agent", "prompt", "w1:p1", script_prompt(message),
                                                 "--wait", "--until", "working", "--until", "blocked", "--timeout", "60000")])
                 else:
+                    assert isinstance(result, send.Result)
                     self.assertEqual(result.outcome, "queued", result.detail)
                     self.assertIn(f"Worker impl: {reason}", retained)
                     self.assertIn(message, retained)
@@ -10160,6 +10163,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
         with mock.patch.object(send.WorkerResultReceipt, "received", side_effect=OSError("fixture read failure")):
             result = send.deliver_worker_text(self.row, staff.snapshot(), marker,
                 sender="detached-runs", timeout=send.delivery_timeout(), receipt=receipt)
+        self.assertIsInstance(result, send.WorkerResultUnconfirmed)
         assert isinstance(result, send.WorkerResultUnconfirmed)
         self.assertEqual((result.outcome, result.detail),
                          ("retry", "worker transcript is unavailable: fixture read failure"))

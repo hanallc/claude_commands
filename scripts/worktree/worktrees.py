@@ -37,7 +37,7 @@ from uuid import uuid4
 
 from scripts.lib import (
     build_folder_lock, build_folders, cancellation, conf, conf_reads, copy_record, file_lock,
-    git_exclude, git_files, land_main, origin_branches, scratch, session_folder,
+    git_exclude, git_files, origin_branches, session_folder,
 )
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.process_failure import failure_detail
@@ -75,6 +75,7 @@ from scripts.worktree.worktree_records import (
 )
 
 if TYPE_CHECKING:
+    from scripts.lib import land_main, scratch
     from scripts.lint import tmp_sweep
     from scripts.production import staff
 
@@ -256,6 +257,16 @@ def output_record(repo: str, unit: str, short_name: str) -> RecordedWorktreeOutp
 
 
 UNIT_WORKTREE_NAME = "worktree"
+
+
+def main_unit_branch(unit: str) -> str:
+    """Name a unit's main branch."""
+    return unit
+
+
+def extra_unit_branch(unit: str, short_name: str) -> str:
+    """Name a branch for an extra unit worktree."""
+    return f"{unit}-{short_name}"
 
 
 def unit_checkout_output(path: Path, repo: str, unit: str) -> RecordedWorktreeOutput:
@@ -672,6 +683,8 @@ def dirty_check(path: Path, *, all_untracked: bool = False) -> Kept | Clean:
 
 
 def origin_cleanup_tip(repo: Path, branch: str | land_main.RemoteDefaultBranch) -> land_main.AdvertisedBranchTip:
+    from scripts.lib import land_main
+
     try:
         return land_main.remote_branch_tip(repo, "origin", branch)
     except land_main.RemoteBranchMissing as error:
@@ -711,6 +724,8 @@ def check_local_cleanup(path: Path) -> tuple[CheckedLocalTip, WorktreeRecord] | 
         if record.stage is MakeStage.MAKING:
             return Kept(path, "worktree creation is incomplete")
     if record is None or not record.merge_branch:
+        from scripts.lib import land_main
+
         target = origin_cleanup_tip(repo, land_main.RemoteDefaultBranch.HEAD)
         base = git(repo, "merge-base", f"refs/heads/{branch}", target.commit).stdout.strip()
         record = new_record(path, branch, repo, base, "", target.branch)
@@ -935,7 +950,12 @@ def create_checkout(path: Path, source: Path,
         elif record.stage is MakeStage.DONE:
             if exists:
                 raise FileExistsError(f"{path}: editable repository destination is occupied")
-            base = record.base if fixed_base else checkout_base(source, start)
+            if fixed_base:
+                base = record.base
+            else:
+                # A make again after removal keeps the branch work.
+                tip = local_branch_tip(repo, record.branch)
+                base = tip.sha if isinstance(tip, CheckedLocalTip) else checkout_base(source, start)
             record = replace(record, base=base, repo=str(repo), owner=owner, merge_branch=merge_branch, layout=layout)
         if record.stage is MakeStage.DONE:
             record = replace(record, stage=MakeStage.MAKING)
@@ -1064,7 +1084,7 @@ def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | 
         source = main_checkout_for_word(repo)
         owner, merge_branch = caller_branch(source, Path.cwd(), snapshot)
         start = "HEAD"
-    branch = f"{unit}-{short_name}"
+    branch = extra_unit_branch(unit, short_name)
     # A first make names a new branch; a recorded make keeps its branch.
     if checkout_record(path) is None:
         refusal = origin_branches.taken_refusal(source, branch, start, origin_branches.deadline())
@@ -2606,9 +2626,11 @@ def _live_migration_repos(units: list[staff.StaffRow], repos: dict[Path, Reposit
 def _branch_worktree_names(tree: RegisteredTree, repo: RepositoryNames,
                            short_names: MigrationShortNames) -> WorktreePathNames | UnrecognizedUnitName:
     model = _worktree_path_names(tree.path, copy_record.worktree_root())
-    if (isinstance(model, WorktreePathNames) and model.repo == repo.word
-            and tree.branch == f"{model.unit}-{model.short_name}"):
-        return model
+    if isinstance(model, WorktreePathNames) and model.repo == repo.word:
+        if tree.branch == extra_unit_branch(model.unit, model.short_name):
+            return model
+        if model.short_name == UNIT_WORKTREE_NAME and tree.branch == main_unit_branch(model.unit):
+            return model
     short_name = short_names.for_tree(tree, repo, "")
     suffix = f"-{short_name}"
     if tree.branch.endswith(suffix) and (unit := tree.branch.removesuffix(suffix)):
@@ -3422,6 +3444,8 @@ def _check_planned_clone_members(journal: MoveJournal) -> None:
 
 def _take_migration_locks(source: Path, folders: MigrationFolders, locks: ExitStack,
                           marks: scratch.BusyMarkScope, leased: set[Path], fds: list[int], *, create: bool) -> None:
+    from scripts.lib import scratch
+
     covered = _paths_overlap(source, folders.build_root) and not source.is_relative_to(folders.scratch)
     copy = copy_record.numbered_copy_checkout(source) if covered else copy_record.OutsideNumberedCopy()
     lease_path = copy.resolve() if isinstance(copy, Path) else source
@@ -3445,6 +3469,8 @@ def _take_migration_locks(source: Path, folders: MigrationFolders, locks: ExitSt
 
 
 def _probe_migration_locks(source: Path, folders: MigrationFolders) -> str:
+    from scripts.lib import scratch
+
     try:
         with ExitStack() as locks:
             _take_migration_locks(source, folders, locks, scratch.BusyMarkScope(), set(), [], create=False)
@@ -3513,6 +3539,8 @@ def _hold_worktree_relocation(
     ignore_stopped_pane_shells: bool = False,
     record_process_scan: Callable[[tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable], None] = lambda _: None,
 ) -> Generator[Callable[[], None]]:
+    from scripts.lib import scratch
+
     _check_planned_clone_members(journal)
     try:
         current = {member: locations.current(member) for member in dict.fromkeys((path, *journal.clone_members))}

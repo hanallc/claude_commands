@@ -3364,34 +3364,59 @@ function beginQueueDrag(id, pointer) {
   if (!latest || queueSending || !queueAccess?.token) return false;
   const reading = queueReading(latest);
   if (!reading.move_line || reading.queueReady === false) return false;
-  const row = reading.waiters.find(item => item.move?.row_id === id);
+  const row = queueItems(reading).find(item => item.move.row_id === id);
   if (!row || row.move.movable === false) return false;
-  queueDrag = {reading, rows:reading.waiters, row, pointer, destination:null};
+  queueDrag = {reading, items:queueItems(reading), row, pointer, destination:null};
   queueMessage("");
   tips.hide();
   return true;
 }
 
+// The rows that move, waiting steps and kept places, in queue order (List 835).
+function queueItems(reading) {
+  return queueRows(reading.waiters, reading.held_places ?? []).filter(row => row.move);
+}
+
+// The move line after one row moves. The full order holds the waiting members, hidden ones included,
+// and the kept places, as the service orders them (List 835).
+function lineWithMove(line, rowId, drop) {
+  const kept = line.kept ?? [], keptRuns = line.kept_runs ?? [];
+  const order = [];
+  let placed = 0;
+  const placeKept = count => {
+    while (placed < Math.min(count, keptRuns.length)) order.push({member:kept[placed] ?? null, run:keptRuns[placed++]});
+  };
+  for (const member of line.members) {
+    placeKept(member.kept_before ?? 0);
+    order.push({member});
+  }
+  placeKept(keptRuns.length);
+  const [moving] = order.splice(order.findIndex(item => item.member?.row_id === rowId), 1);
+  order.splice(drop.kind === "QueueHeadDrop" ? 0
+    : order.findIndex(item => item.member?.row_id === drop.neighbor) + Number(drop.side === "after"), 0, moving);
+  const members = [], keptMembers = [], runs = [];
+  for (const item of order) {
+    if ("run" in item) {
+      keptMembers.push(item.member);
+      runs.push(item.run);
+    } else {
+      members.push({...item.member, kept_before:runs.length});
+    }
+  }
+  return {...line, members, kept_runs:runs, ...(line.kept ? {kept:keptMembers} : {})};
+}
+
 function previewQueueMove(neighbor) {
   const drag = queueDrag;
   if (!drag || !neighbor || neighbor === drag.row) return;
-  const rows = drag.rows.filter(row => row.move);
-  const from = rows.indexOf(drag.row), to = rows.indexOf(neighbor);
-  rows.splice(from, 1);
-  rows.splice(to, 0, drag.row);
-  let index = 0;
-  drag.rows = drag.rows.map(row => row.move ? rows[index++] : row);
+  const items = [...drag.items];
+  const from = items.indexOf(drag.row), to = items.indexOf(neighbor);
+  items.splice(from, 1);
+  items.splice(to, 0, drag.row);
+  drag.items = items;
   drag.destination = to === 0 ? {kind:"QueueHeadDrop"}
     : {kind:"QueueDrop", neighbor:neighbor.move.row_id, side:to < from ? "before" : "after"};
-  const line = drag.reading.move_line;
-  const members = [...line.members];
-  const moving = members.findIndex(member => member.row_id === drag.row.move.row_id);
-  const [member] = members.splice(moving, 1);
-  const drop = drag.destination;
-  const destination = drop.kind === "QueueHeadDrop" ? 0
-    : members.findIndex(item => item.row_id === drop.neighbor) + Number(drop.side === "after");
-  members.splice(destination, 0, member);
-  const preview = queueWithOrder(drag.reading, {...line, members});
+  const preview = queueWithOrder(drag.reading, lineWithMove(drag.reading.move_line, drag.row.move.row_id, drag.destination));
   const place = queuePlace(preview, drag.row.move.row_id, preview.move_revision);
   queueMessage(drag.pointer === null ? `Place ${place}` : "");
   showWalk(preview);
@@ -3405,7 +3430,7 @@ function finishQueueDrag(commit, message = "") {
   const walk = $("walk");
   if (drag.pointer !== null && walk.hasPointerCapture(drag.pointer)) walk.releasePointerCapture(drag.pointer);
   const moved = drag.pointer === null
-    ? drag.rows.indexOf(drag.row) !== drag.reading.waiters.indexOf(drag.row)
+    ? drag.items.indexOf(drag.row) !== queueItems(drag.reading).indexOf(drag.row)
     : queuePlace(displayedQueue, drag.row.move.row_id, drag.reading.move_revision)
       !== queuePlace(drag.reading, drag.row.move.row_id, drag.reading.move_revision);
   if (commit && drag.destination && moved) {
@@ -3422,7 +3447,8 @@ function queueRequestId() {
 
 function queuePlace(reading, id, revision) {
   if (reading.queueReady === false || reading.move_revision !== revision) return 0;
-  return reading.waiters.find(row => row.move?.row_id === id)?.place ?? 0;
+  const row = queueItems(reading).find(item => item.move.row_id === id);
+  return (row?.kind === "held" ? row.position : row?.place) ?? 0;
 }
 
 async function sendQueueMove(row, reading, request, id = queueRequestId()) {
@@ -3448,7 +3474,7 @@ async function sendQueueMove(row, reading, request, id = queueRequestId()) {
         queueHighlight = "";
         if (latest) showQueue(latest);
       }, queueAccess.highlight_seconds * 1000);
-      const {unit, step} = row.title ?? olderStepTitle(row);
+      const {unit, step} = row.kind === "held" ? {unit:row.unit, step:"kept place"} : row.title ?? olderStepTitle(row);
       const label = [ownerText(unit), publicText(step)].filter(Boolean).join(" · ");
       const updated = queueReading(latest);
       const from = queuePlace(reading, row.move.row_id, revision);
@@ -3456,8 +3482,8 @@ async function sendQueueMove(row, reading, request, id = queueRequestId()) {
       queueMessage(from && to ? `${label} moved from ${from} to ${to}` : `${label} moved`,
         undo ? null : {label:"Undo", run:() => {
           const current = queueReading(latest);
-          if (current.queueReady === false || !current.move_revision || !current.waiters.some(item =>
-            item.move?.row_id === row.move.row_id && item.move.movable !== false)) {
+          if (current.queueReady === false || !current.move_revision || !queueItems(current).some(item =>
+            item.move.row_id === row.move.row_id && item.move.movable !== false)) {
             queueMessage("Undo not available");
             return;
           }
@@ -3491,8 +3517,8 @@ $("walk").addEventListener("pointerdown", event => {
   queueDrag.scrollFrame = requestAnimationFrame(scrollQueueDrag);
 });
 function queueRowAt({clientX, clientY}) {
-  const row = document.elementFromPoint(clientX, clientY)?.closest(".wait[data-tip]");
-  return queueDrag.rows.find(item => item.move && row?.dataset.tip === `wait:${item.key}`);
+  const row = document.elementFromPoint(clientX, clientY)?.closest(":is(.wait, .held)[data-tip]");
+  return queueDrag.items.find(item => row?.dataset.tip === `${item.kind === "held" ? "held" : "wait"}:${item.key}`);
 }
 
 function queuePointBelowHeader({clientX, clientY}, headerBottom =
@@ -3543,8 +3569,8 @@ $("walk").addEventListener("keydown", event => {
   else if (queueDrag.pointer !== null) return;
   else if (event.key === " " || event.key === "Enter") finishQueueDrag(true);
   else {
-    const rows = queueDrag.rows.filter(row => row.move);
-    previewQueueMove(rows[rows.indexOf(queueDrag.row) + (event.key === "ArrowUp" ? -1 : 1)]);
+    const items = queueDrag.items;
+    previewQueueMove(items[items.indexOf(queueDrag.row) + (event.key === "ArrowUp" ? -1 : 1)]);
   }
 });
 
@@ -3842,13 +3868,15 @@ function renderWalk(d) {
     if (w.kind === "held") {
       localPosition = w.position;
       const unit = ownerText(w.unit);
-      const tip = `held:${w.key}`, rowClass = `held${i === 0 ? " wait-first" : ""}`;
+      const state = w.move && (w.move.row_id === lifted ? " queue-lift"
+        : w.move.row_id === highlighted ? " queue-highlight" : "") || "";
+      const tip = `held:${w.key}`, rowClass = `held${i === 0 ? " wait-first" : ""}${state}`;
       const target = targetCell("", w.targets);
       const deadline = w.kept_until.split(" ", 1)[0];
       cells(String(w.position), {step:w.step, verify:w.verify}, `until ${deadline}`, null, target, null, tip, rowClass);
       const labels = {unit, name: "", nameSuffix: ": kept place",
         failureNote: w.failed_step ? `last run failed in ${w.failed_step}` : ""};
-      rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${rowLabel(labels)}</div>`);
+      rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${grip({...w, name:`${w.unit} kept place`})}${rowLabel(labels)}</div>`);
       return;
     }
     if (w.kind !== "cloud") localPosition = w.place ?? localPosition + 1;
@@ -3889,9 +3917,12 @@ function renderWalk(d) {
 }
 
 function queueWithOrder(reading, line) {
-  const kept = reading.held_places ?? [], keptRuns = line.kept_runs ?? [];
-  if (kept.length !== keptRuns.length || kept.some((row, index) => row.key !== keptRuns[index]))
-    return {...reading, queueReady:false};
+  // A kept place can move (List 835): the line names the kept places in their new order.
+  const byRun = new Map((reading.held_places ?? []).map(row => [row.key, row]));
+  const keptMembers = line.kept ?? [];
+  const kept = (line.kept_runs ?? []).map((run, index) =>
+    byRun.has(run) ? {...byRun.get(run), ...(keptMembers[index] ? {move:keptMembers[index]} : {})} : null);
+  if (kept.length !== byRun.size || kept.includes(null)) return {...reading, queueReady:false};
   const rows = new Map(reading.waiters.filter(row => row.move).map(row => [row.move.row_id, row]));
   const ordered = [], held = [];
   let position = 0;
