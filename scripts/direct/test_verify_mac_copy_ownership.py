@@ -9,6 +9,7 @@ import sys
 import json
 from pathlib import Path
 from typing import cast, final
+from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, VERIFY as VERIFY
 import os
@@ -92,8 +93,9 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
             watcher = int(next(line.split()[1] for line in status if line.startswith("PPid:")))
             self.assertIn(watcher, processes_carrying(fixture.child_marker()))
             state, = Path(fixture.environment["VERIFY_STEPS_DIR"]).glob("*.state")
-            os.kill(watcher, signal.SIGSTOP)
+            descriptor = open_descendant_pidfd(watcher)
             try:
+                signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
                 _ = release.write_text("release\n")
                 wait_until(lambda: state.read_text().strip() == "local_noncompiling", state.parent,
                            timeout=30, processes=(process,))
@@ -101,7 +103,10 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
                 self.assertEqual(build_folders.build_folder_state(folder), "free",
                                  "the live Mac watcher keeps the completed step's folder")
             finally:
-                os.kill(watcher, signal.SIGCONT)
+                try:
+                    signal.pidfd_send_signal(descriptor, signal.SIGCONT)
+                finally:
+                    os.close(descriptor)
         else:
             _ = release.write_text("release\n")
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)

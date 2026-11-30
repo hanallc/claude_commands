@@ -934,7 +934,8 @@ The reader reuses the decoded ledger, bills, and launch records while their file
 After a ledger rewrite, it reuses unchanged observations and gate reservations.
 It validates changed rows and checks all rules that use more than one row.
 It reuses the launch index when the journal version matches.
-It reads only new journal rows when the writer confirms an append.
+The reader compares up to 4 KiB from the end of the cached journal with the same bytes in the file.
+It reads only new journal rows when that check passes.
 It checks the ledger stamp from the snapshot used for the decision.
 It refuses a booking if the cost files change during the check.
 It reuses closed gate prices and compute intervals for the retired builder when their inputs match.
@@ -1505,8 +1506,21 @@ The worker ranks alternatives by recent quota refusals, estimated live quota use
 The quota check adds the new box to known live gate vCPUs.
 A G or VT type uses the G and VT quota. Other types use the Standard quota.
 The check uses quotas from the hourly snapshot within `price_max_age_seconds`.
-The worker logs the reason for each type and region it skips.
+The worker logs why it skips each type and region during ranking.
 If the run time rules remove every variant, the gate refuses before launch.
+The median check uses past box times.
+The worker checks request expiry before and after each test history read.
+It checks expiry before it reads startup history.
+If an append interrupts the read after the journal bytes match, startup timing keeps the last validated snapshot.
+Startup timing skips damaged rows. Spending checks still require valid rows.
+Before each launch send, it reserves the expected test time, measured startup time, AWS call timeout, and `result_margin_s`.
+The expected test time is the history stop limit divided by `gate_time_limit_factor`.
+The worker omits startup time when startup history is missing.
+It skips the reserve check when test history has no limit.
+A variant that passes the median check can still need more time than the request has left.
+The worker skips that variant and checks the next one.
+If the request expires or no variant fits the time left, it returns `The gate request expired before launch`.
+If an earlier send is uncertain, it keeps the booking for reconciliation.
 Within each group, variants with a current price come first, ranked by the expected USD per run.
 The user, 2026-11-14: "base our spot Requests on lowest price per run".
 If any variant has a current price, equal costs and unpriced variants follow the `instance_types` order, then input order.
@@ -1559,6 +1573,7 @@ The request must use the same pool. The ledger stores refusal times in whole sec
 The existing cooldown still applies after token recovery, a retry after an uncertain send, or box termination.
 The worker logs launch evidence before it reads the instance ID.
 Ranking and the AWS page use the spending reader's index of `cloud-gate-launches.jsonl`.
+The single journal cache replaces `cloud-gate-launches.append`.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
 An unchanged journal needs no row decoding.
 The reader keeps up to 4 KiB from the end of the journal in memory.

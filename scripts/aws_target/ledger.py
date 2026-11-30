@@ -3295,6 +3295,9 @@ class _SpendingFileVersion:
     def from_stat(cls, status: os.stat_result) -> _SpendingFileVersion:
         return cls(status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
 
+    def grew_from(self, old: _SpendingFileVersion) -> bool:
+        return self.size > old.size and (self.device, self.inode) == (old.device, old.inode)
+
 
 @dataclass(frozen=True)
 class _SpendingFileMissing:
@@ -3497,9 +3500,7 @@ class _CachedGateJournal:
     tail: bytes
 
     def append_tail(self, version: _SpendingFileVersion) -> bytes:
-        old = self.history.version
-        if (old.size < version.size and (old.device, old.inode) == (version.device, version.inode)
-                and self.tail.endswith(b'\n')):
+        if version.grew_from(self.history.version) and self.tail.endswith(b'\n'):
             return self.tail
         return b''
 
@@ -3568,7 +3569,23 @@ class GateSpendingReader:
         saved = self._read_launch_history()
         return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
 
-    def _read_launch_history(self) -> _SpendingFileRead[GateLaunchHistory] | _SpendingFileMissing:
+    def startup_launches(self, since: float, through: float) -> Iterator[tuple[float, Mapping[str, object]]]:
+        """Read startup samples in newest-first journal order."""
+        try:
+            saved = self._read_launch_history(keep_snapshot_on_append=True)
+        except (ValueError, KeyError, TypeError, ArithmeticError):
+            for at, row in gate_launches_newest_first(self._book.directory):
+                if at < since:
+                    break
+                if at <= through:
+                    yield at, row
+            return
+        if isinstance(saved, _SpendingFileRead):
+            yield from reversed(saved.value.window(since, through))
+
+    def _read_launch_history(
+        self, *, keep_snapshot_on_append: bool = False,
+    ) -> _SpendingFileRead[GateLaunchHistory] | _SpendingFileMissing:
         path = self._book.launch_history_path.absolute()
         versions = _gate_launch_cache.versions
         version = _spending_file_version(path)
@@ -3588,8 +3605,10 @@ class GateSpendingReader:
                 else:
                     _ = stream.seek(0)
             content = stream.read()
-            if (len(content) != version.size - start
-                    or _SpendingFileVersion.from_stat(os.fstat(stream.fileno())) != version):
+            after = _SpendingFileVersion.from_stat(os.fstat(stream.fileno()))
+            if len(content) != version.size - start or after != version:
+                if keep_snapshot_on_append and saved is not None and start > 0 and after.grew_from(version):
+                    return saved.history
                 raise LedgerUnavailable(f'{path.name} changed during the spending check')
         current = _SpendingFileRead(version, prior.with_appended_rows(_decode_gate_rows(content.decode())))
         if saved is None and len(versions) == 4:
