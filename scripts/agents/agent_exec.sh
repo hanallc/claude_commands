@@ -28,8 +28,8 @@ agents_exec_main() {
     local prompt_file="$4"
     local output_file="$5"
     local log_file="$6"
-    local script_dir prompt family_args_line claude_code workers_home extraction_code
-    local -a family_args extra_args command
+    local script_dir prompt family_args_line worker_window claude_code workers_home extraction_code program
+    local -a family_args window_args extra_args command
 
     if [[ ! -f "$prompt_file" ]]; then
         printf 'Prompt not found: %s\n' "$prompt_file" > "$log_file"
@@ -60,7 +60,9 @@ agents_exec_main() {
             workers_home="$(agents_workers_home)" || return 1
             family_args_line="$(agents_codex_args)"
             read -r -a family_args <<< "$family_args_line"
-            command=(env "CODEX_HOME=$workers_home" codex exec "${family_args[@]}")
+            program="$(_agents_program codex)" || return 1
+            [[ "$working_dir" == /* ]] || working_dir="$PWD/$working_dir"
+            command=("$script_dir/../lib/py" "$script_dir/../lib/nix_env.py" exec /usr/bin/env "CODEX_HOME=$workers_home" "$program" exec "${family_args[@]}")
             if [[ -n "${AGENT_EXEC_EXTRA_ARGS:-}" ]]; then
                 command+=("${extra_args[@]}")
             fi
@@ -77,6 +79,9 @@ agents_exec_main() {
             command+=(-C "$working_dir" -o "$output_file" -)
 
             if [[ "${AGENT_EXEC_DRY_RUN:-}" == "1" ]]; then
+                printf 'cd '
+                printf '%q' "$working_dir"
+                printf ' && '
                 agents_exec_print_argv "${command[@]}"
                 printf ' < '
                 printf '%q' "$prompt_file"
@@ -85,7 +90,7 @@ agents_exec_main() {
                 printf ' 2>&1\n'
                 return 0
             fi
-            ( models_agent_environment; "${command[@]}" < "$prompt_file" > "$log_file" 2>&1 )
+            ( cd -- "$working_dir" && models_agent_environment && "${command[@]}" ) < "$prompt_file" > "$log_file" 2>&1
             ;;
         claude)
             if [[ -n "${AGENT_EXEC_CLAUDE_MODEL:-}" ]]; then
@@ -106,10 +111,13 @@ agents_exec_main() {
             [[ "${AGENT_EXEC_DRY_RUN:-}" == 1 ]] || : > "$log_file"
             family_args_line="$(agents_claude_args)"
             read -r -a family_args <<< "$family_args_line"
+            worker_window="$("$PY" "$script_dir/../lib/models_registry.py" worker-window)" || return 1
+            read -r -a window_args <<< "$worker_window"
             # Every Claude print launch sets CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1.
             # An is_error result or errors array gives ERROR: <reason> and exit 1.
             # The output holds the final answer. The log holds the complete event stream.
-            command=(env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 "$PY" "$script_dir/../lib/nix_env.py" exec "$(command -v claude)" --print)
+            program="$(_agents_program claude)" || return 1
+            command=(env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 "$PY" "$script_dir/../lib/nix_env.py" exec "$program" --print)
             if [[ "$mode" == "write" ]]; then
                 command+=(--dangerously-skip-permissions)
             else
@@ -117,7 +125,7 @@ agents_exec_main() {
             fi
             command+=(--settings '{"sandbox":{"enabled":false}}')
             command+=(--verbose --output-format stream-json)
-            command+=("${family_args[@]}")
+            command+=("${family_args[@]}" "${window_args[@]}")
             if [[ -n "${AGENT_EXEC_EXTRA_ARGS:-}" ]]; then
                 command+=("${extra_args[@]}")
             fi
