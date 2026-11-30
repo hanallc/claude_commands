@@ -386,6 +386,8 @@ def _claude_process_identity(entry: Path) -> ClaudeProcessIdentity:
     if not arguments:
         return ClaudeProcessIdentity.UNKNOWN
     path = executable or arguments[0]
+    if len(arguments) > 1 and Path(path).name in {"node", "nodejs"} and Path(arguments[1]).name == "claude":
+        return ClaudeProcessIdentity.CLAUDE
     return ClaudeProcessIdentity.CLAUDE if _runs_claude(path, arguments) else ClaudeProcessIdentity.OTHER
 
 
@@ -401,14 +403,9 @@ def _unverified_claude_for_account(entry: Path, account: AccountDirectory) -> bo
         return False
     try:
         observed = _observe_process_home(entry, "claude")
+        return isinstance(observed, ObservedProcessHome) and _process_home(entry / "root", observed.directory) == account
     except OSError:
         return True
-    if isinstance(observed, ProcessNotEligible):
-        return False
-    try:
-        return _process_home(entry / "root", observed.directory) == account
-    except OSError:
-        return False
 
 
 def _unverified_for_account(entry: Path, account: AccountDirectory, agent: AgentKind) -> bool:

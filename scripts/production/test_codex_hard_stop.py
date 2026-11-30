@@ -88,6 +88,39 @@ class CodexHardStopTests(unittest.TestCase):
         self.assertEqual(report.killed, ())
         self.assertCountEqual([failure.pid for failure in report.unverified], [41, 43, 44, 45, 46, 47, 49, 51])
 
+    def test_claude_stop_reports_a_process_when_the_home_check_fails(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        home = root / ".claude2"
+        home.mkdir()
+        _ = write_process(root, 41, 1, b"/opt/claude", b"CLAUDE_CONFIG_DIR=" + os.fsencode(home))
+
+        attempted: list[ProcessLifetime] = []
+        with mock.patch.object(codex_hard_stop, "_process_home", side_effect=PermissionError("fixture denies home access")):
+            report = codex_hard_stop.stop(home, root=root, kill=attempted.append, agent="claude")
+
+        self.assertEqual(attempted, [])
+        self.assertEqual(report.unverified, (
+            codex_hard_stop.ProcessStopFailure(41, "cannot read process: fixture denies home access"),))
+
+    def test_claude_stop_recognizes_a_node_script_named_claude_when_the_executable_is_unreadable(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        home = root / ".claude2"
+        home.mkdir()
+        account = b"CLAUDE_CONFIG_DIR=" + os.fsencode(home)
+        for pid, command in (
+            (41, b"node\0/home/u/.local/bin/claude"),
+            (42, b"nodejs\0/home/u/.local/bin/claude"),
+            (43, b"node\0/home/u/.local/bin/other"),
+        ):
+            environ = write_process(root, pid, 1, command, account)
+            environ.with_name("exe").unlink()
+
+        attempted: list[ProcessLifetime] = []
+        report = codex_hard_stop.stop(home, root=root, kill=attempted.append, agent="claude")
+
+        self.assertEqual(attempted, [])
+        self.assertCountEqual([failure.pid for failure in report.unverified], [41, 42])
+
     def test_claude_stop_ignores_a_process_that_vanishes_during_the_scan(self) -> None:
         root = self.enterContext(isolated_hard_stop())
         home = root / ".claude2"
