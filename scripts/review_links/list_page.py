@@ -553,6 +553,11 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
     elif isinstance(content, the_list.GoNotDelivered):
         recipient = names.html(content.recipient, owner_name(names.members, content.recipient))
         body = "Go not delivered to " + recipient + by + ": " + item_text_html(content.ask.what)
+    elif isinstance(content, the_list.GoStateChanged):
+        ask = content.ask
+        body = f"Go request {html.escape(ask.ask_id)} is {html.escape(ask.state.replace('_', ' '))}" + by
+        if isinstance(ask.status, the_list.GoResult):
+            body += ": " + item_text_html(ask.status.result)
     elif isinstance(content, str):
         body = item_text_html(content) + by
     else:
@@ -842,6 +847,7 @@ def repair_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, repaired:
 
 
 MARK_READ_CLOSES_QUESTION = "Mark read closes this question."
+FEEDBACK_FORM = '<form method="post" data-feedback-form onsubmit="return false"'
 
 
 def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapshot, parking_label: str,
@@ -860,7 +866,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
         signature = route.signature if route is not None else the_list.ListQuestionRoute.CURRENT
         tooltip = (f'aria-description="{MARK_READ_CLOSES_QUESTION}" '
                    if entry.item.question_kind is the_list.QuestionItemKind.FROM_NATE else "")
-        return (f'<form method="post" data-feedback-form data-question-read data-read-receiver="{receiver}">'
+        return (FEEDBACK_FORM + f' data-question-read data-read-receiver="{receiver}">'
                 + signed_form_fields(entry, secret, ask_signature=signature) + '<input type="hidden" name="until" value="">'
                 + review_page.words_field(field, "words", 4, maxlength=10000)
                 + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
@@ -907,7 +913,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     tell = page_frame.send_button("Tell", page_frame.SendTo(recipient_name),
                                   'name="action" value="tell" disabled', show_receiver=True)
     studio_question = ' data-studio-question' if entry.item.question_kind is not the_list.NoQuestionItem.ORDINARY else ''
-    return (f'<form method="post" data-feedback-form{studio_question}>' + hidden
+    return (FEEDBACK_FORM + studio_question + '>' + hidden
             + f'<p data-parked-detail{parked}>{note}</p>'
             + '<div class="list-actions">' + remove + read + top
             + f'<div class="list-parking-actions">{start_now}<button name="action" value="unpark" id="unpark-{key}"{parked}>Unpark</button>'
@@ -1451,7 +1457,7 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
     key = html.escape(entry.key.replace('/', '-'), quote=True)
     note = 'Parked until ' + parking_label if parking_label else ''
     read = '<button name="action" value="read">Mark read</button>' if unread else ''
-    return ('<form method="post" data-feedback-form data-waiting-actions>' + signed_form_fields(entry, secret)
+    return (FEEDBACK_FORM + ' data-waiting-actions>' + signed_form_fields(entry, secret)
             + '<input type="hidden" name="words"><input type="hidden" name="until">'
             + f'<p data-parked-detail{parked}>{note}</p>'
             + '<div class="list-actions">' + read + top
@@ -3336,14 +3342,14 @@ font-weight:600;cursor:pointer}
 .list-table [data-parked]:not([data-parked="false"]) [data-list-check]{display:none}
 .list-table .list-row.open :is([data-parked-note],[data-scheduled-note]){display:none}
 .list-state.scheduled{color:light-dark(#12666d,#62d7dd);background:light-dark(#e7f7f8,#103238)}
-.list-park [data-later-menu]{width:min(34rem,calc(100vw - 32px));max-height:calc(100dvh - 32px);overflow:auto;
+.list-park [data-later-menu]{max-height:calc(100dvh - 32px);overflow:auto;
  transform:translate(var(--list-picker-x,0px),var(--list-picker-y,0px))}
-.list-park [data-later-menu] [data-later-preset]{display:block;width:calc(50% - 12px);margin:6px 6px 4px}
+.list-park [data-later-menu] [data-later-preset]{display:block;width:calc(100% - 12px);margin:6px 6px 4px}
 .list-park [data-later-custom]:not([hidden]){display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px 12px;align-items:start}
 .list-park[data-park-only] [data-later-custom]:not([hidden]){grid-template-columns:minmax(0,1fr)}
 .list-park .later-save{grid-column:1 / -1}
 .list-schedule-fields{display:grid;gap:6px;min-width:0}
-.list-schedule-fields small{color:var(--ink-2)}
+.list-schedule-fields small{color:var(--ink-2);contain:inline-size;overflow-wrap:anywhere}
 .list-schedule-fields textarea{width:100%;box-sizing:border-box;margin:0;resize:vertical}
 :is(.list-schedule-fields,.list-schedule-dialog) :is(select,input:not([type=radio])){
  font:inherit;padding:5px 7px;min-width:0;max-width:100%;border:1px solid var(--line);
@@ -3371,12 +3377,10 @@ font-weight:600;cursor:pointer}
 .list-schedule-dialog [data-weekday]{border-radius:50%;min-width:34px}
 :is([data-schedule-status],[data-dialog-status],[data-repeat-start-status]):empty{display:none}
 @media(max-width:1100px){
- .list-park [data-later-menu]{width:min(20rem,calc(100vw - 32px))}
  .list-park [data-later-custom]:not([hidden]){grid-template-columns:minmax(0,1fr)}
- .list-park [data-later-menu] [data-later-preset]{width:calc(100% - 12px)}
 }
 @media(max-width:620px){
- .list-park [data-later-menu]{position:fixed;inset:16px;bottom:auto;width:auto;max-width:none;transform:none}
+ .list-park [data-later-menu]{position:fixed;inset:16px auto auto 16px;max-width:calc(100% - 32px);transform:none}
  .list-parking-actions{flex-wrap:wrap;justify-content:flex-end}
 }
 .list-table:has([data-later-menu]:not([hidden]),.list-eta:focus-visible),
@@ -3856,6 +3860,9 @@ const chipFor=data=>{
   parked,data.unreadDelivery==='true',data.openQuestion==='true')];
 };
 let content=document.querySelector('[data-list]');
+function hiddenListControl(control){
+ return control.closest('[data-list-item][hidden],[data-list-item] [data-detail][hidden],[data-record-motion]');
+}
 /** @type {{item: HTMLTableSectionElement, latest: HTMLTableSectionElement, session: number, revision: string} | undefined} */
 let pendingStudioQuestionUpdate;
 const listAliases=new WeakMap();
@@ -5604,6 +5611,7 @@ function bindFeedbackForm(form,view=tableView){
   };
   form.addEventListener('submit',event=>{
    event.preventDefault();
+   if(hiddenListControl(form)) return;
    void submit(event.submitter);
   });
 }
@@ -6393,6 +6401,11 @@ async function unlinkListItem(button){
   restore:()=>saveLinkedItem(key,signed,'undo-unlink-item',request,freshListRequest(signed.request)),
   failure:'Could not restore #'+number+'.'});
 }
+document.addEventListener('click',event=>{
+ if(!(event.target instanceof Element) || !hiddenListControl(event.target)) return;
+ event.preventDefault();
+ event.stopPropagation();
+},true);
 document.addEventListener('click',event=>{
  const unlink=event.target instanceof Element && event.target.closest('[data-unlink-item]');
  if(unlink && !event.defaultPrevented && event.button===0){void unlinkListItem(unlink);return;}

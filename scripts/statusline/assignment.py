@@ -112,13 +112,20 @@ def read_branch(payload: dict[str, object], pwd: str, role: str) -> RenderRead[s
     return RenderRead(current_branch(payload, pwd, sources) if role == "unit-director" else "", sources)
 
 
-def read_adhoc(session_id: str) -> RenderRead[str]:
+def read_adhoc(session_id: str, members: staff.StaffSnapshot) -> RenderRead[str]:
+    """The review count of the session, named by the staff id in the record this render already read."""
     sources = RenderSources()
     value = ""
     if session_id and Path(session_id).name == session_id and not session_id.startswith("."):
+        from scripts.message import review_hold
         from scripts.statusline import adhoc_items
 
-        path = Path.home() / ".local/state/adhoc_review" / session_id
+        row = members.by_current_session(session_id)
+        try:
+            path = review_hold.count_file(review_hold.ReviewKey(session_id if row is None else str(row.id)))
+        except ValueError:
+            sources.complete = False
+            return RenderRead(value, sources)
         sources.watch(path)
         try:
             value = adhoc_items.read_row(path)
@@ -396,7 +403,7 @@ def render_status(*, remote: bool) -> None:
     pwd = next((value for option, name, value in zip(sys.argv, sys.argv[1:], sys.argv[2:])
                 if option == "--arg" and name == "pwd"), os.getcwd())
     branch = read_branch(payload, pwd, role)
-    adhoc = read_adhoc(session_id)
+    adhoc = read_adhoc(session_id, members.value)
     actions = read_actions(remote=remote)
     if actions.value.refresh_due:
         from scripts.lib import conf
