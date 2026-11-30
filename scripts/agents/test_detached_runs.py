@@ -2278,6 +2278,103 @@ sys.exit(1)
                 self.assertEqual(released, [(saved_slice, "finished", "populated 0\n")])
                 self.sent.clear()
 
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_start_retries_a_failed_slice_stop_after_the_run_files_move(self) -> None:
+        record, cgroups, events = self.record_populated_slice()
+        identity = worker_lifecycle.read_json_object(record)["command_slice"]
+        assert process_stop.is_slice_identity(identity)
+        _ = events.write_text("populated 0\n")
+        index = self.root / "state/detached-runs/failed-slice-stops.json"
+        systemctl = MagicMock(side_effect=[
+            subprocess.CompletedProcess[str]([], 1, "", "fixture manager unavailable"),
+            subprocess.CompletedProcess[str]([], 0, "", ""),
+        ])
+        stop = ["systemctl", "--user", "--no-block", "stop", "--", identity["unit"]]
+        with (patch.object(process_stop, "CGROUP_ROOT", cgroups),
+              patch.object(process_stop, "SYSTEM_CGROUP_ROOT", cgroups),
+              patch.object(process_stop, "subprocess", SimpleNamespace(run=systemctl)),
+              patch.object(detached_runs, "_run", return_value=0),
+              patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker()),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(self.supervise(record)["status"], "finished")
+            systemctl.assert_called_once_with(stop, capture_output=True, text=True, check=False, env=ANY)
+            self.assertIn("fixture manager unavailable", errors.getvalue())
+            self.assertTrue(index.is_file(), "the failed stop must survive outside the run folder")
+            self.assertEqual(cast(object, json.loads(index.read_text())), [identity])
+
+            _ = record.parent.rename(self.root / "old-run-files")
+            supervisor, _ = self.start(["next command"])
+            supervisor.assert_called_once()
+            self.assertEqual(systemctl.call_args_list, [call(stop, capture_output=True, text=True, check=False, env=ANY)] * 2)
+            self.assertEqual(cast(object, json.loads(index.read_text())), [])
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_start_and_failed_stop_recover_from_an_invalid_slice_index(self) -> None:
+        index = self.root / "state/detached-runs/failed-slice-stops.json"
+        index.parent.mkdir(parents=True)
+        depth = 20_000
+        invalid = {"bad JSON": "[", "wrong shape": "{}", "deep nesting": "[" * depth + "]" * depth}
+        systemctl = MagicMock(return_value=subprocess.CompletedProcess[str]([], 1, "", "manager unavailable"))
+        for case, data in invalid.items():
+            with (patch.object(process_stop, "subprocess", SimpleNamespace(run=systemctl)),
+                  patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker()),
+                  contextlib.redirect_stderr(io.StringIO()) as errors):
+                _ = index.write_text(data, encoding="utf-8")
+                with self.subTest(case=case, operation="start"):
+                    supervisor, _ = self.start(["next command", case])
+                    supervisor.assert_called_once()
+                    self.assertEqual(sum(str(index) in line for line in errors.getvalue().splitlines()), 1)
+
+                _ = errors.seek(0)
+                _ = errors.truncate()
+                shutil.rmtree(self.root / "cgroups", ignore_errors=True)
+                record, cgroups, events = self.record_populated_slice()
+                identity = worker_lifecycle.read_json_object(record)["command_slice"]
+                assert process_stop.is_slice_identity(identity)
+                _ = events.write_text("populated 0\n")
+                with (self.subTest(case=case, operation="save"),
+                      patch.object(process_stop, "CGROUP_ROOT", cgroups),
+                      patch.object(process_stop, "SYSTEM_CGROUP_ROOT", cgroups),
+                      patch.object(detached_runs, "_run", return_value=0)):
+                    self.assertEqual(self.supervise(record)["status"], "finished")
+                    saved = index.read_text()
+                    self.assertTrue(saved != data, "the next failed stop must replace the invalid index")
+                    self.assertEqual(cast(object, json.loads(saved)), [identity])
+                    self.assertEqual(sum(str(index) in line for line in errors.getvalue().splitlines()), 1)
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_slice_retry_releases_the_index_lock_and_keeps_new_entries(self) -> None:
+        record, cgroups, events = self.record_populated_slice()
+        identity = worker_lifecycle.read_json_object(record)["command_slice"]
+        assert process_stop.is_slice_identity(identity)
+        self.update_record(record, status="finished")
+        _ = events.write_text("populated 0\n")
+        index = self.root / "state/detached-runs/failed-slice-stops.json"
+        index.parent.mkdir(parents=True)
+        _ = index.write_text(json.dumps([identity]), encoding="utf-8")
+        new_unit = "builds-detached-r2.slice"
+        new_entry: process_stop.RunSliceIdentity = {
+            **identity, "unit": new_unit, "path": str(Path(identity["path"]).with_name(new_unit)),
+        }
+
+        def stop(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(command[-1], identity["unit"])
+            with index.with_suffix(".record.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    self.fail("systemctl ran with the index lock held")
+                _ = index.write_text(json.dumps([identity, new_entry]), encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with (patch.object(process_stop, "CGROUP_ROOT", cgroups),
+              patch.object(process_stop, "SYSTEM_CGROUP_ROOT", cgroups),
+              patch.object(process_stop, "subprocess", SimpleNamespace(run=stop)),
+              patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker())):
+            supervisor, _ = self.start(["next command"])
+        supervisor.assert_called_once()
+        self.assertEqual(cast(object, json.loads(index.read_text())), [new_entry])
+
     def record_populated_slice(self) -> tuple[Path, Path, Path]:
         path = self.record(["fixture command"])
         cgroups = self.root / "cgroups"
@@ -3889,6 +3986,16 @@ class PaneRunDeliveryTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.fixture = set_up_fixture(self.addCleanup, pane_support.WorkerPaneTests())
+        popen = cast(Callable[..., object], subprocess.Popen)
+        deferred_delivery = [str(Path(detached_runs.__file__).resolve()), "deliver-deferred"]
+
+        def spawn(args: object, *positional: object, **options: object) -> object:
+            if isinstance(args, list) and args[1:3] == deferred_delivery:
+                # A fresh process cannot use the in-process pane and sender fixtures.
+                return SimpleNamespace(wait=lambda: 0)
+            return popen(args, *positional, **options)
+
+        _ = self.enterContext(patch.object(subprocess, "Popen", new=spawn))
         self.inputs = []
         self.notices = []
         self.defer_transcript = False
@@ -4766,6 +4873,23 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(self.inputs, inputs)
         alerts = [text for _, text in self.notices if f"Detached run {record['run_id']}. Result delivery is unconfirmed." in text]
         self.assertEqual(len(alerts), 1)
+
+    def test_fixture_does_not_start_a_deferred_delivery_child(self) -> None:
+        with contextlib.ExitStack() as contexts:
+            spawn = contexts.enter_context(patch.object(subprocess, "Popen", wraps=subprocess.Popen))
+            case = set_up_fixture(contexts.callback, PaneRunDeliveryTests("runTest"))
+            worker = case.fixture.worker()
+            record = case.record(worker, "late-delivery")
+            path = Path(record["log"]).with_suffix(".json")
+            record.update(status="finished", pid=DEAD_PID, exit_code=0,
+                          delivery=detached_runs.WORKER_READINESS_PENDING)
+            write_text_atomic(path, json.dumps(record))
+
+            spawn.reset_mock()
+            # Record a launch on the old fixture without starting a child.
+            spawn.return_value = SimpleNamespace(wait=lambda: 0)
+            detached_runs.resume_pending_worker_results(case.run_dir, worker.id)
+            spawn.assert_not_called()
 
     def test_hook_recovers_done_after_a_result_from_an_earlier_pass(self) -> None:
         for delivery in ("confirmed", "running marker", "quoted in another dispatch", "later ordinary reply"):
