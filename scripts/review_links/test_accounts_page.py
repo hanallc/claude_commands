@@ -3251,6 +3251,30 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(conf.read("accounts").text("claude_credit_accounts"), "all")
         self.assertFalse(live_settings.journal_path().exists())
 
+    def test_claude_credit_saves_refuse_mixed_and_invalid_values(self) -> None:
+        config = conf.path("accounts")
+        key = agent_accounts.CLAUDE_CREDIT_USE_KEY
+        invalid = ("all claude2", "none claude2", "all none", "codex2", "claude02", "")
+        with (patch.object(main_publish, "checkout_of", return_value=config.parent),
+              patch.object(waiting_rows.LockedJournal, "restore", autospec=True),
+              patch.object(accounts, "claude_status_labels_on_both_machines") as peer):
+            for value in invalid:
+                with self.subTest(value=value):
+                    _ = write_config_fixture(config, f"{key}=all\n")
+                    before = config.read_bytes()
+                    with self.assertRaisesRegex(conf.Unusable, "Use all, none"):
+                        _ = live_settings.stage_save(live_settings.WaitingChange("accounts", key, value, "Fixture."))
+                    self.assertEqual(config.read_bytes(), before)
+                    self.assertFalse(live_settings.journal_path().exists())
+            _ = write_config_fixture(config, f"{key}=all claude2\n")
+            before = config.read_bytes()
+            for enabled in (False, True):
+                with self.assertRaisesRegex(conf.Unusable, "Use all, none"):
+                    _ = live_settings.stage_credit_use("claude2", enabled, describe=lambda old, new: f"{old} to {new}")
+            self.assertEqual(config.read_bytes(), before)
+            self.assertFalse(live_settings.journal_path().exists())
+        peer.assert_not_called()
+
     def test_claude_credit_switch_forwards_the_action_from_the_mac(self) -> None:
         args = ["claude1", "off", "--why", "Fixture reason.", "--user-words", "Fixture approval."]
         with (patch.object(platform, "system", return_value="Darwin"),

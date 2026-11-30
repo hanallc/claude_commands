@@ -29,12 +29,12 @@ from scripts.lib.waiting_rows import (
     model_color_value, move_target, named_row, publish_setting_text, published_orders, replace_value, show, tree_value,
 )
 from scripts.production import producer_map_rows
+from scripts.whoami import agent_accounts
 from scripts.whoami.note_file import InvalidAccountLabel, NumberedAccountLabel, parse_account_label
 
 SAVE_ORDER_ENV = "LIVE_SETTINGS_SAVE_ORDER"
 CREDIT_USE_STEM = "accounts"
 CREDIT_USE_KEY = "codex_credit_accounts"
-CLAUDE_CREDIT_USE_KEY = "claude_credit_accounts"
 
 
 @dataclass(frozen=True)
@@ -74,6 +74,15 @@ class UnchangedSave:
 def check_value_line(stem: str, key: str, value: str) -> None:
     if value and value.splitlines() != [value]:
         raise conf.Unusable(f"{stem}: {key}: value must fit on one line")
+    if stem == CREDIT_USE_STEM and key == agent_accounts.CLAUDE_CREDIT_USE_KEY:
+        _ = _claude_credit_accounts(value)
+
+
+def _claude_credit_accounts(value: str) -> agent_accounts.AllClaudeCreditAccounts | agent_accounts.NamedClaudeCreditAccounts:
+    try:
+        return agent_accounts.parse_claude_credit_accounts(value)
+    except ValueError as error:
+        raise conf.Unusable(f"{agent_accounts.CLAUDE_CREDIT_USE_KEY}: {error}") from error
 
 
 @dataclass(frozen=True)
@@ -163,7 +172,7 @@ def is_codex_credit_label(label: str) -> bool:
 
 
 def credit_use_key(tool: Literal["claude", "codex"]) -> str:
-    return CLAUDE_CREDIT_USE_KEY if tool == "claude" else CREDIT_USE_KEY
+    return agent_accounts.CLAUDE_CREDIT_USE_KEY if tool == "claude" else CREDIT_USE_KEY
 
 
 def stage_credit_use(label: str, enabled: bool, *,
@@ -177,8 +186,14 @@ def stage_credit_use(label: str, enabled: bool, *,
     with locked_journal(journal_path()) as pending:
         pending.restore(checkout, "HEAD")
         line, current = conf.editable_line(stem, key)
-        all_claude = account.tool == "claude" and current == "all"
-        labels = set(current.split()) - {"none"}
+        all_claude = False
+        labels: set[str]
+        if account.tool == "claude":
+            allowed = _claude_credit_accounts(current)
+            all_claude = isinstance(allowed, agent_accounts.AllClaudeCreditAccounts)
+            labels = set(allowed.labels) if isinstance(allowed, agent_accounts.NamedClaudeCreditAccounts) else set()
+        else:
+            labels = set(current.split()) - {"none"}
         if (all_claude or label in labels) == enabled:
             return UnchangedSave()
         if all_claude:
@@ -187,6 +202,7 @@ def stage_credit_use(label: str, enabled: bool, *,
             labels = set(claude_status_labels_on_both_machines())
         updated = labels | {label} if enabled else labels - {label}
         value = " ".join(sorted(updated)) or "none"
+        check_value_line(stem, key, value)
         conf.check(stem, key, value)
         change = WaitingChange(stem, key, value, describe(current, value))
         saved = _record_save(pending, change, ExistingSetting(line, current))

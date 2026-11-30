@@ -35,9 +35,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone, tzinfo
 from decimal import Decimal, DecimalException
 from enum import Enum, StrEnum
+from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
 from collections.abc import Awaitable, Iterator, Mapping
+from threading import Lock
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from zoneinfo import ZoneInfo
 
@@ -109,10 +111,51 @@ def codex_credits_setting(label: str) -> CodexCreditsSetting:
     return CreditsOn() if label in codex_credit_accounts() else CreditsOff()
 
 
+CLAUDE_CREDIT_USE_KEY = "claude_credit_accounts"
+_claude_credit_warning_lock = Lock()
+
+
+@dataclass(frozen=True)
+class AllClaudeCreditAccounts:
+    """Every Claude account may use credits."""
+
+
+@dataclass(frozen=True)
+class NamedClaudeCreditAccounts:
+    """Only these Claude accounts may use credits."""
+
+    labels: frozenset[str]
+
+
+def parse_claude_credit_accounts(value: str) -> AllClaudeCreditAccounts | NamedClaudeCreditAccounts:
+    """Read all, none, or a list of numbered Claude labels."""
+    labels = value.split()
+    if labels == ["all"]:
+        return AllClaudeCreditAccounts()
+    if labels == ["none"]:
+        return NamedClaudeCreditAccounts(frozenset())
+    if labels and all(re.fullmatch(r"claude[1-9][0-9]*", label) for label in labels):
+        return NamedClaudeCreditAccounts(frozenset(labels))
+    raise ValueError("Use all, none, or a space-separated list of claudeN labels.")
+
+
+@lru_cache(maxsize=64)
+def _report_invalid_claude_credit_accounts(_stamp: conf.ConfigurationStamp | conf.UnstampedConfiguration,
+                                           reason: str) -> None:
+    print(f"warning: {reason} Credits stay on for every Claude account.", file=sys.stderr)
+
+
 def claude_credits_setting(label: str) -> CreditUseSetting:
-    """Read whether the local setting allows the Claude account to use credits."""
-    value = conf.read("accounts").value("claude_credit_accounts", str, default="all")
-    return CreditsOn() if value == "all" or label in value.split() else CreditsOff()
+    """Read the Claude credit policy. An invalid policy keeps credits on."""
+    settings = conf.read("accounts")
+    try:
+        allowed = settings.value(CLAUDE_CREDIT_USE_KEY, parse_claude_credit_accounts,
+                                 default=AllClaudeCreditAccounts(), recover_invalid=False)
+    except conf.Unusable as error:
+        with _claude_credit_warning_lock:
+            _report_invalid_claude_credit_accounts(settings.stamp, str(error))
+        return CreditsOn()
+    return CreditsOn() if isinstance(allowed, AllClaudeCreditAccounts) or label in allowed.labels else CreditsOff()
 
 
 class ClaudeProviderCreditUse(StrEnum):

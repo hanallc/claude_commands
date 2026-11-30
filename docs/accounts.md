@@ -150,6 +150,8 @@ Codex `use_credits` is true only when `codex_credit_accounts` in `config/account
 On the console Accounts page, Claude credits show the reported credit use and any available USD balance, spend, and limit.
 Set `claude_credit_accounts` in `config/accounts.conf` to `all` or to a space-separated list of labels.
 The default is `all`. Use `none` for an empty list.
+Use `all` and `none` alone. Saves reject mixed or invalid values.
+If the live value is invalid, the reader reports it and leaves credit use on for every account.
 The Enabled switch changes this setting for one account.
 
 The JSON has no login or folder fields. `--json` cannot be combined with `--detail`.

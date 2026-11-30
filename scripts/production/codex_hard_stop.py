@@ -22,7 +22,7 @@ from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
 
 CLEANUP_HOME_ENV = "CODEX_HARD_STOP_HOME"
 CLEANUP_REQUEST_ENV = "CODEX_HARD_STOP_REQUEST"
-NO_PROTECTED_SESSIONS: frozenset[str] = frozenset()
+CLAUDE_AUTH_OVERRIDE_PREFIXES = (b"ANTHROPIC_AUTH_TOKEN=", b"CLAUDE_CODE_OAUTH_TOKEN=", b"ANTHROPIC_API_KEY=")
 
 
 class HardStopUnsupported(OSError):
@@ -36,6 +36,10 @@ class ProcessNotEligible(Enum):
 
 class StopWithoutCleanup(Enum):
     REQUESTED = "the caller does not save a cleanup request"
+
+
+class StopWithoutMoveGuard(Enum):
+    REQUESTED = "the caller does not check Claude move coverage"
 
 
 class WorkerCleanupTarget(TypedDict):
@@ -172,8 +176,7 @@ def _verify_process_home(root: Path, process: AccountProcess, home: AccountDirec
     if (_process_home(entry / "root", directory) != home
             or process_start.proc_table_start(pid, root) != process_start.Started(process.lifetime.start)):
         return ProcessNotEligible.NO_LIVE_MATCH
-    if agent == "claude" and any(
-            value.startswith((b"CLAUDE_CODE_OAUTH_TOKEN=", b"ANTHROPIC_API_KEY=")) for value in environment):
+    if agent == "claude" and any(entry.startswith(CLAUDE_AUTH_OVERRIDE_PREFIXES) for entry in environment):
         return ProcessNotEligible.CLAUDE_AUTH_OVERRIDE
     return VerifiedAccountHome.MATCH
 
@@ -312,18 +315,9 @@ def _remaining_processes(processes: set[ProcessLifetime], root: Path) -> tuple[P
     return tuple(remaining)
 
 
-def _covered_by_claude_move(pid: int, protected_sessions: frozenset[str]) -> bool:
-    from scripts.production import staff
-
-    try:
-        return staff.runtime_id(pid) in protected_sessions
-    except (OSError, ValueError, staff.StaffRefused):
-        return False
-
-
 def stop_live(home: Path, *,
               agent: AgentKind = "codex",
-              protected_sessions: frozenset[str] = NO_PROTECTED_SESSIONS,
+              move_guard: Callable[[AccountProcess], bool] | StopWithoutMoveGuard = StopWithoutMoveGuard.REQUESTED,
               before_signal: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED,
               after_signals: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED) -> HardStopReport:
     """Check every pinned match, then send SIGKILL."""
@@ -345,7 +339,7 @@ def stop_live(home: Path, *,
             except OSError as error:
                 unverified.append(ProcessStopFailure(process.pid, str(error)))
             else:
-                if agent == "claude" and protected_sessions and _covered_by_claude_move(process.pid, protected_sessions):
+                if agent == "claude" and not isinstance(move_guard, StopWithoutMoveGuard) and move_guard(member.member):
                     continue
                 checked[member] = descriptor
         if not checked:

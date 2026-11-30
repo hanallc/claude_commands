@@ -2074,29 +2074,63 @@ def _stop_exhausted_claude_accounts(notes: list[AgentNote], selection: ClaudeAcc
     log = (refusal_watch.run_auto_moves(now, moved_groups=frozenset(accounts.CLAUDE_GROUPS) - due)
            if due else [])
     with ExitStack() as claims:
+        busy_groups: set[role_map.ClaudeGroup] = set()
         for group in accounts.CLAUDE_GROUPS:
             try:
                 _ = claims.enter_context(accounts.claim_group_selection(group))
             except accounts.GroupMoveBusy:
-                continue
-        protected_sessions = _active_claude_move_sessions()
+                busy_groups.add(group)
+        protection = _claude_move_protection(busy_groups)
         with state_file(stop_on_mode_entry=False) as state:
             for identity in targets:
                 if _claude_stop_is_due(identity, clock(), stale_after):
-                    _ = _stop_account(state, identity, clock, [], protected_sessions=protected_sessions)
+                    _ = _stop_account(state, identity, clock, [], move_guard=protection.protects)
     return log
 
 
-def _active_claude_move_sessions() -> frozenset[str]:
+@dataclass(frozen=True)
+class ClaudeMoveProtection:
+    sessions: frozenset[str]
+    staff_coverage_unverified: bool = False
+
+    def protects(self, process: codex_hard_stop.AccountProcess) -> bool:
+        from scripts.production import staff
+
+        if not self.sessions and not self.staff_coverage_unverified:
+            return False
+        try:
+            identity = staff.runtime_id(process.lifetime.pid)
+        except (OSError, ValueError, staff.StaffRefused):
+            identity = ""
+        if identity:
+            return identity in self.sessions or self.staff_coverage_unverified
+        # An explicit print command cannot be a live group member.
+        offset = 2 if Path(process.executable).name in {"node", "nodejs"} else 1
+        return process.arguments[offset:offset + 1] not in {("-p",), ("--print",)}
+
+
+def _claude_move_protection(busy_groups: set[role_map.ClaudeGroup]) -> ClaudeMoveProtection:
     from scripts.production import staff
 
     members = tuple(row for move in moves.read_move_progress() if move.group in role_map.CLAUDE_GROUPS
                     for row in move.members if isinstance(row.state, (moves.MoveQueued, moves.MemberMoving)))
     sessions = {row.member.reference for row in members if row.kind is moves.MoveMemberKind.NATIVE}
     staff_members = {staff.StaffId(row.member.reference) for row in members if row.kind is moves.MoveMemberKind.STAFF}
-    if staff_members:
-        sessions.update(str(row.current_session) for row in staff.local_snapshot().rows if row.id in staff_members)
-    return frozenset(sessions)
+    if not busy_groups and not staff_members:
+        return ClaudeMoveProtection(frozenset(sessions))
+    try:
+        record = staff.local_snapshot()
+    except (OSError, ValueError, staff.StaffRefused, RecursionError) as error:
+        print(f"quota-alert: cannot check Claude move coverage: {error}", file=sys.stderr)
+        return ClaudeMoveProtection(frozenset(sessions), staff_coverage_unverified=True)
+    busy_kinds = {group.removesuffix("s") for group in busy_groups}
+    for row in record.rows:
+        if row.id in staff_members or row.kind in busy_kinds:
+            sessions.update((str(row.id), str(row.current_session)))
+    unresolved = staff_members.difference(record.rows_by_id)
+    if unresolved:
+        print("quota-alert: cannot check Claude move coverage: a move member has no staff row", file=sys.stderr)
+    return ClaudeMoveProtection(frozenset(sessions), staff_coverage_unverified=bool(unresolved))
 
 
 def _claude_stop_is_due(owner: agent_accounts.NumberedAccount, now: datetime, stale_after: timedelta) -> bool:
@@ -2244,7 +2278,8 @@ def _verify_unresolved_cleanup(request: WeeklyZeroStopCleanup, fault: Unresolved
 
 def _stop_account(state: State, owner: agent_accounts.KnownCodexAccount | agent_accounts.NumberedAccount,
                   clock: Callable[[], datetime], pending_owner_lookups: list[Callable[[], None]], *,
-                  protected_sessions: frozenset[str] = codex_hard_stop.NO_PROTECTED_SESSIONS) -> bool:
+                  move_guard: Callable[[codex_hard_stop.AccountProcess], bool] | codex_hard_stop.StopWithoutMoveGuard
+                  = codex_hard_stop.StopWithoutMoveGuard.REQUESTED) -> bool:
     cleanups = state.setdefault("weekly_zero_stop_cleanups", {})
     captured: dict[str, WeeklyZeroStopCleanup] = {}
     captured_at = datetime.now(timezone.utc).timestamp()
@@ -2286,7 +2321,7 @@ def _stop_account(state: State, owner: agent_accounts.KnownCodexAccount | agent_
         try:
             if isinstance(owner, agent_accounts.NumberedAccount):
                 report = codex_hard_stop.stop_live(owner.home, agent="claude", before_signal=save_request,
-                                                   protected_sessions=protected_sessions)
+                                                   move_guard=move_guard)
             else:
                 report = codex_hard_stop.stop_live(owner.home, before_signal=save_request, after_signals=queue_owner_lookup)
         except (OSError, ValueError) as error:

@@ -55,7 +55,10 @@ A zero reading for a known future reset triggers the prepared move check for its
 The move keeps the configured order, hold, and target checks.
 The stop runs on natedev only.
 It stops verified Claude processes on the exhausted account unless an active group move covers them.
-It skips processes with `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`.
+It skips processes with `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY`.
+It checks only whether these variables are present.
+If a group move holds its lock, the pass defers that group's members while the move can publish its claims.
+If the staff record is unreadable, the pass reports the failure once and defers processes with uncertain move coverage.
 The stop checks the login and credit policy again before it sends signals.
 It uses `CLAUDE_CONFIG_DIR` or the process's default Claude directory and pins the matching process lifetime.
 The pass records the process lifetimes before it sends SIGKILL and logs each signal.

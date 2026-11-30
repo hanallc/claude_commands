@@ -39,13 +39,39 @@ class CodexHardStopTests(unittest.TestCase):
             (50, b"/opt/claude", account + b"\0CLAUDE_CODE_OAUTH_TOKEN=", ""),
             (51, b"/opt/claude", account + b"\0ANTHROPIC_API_KEY=", ""),
             (52, b"/opt/claude", account + b"\0OTHER_ANTHROPIC_API_KEY=", ""),
+            (53, b"/opt/claude", account + b"\0ANTHROPIC_AUTH_TOKEN=", ""),
         ):
             _ = write_process(root, pid, 1, command, environment, executable=executable)
         attempted: list[ProcessLifetime] = []
         report = codex_hard_stop.stop(home, root=root, kill=attempted.append, agent="claude")
         self.assertCountEqual(attempted, [ProcessLifetime(pid, str(pid)) for pid in (41, 42, 43, 52)])
         self.assertCountEqual(report.killed, [41, 42, 43, 52])
-        self.assertCountEqual([failure.pid for failure in report.unverified], [47, 48, 50, 51])
+        self.assertCountEqual([failure.pid for failure in report.unverified], [47, 48, 50, 51, 53])
+
+    def test_live_claude_stop_rechecks_authentication_override_after_pinning(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        shutdown = root / "shutdown.conf"
+        _ = shutdown.write_text("# whole: 1..\nkill_grace_seconds=2\n")
+        _ = self.enterContext(mock.patch.object(conf, "read", return_value=conf.read(shutdown)))
+        home = root / ".claude"
+        home.mkdir()
+        pid = 12001
+        account = b"CLAUDE_CONFIG_DIR=" + os.fsencode(home)
+        environment = write_process(root, pid, 1, b"/opt/claude", account)
+
+        @contextmanager
+        def pin(process: ProcessLifetime) -> Generator[int]:
+            self.assertEqual(process, ProcessLifetime(pid, str(pid)))
+            _ = environment.write_bytes(account + b"\0ANTHROPIC_AUTH_TOKEN=\0")
+            yield 1
+
+        with (mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
+              mock.patch.object(signal, "pidfd_send_signal", create=True) as send):
+            report = codex_hard_stop.stop_live(home, agent="claude")
+
+        send.assert_not_called()
+        self.assertEqual(report.killed, ())
+        self.assertEqual([failure.pid for failure in report.unverified], [pid])
 
     def test_stops_only_readable_processes_with_the_matching_home_except_claude(self) -> None:
         root = self.enterContext(isolated_hard_stop())
