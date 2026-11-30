@@ -6113,6 +6113,8 @@ function applyListSnapshot(fresh){
  if(versionHost && nextItem) nextItem.querySelector('.list-toggle').disabled=true;
  if(key && !nextItem) tableView.closeCard(key);
  const deferred=retainOpenStudioQuestion(tableView.openItem,nextItem);
+ // Keep the caret open when the refresh first measures the new header.
+ if(nextItem && recordIsOpen(tableView.openItem)) nextItem.querySelector('.list-toggle').setAttribute('aria-expanded','true');
  const links=!deferred && nextItem && !nextItem.dataset.listReviewVersion &&
   recordDetails(nextItem).querySelector('[data-list-review-links]');
  // Keep the title, status, and actions that the page frame observes.

@@ -1780,7 +1780,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
         self.assertEqual(the_list.load(MORTY.id, item.id), item)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_studio_enter_saves_title_and_undo_restores_it(self) -> None:
+    def test_browser_studio_saves_title_and_undo_restores_it(self) -> None:
         item = self.add("Review Studio labels", number=1)
         revised = "Save Studio labels"
         with self.studio_title_browser() as browser:
@@ -1793,27 +1793,53 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
             self.assertEqual(self.title_eval(browser,
                 "titleRow(1).querySelector('[data-title-error]:not([hidden])')?.textContent"), "Enter a title.")
             self.assertEqual(the_list.load(MORTY.id, item.id), item)
-            _ = browser.command("Input.insertText", {"text": revised}, browser.session)
-            self.title_key(browser, "Enter")
             undo = "document.querySelector('[aria-label=\"Undo title change\"]')"
-            _ = self.title_eval(browser, f"titleWait(()=>{undo})")
-            self.assertEqual(self.title_eval(browser, "titleText(1)"), revised)
-            self.assertEqual(self.title_eval(browser, f"""
+            for submit in ("Enter", "Save"):
+                with self.subTest(submit=submit):
+                    if submit == "Save":
+                        _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
+                    _ = browser.command("Input.insertText", {"text": revised}, browser.session)
+                    _ = self.title_eval(browser, """
+(() => {
+ const header=titleRow(1).querySelector('.list-row');
+ window.savedTitleRow=null;
+ const observer=new MutationObserver(()=>{
+  const row=titleRow(1);
+  if(row.querySelector('.list-row')===header) return;
+  observer.disconnect();
+  const detail=row.querySelector('[data-detail]');
+  const transform=getComputedStyle(row.querySelector('.list-chevron')).transform;
+  const caret=new DOMMatrixReadOnly(transform==='none' ? undefined : transform);
+  window.savedTitleRow=[recordIsOpen(row),detail.getClientRects().length>0,caret.b];
+ });
+ observer.observe(document.body,{childList:true,subtree:true});
+})()
+""")
+                    if submit == "Enter":
+                        self.title_key(browser, "Enter")
+                    else:
+                        _ = self.title_eval(browser,
+                            "titleRow(1).querySelector('[data-title-editor] button[type=submit]').click()")
+                    _ = self.title_eval(browser, f"titleWait(()=>{undo} && savedTitleRow)")
+                    self.assertEqual(self.title_eval(browser, "titleText(1)"), revised)
+                    saved_row = self.title_eval(browser, "savedTitleRow")
+                    self.assertEqual(self.title_eval(browser, f"""
 (() => {{
  const notice={undo}.parentElement;
  return [notice.parentElement.id,getComputedStyle(notice.parentElement).position,
          notice.classList.contains('list-action-notice'),notice.getAnimations()[0].effect.getKeyframes().at(-1).opacity];
 }})()
 """), ["list-tag-notices", "fixed", True, "0"])
-            saved = the_list.load(MORTY.id, item.id)
-            self.assertEqual(saved.title, revised)
-            self.assertEqual(saved.log[-1].source, "nate")
-            self.assertEqual(saved.log[-1].what, the_list.FieldChange("Updated", {"title": revised}))
-            _ = self.title_eval(browser, f"{undo}.click()")
-            _ = self.title_eval(browser, """
+                    saved = the_list.load(MORTY.id, item.id)
+                    self.assertEqual(saved.title, revised)
+                    self.assertEqual(saved.log[-1].source, "nate")
+                    self.assertEqual(saved.log[-1].what, the_list.FieldChange("Updated", {"title": revised}))
+                    _ = self.title_eval(browser, f"{undo}.click()")
+                    _ = self.title_eval(browser, """
  titleWait(()=>titleText(1)==='Review Studio labels' &&
                !document.querySelector('[aria-label="Undo title change"]'))
 """)
+                    self.assertEqual(saved_row, [True, True, 1])
         restored = the_list.load(MORTY.id, item.id)
         self.assertEqual(restored.title, item.title)
         self.assertEqual(restored.log[-1].source, "nate")
