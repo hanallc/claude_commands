@@ -6445,6 +6445,7 @@ print('200', end='')
             _ = os.environ.pop(process_stop.DETACHED_SLICE_ENV, None)
             assignment, binding, sidecar = assigned_cloud_fixture(fixture, ledger.CostLedger(self.state),
                                                                    ('gate.py', '--tests-only'))
+            text_setting(fixture.root / 'cloud_gate.conf', 'regions', conf.read(binding.account_settings).text('region'))
             journal = gate_dispatch.GateDispatchJournal(binding.journal)
             key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
 
