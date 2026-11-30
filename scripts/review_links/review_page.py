@@ -433,8 +433,6 @@ def retain_record_assets(item: ReviewItem, status: change_page.DeliveryStatus,
 SUBMISSION_EVIDENCE_STYLE = """
 .review-attachments img{max-width:min(240px,100%);max-height:160px;object-fit:contain;margin-inline-end:8px}
 .page-state-box[data-submission-page-state]{margin:12px 0 0;padding:12px 14px}
-[data-submission-page-state]>details>summary{min-height:24px}
-[data-submission-page-state] .page-state{margin-top:8px}
 [data-submission-page-state] img{max-width:min(420px,100%);max-height:270px;object-fit:contain}
 """
 
@@ -461,17 +459,12 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission) -> str
                 +'</p><dl>'+cells+'</dl><p>'+reading+'</p><p>'+html.escape(segments)
                 +'</p><strong>'+html.escape(evidence.tip_title)+'</strong><p>'+html.escape(evidence.tip_status)
                 +'</p><dl>'+tip+'</dl></section>')
-    page_data = origin.bug_page_data
-    if origin.page_state is not None:
-        screenshot = review_submissions.PAGE_SCREENSHOT
+    screenshot = review_submissions.PAGE_SCREENSHOT
+    if origin.page_state is not None and screenshot in images:
+        page_data = origin.bug_page_data
         title = origin.page_state.title or (page_data.title if page_data else origin.page)
-        body += bug_page_state_box(key, origin.page_state, title, screenshot in images)
+        body += submission_screenshot(key, title)
         images = tuple(image for image in images if image != screenshot)
-    elif isinstance(evidence, new_item_dialog.PageDataEvidence):
-        page_data = evidence
-    if page_data is not None:
-        data = json.dumps(page_data.page_data(), ensure_ascii=False, indent=2)
-        body += '<section data-submission-evidence><h3>Page data</h3><pre>'+html.escape(data)+'</pre></section>'
     if images:
         links: list[str] = []
         for at, image in enumerate(images, 1):
@@ -486,26 +479,12 @@ def attachment_url(key: str, image: new_item_dialog.ImageReference) -> str:
     return html.escape(ATTACHMENT_PATH+'?'+urlencode({'key': key, 'id': image.id}), quote=True)
 
 
-def bug_page_state_box(key: str, state: new_item_dialog.BugPageState, title: str, captured: bool) -> str:
-    """Show the Bug screenshot and keep the page details in a disclosure."""
-    errors: list[str] = []
-    for count, label in ((len(state.notices), 'error line'), (len(state.script_errors), 'script error')):
-        if count:
-            errors.append(f'{count} {label}'+('' if count == 1 else 's'))
-    rows = (
-        ('Page', title), ('Filters', state.filters or 'None'),
-        ('Render time', 'Unavailable' if state.render_seconds is None else f'{state.render_seconds:.2f} s'),
-        ('Errors', ' · '.join(errors) or 'None'),
-    )
-    fields = ''.join(f'<dt>{label}</dt><dd>{html.escape(value)}</dd>' for label, value in rows)
-    figure = ''
-    if captured:
-        url = attachment_url(key, review_submissions.PAGE_SCREENSHOT)
-        caption = html.escape('Screenshot of '+title, quote=True)
-        figure = (f'<figure><a data-image-zoom href="{url}" target="_blank" rel="noopener">'
-                  f'<img src="{url}" loading="lazy" alt="{caption}"></a><figcaption>{caption}</figcaption></figure>')
-    return ('<section class="page-state-box" data-submission-page-state><details><summary>Page details</summary>'
-            f'<dl class="page-state">{fields}</dl></details>{figure}</section>')
+def submission_screenshot(key: str, title: str) -> str:
+    url = attachment_url(key, review_submissions.PAGE_SCREENSHOT)
+    caption = html.escape('Screenshot of '+title, quote=True)
+    return ('<section class="page-state-box" data-submission-page-state>'
+            f'<figure><a data-image-zoom href="{url}" target="_blank" rel="noopener">'
+            f'<img src="{url}" loading="lazy" alt="{caption}"></a><figcaption>{caption}</figcaption></figure></section>')
 
 
 def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_names.StaffNames,
