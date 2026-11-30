@@ -227,6 +227,7 @@ class Holds:
         finally:
             with self._lock:
                 self._answering -= 1
+                self._lock.notify_all()
 
     def has_hold(self, hold_id: str) -> bool:
         """Check for a saved request when the current Undo time is zero."""
@@ -368,6 +369,11 @@ class Holds:
         with self._lock:
             self._stopping = not self._releasing and not self._replay_handlers and not self._answering
             return self._stopping
+
+    def stop_when_idle(self, timeout: float) -> bool:
+        """Wait until no replay runs and no hold request is answered, then stop all holds."""
+        with self._lock:
+            return self._lock.wait_for(self.stop_if_idle, timeout)
 
     def _release(self, hold_id: str) -> None:
         with self._lock:

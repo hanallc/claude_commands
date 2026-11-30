@@ -310,6 +310,8 @@ class AddUnitTestCase(ShutdownTestCase):
         self.prompt = self.root / "home/.local/state/showrunner/build-followups/prompt.txt"
         home = self.root / "home"
         (home / ".claude/config").mkdir(parents=True)
+        # The nightly-review unit starts in ~/rust; a launch refuses a missing folder.
+        (home / "rust").mkdir()
         config_root = self.root / "config"
         configuration = config_environment(config_root)
         _ = write_config_fixture(config_root / "build_folders.conf",

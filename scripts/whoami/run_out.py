@@ -320,6 +320,17 @@ class WholeWindowRate:
 
 
 @dataclass(frozen=True)
+class LastStepRate:
+    """The rise since the last whole point step, when the last hour holds no rise."""
+
+    usage: ObservedUsage
+
+    @property
+    def points_per_hour(self) -> float:
+        return self.usage.per_hour
+
+
+@dataclass(frozen=True)
 class LastKnownRate:
     sources: tuple[LastKnownRoleRate, ...]
 
@@ -344,7 +355,7 @@ class PartialWindowRate:
         return covered * measured + (1 - covered) * self.prior.points_per_hour
 
 
-PageUsageRate = WholeWindowRate | PartialWindowRate | LastKnownRate | NoUsageRate
+PageUsageRate = WholeWindowRate | LastStepRate | PartialWindowRate | LastKnownRate | NoUsageRate
 WEEK = timedelta(weeks=1)
 
 
@@ -378,8 +389,33 @@ def _rate_before_move(arrival: RoleArrival, histories: Mapping[str, list[Reading
     return LastKnownRoleRate(arrival.role, source, usage.per_hour, arrival.at)
 
 
+def _last_step_usage(readings: list[Reading], now: datetime, lookback: timedelta,
+                     reach: timedelta) -> ObservedUsage | NoUsageRate:
+    """Measure from the reading before the last rise, when that rise is older than the lookback window.
+
+    Weekly readings rise in whole points, so a slow account can hold no rise for a full hour.
+    The search stops at a reading gap, a weekly reset or the reach, so an idle account keeps no rate.
+    """
+    ordered = sorted((reading for reading in readings if reading.at <= now), key=lambda reading: reading.at)
+    if not ordered or now - ordered[-1].at > MAX_GAP:
+        return NoUsageRate()
+    for index in range(len(ordered) - 1, 0, -1):
+        before, after = ordered[index - 1], ordered[index]
+        if after.at - before.at > MAX_GAP or after.at < now - reach:
+            return NoUsageRate()
+        amount = _weekly_spend(before, after)
+        if isinstance(amount, ExcludedUsageSpan):
+            return NoUsageRate()
+        if amount > 0:
+            if after.at > now - lookback:
+                return NoUsageRate()
+            usage = _observed_usage(ordered[index - 1:], before.at, _weekly_spend)
+            return usage if isinstance(usage, ObservedUsage) and usage.used > 0 else NoUsageRate()
+    return NoUsageRate()
+
+
 def page_usage_rate(label: str, current: Reading | WeeklyReadingUnavailable, now: datetime, *, lookback: timedelta,
-                    histories: Mapping[str, list[Reading]], current_reset: datetime | NoResetKnown,
+                    last_rise_reach: timedelta, histories: Mapping[str, list[Reading]], current_reset: datetime | NoResetKnown,
                     arrivals: Sequence[RoleArrival]) -> PageUsageRate:
     """Estimate the page rate from this account and the roles that moved onto it."""
     cutoff = now - lookback
@@ -393,7 +429,10 @@ def page_usage_rate(label: str, current: Reading | WeeklyReadingUnavailable, now
             return prior
         readings = [reading for reading in stored if reading.at < current.at] + [current]
         usage = _whole_window_usage(readings, now, lookback, _weekly_spend)
-        return WholeWindowRate(usage) if isinstance(usage, ObservedUsage) else usage
+        if isinstance(usage, ObservedUsage):
+            return WholeWindowRate(usage)
+        step = _last_step_usage(readings, now, lookback, last_rise_reach)
+        return LastStepRate(step) if isinstance(step, ObservedUsage) else usage
 
     since = max(arrival.at for arrival in recent)
     readings = [*stored, current] if isinstance(current, Reading) else stored

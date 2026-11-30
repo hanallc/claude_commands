@@ -719,6 +719,13 @@ An interrupted run stops and reaps both log readers after recording its result. 
 ### Mac gate cleanup
 
 An active Mac gate uses the lifecycle script that started the run.
+Preparation prints `mac_gate_started=<attempt>` when the queue places the run.
+The gate time limit (`MAC_TIME_LIMIT_S`, 3600 s) starts at that line, so the queue wait does not count.
+At the limit, the gate sends SIGINT to the queue call, as a cancel does.
+The queue call then runs its cleanup, returns its place and removes its receipts.
+SIGKILL follows only if the queue call does not end within the same limit.
+A failed, stopped or lost Mac run writes its full queue output to stderr after `Mac queue output:`.
+The caller's run log keeps it under the detached run log rule; the returned reason keeps only the last line.
 Its close hook stops the attempt with the script uploaded to the Mac during preparation.
 Each preparation records its own Mac attempt directory.
 A retry uses a fresh directory even if cleanup retains the previous checkout.

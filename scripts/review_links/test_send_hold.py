@@ -191,6 +191,32 @@ class HoldsTests(unittest.TestCase):
         self.assertEqual(after.result(late, wait=5), OK)
         self.assertEqual(replays.sent, [("/list", {}, b"later")])
 
+    def test_stop_when_idle_waits_for_a_running_replay_and_a_later_timer_sends_nothing(self) -> None:
+        started, finish, calls = threading.Event(), threading.Event(), list[str]()
+
+        def slow(path: str, _headers: Mapping[str, str], _body: bytes) -> HeldResponse:
+            calls.append(path)
+            started.set()
+            _ = finish.wait(5)
+            return OK
+
+        holds = Holds(self.folder, slow)
+        _ = holds.hold("/review", {}, b"words", 0.0)
+        self.assertTrue(started.wait(5))
+        # The later timer ends well after the stop, so a loaded machine cannot fire it first.
+        later = holds.hold("/list", {}, b"later", 2.0)["hold"]
+        stopped = list[bool]()
+        stopper = threading.Thread(target=lambda: stopped.append(holds.stop_when_idle(5)))
+        stopper.start()
+        stopper.join(0.1)
+        self.assertTrue(stopper.is_alive())
+        finish.set()
+        stopper.join(5)
+        self.assertEqual(stopped, [True])
+        time.sleep(2.3)
+        self.assertEqual(calls, ["/review"])
+        self.assertIs(holds.result(later, wait=0), HoldState.PENDING)
+
     def test_a_crash_during_a_replay_leaves_a_may_have_left_result(self) -> None:
         holds = Holds(self.folder, Replays())
         hold_id = holds.hold("/review", {}, b"words", 60)["hold"]
