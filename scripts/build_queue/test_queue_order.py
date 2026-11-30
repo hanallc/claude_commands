@@ -41,14 +41,14 @@ def hold_only(holder: build_hold.Holder, *owners: wire.Owner) -> Generator[None]
     """Put a natedev hold in force that holds only the named callers and keeps every other caller."""
     pids = {owner.pid for owner in owners}
 
-    def blocking(_holds: build_hold.NatedevHolds, _own_key: str,
+    def blocking(_holds: build_hold.HomeHolds, _own_key: str,
                  lineage: build_targets.CallerLineage) -> build_hold.Holder | build_targets.NoBlockingHold:
         if isinstance(lineage, build_targets.ConfirmedCallerLineage) and any(
                 process.pid in pids for process in lineage.processes):
             return holder
         return build_targets.NoBlockingHold()
 
-    with patch.object(build_hold, "natedev_holds", return_value=build_hold.NatedevHolds((holder,))), \
+    with patch.object(build_hold, "home_holds", return_value=build_hold.HomeHolds((holder,))), \
             patch.object(build_targets, "blocking_hold", side_effect=blocking):
         yield
 
@@ -660,10 +660,12 @@ class QueueMoveTests(unittest.TestCase):
                 moved, = fixture.server.handle_request(wire.QueueMoveRequest(
                     "move-beside-copy", second.row_id, line.revision, wire.QueueDrop(first.row_id, "before")))
                 assert isinstance(moved, wire.QueueMoved)
-                self.assertEqual(moved.line.members, (fixed, second, first))
-                self.assertEqual(moved.line.members[1].kept_before, 1)
+                # The kept place stays after the step it followed, as a waiting step does (List 835).
+                self.assertEqual(moved.line.members, (fixed, replace(second, kept_before=0), first))
+                self.assertEqual([member.row_id for member in moved.line.order()],
+                                 [fixed.row_id, second.row_id, first.row_id, "kept:4242-99"])
                 confirmed = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
-                self.assertEqual((confirmed.view.move_line, confirmed.held_places[0].position), (moved.line, 2))
+                self.assertEqual((confirmed.view.move_line, confirmed.held_places[0].position), (moved.line, 4))
                 _ = fixture.run_pass()
                 after = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
                 self.assertEqual((after.view.move_line, after.held_places), (moved.line, confirmed.held_places))
@@ -1643,7 +1645,7 @@ class QueueMoveTests(unittest.TestCase):
             reply = wire.parse_reply(wire.encode_reply(reply))
             assert isinstance(reply, wire.ViewReply)
             by_pid = {step.pid: step for step in reply.reading.view.waiting}
-            self.assertIsInstance(by_pid[held.owner.pid].reason, records.NatedevHeld)
+            self.assertIsInstance(by_pid[held.owner.pid].reason, records.HomeHeld)
             self.assertEqual(by_pid[copy.owner.pid].placement_targets, ("mac",))
             feed = MemoryFeedTests()
             feed.setUp()
@@ -1846,7 +1848,7 @@ class QueueMoveTests(unittest.TestCase):
             directory = build_hold.holder_directory()
             self.assertEqual(directory, fixture.root / "holders")
             holder = build_hold.HolderIdentity("landing", "landing")
-            reason = records.NatedevHeld("landing", "the landing queue")
+            reason = records.HomeHeld("landing", "the landing queue")
             first, second = [replace(fixture.service_request(), argv=("cargo", "nextest", "run"))
                              for _ in range(2)]
             with land_runs.landing([commit]):

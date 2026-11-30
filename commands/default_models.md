@@ -103,9 +103,9 @@ It prints a `# set …` or `# cleared …` line, then `/default_models <function
 /default_models direct sol                         /unit:direct on the newest sol, efforts kept
 /default_models direct claude                      /unit:direct switches to the claude family
 /default_models direct.review sol:max              set agent and effort for one subtask
-/default_models cli.merge_branch sonnet             set agent, keep the CLI default effort
+/default_models cli.merge_branch sonnet            set cli.merge_branch.claude.model
 /default_models direct fast                        every codex worker row on the fast tier
 /default_models direct.review inherit              review follows direct's tier again
 ```
 
-`sonnet` is a claude agent, so that last example edits `[cli.claude]` even while `cli` runs on codex — it reports the row dormant and leaves the live codex row alone. To make it live: `/default_models cli claude`.
+`/default_models cli.merge_branch sonnet` sets `merge_branch.claude.model` in `config/cli.conf` and uses Claude's default effort. To use that row, run `/default_models cli claude`.

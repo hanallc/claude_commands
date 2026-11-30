@@ -4331,7 +4331,47 @@ class ReplyPublicationTests(unittest.TestCase):
             after = queue_snapshot.read_view_snapshot(fixture.state_dir)
             guest, = (row for row in after.reading.view.running if row.assignment_target == "mac-linux")
             self.assertEqual(guest.started_at, consumed_at)
-            self.assertIsNone(guest.confirmed_guest_run)
+            self.assertIsNone(guest.confirmed_guest)
+
+    def test_guest_memory_requires_a_confirmed_attempt_and_a_fresh_sample(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, assignment_for, consume_guest_permission, guest_gate,
+            mac_linux_and_natedev_request, publish_candidate,
+        )
+
+        with PlacementFixture() as fixture:
+            request = mac_linux_and_natedev_request(fixture)
+            assert isinstance(request.local, wire.LocalAdmissionContext)
+            sidecar = fixture.root / "placement.cgroup"
+            request = replace(request, local=replace(request.local, sidecar=str(sidecar)))
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            holder = guest_gate(fixture, assignment)
+            granted, = consume_guest_permission(fixture, assignment, holder)
+            assert isinstance(granted, wire.FirstAuthorization)
+            path = records.guest_memory_path(sidecar)
+            now = fixture.clock.now()
+            sample = records.GuestMemorySample(attempt=assignment.attempt, resident_bytes=2 * GIB, read_at=now)
+
+            def published_memory(raw: object) -> records.ConfirmedGuestMemory | records.GuestMemoryUnavailable:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _ = path.write_text(json.dumps(raw))
+                _ = fixture.run_pass()
+                snapshot = queue_snapshot.read_view_snapshot(fixture.state_dir)
+                guest, = (row for row in snapshot.reading.view.running if row.assignment_target == "mac-linux")
+                self.assertIsInstance(guest.measured, records.RemoteMemoryUnavailable)
+                return guest.confirmed_guest.memory if guest.confirmed_guest else records.GuestMemoryUnavailable()
+
+            self.assertEqual(published_memory(sample), records.GuestMemoryUnavailable())
+            execution = execution_identity.ObservedExecution(execution_identity.CloudExecution(
+                "mac-linux", "fixture-boot", "fixture-machine", assignment.attempt))
+            _ = fixture.server.handle_request(wire.ExecutionReport("guest-started", assignment, granted.claim, execution))
+            self.assertEqual(published_memory(sample), records.ConfirmedGuestMemory(**sample))
+            for invalid in ({**sample, "attempt": "old"}, {**sample, "resident_bytes": True},
+                            {**sample, "read_at": now + 60},
+                            {**sample, "read_at": now - records.GUEST_MEMORY_MAX_AGE_SECONDS}):
+                with self.subTest(sample=invalid):
+                    self.assertEqual(published_memory(invalid), records.GuestMemoryUnavailable())
 
     def test_a_run_with_a_guest_step_has_only_its_guest_row(self) -> None:
         # List 718: the natedev part of a run whose step runs on the guest showed as a second row.
@@ -5177,7 +5217,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
 
     def test_a_ci_step_waits_during_a_natedev_hold_and_starts_after_the_release(self) -> None:
         # CI run 43737288332 refused four steps 60 s into the fps hold on 2026-11-15.
-        held = records.NatedevHeld("fps", "Phase 3 timing")
+        held = records.HomeHeld("fps", "Phase 3 timing")
         for priority_source in ("existing", "request"):
             with self.subTest(priority_source=priority_source), mock.patch.object(store, "host_name", return_value="natedev"), AdmissionFixture() as fixture, fixture.loop_turn():
                 directory = fixture.root / "holders"
@@ -5237,7 +5277,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
                 self.assertEqual(set(fixture.server.reservations), {kept.episode})
                 view, = fixture.server.handle_request(wire.ViewRequest())
                 assert isinstance(view, wire.ViewReply)
-                held = records.NatedevHeld("fps", "a traced timeline")
+                held = records.HomeHeld("fps", "a traced timeline")
                 self.assertEqual([(step.pid, step.reason) for step in view.reading.view.waiting],
                                  [(older.owner.pid, held), (newer.owner.pid, held)])
                 fixture.release(kept_grant)
@@ -5322,7 +5362,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
             step = replace(fixture.request(), session=OwningSession("fps-run"))
             reply, = fixture.server.handle_request(step)
             self.assertIsInstance(reply, wire.Wait)
-            self.assertEqual(fixture.server.local_holds[step.episode], records.NatedevHeld("fps-run", "a traced timeline"))
+            self.assertEqual(fixture.server.local_holds[step.episode], records.HomeHeld("fps-run", "a traced timeline"))
 
     def test_no_hold_in_force_reads_no_process_lineage(self) -> None:
         from scripts.build_targets import build_targets
@@ -12526,6 +12566,12 @@ class VerifyRunSlotTests(unittest.TestCase):
             self.assertFalse(fixture.server.verify_run_slots)
 
 
+def run_place_of(run: wire.RunIdentity, request: wire.AdmitRequest) -> wire.RunPlace:
+    """The run place that a request's first step records, with the caller's session and folder."""
+    return wire.RunPlace(run, request.since, request.owner,
+                         session_id=request.identity.session_id, folder=request.identity.folder)
+
+
 class RunPlaceTests(unittest.TestCase):
     def reading(self, fixture: AdmissionFixture) -> records.QueueRead:
         reply, = fixture.server.handle_request(wire.ViewRequest())
@@ -12761,7 +12807,7 @@ class RunPlaceTests(unittest.TestCase):
             _ = fixture.finish_step(first, end_owner=True)
             fixture.clock.advance(2)
             state = service.read_state(fixture.state_dir)
-            self.assertEqual(list(state.run_places.values()), [wire.RunPlace(run, first.since, first.owner)])
+            self.assertEqual(list(state.run_places.values()), [run_place_of(run, first)])
             self.assertFalse(state.reservations)
             self.assertFalse(state.places)
             fixture.restart()
@@ -13055,7 +13101,7 @@ assert not hasattr(place, 'repository')
                 self.assertEqual(row["order_since"], request.since)
             self.assertEqual(fixture.queue_pids(), [ordinary.owner.pid, *(request.owner.pid for request in requests)])
             self.assertEqual(list(service.read_state(fixture.state_dir).run_places.values()),
-                             [wire.RunPlace(run, first.since, first.owner)])
+                             [run_place_of(run, first)])
 
     def test_restart_drops_a_run_that_ended_while_the_service_was_stopped(self) -> None:
         with AdmissionFixture() as fixture:
@@ -13090,10 +13136,10 @@ assert not hasattr(place, 'repository')
                     self.assertEqual(wire.parse_request(wire.encode_request(message)), message)
             _ = fixture.server.handle_request(request)
             state = service.read_state(fixture.state_dir)
-            self.assertEqual(list(state.run_places.values()), [wire.RunPlace(run, request.since, request.owner)])
+            self.assertEqual(list(state.run_places.values()), [run_place_of(run, request)])
             self.assertEqual(wire.parse_record(wire.encode_record(state), service.ServiceState), state)
             for value, schema in ((run, wire.RunIdentity), (wire.NoRun(), wire.NoRun),
-                                  (wire.RunPlace(run, request.since, request.owner), wire.RunPlace)):
+                                  (run_place_of(run, request), wire.RunPlace)):
                 self.assertEqual(codec.parse_snapshot_value(codec.snapshot_value(value), schema), value)
             fixture.restart()
             self.assertEqual(service.read_state(fixture.state_dir), state)

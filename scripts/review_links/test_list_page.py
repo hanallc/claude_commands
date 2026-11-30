@@ -42,6 +42,7 @@ from scripts.message import send_result, sessions
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production import (change_review, change_routing, delivery_state, investigation, list_exchange, record_store, repeat_rule,
                                 session_pane, session_staff, showrunners, staff, the_list, unrouted_alert, update_registration)
+from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.update_registration import QuestionStaff
 from scripts.review_links import (console, go_ledger, list_page, page_frame, serve, staff_names,
                                   studio_page)
@@ -1664,6 +1665,58 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
             narrow = cast(dict[str, object], self.title_eval(browser, reach))
             self.assertIs(narrow["inCell"], True, narrow)
 
+    def title_mouse(self, browser: Chrome, kind: str, point: list[float]) -> None:
+        _ = browser.command("Input.dispatchMouseEvent", {
+            "type": kind, "x": point[0], "y": point[1], "button": "left", "buttons": 0 if kind == "mouseReleased" else 1,
+            "clickCount": 0 if kind == "mouseMoved" else 1,
+        }, browser.session)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_title_drag_selects_part_and_keeps_the_item_open(self) -> None:
+        item = self.add("Select this Studio title with a drag", number=1)
+        # Points at the caret before "Studio", before "title", and outside the box on the State cell.
+        points = """
+(() => {
+ const row=titleRow(1),field=row.querySelector('[data-title-editor] input'),input=field.getBoundingClientRect();
+ const state=row.querySelector('[data-label="State"]').getBoundingClientRect();
+ const ctx=document.createElement('canvas').getContext('2d');ctx.font=getComputedStyle(field).font;
+ const x=text=>input.left+parseFloat(getComputedStyle(field).paddingLeft)+ctx.measureText(text).width+1,y=input.top+input.height/2;
+ return {start:[x('Select this '),y],inside:[x('Select this Studio '),y],out:[state.left+state.width/2,y],
+         row:[state.left+state.width/2,state.top+8]};
+})()
+"""
+        selection = """
+(() => {
+ const field=titleRow(1).querySelector('[data-title-editor] input');
+ return {open:recordIsOpen(titleRow(1)) && !titleRow(1).querySelector('[data-title-editor]').hidden,
+         text:field ? field.value.slice(field.selectionStart,field.selectionEnd) : null};
+})()
+"""
+        with self.studio_title_browser() as browser:
+            _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
+            _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
+            at = cast(dict[str, list[float]], self.title_eval(browser, points))
+            self.assertEqual(self.title_eval(browser, """
+(() => {
+ const field=titleRow(1).querySelector('[data-title-editor] input');
+ return [document.activeElement===field,field.selectionStart,field.selectionEnd,field.value.length];
+})()
+"""), [True, 36, 36, 36])
+            for end, selected in (("inside", "Studio "), ("out", "Studio title with a drag")):
+                with self.subTest(end=end):
+                    # The first drag follows the pencil at once; a later one starts with a click off the selection.
+                    if end == "out":
+                        self.title_mouse(browser, "mousePressed", at["start"])
+                        self.title_mouse(browser, "mouseReleased", at["start"])
+                    self.title_mouse(browser, "mousePressed", at["start"])
+                    self.title_mouse(browser, "mouseMoved", at[end])
+                    self.title_mouse(browser, "mouseReleased", at[end])
+                    self.assertEqual(self.title_eval(browser, selection), {"open": True, "text": selected})
+            self.title_mouse(browser, "mousePressed", at["row"])
+            self.title_mouse(browser, "mouseReleased", at["row"])
+            self.assertIs(self.title_eval(browser, "!recordIsOpen(titleRow(1))"), True)
+        self.assertEqual(the_list.load(MORTY.id, item.id), item)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_saves_title_and_undo_restores_it(self) -> None:
         _ = self.studio_avatars(MORTY.id)
@@ -1707,7 +1760,10 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  titleWait(()=>!priorityPage.isConnected && recordIsOpen(titleRow(1)) &&
                titleRow(1).querySelector('[data-edit-title]'))
 """)
-                    _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
+                    _ = self.title_eval(browser, """
+ titleRow(1).querySelector('[data-edit-title]').click();
+ titleRow(1).querySelector('[name="title"]').select();
+""")
                     _ = browser.command("Input.insertText", {"text": revised}, browser.session)
                     _ = self.title_eval(browser, """
 (() => {
@@ -2151,7 +2207,7 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn(f'{band}~[data-top-band="none"]{{display:none}}', rules)
         self.assertNotIn(':has(', rules)
         # A retired producer has no top item.
-        _ = staff.set_producer_retirement(DWIGHT.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(DWIGHT.id, "claude:sonnet:high")
         retired = list_page.render(self.root / "reviews").decode()
         self.assertNotRegex(retired, r'<tr class="list-row">[^\n]*?class="list-top-mark"')
 
@@ -4565,7 +4621,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const show=value=>document.querySelector('[data-filter-row="show"] button[data-filter-value="'+value+'"]');
- for(const [chip,number,label] of [['questions',1,'Waiting for nate'],['working',2,'Working'],['answers',3,'Answered']]){
+ for(const [chip,number,label] of [['questions',1,'Waiting for nate'],['producer-answering',2,'Working'],['answers',3,'Answered']]){
   show(chip).click();await paint();
   check(row(number).querySelector('[data-label="State"] .list-state').textContent===label,'The row shows '+label+'.');
   check([1,2,3].filter(index=>!row(index).hidden).join()===String(number),'Only the matching item appears under '+chip+'.');
@@ -7191,6 +7247,22 @@ document.body.append(result);
             "evidence": evidence,
             "eta": the_list.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2))})
 
+    def test_text_search_skips_pasted_file_paths(self) -> None:
+        request = ('Enhancement: "/Users/n/Library/Application Support/CleanShot/media/media_0H5d749vtV/Shot 23.59.png"'
+                   " and ~/scratch/run749/log.txt - show the region in the tooltip; use /new_item for each")
+        item = the_list.add(MORTY.id, "Region in the tooltip", owner=OWNER.id, number=7, source="nate",
+                            changes={"state": the_list.ItemState.WORKING, "latest_status": request})
+        root = self.root / "reviews"
+
+        def shown(words: str) -> bool:
+            markup = list_page.render(root, include_counts=False, query=urlencode({"q": words})).decode()
+            row = re.search(rf'<tbody data-list-item data-key="[^"]+/{item.id}"([^>]+)>', markup)
+            assert row is not None
+            return not row[1].endswith(" hidden")
+
+        self.assertEqual({words: shown(words) for words in ("749", "cleanshot", "scratch", "show the region", "/new_item")},
+                         {"749": False, "cleanshot": False, "scratch": False, "show the region": True, "/new_item": True})
+
     def fixture_items(self) -> list[the_list.ListItem]:
         paused = self.add("Shared documentation structure", the_list.ItemState.PAUSED, number=41)
         removed = self.add("Removed task", number=54)
@@ -7466,34 +7538,36 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
             self.assertLess(timed_key, dated_key)
 
     def test_linked_reviews_share_one_current_read_and_link_to_the_review_cards(self) -> None:
-        def change(identity: str, state: review_items.ReviewState) -> review_items.ReviewItem:
+        reviews: list[review_items.ReviewItem] = []
+
+        def change(identity: str, state: review_items.ReviewState = review_items.ReviewState.OPEN,
+                   *, later: bool = False) -> str:
             source = review_items.ChangeSource(self.root / "changes.md", {"#": identity},
                 change_routing.ChangeAssignment(change_routing.ShowrunnerOwnChange(OWNER.id, OWNER.name), self.root / "sdlc.md"),
                 delivery_state.DeliverySlots(delivery_state.NoDelivery(), delivery_state.NoDelivery()))
-            return review_items.ReviewItem("sdlc/" + identity, identity, review_items.ReviewType.CHANGE,
-                OWNER.id, OWNER.id, "Check " + identity, state, review_items.ReviewTimes(NOW, NOW), (), (), source)
+            times = review_items.ReviewTimes(NOW, NOW, NOW + timedelta(days=1)) if later else review_items.ReviewTimes(NOW, NOW)
+            key = "sdlc/" + identity
+            reviews.append(review_items.ReviewItem(key, identity, review_items.ReviewType.CHANGE,
+                OWNER.id, OWNER.id, "Check " + identity, state, times, (), (), source))
+            return key
 
-        ready = (change("C1", review_items.ReviewState.OPEN), change("C2", review_items.ReviewState.OPEN))
-        waiting = change("C3", review_items.ReviewState.WAITING)
-        done = change("C4", review_items.ReviewState.DONE)
-        later = replace(change("C5", review_items.ReviewState.OPEN),
-                        times=review_items.ReviewTimes(NOW, NOW, NOW + timedelta(days=1)))
         question = investigation.file(OWNER.id, "Find the cause", "Why did it stop?", waiting_why='The owner must complete the investigation.')
         _ = investigation.answer(OWNER.id, question.id, "The cause is known.")
         answer = review_items.investigation_items(staff.snapshot())[0]
-        reviews = [*ready, waiting, done, later, answer]
+        waiting, done = review_items.ReviewState.WAITING, review_items.ReviewState.DONE
         cases = (
-            ((ready[0].key, ready[1].key), "2 changes for you"),
-            ((ready[0].key, answer.key), "2 reviews for you"),
-            ((waiting.key, done.key, "missing/C9"), "1 review waiting on others"),
-            ((waiting.key, later.key), "2 reviews waiting on others"),
+            ((change("C1"), change("C2")), "2 changes for you"),
+            ((change("C3"), answer.key), "2 reviews for you"),
+            ((change("C4", waiting), change("C5", done), "missing/C9"), "1 review waiting on others"),
+            ((change("C6", waiting), change("C7", later=True)), "2 reviews waiting on others"),
             ((answer.key,), "1 review for you"),
-            ((done.key,), "Reviews done — decide: close, keep or park"),
-            (("missing/C9",), list_page.REVIEW_UNAVAILABLE),
+            ((change("C8", done),), "Reviews done — decide: close, keep or park"),
+            (("missing/C10",), list_page.REVIEW_UNAVAILABLE),
             ((), ""),
-            ((later.key,), "1 review waiting on others"),
-            ((ready[0].key, waiting.key, done.key), "1 change for you"),
+            ((change("C9", later=True),), "1 review waiting on others"),
+            ((change("C10"), change("C11", waiting), change("C12", done)), "1 change for you"),
         )
+        reviews.append(answer)
         items: list[the_list.ListItem] = []
         for index, (identities, _) in enumerate(cases):
             item = self.add(f"Review group {index}")
@@ -8343,7 +8417,7 @@ window.fetch=async url=>{
         counts_only = list_page.render(root, defer_counts=True, review_records={}).decode()
         stable = self.add("Keep the unchanged row usable")
         changed = the_list.link(MORTY.id, changed.id, ("sdlc/C1",), source="morty")
-        stable = the_list.link(MORTY.id, stable.id, ("sdlc/C1",), source="morty")
+        stable = the_list.link(MORTY.id, stable.id, ("sdlc/C2",), source="morty")
         markup = list_page.render(root, defer_counts=True,
                                   review_records=list_page.LinkedReviewRead.AFTER_RENDER).decode()
         renewed = the_list.update(MORTY.id, changed.id, {"title": "Show the new title"}, source="morty")
@@ -13758,6 +13832,59 @@ window.fetch=async(_url,options)=>{
         self.assertCountEqual(sent, [OWNER.id, DWIGHT.id])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_held_actions_do_not_return_the_row_to_needs_me(self) -> None:
+        """Each held action moves the row out of Needs me once; it stays gone while the server delivers (L853/I211)."""
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        park = "form.querySelector('[data-later-toggle]').click();form.querySelector('[data-later-choose]').click();"
+        for action, words, before in (("not works", "Two choices are still missing.", ""), ("works", "", ""),
+                                      ("read", "", ""), ("park", "", park), ("remove", "", "")):
+            with self.subTest(action=action):
+                title = f"The menu hides choices for {action}"
+                # Mark read moves a waiting row out of Needs me; a Repaired row stays there for its verdict.
+                item = (self.add(title, the_list.ItemState.WAITING_FOR_NATE) if action == "read"
+                        else self.file_repaired_report(title))
+                self.assertEqual(self.held_action_steps(item, action, words, before), [])
+
+    def held_action_steps(self, item: the_list.ListItem, action: str, words: str, before: str) -> list[str]:
+        """Sample the row every 25 ms after the action; return each step at which it shows again."""
+        selector = json.dumps(f'[data-number="{item.number}"]')
+        delivered = threading.Event()
+
+        def send(*_args: object, **_options: object) -> None:
+            # Delivery ends after the Undo window, so a row released before the reply shows its old state.
+            _ = delivered.wait(4)
+
+        with patch.object(change_page, "send_to_staff", side_effect=send), self.studio_review_server() as origin:
+            try:
+                self.open_studio_review_fixture(origin, "?show=needs-me")
+                self.studio_click(f"document.querySelector({selector}).querySelector('.list-toggle')")
+                steps = self.studio_evaluate(f"""(async()=>{{
+ const row=()=>document.querySelector({selector});
+ const form=recordDetails(row()).querySelector('[data-feedback-form]');
+ form.elements.words.value={json.dumps(words)};
+ form.elements.words.dispatchEvent(new Event('input'));
+ const steps=[];
+ const sample=()=>{{
+  const step=Boolean(row()?.getClientRects().length)+'|'+row()?.dataset.state;
+  if(steps.at(-1)!==step) steps.push(step);
+ }};
+ {before}
+ sample();
+ form.querySelector({json.dumps(f'[value="{action}"]')}).click();
+ const end=performance.now()+3500;
+ while(performance.now()<end){{
+  sample();
+  await new Promise(resolve=>setTimeout(resolve,25));
+ }}
+ return steps;
+}})()""")
+            finally:
+                delivered.set()
+        shown = cast(list[str], steps)
+        left = next((index for index, step in enumerate(shown) if step.startswith("false")), len(shown))
+        return [step for step in shown[left:] if step.startswith("true")] + ([] if left < len(shown) else ["never left"])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_not_fixed_shows_working_before_delivery(self) -> None:
         item = self.file_repaired_report("Fix the menu")
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
@@ -13995,9 +14122,11 @@ window.fetch=async(_url,options)=>{
                     try:
                         self.open_not_fixed_probe(origin, item, show="needs-me")
                         self.studio_click("repairButton()")
-                        self.studio_wait("repairRow()?.dataset.state==='Working' && repairRow().hidden")
-                        self.assertEqual(self.studio_evaluate(f'[{status}.hidden,{status}.textContent]'),
-                                         [False, f"Item #{item.number}: Saved. Delivery is pending."])
+                        # The row shows Working at Undo end; the pending status follows with the server reply.
+                        pending = json.dumps(f"Item #{item.number}: Saved. Delivery is pending.")
+                        self.studio_wait(f"!{status}.hidden && {status}.textContent==={pending}")
+                        self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && repairRow().hidden"),
+                                      True)
                         release.set()
                         final = f"Item #{item.number}: {message}"
                         self.studio_wait(f'!{status}.hidden && {status}.textContent==={json.dumps(final)}')
@@ -14028,12 +14157,13 @@ window.fetch=async(_url,options)=>{
                 self.studio_click(other_toggle)
                 self.assertIs(self.studio_evaluate(f"{other_toggle}.getAttribute('aria-expanded')==='true' && "
                                                    + "repairRow().hasAttribute('data-send-held')"), True)
-                self.studio_wait("repairRow()?.dataset.state==='Working' && repairRow().hidden")
-                pending = self.studio_evaluate(f"[{status}.hidden,{status}.textContent]")
+                # The row shows Working at Undo end; the pending status follows with the server reply.
+                pending = json.dumps(f"Item #{item.number}: Saved. Delivery is pending.")
+                self.studio_wait(f"!{status}.hidden && {status}.textContent==={pending}")
+                self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && repairRow().hidden"), True)
                 release.set()
                 final = f"Item #{item.number}: Delivery failed: {reason}"
                 self.studio_wait(f"!{status}.hidden && {status}.textContent==={json.dumps(final)}")
-                self.assertEqual(pending, [False, f"Item #{item.number}: Saved. Delivery is pending."])
                 self.assertEqual(self.studio_evaluate(f"{other_toggle}.getAttribute('aria-expanded')"), "true")
             finally:
                 release.set()

@@ -657,7 +657,7 @@ def local_hold(target: str) -> OffOnPurpose | MachineInUse:
         if not any(isinstance(found, target_config.LocalTarget) for found in target_config.read_targets(
                 selected=target, purpose=target_config.RegistryRead.PLACEMENT)):
             return MACHINE_IN_USE
-        holds = build_hold.natedev_holds(build_hold.holder_directory())
+        holds = build_hold.home_holds(build_hold.holder_directory())
     except (ConfigError, OSError, UnicodeError, ValueError):
         return MACHINE_IN_USE
     if not holds.in_force:

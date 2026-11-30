@@ -1060,7 +1060,7 @@ raise SystemExit(1)
         runs: list[RowDropRun] = []
         gate = self.row_drop_gate(runs)
         events: list[str] = []
-        targets: list[str] = []
+        named: list[bool] = []
         popen = cast(Callable[..., object], subprocess.Popen)
         gate_targets = checkpoint_gate.checkpoint_gate_targets
 
@@ -1092,7 +1092,7 @@ raise SystemExit(1)
             if "gate-step" not in command:
                 return popen(command, *arguments, **options)
             events.append("start")
-            targets.append(command[command.index("--targets") + 1])
+            named.append("--targets" in command)
             return Supervisor(command, Path(str(options["cwd"])))
 
         with (patch.object(checkpoint_gate, "run_test_command", side_effect=gate),
@@ -1104,8 +1104,8 @@ raise SystemExit(1)
         # The main probe ends before the row probes start, both row probes start before either ends,
         # and main runs again before the drop.
         self.assertEqual(events, ["start", "end"] + ["start"] * 2 + ["end"] * 2 + ["start", "end"])
-        # Each probe asks for the targets a checkpoint gate step selects, so AWS can run it.
-        self.assertEqual(targets, ["aws,natedev"] * 4)
+        # gate-step selects the configured targets itself; a caller-named list needs a showrunner (List 845).
+        self.assertEqual(named, [False] * 4)
         self.assertEqual(runs[1], RowDropRun(True, False, False, False))
         self.assertCountEqual(runs[2:4], [RowDropRun(True, True, False, False), RowDropRun(True, False, True, False)])
         self.assertEqual(runs[4], RowDropRun(True, False, False, False))

@@ -50,6 +50,7 @@ from scripts.build_queue import admission_code
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import ci_job_start
+from scripts.build_queue import named_machines
 from scripts.build_queue import placement
 from scripts.build_queue import step_estimator
 from scripts.build_queue import progress_profile as progress
@@ -169,7 +170,8 @@ def _aws_call_limit() -> float:
 
 
 class CloudGateProvider(Protocol):
-    def availability(self, *, mode: SuiteMode) -> placement.Available | placement.Unavailable: ...
+    def availability(self, *, mode: SuiteMode
+                     ) -> placement.Available | placement.Unavailable | placement.EvidenceNeeded: ...
 
     def reconcile_dispatch(self, binding: gate_dispatch.GateDispatchBinding) -> None: ...
 
@@ -179,19 +181,26 @@ def scaler_provider() -> CloudGateProvider:
     return cast(CloudGateProvider, cast(object, import_module("scripts.aws_target.cloud_gate")))
 
 
-def scaler_availability(mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion:
+# The scaler gives no answer yet when a cost file changes during its spending check.
+type ScalerEligibility = placement.AllowedHost | placement.TemporaryExclusion | placement.EvidenceNeeded
+
+
+def scaler_availability(mode: SuiteMode) -> ScalerEligibility:
     try:
         result = scaler_provider().availability(mode=mode)
     except AttributeError:
         return placement.TemporaryExclusion("AWS availability is unavailable")
-    return placement.AllowedHost() if isinstance(result, placement.Available) else placement.TemporaryExclusion(result.reason)
+    if isinstance(result, placement.Available):
+        return placement.AllowedHost()
+    # A cost file that changed during the spending check gives no answer yet.
+    return result if isinstance(result, placement.EvidenceNeeded) else placement.TemporaryExclusion(result.reason)
 
 
 class ScalerReader(Protocol):
-    def read(self, mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion: ...
+    def read(self, mode: SuiteMode) -> ScalerEligibility: ...
 
     def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
-                 ) -> Future[placement.AllowedHost | placement.TemporaryExclusion]: ...
+                 ) -> Future[ScalerEligibility]: ...
 
     def close(self) -> None: ...
 
@@ -199,17 +208,17 @@ class ScalerReader(Protocol):
 class InProcessScalerReader:
     """Read AWS availability and check AWS spending on the calling thread."""
 
-    def read(self, mode: SuiteMode) -> placement.AllowedHost | placement.TemporaryExclusion:
+    def read(self, mode: SuiteMode) -> ScalerEligibility:
         return scaler_availability(mode)
 
     def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None]
-                 ) -> Future[placement.AllowedHost | placement.TemporaryExclusion]:
+                 ) -> Future[ScalerEligibility]:
         """Give the answer at once, so the pass that asks uses it and no wake is necessary."""
         from scripts.build_queue.scaler_reading import aws_gate_spending
 
         _ = wake
 
-        answer: Future[placement.AllowedHost | placement.TemporaryExclusion] = Future()
+        answer: Future[ScalerEligibility] = Future()
         answer.set_result(aws_gate_spending(bindings, now))
         return answer
 
@@ -222,7 +231,7 @@ class SpendingAnswer:
     """One AWS spending check for the AWS grants that the service held when the check started."""
     bindings: tuple[gate_dispatch.GateDispatchBinding, ...]
     started_at: float
-    eligibility: Future[placement.AllowedHost | placement.TemporaryExclusion]
+    eligibility: Future[ScalerEligibility]
 
 
 @dataclass(frozen=True)
@@ -235,7 +244,7 @@ class ScalerReading:
     """One AWS availability reading that every scaler key of the same target and gate mode shares."""
     started_at: float
     finished_at: float
-    eligibility: placement.AllowedHost | placement.TemporaryExclusion
+    eligibility: ScalerEligibility
 
 
 class GuestSettlementProvider(Protocol):
@@ -343,18 +352,17 @@ class RetryAfterAvailability:
     reason: str
 
 
-def confirmed_guest_run(assignment: placement.PlacementAssignment,
-                        evidence: execution_identity.ExecutionEvidence) -> records.ConfirmedGuestRun | None:
+def confirms_guest_run(assignment: placement.PlacementAssignment,
+                       evidence: execution_identity.ExecutionEvidence) -> bool:
     """Use execution evidence that matches the assigned guest and attempt."""
     destination = assignment.destination
     if (destination.target != "mac-linux" or destination.provider != "ssh"
             or not assignment.attempt or not isinstance(evidence, execution_identity.ObservedExecution)):
-        return None
+        return False
     identity = evidence.identity
-    matches = (identity.host == destination.host and identity.pid > 0 and bool(identity.start_time)
-               if isinstance(identity, execution_identity.ProcessExecution)
-               else (identity.target, identity.attempt) == (destination.target, assignment.attempt))
-    return {"target": destination.target, "attempt": assignment.attempt} if matches else None
+    return (identity.host == destination.host and identity.pid > 0 and bool(identity.start_time)
+            if isinstance(identity, execution_identity.ProcessExecution)
+            else (identity.target, identity.attempt) == (destination.target, assignment.attempt))
 
 
 @dataclass(frozen=True)
@@ -1227,6 +1235,17 @@ QueuePins = tuple[QueuePin, ...]
 
 def queue_anchor_at(order: list[str], index: int) -> QueueAnchor:
     return QueueRowAnchor(order[index - 1]) if index else QueueHeadAnchor()
+
+
+def numbered_kept(held: tuple[records.HeldPlace, ...], line: records.QueueMoveLine | records.QueueMoveUnavailable
+                  ) -> tuple[records.HeldPlace, ...]:
+    """Number each kept place by its place in the move line, the same numbers the waiting rows use."""
+    if not isinstance(line, records.QueueMoveLine):
+        return held
+    positions = {member.row_id: index for index, member in enumerate(line.order(), 1)}
+    numbered = [replace(place, position=positions[records.kept_id(place)]) for place in held
+                if records.kept_id(place) in positions]
+    return tuple(sorted(numbered, key=lambda place: place.position))
 
 
 def pinned_order(order: list[str], pins: QueuePins) -> list[str]:
@@ -2707,7 +2726,8 @@ class AdmissionServer:
                  host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] | None = None,
                  trace_policy: memory_trace.MemoryTracePolicy | memory_trace.TracesOff = memory_trace.TRACES_DISABLED,
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
-                 scaler_reader: ScalerReader | None = None) -> None:
+                 scaler_reader: ScalerReader | None = None,
+                 caller_role: Callable[[int], named_machines.CallerRole] | None = None) -> None:
         from scripts.mac_test import offload
 
         state_dir = state_dir.resolve()
@@ -2721,6 +2741,9 @@ class AdmissionServer:
         self.job_start_reader: Callable[[wire.Owner], records.CiJobStart] = (job_start_reader if job_start_reader is not None
             else lambda owner: ci_job_start.read_queue_job_start(owner.pid, owner.start_time, proc.path))
         self.fault: Callable[[str], None] = fault
+        # List 845: a request that names machines needs a showrunner session on the peer's process chain.
+        self.caller_role: Callable[[int], named_machines.CallerRole] = (caller_role if caller_role is not None
+            else lambda pid: named_machines.local_caller_role(pid, proc.path))
         self.socket_path: Path = socket_path if socket_path is not None else wire.admission_socket_path()
         self.waiters: dict[str, WaitingAdmission] = {}
         self.verify_run_slots: dict[str, VerifyRunSlot] = {}
@@ -2783,7 +2806,7 @@ class AdmissionServer:
         self.last_policy: records.AdmissionPolicy | NoPass = NoPass()
         self.last_cloud_waiters: tuple[WaitingAdmission, ...] = ()
         # The natedev hold of each held local waiter at the last pass.
-        self.local_holds: dict[str, records.NatedevHeld | records.ReadingUnavailable] = {}
+        self.local_holds: dict[str, records.HomeHeld | records.ReadingUnavailable] = {}
         self.alerts: AdmissionAlertSender = AdmissionAlertSender()
         self.source_alert_jobs: list[SourceAlertJob] = []
         self.reading_hold: UnreadableReadingHold | NoReadingHold = NoReadingHold()
@@ -3206,7 +3229,7 @@ class AdmissionServer:
                     or isinstance(watch, ScopeWatch) and watch.episode not in self.reservations):
                 self._unwatch(descriptor)
 
-    def _local_hold_reasons(self) -> dict[str, records.NatedevHeld | records.ReadingUnavailable]:
+    def _local_hold_reasons(self) -> dict[str, records.HomeHeld | records.ReadingUnavailable]:
         """Hold each local waiter that a natedev hold applies to, at each pass."""
         if self.host != "natedev":
             return {}
@@ -3219,14 +3242,14 @@ class AdmissionServer:
 
         try:
             directory = build_hold.holder_directory()
-            holds = build_hold.natedev_holds(directory)
+            holds = build_hold.home_holds(directory)
         except OSError as error:
             # The enforcer stays the guard for other local steps while the hold state is unreadable.
             return {episode: records.ReadingUnavailable(f"natedev hold state is unreadable: {error}")
                     for episode, item in waiting.items() if isinstance(item.request, ServiceEstimatedAdmission)}
         if not holds.in_force:
             return {}
-        reasons: dict[str, records.NatedevHeld | records.ReadingUnavailable] = {}
+        reasons: dict[str, records.HomeHeld | records.ReadingUnavailable] = {}
         own_keys: dict[OwningSession | NoOwningSession, str] = {}
         for episode, item in waiting.items():
             request = item.request
@@ -3247,7 +3270,7 @@ class AdmissionServer:
             lineage = build_targets.read_caller_lineage(self.proc.path, owner.pid, owner.start_time)
             blocking = build_targets.blocking_hold(holds, own_keys[session], lineage)
             if isinstance(blocking, build_hold.Holder):
-                reasons[episode] = records.NatedevHeld(blocking.name, blocking.purpose)
+                reasons[episode] = records.HomeHeld(blocking.name, blocking.purpose)
         return reasons
 
     def _ordered_waiters(self) -> list[tuple[Path, records.RankedWaiter]]:
@@ -3309,9 +3332,31 @@ class AdmissionServer:
 
     def _full_queue_order(self, ranked: list[tuple[Path, records.RankedWaiter]]
                           ) -> list[tuple[Path, records.RankedWaiter]]:
+        rows = self._saved_rows(ranked)
+        return [rows[row_id] for row_id in self._queue_ids(rows) if row_id in rows]
+
+    def _full_queue_ids(self) -> list[str]:
+        """Return the full order of waiting ids and kept place ids."""
+        return self._queue_ids(self._saved_rows(self._ranked_waiters()))
+
+    def _saved_rows(self, ranked: list[tuple[Path, records.RankedWaiter]]
+                    ) -> dict[str, tuple[Path, records.RankedWaiter]]:
         saved = {place.move_id for place in self.places.values() if place.move_id}
-        rows = {row_id: (path, row) for path, row in ranked if (row_id := row.get("move_id")) in saved}
-        return [rows[row_id] for row_id in pinned_order(list(rows), self.queue_pins)]
+        return {row_id: (path, row) for path, row in ranked if (row_id := row.get("move_id")) in saved}
+
+    def _queue_ids(self, rows: Mapping[str, tuple[Path, records.RankedWaiter]]) -> list[str]:
+        """Order the waiting ids and the kept place ids by rank, then apply the move pins (List 835)."""
+        kept, counts = records.kept_place_order(self.held_places, (row for _, row in rows.values()),
+                                                gate.waiter_order, self.priority)
+        kept_ids = [records.kept_id(place) for place in kept]
+        order: list[str] = []
+        placed = 0
+        for row_id, count in zip(rows, counts, strict=True):
+            order.extend(kept_ids[placed:max(placed, count)])
+            placed = max(placed, count)
+            order.append(row_id)
+        order.extend(kept_ids[placed:])
+        return pinned_order(order, self.queue_pins)
 
     def _visible_queue_order(self, ordered: list[tuple[Path, records.RankedWaiter]]
                              ) -> list[tuple[Path, records.RankedWaiter]]:
@@ -3352,13 +3397,18 @@ class AdmissionServer:
 
     def _current_move_line(self, rows: list[tuple[Path, records.RankedWaiter]],
                            movable: set[str]) -> records.QueueMoveLine:
-        kept, counts = records.kept_place_order(self.held_places, (row for _, row in rows), gate.waiter_order, self.priority)
+        shown = {row.get("move_id", ""): row for _, row in rows}
+        held = {records.kept_id(place): place for place in self.held_places}
         members: list[records.QueueMoveMember] = []
-        for (_, row), count in zip(rows, counts, strict=True):
-            row_id = row.get("move_id")
-            assert row_id
-            members.append(records.QueueMoveMember(row_id, movable=row_id in movable, kept_before=count))
-        return self._revise_move_line(tuple(members), tuple(place.failed_run for place in kept))
+        kept: list[records.HeldPlace] = []
+        # A kept place moves like a waiting step; it has no owner to check (List 835).
+        for row_id in self._full_queue_ids():
+            if row_id in held:
+                kept.append(held[row_id])
+            elif row_id in shown:
+                members.append(records.QueueMoveMember(row_id, movable=row_id in movable, kept_before=len(kept)))
+        return self._revise_move_line(tuple(members), tuple(place.failed_run for place in kept),
+                                      tuple(records.QueueMoveMember(records.kept_id(place)) for place in kept))
 
     def _hidden_speculative_waits(self) -> set[str]:
         # A speculative copy still waits for placement while its parent holds local memory.
@@ -3387,10 +3437,11 @@ class AdmissionServer:
                      or any(candidate.destination.target == "mac-linux"
                             for candidate in candidates.get(records.waiter_owner(row), ())))]
 
-    def _revise_move_line(self, members: tuple[records.QueueMoveMember, ...],
-                          kept_runs: tuple[str, ...]) -> records.QueueMoveLine:
-        if members != self.move_line.members or kept_runs != self.move_line.kept_runs:
-            self.move_line = records.QueueMoveLine(uuid.uuid4().hex, members, kept_runs=kept_runs)
+    def _revise_move_line(self, members: tuple[records.QueueMoveMember, ...], kept_runs: tuple[str, ...],
+                          kept: tuple[records.QueueMoveMember, ...]) -> records.QueueMoveLine:
+        if (members != self.move_line.members or kept_runs != self.move_line.kept_runs
+                or kept != self.move_line.kept):
+            self.move_line = records.QueueMoveLine(uuid.uuid4().hex, members, kept_runs=kept_runs, kept=kept)
         return self.move_line
 
     def _movable_wait_ids(self, *, check_owners: bool = False) -> set[str]:
@@ -3567,12 +3618,14 @@ class AdmissionServer:
                 named = tuple(dict.fromkeys((*line.machines, *machines)))
                 self.run_places[key] = replace(current, unit_place=replace(line, machines=named))
         elif self._run_alive(run):
-            new = wire.RunPlace(run, place.since, request.owner, request.identity.unit)
+            new = wire.RunPlace(run, place.since, request.owner, request.identity.unit,
+                                session_id=request.identity.session_id, folder=request.identity.folder)
             job = records.run_job_name(request.identity.job, request.identity.verify)
-            self.run_places[key] = self._take_place(new, profile_repository_name(request.profile), job, machines)
+            self.run_places[key] = self._take_place(new, profile_repository_name(request.profile), job, machines,
+                                                    place.move_id)
 
     def _take_place(self, new: wire.RunPlace, repository: str, job: str,
-                    machines: tuple[str, ...]) -> wire.RunPlace:
+                    machines: tuple[str, ...], wait_id: str = "") -> wire.RunPlace:
         """Rules 13 and 20: a new run takes the oldest place of the waiting run and the held place of its key."""
         config = self.last_usable_configuration
         exempt = config.policy.repository_runs.exempt_unit if isinstance(config, records.MemoryConfig) else ""
@@ -3582,6 +3635,9 @@ class AdmissionServer:
         key = (new.unit, repository, records.place_kind(job))
         held = [kept for kept in self.held_places
                 if (kept.unit, kept.repository, records.place_kind(kept.job)) == key]
+        for kept in held:
+            # The new wait stands where the kept place stood, a moved place included (List 835).
+            self._hand_queue_id(records.kept_id(kept), wait_id)
         self.held_places = tuple(kept for kept in self.held_places if kept not in held)
         took_place: status_wire.TookPlace = "failed" if held else "waiting" if waiting else ""
         line = status_wire.UnitPlace(repository, job, machines,
@@ -3739,10 +3795,15 @@ class AdmissionServer:
             and isinstance(line.first_status, status_wire.NoFirstStatus) else "failed")
         step_key = (line.failed_step or line.first_step) if end == "failed" else ""
         failed_step = step_key.split("\t", 2)[1] if "\t" in step_key else step_key
+        kept_ids = [records.kept_id(kept) for kept in same]
+        move_id = kept_ids[0] if kept_ids else uuid.uuid4().hex
+        for other in kept_ids[1:]:
+            self._depart_queue_id(other)
         held = records.HeldPlace(ended.unit, line.repository, line.job,
             min((ended.since, *(kept.since for kept in same))), now, now + limits.time_limit_seconds,
             records.run_owner(ended.run.pid, ended.run.start_time),
-            line.machines, max((replaces, *(kept.replaces for kept in same))), end, failed_step=failed_step)
+            line.machines, max((replaces, *(kept.replaces for kept in same))), end, failed_step=failed_step,
+            move_id=move_id, session_id=ended.session_id, folder=ended.folder)
         self.held_places = (*(kept for kept in self.held_places if kept not in same), held)
 
     def _end_held_places(self, now: float) -> None:
@@ -3750,6 +3811,8 @@ class AdmissionServer:
         ended = [held for held in self.held_places if held.ends_at <= now]
         if not ended:
             return
+        for held in ended:
+            self._depart_queue_id(records.kept_id(held))
         self.held_places = tuple(held for held in self.held_places if held not in ended)
         for held in ended:
             gate.append_queue_time(self.state_dir, {"kind": "held_place_ended", "unit": held.unit,
@@ -4658,6 +4721,7 @@ class AdmissionServer:
         remote: list[records.RunningStep] = []
         # The build runs whose current step runs on another machine (List 718).
         remote_runs: set[tuple[int, str]] = set()
+        now = self.clock.now()
         for key, saved in self.assignments.items():
             assignment = saved.assignment
             report = saved.terminal_report
@@ -4685,32 +4749,45 @@ class AdmissionServer:
                 continue
             identity = request.identity
             guest = assignment.destination.target == "mac-linux"
+            permission = saved.permission
             consumed = (current and self.current_assignments.get(assignment.episode) == key
-                        and isinstance(saved.permission, placement.PermissionConsumed))
-            confirmed = confirmed_guest_run(assignment, evidence) if consumed else None
-            if (consumed and assignment.destination.target == "mac-linux"
-                    and isinstance(saved.confirmed_guest_start, records.ConfirmedGuestStart)):
-                confirmed = records.ConfirmedGuestRun(target=assignment.destination.target, attempt=assignment.attempt)
+                        and isinstance(permission, placement.PermissionConsumed))
+            consumed_at = permission.consumed_at if isinstance(permission, placement.PermissionConsumed) else 0
             local = request.local
             # The guest gate and the AWS gate publish their module counter beside the placement sidecar.
             scaler = assignment.destination.provider == "scaler"
             sidecar = (Path(local.sidecar) if (guest or scaler) and consumed
                        and isinstance(local, wire.LocalAdmissionContext) and local.sidecar else None)
             counter = progress.read_counter(sidecar) if sidecar is not None else progress.NoCounter()
-            use = remote_use.read(sidecar) if sidecar is not None else remote_use.NOT_READ
+            reported_vcpus: int | records.GuestCpuCountUnavailable = records.GuestCpuCountUnavailable()
+            if sidecar is None:
+                use = remote_use.NOT_READ
+            elif guest:
+                use, reported_vcpus = records.read_guest_use(sidecar, assignment.attempt, consumed_at=consumed_at)
+            else:
+                use = remote_use.read(sidecar)
             if isinstance(request.run, wire.RunIdentity):
                 remote_runs.add((request.run.pid, request.run.start_time))
+            confirmed = None
+            if consumed and guest and (isinstance(saved.confirmed_guest_start, records.ConfirmedGuestStart)
+                                       or confirms_guest_run(assignment, evidence)):
+                attempt = assignment.attempt
+                memory = (records.read_guest_memory(sidecar, attempt, now) if sidecar is not None
+                          else records.GuestMemoryUnavailable())
+                vcpus = (records.read_guest_cpu_count(sidecar, attempt) if sidecar is not None
+                         else records.GuestCpuCountUnavailable())
+                confirmed = records.ConfirmedGuest(attempt, memory, vcpus if isinstance(vcpus, int) else reported_vcpus)
             pid: int | records.PidNotRecorded = records.PidNotRecorded()
             if isinstance(evidence, execution_identity.ObservedExecution) and isinstance(evidence.identity, execution_identity.ProcessExecution):
                 pid = evidence.identity.pid
             remote.append(records.RunningStep(identity.session_id, identity.name, identity.step or request.profile.step,
                 identity.folder or request.profile.worktree, 0, records.RemoteMemoryUnavailable("remote memory is unavailable"),
-                pid=pid, started_at=saved.permission.consumed_at if isinstance(saved.permission, placement.PermissionConsumed) else 0,
+                pid=pid, started_at=consumed_at,
                 unit=identity.unit, project=gate.step_project(request.profile.repo), execution=evidence,
                 assignment_host=assignment.destination.host, verify=identity.verify,
                 assignment_target=assignment.destination.target if guest or identity.gate_targets is not None else "",
                 placement_candidates=saved.placement_candidates or self._placement_candidate_reading(request),
-                confirmed_guest_run=confirmed, counter=counter, remote_use=use,
+                confirmed_guest=confirmed, counter=counter, remote_use=use,
                 route=request.route if guest or identity.gate_targets is not None else records.DIRECT_CARGO,
                 job=identity.job if guest or identity.gate_targets is not None else GATE_JOB_NOT_RECORDED,
                 gate_targets=identity.gate_targets,
@@ -4798,7 +4875,7 @@ class AdmissionServer:
             reason = held_reasons.get(owner, records.ReadyForAdmission())
             if request is not None and self._local_placement_eligibility(request) == placement.TemporaryExclusion("blocked"):
                 holder = self.local_hold_holders.get(request.episode)
-                reason = records.NatedevHeld(holder.unit if isinstance(holder, placement.ResourceHolderUnit) else "", "")
+                reason = records.HomeHeld(holder.unit if isinstance(holder, placement.ResourceHolderUnit) else "", "")
             visible.append(records.WaitingStep(row["pid"], row.get("session_id", ""), row.get("session_name", ""),
                 row.get("step", ""), row.get("folder", ""), row["since"], row["need"],
                 reason, row.get("unit", ""), route=records.waiter_route(row),
@@ -4816,7 +4893,7 @@ class AdmissionServer:
         remaining_cloud = (waiting for waiting in self.last_cloud_waiters
                            if self.waiters.get(waiting.request.episode) is waiting)
         reading = replace(self._cloud_reading(reading, self.configuration, remaining_cloud),
-                          held_places=reading.number_held_places(self.held_places, gate.waiter_order, self.priority))
+                          held_places=numbered_kept(self.held_places, move_line))
         explain = wire.ExplainReply(reading.explanation, self.last_diagnostics)
         occupancy = self._local_occupancy(self.last_inputs)
         view = wire.ViewReply(replace(reading, explanation=replace(reading.explanation, local_occupancy=occupancy)))
@@ -4917,7 +4994,7 @@ class AdmissionServer:
             first_launch = float(consumed_at)
         self.places[key] = replace(place, lost_launch_at=first_launch)
         self.lost_move_ids.add(place.move_id)
-        order = [row["move_id"] for _, row in self._full_queue_order(self._ranked_waiters()) if "move_id" in row]
+        order = self._full_queue_ids()
         index = order.index(place.move_id)
         rank = (first_launch, place.since, place.owner.pid)
         earlier = {item.move_id for item in self.places.values() if item.move_id and isinstance(item.lost_launch_at, float)
@@ -4930,6 +5007,17 @@ class AdmissionServer:
             self.queue_pins = pins
             self.move_line = replace(self.move_line, revision=uuid.uuid4().hex)
 
+    def _hand_queue_id(self, kept_id: str, wait_id: str) -> None:
+        """Give the kept place's pin and its followers' anchors to the wait that took the place."""
+        pins = {pin.row_id: pin.anchor for pin in self.queue_pins}
+        if not wait_id or wait_id in pins:
+            self._depart_queue_id(kept_id)
+            return
+        kept_anchor, taker = QueueRowAnchor(kept_id), QueueRowAnchor(wait_id)
+        self._set_queue_pins(tuple(QueuePin(wait_id if member == kept_id else member,
+                                            taker if anchor == kept_anchor else anchor)
+                                   for member, anchor in pins.items()))
+
     def _depart_queue_id(self, row_id: str) -> None:
         self.lost_move_ids.discard(row_id)
         if not self.queue_pins:
@@ -4940,7 +5028,7 @@ class AdmissionServer:
         if anchor is None:
             if departed not in pins.values():
                 return
-            order = [row.get("move_id", "") for _, row in self._full_queue_order(self._ranked_waiters())]
+            order = self._full_queue_ids()
             index = order.index(row_id)
             anchor = queue_anchor_at(order, index)
         self._set_queue_pins(tuple(QueuePin(member, anchor if previous == departed else previous)
@@ -5712,7 +5800,7 @@ class AdmissionServer:
 
         destination = key.destination
         if destination.provider == "local":
-            holds = build_hold.natedev_holds(build_hold.holder_directory())
+            holds = build_hold.home_holds(build_hold.holder_directory())
             owner = key.local_hold_owner
             lineage = (build_targets.read_caller_lineage(self.proc.path, owner.pid, owner.start_time)
                        if isinstance(owner, placement.SubmittingOwner) and owner.host == self.host
@@ -6742,7 +6830,12 @@ done
             return None
         # A spending answer lives as long as AWS availability evidence: one waiting pass and the AWS call limit.
         lifetime = self._waiting_pass_interval() + _aws_call_limit()
-        return answer.eligibility.result() if now - answer.started_at < lifetime else None
+        if now - answer.started_at >= lifetime:
+            return None
+        eligibility = answer.eligibility.result()
+        # A cost file changed during the check: a new check starts after one waiting pass, and later targets wait
+        # for its answer up to the AWS call limit.
+        return None if isinstance(eligibility, placement.EvidenceNeeded) else eligibility
 
     def _wake_loop(self) -> None:
         """Make a pass due from another thread."""
@@ -8184,7 +8277,7 @@ done
             confirmed = (current
                          and isinstance(saved.state, placement.CurrentAssignment)
                          and isinstance(saved.permission, placement.PermissionConsumed)
-                         and confirmed_guest_run(assignment, evidence) is not None)
+                         and confirms_guest_run(assignment, evidence))
             if (isinstance(evidence, execution_identity.ObservedExecution)
                     and isinstance(evidence.identity, execution_identity.GuestExecution)):
                 if confirmed:
@@ -8236,6 +8329,14 @@ done
         if not self.pass_stale:
             self._publish_replies(self._project_replies(self._queue_order()))
         return [self._placement_status(assignment, check_lifetime=False)]
+
+    def _named_machine_refusal(self, request: wire.Request, connection: Connection | NoConnection) -> str:
+        """Refuse named machines unless the peer's process chain proves a showrunner session."""
+        if isinstance(connection, NoConnection) or not (machines := named_machines.requested_machines(request)):
+            return ""
+        pid, _, _ = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        role = self.caller_role(pid)
+        return named_machines.refusal(machines, role) if isinstance(role, named_machines.NotShowrunner) else ""
 
     def _authorize(self, request: wire.Request, uid: int) -> str:
         if isinstance(request, (status_wire.PlacementStatusRequest, status_wire.ParentGateTargets)):
@@ -8448,7 +8549,7 @@ done
     def _handle_request(self, request: wire.Request, connection: Connection | NoConnection
                         ) -> list[wire.Reply]:
         uid = peer_uid(connection)
-        refusal = self._authorize(request, uid)
+        refusal = self._authorize(request, uid) or self._named_machine_refusal(request, connection)
         if refusal:
             return [wire.Refused(refusal)]
         if isinstance(request, status_wire.PlacementStatusRequest):
@@ -8559,6 +8660,10 @@ done
             self._pending_replies[key] = []
             place_key = _place_key(request.owner, request.since)
             row = self._row(request, self.places.get(place_key, records.NoWaiter()))
+            if "move_id" not in row and not (isinstance(request, wire.AdmitRequest)
+                                             and isinstance(request.place, wire.CloudPlace)):
+                # The run place hands a kept place's move to this id (List 835).
+                row["move_id"] = uuid.uuid4().hex
             place = waiter_place(row, key)
             self._run_place(request, place, (self.host,))
             previous = self.waiters.get(key)
@@ -8636,7 +8741,7 @@ done
         hidden = self._hidden_speculative_waits()
         rows = self._published_queue_order(self._visible_queue_order(full_order), hidden)
         line = self._current_move_line(rows, self._movable_wait_ids(check_owners=True) - hidden)
-        result = self._move_destination(request, line, [row.get("move_id", "") for _, row in full_order])
+        result = self._move_destination(request, line, self._full_queue_ids())
         if isinstance(result, wire.QueueMoveConflict):
             return self._mutation_reply(key, result)
         reply, undo_anchor = result
@@ -8661,8 +8766,7 @@ done
         ordered = [row for row, _ in pairs]
         waiting = tuple(step for _, step in pairs)
         reading = replace(reading, ordered=ordered, view=replace(reading.view, waiting=waiting, move_line=line))
-        reading = replace(reading,
-                          held_places=reading.number_held_places(reading.held_places, gate.waiter_order, self.priority))
+        reading = replace(reading, held_places=numbered_kept(reading.held_places, line))
         wait_positions = {records.waiter_owner(row): position for position, (_, row) in enumerate(ordered, 1)
                           if records.waiter_owner(row) in published.wait_positions}
         view = wire.ViewReply(reading)
@@ -8673,7 +8777,7 @@ done
                           full_order: list[str]) -> tuple[wire.QueueMoved, QueueAnchor] | wire.QueueMoveConflict:
         changed = wire.QueueMoveConflict(line, "The queue changed. Try the move again.")
         unavailable = wire.QueueMoveConflict(line, "Undo not available")
-        by_id = {member.row_id: member for member in line.members}
+        by_id = {member.row_id: member for member in line.order()}
         row_id = request.row_id
         moving = by_id.get(row_id)
         undo = isinstance(request, wire.QueueUndoRequest)
@@ -8705,8 +8809,16 @@ done
             destination = QueueHeadAnchor() if place == 0 else drop
 
         self._move_pin(row_id, destination, full_order, full_index, previous_anchor, after_lost_runs=True)
-        updated = self._revise_move_line(tuple(by_id[member] for member in full_order if member in by_id), line.kept_runs)
-        new_index = next(index for index, member in enumerate(updated.members) if member.row_id == row_id)
+        kept_runs = dict(zip((member.row_id for member in line.kept), line.kept_runs, strict=True))
+        members: list[records.QueueMoveMember] = []
+        kept: list[records.QueueMoveMember] = []
+        for member in full_order:
+            if member in kept_runs:
+                kept.append(by_id[member])
+            elif member in by_id:
+                members.append(replace(by_id[member], kept_before=len(kept)))
+        updated = self._revise_move_line(tuple(members), tuple(kept_runs[member.row_id] for member in kept), tuple(kept))
+        new_index = next(index for index, member in enumerate(updated.order()) if member.row_id == row_id)
         return wire.QueueMoved(row_id, updated, old_index + 1, new_index + 1), previous_anchor
 
     def _move_pin(self, row_id: str, destination: wire.QueueDrop | QueueAnchor, order: list[str],
@@ -8865,7 +8977,11 @@ done
         self.priority = records.QueuePriority(entries, transition)
         return ""
 
-    def _bump_place(self, step_key: str, unit: str) -> WaiterPlace | str:
+    def _bump_place(self, step_key: str, unit: str) -> WaiterPlace | records.HeldPlace | str:
+        # A kept place takes a bump for its unit, as a waiting step does (List 835).
+        for held in self.held_places:
+            if records.kept_id(held) == step_key:
+                return held if held.unit == unit else "the step no longer belongs to this unit"
         # The saved place keeps the same key while a live waiter reconnects.
         for place in self.places.values():
             if not place.move_id or place.move_id != step_key:

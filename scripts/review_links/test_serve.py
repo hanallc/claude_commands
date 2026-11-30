@@ -31,6 +31,8 @@ import textwrap
 import threading
 import time
 import unittest
+
+from scripts.production.staff_test_support import legacy_producer_fixture
 import zlib
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -130,6 +132,28 @@ VERSION_BROWSER_PROBE = version_probe(br"""
  const list=()=>document.querySelector('iframe[data-console-page="studio"]');
  const frame=()=>document.querySelector('iframe[data-version-card]');
  const overlay=()=>frame()?.contentDocument.querySelector('[data-version-list-dialog][open] [data-list]');
+ const workspace=document.querySelector('.workspace');
+ // The item shows whole under its row, above the next row, and the Studio page moves down below the notice.
+ const fitted=()=>{
+  const card=frame(),window=card?.contentDocument.querySelector('[data-version-list-dialog][open]');
+  return window && Math.abs(card.clientHeight-window.getBoundingClientRect().bottom)<=1;
+ };
+ const placedUnder=async index=>{
+  await until(fitted,'The item did not take its whole height.');
+  const card=frame(),window=card.contentDocument.querySelector('[data-version-list-dialog][open]');
+  const row=links()[index].closest('li'),next=links()[index+1]?.closest('li');
+  const box=card.getBoundingClientRect();
+  check(notice.contains(card) && box.top>=row.getBoundingClientRect().bottom-1,'The item opens under its row.');
+  check(!next || next.getBoundingClientRect().top>=box.bottom-1,'The next row moves below the item.');
+  check(window.scrollHeight<=window.clientHeight+1 && notice.scrollHeight<=notice.clientHeight+1,
+        'The item and the notice have no scroll bar of their own.');
+  const area=document.querySelector('.frame-area').getBoundingClientRect();
+  check(area.top>=notice.getBoundingClientRect().bottom && Math.abs(area.height-workspace.clientHeight)<=1,
+        'The Studio page moves down below the notice with its full height.');
+  const buttons=[...window.querySelectorAll('button')].filter(button=>button.getClientRects().length);
+  const last=box.top+buttons.at(-1).getBoundingClientRect().bottom;
+  check(last<=workspace.getBoundingClientRect().bottom,'The page scroll shows the item down to its buttons.');
+ };
   await until(()=>list()?.contentDocument.querySelector('[data-list-count]')?.textContent,'Studio did not load.');
   const page=list().contentDocument;
   const proof=new URLSearchParams(location.search).has('shot');
@@ -153,6 +177,7 @@ VERSION_BROWSER_PROBE = version_probe(br"""
   check(close.getBoundingClientRect().bottom<overlay().getBoundingClientRect().top,
         'The Close button is above the List row.');
   check(links()[0].getAttribute('aria-expanded')==='true','The link is selected when the item opens.');
+  await placedUnder(0);
   const relatedReview=()=>overlay()?.querySelector('a[data-list-review-card]');
   await until(relatedReview,'The List item did not show its Review link.');
   relatedReview().click();
@@ -174,11 +199,13 @@ VERSION_BROWSER_PROBE = version_probe(br"""
   check(frame()===listCard && overlay().querySelectorAll('[data-list-item]').length===1,
         'One overlay shows the selected item.');
   check(notice.querySelector('a[aria-expanded="true"]')===links()[1],'The replacement link is selected.');
+  await placedUnder(1);
   const dialog=listCard.contentDocument.querySelector('dialog[open]');
   const realm=listCard.contentWindow;
   dialog.dispatchEvent(new realm.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
   await until(()=>!frame(),'Escape did not close the overlay.');
   check(list().contentDocument===page && document.activeElement===links()[1],'Escape restores the page and link.');
+  check(workspace.scrollTop===0 && workspace.scrollHeight<=workspace.clientHeight,'Escape gives back the page in place.');
   links()[2].click();
   await until(()=>overlay()?.textContent.includes('The List item is closed.'),'The closed List item did not open.');
   frame().contentDocument.querySelector('dialog[open] [data-close]').click();
@@ -842,7 +869,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         morty = fixture_member("producer", name="morty")
         dwight = fixture_member("producer", name="dwight")
         retired = fixture_member("producer", name="retired")
-        _ = staff.set_producer_retirement(retired.id, staff.RetiredProducer("test-profile"))
+        _ = legacy_producer_fixture(retired.id, "test-profile")
         _ = write_config_fixture(conf.path("console"), f"page.review.owner={owner.id}\n"
                                  + f"page.builds.owner={unit.id}\npage.list.owner={morty.id}\nowner.default={owner.id}\n")
         _ = conf.path("producer_map").write_text(f"{owner.id} = {dwight.id}\n", encoding="utf-8")
@@ -3265,9 +3292,8 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = fixture_member("producer", name="recovering-keeper")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
         owner = fixture_member("producer", name="layout-owner")
-        retired = staff.RetiredProducer("claude:sonnet:high")
         if route_state != "valid":
-            _ = staff.set_producer_retirement(keeper.id, retired)
+            _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
         saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
@@ -3287,7 +3313,7 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertIsInstance(review_submissions.list_filing_route(saved), review_submissions.NoListFiling)
 
         # Hide the route to reproduce a move from before the Studio filing guard.
-        _ = staff.set_producer_retirement(keeper.id, staff.Active())
+        _ = legacy_producer_fixture(keeper.id, "")
         backup = route.rename(route.with_suffix(".bak"))
         destination, = the_list.move_review_waits(case.root, staff.snapshot())
         _ = backup.rename(route)
@@ -3296,7 +3322,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIsInstance(row.report, the_list.ListReport)
         self.assertIs(row.native_question, the_list.NoQuestionItem.ORDINARY)
 
-        _ = staff.set_producer_retirement(keeper.id, retired)
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         self.assertIsNone(record_store.list_keeper(conf.read_or_repository("console"), staff.snapshot()))
         before = route.read_bytes()
         pending, = review_submissions.pending_initial_deliveries(case.root)
@@ -3344,7 +3370,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(the_list.original_question_link(row), review_key)
         self.assertEqual(row.native_question, native)
 
-        _ = staff.set_producer_retirement(keeper.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         before = route.read_bytes()
         pending, = review_submissions.pending_initial_deliveries(case.root)
         restarted = change_page.DeliveryStatus(case.root)
@@ -3447,7 +3473,7 @@ addEventListener('DOMContentLoaded', async () => {
         folder.parent.mkdir(parents=True, exist_ok=True)
         target = self.root / "missing-list-folder"
         folder.symlink_to(target, target_is_directory=True)
-        _ = staff.set_producer_retirement(keeper.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         restarted = change_page.DeliveryStatus(case.root)
         with (new_item_notice_log(self.root, keeper.id) as log, redirect_stderr(StringIO()) as errors,
               patch.object(restarted, "write_slots", wraps=restarted.write_slots) as claim):
@@ -3685,7 +3711,7 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = fixture_member("producer", name="recovering-keeper")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
         owner = fixture_member("producer", name="layout-owner")
-        _ = staff.set_producer_retirement(keeper.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
         saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
@@ -3703,7 +3729,7 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(the_list.records(keeper.id, include_closed=True), [])
                 self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [pending])
                 claim.reset_mock()
-            _ = staff.set_producer_retirement(keeper.id, staff.Active())
+            _ = legacy_producer_fixture(keeper.id, "")
             members = staff.snapshot()
             self.assertTrue(review_items.can_move_wait(review_items.submission_item(saved, members)))
             self.assertEqual(the_list.move_review_waits(case.root, members), [])
@@ -3733,7 +3759,7 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = fixture_member("producer", name="recovering-keeper")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
         owner = fixture_member("producer", name="layout-owner")
-        _ = staff.set_producer_retirement(keeper.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
         saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
@@ -3744,7 +3770,7 @@ addEventListener('DOMContentLoaded', async () => {
             review_actions.recover_submission_deliveries(case.status, review_page.PAGE_PATH)
             self.assertFalse(marker.exists())
             self.assertIsInstance(review_submissions.list_filing_route(saved), review_submissions.NoListFiling)
-            _ = staff.set_producer_retirement(keeper.id, staff.Active())
+            _ = legacy_producer_fixture(keeper.id, "")
             # A retry can restore the marker after the first claim.
             _ = marker.write_bytes(pending)
             review_actions.recover_submission_deliveries(case.status, review_page.PAGE_PATH)
@@ -3817,7 +3843,7 @@ addEventListener('DOMContentLoaded', async () => {
             assert isinstance(original.submission, new_item_dialog.ReviewSubmission)
             pending_request_id = original.submission.request_id
             if retire_producer:
-                _ = staff.set_producer_retirement(owner.id, staff.RetiredProducer("claude:sonnet:high"))
+                _ = legacy_producer_fixture(owner.id, "claude:sonnet:high")
 
             restarted = change_page.DeliveryStatus(case.root)
             change_page.recover_pending(restarted)
@@ -3861,7 +3887,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIn(request.words, notice["words"])
 
             if retire_producer:
-                _ = staff.set_producer_retirement(owner.id, staff.Active())
+                _ = legacy_producer_fixture(owner.id, "")
             retry = self.new_item_http(body, finished=True)
             self.assertEqual(retry.status, 200, retry.body)
         self.assertEqual(the_list.records(morty.id, include_closed=True), rows)
@@ -7572,7 +7598,7 @@ addEventListener('DOMContentLoaded', async () => {
         directory = self.root.parent / "former-producer"
         directory.mkdir()
         producer = fixture_member("producer", name="former-list-owner", doc=staff.LiveDoc(local_machine(), directory))
-        _ = staff.set_producer_retirement(producer.id, staff.RetiredProducer("test-profile"))
+        _ = legacy_producer_fixture(producer.id, "test-profile")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={producer.id}\nowner.default={owner.id}\n")
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         for page in ("", "list", "review"):
@@ -7884,20 +7910,24 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(version_notice.read(root), cleared)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_scrollbars_use_the_dark_theme(self) -> None:
+    def test_browser_version_notice_item_scrolls_with_the_page_and_its_clear_closes_it(self) -> None:
         _ = self.check_version_notice_browser(version_card_probe(br"""
   const studio=document.querySelector('iframe[data-console-page="studio"]');
   await until(()=>studio?.contentDocument.querySelector('[data-list]'),'Studio did not load.');
-  const studioRoot=studio.contentDocument.documentElement;
-  const studioStyle=studio.contentWindow.getComputedStyle(studioRoot);
+  const studioStyle=studio.contentWindow.getComputedStyle(studio.contentDocument.documentElement);
   const dialog=page.querySelector('[data-version-list-dialog][open]');
-  const dialogStyle=page.defaultView.getComputedStyle(dialog);
+  const workspace=document.querySelector('.workspace'),workspaceStyle=getComputedStyle(workspace);
   const colors='rgb(154, 152, 143) rgb(18, 18, 17)';
   check(studioStyle.scrollbarGutter==='stable','Studio keeps its scrollbar gutter.');
-  check(dialogStyle.overflowY==='auto' && dialog.scrollHeight>dialog.clientHeight,'The overlay can scroll.');
-  check(studioStyle.scrollbarColor===colors && dialogStyle.scrollbarColor===colors,
-        'Studio and the overlay use dark scrollbar colors. Found '+
-        studioStyle.scrollbarColor+' and '+dialogStyle.scrollbarColor+'.');
+  check(page.defaultView.getComputedStyle(dialog).overflowY==='visible','The item has no scroll bar of its own.');
+  check(workspaceStyle.overflowY==='auto' && workspace.scrollHeight>workspace.clientHeight,
+        'The page scrolls while the item is open.');
+  check(studioStyle.scrollbarColor===colors && workspaceStyle.scrollbarColor===colors,
+        'Studio and the page use dark scrollbar colors. Found '+
+        studioStyle.scrollbarColor+' and '+workspaceStyle.scrollbarColor+'.');
+  banner(504).closest('li').querySelector('button').click();
+  await until(()=>!banner(504) && !frame(),'The Clear of the open item did not close it.');
+  check(getComputedStyle(workspace).overflowY!=='auto','The page stops its scroll when the item closes.');
 """))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
@@ -8034,7 +8064,7 @@ addEventListener('DOMContentLoaded', async () => {
 """), linked_items=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_tell_keeps_the_card_visible_during_undo(self) -> None:
+    def test_browser_version_notice_tell_hides_the_item_during_undo(self) -> None:
         with capture_sender("send_to_staff") as send:
             _ = self.check_version_notice_browser(version_probe(br"""
   const studio=()=>document.querySelector('iframe[data-console-page="studio"]');
@@ -8068,24 +8098,18 @@ addEventListener('DOMContentLoaded', async () => {
   const dialog=()=>card()?.contentDocument.querySelector('[data-version-list-dialog][open]');
   const item=()=>dialog()?.querySelector('[data-number="504"]');
   await until(item,'The notice item did not open.');
-  const list=item().closest('[data-list]');
   tell(card().contentWindow,item(),'Tell from the notice.');
   await until(toast,'Tell from the notice did not show Undo.');
-  const empty=()=>dialog()?.querySelector('[data-empty]:not([hidden])');
-  check(!empty() && item().getClientRects().length,'The notice must show its item during Undo.');
-  await until(()=>!list.isConnected && dialog()?.textContent.includes('Tell from the notice.'),
-   'The notice did not refresh after Tell.');
-  check(!empty() && item().getClientRects().length,'The notice must show its saved item.');
-  dialog().querySelector('[data-close]').click();
-  await until(()=>!card(),'Close did not dismiss the saved item.');
-  check(studio().contentDocument===page && visibleRows().length===51,'Close keeps the filtered Studio.');
+  check(card().hidden && !link().getClientRects().length,'Tell hides the notice item and its row during Undo.');
+  await until(()=>!card() && !link(),'The saved Tell did not close the item and clear its row.');
+  check(studio().contentDocument===page && visibleRows().length===51,'The saved Tell keeps the filtered Studio.');
 """), undo_seconds=2, extra_items=49)
         tells = [cast(str, call.args[2]) for call in send.call_args_list]
         self.assertTrue(any(words.endswith("Tell from the row.") for words in tells))
         self.assertTrue(any(words.endswith("Tell from the notice.") for words in tells))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_closes_one_second_after_tell(self) -> None:
+    def test_browser_version_notice_tell_closes_the_item_and_clears_its_row(self) -> None:
         self.check_browser_close_during_tell(from_notice=True, seconds=1)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
@@ -8097,12 +8121,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.check_browser_close_during_tell(from_notice=False, seconds=1, escape=True, undo=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_escape_preserves_tell_undo(self) -> None:
-        self.check_browser_close_during_tell(from_notice=True, seconds=1, escape=True, undo=True)
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_escape_saves_tell_once(self) -> None:
-        self.check_browser_close_during_tell(from_notice=True, seconds=1, escape=True)
+    def test_browser_version_notice_undo_brings_back_the_item_and_row(self) -> None:
+        self.check_browser_close_during_tell(from_notice=True, seconds=1, undo=True)
 
     def check_browser_close_during_tell(self, *, from_notice: bool, seconds: int,
                                        escape: bool = False, undo: bool = False) -> None:
@@ -8135,25 +8155,26 @@ addEventListener('DOMContentLoaded', async () => {
   await until(undo,'Tell did not show Undo.');
   if(!fromNotice) check(!row(page).getClientRects().length,'The Studio row leaves when the Undo toast appears.');
   await new Promise(resolve=>setTimeout(resolve,Math.max(0,seconds*1000-(performance.now()-start))));
-  const noticeClosed=()=>!source.isConnected || source.hidden;
   const pressEscape=control=>control.dispatchEvent(new realm.KeyboardEvent('keydown',{
    key:'Escape',bubbles:true,cancelable:true}));
+  const noticeRow=()=>noticeLink()?.closest('li');
+  const notice=document.querySelector('.version-notice');
   if(fromNotice){
-   const control=page.querySelector('[data-version-list-dialog] [data-close]');
-   check(control.getClientRects().length && !control.disabled,'The close control must be available.');
-   if(escape) pressEscape(control);
-   else control.click();
-   check(noticeClosed(),'The first Close or Escape must hide the notice item during Undo.');
-   check(document.activeElement===noticeLink(),'Close must restore focus to the notice link.');
+   check(source.hidden && noticeRow()?.hidden,'The notice item and its row leave when the Undo toast appears.');
+   check(notice.hidden===!notice.querySelector('li:not([hidden])'),'The notice leaves with its last row.');
   }else check(!row(page).getClientRects().length,'The Studio row stays hidden during Undo.');
   check(undo()?.getClientRects().length && undo().previousElementSibling.textContent==='Sent to morty.',
    'The console must keep the recipient and Undo visible.');
   if(undoSend) undo().click();
-  await until(()=>!undo() && (fromNotice ? !source.isConnected : !form.hasAttribute('data-sending')),
-   'The held action did not finish.');
-  if(fromNotice) check(noticeClosed(),'The result must leave the notice item closed.');
+  await until(()=>!undo() && (fromNotice ? (undoSend ? !source.hidden : !source.isConnected)
+   : !form.hasAttribute('data-sending')),'The held action did not finish.');
+  if(fromNotice && !undoSend){
+   await until(()=>!noticeLink(),'The saved Tell did not clear its notice row.');
+   check(!frame(),'The saved Tell closes the notice item.');
+  }
+  if(fromNotice && undoSend)
+   check(frame()===source && !notice.hidden && !noticeRow().hidden,'Undo brings back the notice item and its row.');
   if(undoSend){
-   if(fromNotice){noticeLink().click();await until(()=>ready(frame()),'The notice card did not reopen.');}
    const restored=fromNotice ? frame() : studio;
    const details=restored.contentWindow.recordDetails(row(restored.contentDocument));
    const draft=details.querySelector('[name="words"]');
