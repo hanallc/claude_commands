@@ -2424,7 +2424,13 @@ _held_review_locks: ContextVar[frozenset[Path]] = ContextVar("held_review_locks"
 
 @contextmanager
 def _list_lock(path: Path) -> Generator[None]:
-    folder = path.parent.resolve()
+    with _list_directory_lock(path.parent):
+        yield
+
+
+@contextmanager
+def _list_directory_lock(folder: Path) -> Generator[None]:
+    folder = folder.resolve()
     held = _held_review_locks.get()
     if folder in held:
         yield
@@ -2464,6 +2470,14 @@ def checked_review_write(path: Path, root: Path, check: Callable[[], Result]) ->
     """Check a Review card while holding its list and delivery locks."""
     with review_delivery_lock(root), _list_lock(path):
         yield check()
+
+
+@contextmanager
+def linked_answer_read_lock(root: Path) -> Generator[None]:
+    """Keep change answers stable while the List saves a read."""
+    folder = change_routing.lists_directory_if_configured()
+    with review_delivery_lock(root), _list_directory_lock(folder) if folder is not None and folder.is_dir() else nullcontext():
+        yield
 
 
 @contextmanager

@@ -4673,15 +4673,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_answered_question_marks_its_linked_change_answer_read(self) -> None:
-        key = "submission/question/with-change"
-        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
-            list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", NOW, list_exchange.Nate.USER, OTHER.id,
-            list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.UNREAD))
-        with the_list.lock_exchange_source(key) as source:
-            row = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
-                                          owner=OTHER.id, members=staff.snapshot())
-        item = the_list.load(row.keeper, f"L{row.number}")
-        self.assertIs(item.state, the_list.ItemState.ANSWERED)
+        item = self.answered_list_question()
         with self.studio_linked_changes_fixture(item) as (_, page, status, _deliveries):
             self.ask_first_linked_change_question()
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
@@ -4691,10 +4683,171 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  itemRead().click();
  await ready(()=>row(1)?.dataset.state==='Closed','the closed Question item');
 """)
-        saved = the_list.load(row.keeper, item.id)
+        saved = the_list.load(MORTY.id, item.id)
         self.assertFalse(the_list.unread_answer_ids(saved))
         change = review_page.read_linked_changes(status.root, {'sdlc/C1'}, staff.snapshot(), zone=user_zone())['sdlc/C1']
         self.assertIsNone(review_page.linked_change_answer(change))
+
+    def answered_list_question(self) -> the_list.ListItem:
+        key = "submission/question/with-change"
+        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", NOW, list_exchange.Nate.USER, OTHER.id,
+            list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OTHER.id, members=staff.snapshot())
+        item = the_list.load(row.keeper, f"L{row.number}")
+        self.assertIs(item.state, the_list.ItemState.ANSWERED)
+        return item
+
+    def rendered_list_read(self, item: the_list.ListItem, status: change_page.DeliveryStatus) -> dict[str, str]:
+        saved = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
+        detail = saved.get('detail_html', '')
+        self.assertIn('value="read">Mark read</button>', detail)
+        form = detail.split('data-feedback-form', 1)[1].split('</form>', 1)[0]
+        fields = {match[1]: html.unescape(match[2]) for match in
+                  re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
+        return {**fields, 'action': 'read', 'words': '', 'until': ''}
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_answered_question_refuses_read_when_a_linked_answer_arrives(self) -> None:
+        item = self.answered_list_question()
+        with self.studio_linked_changes_fixture(item) as (_, page, status, _deliveries):
+            self.ask_first_linked_change_question()
+            item = the_list.load(MORTY.id, item.id)
+            stale = self.rendered_list_read(item, status)
+            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            with self.assertRaisesRegex(the_list.ListError, 'A new answer arrived'):
+                _ = list_page.submit(status.root, urlencode(stale), status)
+            stale = self.rendered_list_read(item, status)
+            change_review.record_review_log(page.review_list, 'C2', 'Answer: The labels fit.',
+                                            page.production, OWNER.id, event_time=NOW)
+            with self.assertRaisesRegex(the_list.ListError, 'A new answer arrived'):
+                _ = list_page.submit(status.root, urlencode(stale), status)
+            self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.ANSWERED)
+            keys = {'sdlc/C1', 'sdlc/C2'}
+            changes = review_page.read_linked_changes(status.root, keys, staff.snapshot(), zone=user_zone())
+            self.assertEqual(set(changes), keys)
+            self.assertTrue(all(review_page.linked_change_answer(change) is not None for change in changes.values()))
+            self.check_studio_linked_changes(r"""
+ itemRead().click();
+ const detail=()=>recordDetails(row(1));
+ await ready(()=>detail().querySelector('[data-send-status]')?.textContent.includes('A new answer arrived'),
+             'the stale read message');
+ check(state()==='Answered','The stale read keeps the Question open.');
+""")
+            fresh = self.rendered_list_read(item, status)
+            _ = list_page.submit(status.root, urlencode(fresh), status)
+            self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.CLOSED)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_waiting_question_marks_all_shown_answers_read(self) -> None:
+        item = self.studio_team_question()
+        with self.studio_linked_changes_fixture(item) as (_, page, status, _deliveries):
+            for native, row in ((False, 'C1'), (True, 'C2')):
+                with self.subTest(native=native):
+                    stamp = NOW + timedelta(minutes=1 if native else 0)
+                    change_review.record_review_log(page.review_list, row, 'Answer: The window stays open.',
+                                                    page.production, OWNER.id, event_time=stamp)
+                    if native:
+                        key = 'submission/question/waiting-with-answer'
+                        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, 'followup:1',
+                            list_exchange.Direction.ANSWER_TO_NATE, 'Which layout fits?', stamp, list_exchange.Nate.USER,
+                            OTHER.id, list_exchange.ExchangeAnswer('Use the wide layout.', stamp, list_exchange.AnswerRead.UNREAD))
+                        with the_list.lock_exchange_source(key) as source:
+                            _ = the_list.file_exchanges(source, (exchange,), exchange.question,
+                                linked=investigation.ListDestination(MORTY.id, item.number), owner=OTHER.id, members=staff.snapshot())
+                    item = the_list.load(MORTY.id, item.id)
+                    self.assertIs(item.state, the_list.ItemState.WAITING_FOR_NATE)
+                    _ = list_page.submit(status.root, urlencode(self.rendered_list_read(item, status)), status)
+                    self.assertFalse(the_list.unread_answer_ids(the_list.load(MORTY.id, item.id)))
+                    change = review_page.read_linked_changes(
+                        status.root, {'sdlc/'+row}, staff.snapshot(), zone=user_zone())['sdlc/'+row]
+                    self.assertIsNone(review_page.linked_change_answer(change))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_item_dialog_binds_a_copied_change_form(self) -> None:
+        target = self.add("Check the change form")
+        source = self.add("Check the linked item")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
+        with self.studio_linked_changes_fixture(target):
+            self.check_studio_linked_changes(r"""
+ row(1).querySelector('.list-toggle').click();
+ await openChange(1);
+ row(1).querySelector('.list-toggle').click();
+ row(2).querySelector('.list-toggle').click();
+ const link=recordDetails(row(2)).querySelector('[data-list-linked-card]');
+ link.click();
+ const card=()=>dialog.querySelector('[data-studio-change="sdlc/C1"]');
+ const form=()=>card().querySelector('[data-review-form]');
+ check(dialog.open && !!form(),'The dialog copies the loaded form.');
+ close();link.click();
+ check(!!form(),'The dialog copies the loaded form again.');
+ const post=window.fetch.bind(window),requests=[];
+ window.fetch=(url,options)=>{
+  if(options?.method==='POST' && new URL(url,location.href).pathname.endsWith('/review.html'))
+   requests.push(new URLSearchParams(options.body).get('outcome'));
+  return post(url,options);
+ };
+ const send=(action,words)=>{
+  form().elements.feedback.value=words;
+  form().elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  form().querySelector('[value="'+action+'"]').click();
+ };
+ send('feedback','Keep the window open.');
+ await ready(()=>form()?.closest('.studio-change-card').textContent.includes('Keep the window open.'),
+             'feedback from the copied form');
+ send('question','Which window stays open?');
+ await ready(()=>card().querySelector('[data-change-exchange]')?.textContent.includes('Which window stays open?'),
+             'the question from the copied form');
+ check(requests.join()==='feedback,question','Each button sends one request.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_item_dialog_updates_row_and_detail_after_a_fault(self) -> None:
+        target = self.add("Check the saved state", the_list.ItemState.DELIVERED, owner=OTHER.id)
+        source = self.add("Check the linked item")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
+        with self.studio_linked_changes_fixture(target):
+            self.check_studio_linked_changes(r"""
+ row(2).querySelector('.list-toggle').click();
+ recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ const overlay=()=>dialog.querySelector('[data-list-item]');
+ const down=()=>overlay().querySelector('[data-change-verdict="not works"]');
+ down().click();
+ await ready(()=>down().getAttribute('aria-pressed')==='true','the saved fault');
+ check(recordDetails(overlay()).querySelector('.list-field-state').textContent.includes('Working'),
+       'The detail shows Working.');
+ check(overlay().querySelector('.list-row .list-state').textContent==='Working' && overlay().dataset.state==='Working',
+       'The row shows Working.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_change_keeps_legacy_questions_with_their_answers(self) -> None:
+        with self.studio_linked_changes_fixture() as (_, page, status, _deliveries):
+            for index, (words, identity) in enumerate((
+                ('Question: Which layout fits?', ''),
+                ('Answer: The wide layout fits.', ''),
+                ('Question: Which view uses it?', ''),
+                ('Answer: The Images view uses it.', ''),
+                ('Marked read', ''),
+                ('question: Does it work on phones?', 'list-third'),
+                ('Answer: It works on phones.', 'answer:list-third'),
+            )):
+                change_review.record_review_log(page.review_list, 'C1', words, page.production, OWNER.id,
+                    feedback_request_id=identity, event_time=NOW + timedelta(minutes=index))
+            self.assertIsNotNone(review_page.linked_change_answer(review_page.read_linked_changes(
+                status.root, {'sdlc/C1'}, staff.snapshot(), zone=user_zone())['sdlc/C1']))
+            self.check_studio_linked_changes(r"""
+ row(1).querySelector('.list-toggle').click();
+ await openChange(1);
+ const exchange=change(1).querySelector('[data-change-exchange]')?.textContent ?? '';
+ const parts=['Which layout fits?','The wide layout fits.','Which view uses it?',
+              'The Images view uses it.','Does it work on phones?','It works on phones.'];
+ const positions=parts.map(words=>exchange.indexOf(words));
+ check(positions.every((position,index)=>position>(positions[index-1] ?? -1)),
+       'The exchange keeps all three questions with their answers.');
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_item_dialog_updates_its_thumb_and_count_after_save(self) -> None:

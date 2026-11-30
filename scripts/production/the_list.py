@@ -5648,10 +5648,14 @@ def _clear_unread(item: ListItem) -> ListItem:
     return replace(item, unread_since=NoTimestamp.UNSET)
 
 
-def question_can_mark_read(item: ListItem, unread_answers: frozenset[UnreadAnswerId]) -> bool:
+NEW_ANSWER_REFUSAL = "A new answer arrived. Read it, then press Mark read again."
+
+
+def question_can_mark_read(item: ListItem, unread_answers: frozenset[UnreadAnswerId], *,
+                           shown_linked_answer: bool = False) -> bool:
     """Allow acknowledgment of a reply in every question state."""
     return (item.question_kind is not NoQuestionItem.ORDINARY
-            and (item.state is ItemState.ANSWERED or bool(unread_answers)))
+            and (item.state is ItemState.ANSWERED or bool(unread_answers) or shown_linked_answer))
 
 
 def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
@@ -5662,26 +5666,32 @@ def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
 
 def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                    update: UnreadUpdate | NoUnreadUpdate | ReadCurrentUpdate,
-                   page_request: PageRequest | NoPageRequest) -> ListEdit:
+                   page_request: PageRequest | NoPageRequest,
+                   read_linked_answers: Callable[[ListItem], bool] | None = None) -> ListEdit:
     """Return the result and the item read under the write lock.
 
     A List page Mark read on an item that waits for nate moves it to Working.
     The same write saves a notice that asks the item's producer for the next step.
     """
     def edit(item: ListItem, moment: datetime) -> ListItem:
-        if question_item(item) is not NoQuestionItem.ORDINARY:
-            if not question_can_mark_read(item, unread_answer_ids(item)) or (
-                    update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update):
-                raise ListError("A new answer arrived. Read it, then press Mark read again.")
+        question = question_item(item) is not NoQuestionItem.ORDINARY
+        changed = update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update
+        if question:
+            if changed:
+                raise ListError(NEW_ANSWER_REFUSAL)
             if isinstance(page_request, PageRequest) and page_request.words:
                 if isinstance(item.owner, UnassignedOwner):
                     raise ListError("The question has no owner for your words.")
                 console_text.require(page_request.words, "list field", refusal=ListError)
+        shown_linked_answer = read_linked_answers(item) if read_linked_answers is not None else False
+        if question:
+            if not question_can_mark_read(item, unread_answer_ids(item), shown_linked_answer=shown_linked_answer):
+                raise ListError(NEW_ANSWER_REFUSAL)
             if item.state is not ItemState.ANSWERED:
                 return _clear_unread(item)
             state = ItemState.WORKING if item.question_kind is QuestionItemKind.TO_NATE else ItemState.CLOSED
             return _move_question(item, QuestionMove.READ, state, moment, source, closing_words="Read by nate")
-        if update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update:
+        if changed:
             return item
         read = _clear_unread(item)
         if not isinstance(page_request, PageRequest) or not _waits_for_nate(item, moment):

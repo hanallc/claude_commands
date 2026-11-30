@@ -1529,18 +1529,44 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
     if isinstance(question, (change_page.OpenFeedback, change_page.CompletedFeedback)):
         question = change_page.NoQuestion()
     log = review_items.dated_review_log(source.row.get('Review log', ''), inputs.zone)
-    questions: dict[str, tuple[str, datetime | None]] = {
-        entry.feedback_request_id: (entry.words[len('question: '):], entry.time)
-        for entry in log if entry.feedback_request_id and entry.words.casefold().startswith('question: ')
-    }
+    questions: list[tuple[str, datetime | None]] = []
+    question_ids: dict[str, int] = {}
+    legacy_questions: dict[str, int] = {}
+    preceding_questions: dict[review_events.ReviewLog, int] = {}
+    preceding = None
+    for entry in log:
+        if entry.words.casefold().startswith('question: '):
+            text = entry.words[len('question: '):]
+            identity = entry.feedback_request_id
+            preceding = question_ids.get(identity)
+            if preceding is None:
+                preceding = len(questions)
+                questions.append((text, entry.time))
+            if identity:
+                question_ids[identity] = preceding
+            else:
+                legacy_questions[text] = preceding
+        elif preceding is not None and entry.words.startswith('Answer: '):
+            preceding_questions[entry] = preceding
     if isinstance(question, (change_page.OpenQuestion, change_page.AnsweredQuestion)):
-        _ = questions.setdefault(question.question_id, (question.text, source.handed_at))
-    answers = {entry.feedback_request_id.removeprefix('answer:'): entry
-               for entry in linked_change_answers(source, log)}
-    if isinstance(question, change_page.AnsweredQuestion) and question.question_id not in answers:
-        legacy = answers.get('')
-        if legacy is not None and legacy.words == 'Answer: ' + question.answer:
-            answers[question.question_id] = replace(answers.pop(''), feedback_request_id=question.question_id)
+        current = question_ids.get(question.question_id, legacy_questions.get(question.text))
+        if current is None:
+            current = len(questions)
+            questions.append((question.text, source.handed_at))
+        question_ids[question.question_id] = current
+    else:
+        current = None
+
+    # Match saved IDs before using log order for older entries.
+    recorded_answers = linked_change_answers(source, log)
+    answers = {question_ids[identity]: entry for entry in recorded_answers
+               if (identity := entry.feedback_request_id.removeprefix('answer:')) in question_ids}
+    keyed_questions = set(question_ids.values())
+    for entry in recorded_answers:
+        identity = entry.feedback_request_id.removeprefix('answer:')
+        preceding = preceding_questions.get(entry)
+        if identity not in question_ids and preceding is not None and (not identity or preceding not in keyed_questions):
+            _ = answers.setdefault(preceding, entry)
 
     def time(stamp: question_path.AnswerTime | None) -> str:
         if not isinstance(stamp, datetime):
@@ -1554,15 +1580,14 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
         return f'<h3>Answer from {who}{marker}</h3>' + time(stamp) + change_browser.answer_html(text)
 
     body: list[str] = []
-    latest = max(answers.values(), key=lambda entry: entry.time, default=None)
-    if (latest is not None and latest.feedback_request_id.removeprefix('answer:') not in questions
-            and question_path.has_unread_answer(latest.time, log)):
+    latest = max(recorded_answers, key=lambda entry: entry.time, default=None)
+    if latest is not None and latest not in answers.values() and question_path.has_unread_answer(latest.time, log):
         body.append(answer_html(latest.words.removeprefix('Answer: '), latest.time, staff.StaffId(latest.who)))
-    for identity, (text, asked) in questions.items():
+    for index, (text, asked) in enumerate(questions):
         body.append('<h3>Question from nate</h3>' + time(asked) + change_browser.answer_html(text))
-        if (answer := answers.get(identity)) is not None:
+        if (answer := answers.get(index)) is not None:
             body.append(answer_html(answer.words.removeprefix('Answer: '), answer.time, staff.StaffId(answer.who)))
-        elif isinstance(question, change_page.AnsweredQuestion) and identity == question.question_id:
+        elif isinstance(question, change_page.AnsweredQuestion) and index == current:
             body.append(answer_html(question.answer, source.answered_at, source.answered_by))
     return '<section class="page-question" data-change-exchange>' + ''.join(body) + '</section>' if body else ''
 

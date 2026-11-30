@@ -3851,9 +3851,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if action in ("top", "clear-top", "remove"):
                 server.clear_staff_snapshot()
             server.review_attempts.finish(attempt, RefusedReviewSave(400, str(error), attempt))
-            self.browser_failure(400, str(error), error)
+            if isinstance(error, list_page.LinkedAnswerChanged):
+                self.json_response(400, {"reason": str(error), "linked_answer_changed": True})
+            else:
+                self.browser_failure(400, str(error), error)
             return
-        except OSError as error:
+        except (OSError, change_review.ChangeReviewError) as error:
             if action in ("top", "clear-top", "remove"):
                 server.clear_staff_snapshot()
             if fields.get("action") == ["top"] and any(words.strip() for words in fields.get("words", ())):
