@@ -34,6 +34,8 @@ def is_checkpoint_merge(arguments: tuple[str, ...]) -> bool:
 
 
 VALIDATION_STUB = STUB.split("\n", 1)[1]
+
+
 RED_MODULE = "production/test_row_drop.py"
 
 

@@ -47,7 +47,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, Mock, ThreadingMock, call, patch
 
 
-from typing import IO, BinaryIO, Literal, TextIO, TypedDict, cast, override
+from typing import IO, BinaryIO, ClassVar, Literal, TextIO, TypedDict, cast, override
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -417,6 +417,15 @@ class ReviewLinksServerTests(unittest.TestCase):
     outside: Path = Path()
     port: int = 0
     _server: serve.ReviewLinksServer | None = None
+    configuration_seed: ClassVar[Path | None] = None
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="review-server-config-"))) / "config"
+        seed.mkdir()
+        _ = write_server_config(seed)
+        _ = cls.enterClassContext(patch.object(cls, "configuration_seed", seed))
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -442,9 +451,19 @@ class ReviewLinksServerTests(unittest.TestCase):
         _ = staff_file.write_text('{"schema":2,"rows":[]}', encoding="utf-8")
         # The class owns its configuration folder, so a subclass in another module writes no live configuration.
         configuration = temporary / "config"
-        configuration.mkdir()
+        seed = self.configuration_seed
+        if seed is None:
+            configuration.mkdir()
+            _ = write_server_config(configuration)
+        else:
+            _ = shutil.copytree(seed, configuration, copy_function=shutil.copyfile)
+            for name, old_root, new_root in (("review_links.conf", seed / "studio-avatars", configuration / "studio-avatars"),
+                                             ("staff.conf", seed.parent / "vault", temporary / "vault")):
+                path = configuration / name
+                text = path.read_text(encoding="utf-8").replace(str(old_root), str(new_root))
+                _ = path.write_text(text, encoding="utf-8")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
-            **write_server_config(configuration),
+            "CONF_DIR": str(configuration), "USER_ZONE": "America/New_York",
             "SHOWRUNNER_STATE_DIR": str(temporary / "investigations-state"),
             "CHANGE_REVIEW_DIR": str(temporary / "change-reviews"),
             "NEXT_STATE_DIR": str(temporary / "next"),

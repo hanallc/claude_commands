@@ -155,6 +155,8 @@ runpy.run_path(installer[0], run_name="__main__")
 """
 
 STUB = BASE_STUB.replace(
+    '#!__PYTHON__\n', '#!__PYTHON__ -IS\n', 1,
+).replace(
     '    user_config = str(hooks_file.with_name("config.toml"))',
     '''    for key in state.get("disabled", []):
         config["hooks"]["state"].setdefault(key, {})["enabled"] = False
@@ -565,6 +567,8 @@ class CodexHookInstallerTests(unittest.TestCase):
                          ("preToolUse", "Bash", "trusted", True))
 
     def test_cleanup_preserves_trusted_custom_handlers_at_new_keys(self) -> None:
+        self.environment["PYTHONPYCACHEPREFIX"] = str(self.root / "bytecode")
+        _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
         installed = self.run_installer("install")
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
         installed_registry = self.hooks_file.read_bytes()
