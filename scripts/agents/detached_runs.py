@@ -1243,7 +1243,8 @@ def _prune_transcript_records(source: Path) -> Generator[dict[str, object] | wor
 
 
 def _is_final_reply(entry: dict[str, object] | worker_admission.TornTranscriptRecord) -> bool:
-    return isinstance(entry, dict) and worker_admission.transcript_entry(entry, set()).startswith("assistant:\n")
+    return (isinstance(entry, dict) and entry.get("isSidechain") is not True
+            and worker_admission.transcript_entry(entry, set()).startswith("assistant:\n"))
 
 
 def _read_pane_results(source: Path, receipts: list[WorkerResultReceipt]) -> set[str]:
@@ -1296,6 +1297,7 @@ def _prune_finished_locked(runs: Path) -> list[str]:
     passes: dict[staff.StaffId, dict[str, object]] = {}
     settled: dict[staff.StaffId, bool] = {}
     transcripts: dict[Path, list[WorkerResultReceipt]] = {}
+    unread_pane_runs: set[str] = set()
     candidates: list[tuple[Path, Mapping[str, object], str, bool]] = []
     for path, raw in records:
         run_id = raw.get("run_id")
@@ -1330,14 +1332,20 @@ def _prune_finished_locked(runs: Path) -> list[str]:
         if not owner_gone and "worker_result_receipt" in raw:
             receipt = read_worker_result_receipt(raw)
             if isinstance(receipt, WorkerResultReceipt):
+                unread_pane_runs.add(run_id)
                 _register_pane_receipt(raw, receipt, transcripts)
+            elif isinstance(saved_receipt := raw["worker_result_receipt"], dict) and isinstance(
+                    worker_panes.TranscriptCursor.from_json(cast(dict[str, object], saved_receipt).get("cursor")),
+                    worker_panes.TranscriptCursor):
+                # Keep a pane result if the receipt cannot identify its transcript.
+                continue
         candidates.append((path, raw, staff_id, owner_gone))
-    read_results = {run_id for source, receipts in transcripts.items()
-                    for run_id in _read_pane_results(source, receipts)}
+    for source, receipts in transcripts.items():
+        unread_pane_runs.difference_update(_read_pane_results(source, receipts))
     removed: list[str] = []
     for path, raw, staff_id, owner_gone in candidates:
         run_id = path.stem
-        if not owner_gone and "worker_result_receipt" in raw and run_id not in read_results:
+        if run_id in unread_pane_runs:
             continue
         with record_lock(path):
             current = worker_lifecycle.read_json_object(path)

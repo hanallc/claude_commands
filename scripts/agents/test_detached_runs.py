@@ -116,8 +116,10 @@ def deliver_in_fixture(path: Path) -> int:
     return detached_runs.main(["deliver", str(path)])
 
 
-def append_transcript_message(path: Path, role: str, content: str) -> None:
-    entry = {"type": role, "message": {"role": role, "content": content}}
+def append_transcript_message(path: Path, role: str, content: str, *, sidechain: bool = False) -> None:
+    entry: dict[str, object] = {"type": role, "message": {"role": role, "content": content}}
+    if sidechain:
+        entry["isSidechain"] = True
     write_text_atomic(path, path.read_text() + json.dumps(entry) + "\n")
 
 
@@ -1063,6 +1065,37 @@ class DetachedRunsTests(unittest.TestCase):
         with patch.object(transcripts, "open_transcript", side_effect=OSError("Fixture transcript is unreadable.")):
             self.assertEqual(detached_runs.prune_finished(path.parent), [])
         self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+
+    def test_prune_keeps_a_pane_result_after_only_a_claude_sidechain_reply(self) -> None:
+        row = staff.local_snapshot().by_id(self.worker_id)
+        assert row is not None
+        backend = staff.ClaudeBackend()
+        fixture_session(row.current_session, backend)
+        transcript = worker_admission.transcript_source(row, backend)
+        path = self.finished_run("sidechain-result", delivery=f"sent: worker {WORKER} at w1:p1")
+        self.save_result_receipt(path, transcript, script_prompt(detached_result_input(path)))
+
+        append_transcript_message(transcript, "assistant", "This is a helper reply.", sidechain=True)
+        self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        self.assertTrue(path.is_file())
+        self.assertTrue(path.with_suffix(".log").is_file())
+
+        append_transcript_message(transcript, "assistant", "I read the result.")
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_prune_uses_the_old_rule_for_a_receipt_without_a_pane_cursor(self) -> None:
+        for name, receipt in (("null-receipt", None), ("missing-cursor", {}), ("null-cursor", {"cursor": None})):
+            _ = self.finished_run(name, worker=self.unit.name, staff_id=self.unit.id, started_at=1,
+                                  worker_result_receipt=receipt)
+        newest = self.finished_run("newest", worker=self.unit.name, staff_id=self.unit.id, started_at=2)
+
+        with patch.object(transcripts, "open_transcript", wraps=transcripts.open_transcript) as open_transcript:
+            self.assertEqual(detached_runs.prune_finished(newest.parent),
+                             ["missing-cursor", "null-cursor", "null-receipt"])
+        open_transcript.assert_not_called()
+        self.assertTrue(newest.is_file())
+        self.assertTrue(newest.with_suffix(".log").is_file())
 
     def test_prune_uses_the_old_rule_for_a_relay_without_a_cursor(self) -> None:
         worker_transcript = self.save_pass_stage()
