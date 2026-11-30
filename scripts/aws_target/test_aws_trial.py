@@ -37,7 +37,7 @@ from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue import admission_records, cloud_progress
 from scripts.build_queue.admission_wire import CloudGroup, Owner
 from scripts.agents import remote
-from scripts.lib import file_lock, origin_deletion, process_stop
+from scripts.lib import conf, file_lock, origin_deletion, process_stop
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import gate, staff
@@ -63,7 +63,7 @@ def write_guest_config(root: Path, *, slow_test_s: float = 1.0) -> None:
         'packages=git python3 cargo rustc rustup cargo-nextest uv curl openssh rsync gnupg ripgrep jq '
         + 'gcc pkg-config tmux taplo zsh bash gh sqlite chromium nodejs util-linux bubblewrap\n')
     _ = write_config_fixture(root / 'test_times.conf',
-        f'slow_test_s={slow_test_s}\ngate_failure_log_kib=64\ntop_runs=5\n'
+        f'slow_test_s={slow_test_s}\ngate_failure_log_kib=64\nslowest.claude_commands.runs=5\n'
         + 'module_cost.max_output_replay_bytes=1048576\n')
 
 
@@ -94,6 +94,9 @@ class GuestTests(unittest.TestCase):
             + '# range: 0.001..60\nlocks.probe_wait_seconds=0.25\n'
             + '# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n')
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, config_environment(root))))
+
+    def test_guest_config_limits_module_ranking_to_five_runs(self) -> None:
+        self.assertEqual(conf.read("test_times").whole("slowest.claude_commands.runs"), 5)
 
     def test_user_data_fits_ec2_limit_with_module_times_and_400_character_signed_links(self) -> None:
         prefix = 'https://fixture.invalid/object?X-Amz-Signature='
@@ -670,6 +673,13 @@ class Sample(unittest.TestCase):
         self.assertIn('push', observations)
         self.assertIn('service', observations)
 
+    def protect_trial_branch(self, name: str, branch: str) -> None:
+        checkout = self.root / name
+        _ = trial.checked_git(self.repo, 'worktree', 'add', '-b', branch, str(checkout), self.base)
+        doc = checkout / 'production.md'
+        _ = doc.write_text(f'# {name}\n')
+        _ = fixture_member('showrunner', name=name, doc=staff.LiveDoc(remote.local_machine(), doc))
+
     def test_start_sweep_deletes_only_expired_trial_branches(self) -> None:
         now = 1700000000
         old = now - 1
@@ -689,9 +699,7 @@ class Sample(unittest.TestCase):
             _ = trial.checked_git(self.repo, 'push', str(self.origin), self.base + ':refs/heads/' + name)
         kept = next(name for name in expired if name.endswith('-base'))
         expired.remove(kept)
-        doc = self.root / 'protected-sweep.md'
-        _ = doc.write_text(f'- **Merge branch:** {kept}\n')
-        _ = fixture_member('showrunner', name='sweep-protection', doc=staff.LiveDoc(remote.local_machine(), doc))
+        self.protect_trial_branch('sweep-protection', kept)
         before = self.remote_branches()
         expected = {ref: commit for ref, commit in before.items() if ref.removeprefix('refs/heads/') not in expired}
 
@@ -1042,9 +1050,7 @@ else:
                     branch, = (ref for ref in self.remote_branches().keys() - branches.keys() if ref.endswith('-base'))
                     retained.append(branch)
                     if protected:
-                        doc = self.root / 'protected-trial.md'
-                        _ = doc.write_text(f"- **Merge branch:** {branch.removeprefix('refs/heads/')}\n")
-                        _ = fixture_member('showrunner', name='trial-protection', doc=staff.LiveDoc(remote.local_machine(), doc))
+                        self.protect_trial_branch('trial-protection', branch.removeprefix('refs/heads/'))
                     return status
 
                 def refuse_delete(repo: Path, destination: str, ref: str, expected: str, *, timeout: float = 30

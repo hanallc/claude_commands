@@ -251,8 +251,10 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/aws_target/test_aws_trial.py",
              r"""f'roots.system={root}\nroots.build={root / "build"}\n""" + gate_key + r"""={root / "gate"}\n'"""),
         }
+        # List 806: the test reads the shared memory files of test Chrome; it names no gate root.
+        chrome_mentions = {("scripts/review_links/test_browser_test_support.py", 'DEV_SHM = "' + memory + '/"')}
         allowed = (move_worker | native_mac | guest_parent | guest_isolation | removal_isolation | move_fixtures
-                   | main_fixtures | memory_mentions | aws_box)
+                   | main_fixtures | memory_mentions | aws_box | chrome_mentions)
         checkout = Path(__file__).resolve().parents[2]
         excluded = {".git", "__pycache__", "docs", "node_modules", "target", "test-runs", "typecheck-venv"}
         source_suffixes = {".bash", ".conf", ".js", ".json", ".mjs", ".nix", ".py", ".rs", ".sh", ".toml",
@@ -1690,8 +1692,10 @@ gate.run_gate_suites = fail_suites
                       result.stderr)
 
     def test_a_production_without_a_list_still_merges_a_checkpoint_with_its_line(self) -> None:
-        doc = self.root / "production.md"
-        self.write(doc, "# p\n\n- **Merge branch:** `integration`\n")
+        doc = self.checkout / "production.md"
+        with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+            _ = stream.write(f"\n/{doc.name}\n")
+        self.write(doc, "# Production\n")
         _ = self.review_producer(doc)
         checkpoint = self.checkpoint_commit("checkpoint(fixture): grid fades\n\nChange-Review: none — the gate script")
         result = self.run_gate("--promote", "--production", "fixture-showrunner", checkpoint=checkpoint)

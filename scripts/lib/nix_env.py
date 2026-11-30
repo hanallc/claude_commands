@@ -19,7 +19,7 @@ import os
 import stat
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, cast, override
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -37,6 +37,10 @@ class NoEnvrc(NamedTuple):
 
 class Refused(NamedTuple):
     reason: str
+
+    @override
+    def __str__(self) -> str:
+        return self.reason
 
 
 def _remaining_timeout(cap: float) -> float:

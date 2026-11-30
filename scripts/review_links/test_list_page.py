@@ -8,7 +8,6 @@ import json
 import os
 import re
 import shlex
-import select
 import shutil
 import subprocess
 import sys
@@ -16,7 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -48,9 +47,8 @@ from scripts.review_links import (console, go_ledger, list_page, page_frame, ser
                                   studio_page)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions, search_fold, send_hold
-from scripts.review_links.browser_test_support import (UNDO_ACTION_SCRIPT, Browser, MarionetteFirefox,
-                                                       assert_status_states, firefox_probe_results, shared_firefox,
-                                                       start_pipe_chrome)
+from scripts.review_links.browser_test_support import (UNDO_ACTION_SCRIPT, Chrome, MarionetteFirefox,
+                                                       assert_status_states, firefox_probe_results, shared_firefox)
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_change_page import BrowserForms
 from scripts.review_links.browser_test_support import newer_script_reload_results
@@ -184,207 +182,6 @@ async function checkReviewCardConflict(card,layout,check,advance){
 """
 
 
-class _ChromeCommandError(RuntimeError):
-    def __init__(self, method: str, error: dict[str, object]) -> None:
-        super().__init__(f"{method}: {error}")
-        self.error: dict[str, object] = error
-
-
-class _Chrome(Browser):
-    """Keep one fixture tab and close the extra tabs after each test."""
-
-    def __init__(self, root: Path) -> None:
-        self.root: Path = root
-        self.pending: bytearray = bytearray()
-        self.loaded: set[tuple[str, str]] = set()
-        self.origins: set[str] = set()
-        self.sequence: int = 0
-        self.blank: bool = True
-        self.session_storage_written: bool = False
-        with (root / "chrome.log").open("wb") as log:
-            process, sockets = start_pipe_chrome(
-                ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
-                 "google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking",
-                 "--no-first-run", "--allow-file-access-from-files", "--remote-debugging-pipe",
-                 f"--user-data-dir={root / 'chrome'}", "about:blank"], log, os.environ)
-        super().__init__(process, sockets)
-        with self.stop_on_error():
-            writer = process.stdin
-            assert writer is not None
-            os.set_blocking(writer.fileno(), False)
-            self.context: str = cast(str, self.command("Target.createBrowserContext", {})["browserContextId"])
-            self.target: str
-            self.session: str
-            self.open_fixture_tab()
-            # The fixture tab keeps Chrome open after the startup tab closes.
-            for tab in self.tabs():
-                if tab["targetId"] != self.target:
-                    self.close_tab(tab["targetId"])
-
-    def open_fixture_tab(self) -> None:
-        target = self.command("Target.createTarget", {"url": "about:blank", "browserContextId": self.context})
-        self.target = cast(str, target["targetId"])
-        self.session = cast(str, self.command("Target.attachToTarget",
-            {"targetId": self.target, "flatten": True})["sessionId"])
-        _ = self.command("Page.enable", {}, self.session)
-        _ = self.command("Page.setLifecycleEventsEnabled", {"enabled": True}, self.session)
-        _ = self.command("DOMStorage.enable", {}, self.session)
-        self.blank = True
-
-    def tabs(self) -> list[dict[str, str]]:
-        targets = cast(list[dict[str, str]], self.command("Target.getTargets", {})["targetInfos"])
-        return [target for target in targets if target["type"] == "page"]
-
-    def close_tab(self, target: str) -> None:
-        try:
-            _ = self.command("Target.closeTarget", {"targetId": target})
-        except _ChromeCommandError as error:
-            if error.error.get("code") != -32602 or error.error.get("message") != "No target with given id found":
-                raise
-
-    def close_test_pages(self) -> None:
-        if self.closed:
-            return
-        with self.stop_on_error():
-            for opened in self.tabs():
-                if opened["targetId"] != self.target:
-                    self.close_tab(opened["targetId"])
-            if not self.blank:
-                self.navigate("about:blank")
-            if self.session_storage_written:
-                # Closing the tab discards session storage for all its documents.
-                old_target = self.target
-                self.open_fixture_tab()
-                self.close_tab(old_target)
-            _ = self.command("Page.resetNavigationHistory", {}, self.session)
-            _ = self.command("Emulation.clearDeviceMetricsOverride", {}, self.session)
-            _ = self.command("Emulation.setEmulatedMedia", {"media": "", "features": []}, self.session)
-            _ = self.command("Network.clearBrowserCookies", {}, self.session)
-            _ = self.command("Network.clearBrowserCache", {}, self.session)
-            for origin in sorted(self.origins):
-                _ = self.command("Storage.clearDataForOrigin",
-                                 {"origin": origin, "storageTypes": "all"}, self.session)
-            self.origins.clear()
-            self.loaded.clear()
-            self.session_storage_written = False
-
-    def read(self, deadline: float) -> dict[str, object]:
-        reader = self.process.stdout
-        assert reader is not None
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Chrome did not answer")
-            end = self.pending.find(b"\0")
-            if end >= 0:
-                reply = cast(dict[str, object], json.loads(self.pending[:end]))
-                del self.pending[:end + 1]
-                method = reply.get("method")
-                if method == "Page.lifecycleEvent":
-                    lifecycle = cast(dict[str, str], reply["params"])
-                    if lifecycle["name"] == "DOMContentLoaded":
-                        self.loaded.add((cast(str, reply["sessionId"]), lifecycle["loaderId"]))
-                elif method == "Page.frameNavigated":
-                    navigation = cast(dict[str, dict[str, str]], reply["params"])
-                    origin = navigation["frame"]["securityOrigin"]
-                    if urlsplit(origin).scheme in {"http", "https", "file"}:
-                        self.origins.add(origin)
-                elif method in {"DOMStorage.domStorageItemAdded", "DOMStorage.domStorageItemUpdated"}:
-                    storage = cast(dict[str, dict[str, bool]], reply["params"])
-                    if not storage["storageId"]["isLocalStorage"]:
-                        self.session_storage_written = True
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Chrome did not answer")
-                return reply
-            if not select.select([reader], [], [], remaining)[0]:
-                raise TimeoutError("Chrome did not answer")
-            chunk = os.read(reader.fileno(), 65536)
-            if not chunk:
-                raise RuntimeError((self.root / "chrome.log").read_text(errors="replace"))
-            self.pending.extend(chunk)
-
-    def command(self, method: str, parameters: dict[str, object], session: str = "", *,
-                timeout: float = 20) -> dict[str, object]:
-        self.sequence += 1
-        request: dict[str, object] = {"id": self.sequence, "method": method, "params": parameters}
-        if session:
-            request["sessionId"] = session
-        writer = self.process.stdin
-        assert writer is not None
-        data = memoryview(json.dumps(request).encode() + b"\0")
-        deadline = time.monotonic() + timeout
-        while data:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([], [writer], [], remaining)[1] or time.monotonic() >= deadline:
-                raise TimeoutError(f"{method}: Chrome did not accept the command")
-            try:
-                written = os.write(writer.fileno(), data)
-            except BlockingIOError:
-                continue
-            data = data[written:]
-        while True:
-            reply = self.read(deadline)
-            if reply.get("id") == self.sequence:
-                if "error" in reply:
-                    raise _ChromeCommandError(method, cast(dict[str, object], reply["error"]))
-                return cast(dict[str, object], reply["result"])
-
-    def navigate(self, destination: str) -> None:
-        self.blank = False
-        self.loaded.clear()
-        navigation = self.command("Page.navigate", {"url": destination}, self.session)
-        if "errorText" in navigation:
-            raise RuntimeError(f"Page.navigate: {navigation['errorText']}")
-        load = (self.session, cast(str, navigation["loaderId"]))
-        deadline = time.monotonic() + 20
-        while load not in self.loaded:
-            _ = self.read(deadline)
-        self.blank = destination == "about:blank"
-
-    def dom(self, page: Path | str, marker: str, *, reduced_motion: bool,
-            window_size: tuple[int, int] | None, keep_storage: bool = False) -> subprocess.CompletedProcess[str]:
-        with self.stop_on_error():
-            session = self.session
-            if window_size is not None:
-                width, height = window_size
-                _ = self.command("Emulation.setDeviceMetricsOverride",
-                    {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False}, session)
-            else:
-                _ = self.command("Emulation.clearDeviceMetricsOverride", {}, session)
-            features = [{"name": "prefers-reduced-motion", "value": "reduce"}] if reduced_motion else []
-            _ = self.command("Emulation.setEmulatedMedia", {"features": features}, session)
-            destination = page.as_uri() if isinstance(page, Path) else page
-            # Evaluate the promise in the new document, after the navigation.
-            marker_literal = json.dumps(marker)
-            clear_storage = "" if keep_storage else (
-                "try { sessionStorage.clear(); localStorage.clear(); }"
-                "catch (error) { if (error.name !== 'SecurityError') throw error; }"
-            )
-            script = clear_storage + (
-                "globalThis.fixtureDOM = new Promise(resolve => {"
-                "const observer = new MutationObserver(() => {"
-                f"const result = document.getElementById({marker_literal});"
-                "if (result) { observer.disconnect(); resolve(document.documentElement.outerHTML); }"
-                "});"
-                "observer.observe(document, {childList: true, subtree: true});"
-                "});"
-            )
-            hook = self.command("Page.addScriptToEvaluateOnNewDocument", {"source": script}, session)
-            self.navigate(destination)
-            try:
-                response = self.command("Runtime.evaluate",
-                    {"expression": "globalThis.fixtureDOM", "awaitPromise": True, "returnByValue": True}, session,
-                    timeout=TEST_HANG_GUARD_SECS)
-            except TimeoutError as error:
-                raise TimeoutError(f"Chrome did not find {marker} in {destination}") from error
-            result = cast(dict[str, object], response["result"])
-            _ = self.command("Page.removeScriptToEvaluateOnNewDocument", {"identifier": hook["identifier"]}, session)
-            self.navigate("about:blank")
-            return subprocess.CompletedProcess(destination, 0, str(result.get("value", "")), "")
-
-
-
-
 # Tests run in name order, so a test that closes an idle shared browser makes the next user start a new one.
 # load_tests runs these tests where the close starts no new browser. Each close stays, so peak memory stays.
 _RUNS_FIRST: set[str] = set()
@@ -406,8 +203,8 @@ def closes_idle_chrome[**P](test: Callable[P, None]) -> Callable[P, None]:
 class ListPageTests(unittest.TestCase):
     root: Path = Path()
     browser_root: ClassVar[Path]
-    _chrome: ClassVar[_Chrome | None] = None
-    _test_chrome: _Chrome | None = None
+    _chrome: ClassVar[Chrome | None] = None
+    _test_chrome: Chrome | None = None
     _firefox: ClassVar[MarionetteFirefox | None] = None
 
     @classmethod
@@ -455,14 +252,14 @@ class ListPageTests(unittest.TestCase):
             + "# range: 0.001..86400\nstatus.list.age_limit_seconds=45\n"
             + "# range: 0.001..86400\nstatus.review.age_limit_seconds=45\n")
 
-    def chrome(self) -> _Chrome:
+    def chrome(self) -> Chrome:
         cls = type(self)
         browser = cls._chrome
         if browser is None or browser.closed or group_leader_has_exited(browser.process):
             if browser is not None:
                 browser.close()
             root = Path(tempfile.mkdtemp(dir=cls.browser_root, prefix="chrome-"))
-            browser = _Chrome(root)
+            browser = Chrome(root)
             cls._chrome = browser
             cls.addClassCleanup(browser.close)
         if self._test_chrome is not browser:
@@ -480,10 +277,10 @@ class ListPageTests(unittest.TestCase):
             stop_process_group(process)
 
         close = Mock(side_effect=close_chrome)
-        browser = Mock(spec=_Chrome, process=process, closed=False, close=close)
-        replacement = Mock(spec=_Chrome)
+        browser = Mock(spec=Chrome, process=process, closed=False, close=close)
+        replacement = Mock(spec=Chrome)
         with (patch.object(type(self), "_chrome", browser),
-              patch(f"{__name__}._Chrome", return_value=replacement)):
+              patch(f"{__name__}.Chrome", return_value=replacement)):
             self.assertIs(self.chrome(), replacement)
 
         close.assert_called_once_with()
@@ -1485,6 +1282,63 @@ if(example.filterOn){
  check(later.picturesHeight===earlier.picturesHeight,'The picture tabs keep their height.');
 ''')
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check typing during refresh.")
+    def test_browser_coalesces_refreshes_until_typing_stops(self) -> None:
+        self.browser_action_sequence(r'''
+ const field=document.querySelector('#list-search');
+ const initial=document.querySelector('[data-list]');
+ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+ const refresh=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ const type=letter=>check(document.execCommand('insertText',false,letter),'The browser inserts '+letter+'.');
+ field.focus();
+ type('T');
+ refreshMarkup=listSnapshot();
+ refresh();refresh();
+ await wait(1050);
+ check(pageReads===0 && initial.isConnected,'Typing holds both refresh requests.');
+ type('e');
+ const lastLetter=performance.now();
+ await wait(1100);
+ check(pageReads===0 && initial.isConnected,'The second letter extends the quiet time.');
+ for(let i=0;i<40 && initial.isConnected;i++) await wait(50);
+ check(pageReads===1 && !initial.isConnected,'One refresh applies when typing stops.');
+ check(performance.now()-lastLetter>=2000,'The refresh waits two seconds after the last letter.');
+ const current=document.querySelector('#list-search');
+ check(current.value==='Te' && document.activeElement===current,'The refresh keeps the words and focus.');
+''', reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check typing during refresh.")
+    def test_browser_holds_a_fetched_refresh_while_typing(self) -> None:
+        self.browser_action_sequence(r'''
+ const initial=document.querySelector('[data-list]');
+ const field=document.createElement('div');
+ field.contentEditable='true';
+ document.body.append(field);
+ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+ let release,reads=0,parses=0;
+ const originalFetch=window.fetch,originalParse=DOMParser.prototype.parseFromString;
+ DOMParser.prototype.parseFromString=function(text,type){
+  if(text.includes('data-list data-list-path')) parses++;
+  return originalParse.call(this,text,type);
+ };
+ window.fetch=(url,options)=>{
+  if(String(url)!==location.pathname) return originalFetch(url,options);
+  reads++;return new Promise(resolve=>{release=resolve;});
+ };
+ field.focus();
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ check(reads===1,'Focus alone starts the refresh at once.');
+ check(document.execCommand('insertText',false,'a'),'The browser inserts a letter.');
+ const lastLetter=performance.now();
+ release({ok:true,text:async()=>listSnapshot()});
+ await wait(150);
+ check(parses===0 && initial.isConnected,'Typing holds the response before it parses or applies.');
+ for(let i=0;i<60 && initial.isConnected;i++) await wait(50);
+ check(reads===1 && parses===1 && !initial.isConnected,'The same response applies after typing stops.');
+ check(performance.now()-lastLetter>=2000,'The response waits two seconds after the letter.');
+ check(field.textContent==='a' && document.activeElement===field,'The refresh keeps the editable text and focus.');
+''', reduced_motion=True)
+
     def assert_studio_refresh_row_position(self, initial: str, fresh: str, offset: int, verify_growth: str) -> None:
         steps = r'''
  const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
@@ -1703,7 +1557,7 @@ if(example.filterOn){
                 thread.join(TEST_HANG_GUARD_SECS)
 
     @contextmanager
-    def studio_title_browser(self) -> Generator[_Chrome]:
+    def studio_title_browser(self) -> Generator[Chrome]:
         with self.studio_title_server() as page:
             browser = self.chrome()
             _ = browser.command("Emulation.setDeviceMetricsOverride", {
@@ -1725,14 +1579,14 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
 """)
             yield browser
 
-    def title_eval(self, browser: _Chrome, expression: str) -> object:
+    def title_eval(self, browser: Chrome, expression: str) -> object:
         reply = browser.command("Runtime.evaluate", {
             "expression": expression, "awaitPromise": True, "returnByValue": True,
         }, browser.session)
         self.assertNotIn("exceptionDetails", reply, reply)
         return cast(dict[str, object], reply["result"]).get("value")
 
-    def title_key(self, browser: _Chrome, key: Literal["Enter", "Escape"]) -> None:
+    def title_key(self, browser: Chrome, key: Literal["Enter", "Escape"]) -> None:
         fields = {"key": key, "code": key, "windowsVirtualKeyCode": 13 if key == "Enter" else 27}
         pressed: dict[str, object] = {**fields, "type": "rawKeyDown"}
         if key == "Enter":
@@ -1783,6 +1637,32 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
  })()
 """), True)
         self.assertEqual(the_list.load(MORTY.id, item.id), item)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_title_box_fills_the_space_to_its_left(self) -> None:
+        _ = self.add("Review the Studio title box width", number=1)
+        reach = """
+(() => {
+ const row=titleRow(1),cell=row.querySelector('[data-label="Item"]'),owner=row.querySelector('[data-label="#"]').nextElementSibling;
+ const input=cell.querySelector('[data-title-editor] input').getBoundingClientRect(),box=cell.getBoundingClientRect();
+ const pad=parseFloat(getComputedStyle(cell).paddingLeft),end=box.right-parseFloat(getComputedStyle(cell).paddingRight);
+ return {fromOwner:Math.round(input.left-(owner.getBoundingClientRect().left+pad)),toEnd:Math.round(end-input.right),
+         inCell:input.left>=box.left && input.right<=box.right};
+})()
+"""
+        with self.studio_title_browser() as browser:
+            _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
+            _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
+            wide = cast(dict[str, object], self.title_eval(browser, reach))
+            self.assertEqual((wide["fromOwner"], wide["toEnd"], wide["inCell"]), (0, 0, False), wide)
+            _ = browser.command("Emulation.setDeviceMetricsOverride", {
+                "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True,
+            }, browser.session)
+            self.assertIs(self.title_eval(browser, """
+new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))
+"""), True)
+            narrow = cast(dict[str, object], self.title_eval(browser, reach))
+            self.assertIs(narrow["inCell"], True, narrow)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_saves_title_and_undo_restores_it(self) -> None:
@@ -2262,9 +2142,14 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn('<section class="list-top-band" data-top-band="none" aria-label="Top priority">', bands)
         self.assertIn('<b>No top priority item</b><div class="list-top-next">Open an item and click "Make top priority".',
                       bands)
-        self.assertIn(':not([data-filter-value="all"])) [data-top-band="none"]{display:flex}', bands)
-        self.assertIn(f'[data-filter-value="staff:{DWIGHT.id}"]) .list-top-bands:has(>[data-top-band="staff:{DWIGHT.id}"])'
-                      + '>[data-top-band="none"]{display:none}', bands)
+        rules = bands.split('<style>', 1)[1].split('</style>', 1)[0]
+        self.assertIn('[data-list][data-selected-producer]:not([data-selected-producer="all"]) '
+                      + '>.list-top-bands>[data-top-band="none"]{display:flex}', rules)
+        selected = f'[data-list][data-selected-producer="staff:{DWIGHT.id}"]'
+        band = f'{selected}>.list-top-bands>[data-top-band="staff:{DWIGHT.id}"]'
+        self.assertIn(f'{band}{{display:flex}}', rules)
+        self.assertIn(f'{band}~[data-top-band="none"]{{display:none}}', rules)
+        self.assertNotIn(':has(', rules)
         # A retired producer has no top item.
         _ = staff.set_producer_retirement(DWIGHT.id, staff.RetiredProducer("claude:sonnet:high"))
         retired = list_page.render(self.root / "reviews").decode()
@@ -2354,6 +2239,24 @@ window.fetch=()=>new Promise(resolve=>{
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_studio_producer_selection_sets_the_band_attribute(self) -> None:
+        _ = self.studio_avatars(MORTY.id, DWIGHT.id)
+        item = self.add("First item", number=1)
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
+        self.browser_action_sequence(r'''
+ const list=document.querySelector('[data-list]');
+ const producer='staff:'+MORTY;
+ const tab=value=>list.querySelector('[data-filter-row="producer"] [data-filter-value="'+value+'"]');
+ const shown=()=>[...list.querySelectorAll('[data-top-band]')].filter(band=>getComputedStyle(band).display==='flex');
+ check(list.dataset.selectedProducer==='all' && shown().length===0,'All starts without a band');
+ tab(producer).click();
+ check(list.dataset.selectedProducer===producer && shown().length===1 && shown()[0].dataset.topBand===producer,
+  'The selected producer sets the root attribute and shows its band');
+ tab('all').click();
+ check(list.dataset.selectedProducer==='all' && shown().length===0,'All clears the producer band');
+'''.replace('MORTY', json.dumps(MORTY.id)), reduced_motion=True, add_item=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_previews_make_and_clear_and_restores_priority_on_refusal(self) -> None:
         _ = self.studio_avatars(MORTY.id)
         first = self.add("First item", number=1)
@@ -2384,8 +2287,9 @@ window.fetch=()=>new Promise(resolve=>{
  submit(ACTION);
  check(number()===PREVIEW && flags()===(PREVIEW ? String(PREVIEW) : ''),
   'The band and both row flags change before the reply.');
- check(PREVIEW || studio.querySelector('[data-top-band="none"]').getClientRects().length,
-  'The empty band appears before the Clear reply.');
+ const shown=[...studio.querySelectorAll('[data-top-band]')].filter(band=>band.getClientRects().length);
+ check(shown.length===1 && shown[0].dataset.topBand===(PREVIEW ? 'staff:'+producer : 'none'),
+  'The correct band is visible before the reply.');
  check(button.textContent===(ACTION==='top' ? 'Clear top priority' : 'Make top priority') && button.disabled,
   'The open button changes before the reply and stays disabled during the save.');
  check(otherButton.textContent==='Make top priority','The other row offers Make top priority.');
@@ -5932,6 +5836,40 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  check(Math.abs(summary.getBoundingClientRect().top-top)<2 && scrollY>scroll,
   'Close restores the row position in the updated table.');
  check(bounds.top>=0 && bounds.bottom<=innerHeight,'The source link is visible.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_refresh_reads_the_current_linked_review(self) -> None:
+        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        item = self.add("Open the linked Review", number=1)
+        key = review_items.investigation_record_key(review)
+        _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+        with patch.object(answer_sources, "file_saved_investigation"):
+            _ = investigation.answer(review.owner, review.id, "The timeout was too short.")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('[data-list-review-summary] a[data-list-review-card]');
+ await until(link);
+ const doc=await open(link());
+ check(!!doc.querySelector('[data-review-form] button[value="read"]'),'The linked answer starts unread.');
+""")
+            _ = investigation.mark_read(review.owner, review.id)
+            self.studio_review_check(r"""
+ const doc=dialog.querySelector('iframe').contentDocument;
+ const unread=()=>doc.querySelector('[data-review-form] button[value="read"]');
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(check);
+  const timeout=setTimeout(()=>{
+   observer.disconnect();reject(new Error('The linked card still offers Mark read.'));
+  },5000);
+  function check(){
+   if(!unread()){clearTimeout(timeout);observer.disconnect();resolve();}
+  }
+  observer.observe(doc.body,{subtree:true,childList:true,attributes:true});check();
+ });
+ check(dialog.open,'The linked card stays open after its update.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -10233,6 +10171,36 @@ window.fetch=async(_path,options={})=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_park_menu_sets_and_clears_overflow_state(self) -> None:
+        self.browser_action_sequence(r'''
+ const toggle=form.querySelector('[data-later-toggle]'),menu=form.querySelector('[data-later-menu]');
+ const wrapper=menu.closest('.list-table'),group=menu.closest('tbody');
+ const marked=element=>element.hasAttribute('data-park-overflow');
+ const state=open=>[wrapper,group].every(element=>marked(element)===open);
+ check(state(false),'The table starts without a picker or ETA');
+ toggle.click();
+ await flush();
+ check(state(true) && [wrapper,group].every(element=>getComputedStyle(element).overflow==='visible'),
+  'Opening Later sets the table and row group overflow');
+ document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ await flush();
+ check(menu.hidden && state(false),'Escape closes Later and clears the overflow state');
+ const eta=row.querySelector('.list-eta');
+ eta.focus();
+ await flush();
+ check(eta.matches(':focus-visible') && state(true),'Keyboard focus on ETA sets the overflow state');
+ form.elements.words.focus();
+ await flush();
+ check(state(false),'Moving focus from ETA clears the overflow state');
+ toggle.click();
+ await flush();
+ group.remove();
+ await flush();
+ check(state(false),'Removing the open row clears the overflow state');
+ check(requests.length===0,'The controls send no POST');
+''', reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_park_uses_the_click_time_after_midnight(self) -> None:
         self.browser_action_sequence(r"""
  let now=Date.parse('2026-11-23T04:59:00Z');
@@ -13789,6 +13757,314 @@ window.fetch=async(_url,options)=>{
         sent = [call.args[0] for call in send.call_args_list if "Two choices are still missing." in call.args[2]]
         self.assertCountEqual(sent, [OWNER.id, DWIGHT.id])
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_not_fixed_shows_working_before_delivery(self) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        owner_receipt: Future[None] = Future()
+        producer_receipt: Future[None] = Future()
+
+        def send(recipient: staff.StaffId, _sender: str, message: str, **_options: object) -> None:
+            if "Not fixed for item" not in message:
+                return
+            if recipient == OWNER.id:
+                timer = threading.Timer(30, owner_receipt.set_result, args=(None,))
+                timer.daemon = True
+                timer.start()
+                owner_receipt.result(timeout=35)
+            elif recipient == DWIGHT.id:
+                producer_receipt.set_result(None)
+
+        selector = f'[data-number="{item.number}"]'
+        row = f"document.querySelector({json.dumps(selector)})"
+        with (patch.object(change_page, "send_to_staff", side_effect=send),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_click(f'{row}.querySelector(".list-toggle")')
+            result = self.studio_evaluate(f'''(async()=>{{
+ const item=()=>{row};
+ const button=recordDetails(item()).querySelector('[value="not works"]');
+ const undo=()=>Boolean(document.querySelector("[data-send-undo] button"));
+ const held=()=>item().hasAttribute("data-send-held");
+ let duringUndo,afterUndo;
+ const observer=new MutationObserver(()=>{{
+  if(undo()) duringUndo=held();
+  else if(duringUndo!==undefined && afterUndo===undefined) afterUndo=held();
+ }});
+ observer.observe(document.body,{{subtree:true,childList:true,attributes:true,attributeFilter:["data-send-held"]}});
+ button.click();
+ await new Promise(resolve=>setTimeout(resolve,12000));
+ observer.disconnect();
+ const working=document.querySelector("#filter-show-working");
+ const all=[item().dataset.state,Boolean(item().getClientRects().length),undo(),
+            held(),working.dataset.filterCount];
+ working.click();
+ const inWorking=Boolean(item().getClientRects().length);
+ document.querySelector("#filter-show-needs-me").click();
+ const inNeedsMe=Boolean(item().getClientRects().length);
+ document.querySelector("#filter-show-all").click();
+ if(!recordIsOpen(item()) && item().getClientRects().length) item().querySelector(".list-toggle").click();
+ return [all,inWorking,inNeedsMe,duringUndo,afterUndo];
+}})()''')
+            at_twelve = not owner_receipt.done()
+            pending = self.studio_evaluate(f'''(async()=>{{
+ await new Promise(resolve=>setTimeout(resolve,16000));
+ return recordDetails({row}).querySelector("[data-send-status]")?.textContent;
+}})()''')
+            at_twenty_eight = not owner_receipt.done()
+            owner_receipt.result(timeout=36)
+            producer_receipt.result(timeout=5)
+            self.assertEqual(result, [["Working", True, False, False, "1"], True, False, True, False])
+            self.assertTrue(at_twelve and at_twenty_eight)
+            self.assertEqual(pending, "Saved. Delivery is pending.")
+            self.studio_wait(f'recordDetails({row}).querySelector("[data-send-status]")?.textContent===""')
+
+    def open_not_fixed_probe(self, origin: str, item: the_list.ListItem, *, show: str = "all") -> None:
+        self.open_studio_review_fixture(origin, f"?show={show}")
+        selector = json.dumps(f'[data-number="{item.number}"]')
+        _ = self.studio_evaluate(f"""
+ window.repairRow=()=>document.querySelector({selector});
+ window.repairForm=()=>recordDetails(repairRow()).querySelector('[data-feedback-form]');
+ window.repairButton=()=>repairForm().querySelector('[value="not works"]');
+ window.repairStatus=()=>repairForm().querySelector('[data-send-status]').textContent;
+ repairRow().querySelector('.list-toggle').click();
+ repairForm().elements.words.value='The last choice is still missing.';
+ repairForm().elements.words.dispatchEvent(new Event('input'));
+""")
+
+    def check_late_not_fixed_undo(self, *, check_row: bool) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        started, release = threading.Event(), threading.Event()
+
+        def send(*_args: object, **_options: object) -> None:
+            started.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send),
+              self.studio_review_server() as origin):
+            try:
+                self.open_not_fixed_probe(origin, item)
+                _ = self.studio_evaluate(r"""
+ const actual=window.fetch;
+ window.repairResult=Promise.withResolvers();
+ window.fetch=async(path,options)=>{
+  if(String(path).endsWith('/undo')){
+   await actual(path.replace(/undo$/,'send'),options);
+   return Response.json({outcome:'already sent'},{status:409});
+  }
+  if(String(path).startsWith('/send-hold/')) await repairResult.promise;
+  return actual(path,options);
+ };
+ repairButton().click();
+""")
+                self.studio_wait("document.querySelector('[data-send-undo] button') && repairRow().hasAttribute('data-send-held')")
+                _ = self.studio_evaluate("document.querySelector('[data-send-undo] button').click()")
+                self.studio_wait("document.querySelector('[data-send-undo]').textContent.includes('Checking the result')")
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                if check_row:
+                    self.assertIs(self.studio_evaluate("""!repairRow().hasAttribute('data-send-held') &&
+                                                          !repairRow().hidden"""), True)
+                _ = self.studio_evaluate("repairResult.resolve()")
+                self.studio_wait("repairStatus() || document.querySelector('[data-send-undo]')?.textContent.includes('Sent to')")
+                if check_row:
+                    self.assertEqual(self.studio_evaluate("repairRow().dataset.state"), "Working")
+                else:
+                    self.assertEqual(self.studio_evaluate("document.querySelector('[data-send-undo]').textContent"),
+                                     "Too late to undo. Saved. Delivery is pending.")
+                release.set()
+                self.studio_wait("repairStatus()===''")
+            finally:
+                release.set()
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_late_undo_reports_pending_until_confirmation(self) -> None:
+        self.check_late_not_fixed_undo(check_row=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_rejected_undo_restores_the_row_before_delivery(self) -> None:
+        self.check_late_not_fixed_undo(check_row=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_retry_follows_the_original_delivery(self) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        release = threading.Event()
+
+        def send(recipient: staff.StaffId, _sender: str, message: str, **_options: str) -> None:
+            if recipient == OWNER.id and "Not fixed for item" in message:
+                self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send) as sent,
+              self.studio_review_server() as origin):
+            try:
+                self.open_not_fixed_probe(origin, item)
+                _ = self.studio_evaluate(r"""
+ const actualFetch=window.fetch;
+ window.repairPosts=0;
+ window.followedRepairChecks=[];
+ window.fetch=async(path,options)=>{
+  const heldResult=String(path).startsWith('/send-hold/') && !options?.method;
+  if(heldResult && window.originalRepairCheck) followedRepairChecks.push(path);
+  if(options?.method==='POST' && new URLSearchParams(options.body).get('action')==='not works')
+   window.repairPosts++;
+  const response=await actualFetch(path,options);
+  if(heldResult && response.headers.get('X-Send-Hold')==='pending' && !window.originalRepairCheck){
+   const result=await response.clone().json();
+   if(result.delivery_pending){
+    window.originalRepairCheck=path;
+    return Response.json({reason:'The fixture lost the held result.'},{status:503});
+   }
+  }
+  return response;
+ };
+ repairButton().click();
+""")
+                self.studio_wait("window.originalRepairCheck && repairStatus().includes('lost the held result')")
+                _ = self.studio_evaluate("repairButton().click()")
+                self.studio_wait("followedRepairChecks.length && repairRow().dataset.state==='Working'")
+                self.assertIs(self.studio_evaluate("followedRepairChecks[0]===originalRepairCheck && repairPosts===1"),
+                              True)
+                release.set()
+                self.studio_wait("repairStatus()===''")
+                self.assertEqual(self.studio_evaluate("repairForm().elements.words.value"), "")
+            finally:
+                release.set()
+        self.assertCountEqual([call.args[0] for call in sent.call_args_list], [OWNER.id, DWIGHT.id])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_shows_delivery_after_the_status_window(self) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "undo_seconds=0\npage_request_timeout_seconds=4\npage_delivery_window_seconds=1\n")
+        release = threading.Event()
+
+        def send(recipient: staff.StaffId, _sender: str, message: str, **_options: str) -> None:
+            if recipient == OWNER.id and "Not fixed for item" in message:
+                self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send),
+              self.studio_review_server() as origin):
+            try:
+                self.open_not_fixed_probe(origin, item)
+                _ = self.studio_evaluate(r"""
+ const actualFetch=window.fetch;
+ window.fetch=async(path,options)=>{
+  const response=await actualFetch(path,options);
+  if(String(path).startsWith('/send-hold/') && response.headers.get('X-Send-Hold')==='pending'){
+   const result=await response.clone().json();
+   if(result.delivery_pending) window.repairSavedBeforeDelivery=true;
+  }
+  return response;
+ };
+ repairButton().click();
+""")
+                self.studio_wait("window.repairSavedBeforeDelivery && repairStatus()==='Saved. Delivery is pending.'")
+                self.assertEqual(self.studio_evaluate("""(async()=>{
+ await new Promise(resolve=>setTimeout(resolve,5500));
+ return repairStatus();
+})()"""), "Saved. Delivery is pending.")
+                self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && !repairRow().hidden"), True)
+                release.set()
+                self.studio_wait("repairStatus()===''")
+                self.assertEqual(self.studio_evaluate("repairForm().elements.words.value"), "")
+            finally:
+                release.set()
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_shows_delivery_status_below_the_selected_chip(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\ndelivery_tries=1\n")
+        reason = "The owner cannot receive messages."
+        outcomes = (
+            (change_page.UnconfirmedSend("Sender timed out."), "Saved. The sender has not confirmed delivery."),
+            (RuntimeError(reason), f"Delivery failed: {reason}"),
+        )
+        status = 'document.querySelector("[data-hidden-action-status]")'
+        for error, message in outcomes:
+            with self.subTest(message=message):
+                item = self.file_repaired_report("Fix the menu")
+                release = threading.Event()
+
+                def send(*_args: object, **_options: object) -> None:
+                    self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+                    raise error
+
+                with (patch.object(change_page, "send_to_staff", side_effect=send),
+                      patch.object(change_page, "alert_delivery_failures", return_value=False),
+                      self.studio_review_server() as origin):
+                    try:
+                        self.open_not_fixed_probe(origin, item, show="needs-me")
+                        self.studio_click("repairButton()")
+                        self.studio_wait("repairRow()?.dataset.state==='Working' && repairRow().hidden")
+                        self.assertEqual(self.studio_evaluate(f'[{status}.hidden,{status}.textContent]'),
+                                         [False, f"Item #{item.number}: Saved. Delivery is pending."])
+                        release.set()
+                        final = f"Item #{item.number}: {message}"
+                        self.studio_wait(f'!{status}.hidden && {status}.textContent==={json.dumps(final)}')
+                    finally:
+                        release.set()
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_shows_pending_after_another_card_opens_during_undo(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=4\ndelivery_tries=1\n")
+        item = self.file_repaired_report("Fix the menu")
+        other = self.file_repaired_report("Fix the toolbar")
+        release = threading.Event()
+        reason = "The owner cannot receive messages."
+
+        def send(*_args: object, **_options: object) -> None:
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+            raise RuntimeError(reason)
+
+        status = 'document.querySelector("[data-hidden-action-status]")'
+        other_toggle = f'document.querySelector(\'[data-number="{other.number}"] .list-toggle\')'
+        with (patch.object(change_page, "send_to_staff", side_effect=send),
+              patch.object(change_page, "alert_delivery_failures", return_value=False),
+              self.studio_review_server() as origin):
+            try:
+                self.open_not_fixed_probe(origin, item, show="needs-me")
+                self.studio_click("repairButton()")
+                self.studio_wait("repairRow().hasAttribute('data-send-held')")
+                self.studio_click(other_toggle)
+                self.assertIs(self.studio_evaluate(f"{other_toggle}.getAttribute('aria-expanded')==='true' && "
+                                                   + "repairRow().hasAttribute('data-send-held')"), True)
+                self.studio_wait("repairRow()?.dataset.state==='Working' && repairRow().hidden")
+                pending = self.studio_evaluate(f"[{status}.hidden,{status}.textContent]")
+                release.set()
+                final = f"Item #{item.number}: Delivery failed: {reason}"
+                self.studio_wait(f"!{status}.hidden && {status}.textContent==={json.dumps(final)}")
+                self.assertEqual(pending, [False, f"Item #{item.number}: Saved. Delivery is pending."])
+                self.assertEqual(self.studio_evaluate(f"{other_toggle}.getAttribute('aria-expanded')"), "true")
+            finally:
+                release.set()
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_sender_timeout_shows_a_saved_status(self) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\ndelivery_tries=1\n")
+        with (patch.object(change_page, "send_to_staff", side_effect=change_page.UnconfirmedSend("Sender timed out.")),
+              self.studio_review_server() as origin):
+            self.open_not_fixed_probe(origin, item)
+            _ = self.studio_evaluate("repairButton().click()")
+            self.studio_wait("repairStatus().includes('has not confirmed delivery')")
+            self.assertEqual(self.studio_evaluate("repairStatus()"), "Saved. The sender has not confirmed delivery.")
+            self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && !repairButton().disabled"), True)
+            self.assertIs(self.studio_evaluate('document.querySelector("[data-hidden-action-status]").hidden'), True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_shows_the_sender_refusal_reason(self) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\ndelivery_tries=1\n")
+        reason = "The owner cannot receive messages."
+        with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError(reason)),
+              patch.object(change_page, "alert_delivery_failures", return_value=False),
+              self.studio_review_server() as origin):
+            self.open_not_fixed_probe(origin, item)
+            _ = self.studio_evaluate("repairButton().click()")
+            self.studio_wait("repairStatus() && repairStatus()!=='Saved. Delivery is pending.'")
+            self.assertEqual(self.studio_evaluate("repairStatus()"), f"Delivery failed: {reason}")
+            self.assertEqual(self.studio_evaluate("repairRow().dataset.state"), "Working")
+
     def test_repair_and_not_fixed_keep_links_in_the_open_item(self) -> None:
         repair_url = "https://example.test/repair"
         feedback_url = "https://example.test/feedback"
@@ -13957,7 +14233,7 @@ window.fetch=async(_url,options)=>{
    return Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}});
   }
   retryPost=timeout;
-  check(!new Headers(options.headers).has('X-Undo-Hold'),'An accepted send retries without a new hold.');
+  check(!new Headers(options.headers).has('X-Undo-Hold'),'An accepted send retries without Undo.');
   return Response.json({reason:'The fixture did not confirm delivery.'},{status:503});
  };
  form.elements.words.value='The last menu choice still disappears.';
@@ -14023,7 +14299,9 @@ window.fetch=async(_url,options)=>{
   throw new Error('Both lost responses must refer to the same hold.');
  button.click();
  await settled();
- return {posts:postedHolds.length,state:result?.not_fixed_receipt?.state ?? 'no result'};
+ const current=document.querySelector('[data-number="ITEM_NUMBER"]');
+ const stored=Object.keys(sessionStorage).some(key=>key.includes('/list-not-fixed-v1/'));
+ return {posts:postedHolds.length,receipt:result?.not_fixed_receipt?.state,state:current.dataset.state,stored};
 })()
 """.replace("ITEM_NUMBER", str(item.number)).replace("UNDO_SECONDS", str(undo_seconds))
         script = script.replace("WAIT_SECONDS", str(wait_seconds))
@@ -14043,7 +14321,7 @@ window.fetch=async(_url,options)=>{
                                        "returnByValue": True}, chrome.session)
                 self.assertNotIn("exceptionDetails", reply)
                 self.assertEqual(cast(dict[str, object], reply["result"])["value"],
-                                 {"posts": 2, "state": "delivered"})
+                                 {"posts": 2, "receipt": "delivered", "state": "Working", "stored": False})
             finally:
                 chrome.navigate("about:blank")
                 server.shutdown()
@@ -14274,19 +14552,26 @@ window.fetch=async(_url,options)=>{
   let result;
   view.fetch=async(url,options)=>{
    const response=await actual.call(view,url,options);
-   if(String(url).startsWith('/send-hold/') && !options?.method){
+   if(String(url).startsWith('/send-hold/') && !options?.method &&
+      response.headers.get('X-Send-Hold')!=='pending'){
     holdReads.push(url);
     if(loseResult && response.status===200){
      result={status:503,fields:{reason:'The hold result was lost.'}};
      return Response.json(result.fields,{status:result.status});
     }
-   }else if(options?.method==='POST') result={status:response.status,fields:await response.clone().json()};
+    result={status:response.status,fields:await response.clone().json()};
+   }else if(options?.method==='POST' && response.status!==202){
+    result={status:response.status,fields:await response.clone().json()};
+   }
    return response;
   };
   try{
    check(!button.disabled && button.getClientRects().length,'Not fixed is available on the card.');
    button.click();
-   await until(()=>result && !target.dataset.sending,'Not fixed did not finish.');
+   await until(()=>{
+    const current=form()?.querySelector('[value="not works"]');
+    return result && !target.dataset.sending && current && (!current.disabled || !current.getClientRects().length);
+   },'Not fixed did not finish.');
    return result;
   }finally{view.fetch=actual;}
  };
@@ -14297,7 +14582,8 @@ window.fetch=async(_url,options)=>{
   if(loseHoldResult){
    check(first.status===503 && holdReads.length===1,'The first held result is lost.');
   }else{
-   check(first.status===200 && first.fields.send_failure && receipt?.state==='accepted','The first send saves without delivery.');
+   check(first.status===200 && !first.fields.delivery_pending && receipt?.state==='accepted',
+    'The first held result confirms the save and reports the unconfirmed delivery.');
    check(row().dataset.state==='Working' && words().value===SUBMITTED_WORDS,'Working keeps the submitted words.');
   }
   edit('');
@@ -14316,10 +14602,17 @@ window.fetch=async(_url,options)=>{
   check(words().value===expectedDraft,'Reload restores only unsent draft words.');
   const beforeRefresh=win().document.querySelector('[data-list]');
   const resumed=await click();
-  check(resumed.status===200 && resumed.fields.not_fixed_receipt?.state==='delivered',
-   'The original request confirms delivery after reload.');
-  if(loseHoldResult) check(holdReads.length===2 && holdReads[0]===holdReads[1],'The retry reads the original hold.');
-  else check(resumed.fields.not_fixed_receipt.request===receipt?.request,'The delivery receipt names the original request.');
+  if(loseHoldResult){
+   check(resumed.status===200 && resumed.fields.not_fixed_receipt?.state==='accepted',
+    'The first retry reads the original result without another send.');
+   check(holdReads.length===2 && holdReads[0]===holdReads[1],'The retry reads the original hold.');
+   const retried=await click();
+   check(retried.fields.not_fixed_receipt?.state==='delivered','The next retry confirms delivery.');
+  }else{
+   check(resumed.status===200 && resumed.fields.not_fixed_receipt?.state==='delivered',
+    'The original request confirms delivery after reload.');
+   check(resumed.fields.not_fixed_receipt.request===receipt?.request,'The delivery receipt names the original request.');
+  }
   check(words().value===expectedDraft,'Confirmation keeps the current draft.');
   check(!form().querySelector('[value="not works"]').getClientRects().length,'The confirmed request leaves the card.');
   await until(()=>!beforeRefresh.isConnected,'The List did not refresh after the confirmed retry.');
@@ -17106,8 +17399,8 @@ window.fetch=async(_path,options={})=>{
 })();
 </script>'''
         for action, unread, notice in (("read", "false", ""), ("read", "true", ""),
-                                      ("tell", "false", "sent to dwight"),
-                                      ("tell", "true", "sent to dwight; update remains unread")):
+                                      ("tell", "false", ""),
+                                      ("tell", "true", "")):
             with self.subTest(action=action, unread=unread):
                 page = self.root / f"{action}-{unread}.html"
                 _ = page.write_text(markup.replace('<head>', '<head>' + setup.replace('UNREAD', unread), 1).replace('</body>',
@@ -17198,8 +17491,8 @@ window.fetch=async(_path,options={})=>{
  check(tell.id===signed.request.value && tell.id.endsWith('~'+RECIPIENT_ID) && tell.token===signed.token.value,
   'Tell uses the request and token for dwight.');
  finishPost({unread:'false'});await flush();
- check(current.querySelector('[data-send-status]').textContent==='sent to dwight',
-  'The success message names dwight.');
+ check(current.querySelector('[data-send-status]').textContent==='',
+  'Tell shows no second message beside the fading Undo message.');
 '''
         steps = steps.replace("SAVED_STATE", json.dumps(saved)).replace("RECIPIENT_ID", json.dumps(DWIGHT.id))
         self.browser_action_sequence(steps, add_item=False, markup=markup, reduced_motion=True)
@@ -17841,7 +18134,7 @@ try{
    check(!form.querySelector('[value="tell"]').disabled,'the newer draft enables Tell morty after delivery');
   }
   const savedStatus=form.querySelector('[data-send-status]').textContent;
-  if(action==='tell') check(savedStatus==='sent to morty','The saved Tell names its producer: '+savedStatus);
+  if(action==='tell') check(savedStatus==='','The saved Tell shows only the fading Undo message: '+savedStatus);
   else check(!savedStatus,'The saved action shows no status message: '+action);
   if(action==='remove' || action==='park'){
    check(!recordIsOpen(row) && row.querySelector('[data-detail]').hidden,

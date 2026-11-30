@@ -37,12 +37,22 @@ from scripts.buildlog import store
 from scripts.direct import progress_history
 from scripts.herdr import turn_end, worker_panes
 from scripts.lib import atomic_file, boot_identity, process_group, process_start, process_stop, scratch
+from scripts.lib.build_steps import CommandUnreadable, live_process_arguments
 from scripts.lib.fork_test_support import forked_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send, send_budget
 from scripts.production import staff
+
+
+def wait_for_zombie(process: Path) -> None:
+    """Wait until an unreaped child of the test ends."""
+    deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+    while (process / "stat").read_text().rsplit(") ", 1)[1].split()[0] != "Z":
+        if time.monotonic() > deadline:
+            raise AssertionError(f"{process.name} did not end")
+        time.sleep(0.01)
 
 
 class KillActionTests(unittest.TestCase):
@@ -506,6 +516,16 @@ class KillActionTests(unittest.TestCase):
         assert isinstance(started, process_start.Started)
         run = kill_action.OutsideKillCandidate(pid, started.start, "test.py")
         recipient = staff.StaffId("starter")
+        read_table = memory_admit.process_table
+
+        def runner_rooted_table(proc: Path = kill_action.PROC) -> dict[int, memory_admit.ProcessIdentity]:
+            # A local gate is the test runner's parent. The fixture tree ends at the runner.
+            processes = read_table(proc)
+            if (runner := processes.get(os.getpid())) is not None:
+                processes[os.getpid()] = replace(runner, parent=0)
+            return processes
+
+        _ = self.enterContext(patch.object(memory_admit, "process_table", side_effect=runner_rooted_table))
         with patch.object(kill_action, "in_detached_scope", return_value=False):
             route = kill_action.outside_stop_route(run, recipient)
         self.assertEqual(route, kill_action.OutsideCommandTree())
@@ -573,6 +593,64 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             self.assertEqual(process.wait(TEST_HANG_GUARD_SECS), 0)
             self.assertEqual(result["stop"], kill_action.StopState.STOPPED)
             self.assertEqual(len(notices), 1)
+
+    @unittest.skipUnless(process_stop.supported(), "The test needs Linux pidfds")
+    def test_outside_tree_kill_confirms_a_command_that_ends_during_its_argument_read(self) -> None:
+        # List 814: the command ends on TERM after the tree check reads its state and before it reads its arguments.
+        self.install_outside_stop_graces()
+        release = self.root / "release"
+        with self.launch_outside_process(f"""
+import os, signal, socket, sys, time
+with socket.socket(fileno=int(sys.argv[1])) as peer:
+    def finish(*_):
+        peer.sendall(b"clean\\n")
+        deadline = time.monotonic() + 0.5
+        while not os.path.exists({str(release)!r}) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, finish)
+    peer.sendall(b"ready\\n")
+    while True:
+        signal.pause()
+""") as (process, stream):
+            self.assertEqual(stream.readline(), b"ready\n")
+            send_signal = signal.pidfd_send_signal
+            terminated = threading.Event()
+
+            def send_and_note(descriptor: int, number: int) -> None:
+                send_signal(descriptor, number)
+                if number == signal.SIGTERM:
+                    terminated.set()
+
+            def read_after_the_exit(path: Path, start: str) -> list[str] | CommandUnreadable:
+                if terminated.is_set() and path.name == str(process.pid) and not release.exists():
+                    release.touch()
+                    wait_for_zombie(path)
+                return live_process_arguments(path, start)
+
+            with (patch.object(signal, "pidfd_send_signal", side_effect=send_and_note),
+                  patch.object(kill_action, "live_process_arguments", side_effect=read_after_the_exit)):
+                result, notices = self.stop_outside_process(process.pid)
+            self.assertEqual(stream.readline(), b"clean\n")
+            self.assertEqual(process.wait(TEST_HANG_GUARD_SECS), 0)
+            self.assertEqual(result["stop"], kill_action.StopState.STOPPED)
+            self.assertEqual(len(notices), 1)
+
+    @unittest.skipUnless(process_stop.supported(), "The test needs Linux pidfds")
+    def test_a_process_that_ends_during_its_argument_read_allows_the_kill(self) -> None:
+        # List 814: the state read sees the process run; the argument read sees it end.
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            def read_after_the_exit(path: Path, start: str) -> list[str] | CommandUnreadable:
+                process.kill()
+                wait_for_zombie(path)
+                return live_process_arguments(path, start)
+
+            with patch.object(kill_action, "live_process_arguments", side_effect=read_after_the_exit):
+                self.assertTrue(kill_action.process_allows_kill(process.pid))
+        finally:
+            process.kill()
+            _ = process.wait(TEST_HANG_GUARD_SECS)
 
     @unittest.skipUnless(process_stop.supported(), "The test needs Linux pidfds")
     def test_outside_tree_kills_a_reparented_child_that_ignores_term(self) -> None:
@@ -1675,11 +1753,15 @@ with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; sh
         reference = target.candidate.reference
         actions = kill_action.KillActions(self.root)
         flock = fcntl.flock
+        pruned = False
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
 
         def prune_before_lock(descriptor: int | IO[str], operation: int) -> None:
+            nonlocal pruned
             fd = descriptor if isinstance(descriptor, int) else descriptor.fileno()
-            if lock_path.exists() and os.path.samestat(os.fstat(fd), lock_path.stat()):
+            if (not pruned and operation == fcntl.LOCK_EX and lock_path.exists()
+                    and os.path.samestat(os.fstat(fd), lock_path.stat())):
+                pruned = True
                 self.finish_run(target)
                 self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
             flock(descriptor, operation)

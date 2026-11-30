@@ -634,6 +634,9 @@ def _usage_rate_title(rate: run_out.PageUsageRate | run_out.CreditUsageRate, zon
     if isinstance(rate, run_out.WholeWindowRate):
         start, end = stamp(rate.usage.first_reading_at), stamp(rate.usage.last_reading_at)
         return f"Whole last hour: readings from {start} to {end}."
+    if isinstance(rate, run_out.LastStepRate):
+        start, end = stamp(rate.usage.first_reading_at), stamp(rate.usage.last_reading_at)
+        return f"No rise in the last hour. Since the last rise: readings from {start} to {end}."
     if isinstance(rate, run_out.CreditUsageRate):
         start, end = stamp(rate.usage.first_reading_at), stamp(rate.usage.last_reading_at)
         return f"Credit readings from {start} to {end}."
@@ -1575,10 +1578,9 @@ tr.auto-pair+tr.auto-pair td{border-top-color:transparent}
 .model-tooltip{position:fixed;width:max-content;padding:7px 11px;background:var(--model-tooltip-bg);
 color:var(--model-tooltip-ink);border-radius:6px;
 font-size:12px;font-weight:500;box-shadow:0 3px 12px #0002;z-index:5;white-space:pre;overflow:auto}
-:root{--model-tooltip-bg:#192339;--model-tooltip-ink:#fff}
-@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){--model-tooltip-bg:#e4eaf4;--model-tooltip-ink:#10151e}}
-:root[data-theme="dark"]{--model-tooltip-bg:#e4eaf4;--model-tooltip-ink:#10151e}
-.model-tooltip.role-counts{text-align:right;font-variant-numeric:tabular-nums}
+""" + console_theme.palette("--model-tooltip-bg:#192339;--model-tooltip-ink:#fff",
+                          "--model-tooltip-bg:#e4eaf4;--model-tooltip-ink:#10151e",
+                          "--model-tooltip-bg:#ffffff;--model-tooltip-ink:#000000") + """.model-tooltip.role-counts{text-align:right;font-variant-numeric:tabular-nums}
 .model-tooltip.tip-text{white-space:normal;line-height:1.45}
 :is([data-model-sessions],[data-role-counts],[data-tip]):focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 /* A tooltip word or icon is smaller than a cell, so its ring sits outside it. */
@@ -1989,11 +1991,15 @@ function showLoginReadError(){
  const status=view.querySelector('[data-login-read-error]');
  if(status){status.textContent=loginReadError;status.hidden=!loginReadError;}
 }
-async function refresh(supersede=false,current=()=>true) {
+async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const request = ++newestRequest;
   const response = await fetch(location.pathname, {cache: 'no-store'});
   if (!response.ok) throw new Error('HTTP ' + response.status);
-  const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+  const markup = await response.text();
+  const pause = pauseForTyping();
+  if (pause) await pause;
+  if (!current()) return;
+  const page = new DOMParser().parseFromString(markup, 'text/html');
   const fresh = page.querySelector('[data-accounts]');
   if (request !== newestRequest || !current()) return;
   const newer = reloadForNewScript(page, () => Boolean(hold()));

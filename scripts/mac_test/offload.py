@@ -3160,13 +3160,15 @@ def return_fix(
 def report_fix(result: FixResult) -> None:
     if isinstance(result, fix_return.FixApplied):
         count = len(result.changed) + len(result.removed)
-        print(f"mac_test: the Mac fix pass passed; wrote {count} file{'s' if count != 1 else ''} into the worktree")
+        files = f"{count} file{'s' if count != 1 else ''}"
+        print(f"mac_test: the Mac fix pass wrote {files} into the worktree and could not write the fixes below"
+              if result.withheld else f"mac_test: the Mac fix pass passed; wrote {files} into the worktree")
     elif isinstance(result, fix_return.FixNone):
         print("mac_test: the Mac fix pass passed and changed no file")
     elif isinstance(result, (fix_return.FixRefused, fix_return.FixFailed)):
         print(f"mac_test: the Mac fix pass passed, but no file was written: {result.reason}; natedev repairs the tree")
-    for line in fix_return.withheld_lines(result):
-        print(f"mac_test: {line}")
+    for line in fix_return.withheld_lines(result, "mac_test: "):
+        print(line)
 
 
 def extended_regex_literal(text: str) -> str:

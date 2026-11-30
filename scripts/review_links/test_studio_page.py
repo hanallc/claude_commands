@@ -52,7 +52,7 @@ class StudioPageTests(unittest.TestCase):
         configuration = temporary / "config"
         configuration.mkdir()
         self.settings = configuration / "review_links.conf"
-        _ = self.settings.write_text(f"studio_avatar_root={self.avatars}\n")
+        _ = self.settings.write_text(f"studio_avatar_root={self.avatars}\npage_typing_quiet_seconds=2\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
 
     def picture(self, folder: str, number: str, sizes: tuple[str, ...] = studio_page.SIZES) -> None:
@@ -74,9 +74,11 @@ class StudioPageTests(unittest.TestCase):
         self.assertTrue(markup.startswith('<div class="studio-tabs"><div class="record-filter-row" role="group"'
                                           + ' aria-label="Producer" data-filter-row="producer">'))
         self.assertEqual([(value, count) for value, count, _ in tab_parts(markup)],
-                         [("all", "3"), (f"staff:{GHOST}", "1"), (f"staff:{BOB.id}", "0"),
-                          (f"staff:{DWIGHT.id}", "2"), (f"staff:{MORTY.id}", "0")])
+                         [("all", "3"), (f"staff:{BOB.id}", "0"), (f"staff:{DWIGHT.id}", "2"),
+                          (f"staff:{MORTY.id}", "0"), (f"staff:{GHOST}", "1")])
         self.assertIn('<span class="studio-name">dwight</span>', markup)
+        self.assertEqual(tab_parts(markup)[-1][2].rsplit('<span class="studio-name">', 1)[1],
+                         f'{staff.NAME_UNAVAILABLE}</span>', "A producer with no staff row shows a name, never the id.")
         self.assertNotIn(BRAIN.id, markup)
         self.assertNotIn(SHOWRUNNER.id, markup)
 
@@ -125,10 +127,10 @@ class StudioPageTests(unittest.TestCase):
 
     def test_the_avatar_root_is_absolute_or_starts_at_the_home_folder(self) -> None:
         home = self.avatars.parent / "home"
-        _ = self.settings.write_text("studio_avatar_root=~/pictures\n")
+        _ = self.settings.write_text("studio_avatar_root=~/pictures\npage_typing_quiet_seconds=2\n")
         with patch.dict(os.environ, {"HOME": str(home)}):
             self.assertEqual(studio_page.avatar_root(), home / "pictures")
-        _ = self.settings.write_text("studio_avatar_root=pictures\n")
+        _ = self.settings.write_text("studio_avatar_root=pictures\npage_typing_quiet_seconds=2\n")
         with self.assertRaises(ValueError):
             _ = studio_page.avatar_root()
 
