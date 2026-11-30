@@ -631,6 +631,16 @@ Quoted log values preserve line endings as JSON escapes.
 States are `New`, `Working`, `Scheduled`, `Blocked`, `Waiting for nate`, `Delivered`, `Done`, `Paused`, and `Closed`.
 Parking stores a time or a delivery condition and keeps the current item state.
 The List ends a delivery park automatically when the producer sets the item state to Delivered.
+
+Only `the_list.py deliver --id L<N> --how --where --proof` and the Studio **Works** button move an item to Delivered.
+`deliver` writes a fixed status, one line each: `Done.`, `How:`, `Where:`, `When: Live since <time>.` and `Proof:`.
+The script takes the time from the clock. It sets the next step to `Nothing is open.`
+Without `--proof`, the item stays Working, and the status starts with `Live, not proved yet.`
+`add` and `update` refuse `--state Delivered`.
+`update` refuses a new latest status or next step on a Delivered item, and `deliver` refuses a second delivery.
+To change a Delivered item, move it to another state first.
+A producer runs `deliver` only on items it produces.
+The Studio shows the fixed status first in the left panel, with a green Done mark, in place of the latest status.
 Linked changes supply review information on the List.
 The List shows a waiting panel while each unanswered question has a pending send or confirmed delivery.
 If a question send fails, the item shows Question not delivered.
@@ -845,6 +855,12 @@ Repeat `--tag <tag>` on `the_list.py list` to require all selected tags.
 
 Closed and removed records remain on disk with their time, closing words, and log.
 The `.next-number` record in morty's List folder stores the next number.
+The `.list-handoffs.json` index in the showrunner state folder names each List row with a filed exchange key or a report key.
+Each List save updates the index under `.list-handoffs.lock` and writes it only when its content changes.
+Review handoffs read the index and load only the rows that hold a wanted key, so the status line does not watch every List row.
+The `.list-handoffs.stamps` file holds the stamp of each List folder at the last index update.
+A changed stamp means a write the index did not record (old code, a crash), and the next read rebuilds the index from all List rows.
+A reader does not create a missing index: it scans all List rows, and the next List save writes the index.
 The sequence is per machine, and the List's machine is the one source.
 If the counter is missing, the allocator reads the record names and the migration log in all existing List folders.
 This scan includes invalid and Closed records and the migration entries for removed records.
@@ -1097,6 +1113,9 @@ Pane labels do not identify a consultation.
   Successful reads add the `review-cache=1` format tag.
   The status line refreshes a nonempty counts line without the current format tag.
   A refresh reads each proposal issue file once; the watched paths and the proposals count use that one read.
+  A status line refresh keeps decoded proposal and question headers in `<showrunner state>/counts/record-headers.json`.
+  Each saved header holds the file stamp; a header is read again when the stamp changes.
+  Only the status line refresh uses this file; other readers read each header from its file.
   A unit cache ends with `source=unit:<staff id>`.
   A source marker mismatch forces a refresh, even when the cache is newer than staff.
   The status line refreshes only that unit's cache when a watched path changes or the deadline passes.

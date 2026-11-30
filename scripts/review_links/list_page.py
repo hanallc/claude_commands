@@ -29,7 +29,7 @@ from scripts.production import investigation, list_exchange
 from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, session_staff, staff, the_list
 from scripts.production.the_list import list_time
 from scripts.production.update_registration import QuestionStaff, RegistrationFailure
-from scripts.review_links import change_browser, change_page, console, go_ledger, new_item_dialog, page_frame, page_version
+from scripts.review_links import change_browser, change_page, console, console_theme, go_ledger, new_item_dialog, page_frame, page_version
 from scripts.review_links import question_path, record_table, review_actions, review_items, review_legacy, review_link, review_page
 from scripts.review_links import search_fold, settings_page, staff_names, studio_page
 from scripts.review_links import question_record
@@ -1206,7 +1206,7 @@ def item_progress(item: the_list.ListItem, names: staff_names.StaffNames, schedu
                 use_repair_step = use_repair_step and "state" not in event.fields and "next_step" not in event.fields
             if not (use_repair_status or use_repair_step):
                 break
-        if item.state is the_list.ItemState.DELIVERED:
+        if item.state is the_list.ItemState.DELIVERED and item.next_step != the_list.NOTHING_OPEN:
             next_step = ""
             show_next_step = False
     return ListProgress(latest_status, status_time, next_step, repair_producer_html, show_next_step)
@@ -1335,6 +1335,17 @@ def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str) -
     return '<section class="item-links"><h3>Links</h3><ul>' + ''.join(blockers) + ''.join(links.values()) + '</ul></section>'
 
 
+def linked_rows(entry: ListRecord) -> list[ListRecord]:
+    """Read the rows that one item links to. A removed row stays out, so its link shows not found."""
+    rows: list[ListRecord] = []
+    for number in sorted(entry.item.related_to):
+        try:
+            rows.append(ListRecord(entry.keeper, the_list.load(entry.keeper, f"L{number}")))
+        except (FileNotFoundError, the_list.ListError):
+            continue
+    return rows
+
+
 def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int], ListRecord], secret: str) -> str:
     rows: list[str] = []
     closed = 0
@@ -1380,8 +1391,9 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     item = entry.item
     status_time = progress.status_time
     status_stamp = " · " + time_html(status_time, today) if progress.latest_status and isinstance(status_time, datetime) else ""
-    duplicate_status = (isinstance(item.report, the_list.ListReport)
-                        and progress.latest_status.strip() == item.report.words.strip())
+    delivered = the_list.delivered_status_lines(item)
+    duplicate_status = bool(delivered) or (isinstance(item.report, the_list.ListReport)
+                                           and progress.latest_status.strip() == item.report.words.strip())
     state_stamp = report_state_time(item, today)
     eta, _ = displayed_work(item, schedule)
     question = the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY
@@ -1401,7 +1413,11 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     update = the_list.unread_update(item) if question else the_list.NoUnreadUpdate.ABSENT
     fingerprint = f' data-question-update="{update.fingerprint}"' if isinstance(update, the_list.UnreadUpdate) else ''
     question_first = item.state is the_list.ItemState.WAITING_FOR_NATE and item.question_kind is the_list.QuestionItemKind.TO_NATE
-    return ('<div class="list-panel"><div>' + report + asks + (exchanges if question_first else '')
+    done = ('<section class="list-done" data-list-done><p class="list-done-mark"><span>✓ Done</span></p>'
+            + ''.join(f'<p><span>{html.escape(label)}</span><span>{html.escape(text)}</span></p>'
+                      for label, _, text in (line.partition(": ") for line in delivered))
+            + '</section>') if delivered else ''
+    return ('<div class="list-panel"><div>' + done + report + asks + (exchanges if question_first else '')
             + '<div class="list-item-fields">' + fields + '</div>' + linked_items + links
             + ('' if question_first else exchanges)
             + f'<div data-list-item-content{fingerprint}>' + sections + '</div>'
@@ -3073,7 +3089,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
     targets = {(the_list.list_folder_identity(entry.keeper), number)
                for entry in snapshot if entry.item.related_to for number in entry.item.related_to}
-    linked_records = {key: entry for entry in snapshot
+    # One shown item has no full snapshot, so its links read their own rows.
+    linked_snapshot = snapshot if version_item is None else [version_item, *linked_rows(version_item)]
+    linked_records = {key: entry for entry in linked_snapshot
                       if targets and (key := the_list.destination_key(entry.destination)) in targets}
     if status == "standalone":
         status = change_page.DeliveryStatus(root)
@@ -3379,7 +3397,9 @@ margin-left:calc(-1 * var(--title-reach,0px));position:relative;padding:6px 8px;
 .list-action-notice button{margin:0}
 """
 
-STYLE = (record_table.STYLE + record_table.DATE_TIME_STYLE + '<style>' + TAG_STYLE + review_page.QUESTION_COLOR_RULE
+DONE_COLORS = console_theme.palette("--done:#166534;--done-bg:#dcfce7", "--done:#3fb950;--done-bg:rgb(63 185 80 / 0.12)",
+                                    "--done:#b9f8cf;--done-bg:transparent")
+STYLE = (record_table.STYLE + record_table.DATE_TIME_STYLE + '<style>' + DONE_COLORS + TAG_STYLE + review_page.QUESTION_COLOR_RULE
          + review_page.SUBMISSION_EVIDENCE_STYLE + review_page.REVIEW_FORM_STYLE + page_frame.UNDO_TOAST_STYLE) + '''
 [data-list-review-dialog]{position:fixed;inset:0;margin:calc(var(--page-window-top,0px) + 16px) auto auto;
 width:min(1060px,calc(100% - 48px));
@@ -3450,6 +3470,13 @@ padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line)}
 .list-command .code-block{margin:0}
 .list-command pre code{display:block;white-space:pre;overflow-wrap:normal;overflow-x:auto;
 scrollbar-width:thin;scrollbar-color:var(--ink-3) transparent}
+.list-done{margin:0 0 16px;padding:10px 12px;border-left:4px solid var(--done);border-radius:6px;
+background:var(--done-bg);line-height:1.45}
+.list-done p{display:grid;grid-template-columns:64px 1fr;margin:0}
+.list-done p span:first-child{color:var(--ink-3)}
+.list-done .list-done-mark{display:block;margin-bottom:6px}
+.list-done-mark span{display:inline-block;padding:1px 8px;border-radius:4px;background:var(--done);color:var(--card);
+font-weight:700}
 .list-item-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:16px}
 .list-item-fields section{grid-column:span 2}
 .list-item-fields :is(.list-field-state,.list-field-eta){grid-column:auto}

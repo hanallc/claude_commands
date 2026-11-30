@@ -264,7 +264,7 @@ def mac_reading_status(reading: MacBuildReading, now: float) -> str:
     elapsed = max(0, now - reading.read_at)
     if not reading.error and elapsed <= 2 * mac_activity_refresh_seconds():
         return ""
-    age_text = cloud_update_age(elapsed) if reading.read_at else "unavailable"
+    age_text = duration_text(elapsed) if reading.read_at else "unavailable"
     return f"Mac reading is old · age {age_text}"
 
 
@@ -835,13 +835,6 @@ def cloud_work(row: wire.CloudRow, now: float, stale_pushes: int,
                      progress.failed_modules if isinstance(progress, cloud_progress.CloudProgress) else 0, update)
 
 
-def cloud_update_age(seconds: float) -> str:
-    for divisor, unit in ((86400, "d"), (3600, "h"), (60, "min")):
-        if seconds >= divisor:
-            return f"{int(seconds // divisor)} {unit}"
-    return f"{int(seconds)} s"
-
-
 def cloud_location(progress: cloud_progress.CloudProgress) -> str:
     zone = progress.zone.removeprefix(progress.region) if progress.region else progress.zone
     return ", ".join(filter(None, (progress.region, f"zone {zone}" if zone else "")))
@@ -905,12 +898,18 @@ def waiting_builds(model: QueueModel) -> list[WaitingBuild | wire.CloudRow]:
     return rows
 
 
-def leftover_age(minutes: int) -> str:
-    if minutes < 120:
-        return f"{minutes} min"
-    if minutes < 48 * 60:
-        return f"{minutes // 60} h"
-    return f"{minutes // (24 * 60)} d"
+def duration_text(seconds: float) -> str:
+    """Write a duration as 30s, 16m, 1h 10m or 2d 3h (the user, 11-30, List 882); memory_live.html matches."""
+    whole = int(max(0.0, seconds) + 0.5)
+    if whole < 60:
+        return f"{whole}s"
+    minutes = int(whole / 60 + 0.5)
+    if minutes < 60:
+        return f"{minutes}m"
+    hours = minutes // 60
+    whole_unit, part = (f"{hours}h", f"{minutes % 60}m" if minutes % 60 else "") if hours < 24 else (
+        f"{hours // 24}d", f"{hours % 24}h" if hours % 24 else "")
+    return f"{whole_unit} {part}" if part else whole_unit
 
 
 def leftover_processes(steps: Sequence[admission_records.RunningStep]) -> list[tuple[admission_records.RunningStep, admission_records.UnownedSliceMemory, ScopeProcesses]]:

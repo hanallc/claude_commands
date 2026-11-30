@@ -2739,7 +2739,7 @@ process.stdout.write(JSON.stringify({
             page = memory_feed.reading()
         wait, = page["waiters"]
         clock = datetime.fromtimestamp(started, UTC).strftime("%H:%M")
-        self.assertEqual(wait.get("job_start"), f"{clock} UTC · 1 h 10 min ago")
+        self.assertEqual(wait.get("job_start"), f"{clock} UTC · 1h 10m ago")
 
     def test_ci_feed_rejects_incomplete_label_templates(self) -> None:
         for template, valid in (("CI {runner} {job}", "CI hana-linux-2 compile"),
@@ -5627,15 +5627,15 @@ const refresh = createPageRefresh(tick);
         first = reading.cloud[0]
         assert isinstance(first.progress, cloud_progress.CloudProgress)
         states: tuple[tuple[cloud_progress.CloudState, float, str], ...] = (
-            ("requesting", first.progress.updated_at, "2 min"),
-            ("setup", first.progress.updated_at, "2 min"),
-            ("running", first.progress.updated_at, "2 min"),
-            ("uploading", first.progress.updated_at, "2 min"),
-            ("running", 0.0, "1 min"),
+            ("requesting", first.progress.updated_at, "2m"),
+            ("setup", first.progress.updated_at, "2m"),
+            ("running", first.progress.updated_at, "2m"),
+            ("uploading", first.progress.updated_at, "2m"),
+            ("running", 0.0, "2m"),
             ("running", reading.explanation.now, ""),
-            ("running", reading.explanation.now - 45, "45 s"),
-            ("running", reading.explanation.now - 10800, "3 h"),
-            ("running", reading.explanation.now - 172800, "2 d"),
+            ("running", reading.explanation.now - 45, "45s"),
+            ("running", reading.explanation.now - 10800, "3h"),
+            ("running", reading.explanation.now - 172800, "2d"),
         )
         cases: list[tuple[wire.CloudRow, str, str]] = [
             (replace(first, progress=replace(first.progress, state=state, updated_at=updated_at)), state, late_age)
@@ -5643,7 +5643,7 @@ const refresh = createPageRefresh(tick);
         cases.extend((
             (replace(first, progress=cloud_progress.NoCloudProgress("missing")), "progress missing", ""),
             (replace(first, progress=cloud_progress.NoCloudProgress("unreadable")), "progress unreadable", ""),
-            (replace(first, counter=progress_profile.NoCounter("no cloud counter")), "running", "2 min"),
+            (replace(first, counter=progress_profile.NoCounter("no cloud counter")), "running", "2m"),
         ))
         for cloud, state, late_age in cases:
             with self.subTest(state=state, progress=cloud.progress, counter=cloud.counter):
@@ -5774,7 +5774,7 @@ const refresh = createPageRefresh(tick);
                     page = memory_feed.reading()
                 text = memory_feed.page_json(page)
                 for minutes in (45, 19 * 60, 2 * 24 * 60):
-                    self.assertIn(queue_view.leftover_age(minutes), text)
+                    self.assertIn(queue_view.duration_text(minutes * 60), text)
 
     def ram_fixture(self, *, meminfo: bool = True) -> None:
         """Write private slice, program and kernel readings: agents 5 GiB, desktop 1.5 GiB, Chrome 3 GiB, system 1 GiB.
@@ -6460,7 +6460,7 @@ const refresh = createPageRefresh(tick);
             {"pid": 45, "program": "check_rows.py"}, {"pid": 46, "program": "helper"}])
         for member in page["leftovers"][0]["members"]:
             self.assertIsInstance(member["program"], memory_feed.ProcessName)
-        self.assertEqual(page["leftovers"][0]["age"], "45 min")
+        self.assertEqual(page["leftovers"][0]["age"], "45m")
 
     def test_an_unavailable_cap_keeps_rows_room_and_reason(self) -> None:
         reading = reservation_reading()

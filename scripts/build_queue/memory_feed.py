@@ -59,7 +59,7 @@ from scripts.build_targets.mac_linux import TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_service, head_facts, kill_action, queue_view
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue.queue_lines import age, blocking_step_name, plain, step_owner_name, step_text
+from scripts.build_queue.queue_lines import blocking_step_name, plain, step_owner_name, step_text
 from scripts.build_queue.snapshot_codec import owner_name, row_what
 from scripts.build_queue.queue_view import reason_phrase
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
@@ -1613,20 +1613,10 @@ def external_ci_owners(readings: Sequence[admission_records.UnownedSliceMemory],
     return owners
 
 
-def job_age(started_at: float, now: float) -> str:
-    minutes = max(0, int((now - started_at) / 60 + 0.5))
-    if minutes < 1:
-        return "under 1 min"
-    if minutes < 60:
-        return f"{minutes} min"
-    hours = minutes // 60
-    return f"{hours} h {minutes % 60} min" if hours < 48 else f"{hours // 24} days"
-
-
 def job_start_text(job_start: admission_records.JobStart, now: float, zone: tzinfo) -> str:
     """Show when the GitHub job of a CI step started, in the user zone, and its age."""
     started = targets.clock(datetime.fromtimestamp(job_start.started_at, UTC), zone)
-    return f"{started} · {job_age(job_start.started_at, now)} ago"
+    return f"{started} · {queue_view.duration_text(now - job_start.started_at)} ago"
 
 
 def row_progress(steps: Sequence[admission_records.RunningStep], token_stage: str, *,
@@ -3816,7 +3806,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             {"pid": member.pid, "program": leftover_program(member.pid, member.program)} for member in activity.members]
         if not scope_members:
             scope_members = [{"pid": step.pid, "program": leftover_program(step.pid, activity.program)}]
-        leftovers.append({"owner": owner, "age": queue_view.leftover_age(age(activity.started_at, explanation.now))
+        leftovers.append({"owner": owner, "age": queue_view.duration_text(explanation.now - activity.started_at)
                           if activity.started_at else "not recorded", "used": gib(memory.bytes), "members": scope_members})
     tokens = token_pool(captured.available, configuration.stevie_program)
     memory_paused = tokens["kind"] == "TokenPool" and tokens["paused"]
@@ -4049,7 +4039,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         row: RunRow = {**row_labels, **job_notes(NotGateStep(), names, kind=kind),
                        "showrunner": "", "unit": "", "state": state, "pid": (step.run.pid if isinstance(step.run, LiveBuildRun) else step.pid), "detail": detail, "used": gib(memory.bytes),
                        "counted": 0.0, "reserved": 0.0, "started_at": step.started_at,
-                       "age": queue_view.leftover_age(age(step.started_at, explanation.now)) if step.started_at else "not recorded",
+                       "age": queue_view.duration_text(explanation.now - step.started_at) if step.started_at else "not recorded",
                        "progress": row_progress((step,), progress.TOKEN_WAIT_REASON, memory_paused=memory_paused),
                        "queued": False, "keep_text": description, "group": "", "parts": []}
         if (isinstance(memory, admission_records.UnownedSliceMemory) and isinstance(memory.activity, ScopeProcesses)
@@ -4282,7 +4272,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 "progress": cloud_row_progress(cloud.counter),
                 "stale": isinstance(information.update, queue_view.CloudUpdateLate)
                          and not isinstance(cloud.wait, wire.CloudSlotWait),
-                "late_age": queue_view.cloud_update_age(information.update.seconds)
+                "late_age": queue_view.duration_text(information.update.seconds)
                     if isinstance(information.update, queue_view.CloudUpdateLate)
                     and not isinstance(cloud.wait, wire.CloudSlotWait) else "",
                 **job_notes(job, names, step=cloud.identity.step, verify=cloud.identity.verify)}
