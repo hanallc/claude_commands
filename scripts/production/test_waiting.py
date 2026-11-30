@@ -45,7 +45,6 @@ from scripts.production import production_doc, staff
 from scripts.agents.remote import local_machine
 from scripts.production.staff_test_support import isolated_staff_file, showrunner_relationship, unit_membership
 from scripts.production.fake_showrunner import write_timer
-from scripts.production import update_registration
 from scripts.production import waiting
 from scripts.production.cli_fixture import invoke_cli, production_paths
 from scripts.herdr import fake_herdr, herdr
@@ -61,7 +60,7 @@ ALPHA = "alpha"
 BETA = "beta"
 GAMMA = "gamma"
 PHASE = "Phase 2 of 3: panel labels stay clear"
-PHASE_IDENTITY = "Phase 2 of 3"
+PHASE_IDENTITY = "Phase 2"
 BERTH_STUB = '''#!__PYTHON__
 import os
 from pathlib import Path
@@ -453,15 +452,6 @@ class WaitingTests(unittest.TestCase):
         produced = producer_log.read_text(encoding="utf-8").strip().partition(": ")[2]
         return f"- {moment:%H:%M %Z}: {produced}"
 
-    def producer_state_block(self, moment: datetime, phases: dict[str, str]) -> str:
-        production = production_doc.read_production("showrunner-example")
-        judgments = tuple(update_registration.UnitJudgment(
-                              unit_membership("showrunner-example", session).id, phase, "none")
-                          for session, phase in phases.items())
-        state = update_registration.ShowrunnerState(judgments, (), update_registration.KeepOutstanding())
-        return update_registration.state_block(production, state, moment.strftime("%H:%M %Z"))
-
-
     def test_scratch_green_uses_detached_unit_tip_and_preserves_its_log(self) -> None:
         unit_tip = self.commit(self.alpha, "alpha.txt", "unit work\n")
         merge_tip = self.commit(self.checkout, "merged.txt", "merge branch work\n")
@@ -665,7 +655,7 @@ os.execv(os.environ["WAITING_TEST_REAL_GIT"], [os.environ["WAITING_TEST_REAL_GIT
 
     def test_agenda_retries_items_when_output_stops_before_the_seen_mark(self) -> None:
         start = datetime.now(ZoneInfo("America/Los_Angeles")) - timedelta(hours=9)
-        self.agenda_log(start, PHASE)
+        self.agenda_log(start)
         expected = self.run_waiting("agenda", "--state-dir", str(self.state))
         path = self.state / "agenda_seen.json"
         expected_state = path.read_bytes()
@@ -935,28 +925,29 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                     self.assertIn(message, result.stdout)
                 self.assertNotIn("Traceback", result.stdout + result.stderr)
 
-    def record_phase_start(self, start: datetime, phase: str = "2") -> None:
+    def record_phase_event(self, moment: datetime, phase: str = "2", *, finished: bool = False) -> None:
         self.env["UNIT_HISTORY_DIR"] = str(self.root / "history")
-        event = {"schema_version": 1, "event_type": "phase_started", "phase_id": phase,
-                 "working_dir": str(self.alpha), "timestamp_epoch": start.timestamp()}
-        self.write(self.root / "history/runs/alpha.jsonl", json.dumps(event) + "\n")
+        path = self.root / "history/runs/alpha.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        event = {"schema_version": 1, "event_type": "phase_finished" if finished else "phase_started",
+                 "phase_id": phase, "working_dir": str(self.alpha), "timestamp_epoch": moment.timestamp()}
+        with path.open("a", encoding="utf-8") as output:
+            _ = output.write(json.dumps(event) + "\n")
 
-    def agenda_log(self, start: datetime, phase: str, *, wait: datetime | None = None) -> None:
-        self.record_phase_start(start)
+    def agenda_log(self, start: datetime, *, wait: datetime | None = None) -> None:
+        self.record_phase_event(start)
         events = [(start, self.producer_launch_line(start))]
         if wait is not None:
             events.append((wait, f"- {wait:%H:%M %Z}: block: {ALPHA} on {BETA} "
                                  + "(files: shared.txt), clears ~23:00"))
-        lines = ["# Production log — example", *(line for _, line in sorted(events))]
-        lines.append(self.producer_state_block(datetime.now(start.tzinfo), {ALPHA: phase}))
-        self.write(self.log, "\n".join((*lines, "")))
+        self.write(self.log, "\n".join(("# Production log — example", *(line for _, line in sorted(events)), "")))
 
     def test_arbitrary_merge_subjects_preserve_merged_work_and_phase_start(self) -> None:
         from scripts.production.merge_checkpoint import MergedCheckpoint, merged_checkpoints
         from scripts.production.production_doc import read_production
 
         start = datetime.now(ZoneInfo("America/Los_Angeles")).replace(microsecond=0) - timedelta(hours=9)
-        self.agenda_log(start, PHASE)
+        self.agenda_log(start)
         tip = self.commit(self.alpha, "alpha.txt", "completed work\n")
         with (self.root / "history/runs/alpha.jsonl").open("a") as output:
             _ = output.write(json.dumps({"schema_version": 1, "event_type": "checkpoint", "phase_id": "2",
@@ -972,7 +963,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                     unit = next(row for row in waiting.units_from_doc(production) if row.name == ALPHA)
                     self.assertEqual(merged_checkpoints(production), (MergedCheckpoint(ALPHA, "2", tip),))
                     starts = progress_history.events_for_worktrees((unit.worktree,), frozenset({"phase_started"}))
-                    self.assertEqual(waiting.phase_start(unit, "2", starts), waiting.PhaseStart(start))
+                    self.assertEqual(waiting.current_phase(starts, unit), waiting.RecordedPhase("2", start))
                 _ = (self.state / "agenda_seen.json").unlink(missing_ok=True)
                 result = self.run_waiting("agenda", "--state-dir", str(self.state))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -980,13 +971,14 @@ runpy.run_path(sys.argv[0], run_name='__main__')
 
     def test_agenda_opens_phase_started_nine_hours_ago_only_once(self) -> None:
         start = datetime.now(ZoneInfo("America/Los_Angeles")) - timedelta(hours=9)
-        self.agenda_log(start, PHASE)
+        self.log.unlink()
+        self.record_phase_event(start)
         with mock.patch.object(progress_history, "events_for_worktrees",
                                wraps=progress_history.events_for_worktrees) as reads:
             first = self.run_waiting("agenda", "--state-dir", str(self.state))
         self.assertEqual(reads.call_count, 1)
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        self.assertIn(f"{ALPHA}|{PHASE_IDENTITY}", first.stdout)
+        self.assertEqual(first.stdout.count(f"{ALPHA}|{PHASE_IDENTITY}"), 1)
         seen = cast(dict[str, object], json.loads((self.state / "agenda_seen.json").read_text()))
         self.assertIn(f"{ALPHA}|{PHASE_IDENTITY}", seen)
         repeated = self.run_waiting("agenda", "--state-dir", str(self.state))
@@ -1000,11 +992,11 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                      f"Merge {ALPHA} phase 1 ({unit_tip[:7]}) into production", "alpha-branch")
         merge_tip = self.git("rev-parse", "HEAD")
         old = datetime.now(ZoneInfo("America/Los_Angeles")) - timedelta(hours=9)
-        self.record_phase_start(old)
+        self.record_phase_event(old)
         self.write(self.log, "\n".join((
             "# Production log — example",
             self.producer_merge_line(old, unit_tip, merge_tip),
-            self.producer_state_block(datetime.now(old.tzinfo), {ALPHA: PHASE}), "",
+            "",
         )))
         result = self.run_waiting("agenda", "--state-dir", str(self.state))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1013,37 +1005,47 @@ runpy.run_path(sys.argv[0], run_name='__main__')
     def test_agenda_ignores_long_wait_when_phase_itself_is_short(self) -> None:
         start = datetime.now(ZoneInfo("America/Los_Angeles")) - timedelta(hours=1)
         old_wait = start - timedelta(hours=9)
-        self.agenda_log(start, PHASE, wait=old_wait)
+        self.agenda_log(start, wait=old_wait)
         result = self.run_waiting("agenda", "--state-dir", str(self.state))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn(f"{ALPHA}|{PHASE_IDENTITY}", result.stdout)
         self.assertFalse((self.state / "agenda_seen.json").exists())
 
-    def test_agenda_uses_only_the_newest_state_block(self) -> None:
-        zone = ZoneInfo("America/Los_Angeles")
-        now = datetime.now(zone)
-        start = now - timedelta(hours=10)
-        old_state = self.producer_state_block(start + timedelta(minutes=5), {ALPHA: "Phase 3 of 3: old work"})
-        done_state = self.producer_state_block(now, {ALPHA: "done"})
-        self.write(self.log, "\n".join(("# Production log — example",
-                                        self.producer_launch_line(start), old_state, done_state, "")))
+    def test_agenda_uses_the_latest_unfinished_phase(self) -> None:
+        now = datetime.now(ZoneInfo("America/Los_Angeles"))
+        self.record_phase_event(now - timedelta(hours=10))
+        self.record_phase_event(now - timedelta(hours=9), "3")
+        self.record_phase_event(now - timedelta(hours=1), "3", finished=True)
+        self.write(self.log, "### STATE\n" + f"{ALPHA}: Phase 3 of 3; last merged none; waits on none\n")
+        result = self.run_waiting("agenda", "--state-dir", str(self.state))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"{ALPHA}|{PHASE_IDENTITY}", result.stdout)
+        self.assertNotIn(f"{ALPHA}|Phase 3", result.stdout)
+        (self.state / "agenda_seen.json").unlink()
+        self.record_phase_event(now, finished=True)
+        closed = self.run_waiting("agenda", "--state-dir", str(self.state))
+        self.assertEqual(closed.returncode, 0, closed.stdout + closed.stderr)
+        self.assertIn("agenda: ok — 0 new items", closed.stdout)
+        self.assertFalse((self.state / "agenda_seen.json").exists())
+
+    def test_agenda_keeps_a_phase_seen_with_its_old_label(self) -> None:
+        now = datetime.now(ZoneInfo("America/Los_Angeles"))
+        self.record_phase_event(now - timedelta(hours=9))
+        self.write(self.state / "agenda_seen.json", json.dumps({f"{ALPHA}|Phase 2 of 3": True}))
         result = self.run_waiting("agenda", "--state-dir", str(self.state))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("agenda: ok — 0 new items", result.stdout)
-        self.assertFalse((self.state / "agenda_seen.json").exists())
-
 
     def test_log_timeline_spans_two_midnights_for_waits_and_first_phase(self) -> None:
         now = datetime.now(ZoneInfo("America/Los_Angeles")).replace(second=0, microsecond=0)
         moments = [now - timedelta(hours=hours) for hours in (50, 40, 26, 14, 2)]
         start = moments[0]
-        self.record_phase_start(start)
+        self.record_phase_event(start)
         lines = [
             "# Production log — example",
             self.producer_launch_line(start),
             f"- {start:%H:%M %Z}: block: {ALPHA} on {BETA} (files: shared.txt), clears ~23:00",
             *(f"- {moment:%H:%M %Z}: tick marker {index}" for index, moment in enumerate(moments[1:], 1)),
-            self.producer_state_block(now, {ALPHA: PHASE}),
             "",
         ]
         self.write(self.log, "\n".join(lines))
@@ -1068,7 +1070,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
 
     def test_agenda_uses_unit_records_without_the_merge_branch(self) -> None:
         start = datetime.now(ZoneInfo("America/Los_Angeles")) - timedelta(hours=9)
-        self.agenda_log(start, PHASE)
+        self.agenda_log(start)
         self.write(self.doc, self.doc.read_text(encoding="utf-8").replace(
             "- **Merge branch:** `production`", "- **Merge branch:** `missing-merge-branch`"))
         result = self.run_waiting("agenda", "--state-dir", str(self.state))
