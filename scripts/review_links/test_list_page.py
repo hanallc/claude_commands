@@ -7350,6 +7350,20 @@ document.body.append(result);
         self.assertEqual({words: shown(words) for words in ("749", "cleanshot", "scratch", "show the region", "/new_item")},
                          {"749": False, "cleanshot": False, "scratch": False, "show the region": True, "/new_item": True})
 
+    def test_text_search_allows_a_typing_error(self) -> None:
+        # List 817: the Studio filter uses fuzzy search, with the same rule as the page script.
+        item = self.add("Bug: a new camera shows no cable", number=523)
+        root = self.root / "reviews"
+
+        def shown(words: str) -> bool:
+            markup = list_page.render(root, include_counts=False, query=urlencode({"q": words})).decode()
+            row = re.search(rf'<tbody data-list-item data-key="[^"]+/{item.id}"([^>]+)>', markup)
+            assert row is not None
+            return not row[1].endswith(" hidden")
+
+        self.assertEqual({words: shown(words) for words in ("camra", "cabel camera", "#523", "524", "zebra")},
+                         {"camra": True, "cabel camera": True, "#523": True, "524": False, "zebra": False})
+
     def fixture_items(self) -> list[the_list.ListItem]:
         paused = self.add("Shared documentation structure", the_list.ItemState.PAUSED, number=41)
         removed = self.add("Removed task", number=54)

@@ -2960,7 +2960,7 @@ function typeChipShow(show,type){
 function availableForFilters(entry,{query,keys,now=Date.now()}){
  const linked=keys?.has(entry.key);
  return (!keys?.size || linked) && (linked || view.linkedItem===entry.key || reviewQueue(entry,now)!=='later') &&
-  (!query || entry.id.toLowerCase().includes(query) || entry.title.toLowerCase().includes(query));
+  (!query || fuzzyMatches(query,[entry.id.toLowerCase(),entry.title.toLowerCase()]));
 }
 function ownerHasType(entry,{owner,type}){
  return rowOwners(entry).includes(owner) && rowTypes(entry).includes(type);

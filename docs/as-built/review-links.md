@@ -1055,7 +1055,7 @@ The Open view shows only Open records.
 Legacy For you Show values select Open.
 The records keep their actions and their totals in /next, footer counts and the status line.
 `ReviewItem.for_you` keeps its name for automation callers and selects Open records outside Later times.
-The text filter matches the ID and title.
+The text filter matches the ID and title with the fuzzy rule of the Studio filter.
 The address retains the filters, sort and open item.
 An address with only `item` selects All and clears the filters.
 The default order uses the existing urgency levels and age.
@@ -1810,6 +1810,10 @@ The server applies the address query filters before the first paint. Python and 
 Each source first expands its legacy names (`showrunner` to `owner`, `show=unread` to All). Then, for each name the server reads (`LIST_QUERY_FIELDS`), the query wins when the query and the fragment both name it. A value that only the fragment names applies after load.
 For other names, such as sort and dir, the fragment value wins after load.
 Search folds case with a pinned Unicode 15.1 table in `search_fold.py`, the same in Python and the script.
+The filter uses fuzzy search (List 817), with one rule in `fuzzy_search.py` for Python and both page scripts.
+The words match when one text contains them exactly. Otherwise each typed word must be near one word of the row.
+A typed word of 4 to 7 letters can have one error, and a word of 8 or more letters can have two errors.
+An error adds, removes, changes, or swaps two adjacent letters. Shorter words and numbers stay exact.
 In All, each Owner and Producer chip counts matching parked items.
 The “need you” total uses the Needs me chip count.
 A zero-count chip stays visible and dimmed.

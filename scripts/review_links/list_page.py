@@ -29,7 +29,7 @@ from scripts.production import investigation, list_exchange
 from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, session_staff, staff, the_list
 from scripts.production.the_list import list_time
 from scripts.production.update_registration import QuestionStaff, RegistrationFailure
-from scripts.review_links import change_browser, change_page, console, go_ledger, new_item_dialog, page_frame, page_version
+from scripts.review_links import change_browser, change_page, console, fuzzy_search, go_ledger, new_item_dialog, page_frame, page_version
 from scripts.review_links import question_path, record_table, review_actions, review_items, review_legacy, review_link, review_page
 from scripts.review_links import search_fold, settings_page, staff_names, studio_page
 from scripts.review_links import question_record
@@ -2948,8 +2948,9 @@ class ListQuery:
             search_values = {"number": str(item.number), "ownerName": text.owner, "title": text.title,
                              "state": STATE_SEARCH_TEXT[item.state],
                              "parkingLabel": PARKED_SEARCH_LABEL if parked else "", "requestWords": text.request}
-            if not any((re.sub(pattern, "", search) if pattern else search) in search_values[field]
-                       for field, pattern in SEARCH_FIELDS.items()):
+            if not (any(re.sub(pattern, "", search) in search_values[field]
+                        for field, pattern in SEARCH_FIELDS.items() if pattern)
+                    or fuzzy_search.matches(search, search_values.values())):
                 return False
         return True
 
@@ -4323,11 +4324,10 @@ function restoreEvidenceDetails(fresh){
  }
 }
 function matchesWords(data,search){
- return searchFields.some(([field,pattern])=>{
-  const text=field==='parkingLabel' ? (isParked(data) ? parkedSearchLabel : '') :
-   field==='state' ? stateSearchText[data.state] : data[field] || '';
-  return text.includes(pattern ? search.replace(pattern,'') : search);
- });
+ const text=field=>field==='parkingLabel' ? (isParked(data) ? parkedSearchLabel : '') :
+  field==='state' ? stateSearchText[data.state] : data[field] || '';
+ return searchFields.some(([field,pattern])=>pattern && text(field).includes(search.replace(pattern,''))) ||
+  fuzzyMatches(search,searchFields.map(([field])=>text(field)));
 }
 function syncUnread(item,form,unread,unreadSort){
  item.dataset.unread=String(unread);

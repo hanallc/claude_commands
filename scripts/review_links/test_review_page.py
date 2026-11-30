@@ -6580,6 +6580,8 @@ window.fetch=async(url,options)=>{
     'Show counts add up when a Later item becomes eligible after the All count.');
    search('Later count fixture');
    check(counts('[data-filter-row="show"] [data-filter-value]')==='1|0|0','The next render counts the Waiting item.');
+   search('Latr cuont fixture');
+   check(counts('[data-filter-row="show"] [data-filter-value]')==='1|0|0','List 817: the filter allows a typing error.');
   }finally{
    delete allCount.textContent;
    Date.now=nativeNow;
