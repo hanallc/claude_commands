@@ -55,8 +55,18 @@ assert (folder / 'source.bundle').is_file() == bool(request['source_key'])
 case = os.environ['MAC_GATE_CASE']
 if case != 'cleanup-refused':
     assert '--no-wait' not in args
+if case == 'queue-wait':
+    # The queue wait is longer than the time limit; the run itself is short.
+    time.sleep(1)
+if case in ('timeout', 'queue-wait'):
+    print(f'mac_gate_started={folder.name}', flush=True)
 if case == 'timeout':
-    time.sleep(60)
+    try:
+        time.sleep(60)
+    except KeyboardInterrupt:
+        # A real queue call removes its receipts and returns its place here.
+        Path(os.environ['MAC_GATE_CLEANED']).write_text('cleaned')
+        sys.exit(130)
 if case == 'lost':
     sys.exit(0)
 if case == 'status':
@@ -305,8 +315,9 @@ class MacGateTests(unittest.TestCase):
         _ = command.write_text(FAKE_QUEUE)
         payload = self.root / 'gate.json'
         _ = payload.write_text(json.dumps(gate_box.encode_run(gate.GateRun((job,), 1, 0))))
-        timeout = 0.2 if case == 'timeout' else 15.0
+        timeout = 0.2 if case in ('timeout', 'queue-wait') else 15.0
         with (mock.patch.dict(os.environ, {'MAC_GATE_CASE': case, 'MAC_GATE_RESULT': str(payload),
+                                          'MAC_GATE_CLEANED': str(self.root / 'cleaned'),
                                           'MAC_GATE_FIXTURE_ROOT': str(Path(__file__).resolve().parents[2])}),
               mock.patch.object(mac_gate, 'QUEUE_COMMAND', (sys.executable, str(command))),
               mock.patch.object(mac_gate, 'MAC_TIME_LIMIT_S', timeout)):
@@ -354,6 +365,26 @@ class MacGateTests(unittest.TestCase):
                 result = self.run_case(case, module_job('one'))
                 assert isinstance(result, str), result
                 self.assertIn(reason, result)
+
+    def test_time_limit_starts_when_the_run_starts(self) -> None:
+        job = module_job('one')
+        result = self.run_case('queue-wait', job)
+        assert isinstance(result, gate.GateRun), result
+        self.assertEqual(result.jobs, (job,))
+
+    def test_time_limit_stops_the_queue_call_through_its_cleanup(self) -> None:
+        result = self.run_case('timeout', module_job('one'))
+        self.assertEqual(result, 'The Mac run exceeded 0.2 seconds after it started')
+        self.assertEqual((self.root / 'cleaned').read_text(), 'cleaned')
+
+    def test_failed_run_keeps_its_full_output_in_the_run_log(self) -> None:
+        for case, kept in (('refused', 'Read the Mac queue settings\nmac queue: the Mac settings are invalid\n'),
+                           ('timeout', f'mac_gate_started={mac_gate.ATTEMPT_PREFIX}')):
+            with self.subTest(case=case), redirect_stderr(StringIO()) as errors:
+                result = self.run_case(case, module_job('one'))
+                assert isinstance(result, str), result
+                self.assertIn('Mac queue output:\n', errors.getvalue())
+                self.assertIn(kept, errors.getvalue())
 
     def test_queue_refusal_reports_the_last_nonblank_line(self) -> None:
         self.assertEqual(self.run_case('refused', module_job('one')),
@@ -549,8 +580,9 @@ print(json.dumps([os.environ["PYTHONPATH"], *sys.argv[1:]]))
               mock.patch.object(copies, 'register_remote', registered.append),
               mock.patch.object(copies, 'reconcile_remote_mirrors', reconcile),
               mock.patch.object(subprocess, 'check_output', side_effect=reply),
-              mock.patch.object(subprocess, 'run', side_effect=send)):
+              mock.patch.object(subprocess, 'run', side_effect=send), redirect_stdout(StringIO()) as printed):
             self.assertEqual(mac_gate.lifecycle('prepare', argv_file, folder, '1'), 0)
+        self.assertEqual(printed.getvalue().splitlines()[0], f'mac_gate_started={folder.name}')
         self.assertEqual(reconciled_hosts, ['fixture-mac'])
         attempt = argv_file.with_suffix('.json.attempt').read_text()
         self.assertEqual(registered, [

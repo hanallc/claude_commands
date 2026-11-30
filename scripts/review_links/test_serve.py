@@ -454,6 +454,15 @@ class ReviewLinksServerTests(unittest.TestCase):
         assert self._server is not None
         return self._server
 
+    def finish_background_writes(self) -> None:
+        """Finish each write that can reach the state folders, so none reaches the live folders after the test."""
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
+        self.assertTrue(self.review_posts.wait_until_none_run(), "A Review POST did not finish.")
+        self.assertTrue(self.new_item_posts.wait_until_none_run(), "A New item POST did not finish.")
+        for delivery in self.new_item_deliveries:
+            delivery.join(TEST_HANG_GUARD_SECS)
+            self.assertFalse(delivery.is_alive(), "A New item delivery did not finish.")
+
     @override
     def setUp(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-server-test-")))
@@ -486,6 +495,8 @@ class ReviewLinksServerTests(unittest.TestCase):
             server = self.enterContext(started_review_server(("127.0.0.1", 0), self.root))
         server.review_cache.synchronize()
         self._server = server
+        # Handler threads and held sends can outlive the test body. They finish before the state folders are restored.
+        self.addCleanup(self.finish_background_writes)
         review_posts = self.review_posts
         new_item_posts = self.new_item_posts
         self.new_item_deliveries.clear()
@@ -1759,6 +1770,33 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.post_undo_time("20", token="wrong")[0], 403)
             self.assertFalse((self.root / settings_page.SETTINGS_FILE).exists())
 
+    def test_settings_saves_a_theme_that_marks_every_console_document(self) -> None:
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            page = self.request(settings_page.PAGE_PATH)
+            self.assertEqual(page.status, 200, page.body)
+            self.assertIn(b'<html lang="en"><head>', page.body)
+            self.assertLess(page.body.index(b'id="theme"'), page.body.index(b'id="undo-time"'))
+            self.assertRegex(page.body, rb'value="dark" aria-pressed="false">Dark</button>.*'
+                             + rb'value="light" aria-pressed="false">Light</button>.*'
+                             + rb'value="contrast" aria-pressed="false">High contrast</button>')
+            body = urlencode({"theme": "contrast", "token": self.server.new_item_token}).encode()
+            form = {"Content-Type": "application/x-www-form-urlencoded"}
+            status, _, saved = self.held_http("POST", settings_page.PAGE_PATH, body, headers=form)
+            self.assertEqual((status, saved), (200, {"theme": "contrast"}))
+            self.assertEqual(settings_page.theme(self.root), settings_page.Theme.CONTRAST)
+            for path in (settings_page.PAGE_PATH, "/console/"):
+                with self.subTest(path=path):
+                    response = self.request(path)
+                    self.assertEqual(response.status, 200, response.body)
+                    self.assertIn(b'<html data-theme="contrast" lang="en">', response.body)
+            self.assertIn(b'value="contrast" aria-pressed="true">High contrast</button>',
+                          self.request(settings_page.PAGE_PATH).body)
+            refused = urlencode({"theme": "blue", "token": self.server.new_item_token}).encode()
+            self.assertEqual(self.held_http("POST", settings_page.PAGE_PATH, refused, headers=form)[0], 400)
+            expired = urlencode({"theme": "light", "token": "wrong"}).encode()
+            self.assertEqual(self.held_http("POST", settings_page.PAGE_PATH, expired, headers=form)[0], 403)
+            self.assertEqual(settings_page.theme(self.root), settings_page.Theme.CONTRAST)
+
     def test_studio_tag_undo_uses_the_saved_settings_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
@@ -2198,6 +2236,60 @@ addEventListener('DOMContentLoaded', async () => {
 })();
 """)
             self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 20)
+
+    def test_browser_settings_theme_changes_the_shell_and_the_page_at_once(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        browser = Chrome(self.root.parent)
+        self.addCleanup(browser.close)
+        session = browser.session
+        _ = browser.command("Emulation.setDeviceMetricsOverride",
+                            {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+        _ = browser.command("Emulation.setEmulatedMedia", {"features": [
+            {"name": "prefers-color-scheme", "value": "dark"}]}, session)
+
+        def evaluate(expression: str) -> None:
+            result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True}, session)
+            self.assertNotIn("exceptionDetails", result, result)
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
+            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=settings")
+            evaluate(r"""
+(async()=>{
+ window.themeCheck=(ok,message)=>{if(!ok) throw new Error(message);};
+ window.themeWhen=find=>new Promise((resolve,reject)=>{
+  const started=performance.now();
+  (function poll(){
+   if(find()) resolve();
+   else if(performance.now()-started>4000) reject(new Error('The theme did not change.'));
+   else requestAnimationFrame(poll);
+  })();
+ });
+ const frame=document.querySelector('.workspace iframe[data-console-page=settings]');
+ await themeWhen(()=>frame.contentDocument?.querySelector('#theme button'));
+ window.themeDocument=frame.contentDocument;
+ window.themeBackgrounds=()=>[getComputedStyle(document.body).backgroundColor,
+  getComputedStyle(themeDocument.body).backgroundColor].join(' ');
+ const form=themeDocument.getElementById('theme'), undo=themeDocument.getElementById('undo-time');
+ themeCheck(form.compareDocumentPosition(undo) & Node.DOCUMENT_POSITION_FOLLOWING,'Theme is above Undo time.');
+ window.themeChoices=[...form.querySelectorAll('button')];
+ themeCheck(themeChoices.map(button=>button.textContent+':'+button.getAttribute('aria-pressed')).join(',')===
+  'Dark:true,Light:false,High contrast:false','With no saved theme, the dark system mode selects Dark.');
+ themeCheck(themeBackgrounds()==='rgb(16, 21, 30) rgb(18, 18, 17)','The pages follow the dark system mode.');
+ themeChoices[1].click();
+ await themeWhen(()=>themeBackgrounds()==='rgb(255, 255, 255) rgb(246, 245, 242)');
+ themeCheck(document.documentElement.dataset.theme==='light' && themeChoices[1].getAttribute('aria-pressed')==='true',
+  'Light changes the shell and Settings at once.');
+ themeChoices[2].click();
+ await themeWhen(()=>themeBackgrounds()==='rgb(0, 0, 0) rgb(0, 0, 0)');
+ themeCheck(themeChoices[2].getAttribute('aria-pressed')==='true' && !themeDocument.getElementById('theme-error').textContent,
+  'High contrast is selected with no error.');
+})();
+""")
+            if proof := os.environ.get("THEME_PROOF"):
+                picture = cast(dict[str, str], browser.command("Page.captureScreenshot", {"format": "png"}, session))
+                _ = Path(proof).write_bytes(base64.b64decode(picture["data"]))
+            self.assertEqual(settings_page.theme(self.root), settings_page.Theme.CONTRAST)
 
     def held_new_item(self) -> tuple[test_review_page.ReviewPageTests, staff.StaffRow, bytes]:
         case = self.review_fixture()
@@ -2711,6 +2803,25 @@ addEventListener('DOMContentLoaded', async () => {
         bug, = investigation.records(keeper.id)
         self.assertIn('The owner is offline.', bug.question)
         self.assertEqual(len(items), 2)
+
+    def test_a_held_send_after_the_test_body_writes_no_state(self) -> None:
+        case = self.review_fixture(changes=1)
+        keeper = fixture_member('producer', name='morty')
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        form = case.card_body(cache.get(), "page-owner/C1", "not works", "The proof failed.")
+        marked = {send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded"}
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status),
+              patch.object(send_hold, "RELEASE_GRACE_SECONDS", 0.0),
+              patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline.")) as sender):
+            status, hold, _fields = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=marked)
+            self.assertEqual((status, hold), (202, "held"))
+            # The cleanup runs before the Undo time ends, as a test that ends at once does.
+            self.finish_background_writes()
+            time.sleep(1.5)
+        sender.assert_not_called()
+        self.assertEqual(investigation.records(keeper.id), [])
 
     def test_list_owner_control_and_sends_use_the_configured_producer(self) -> None:
         case = self.review_fixture()

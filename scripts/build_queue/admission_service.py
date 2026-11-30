@@ -1229,6 +1229,17 @@ def queue_anchor_at(order: list[str], index: int) -> QueueAnchor:
     return QueueRowAnchor(order[index - 1]) if index else QueueHeadAnchor()
 
 
+def numbered_kept(held: tuple[records.HeldPlace, ...], line: records.QueueMoveLine | records.QueueMoveUnavailable
+                  ) -> tuple[records.HeldPlace, ...]:
+    """Number each kept place by its place in the move line, the same numbers the waiting rows use."""
+    if not isinstance(line, records.QueueMoveLine):
+        return held
+    positions = {member.row_id: index for index, member in enumerate(line.order(), 1)}
+    numbered = [replace(place, position=positions[records.kept_id(place)]) for place in held
+                if records.kept_id(place) in positions]
+    return tuple(sorted(numbered, key=lambda place: place.position))
+
+
 def pinned_order(order: list[str], pins: QueuePins) -> list[str]:
     """Follow the pinned rows after each row in the main order."""
     if not pins:
@@ -3309,9 +3320,31 @@ class AdmissionServer:
 
     def _full_queue_order(self, ranked: list[tuple[Path, records.RankedWaiter]]
                           ) -> list[tuple[Path, records.RankedWaiter]]:
+        rows = self._saved_rows(ranked)
+        return [rows[row_id] for row_id in self._queue_ids(rows) if row_id in rows]
+
+    def _full_queue_ids(self) -> list[str]:
+        """Return the full order of waiting ids and kept place ids."""
+        return self._queue_ids(self._saved_rows(self._ranked_waiters()))
+
+    def _saved_rows(self, ranked: list[tuple[Path, records.RankedWaiter]]
+                    ) -> dict[str, tuple[Path, records.RankedWaiter]]:
         saved = {place.move_id for place in self.places.values() if place.move_id}
-        rows = {row_id: (path, row) for path, row in ranked if (row_id := row.get("move_id")) in saved}
-        return [rows[row_id] for row_id in pinned_order(list(rows), self.queue_pins)]
+        return {row_id: (path, row) for path, row in ranked if (row_id := row.get("move_id")) in saved}
+
+    def _queue_ids(self, rows: Mapping[str, tuple[Path, records.RankedWaiter]]) -> list[str]:
+        """Order the waiting ids and the kept place ids by rank, then apply the move pins (List 835)."""
+        kept, counts = records.kept_place_order(self.held_places, (row for _, row in rows.values()),
+                                                gate.waiter_order, self.priority)
+        kept_ids = [records.kept_id(place) for place in kept]
+        order: list[str] = []
+        placed = 0
+        for row_id, count in zip(rows, counts, strict=True):
+            order.extend(kept_ids[placed:max(placed, count)])
+            placed = max(placed, count)
+            order.append(row_id)
+        order.extend(kept_ids[placed:])
+        return pinned_order(order, self.queue_pins)
 
     def _visible_queue_order(self, ordered: list[tuple[Path, records.RankedWaiter]]
                              ) -> list[tuple[Path, records.RankedWaiter]]:
@@ -3352,13 +3385,18 @@ class AdmissionServer:
 
     def _current_move_line(self, rows: list[tuple[Path, records.RankedWaiter]],
                            movable: set[str]) -> records.QueueMoveLine:
-        kept, counts = records.kept_place_order(self.held_places, (row for _, row in rows), gate.waiter_order, self.priority)
+        shown = {row.get("move_id", ""): row for _, row in rows}
+        held = {records.kept_id(place): place for place in self.held_places}
         members: list[records.QueueMoveMember] = []
-        for (_, row), count in zip(rows, counts, strict=True):
-            row_id = row.get("move_id")
-            assert row_id
-            members.append(records.QueueMoveMember(row_id, movable=row_id in movable, kept_before=count))
-        return self._revise_move_line(tuple(members), tuple(place.failed_run for place in kept))
+        kept: list[records.HeldPlace] = []
+        # A kept place moves like a waiting step; it has no owner to check (List 835).
+        for row_id in self._full_queue_ids():
+            if row_id in held:
+                kept.append(held[row_id])
+            elif row_id in shown:
+                members.append(records.QueueMoveMember(row_id, movable=row_id in movable, kept_before=len(kept)))
+        return self._revise_move_line(tuple(members), tuple(place.failed_run for place in kept),
+                                      tuple(records.QueueMoveMember(records.kept_id(place)) for place in kept))
 
     def _hidden_speculative_waits(self) -> set[str]:
         # A speculative copy still waits for placement while its parent holds local memory.
@@ -3387,10 +3425,11 @@ class AdmissionServer:
                      or any(candidate.destination.target == "mac-linux"
                             for candidate in candidates.get(records.waiter_owner(row), ())))]
 
-    def _revise_move_line(self, members: tuple[records.QueueMoveMember, ...],
-                          kept_runs: tuple[str, ...]) -> records.QueueMoveLine:
-        if members != self.move_line.members or kept_runs != self.move_line.kept_runs:
-            self.move_line = records.QueueMoveLine(uuid.uuid4().hex, members, kept_runs=kept_runs)
+    def _revise_move_line(self, members: tuple[records.QueueMoveMember, ...], kept_runs: tuple[str, ...],
+                          kept: tuple[records.QueueMoveMember, ...]) -> records.QueueMoveLine:
+        if (members != self.move_line.members or kept_runs != self.move_line.kept_runs
+                or kept != self.move_line.kept):
+            self.move_line = records.QueueMoveLine(uuid.uuid4().hex, members, kept_runs=kept_runs, kept=kept)
         return self.move_line
 
     def _movable_wait_ids(self, *, check_owners: bool = False) -> set[str]:
@@ -3567,12 +3606,14 @@ class AdmissionServer:
                 named = tuple(dict.fromkeys((*line.machines, *machines)))
                 self.run_places[key] = replace(current, unit_place=replace(line, machines=named))
         elif self._run_alive(run):
-            new = wire.RunPlace(run, place.since, request.owner, request.identity.unit)
+            new = wire.RunPlace(run, place.since, request.owner, request.identity.unit,
+                                session_id=request.identity.session_id, folder=request.identity.folder)
             job = records.run_job_name(request.identity.job, request.identity.verify)
-            self.run_places[key] = self._take_place(new, profile_repository_name(request.profile), job, machines)
+            self.run_places[key] = self._take_place(new, profile_repository_name(request.profile), job, machines,
+                                                    place.move_id)
 
     def _take_place(self, new: wire.RunPlace, repository: str, job: str,
-                    machines: tuple[str, ...]) -> wire.RunPlace:
+                    machines: tuple[str, ...], wait_id: str = "") -> wire.RunPlace:
         """Rules 13 and 20: a new run takes the oldest place of the waiting run and the held place of its key."""
         config = self.last_usable_configuration
         exempt = config.policy.repository_runs.exempt_unit if isinstance(config, records.MemoryConfig) else ""
@@ -3582,6 +3623,9 @@ class AdmissionServer:
         key = (new.unit, repository, records.place_kind(job))
         held = [kept for kept in self.held_places
                 if (kept.unit, kept.repository, records.place_kind(kept.job)) == key]
+        for kept in held:
+            # The new wait stands where the kept place stood, a moved place included (List 835).
+            self._hand_queue_id(records.kept_id(kept), wait_id)
         self.held_places = tuple(kept for kept in self.held_places if kept not in held)
         took_place: status_wire.TookPlace = "failed" if held else "waiting" if waiting else ""
         line = status_wire.UnitPlace(repository, job, machines,
@@ -3739,10 +3783,15 @@ class AdmissionServer:
             and isinstance(line.first_status, status_wire.NoFirstStatus) else "failed")
         step_key = (line.failed_step or line.first_step) if end == "failed" else ""
         failed_step = step_key.split("\t", 2)[1] if "\t" in step_key else step_key
+        kept_ids = [records.kept_id(kept) for kept in same]
+        move_id = kept_ids[0] if kept_ids else uuid.uuid4().hex
+        for other in kept_ids[1:]:
+            self._depart_queue_id(other)
         held = records.HeldPlace(ended.unit, line.repository, line.job,
             min((ended.since, *(kept.since for kept in same))), now, now + limits.time_limit_seconds,
             records.run_owner(ended.run.pid, ended.run.start_time),
-            line.machines, max((replaces, *(kept.replaces for kept in same))), end, failed_step=failed_step)
+            line.machines, max((replaces, *(kept.replaces for kept in same))), end, failed_step=failed_step,
+            move_id=move_id, session_id=ended.session_id, folder=ended.folder)
         self.held_places = (*(kept for kept in self.held_places if kept not in same), held)
 
     def _end_held_places(self, now: float) -> None:
@@ -3750,6 +3799,8 @@ class AdmissionServer:
         ended = [held for held in self.held_places if held.ends_at <= now]
         if not ended:
             return
+        for held in ended:
+            self._depart_queue_id(records.kept_id(held))
         self.held_places = tuple(held for held in self.held_places if held not in ended)
         for held in ended:
             gate.append_queue_time(self.state_dir, {"kind": "held_place_ended", "unit": held.unit,
@@ -4816,7 +4867,7 @@ class AdmissionServer:
         remaining_cloud = (waiting for waiting in self.last_cloud_waiters
                            if self.waiters.get(waiting.request.episode) is waiting)
         reading = replace(self._cloud_reading(reading, self.configuration, remaining_cloud),
-                          held_places=reading.number_held_places(self.held_places, gate.waiter_order, self.priority))
+                          held_places=numbered_kept(self.held_places, move_line))
         explain = wire.ExplainReply(reading.explanation, self.last_diagnostics)
         occupancy = self._local_occupancy(self.last_inputs)
         view = wire.ViewReply(replace(reading, explanation=replace(reading.explanation, local_occupancy=occupancy)))
@@ -4917,7 +4968,7 @@ class AdmissionServer:
             first_launch = float(consumed_at)
         self.places[key] = replace(place, lost_launch_at=first_launch)
         self.lost_move_ids.add(place.move_id)
-        order = [row["move_id"] for _, row in self._full_queue_order(self._ranked_waiters()) if "move_id" in row]
+        order = self._full_queue_ids()
         index = order.index(place.move_id)
         rank = (first_launch, place.since, place.owner.pid)
         earlier = {item.move_id for item in self.places.values() if item.move_id and isinstance(item.lost_launch_at, float)
@@ -4930,6 +4981,17 @@ class AdmissionServer:
             self.queue_pins = pins
             self.move_line = replace(self.move_line, revision=uuid.uuid4().hex)
 
+    def _hand_queue_id(self, kept_id: str, wait_id: str) -> None:
+        """Give the kept place's pin and its followers' anchors to the wait that took the place."""
+        pins = {pin.row_id: pin.anchor for pin in self.queue_pins}
+        if not wait_id or wait_id in pins:
+            self._depart_queue_id(kept_id)
+            return
+        kept_anchor, taker = QueueRowAnchor(kept_id), QueueRowAnchor(wait_id)
+        self._set_queue_pins(tuple(QueuePin(wait_id if member == kept_id else member,
+                                            taker if anchor == kept_anchor else anchor)
+                                   for member, anchor in pins.items()))
+
     def _depart_queue_id(self, row_id: str) -> None:
         self.lost_move_ids.discard(row_id)
         if not self.queue_pins:
@@ -4940,7 +5002,7 @@ class AdmissionServer:
         if anchor is None:
             if departed not in pins.values():
                 return
-            order = [row.get("move_id", "") for _, row in self._full_queue_order(self._ranked_waiters())]
+            order = self._full_queue_ids()
             index = order.index(row_id)
             anchor = queue_anchor_at(order, index)
         self._set_queue_pins(tuple(QueuePin(member, anchor if previous == departed else previous)
@@ -8559,6 +8621,10 @@ done
             self._pending_replies[key] = []
             place_key = _place_key(request.owner, request.since)
             row = self._row(request, self.places.get(place_key, records.NoWaiter()))
+            if "move_id" not in row and not (isinstance(request, wire.AdmitRequest)
+                                             and isinstance(request.place, wire.CloudPlace)):
+                # The run place hands a kept place's move to this id (List 835).
+                row["move_id"] = uuid.uuid4().hex
             place = waiter_place(row, key)
             self._run_place(request, place, (self.host,))
             previous = self.waiters.get(key)
@@ -8636,7 +8702,7 @@ done
         hidden = self._hidden_speculative_waits()
         rows = self._published_queue_order(self._visible_queue_order(full_order), hidden)
         line = self._current_move_line(rows, self._movable_wait_ids(check_owners=True) - hidden)
-        result = self._move_destination(request, line, [row.get("move_id", "") for _, row in full_order])
+        result = self._move_destination(request, line, self._full_queue_ids())
         if isinstance(result, wire.QueueMoveConflict):
             return self._mutation_reply(key, result)
         reply, undo_anchor = result
@@ -8661,8 +8727,7 @@ done
         ordered = [row for row, _ in pairs]
         waiting = tuple(step for _, step in pairs)
         reading = replace(reading, ordered=ordered, view=replace(reading.view, waiting=waiting, move_line=line))
-        reading = replace(reading,
-                          held_places=reading.number_held_places(reading.held_places, gate.waiter_order, self.priority))
+        reading = replace(reading, held_places=numbered_kept(reading.held_places, line))
         wait_positions = {records.waiter_owner(row): position for position, (_, row) in enumerate(ordered, 1)
                           if records.waiter_owner(row) in published.wait_positions}
         view = wire.ViewReply(reading)
@@ -8673,7 +8738,7 @@ done
                           full_order: list[str]) -> tuple[wire.QueueMoved, QueueAnchor] | wire.QueueMoveConflict:
         changed = wire.QueueMoveConflict(line, "The queue changed. Try the move again.")
         unavailable = wire.QueueMoveConflict(line, "Undo not available")
-        by_id = {member.row_id: member for member in line.members}
+        by_id = {member.row_id: member for member in line.order()}
         row_id = request.row_id
         moving = by_id.get(row_id)
         undo = isinstance(request, wire.QueueUndoRequest)
@@ -8705,8 +8770,16 @@ done
             destination = QueueHeadAnchor() if place == 0 else drop
 
         self._move_pin(row_id, destination, full_order, full_index, previous_anchor, after_lost_runs=True)
-        updated = self._revise_move_line(tuple(by_id[member] for member in full_order if member in by_id), line.kept_runs)
-        new_index = next(index for index, member in enumerate(updated.members) if member.row_id == row_id)
+        kept_runs = dict(zip((member.row_id for member in line.kept), line.kept_runs, strict=True))
+        members: list[records.QueueMoveMember] = []
+        kept: list[records.QueueMoveMember] = []
+        for member in full_order:
+            if member in kept_runs:
+                kept.append(by_id[member])
+            elif member in by_id:
+                members.append(replace(by_id[member], kept_before=len(kept)))
+        updated = self._revise_move_line(tuple(members), tuple(kept_runs[member.row_id] for member in kept), tuple(kept))
+        new_index = next(index for index, member in enumerate(updated.order()) if member.row_id == row_id)
         return wire.QueueMoved(row_id, updated, old_index + 1, new_index + 1), previous_anchor
 
     def _move_pin(self, row_id: str, destination: wire.QueueDrop | QueueAnchor, order: list[str],
@@ -8865,7 +8938,11 @@ done
         self.priority = records.QueuePriority(entries, transition)
         return ""
 
-    def _bump_place(self, step_key: str, unit: str) -> WaiterPlace | str:
+    def _bump_place(self, step_key: str, unit: str) -> WaiterPlace | records.HeldPlace | str:
+        # A kept place takes a bump for its unit, as a waiting step does (List 835).
+        for held in self.held_places:
+            if records.kept_id(held) == step_key:
+                return held if held.unit == unit else "the step no longer belongs to this unit"
         # The saved place keeps the same key while a live waiter reconnects.
         for place in self.places.values():
             if not place.move_id or place.move_id != step_key:

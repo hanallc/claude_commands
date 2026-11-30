@@ -21,7 +21,7 @@ import time
 import threading
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
-from datetime import datetime, timedelta, tzinfo
+from datetime import date, datetime, timedelta, tzinfo
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, ClassVar, Literal, Self, TextIO, cast
@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import override
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
 from scripts.agents.remote import local_machine
@@ -5405,6 +5405,15 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         _ = investigation.mark_read(ready.owner,ready.id)
         self.assertEqual(next(item.state for item in review_items.read(self.root) if item.key.endswith('/'+ready.id)),review_items.ReviewState.DONE)
 
+    def test_an_owner_without_a_staff_row_shows_a_name_and_never_the_id(self) -> None:
+        missing = staff.StaffId(str(uuid5(NAMESPACE_URL, "review-owner-without-row")))
+        filed = investigation.file(missing, "Review save failed", "Review save failed",
+                                   waiting_why="morty answers this", kind=investigation.InvestigationKind.BUG)
+        item = next(item for item in review_items.read(self.root) if item.key == f"investigation/{missing}/{filed.id}")
+        self.assertEqual(review_page.owner_name(item, staff.snapshot()), review_items.OWNER_UNAVAILABLE)
+        self.assertEqual(item.id, f"{staff.NAME_UNAVAILABLE}/{filed.id}")
+        self.assertIn(review_items.OWNER_UNAVAILABLE, review_page.render(self.root).decode())
+
     def test_reader_retains_questions_without_an_owner(self) -> None:
         key = self.question()
         members = staff.snapshot()
@@ -5762,7 +5771,8 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   check(count('open')===2 && rows().length===2 && count('Done')===1,'The initial counts match the rows.');
   detail(KEY).querySelector('[value=done]').click();
   const notice=()=>review().querySelector('[data-hidden-action-status]').textContent;
-  await until(()=>notice()==='Saved: Done','the saved notice');
+  await until(()=>!row(KEY) && count('Done')===2,'the saved Done');
+  check(!notice(),'Done shows no second message beside the fading Undo message.');
   check(!row(KEY) && count('open')===1 && rows().length===1,'Open loses the completed action and its count.');
   chip('Done').click();
   check(count('Done')===2 && rows().length===2 && row(KEY)?.dataset.state==='Done' && row(COMPLETED),
@@ -7433,6 +7443,77 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 assert isinstance(row.report, the_list.ListReport)
                 self.assertEqual((row.report.kind, row.report.words), (the_list.ReportKind.CHANGE, words))
 
+    def test_feedback_reply_appears_on_the_report_item_without_the_review_link(self) -> None:
+        keeper = fixture_member('producer', name='morty').id
+        owner = self.fixture.unit.id
+        first_key, key = 'page-owner/C2', 'page-owner/C1'
+        first_report = the_list.ListReport(the_list.ReportKind.CHANGE, first_key, 'Check the font.')
+        first = the_list.file_report(keeper, first_report, 'Check the font', owner=owner, producer=keeper,
+                                     unit='', source='test')
+        holder = the_list.link(keeper, f'L{first.number}', (key,), source='test')
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+
+        saved = cache.save(self.card_body(cache.get(), key, 'feedback', 'Check the margin.'), self.status)
+        assert isinstance(saved.delivery, change_page.MessageDelivery)
+        request = self.status.slots(saved.delivery.page, saved.delivery.row).question
+        assert isinstance(request, change_page.OpenFeedback)
+        words = 'The margin is wider now.'
+        self.assertTrue(change_page.answer_item(key, words, request.question_id, self.status))
+
+        original, report_item = the_list.records(keeper)
+        self.assertEqual(original, holder)
+        self.assertEqual(report_item.reviews, ())
+        self.assertEqual(report_item.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, 'Check the margin.'))
+        answer = review_page.answer_section(words)
+        self.assertEqual(list_page.render(self.root, include_counts=False).decode().count(answer), 1)
+        updates = list_page.render_review_updates(self.root, staff.snapshot(), {})
+        templates = re.finditer(r'<template data-list-review-key="([^"]+)"[^>]*>(.*?)</template>', updates)
+        self.assertEqual([match[1] for match in templates if answer in match[2]],
+                         [list_page.ListRecord(keeper, report_item).key])
+        for closed in (False, True):
+            with self.subTest(closed=closed):
+                if closed:
+                    _ = the_list.close(keeper, report_item.id, 'Finished', source='nate')
+                detail = list_page.saved_action_state(keeper, report_item.id, status=self.status, include_detail=True)
+                self.assertIn(answer, detail.get('detail_html', ''))
+                self.assertNotIn('data-list-review-card', detail.get('detail_html', ''))
+
+    def test_feedback_reply_follows_its_change_when_a_join_reuses_the_key(self) -> None:
+        keeper = fixture_member('producer', name='morty').id
+        key = 'page-owner/C1'
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        saved = cache.save(self.card_body(cache.get(), key, 'feedback', 'Check the margin.'), self.status)
+        assert isinstance(saved.delivery, change_page.MessageDelivery)
+        request = self.status.slots(saved.delivery.page, saved.delivery.row).question
+        assert isinstance(request, change_page.OpenFeedback)
+        reply = 'The margin is wider now.'
+        self.assertTrue(change_page.answer_item(key, reply, request.question_id, self.status))
+        report_item, = the_list.records(keeper)
+        _ = the_list.unlink(keeper, report_item.id, (key,), source='test')
+
+        source = self.fixture.review_list.with_name('change-review - other-runner.md')
+        changes = pictured_changes([change_review.Visible('Another change', 'Read the log', 'The shield appears')])
+        _ = change_review.append_rows(source, changes, date(2026, 11, 1), '', self.fixture.production,
+                                      producers=[self.fixture.unit.id], record=staff.snapshot())
+        source_page = replace(self.fixture.page, review_list=source, rows=('C1',))
+        other = self.status.ask(source_page, 'C1', 'Check the shield.', kind='feedback')
+        assert isinstance(other, change_page.QuestionDelivery)
+        other_reply = 'The shield is visible now.'
+        self.assertTrue(self.status.answer_question(source_page, 'C1', other.question_id, other_reply))
+
+        _ = change_review.join_lists('other-runner', 'page-owner')
+
+        detail = list_page.saved_action_state(keeper, report_item.id, status=self.status, include_detail=True)
+        self.assertIn(review_page.answer_section(reply), detail.get('detail_html', ''))
+        self.assertNotIn(review_page.answer_section(other_reply), detail.get('detail_html', ''))
+        other_report = the_list.ListReport(the_list.ReportKind.CHANGE, key, 'Check the shield again.')
+        filed = the_list.file_report(keeper, other_report, 'Another change', owner=self.fixture.unit.id,
+                                     producer=keeper, unit='', source='test')
+        self.assertNotEqual(filed.number, report_item.number)
+        self.assertEqual(the_list.load(keeper, f'L{filed.number}').report, other_report)
+
     def test_failed_list_filing_leaves_a_change_return_ready_to_retry(self) -> None:
         keeper = fixture_member('producer', name='morty')
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
@@ -7454,6 +7535,31 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         report, = the_list.records(keeper.id)
         assert isinstance(report.report, the_list.ListReport)
         self.assertEqual((report.report.evidence_key, report.report.words), (key, words))
+
+    def test_change_return_follows_a_manual_link_move(self) -> None:
+        keeper = fixture_member('producer', name='morty').id
+        owner = self.fixture.unit.id
+        key = 'page-owner/C1'
+        old = the_list.add(keeper, 'Original work', owner=owner, source='test', changes={})
+        _ = the_list.link(keeper, old.id, (key,), source='test')
+        change_review.save_item_link(self.fixture.review_list, 'C1', old.id, self.fixture.production)
+        _ = the_list.close(keeper, old.id, 'Finished', source='test')
+        current = the_list.add(keeper, 'Current work', owner=owner, source='test', changes={})
+        _ = the_list.link(keeper, current.id, (key,), source='test')
+        closed = the_list.load(keeper, old.id)
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+
+        words = 'Check the margin.'
+        saved = cache.save(self.card_body(cache.get(), key, 'not works', words), self.status)
+
+        self.assertIsInstance(saved.detail, review_page.ClosedReviewDetail)
+        item = the_list.load(keeper, current.id)
+        self.assertEqual((item.reviews, item.state), ((key,), current.state))
+        self.assertEqual(item.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
+        self.assertEqual(the_list.load(keeper, old.id), closed)
+        row = next(row for row in change_review.review_rows(self.fixture.review_list) if row['#'] == 'C1')
+        self.assertEqual((row[change_review.ITEM], row['Verdict']), (current.id, 'not works: ' + words))
 
     def test_review_validation_files_a_list_item_owned_by_the_showrunner(self) -> None:
         keeper = fixture_member('producer', name='morty')
@@ -7478,6 +7584,70 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         assert isinstance(row.report, the_list.ListReport)
         self.assertEqual((row.report.kind, row.report.words), (the_list.ReportKind.VALIDATION, words))
         self.assertFalse(any(entry['key'] == key for entry in cache.get().entries))
+
+    def publish_validation_change(self, keeper: staff.StaffId) -> the_list.ListItem:
+        change = change_review.Visible('Dialog change', 'Open the dialog', 'Check the margin')
+        with patch.object(change_review, '_commit'):
+            _ = change_review.append_rows(
+                self.fixture.review_list, pictured_changes([change]), date(2026, 11, 1), '',
+                self.fixture.production, producers=[self.fixture.unit.id], record=staff.snapshot(), bind_items=True)
+        item, = the_list.records(keeper)
+        return item
+
+    def test_validation_uses_the_item_linked_by_the_list_command(self) -> None:
+        keeper = fixture_member('producer', name='morty')
+        original = self.publish_validation_change(keeper.id)
+        key = 'page-owner/C4'
+        selected = the_list.add(keeper.id, 'Check the dialog', owner=self.fixture.unit.id, source='morty', changes={})
+        with patch.object(staff, 'caller_identity', return_value=keeper.current_session):
+            self.assertEqual(the_list.main(['link', selected.id, '--review-key', key, '--source', 'morty']), 0)
+
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        saved = cache.save(self.card_body(cache.get(), key, 'validate', 'Check the margin.'), self.status)
+        self.assertIsInstance(saved.delivery, change_page.MessageDelivery)
+        older, current = the_list.records(keeper.id, include_closed=True)
+        self.assertEqual(older, replace(original, reviews=()))
+        self.assertEqual((current.id, current.reviews), (selected.id, (key,)))
+        assert isinstance(current.report, the_list.ListReport)
+        self.assertIs(current.report.kind, the_list.ReportKind.VALIDATION)
+        row = next(row for row in change_review.pending(self.fixture.review_list) if row['#'] == 'C4')
+        self.assertEqual(row[change_review.ITEM], selected.id)
+
+    def test_validation_filing_keeps_the_closed_items_review_link(self) -> None:
+        keeper = fixture_member('producer', name='morty')
+        original = self.publish_validation_change(keeper.id)
+        closed = the_list.close(keeper.id, original.id, 'Finished', source='nate')
+        key = 'page-owner/C4'
+
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        saved = cache.save(self.card_body(cache.get(), key, 'validate', 'Check the margin.'), self.status)
+        self.assertIsInstance(saved.delivery, change_page.MessageDelivery)
+        older, current = the_list.records(keeper.id, include_closed=True)
+        self.assertEqual(older, closed)
+        self.assertEqual(current.reviews, ())
+        assert isinstance(current.report, the_list.ListReport)
+        self.assertIs(current.report.kind, the_list.ReportKind.VALIDATION)
+        row = next(row for row in change_review.pending(self.fixture.review_list) if row['#'] == 'C4')
+        self.assertEqual(row[change_review.ITEM], original.id)
+
+    def test_validation_filing_keeps_the_link_when_the_item_cell_is_empty(self) -> None:
+        keeper = fixture_member('producer', name='morty')
+        key = 'page-owner/C1'
+        original = the_list.add_change_item('Original work', owner=self.fixture.unit.id, review_key=key, source='test')
+        _ = the_list.close(keeper.id, original, 'Finished', source='nate')
+
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        saved = cache.save(self.card_body(cache.get(), key, 'validate', 'Check the margin.'), self.status)
+        self.assertIsInstance(saved.delivery, change_page.MessageDelivery)
+        older, current = the_list.records(keeper.id, include_closed=True)
+        self.assertEqual((older.reviews, current.reviews), ((key,), ()))
+        assert isinstance(current.report, the_list.ListReport)
+        self.assertEqual(current.report.evidence_key, key)
+        row = next(row for row in change_review.pending(self.fixture.review_list) if row['#'] == 'C1')
+        self.assertEqual(row.get(change_review.ITEM, ''), '')
 
     def test_change_return_retry_updates_the_words_after_a_failed_verdict_save(self) -> None:
         keeper = fixture_member('producer', name='morty')
@@ -7514,6 +7684,70 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertNotIn(key, {item.key for item in review_items.read_open(self.root)})
         page = list_page.render(self.root, include_counts=False).decode()
         self.assertIn('<h3>Validation result</h3><p>'+words+'</p>', page)
+
+    def test_validation_result_stays_on_its_report_after_the_review_link_moves(self) -> None:
+        keeper = fixture_member('producer', name='morty')
+        key = 'page-owner/C1'
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        saved = cache.save(self.card_body(cache.get(), key, 'validate', 'Check the margin.'), self.status)
+        assert isinstance(saved.delivery, change_page.MessageDelivery)
+        original, = the_list.records(keeper.id)
+        words = 'The last row covers the margin.'
+        result = change_review.save_verdict(self.fixture.review_list, 'C1', words, self.fixture.production,
+                                            validation_id=saved.delivery.attempt)
+        self.assertIsInstance(result, change_review.VerdictSaved)
+        other = the_list.add(keeper.id, 'Other work', owner=original.owner, source='test', changes={})
+        _ = the_list.link(keeper.id, other.id, (key,), source='test')
+        report_item = the_list.load(keeper.id, original.id)
+        self.assertEqual(report_item.reviews, ())
+        review_records = {item.key: item for item in review_items.read(self.root)}
+        result_html = '<h3>Validation result</h3><p>' + words + '</p>'
+        details = list_page.review_links(report_item, review_records, the_list.now())
+        self.assertIn(result_html, details)
+        self.assertNotIn('data-list-review-card', details)
+        self.assertNotIn(result_html, list_page.review_links(
+            the_list.load(keeper.id, other.id), review_records, the_list.now()))
+        self.assertEqual(list_page.render(self.root, include_counts=False).decode().count(result_html), 1)
+
+        deferred = list_page.render(self.root, defer_counts=True, review_records={}).decode()
+        self.assertNotIn(result_html, deferred)
+        original_key = list_page.ListRecord(keeper.id, report_item).key
+        pending = re.search(r'<tbody[^>]*data-key="' + re.escape(original_key)
+                            + r'"[^>]*data-list-review-version=', deferred)
+        self.assertIsNotNone(pending)
+        updates = list_page.render_review_updates(self.root, staff.snapshot(), {})
+        templates = re.finditer(r'<template data-list-review-key="([^"]+)"[^>]*>(.*?)</template>', updates)
+        self.assertEqual([match[1] for match in templates if result_html in match[2]], [original_key])
+
+        saved_state = list_page.saved_action_state(keeper.id, report_item.id, status=self.status, include_detail=True)
+        self.assertIn(result_html, saved_state.get('detail_html', ''))
+        _ = the_list.close(keeper.id, report_item.id, 'Finished', source='nate')
+        closed_state = list_page.saved_action_state(keeper.id, report_item.id, status=self.status, include_detail=True)
+        self.assertIn(result_html, closed_state.get('detail_html', ''))
+
+    def test_validation_filing_keeps_both_links_on_the_item_with_another_report(self) -> None:
+        keeper = fixture_member('producer', name='morty')
+        original = self.publish_validation_change(keeper.id)
+        first_key, second_key = 'page-owner/C1', 'page-owner/C4'
+        _ = the_list.link(keeper.id, original.id, (first_key,), source='test')
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, first_key, 'Check the first change.')
+        _ = the_list.file_report(keeper.id, report, original.title, owner=original.owner, producer=keeper.id,
+                                 unit=original.unit, source='test')
+        before = the_list.load(keeper.id, original.id)
+
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        saved = cache.save(self.card_body(cache.get(), second_key, 'validate', 'Check the second change.'), self.status)
+        self.assertIsInstance(saved.delivery, change_page.MessageDelivery)
+
+        current, filed = the_list.records(keeper.id)
+        self.assertEqual(current, before)
+        self.assertEqual(filed.reviews, ())
+        assert isinstance(filed.report, the_list.ListReport)
+        self.assertEqual((filed.report.kind, filed.report.evidence_key), (the_list.ReportKind.VALIDATION, second_key))
+        row = next(row for row in change_review.pending(self.fixture.review_list) if row['#'] == 'C4')
+        self.assertEqual(row[change_review.ITEM], original.id)
 
     def test_edited_validation_retry_shows_the_validators_result(self) -> None:
         keeper = fixture_member('producer', name='morty')
@@ -7678,7 +7912,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertEqual(review_items.ready_investigations(owner.id), 0)
         page = list_page.render(self.root, include_counts=False).decode()
         self.assertIn('Read the startup log.', page)
-        self.assertIn('The service starts.', page)
+        self.assertEqual(page.count(review_page.answer_section('The service starts.')), 1)
 
     def test_migrated_change_keeps_the_request_and_reply_on_the_list(self) -> None:
         keeper = fixture_member('producer', name='morty')

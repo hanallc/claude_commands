@@ -422,7 +422,7 @@ def with_version_notice(content: bytes, endpoint: str) -> bytes:
             .replace(b"</body>", ("<script>" + _VERSION_SCRIPT + "</script></body>").encode(), 1))
 
 
-_VERSION_STYLE = '<style>' + console_theme.TOKENS.replace(':root', '.workspace:has(>.version-notice:not([hidden]))') + '''
+_VERSION_STYLE = '<style>' + console_theme.scoped_tokens(' .workspace:has(>.version-notice:not([hidden]))') + '''
 .workspace:has(>.version-notice:not([hidden])){background:var(--bg)}
 .version-notice{flex:none;margin:16px auto 0;width:min(1060px,calc(100% - 48px));max-height:45dvh;overflow:auto;
 border:1px solid var(--line);border-inline-start:3px solid var(--accent);border-radius:12px;
@@ -1863,7 +1863,7 @@ function setCardSubmitting(form,submitting,controls=form){
 }
 function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
  let held=false,motion;
- function setHeld(value){
+ function setHeld(value,undoEnded=false){
   if(held===value) return false;
   held=value;
   if(held && card.hasAttribute('data-list-item')){
@@ -1873,12 +1873,12 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
   }
   card.toggleAttribute('data-send-held',held);
   motion?.toggleAttribute('data-send-held',held);
-  changed?.(held);
+  changed?.(held,undoEnded);
   return true;
  }
  return {
   post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
-   releaseAtUndoEnd ? ()=>setHeld(false) : undefined),
+   releaseAtUndoEnd ? ()=>setHeld(false,true) : undefined),
   hide:()=>setHeld(true),
   restore:()=>setHeld(false),
  };
