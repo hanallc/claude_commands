@@ -3009,6 +3009,9 @@ The retry card leaves the page when delivery is confirmed.
 The browser keeps editable drafts separate from saved answer attempts.
 Each edit saves the draft in the tab.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
+The browser records the hold ID before the request and uses it to read the result after reload.
+Each confirmed hold hides its submitted revision for the tab session.
+A later revision can appear while the browser still hides the submitted revision in older snapshots.
 A reload restores the drafts, including drafts for removed pictures.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.

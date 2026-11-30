@@ -1540,7 +1540,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   });
  });
 }
-async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,...init}={},receiver,onHold,holdId){
+async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,...init}={},receiver,onHold,holdId,beforePost){
  const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
  const headers=new Headers(init.headers);headers.set('X-Undo-Hold','1');
  const body=String(init.body ?? '');
@@ -1553,6 +1553,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,.
   postSignal?.throwIfAborted();
   return fetch(url,{...init,headers,keepalive,signal:postSignal});
  };
+ beforePost?.(request.id);
  const first=await post(keepalive).catch(error=>{
   if(!keepalive) throw error;
   return post(false);
@@ -1583,7 +1584,8 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,.
  if(filedReceipt && !undo) await showImmediateReceipt(request,result,filedReceipt);
  return result;
 }
-async function readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0}={}){
+async function readHeldResult(hold,request,undo,resumable,
+ {requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0,waitForPostUntil}={}){
  let signal=resumable ? undoRequestSignal() : undefined;
  if(requestTimeoutSeconds!==undefined){
   // A pending result does not give the remaining Undo time.
@@ -1599,6 +1601,10 @@ async function readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds
    try{
     const response=await fetch(SEND_HOLD_PATH+'/'+hold,{cache:'no-store',signal});
     if(response.headers.get('X-Send-Hold')==='pending') continue;
+    if(response.headers.get('X-Send-Hold-Outcome')==='missing' && Date.now()<waitForPostUntil){
+     await pause(500,window,signal);
+     continue;
+    }
     if(resumable || response.status!==404 || !request?.expired()) request?.finish();
     if(typeof undo==='function') await undo(response);
     if(resumable && response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone')
@@ -1666,7 +1672,7 @@ function setCardSubmitting(form,submitting,controls=form){
 }
 function createHeldCardVisibility(name,keyOf){
  const prefix='held-card:'+location.pathname+':'+name+':';
- // A hold ID means the send is pending. Null means the send succeeded.
+ // Confirmed keys hide only the submitted revision. An omitted row can return in an older snapshot.
  const hidden=new Map();
  try{
   for(const key of Object.keys(sessionStorage)){
@@ -1684,31 +1690,27 @@ function createHeldCardVisibility(name,keyOf){
  return {
   keyOf,
   hides:key=>hidden.has(key),
+  isSaved:key=>hidden.get(key)===null,
   hold:remember,
   save:key=>remember(key,null),
   restore:forget,
   draw(cards){
    for(const card of cards) card.toggleAttribute('data-send-held',hidden.has(keyOf(card)));
   },
-  reconcile(snapshotKeys){
-   const keys=new Set(snapshotKeys);
-   for(const [key,hold] of hidden){
-    if(hold===null && !keys.has(key)) forget(key);
-   }
-  },
   recover(seconds,settled,only){
    for(const [key,hold] of hidden){
     if(hold===null || (only!==undefined && key!==only)) continue;
     void (async()=>{
-     let failure='';
+     let failure='',result;
      try{
-      const response=await heldFetch.resume(hold,{requestTimeoutSeconds:seconds});
-      const result=await response.json().catch(()=>null);
+      const response=await heldFetch.resume(hold.id ?? hold,{
+       requestTimeoutSeconds:seconds,waitForPostUntil:hold.waitForPostUntil});
+      result=await response.json().catch(()=>null);
       failure=response.ok ? result?.send_failure || '' : result?.reason || 'HTTP '+response.status;
      }catch(error){failure=error.message;}
      if(hidden.get(key)!==hold) return;
      if(failure) forget(key);else remember(key,null);
-     settled(key,failure);
+     settled(key,failure,result);
     })();
    }
   },
@@ -1716,7 +1718,7 @@ function createHeldCardVisibility(name,keyOf){
 }
 function holdCard(card,changed,{hideDuringUndo=true,visibility}={}){
  const visibilityKey=visibility?.keyOf(card);
- let held=false,motion;
+ let held=false,recorded=false,motion;
  function setHeld(value){
   if(held===value) return false;
   held=value;
@@ -1734,8 +1736,15 @@ function holdCard(card,changed,{hideDuringUndo=true,visibility}={}){
   post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? hold=>{
    visibility?.hold(visibilityKey,hold);
    setHeld(true);
-  } : undefined,id),
-  restore:()=>{if(held) visibility?.restore(visibilityKey);return setHeld(false);},
+  } : undefined,id,hideDuringUndo && visibility ? hold=>{
+   recorded=true;
+   const seconds=init.requestTimeoutSeconds ?? 30;
+   visibility.hold(visibilityKey,{id:hold,waitForPostUntil:Date.now()+seconds*1000});
+  } : undefined),
+  restore:()=>{
+   if(recorded){visibility.restore(visibilityKey);recorded=false;}
+   return setHeld(false);
+  },
   saved:()=>{visibility?.save(visibilityKey);return held;},
  };
 }

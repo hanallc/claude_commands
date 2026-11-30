@@ -5857,6 +5857,57 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_reopened_review_window_closes_after_hold_recovery(self) -> None:
+        self.check_linked_review_hold(answered=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_review_table_hold_hides_the_same_open_card(self) -> None:
+        self.check_linked_review_hold(answered=False)
+
+    def check_linked_review_hold(self, *, answered: bool) -> None:
+        review = investigation.file(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        item = self.add("Open the linked Review", number=1)
+        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
+        if answered:
+            with patch.object(answer_sources, "file_saved_investigation"):
+                _ = investigation.answer(review.owner, review.id, "The timeout was too short.")
+        browser = self.chrome()
+        _ = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": r"""
+ const originalFetch=fetch;
+ window.fetch=(url,options)=>{
+  if(new URL(url,location.href).pathname==='/send-hold/111111111111111111111111')
+   return window.top.reviewHold.promise.then(()=>Response.json({words_saved:true,answer:'read'}));
+  return originalFetch(url,options);
+ };
+"""}, browser.session)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const link=()=>row(1)?.querySelector('[data-list-review-summary] a[data-list-review-card]');
+ await until(link);
+ const doc=await open(link());
+ const card=doc.querySelector('[data-review-card] article');
+ const {key,type,state,updated}=card.dataset;
+ sessionStorage.setItem('held-card:/console/review.html:review:'+
+  JSON.stringify([key,type,state,updated,'ANSWERED']),JSON.stringify('111111111111111111111111'));
+ close();
+""".replace("ANSWERED", str(answered).lower()))
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ window.reviewHold=Promise.withResolvers();
+ const link=()=>row(1)?.querySelector('[data-list-review-summary] a[data-list-review-card]');
+ await until(link);
+ const doc=await open(link());
+ check(doc.querySelector('[data-review-card] article').hasAttribute('data-send-held'),
+  'The card stays hidden during recovery.');
+ if(ANSWERED){
+  window.reviewHold.resolve();
+  await Promise.race([until(()=>!dialog.open),new Promise(resolve=>setTimeout(resolve,2000))]);
+  check(!dialog.open,'The dialog closes after recovery confirms the send.');
+ }
+""".replace("ANSWERED", str(answered).lower()))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_review_mark_read_closes_the_window_and_keeps_the_send(self) -> None:
         undo_seconds = 8
         _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={undo_seconds}\n")

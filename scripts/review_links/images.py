@@ -1063,7 +1063,10 @@ async function submit(event) {
   if (field) field.readOnly = true;
   if (!key) showActionFailure(status);
   const card = form.closest('article');
-  if (draft && !key) draft.sendKey = imageVisibility.keyOf(card);
+  if (draft && (!key || body.has('draft_action'))) {
+    draft.sendKey = imageVisibility.keyOf(card);
+    draft.sendAction = action;
+  }
   saveDrafts();
   const hold = holdCard(card, hidden => { if (hidden) apply(); }, {visibility:imageVisibility});
   let postFailed = false, retryable = true;
@@ -1154,7 +1157,6 @@ async function refresh(_supersede=false,current=()=>true) {
     if (!fresh) throw new Error('The page has no image list.');
     const facts = pageRefreshFacts(page);
     showActionFailure(actionFailure);
-    imageVisibility.reconcile(imageCards(fresh).map(imageVisibility.keyOf));
     restoreForms(fresh, previous);
     imageVisibility.draw(imageCards(fresh));
     fresh.hidden = false;
@@ -1190,7 +1192,6 @@ addEventListener('hashchange', () => {
   scrollToLinkedImage(true);
 });
 const pageRefresh = createPageRefresh(refresh, refreshSeconds);
-imageVisibility.reconcile(imageCards(list).map(imageVisibility.keyOf));
 restoreForms(list);
 imageVisibility.draw(imageCards(list));
 bind(list);
@@ -1198,7 +1199,7 @@ bind(list);
 apply();
 list.hidden = false;
 scrollToLinkedImage();
-imageVisibility.recover(pageRequestSeconds(), (key, failure) => {
+imageVisibility.recover(pageRequestSeconds(), (key, failure, result) => {
   const [image, retry] = JSON.parse(key);
   const state = pictureState(image);
   const form = forms(list).find(form => imageVisibility.keyOf(form.closest('article')) === key);
@@ -1206,10 +1207,22 @@ imageVisibility.recover(pageRequestSeconds(), (key, failure) => {
   if (retry && failure) state.attempts.set(retry, message);
   if (state.draft?.sendKey === key) {
     if (failure) state.draftError = message;
-    else {
+    else if (!retry || result?.draft_confirmed === true) {
       const edit = forms(list).find(form => imageId(form) === image && !attemptKey(form) &&
         form.elements.feedback.value === state.draft.words);
+      if (state.draft.sendAction === 'question') {
+        imageVisibility.restore(key);
+        form?.closest('article').remove();
+        void pageRefresh.refresh(true);
+      }
       clearDraft(state, edit);
+      edit?.closest('[data-draft-card-key]')?.remove();
+    } else {
+      delete state.draft.sendKey;
+      delete state.draft.sendAction;
+      const draftCard = imageCards(list).find(card => card.dataset.draftCardKey === key);
+      draftCard?.removeAttribute('data-draft-card-key');
+      saveDrafts();
     }
   }
   if (failure && form) showActionFailure(formStatus(form), message);

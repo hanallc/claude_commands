@@ -3966,9 +3966,7 @@ function decodeListKeys(list){
 decodeListKeys(content);
 const listVisibility=createHeldCardVisibility('list',row=>JSON.stringify([row.dataset.key,row.dataset.sendRevision]));
 function drawListHolds(root){
- const rows=[...root.querySelectorAll('[data-list-item]')];
- if(!root.hasAttribute('data-version-item')) listVisibility.reconcile(rows.map(listVisibility.keyOf));
- listVisibility.draw(rows);
+ listVisibility.draw(root.querySelectorAll('[data-list-item]'));
 }
 const versionItem=content.hasAttribute('data-version-item') ? content.querySelector('[data-list-item]').dataset.key : '';
 const versionHost=versionItem && window.frameElement?.hasAttribute('data-version-card') ? window.frameElement : null;

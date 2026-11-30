@@ -2699,7 +2699,86 @@ function refreshImages() {
                 self.assertEqual(run("refreshImages()"), [])
 
         self.assertEqual(run("refreshImages()"), [])
+        with patch.object(images, "render", return_value=stale):
+            self.assertEqual(run("refreshImages()"), [], "An older snapshot follows the snapshot without either image.")
         self.assertEqual(len(self.sent), 2)
+
+    def check_image_hold_reload(self, *, retry: bool) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        record = self.register()
+        identity = record["id"]
+        token = images.request_token(images.console_token(self.root), identity)
+        round_id = images.feedback_round(set())
+        words = "Keep the title."
+        if retry:
+            body = urlencode({"image": identity, "token": token, "action": "feedback",
+                              "feedback": words, "feedback_round": round_id})
+            with patch.object(change_page, "send_message", side_effect=RuntimeError("owner offline")):
+                self.assertEqual(self.http("POST", images.PAGE_PATH, body)[0], 503)
+            images.delete(self.root, identity)
+        stale = images.render(self.status)
+        browser = Chrome(self.temporary)
+        self.addCleanup(browser.close)
+        url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
+
+        def run(expression: str) -> object:
+            result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                     "returnByValue": True}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            return cast(dict[str, object], result["result"]).get("value")
+
+        browser.navigate(url)
+        if retry:
+            draft = {"words": words, "token": token, "round": round_id,
+                     "retryAction": "feedback", "retryRound": round_id}
+            stored = json.dumps([[identity, draft]])
+            _ = run(f"sessionStorage.setItem('images.answer-drafts:'+location.pathname,JSON.stringify({stored}))")
+            browser.navigate(url)
+        script = r"""(async()=>{
+ const request=fetch, held=Promise.withResolvers();
+ window.fetch=async (...args)=>{
+  const response=await request(...args);
+  if(response.headers.get('X-Send-Hold')==='held'){
+   held.resolve(await response.clone().json());
+   if(BLOCK_REPLY) return new Promise(()=>{});
+  }
+  return response;
+ };
+ const button=document.querySelector('button[value="ACTION"]');
+ if(BLOCK_REPLY) button.form.elements.feedback.value='Keep the title.';
+ button.click();
+ const {hold}=await held.promise;
+ if(!BLOCK_REPLY) await new Promise(resolve=>requestAnimationFrame(resolve));
+ return hold;
+})()""".replace("BLOCK_REPLY", "false" if retry else "true").replace("ACTION", "retry" if retry else "approved")
+        hold = run(script)
+        self.assertIsInstance(hold, str)
+        with patch.object(images, "render", return_value=stale):
+            browser.loaded.clear()
+            _ = browser.command("Page.reload", {}, browser.session)
+            deadline = time.monotonic() + 15
+            while not browser.loaded:
+                _ = browser.read(deadline)
+            self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+            self.assertEqual(run(r"""(async()=>{
+ const stored=()=>JSON.parse(sessionStorage.getItem('images.answer-drafts:'+location.pathname) || '[]');
+ await Promise.race([new Promise(resolve=>{
+  const observer=new MutationObserver(check);
+  function check(){if(!stored().length){observer.disconnect();resolve();}}
+  observer.observe(document.body,{subtree:true,childList:true,attributes:true});check();
+ }),new Promise(resolve=>setTimeout(resolve,1500))]);
+ return {drafts:stored().length, visible:[...document.querySelectorAll('form[data-image-form]')]
+  .filter(form=>form.getClientRects().length).length};
+})()"""), {"drafts": 0, "visible": 0})
+        self.assertEqual(len(self.sent), 1)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_approval_recovers_when_reload_precedes_the_hold_reply(self) -> None:
+        self.check_image_hold_reload(retry=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_retry_recovers_and_clears_the_confirmed_draft(self) -> None:
+        self.check_image_hold_reload(retry=True)
 
     def test_a_saved_question_stays_off_the_page_before_and_after_startup_recovery(self) -> None:
         record = self.register()
