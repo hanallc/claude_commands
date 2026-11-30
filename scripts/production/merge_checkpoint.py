@@ -213,11 +213,17 @@ def checkpoint_sources(requests: tuple[MergeRequest, ...]) -> Generator[None]:
 
 
 def end_pushed_worktrees(production: ProductionDocument, tip: str, previous: str = "") -> None:
+    if _purge_pushed_worktrees(production, tip, previous) is purge.PurgeMode.REPORT:
+        _end_legacy_worktrees(production)
+
+
+def _purge_pushed_worktrees(production: ProductionDocument, tip: str, previous: str) -> purge.PurgeMode:
     branch = production.merge_branch.removeprefix("refs/heads/")
-    ended = purge.end_finished_worktrees(purge.CheckpointPublication(
-        production.checkout, purge.PublishedCheckpoint(branch, tip), _CHECKPOINT_SOURCES.get(), previous))
-    if ended.mode is purge.PurgeMode.REMOVE:
-        return
+    return purge.end_finished_worktrees(purge.CheckpointPublication(
+        production.checkout, purge.PublishedCheckpoint(branch, tip), _CHECKPOINT_SOURCES.get(), previous)).mode
+
+
+def _end_legacy_worktrees(production: ProductionDocument) -> None:
     for result in worktrees.end_landed(production.checkout, production.merge_branch):
         if isinstance(result, worktrees.Ended):
             checkpoint_gate.report("worktrees", "ended", f"{result.path}; branch {result.branch}")
@@ -1447,7 +1453,7 @@ def push_validate(production: ProductionDocument, fix_commit: str, may_undo: boo
             rollback.expected_tip = tip
             push = ["bash", str(Path(script).resolve().with_name("push_direct.sh"))]
             environment.update(PUSH_TARGET_BRANCH=production.merge_branch, CI_VALIDATED_BASE=base,
-                               CANCEL_PRIOR=str(cancel_prior).lower())
+                               CANCEL_PRIOR=str(cancel_prior).lower(), WORKTREE_PURGE_IN_CALLER="1")
             try:
                 publication = run_validation_push([*push, "--publish-only", tip], production.checkout, log, environment)
             except ValidationPushFailed as error:
@@ -1468,9 +1474,11 @@ def push_validate(production: ProductionDocument, fix_commit: str, may_undo: boo
                 error.formatter_tip = validation_formatter_tip(production, base, action)
                 raise
             tip = good(git(production.checkout, "rev-parse", "HEAD"), "push")
-    end_pushed_worktrees(production, published_tip or tip, rollback.previous)
+    mode = _purge_pushed_worktrees(production, published_tip or tip, rollback.previous)
     if follow:
         _ = run_validation_push(follow, production.checkout, log, environment)
+    if mode is purge.PurgeMode.REPORT:
+        _end_legacy_worktrees(production)
     checkpoint_gate.report("push", "ok", f"validated and pushed {tip}")
     return tip
 

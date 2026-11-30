@@ -1427,7 +1427,7 @@ def retirement_refusals(unit: RetiringUnit, *, settings: conf.ConfigRead, check_
 def retirement_members(unit: RetiringUnit, record: staff.StaffSnapshot) -> list[staff.StaffRow]:
     return [unit.staff_member, *record.find(kind="worker", parent=unit.staff_member.id)]
 
-def retirement_remove(unit: RetiringUnit, *, settings: conf.ConfigRead, remove_checkout: bool = True) -> list[str]:
+def retirement_remove(unit: RetiringUnit, *, settings: conf.ConfigRead) -> list[str]:
     if not unit.branch and not os.path.lexists(unit.worktree):
         return []
     try:
@@ -1437,8 +1437,7 @@ def retirement_remove(unit: RetiringUnit, *, settings: conf.ConfigRead, remove_c
     failed: list[str] = []
     try:
         layout = worktrees.worktree_output(unit.worktree)
-        if remove_checkout:
-            worktrees.remove_git_checkout(unit.worktree, unit.production.checkout, force=True, retain_record=True)
+        worktrees.remove_git_checkout(unit.worktree, unit.production.checkout, force=True, retain_record=True)
         if isinstance(layout, worktree_records.RecordedWorktreeOutput) or worktrees.enforce_build_folders():
             worktrees.retire(unit.name)
     except (OSError, ValueError, worktree_records.Refused) as error:
@@ -1807,19 +1806,20 @@ def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, 
             return 1
     ended = purge.end_finished_worktrees(purge.Retirement(
         unit.production.checkout, purge.UnitRetirement(row.id), unit.worktree))
-    purge_result = ended.results.get(unit.worktree)
-    if ended.mode is purge.PurgeMode.REMOVE and not purge.removed_checkout(purge_result, unit.worktree):
+    if ended.mode is purge.PurgeMode.REMOVE:
+        purge_result = ended.results.get(unit.worktree)
+        if purge.removed_checkout(purge_result, unit.worktree):
+            return 0
         count = purge_result.outside_main if purge_result is not None and purge_result.outside_main is not None else "unknown"
         print(f"refused: worktree purge is pending for {unit.worktree} "
               + f"(branch {unit.branch or 'unknown'}, {count} commits not on origin/main)")
         return 1
-    if (ended.mode is purge.PurgeMode.REPORT and not isinstance(row.worktree, staff.WorktreeUnfilled)
-            and not require_cleanup and unit_machine_is_local(row.worktree.machine) and unit.branch):
+    if (not isinstance(row.worktree, staff.WorktreeUnfilled) and not require_cleanup
+            and unit_machine_is_local(row.worktree.machine) and unit.branch):
         retained = staff.set_worktree(row.id, staff.RemovedWorktree(row.worktree.machine, unit.worktree,
                                                                   staff.ParkedBranch(unit.branch)), expected=row.worktree)
         unit = replace(unit, staff_member=retained)
-    failed = (retirement_remove(unit, settings=settings) if ended.mode is purge.PurgeMode.REPORT
-              else retirement_remove(unit, settings=settings, remove_checkout=False))
+    failed = retirement_remove(unit, settings=settings)
     if failed:
         if (isinstance(row.worktree, staff.PresentWorktree) and unit.worktree.is_dir()
                 and isinstance(unit.staff_member.worktree, staff.RemovedWorktree)):
@@ -1853,20 +1853,17 @@ def retirement_retire(unit: RetiringUnit, *, settings: conf.ConfigRead,
     pane = retirement_pane(row, record)
     if isinstance(row.worktree, staff.RemovedWorktree) and not unit.worktree.exists():
         if unit.branch:
-            refused = retirement_refusals(unit, settings=settings, check_absent_branch=True)
-            if refused:
-                print("\n".join(f"refused: {reason}" for reason in refused))
-                return 1
             ended = purge.end_finished_worktrees(purge.Retirement(
                 unit.production.checkout, purge.UnitRetirement(row.id), unit.worktree))
-            failed: list[str] = []
             if ended.mode is purge.PurgeMode.REPORT:
+                refused = retirement_refusals(unit, settings=settings, check_absent_branch=True)
+                if refused:
+                    print("\n".join(f"refused: {reason}" for reason in refused))
+                    return 1
                 failed = retirement_remove(unit, settings=settings)
-            elif purge.removed_checkout(ended.results.get(unit.worktree), unit.worktree):
-                failed = retirement_remove(unit, settings=settings, remove_checkout=False)
-            if failed:
-                print("\n".join(f"anomaly: {reason}" for reason in failed))
-                return 1
+                if failed:
+                    print("\n".join(f"anomaly: {reason}" for reason in failed))
+                    return 1
         try:
             copies.remove_trees(str(row.id))
         except admission_records.CopyError as error:

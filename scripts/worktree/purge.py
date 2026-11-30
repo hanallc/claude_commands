@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
@@ -24,7 +25,7 @@ from scripts.lib import build_folder_lock, build_folders, conf, git_files, main_
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, create_text_atomic, sync_folder, write_text_atomic
 from scripts.lib.process_failure import failure_detail
 from scripts.message import send_budget, session_records, session_send
-from scripts.production import production_doc, staff, staff_sources
+from scripts.production import production_doc, staff, staff_sources, unit_config
 from scripts.worktree import worktrees
 from scripts.worktree.worktree_records import MakeStage, RecordedWorktreeOutput, WorktreeRecord, read_record, state_folder
 
@@ -45,7 +46,6 @@ class UnitRetirement:
 
     unit: str
     session: str = ""
-    stopped: frozenset[staff.StaffId] = field(default_factory=frozenset[staff.StaffId], kw_only=True, repr=False)
 
 
 class PurgeMode(Enum):
@@ -340,23 +340,23 @@ def _unit_owner(record: WorktreeRecord, membership: staff.StaffSnapshot,
     return legacy[0] if len(legacy) == 1 else None
 
 
-def _prove_stopped(reason: UnitRetirement, membership: staff.StaffSnapshot, unit: staff.StaffRow) -> UnitRetirement:
+def _prove_stopped(membership: staff.StaffSnapshot, unit: staff.StaffRow) -> frozenset[staff.StaffId]:
     members = (unit, *membership.find(parent=unit.id))
     for member in members:
         state = session_records.session_liveness(member.current_session)
         if not isinstance(state, session_records.SessionNotLive):
             raise _InUse(f"cannot prove that {member.name} stopped")
         staff_sources.require_worker_stopped(membership, member.id)
-    return replace(reason, stopped=frozenset(member.id for member in members))
+    return frozenset(member.id for member in members)
 
 
 def _staff_findings(record: WorktreeRecord, layout: RecordedWorktreeOutput, reason: EndReason,
-                    paths: tuple[Path, ...], findings: _Findings) -> None:
+                    paths: tuple[Path, ...], findings: _Findings) -> staff.StaffRow | None:
     try:
         membership = staff.authority_snapshot()
     except (OSError, ValueError, staff.StaffRefused) as error:
         findings.busy.append(f"cannot check staff ownership: {error}")
-        return
+        return None
     owner = _unit_owner(record, membership, reason.unit if isinstance(reason, PublishedCheckpoint) else "")
     if (owner is None or owner.name != layout.unit or
             reason.unit and reason.unit not in (owner.id, owner.name)):
@@ -374,36 +374,51 @@ def _staff_findings(record: WorktreeRecord, layout: RecordedWorktreeOutput, reas
     stopped: frozenset[staff.StaffId] = frozenset()
     if isinstance(reason, UnitRetirement) and owner is not None:
         try:
-            stopped = _prove_stopped(reason, membership, owner).stopped
+            stopped = _prove_stopped(membership, owner)
         except (_InUse, OSError, ValueError, staff.StaffRefused) as error:
             findings.busy.append(str(error))
     for row in holders:
         if row.id not in stopped and isinstance(location := row.worktree, staff.PresentWorktree):
             findings.busy.append(f"staff row {row.name} holds {location.path}")
+    return owner
 
 
 def _git_locks(checkout: git_files.Checkout, findings: _Findings) -> None:
-    entry = checkout.git_dir
-    if _present(entry / "locked"):
-        findings.busy.append("git worktree locked")
-    for folder in dict.fromkeys((entry, checkout.common_dir)):
-        for lock in sorted(folder.glob("*.lock")):
-            # These application locks stay on disk after publication.
-            if folder == checkout.common_dir and (
-                    lock.name in ("main-push.lock", "production-live-paths.lock", "build-copy-config.lock")
-                    or lock.name.startswith("showrunner-merge-")):
-                continue
-            findings.busy.append(f"Git lock held: {lock}")
+    for lock in sorted(checkout.common_dir.glob("*.lock")):
+        # These application locks stay on disk after publication.
+        if (lock.name in ("main-push.lock", "production-live-paths.lock", "build-copy-config.lock")
+                or lock.name.startswith("showrunner-merge-")):
+            continue
+        findings.busy.append(f"Git lock held: {lock}")
     for lock in sorted((checkout.common_dir / "refs").rglob("*.lock")):
         findings.busy.append(f"Git lock held: {lock}")
 
 
-def _git_changes(checkout: git_files.Checkout, repo: Path, branch: str, findings: _Findings) -> None:
+def _saved_unit_config(path: Path, reason: EndReason, owner: staff.StaffRow | None) -> bool:
+    if (not isinstance(reason, UnitRetirement) or owner is None
+            or not isinstance(owner.worktree, staff.PresentWorktree) or owner.worktree.path != path):
+        return False
+    parked = unit_config.parked_path(owner.id)
+    try:
+        for file in (path / ".unit.toml", parked):
+            _canonical(file)
+            if not stat.S_ISREG(file.lstat().st_mode):
+                return False
+        if not _git(path, "check-ignore", "--", ".unit.toml", accepted=(0, 1)).strip():
+            return False
+        live, saved = unit_config.read(path, cleanup=False), unit_config.read_parked(owner.id, cleanup=False)
+    except (OSError, ValueError):
+        return False
+    return (isinstance(live, unit_config.UnitConfig) and isinstance(saved, unit_config.UnitConfig)
+            and isinstance(saved.retired, unit_config.RetiredSession)
+            and replace(live, retired=saved.retired, formatting=saved.formatting) == saved
+            and (isinstance(live.retired, unit_config.NoRetiredSession) or live.retired == saved.retired)
+            and (isinstance(live.formatting, unit_config.DefaultTaploConfig) or live.formatting == saved.formatting))
+
+
+def _git_changes(checkout: git_files.Checkout, repo: Path, branch: str, findings: _Findings, *,
+                 reason: EndReason, owner: staff.StaffRow | None) -> None:
     path, entry = checkout.toplevel, checkout.git_dir
-    for state in ("rebase-apply", "rebase-merge", "MERGE_HEAD", "CHERRY_PICK_HEAD",
-                  "REVERT_HEAD", "sequencer", "BISECT_START"):
-        if _present(entry / state):
-            findings.review.append(f"unfinished Git operation: {state}")
     if _git(repo, "for-each-ref", "--format=%(refname)", "refs/stash").strip():
         stash = _git(repo, "reflog", "show", "--format=%gs", "refs/stash").splitlines()
         if not stash or any(not line.startswith(("On ", "WIP on ")) for line in stash):
@@ -426,7 +441,9 @@ def _git_changes(checkout: git_files.Checkout, repo: Path, branch: str, findings
             findings.review.append(f"unstaged: {name}")
     # Without exclude rules Git lists ignored files as well.
     others = _git(path, "ls-files", "--others", "-z")
-    findings.review.extend(f"untracked: {name}" for name in others.split("\0") if name and name != "target")
+    for name in others.split("\0"):
+        if name and name != "target" and (name != ".unit.toml" or not _saved_unit_config(path, reason, owner)):
+            findings.review.append(f"untracked: {name}")
     tracked = _git(path, "ls-files", "-v", "-z")
     findings.review.extend(f"unverified index entry: {item[2:]}" for item in tracked.split("\0")
                            if item and (item[0] == "S" or item[0].islower()))
@@ -438,66 +455,93 @@ def _git_changes(checkout: git_files.Checkout, repo: Path, branch: str, findings
                 findings.review.append(f"submodule has unverified entries: {name}")
 
 
-def _worktree_commits(repo: Path, checkout: git_files.Checkout | None) -> tuple[str, ...]:
-    if checkout is None:
-        return ()
-    if _git(repo, "config", "--get", "extensions.refStorage", accepted=(0, 1)).strip() not in ("", "files"):
-        raise _Unsafe("cannot verify all commits in the worktree refs and reflogs")
-    directory = checkout.git_dir
-
-    def files(folder: Path) -> list[Path]:
-        _canonical(folder)
-        found: list[Path] = []
-        if _present(folder):
-            for path in sorted(folder.iterdir()):
-                _canonical(path)
-                if path.is_dir():
-                    found.extend(files(path))
-                elif path.is_file():
-                    found.append(path)
-                else:
-                    raise _Unsafe(f"{path}: expected a worktree ref or reflog")
-        return found
-
+def _read_head_reflog(path: Path, before: os.stat_result) -> frozenset[str]:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     commits: set[str] = set()
-    for path in files(directory / "refs/worktree"):
-        ref = path.relative_to(directory).as_posix()
-        oid = _git(repo, f"--git-dir={directory}", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").strip()
-        if not _oid(oid):
-            raise _Unsafe(f"{path}: expected a worktree commit")
-        commits.add(oid)
-    for log in (directory / "logs/HEAD", *files(directory / "logs/refs/worktree")):
-        _canonical(log)
-        with suppress(FileNotFoundError):
-            for line in log.read_bytes().splitlines():
-                fields = line.split(b" ", 2)
-                if len(fields) != 3:
-                    raise _Unsafe(f"{log}: invalid worktree reflog")
-                for field in fields[:2]:
-                    value = field.decode("ascii")
-                    if not _oid(value):
-                        raise _Unsafe(f"{log}: invalid commit in the worktree reflog")
-                    if value.strip("0"):
-                        commits.add(value)
-    return tuple(sorted(commits))
+    with os.fdopen(descriptor, "rb") as source:
+        if not os.path.samestat(before, os.fstat(source.fileno())):
+            raise _Unsafe(f"{path}: the HEAD reflog changed")
+        for line in source:
+            fields = line.split(b" ", 2)
+            if len(fields) != 3 or not line.endswith(b"\n"):
+                raise _Unsafe(f"{path}: invalid HEAD reflog entry")
+            for value in fields[:2]:
+                oid = value.decode("ascii")
+                if not _oid(oid):
+                    raise _Unsafe(f"{path}: invalid commit ID")
+                if oid.strip("0"):
+                    commits.add(oid)
+    return frozenset(commits)
+
+
+def _registration_commits(repo: Path, checkout: git_files.Checkout | None,
+                          findings: _Findings) -> tuple[str, frozenset[str]]:
+    if checkout is None:
+        return "", frozenset()
+    if _git(repo, "config", "--get", "extensions.refStorage", accepted=(0, 1)).strip() not in ("", "files"):
+        raise _Unsafe("unsupported worktree ref storage")
+    directory = checkout.git_dir
+    orig_head = ""
+    # Unrecognized files keep an otherwise landed pair.
+    for path in sorted(directory.iterdir()):
+        name = path.name
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode) and (name == "logs" or name == "refs" and not any(path.iterdir())):
+            continue
+        if stat.S_ISREG(mode) and name in ("HEAD", "commondir", "gitdir", "index", "COMMIT_EDITMSG", "FETCH_HEAD"):
+            continue
+        if stat.S_ISREG(mode) and name == "ORIG_HEAD":
+            orig_head = cleanup.read_git_pointer(path)
+            if not _oid(orig_head):
+                raise _Unsafe(f"{path}: invalid commit ID")
+            continue
+        if name == "locked":
+            findings.busy.append("git worktree locked")
+        elif name.endswith(".lock"):
+            findings.busy.append(f"Git lock held: {path}")
+        elif name in ("rebase-apply", "rebase-merge", "MERGE_HEAD", "CHERRY_PICK_HEAD",
+                      "REVERT_HEAD", "sequencer", "BISECT_START"):
+            findings.review.append(f"unfinished Git operation: {name}")
+        else:
+            findings.review.append(f"{path}: unexpected worktree registration entry")
+    reflog: frozenset[str] = frozenset()
+    with suppress(FileNotFoundError):
+        logs = directory / "logs"
+        if not stat.S_ISDIR(logs.lstat().st_mode):
+            return orig_head, reflog
+        for log in sorted(logs.iterdir()):
+            before = log.lstat()
+            if log.name != "HEAD" or not stat.S_ISREG(before.st_mode):
+                findings.review.append(f"{log}: unexpected worktree reflog entry")
+                continue
+            reflog = _read_head_reflog(log, before)
+    return orig_head, reflog
 
 
 def _git_landing(repo: Path, branch: str, base: str, reason: EndReason, findings: _Findings,
-                 status: list[_CommitStatus], worktree_commits: tuple[str, ...]) -> str:
+                 status: list[_CommitStatus], worktree_commits: tuple[str, frozenset[str]]) -> str:
     head = _git(repo, "rev-parse", "--verify", "--end-of-options", f"refs/heads/{branch}^{{commit}}").strip()
     if not _oid(head) or _git(repo, "rev-parse", "--is-shallow-repository").strip() != "false":
         raise _Unsafe("cannot verify complete Git history")
     tips = _origin_tips(repo, reason)
     main = tips["refs/heads/main"]
-    revisions = "\n".join(worktree_commits)
+    orig_head, reflog = worktree_commits
+    if orig_head and _git(repo, "cat-file", "-t", orig_head).strip() != "commit":
+        raise _Unsafe(f"ORIG_HEAD does not name a commit: {orig_head}")
+    revisions = "\n".join(sorted(reflog | {orig_head} if orig_head else reflog))
     commits = _git(repo, "rev-list", head, f"^{main}", "--stdin", input_text=revisions).splitlines()
     status.append(_CommitStatus(outside_main=len(commits)))
     findings.review.extend(f"commit not on origin/main: {commit}" for commit in commits)
+    if orig_head in commits:
+        findings.review.append(f"ORIG_HEAD: {orig_head} is absent from origin/main")
     if isinstance(reason, PublishedCheckpoint):
         if not _oid(reason.tip) or not _oid(base):
             raise _Unsafe("the checkpoint or recorded base is not a commit ID")
         if not _git(repo, "rev-list", "-n", "1", head, "--not", base).strip():
             findings.review.append("the worktree has no commit of its own")
+        if reason.source and (not _oid(reason.source)
+                              or _git(repo, "rev-list", "-n", "1", reason.source, "--not", head).strip()):
+            findings.review.append("the branch no longer contains the recorded source commit")
         if not commits:
             return head
         destination = tips.get(f"refs/heads/{reason.destination}")
@@ -509,19 +553,18 @@ def _git_landing(repo: Path, branch: str, base: str, reason: EndReason, findings
         if _git(repo, "rev-list", "-n", "1", reason.tip, "--not", destination).strip():
             findings.review.append("the checkpoint commit is absent from its origin branch")
         elif reason.destination != "main" and not _git(
-                repo, "rev-list", "-n", "1", head, f"^{destination}", "--stdin", input_text=revisions).strip():
+                repo, "rev-list", "-n", "1", head, f"^{main}", f"^{destination}", "--stdin",
+                input_text=revisions).strip():
             status[-1] = replace(status[-1], on_destination=True)
         if reason.source:
             if not _oid(reason.source) or _git(repo, "rev-list", "-n", "1", reason.source,
                                                "--not", reason.tip).strip():
                 findings.review.append("the checkpoint does not contain the recorded source commit")
-            if _git(repo, "rev-list", "-n", "1", reason.source, "--not", head).strip():
-                findings.review.append("the branch no longer contains the recorded source commit")
             if reason.destination != "main" and _git(
-                    repo, "rev-list", "-n", "1", head, "--not", destination).strip():
+                    repo, "rev-list", "-n", "1", head, "--not", main, destination).strip():
                 findings.review.append("worktree commits are absent from the destination branch")
         elif reason.destination != "main" and _git(
-                repo, "rev-list", "-n", "1", head, "--not", reason.tip).strip():
+                repo, "rev-list", "-n", "1", head, "--not", main, reason.tip).strip():
             findings.review.append("the published checkpoint does not contain the worktree on the destination branch")
     return head
 
@@ -630,13 +673,14 @@ def _sidecar_stamp(info: os.stat_result) -> build_folders.SidecarIdentity:
     return info.st_dev, info.st_ino, info.st_ctime_ns
 
 
-def _remove_claim(path: Path, root: Path, held: int, expected: build_folders.SidecarIdentity) -> bool:
+def _remove_claim(path: Path, root: Path, held: int, expected: build_folders.SidecarIdentity, *,
+                  staged: Callable[[Path, Path], None] | None = None) -> bool:
     with build_folder_lock.open_folder_parent(_claim_path(path, root), root, create=False) as parent:
         _check_claim(path, root, held, parent)
         before = os.fstat(held)
         if _sidecar_stamp(before) != expected or _present(path):
             return False
-        removal_guard.remove_checked_entry(parent, _claim_file(path, root), before)
+        removal_guard.remove_checked_entry(parent, _claim_file(path, root), before, staged=staged)
         os.fsync(parent)
         return True
 
@@ -648,10 +692,7 @@ def remove_orphan_claim_locks(root: Path) -> tuple[Path, ...]:
     _canonical(claims)
     _managed_mac_paths(Path.home().resolve(), (root, claims))
     _clear_mounts((claims,), removal_guard.platform_mount_points())
-    pending_claims: set[Path] = set()
-    for file in _pending_file(root).parent.glob("*.json"):
-        if (pending := _read_pending(file)) is not None and not pending.done:
-            pending_claims.update(pending.sidecars.keys())
+    pending_folder = _pending_file(root).parent
     removed: list[Path] = []
     for folder, _children, names in os.walk(claims, followlinks=False):
         for name in sorted(names):
@@ -661,11 +702,15 @@ def remove_orphan_claim_locks(root: Path) -> tuple[Path, ...]:
             path = root / file.relative_to(claims).with_name(name.removesuffix(".lock"))
             with suppress(OSError, ValueError):
                 expected = _sidecar_stamp(file.lstat())
-                if file in pending_claims or _present(path):
+                if _present(path):
                     continue
                 _canonical(path)
                 with build_folders.build_folder_claim_lock(path, root, exclusive=True, create=False) as held:
-                    if held is not None and _remove_claim(path, root, held, expected=expected):
+                    if held is None or any(
+                            pending is not None and not pending.done and file in pending.sidecars
+                            for pending in map(_read_pending, pending_folder.glob("*.json"))):
+                        continue
+                    if _remove_claim(path, root, held, expected=expected):
                         removed.append(file)
     return tuple(removed)
 
@@ -700,7 +745,8 @@ def _check_sidecars(names: tuple[Path, ...], observed: dict[Path, build_folders.
 
 def _finish(record: WorktreeRecord, pending_path: Path, pending: _Pending, checkout: Path,
             output: Path, root: Path, claim: int | None,
-            leases: list[build_folders.FolderRemovalLease]) -> PurgedWorktree:
+            leases: list[build_folders.FolderRemovalLease],
+            staged: Callable[[Path, Path], None]) -> PurgedWorktree:
     paths = checkout, output, pending.registration
     if any(_present(path) for path in paths):
         raise _Unsafe("a checked path is still present")
@@ -726,10 +772,10 @@ def _finish(record: WorktreeRecord, pending_path: Path, pending: _Pending, check
                 continue
             if _sidecar_stamp(before) != expected:
                 raise _Unsafe(f"{path}: the lease sidecar changed")
-            removal_guard.remove_checked_entry(lease.directory, path, before)
+            removal_guard.remove_checked_entry(lease.directory, path, before, staged=staged)
             os.fsync(lease.directory)
     if claim is not None:
-        if not _remove_claim(output, root, claim, pending.sidecars[claim_file]):
+        if not _remove_claim(output, root, claim, pending.sidecars[claim_file], staged=staged):
             raise _Unsafe("the output claim lock changed")
     saved_path = worktrees.record_file(checkout)
     saved = worktrees.checkout_record(checkout)
@@ -759,7 +805,8 @@ def _journal_removal(path: Path, pending: _Pending, original: Path, staged: Path
     sync_folder(journal.parent)
 
 
-def _recorded_removals(journal: Path, paths: tuple[Path, ...]) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+def _recorded_removals(journal: Path, paths: tuple[Path, ...],
+                       sidecars: dict[Path, build_folders.SidecarIdentity]) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
     completed: dict[Path, None] = {}
     staged: dict[Path, Path] = {}
     try:
@@ -776,7 +823,7 @@ def _recorded_removals(journal: Path, paths: tuple[Path, ...]) -> tuple[tuple[Pa
         match cast(list[object], decoded):
             case [str(name), location]:
                 path = Path(name)
-                if ".." in path.parts or not any(path.is_relative_to(root) for root in paths):
+                if ".." in path.parts or (path not in sidecars and not any(path.is_relative_to(root) for root in paths)):
                     raise _Unsafe(f"{journal}: a removal is outside the saved trees")
                 if location is None and path in staged:
                     completed[path] = None
@@ -803,7 +850,7 @@ def _pending_result(paths: tuple[Path, ...], reasons: tuple[str, ...], pending_p
                     removed: tuple[Path, ...] = ()) -> WorktreePurgePending:
     kept = tuple(path for path in paths if _present(path))
     try:
-        recorded, captured = _recorded_removals(_progress_file(pending_path, pending), paths)
+        recorded, captured = _recorded_removals(_progress_file(pending_path, pending), paths, pending.sidecars)
     except (OSError, ValueError) as error:
         return WorktreePurgePending(kept, (*reasons, str(error)), removed)
     return WorktreePurgePending((*kept, *captured), (*reasons, *(f"kept at {path}" for path in captured)),
@@ -869,7 +916,7 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
     key = _record_key(record)
     pending_path = _pending_file(checkout)
     _canonical(pending_path.parent)
-    pending = _read_pending(pending_path)
+    saved_pending = pending = _read_pending(pending_path)
     saved = worktrees.checkout_record(checkout)
     if pending is not None and pending.record != key:
         if not pending.done or saved != record:
@@ -887,7 +934,9 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
         return PurgedWorktree(*paths)
 
     initial = {path: removal_guard.identity(path.lstat()) for path in (checkout, output) if _present(path)}
-    assigned = worktrees.assigned_output_identity(checkout, output) if output in initial and pending is None else None
+    assigned = worktrees.assigned_output_identity(checkout, output) if pending is None else None
+    if pending is None and assigned is None:
+        findings.review.append(f"{output}: cannot prove the saved output token")
     registration = _registration(checkout, repository, record.branch, bounds, pending)
     if saved != record and (saved is not None or pending is None):
         raise _Unsafe("the saved worktree record changed or is missing")
@@ -902,7 +951,7 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
         if not target.is_symlink() or target.readlink() != output:
             findings.review.append(f"{target}: the link does not match the assigned output")
     paths = checkout, output, entry
-    if pending is not None and _recorded_removals(_progress_file(pending_path, pending), paths)[1]:
+    if pending is not None and _recorded_removals(_progress_file(pending_path, pending), paths, pending.sidecars)[1]:
         return _pending_result(paths, ("a captured entry needs review",), pending_path, pending)
     if registration is not None:
         initial[entry] = removal_guard.identity(registration.git_dir_status)
@@ -938,8 +987,7 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
         leases.extend(_lease(stack, path, fds, findings) for path in (checkout, output))
     else:
         claim = None
-        for path in (checkout, output):
-            _probe_lease(path, findings)
+        _probe_lease(checkout, findings)
     transient = _transient_sidecars(leases)
     names = tuple(path for path in (*_sidecar_names(checkout), *_sidecar_names(output), claim_file)
                   if path not in transient)
@@ -957,7 +1005,7 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
             fds.extend(cargo_locks)
     if not staff.is_owner():
         findings.busy.append(f"the local purge cannot hold the staff lock on {staff.OWNER_MACHINE}")
-    _staff_findings(record, layout, reason, paths, findings)
+    owner = _staff_findings(record, layout, reason, paths, findings)
     if registration is not None:
         _git_locks(registration, findings)
     try:
@@ -990,8 +1038,8 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
         trees[path] = tree
         if proof.identity != initial.get(path):
             findings.review.append(f"{path}: the directory changed during the check")
-        if path == output and pending is None and (
-                assigned is None or (assigned.folder.device, assigned.folder.inode) != proof.identity
+        if path == output and assigned is not None and (
+                (assigned.folder.device, assigned.folder.inode) != proof.identity
                 or not assigned.matches(output, parent=target.checked.parent)):
             findings.review.append(f"{output}: cannot prove the saved output token")
         if pending is not None and proof != previous:
@@ -1014,17 +1062,21 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
 
     if registration is not None:
         try:
-            _git_changes(registration, repo, record.branch, findings)
+            _git_changes(registration, repo, record.branch, findings, reason=reason, owner=owner)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             findings.review.append(str(error))
     head = ""
-    commits: tuple[str, ...] = ()
+    commits: tuple[str, frozenset[str]] = "", frozenset()
     try:
-        commits = _worktree_commits(repo, registration)
+        commits = _registration_commits(repo, registration, findings)
         head = _git_landing(repo, record.branch, record.base, reason, findings, status, commits)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         findings.review.append(str(error))
-    if result := findings.result(tuple(path for path in paths if _present(path))):
+    if findings.review or findings.busy:
+        if mode is PurgeMode.REPORT:
+            _probe_lease(output, findings)
+        result = findings.result(tuple(path for path in paths if _present(path)))
+        assert result is not None
         if pending is not None:
             return _pending_result(paths, result.reasons, pending_path, pending)
         return result
@@ -1060,12 +1112,12 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
                 fds.append(staff_fd)
         elif isinstance(lock_status := staff.worktree_write_lock_status(), staff.StaffWorktreeWriteLockHeld):
             final.busy.append(f"staff lock held: {lock_status.lock}")
-        _staff_findings(record, layout, reason, paths, final)
+        current_owner = _staff_findings(record, layout, reason, paths, final)
         if current is not None:
             _git_locks(current, final)
-            _git_changes(current, repo, record.branch, final)
-        if _worktree_commits(repo, current) != commits:
-            final.review.append("the worktree refs or reflogs changed before removal")
+            _git_changes(current, repo, record.branch, final, reason=reason, owner=current_owner)
+        if _registration_commits(repo, current, final) != commits:
+            final.review.append("the Git registration commits changed before removal")
         if _git(repo, "rev-parse", "--verify", f"refs/heads/{record.branch}").strip() != head:
             final.review.append("the branch tip changed before removal")
         for lease in leases:
@@ -1092,7 +1144,9 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
         if final.busy:
             raise _InUse("\n".join(final.busy))
         try:
-            # A writer can open a file after this check, as in manual removal.
+            # A writer can open a file after this check or rename a directory through an ancestor.
+            # Full protection needs exclusive access to the ancestors.
+            # The final Git and worker scans hold the staff lock and can delay other staff writes.
             cleanup.require_no_process_use(checkout, fds, other_folders=(output, entry))
         except removal_guard.ChangedEntry as error:
             raise _InUse(str(error)) from error
@@ -1122,12 +1176,18 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
 
     try:
         if mode is PurgeMode.REPORT:
+            stack.enter_context(worktrees.move_lock(create=False))
+            if _read_pending(pending_path) != saved_pending:
+                raise _Unsafe("the pending purge changed during the report")
             cleanup.check_protected_masks()
             if targets:
                 first, *additional = targets
                 removal_guard.check_cleanup(first.checked, first.approval, *additional)
             before_delete()
             cleanup.check_protected_masks()
+            _probe_lease(output, findings)
+            if findings.busy:
+                raise _InUse("\n".join(findings.busy))
             return WorktreeWouldPurge(*paths)
         if targets:
             progress = removal_guard.RemovalProgress(record_removal, record_removal)
@@ -1138,7 +1198,7 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
             arm()
         if pending is None:
             raise _Unsafe("the pending record was not saved")
-        return _finish(record, pending_path, pending, checkout, output, root, claim, leases)
+        return _finish(record, pending_path, pending, checkout, output, root, claim, leases, record_removal)
     except (_InUse, OSError, ValueError, RuntimeError, KeyboardInterrupt, removal_guard.Refused,
             production_doc.ProductionPathsError, subprocess.SubprocessError) as error:
         if armed and pending is not None:
@@ -1158,7 +1218,9 @@ def purge_finished_worktree(record: WorktreeRecord, reason: EndReason, mode: Pur
     status: list[_CommitStatus] = []
     result: PurgeResult
     try:
-        with worktrees.move_lock(create=mode is PurgeMode.REMOVE), ExitStack() as stack:
+        with ExitStack() as stack:
+            if mode is PurgeMode.REMOVE:
+                stack.enter_context(worktrees.move_lock())
             result = _purge(record, reason, checkout, layout, stack, mode, status)
     except worktrees.WorktreeMoveLockHeld as error:
         result = WorktreeInUse(paths, (str(error),))
@@ -1184,6 +1246,8 @@ class CheckpointSource:
 
 @dataclass(frozen=True)
 class CheckpointPublication:
+    """Retry pending ends on main. Discover new ends only with source proof."""
+
     repo: Path
     reason: PublishedCheckpoint
     sources: tuple[CheckpointSource, ...] = ()
@@ -1428,7 +1492,8 @@ def _end_one(path: Path, candidate: _PendingEnd, event: EndEvent, mode: PurgeMod
             _write_end(path, pending, create=defer)
         effective_mode = PurgeMode.REPORT if defer else mode
         retry = not isinstance(event, Retirement) and isinstance(reason, UnitRetirement)
-        owner = _retry_retirement(record, reason) if retry and isinstance(reason, UnitRetirement) else None
+        owner = (_retry_retirement(record, reason)
+                 if isinstance(reason, UnitRetirement) and (retry or effective_mode is PurgeMode.REMOVE) else None)
         if retry and owner is None:
             result = WorktreeInUse((checkout,), ("the unit retirement is no longer confirmed",))
         else:
@@ -1467,6 +1532,9 @@ def end_finished_worktrees(event: EndEvent) -> EndResults:
         repo = None if isinstance(event, Nightly) else worktrees.main_checkout(event.repo)
         candidates = (_pending_ends(repo) if isinstance(event, Nightly) or
                       isinstance(event, CheckpointPublication) and event.reason.destination == "main" else {})
+        if isinstance(event, Retirement) and mode is PurgeMode.REMOVE:
+            candidates = {path: pending for path, pending in _pending_ends(repo).items()
+                          if isinstance(pending.reason, UnitRetirement) and pending.reason.unit == event.reason.unit}
         if not isinstance(event, Nightly):
             assert repo is not None
             candidates.update(_new_ends(repo, event))

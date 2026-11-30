@@ -526,13 +526,17 @@ def _save_target_and_link(target: Path, output: Path) -> None:
 
 def _mkdir_output(output: Path, parent: int, *, record_assignment: bool) -> OutputIdentity | None:
     try:
-        if record_assignment:
+        if not record_assignment:
+            os.mkdir(output.name, dir_fd=parent)
+            return None
+        try:
+            info = os.stat(output.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
             return _allocate_output(output, parent)
-        os.mkdir(output.name, dir_fd=parent)
     except FileExistsError:
-        mode = os.stat(output.name, dir_fd=parent, follow_symlinks=False).st_mode
-        if not stat.S_ISDIR(mode):
-            raise ValueError(f"{output}: expected a real output folder") from None
+        info = os.stat(output.name, dir_fd=parent, follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"{output}: expected a real output folder")
     return None
 
 
@@ -546,27 +550,22 @@ def _allocate_output(output: Path, parent: int) -> OutputIdentity:
         stage = os.open(name, flags, dir_fd=parent)
         try:
             os.mkdir(output.name, dir_fd=stage)
-            published = False
+            directory = os.open(output.name, flags, dir_fd=stage)
             try:
-                directory = os.open(output.name, flags, dir_fd=stage)
-                try:
-                    assigned = _write_output_token(directory)
-                    rename_exclusive(stage, output.name, parent, output.name)
-                    published = True
-                    os.fsync(parent)
-                    return assigned
-                finally:
-                    if not published:
-                        with suppress(FileNotFoundError):
-                            os.unlink(_OUTPUT_TOKEN, dir_fd=directory)
-                    os.close(directory)
+                assigned = _write_output_token(directory)
             finally:
-                if not published:
-                    os.rmdir(output.name, dir_fd=stage)
+                os.close(directory)
+            # A sync failure can occur after the rename makes the output visible.
+            rename_exclusive(stage, output.name, parent, output.name)
         finally:
             os.close(stage)
-    finally:
         os.rmdir(name, dir_fd=parent)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            _ = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            report_retained_folder(output.with_name(name), f"output allocation for {output} did not finish")
+        raise
+    return assigned
 
 
 def ensure_output_folder(output: Path) -> None:

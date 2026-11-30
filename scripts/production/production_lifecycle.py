@@ -1184,7 +1184,9 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
             continue
         _ = staff.set_worktree(unit.member.id, staff.RemovedWorktree(local_machine(), unit.worktree, staff.ParkedBranch(unit.branch)),
                                expected=unit.member.worktree)
-        if ended.mode is purge.PurgeMode.REPORT and unit.worktree.exists():
+        if ended.mode is purge.PurgeMode.REMOVE:
+            continue
+        if unit.worktree.exists():
             retire_reservations(unit.worktree)
             _ = checked(production.checkout, "retire", "worktree", "remove", str(unit.worktree))
             release_worktree_pair(unit.worktree)
