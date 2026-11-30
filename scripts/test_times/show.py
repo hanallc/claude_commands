@@ -316,7 +316,8 @@ def top_histories(connection: sqlite3.Connection, repo: Path, modules: set[tuple
     return histories, code_times
 
 
-def showrunner_checkout(name: str) -> Path:
+def showrunner_checkouts(name: str, indexed: list[str]) -> list[str]:
+    from scripts.agents import remote
     from scripts.production import session_staff, staff
     from scripts.production.production_doc import Refusal
 
@@ -326,12 +327,21 @@ def showrunner_checkout(name: str) -> Path:
         raise ValueError(f"no staff record for showrunner {name!r}") from error
     if isinstance(found, session_staff.NoSuchMember):
         raise ValueError(f"showrunner {name!r} is missing from the staff record")
-    if isinstance(found.row.doc, staff.DocUnfilled):
+    document = found.row.doc
+    if isinstance(document, staff.DocUnfilled):
         raise ValueError(f"showrunner {name!r} has no production document in the staff record")
+    if document.machine != remote.local_machine():
+        # The index records the checkout roots. Use the deepest root that contains the document.
+        folders = {value: Path(value) for value in indexed}
+        checkout = max((folder for folder in folders.values()
+                        if folder.is_absolute() and document.path.parent.is_relative_to(folder)),
+                       key=lambda folder: len(folder.parts), default=None)
+        return [value for value, folder in folders.items() if folder == checkout]
     try:
-        return session_staff.showrunner_folder(found.row.doc.path)
+        checkout = session_staff.showrunner_folder(document.path)
     except Refusal as error:
         raise ValueError(str(error)) from error
+    return [value for value in indexed if Path(value).expanduser().resolve() == checkout]
 
 
 def top(connection: sqlite3.Connection, host: str, limit: int, repo: Path) -> None:
@@ -345,13 +355,15 @@ def top(connection: sqlite3.Connection, host: str, limit: int, repo: Path) -> No
     count = config.whole("slowest.claude_commands.runs")
     if host == AWS_HOSTS:
         host_test, host_value = "LIKE", AWS_HOST_PATTERN
-        checkout = Path(config.text("slowest.claude_commands.aws_checkout")).expanduser().resolve()
     else:
         host_test, host_value = "=", host
-        checkout = showrunner_checkout(config.text("slowest.claude_commands.showrunner"))
-    checkouts = [str(row["checkout"]) for row in query(connection,
-                 f"SELECT DISTINCT checkout FROM gate_runs WHERE host {host_test} ?", (host_value,))
-                 if Path(str(row["checkout"])).expanduser().resolve() == checkout]
+    indexed = [str(row["checkout"]) for row in query(connection,
+               f"SELECT DISTINCT checkout FROM gate_runs WHERE host {host_test} ?", (host_value,))]
+    if host == AWS_HOSTS:
+        checkout = Path(config.text("slowest.claude_commands.aws_checkout")).expanduser().resolve()
+        checkouts = [value for value in indexed if Path(value).expanduser().resolve() == checkout]
+    else:
+        checkouts = showrunner_checkouts(config.text("slowest.claude_commands.showrunner"), indexed)
     checkout_parameters = ", ".join(["?"] * len(checkouts))
     oldest = cutoff(config.whole("slowest.nextest.max_age_days"))
     histories, code_times = top_histories(connection, repo, modules, count, host_test, host_value, checkouts, oldest)

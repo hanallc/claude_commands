@@ -26,6 +26,7 @@ from unittest import mock
 
 from scripts.lib import conf, file_lock
 from scripts.aws_target import ledger
+from scripts.production import staff
 from scripts.production.staff_test_support import isolated_staff_file, recorded_showrunner
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -950,6 +951,24 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
         alias.symlink_to(self.repo, target_is_directory=True)
         self.record_showrunner("builds", alias)
         output = self.report("top", "--repo", str(self.repo))
+        alpha = self.line(output, "tools/test_alpha.py")
+        self.assertEqual(self.cell(output, alpha, "median s"), "8.000")
+        self.assertEqual(self.cell(output, alpha, "runs counted"), "1")
+
+    def test_top_reads_history_from_a_remote_showrunner_folder(self) -> None:
+        machine = "fixture-remote-host"
+        checkout = self.root / "remote" / "builds"
+        document = checkout / "docs" / "plans" / "builds-production.md"
+        row, = staff.snapshot().find(kind="showrunner")
+        _ = staff.set_doc(row.id, staff.LiveDoc(machine, document))
+        self.assertFalse(checkout.exists())
+        self.write_run([module_run("test_alpha.py", 8.0)], host=machine, checkout=str(checkout))
+        self.write_run([module_run("test_alpha.py", 99.0)], host=machine, checkout=str(checkout.parent))
+        self.write_run([module_run("test_alpha.py", 100.0)], host=machine, checkout=str(checkout.with_name("other")))
+        self.write_run([module_run("test_alpha.py", 101.0)], checkout=str(checkout))
+
+        output = self.report("top", "--host", machine, "--repo", str(self.repo))
+
         alpha = self.line(output, "tools/test_alpha.py")
         self.assertEqual(self.cell(output, alpha, "median s"), "8.000")
         self.assertEqual(self.cell(output, alpha, "runs counted"), "1")
