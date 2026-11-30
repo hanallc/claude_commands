@@ -327,8 +327,8 @@ def production_merge_git(document: Path, lines: list[str]) -> CheckoutGit:
         raise Refusal(f"{document}: cannot read the main checkout: {error}") from error
     if main.git_dir != main.common_dir or git_files.head(main) != git_files.OnBranch("main"):
         raise Refusal(f"{main.toplevel}: expected the main checkout on main")
-    if integration == main or integration.common_dir != main.common_dir:
-        raise Refusal(f"{folder}: expected a separate worktree of {main.toplevel}")
+    if integration.common_dir != main.common_dir:
+        raise Refusal(f"{folder}: expected a worktree of {main.toplevel}")
     return _checkout_git(folder)
 
 

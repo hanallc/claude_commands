@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.agents import remote
 from scripts.production import production_doc, session_staff, showrunners, staff
 from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.lib.user_zone import user_zone
@@ -145,12 +146,32 @@ class ProductionDocumentTests(StaffTestCase):
         with self.assertRaisesRegex(production_doc.Refusal, f"{integration}.*detached HEAD"):
             _ = production_doc.read_production(member)
         enrolled_document(document, repository)
-        with self.assertRaisesRegex(production_doc.Refusal, "expected a separate worktree"):
-            _ = production_doc.read_production(member)
+        self.assertEqual(production_doc.read_production(member).merge_branch, "main")
+        self.assertEqual(production_doc.origin_ref_protection("refs/heads/integration"), "")
         missing = self.root / "missing"
         enrolled_document(document, missing)
         with self.assertRaisesRegex(production_doc.Refusal, f"must name a Git checkout: {missing}"):
             _ = production_doc.read_production(member)
+
+    def test_remote_merge_checkout_protection_reads_the_branch_with_git(self) -> None:
+        document = self.root / "remote" / "production-live.md"
+        integration = Path("/srv/fixture/integration")
+        enrolled_document(document, integration)
+        _ = fixture_member("showrunner", name="fixture", doc=staff.LiveDoc("fixture-remote", document))
+        calls: list[tuple[str, ...]] = []
+
+        def command(_host: remote.MachineAlias, *args: str) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            if args[0] == "cat":
+                return subprocess.CompletedProcess(args, 0, document.read_text(encoding="utf-8"), "")
+            return subprocess.CompletedProcess(args, 0, "refs/heads/integration\n", "")
+
+        with (patch.object(remote, "machine_alias", remote.MachineAlias),
+              patch.object(production_doc, "_remote_protection_command", side_effect=command)):
+            self.assertEqual(production_doc.origin_ref_protection("refs/heads/integration"),
+                             "fixture uses this production merge branch")
+        self.assertEqual(calls, [("cat", str(document)),
+                                 ("git", "-C", str(integration), "symbolic-ref", "--quiet", "HEAD")])
 
     def test_guard_ready_requires_current_registrations_and_a_revision_in_main(self) -> None:
         repo = self.root / "installed"

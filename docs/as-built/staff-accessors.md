@@ -152,7 +152,7 @@ For an enrolled production, the staff document is in the main checkout.
 `showrunner_git(document)` reads the main checkout from the Git common directory.
 It reads the current branch from Git in the showrunner folder.
 The reader refuses a detached HEAD.
-`Merge checkout` gives the path of the separate integration worktree in the same Git repository.
+`Merge checkout` gives the path of an integration worktree in the same Git repository, or of the main checkout.
 Git in that worktree supplies the branch that receives checkpoints.
 Resolve the relative `Log` from the document's Git top level.
 Worktree migration uses the staff document for live and wrapped showrunners.

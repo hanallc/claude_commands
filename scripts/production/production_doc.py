@@ -21,7 +21,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 from scripts.production import staff, showrunners
 from scripts.production.production_names import (
-    BACKUP_CHECKOUT, BACKUP_ROOT, GUARD_READY_FILE, LIVE_DOCUMENT_SUFFIX, NOTES_DIRECTORY,
+    BACKUP_CHECKOUT, BACKUP_ROOT, GUARD_READY_FILE, LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY,
 )
 
 
@@ -550,17 +550,13 @@ def _registered_branch_protection(row: staff.StaffRow) -> ProtectedOriginBranche
         if staff.declares_merge_checkout(lines):
             if isinstance(host, LocalProtectionHost):
                 return ProtectedOriginBranches(frozenset({_production_merge_git(doc.path, lines).branch}))
-            code = (
-                "from pathlib import Path; from sys import argv; "
-                "from scripts.production.session_staff import production_merge_git; "
-                "doc=Path(argv[1]); print(production_merge_git(doc, doc.read_text(encoding='utf-8').splitlines()).branch)"
-            )
-            result = _remote_protection_command(host, "sh", "-c", 'exec "$HOME/.claude/scripts/lib/py" -B -c "$@"',
-                                                "production-branch", code, str(doc.path))
-            branch = result.stdout.rstrip("\n")
-            if result.returncode or not branch:
-                raise ProductionPathsError(result.stderr.strip() or "cannot read the remote integration branch")
-            return ProtectedOriginBranches(frozenset({branch}))
+            integration = production_field(lines, MERGE_CHECKOUT_FIELD)
+            if not PurePosixPath(integration).is_absolute():
+                raise ProductionPathsError(f"{MERGE_CHECKOUT_FIELD} must be an absolute path")
+            head = _remote_protection_command(host, "git", "-C", integration, "symbolic-ref", "--quiet", "HEAD")
+            if head.returncode or not head.stdout.startswith("refs/heads/"):
+                raise ProductionPathsError(head.stderr.strip() or f"no attached HEAD in {integration}")
+            return ProtectedOriginBranches(frozenset({head.stdout.strip().removeprefix("refs/heads/")}))
         branches: set[str] = set()
         try:
             checkouts = _legacy_checkout_paths(row, host)
