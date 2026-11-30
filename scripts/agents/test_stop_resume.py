@@ -1013,6 +1013,16 @@ class StopResumeTests(unittest.TestCase):
             self.assertEqual(stop_resume.stop_unit_workers(parent, staff.StaffSnapshot((row,))), ["impl: not proved stopped"])
         self.assertEqual(errors.getvalue().splitlines(), ["warning: recovered shutdown configuration",
             "impl: restart anomaly: no shell proof"])
+        record = staff.StaffSnapshot((row,))
+        with patch.object(worker_panes, "observe", side_effect=PermissionError("pane session is unreadable")):
+            with redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(stop_resume.stop_unit_workers(parent, record),
+                                 ["holder: pane session is unreadable"])
+            self.assertEqual(errors.getvalue().splitlines(), ["anomaly: holder: pane session is unreadable"])
+            with redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(stop_resume.stop_unit_workers(parent, record, report_read_failure=False),
+                                 ["holder: pane session is unreadable"])
+            self.assertEqual(errors.getvalue(), "")
 
     def test_worker_stop_proves_the_retained_pane_without_a_director_tab(self) -> None:
         parent = staff.StaffId("holder")
@@ -1760,8 +1770,7 @@ class StopResumeTests(unittest.TestCase):
         pane_record.write("agents", self.entry)
         _ = fixture.fixture_git(fixture.root, "init", "-q")
         doc = fixture.root / "production.md"
-        atomic_file.write_text_atomic(doc, f"# Production\n\n- **Merge branch:** `merge`\n"
-            + "- **Log:** `log.md`\n\n## Units\n")
+        atomic_file.write_text_atomic(doc, f"# Production\n\n- **Merge branch:** `merge`\n")
         owner = fixture_member("showrunner", name="owner", runtime_id=self.entry["session_id"],
                                doc=staff.LiveDoc(remote.local_machine(), doc))
         _ = staff.set_home(owner.id, staff.SessionHome(self.root / ".claude3"))

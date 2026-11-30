@@ -1211,7 +1211,8 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
 
     @cached_property
     def showrunner(self) -> staff.StaffRow:
-        runner = fixture_member("showrunner", name="runner", doc=staff.LiveDoc(remote.local_machine(), self.doc))
+        runner = fixture_member("showrunner", name="runner", doc=staff.LiveDoc(remote.local_machine(), self.doc),
+                                showrunner_log=staff.ShowrunnerLog(self.log_relative))
         runner = staff.update_current_session(runner.current_session,
                                               staff.native_id("3be190e3-c8c5-4807-859c-8a7832dd80a9"))
         return staff.set_home(runner.id, staff.SessionHome(self.account))
@@ -1230,7 +1231,7 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
         self.doc.parent.mkdir()
         self.document = (
             "# Fixture production\n"
-            f"- **Log:** `{self.log_relative}`\n- **Merge branch:** `fixture-runner`\n"
+            f"- **Merge branch:** `fixture-runner`\n"
             f"\nThe initial checkout was `{self.old_checkout}`.\n"
         )
         _ = self.doc.write_text(self.document)
@@ -1345,15 +1346,15 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
         self.assertEqual(staff.by_id(self.showrunner.id), replace(self.showrunner,
             doc=staff.LiveDoc(remote.local_machine(), doc)))
         self.assertEqual(session_staff.showrunner_folder(doc), self.new_checkout)
-        production = production_doc.read_new_production(doc, self.showrunner.name)
+        production = production_doc.read_production(self.showrunner.id)
         self.assertEqual(production.log, self.new_checkout / self.log_relative)
         self.assertEqual(production.log.read_text(), "Keep the production log.\n")
         self.assertEqual(doc.read_bytes(), document_before)
         self.assertEqual({path: path.read_bytes() for path in configs}, configs_before)
         self.assertEqual(self.state_snapshot(), state_before)
 
-    def test_showrunner_move_preserves_an_absolute_log_path_in_the_document(self) -> None:
-        document = self.document.replace(f"`{self.log_relative}`", f"`{self.old_checkout / self.log_relative}`")
+    def test_showrunner_move_preserves_prose_about_the_log(self) -> None:
+        document = self.document + f"Read `{self.old_checkout / self.log_relative}` for the earlier events.\n"
         _ = self.doc.write_text(document)
         before = self.doc.read_bytes()
         with self.native_session():
