@@ -15,7 +15,7 @@ from types import ModuleType
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import ClassVar, cast, override
-from collections.abc import Generator, Iterable
+from collections.abc import Generator
 from unittest import mock
 
 
@@ -392,16 +392,10 @@ class StylePlanFixture(unittest.TestCase):
 
 
     def record(self, rule: str, path: str, commit: str, ticket: str = "outside") -> None:
-        self.record_cells(((rule, path),), commit, ticket)
-
-    def record_cells(self, cells: Iterable[tuple[str, str]], commit: str, ticket: str = "outside") -> None:
-        """Record clean cells in order with one ledger and one rule catalog."""
         with style_ledger.open_ledger(self.repo) as ledger:
-            definitions = rules.load_rules(self.repo)
-            for rule, path in cells:
-                blob = next(item.blob for item in definitions if item.rule_id == rule.removesuffix("#uncovered"))
-                ledger.record(rule=rule, path=path, commit=commit, verdict="clean", detail="", ticket=ticket,
-                              worker="test", rule_blob=blob, input_scope=style_ledger.DeclaredInputScope.RULE)
+            blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == rule.removesuffix("#uncovered"))
+            ledger.record(rule=rule, path=path, commit=commit, verdict="clean", detail="", ticket=ticket, worker="test", rule_blob=blob,
+                          input_scope=style_ledger.DeclaredInputScope.RULE)
 
     def held_proposal(self, rule: str, path: str) -> Path:
         issue = self.root / "proposal.md"

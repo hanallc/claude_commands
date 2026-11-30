@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import ClassVar, cast, final, override
+from typing import cast, final, override
 import unittest
 from unittest import mock
 
@@ -35,7 +35,7 @@ from scripts.lib.python_startup.sitecustomize import startup_environment
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.mac_test import eligibility, mac_gate
-from scripts.mac_test.test_mac_queue_run import end_queue_fixture, queue_fixture, queue_with_ready_event
+from scripts.mac_test.test_mac_queue_run import end_queue_fixture, python_stub, queue_fixture, queue_with_ready_event
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
 from scripts.test_times import gate_record
@@ -272,27 +272,9 @@ def module_path(job: gate.GateJobResult) -> str:
 
 @final
 class MacGateTests(unittest.TestCase):
-    repository_seed: ClassVar[Path]
-    seed_tree: ClassVar[str]
     root = Path()
     repo = Path()
     tree = ""
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
-        seed = cls()
-        seed.repo = cls.repository_seed = root / 'repo'
-        seed.repo.mkdir()
-        with mock.patch.dict(os.environ, fixture_git_environment(root), clear=True):
-            _ = gate.checked_git(seed.repo, 'init', '-q')
-            seed.add_module(module_job('one'))
-            (seed.repo / 'config').mkdir()
-            _ = (seed.repo / 'config/fixture.conf').write_text('fixture\n')
-            head = commit_repository(seed.repo, 'fixture')
-            _ = gate.checked_git(seed.repo, 'update-ref', 'refs/remotes/origin/main', head)
-            cls.seed_tree = gate.checked_git(seed.repo, 'rev-parse', 'HEAD^{tree}')
 
     @override
     def setUp(self) -> None:
@@ -300,10 +282,15 @@ class MacGateTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(
             os.environ, {'GATE_STATE_DIR': str(self.root / 'gate-state')})))
         self.repo = self.root / 'repo'
-        _ = shutil.copytree(self.repository_seed, self.repo)
-        _ = gate.checked_git(self.repo, 'update-index', '--refresh')
+        self.repo.mkdir()
+        _ = gate.checked_git(self.repo, 'init', '-q')
+        self.add_module(module_job('one'))
+        (self.repo / 'config').mkdir()
+        _ = (self.repo / 'config/fixture.conf').write_text('fixture\n')
+        head = commit_repository(self.repo, 'fixture')
+        _ = gate.checked_git(self.repo, 'update-ref', 'refs/remotes/origin/main', head)
         _ = gate.checked_git(self.repo, 'remote', 'add', 'origin', str(self.repo))
-        self.tree = self.seed_tree
+        self.tree = gate.checked_git(self.repo, 'rev-parse', 'HEAD^{tree}')
 
     def add_module(self, job: gate.GateJobResult) -> None:
         path = self.repo / module_path(job)
@@ -1275,7 +1262,7 @@ print(json.dumps(sys.argv[1:]))
                      prepare_bundle: bool = False, force_signal_to_sender: bool = False,
                      wait_for_ready: bool = False) -> None:
         # The startup hook gives the route and callback starts the dataclass code cache.
-        environment = startup_environment({**queue_fixture(root, f"#!{sys.executable} -S\n" + LOCAL_MAC_SSH),
+        environment = startup_environment({**queue_fixture(root, python_stub(LOCAL_MAC_SSH)),
                        **fixture_zsh_environment(),
                        **copies_environment(root),
                        'PATH': os.pathsep.join((str(root), os.defpath)),

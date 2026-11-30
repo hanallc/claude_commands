@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -25,7 +26,6 @@ from scripts.buildlog import vault_pull
 from scripts.buildlog.health import Machine
 from scripts.buildlog.test_index import point_root_at
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
-from scripts.lint.memory_test_support import config_environment
 
 
 QUESTION_STAND_IN = '''import json, pathlib, sys
@@ -40,29 +40,25 @@ if status == 0 and args[0] == "ask":
 raise SystemExit(status)
 '''
 
-REMOTE_STAND_INS = '''\
-git() {
-  if [ "$3 $4 $5 $6" = "rev-parse --path-format=absolute --git-path index" ] &&
-     [ -n "$VAULT_TEST_INDEX" ]; then
-    printf '%s\\n' "$VAULT_TEST_INDEX"
-    return 0
+GIT_STAND_IN = '''#!/bin/sh
+if [ "$3 $4 $5 $6" = "rev-parse --path-format=absolute --git-path index" ] &&
+   [ -n "$VAULT_TEST_INDEX" ]; then
+  printf '%s\\n' "$VAULT_TEST_INDEX"
+  exit 0
+fi
+if [ "$3" = "$VAULT_TEST_OPERATION" ]; then
+  count=0
+  [ ! -f "$VAULT_TEST_COUNTER" ] || read -r count < "$VAULT_TEST_COUNTER"
+  count=$((count + 1))
+  printf '%s\\n' "$count" > "$VAULT_TEST_COUNTER"
+  if [ "$count" -le "$VAULT_TEST_LOCK_FAILURES" ]; then
+    echo "$VAULT_TEST_FAILURE_DETAIL" >&2
+    exit 128
   fi
-  if [ "$3" = "$VAULT_TEST_OPERATION" ]; then
-    count=0
-    [ ! -f "$VAULT_TEST_COUNTER" ] || read -r count < "$VAULT_TEST_COUNTER"
-    count=$((count + 1))
-    printf '%s\\n' "$count" > "$VAULT_TEST_COUNTER"
-    if [ "$count" -le "$VAULT_TEST_LOCK_FAILURES" ]; then
-      echo "$VAULT_TEST_FAILURE_DETAIL" >&2
-      return 128
-    fi
-  fi
-  command git "$@"
-}
-sleep() { return 0; }
+fi
+exec "$VAULT_TEST_GIT" "$@"
 '''
 
-MAC_VAULT = Path("mac-host/rust/hanadocs")
 
 GIT_IDENTITY = {
     "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
@@ -118,8 +114,7 @@ class VaultPullTests(unittest.TestCase):
         cls.template = Path(temporary.name)
         github = cls.template / "github.git"
         local = cls.template / "natedev"
-        mac = cls.template / MAC_VAULT
-        mac.parent.mkdir(parents=True)
+        mac = cls.template / "mac"
         with mock.patch.dict(os.environ, vault_fixture_environment(cls.template), clear=True):
             _ = cls.command(["git", "init", "--bare", "--initial-branch=main", str(github)])
             _ = cls.command(["git", "init", "--initial-branch=main", str(local)])
@@ -128,23 +123,6 @@ class VaultPullTests(unittest.TestCase):
             _ = cls.command(["git", "-C", str(local), "remote", "add", "origin", str(github)])
             _ = cls.command(["git", "-C", str(local), "push", "-u", "origin", "main"])
             _ = cls.command(["git", "clone", str(github), str(mac)])
-            # Each copy resolves these URLs to its own bare repository.
-            for repository in (local, mac):
-                _ = cls.command(["git", "-C", str(repository), "remote", "set-url", "origin",
-                                 os.path.relpath(github, repository)])
-        settings = cls.template / "config"
-        settings.mkdir()
-        _ = (settings / "build_targets.conf").write_text(
-            "# whole: 0..10\nvault.lock_retries=2\n# range: 0..5\nvault.lock_retry_delay_s=0\n"
-            + "vault.question_production=natedev\n"
-            + "# range: 1..86400\nvault.lock_question_age_s=3600\n"
-            + "sync.connect_timeout_s=10\n"
-            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n"
-        )
-        _ = config_environment(settings)
-        _ = (cls.template / "update_registration.py").write_text(QUESTION_STAND_IN)
-        _ = (cls.template / "question_exit").write_text("0")
-        _ = (cls.template / "withdraw_exit").write_text("0")
 
     @override
     def setUp(self) -> None:
@@ -152,13 +130,39 @@ class VaultPullTests(unittest.TestCase):
         self.root = self.folder / "buildlog"
         self.github = self.folder / "github.git"
         self.local = self.folder / "natedev"
-        self.mac = self.folder / MAC_VAULT
-        _ = self.command(["cp", "-Rp", f"{self.template}/.", str(self.folder)])
+        self.mac = self.folder / "mac-host/rust/hanadocs"
+        self.mac.parent.mkdir(parents=True)
         self.enterContext(mock.patch.dict(os.environ, {
             **vault_fixture_environment(self.folder), "HOME": str(self.folder), "BUILDLOG_PEER": "fixture-mac",
         }, clear=True))
+        for name, destination in (("github.git", self.github), ("natedev", self.local), ("mac", self.mac)):
+            _ = shutil.copytree(self.template / name, destination)
+        for repository in (self.local, self.mac):
+            _ = self.git(repository, "remote", "set-url", "origin", str(self.github))
+        settings = self.folder / "config"
+        settings.mkdir()
+        build_targets = settings / "build_targets.conf"
+        _ = build_targets.write_text(
+            "# whole: 0..10\nvault.lock_retries=2\n# range: 0..5\nvault.lock_retry_delay_s=0\n"
+            + "vault.question_production=natedev\n"
+            + "# range: 1..86400\nvault.lock_question_age_s=3600\n"
+            + "sync.connect_timeout_s=10\n"
+            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n"
+        )
+        self.enterContext(mock.patch.dict(os.environ, {
+            "CONF_DIR": str(settings),
+        }))
         point_root_at(self, self.root)
         script = self.folder / "update_registration.py"
+        _ = script.write_text(QUESTION_STAND_IN)
+        _ = (self.folder / "question_exit").write_text("0")
+        _ = (self.folder / "withdraw_exit").write_text("0")
+        shim = self.folder / "bin"
+        shim.mkdir()
+        _ = (shim / "git").write_text(GIT_STAND_IN)
+        (shim / "git").chmod(0o700)
+        _ = (shim / "sleep").write_text("#!/bin/sh\nexit 0\n")
+        (shim / "sleep").chmod(0o700)
         _ = self.enterContext(mock.patch.object(vault_pull, "LOCAL_VAULT", self.local))
         _ = self.enterContext(mock.patch.object(vault_pull, "REGISTRATION", script))
         _ = self.enterContext(mock.patch.object(time, "time", side_effect=lambda: self.now))
@@ -207,14 +211,15 @@ class VaultPullTests(unittest.TestCase):
             if self.unknown_remote_error:
                 return subprocess.CompletedProcess(args, 0, "VAULT_OUTCOME=failed\n", "fixture remote error")
             environment = {
-                **os.environ,
+                **os.environ, "PATH": str(self.folder / "bin") + os.pathsep + os.environ["PATH"],
+                "VAULT_TEST_GIT": shutil.which("git") or "git",
                 "VAULT_TEST_OPERATION": self.lock_operation,
                 "VAULT_TEST_COUNTER": str(self.folder / "lock_count"),
                 "VAULT_TEST_LOCK_FAILURES": str(self.lock_failures),
                 "VAULT_TEST_FAILURE_DETAIL": self.lock_detail,
                 "VAULT_TEST_INDEX": self.index_path,
             }
-            result = subprocess.run(["/bin/sh", "-c", REMOTE_STAND_INS + args[-1]], cwd=self.mac.parents[1], env=environment,
+            result = subprocess.run(["/bin/sh", "-c", args[-1]], cwd=self.mac.parents[1], env=environment,
                                     capture_output=True, text=True, check=False, timeout=timeout)
             # Mac login can report success after a failed remote command.
             return subprocess.CompletedProcess(args, 0, result.stdout, result.stderr)

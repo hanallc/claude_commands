@@ -5,7 +5,6 @@ import io
 import json
 import os
 import re
-import runpy
 import shlex
 import subprocess
 import sys
@@ -13,9 +12,7 @@ import tempfile
 import unittest
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from functools import cache
 from pathlib import Path
-from types import FunctionType
 from typing import cast, override
 from unittest.mock import patch
 
@@ -28,7 +25,6 @@ from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 
 ROOT = Path(__file__).resolve().parents[2]
-CODEX_FRONT = str(ROOT / "scripts/hooks/pre-tool-use-showrunner-guard-codex.py")
 CLAUDE_MATCHER = "Bash|Edit|Write|NotebookEdit|MultiEdit|Agent"
 CLAUDE_COMMANDS = {
     event: f'"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/hook_dispatch.py" {argument}'
@@ -223,12 +219,7 @@ if front in ("dispatch", "dispatch with refusal", "dispatch post"):
     sys.argv = ["hook_dispatch.py", event]
     hook_dispatch.main()
 
-if front == "claude":
-    main = guard.main
-elif "loaded_codex_front" in globals():
-    main = loaded_codex_front
-else:
-    main = runpy.run_path(front)["main"]
+main = guard.main if front == "claude" else runpy.run_path(front)["main"]
 dependencies = {"resolver": resolve}
 if fault in ("timeout", "error", "invalid"):
     dependencies.update(policy=policy, policy_timeout_seconds=0.01)
@@ -258,14 +249,6 @@ if fault == "branch deadline":
 raise SystemExit(main(**dependencies))
 """
 FRONT_DRIVER = compile(DRIVER, "<showrunner guard fixture>", "exec")
-
-
-@cache
-def load_codex_front() -> FunctionType:
-    """Load the front once for forked cases."""
-    front = cast(object, runpy.run_path(CODEX_FRONT)["main"])
-    assert isinstance(front, FunctionType)
-    return front
 
 
 def json_object(value: object) -> dict[str, object]:
@@ -364,13 +347,10 @@ class GuardFixture(unittest.TestCase):
             return self.run_fixture(["-c", DRIVER, *arguments], payload)
 
         payload_text = json.dumps(payload)
-        namespace: dict[str, object] = {"__name__": "__main__"}
-        if front == CODEX_FRONT:
-            namespace["loaded_codex_front"] = load_codex_front()
 
         def run_case() -> None:
             sys.stdin = io.StringIO(payload_text)
-            exec(FRONT_DRIVER, namespace)
+            exec(FRONT_DRIVER, {"__name__": "__main__"})
 
         return forked_main(run_case, ["-c", *arguments], self.environment, self.root, timeout=TEST_HANG_GUARD_SECS)
 
@@ -409,7 +389,7 @@ class GuardFixture(unittest.TestCase):
 
 
 class ShowrunnerGuardTests(GuardFixture):
-    codex_front: str = CODEX_FRONT
+    codex_front: str = str(ROOT / "scripts/hooks/pre-tool-use-showrunner-guard-codex.py")
 
     def test_claude_checks_enrollment_and_each_protected_checkout(self) -> None:
         for label, session, target, denied in (

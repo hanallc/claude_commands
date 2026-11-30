@@ -13,7 +13,6 @@ import unittest
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
-from functools import cache
 from html.parser import HTMLParser
 from http.client import HTTPConnection
 from pathlib import Path
@@ -28,19 +27,10 @@ from scripts.agents import remote
 from scripts.lib import file_lock
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import record_store, staff
+from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import branch_page, change_page, page_frame, serve
 from scripts.review_links.server_test_support import started_review_server
-
-
-def git_command(repository: Path, *arguments: str) -> str:
-    result = subprocess.run(["git", "-C", str(repository), *arguments],
-                            capture_output=True, text=True, check=False)
-    if result.returncode:
-        raise AssertionError(f"git {' '.join(arguments)}: {result.stderr}")
-    return result.stdout.strip()
 
 
 class BranchForm(HTMLParser):
@@ -73,7 +63,11 @@ class ScratchBranches:
     publisher: staff.StaffId
 
     def command(self, *arguments: str) -> str:
-        return git_command(self.repository, *arguments)
+        result = subprocess.run(["git", "-C", str(self.repository), *arguments],
+                                capture_output=True, text=True, check=False)
+        if result.returncode:
+            raise AssertionError(f"git {' '.join(arguments)}: {result.stderr}")
+        return result.stdout.strip()
 
     def remote_names(self) -> set[str]:
         return {line.split()[1].removeprefix("refs/heads/")
@@ -90,104 +84,65 @@ class ScratchBranches:
         return branch_page.page_at(self.root / "reviews", urlsplit(url).path)
 
 
-_BRANCH_CASES = (
-    ("TEST-merged", "unit", "natedev", "fixed"),
-    ("TEST-keep", "unit", "natedev", "fixed"),
-    ("TEST-rejected", "unit", "natedev", "fixed"),
-    ("TEST-live", "unit", "natedev", "fixed"),
-    ("TEST-active<&", "unit", "natedev", "fixed"),
-    ("TEST-production", "unit", "natedev", "fixed"),
-    ("TEST-unmerged", "unit", "natedev", "fixed"),
-    ("TEST-no-unit", "unit", "natedev", "none"),
-    ("TEST-foreign-unit", "unit", "mac", "fixed"),
-    ("TEST-showrunner-run", "showrunner", "natedev", "fixed"),
-    ("TEST-legacy", "unit", "natedev", "legacy"),
-    ("TEST-foreign-record", "unit", "natedev", "foreign"),
-    ("TEST-foreign-owner", "unit", "natedev", "foreign-fallback"),
-    ("TEST-owner-fallback", "unit", "natedev", "owner-fallback"),
-    ("TEST-unknown-repository", "unit", "natedev", "unknown"),
-    ("TEST-history-only", "unit", "natedev", "history"),
-)
-_UNOWNED_BRANCHES = tuple((f"unowned-{number:02}", f"2000-01-{number + 1:02}T12:00:00+00:00")
-                          for number in reversed(range(12)))
-
-
-@dataclass(frozen=True)
-class BranchRepositorySeed:
-    repository: Path
-    foreign: Path
-    merges: tuple[tuple[str, str], ...]
-
-
-@cache
-def branch_repository_seed() -> BranchRepositorySeed:
-    """Build the Git history that has no paths from the test case."""
-    root = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory(prefix="branch-page-seed-")))
-    unittest.addModuleCleanup(branch_repository_seed.cache_clear)
-    repository, foreign = root / "repository", root / "other-repository"
-    merges: list[tuple[str, str]] = []
-    with patch.dict(os.environ, {**fixture_git_environment(root), "GIT_ALLOW_PROTOCOL": "file"}, clear=True):
-        repository.mkdir()
-        foreign.mkdir()
-        _ = git_command(repository, "init", "-b", "main")
-        _ = git_command(foreign, "init")
-        for checkout in (repository, foreign):
-            for key, value in (("user.name", "Branch test"), ("user.email", "branch@example.invalid"),
-                               ("commit.gpgsign", "false")):
-                _ = git_command(checkout, "config", key, value)
-        _ = git_command(foreign, "commit", "--allow-empty", "-m", "Other repository")
-        _ = git_command(foreign, "branch", "TEST-foreign-record")
-        _ = git_command(foreign, "branch", "TEST-foreign-owner")
-        _ = git_command(repository, "commit", "--allow-empty", "-m", "Initial commit")
-        initial = git_command(repository, "rev-parse", "HEAD")
-        for name, *_ in _BRANCH_CASES:
-            _ = git_command(repository, "checkout", "-b", name, initial)
-            _ = git_command(repository, "commit", "--allow-empty", "-m", f"Commit {name}")
-            _ = git_command(repository, "checkout", "main")
-            if name != "TEST-unmerged":
-                _ = git_command(repository, "merge", "--no-ff", name, "-m", f"Merge {name}")
-                merges.append((name, git_command(repository, "rev-parse", "HEAD")))
-        for name, date in _UNOWNED_BRANCHES:
-            _ = git_command(repository, "checkout", "-b", name, initial)
-            with patch.dict(os.environ, {"GIT_COMMITTER_DATE": date, "GIT_AUTHOR_DATE": date}):
-                _ = git_command(repository, "commit", "--allow-empty", "-m", f"Commit {name}")
-            _ = git_command(repository, "checkout", "main")
-    return BranchRepositorySeed(repository, foreign, tuple(merges))
-
-
 @contextmanager
 def scratch_branches() -> Generator[ScratchBranches, None, None]:
-    seed = branch_repository_seed()
     with tempfile.TemporaryDirectory(prefix="branch-page-test-") as temporary, ExitStack() as stack:
         root = Path(temporary)
-        configuration = root / "config"
-        _ = write_config_fixture(configuration / "review_links.conf")
-        _ = write_config_fixture(configuration / "change_review.conf")
+        # A private showrunner state root keeps server startup recovery off the live List.
         stack.enter_context(patch.dict(os.environ, {
             **fixture_git_environment(root), "GIT_ALLOW_PROTOCOL": "file",
-            "CONF_DIR": str(configuration),
-            "CHANGE_REVIEW_DIR": str(root / "change-reviews"),
             "SHOWRUNNER_STATE_DIR": str(root / "showrunner-state"),
-            "WORKTREES_STATE_DIR": str(root / "worktrees-state"),
-            "XDG_STATE_HOME": str(root / "key-state"),
         }, clear=True))
-        _ = stack.enter_context(patch.object(record_store, "configured_review_vaults", return_value=(root / "vault",)))
         repository, origin = root / "repository", root / "origin.git"
-        _ = shutil.copytree(seed.repository, repository, copy_function=shutil.copyfile)
-        foreign = root / "other-repository"
-        _ = shutil.copytree(seed.foreign, foreign, copy_function=shutil.copyfile)
+        repository.mkdir()
         history = root / "history"
         (history / "runs").mkdir(parents=True)
         publisher = staff.StaffId(str(uuid5(NAMESPACE_URL, str(root / "production.md"))))
-        fixture = ScratchBranches(root, repository, origin, history, root / "staff.json", root / "live",
-                                 dict(seed.merges), publisher)
+        fixture = ScratchBranches(root, repository, origin, history, root / "staff.json", root / "live", {}, publisher)
+        _ = fixture.command("init", "-b", "main")
+        _ = fixture.command("config", "user.name", "Branch test")
+        _ = fixture.command("config", "user.email", "branch@example.invalid")
+        _ = fixture.command("config", "commit.gpgsign", "false")
         _ = fixture.command("init", "--bare", str(origin))
         _ = fixture.command("remote", "add", "origin", str(origin))
+        _ = fixture.command("commit", "--allow-empty", "-m", "Initial commit")
+        initial = fixture.command("rev-parse", "HEAD")
+        foreign = root / "other-repository"
+        _ = fixture.command("init", str(foreign))
         _ = fixture.command("-C", str(foreign), "remote", "add", "origin", str(root / "other-origin.git"))
+        for key, value in (("user.name", "Branch test"), ("user.email", "branch@example.invalid"),
+                           ("commit.gpgsign", "false")):
+            _ = fixture.command("-C", str(foreign), "config", key, value)
+        _ = fixture.command("-C", str(foreign), "commit", "--allow-empty", "-m", "Other repository")
+        _ = fixture.command("-C", str(foreign), "branch", "TEST-foreign-record")
+        _ = fixture.command("-C", str(foreign), "branch", "TEST-foreign-owner")
         document = root / "production.md"
         production_id = staff.StaffId(str(uuid5(NAMESPACE_URL, str(document))))
         rows: list[staff.StaffRow] = []
-        for name, kind, machine, evidence in _BRANCH_CASES:
+        for name, kind, machine, evidence in (
+            ("TEST-merged", "unit", "natedev", "fixed"),
+            ("TEST-keep", "unit", "natedev", "fixed"),
+            ("TEST-rejected", "unit", "natedev", "fixed"),
+            ("TEST-live", "unit", "natedev", "fixed"),
+            ("TEST-active<&", "unit", "natedev", "fixed"),
+            ("TEST-production", "unit", "natedev", "fixed"),
+            ("TEST-unmerged", "unit", "natedev", "fixed"),
+            ("TEST-no-unit", "unit", "natedev", "none"),
+            ("TEST-foreign-unit", "unit", "mac", "fixed"),
+            ("TEST-showrunner-run", "showrunner", "natedev", "fixed"),
+            ("TEST-legacy", "unit", "natedev", "legacy"),
+            ("TEST-foreign-record", "unit", "natedev", "foreign"),
+            ("TEST-foreign-owner", "unit", "natedev", "foreign-fallback"),
+            ("TEST-owner-fallback", "unit", "natedev", "owner-fallback"),
+            ("TEST-unknown-repository", "unit", "natedev", "unknown"),
+            ("TEST-history-only", "unit", "natedev", "history"),
+        ):
+            _ = fixture.command("checkout", "-b", name, initial)
+            _ = fixture.command("commit", "--allow-empty", "-m", f"Commit {name}")
+            _ = fixture.command("checkout", "main")
+            if name != "TEST-unmerged":
+                _ = fixture.command("merge", "--no-ff", name, "-m", f"Merge {name}")
+                fixture.merges[name] = fixture.command("rev-parse", "HEAD")
             if evidence == "none":
                 continue
             identity = staff.StaffId(str(uuid5(NAMESPACE_URL, str(root / name))))
@@ -232,7 +187,13 @@ def scratch_branches() -> Generator[ScratchBranches, None, None]:
         _ = fixture.staff_file.write_text(json.dumps({"schema": 2, "rows": [row.to_json() for row in rows]}), encoding="utf-8")
         _ = fixture.command("worktree", "add", str(fixture.live_worktree), "TEST-live")
         _ = fixture.command("worktree", "add", "-b", "TEST-current<&", str(root / "active"), "main")
-        for name, _ in _UNOWNED_BRANCHES:
+        for number in reversed(range(12)):
+            name = f"unowned-{number:02}"
+            _ = fixture.command("checkout", "-b", name, initial)
+            date = f"2000-01-{number + 1:02}T12:00:00+00:00"
+            with patch.dict(os.environ, {"GIT_COMMITTER_DATE": date, "GIT_AUTHOR_DATE": date}):
+                _ = fixture.command("commit", "--allow-empty", "-m", f"Commit {name}")
+            _ = fixture.command("checkout", "main")
             _ = fixture.command("merge", "--no-ff", name, "-m", f"Merge {name}")
             fixture.merges[name] = fixture.command("rev-parse", "HEAD")
         _ = fixture.command("push", "origin", "--all")

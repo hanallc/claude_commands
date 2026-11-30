@@ -79,7 +79,8 @@ class StylePlanTests(StylePlanFixture):
         return ticket
 
     def finish_structure(self, ticket: style_ledger.TicketRecord, rule: str) -> None:
-        self.record_cells(((rule, path) for path in ticket["files"]), self.tip, ticket["id"])
+        for path in ticket["files"]:
+            self.record(rule, path, self.tip, ticket["id"])
         self.merge_selection(ticket)
 
     def merge_selection(self, ticket: style_ledger.TicketRecord) -> None:
@@ -128,7 +129,8 @@ class StylePlanTests(StylePlanFixture):
         ledger.ticket_add(waiting, owner, "proposal", "modules", "crates/alpha", [build_path], [build_rule],
                           proposal=str(issue), finding_ids=(queued.finding_id,))
         structure = self.rule("structure", "tier: D\nfamily: modules\ninput_scope: file\n")
-        self.record_cells(((structure, path) for path in (build_path, *self.sources[1:3])), self.tip)
+        for path in (build_path, *self.sources[1:3]):
+            self.record(structure, path, self.tip)
 
         ticket = self.select_for_family("modules", plan)
 
@@ -144,7 +146,8 @@ class StylePlanTests(StylePlanFixture):
         held, ready, build_path, clean = self.sources
         issue = self.borrowing_decision(build_rule, "modules", build_path)
         self.finish_judging()
-        self.record_cells(((structure, build_path), (structure, clean)), self.tip)
+        for path in (build_path, clean):
+            self.record(structure, path, self.tip)
         ledger = self.ledger()
         owner = ticket_owner_id("modules")
         prior = ledger.next_ticket_id()
@@ -228,7 +231,8 @@ class StylePlanTests(StylePlanFixture):
 
     def pending_structure_on_first_file(self) -> str:
         structure = self.rule("structure", "tier: D\nfamily: modules\ninput_scope: file\n")
-        self.record_cells(((structure, path) for path in self.sources[1:]), self.tip)
+        for path in self.sources[1:]:
+            self.record(structure, path, self.tip)
         return structure
 
     def ready_modules_build(self) -> tuple[Path, Path]:
@@ -290,7 +294,8 @@ class StylePlanTests(StylePlanFixture):
         self.sync()
         _ = self.borrowing_decision(build_rule, "modules", build_path)
         self.finish_judging()
-        self.record_cells(((structure, clean), (structure, build_path)), self.tip)
+        for path in (clean, build_path):
+            self.record(structure, path, self.tip)
         # The first refill must have no disjoint read candidate.
         self.record(build_rule, clean, self.tip)
 
@@ -328,7 +333,8 @@ class StylePlanTests(StylePlanFixture):
         held, _, _, build_path = self.sources
         _ = self.borrowing_decision(read_rule, "modules", build_path)
         self.finish_judging()
-        self.record_cells(((structure, path) for path in self.sources[1:]), self.tip)
+        for path in self.sources[1:]:
+            self.record(structure, path, self.tip)
         self.record(read_rule, held, self.tip)
         ledger = self.ledger()
         checkpoint = ledger.next_ticket_id()
@@ -395,7 +401,8 @@ class StylePlanTests(StylePlanFixture):
         _ = self.git("mv", old, current)
         self.commit_to_every_checkout()
         _ = self.git("merge", "--ff-only", "main", cwd=plan.parents[3])
-        self.record_cells(((structure, path) for path in self.sources[1:]), self.tip)
+        for path in self.sources[1:]:
+            self.record(structure, path, self.tip)
 
         # Following refreshes the generated decision, including its rule link. Use the same
         # rule-origin fixture as the declaration-follow tests so refresh is not skipped.
@@ -487,8 +494,10 @@ class StylePlanTests(StylePlanFixture):
         values = self.rule("values", "tier: C\nfamily: values\ninput_scope: file\n")
         self.sync()
         issue = self.borrowing_decision(structure, "modules", self.sources[2])
-        self.record_cells(((structure, self.sources[1]), (structure, self.sources[3]),
-                           *((values, path) for path in self.sources[1:])), self.tip)
+        for path in (self.sources[1], self.sources[3]):
+            self.record(structure, path, self.tip)
+        for path in self.sources[1:]:
+            self.record(values, path, self.tip)
 
         with (mock.patch.object(style_plan, "unsynced_changes", return_value={
                 self.sources[0]: style_plan.UnsyncedChange(self.sources[0], self.tip)}),
@@ -576,7 +585,8 @@ class StylePlanTests(StylePlanFixture):
         _ = self.git("rm", finding.path)
         self.commit_to_every_checkout()
         _ = self.git("merge", "-q", "--ff-only", "style/main", cwd=self.root / "modules")
-        self.record_cells(((read, path) for path in self.sources[1:]), self.tip)
+        for path in self.sources[1:]:
+            self.record(read, path, self.tip)
         # A declaration reading cannot make a missing file available.
         follow = style_proposals.FollowRun(style_ledger.DeclarationReading(
             self.tip, (style_ledger.DeclarationInPlace(finding),)), (), ())
@@ -616,15 +626,18 @@ class StylePlanTests(StylePlanFixture):
                  f"tier: {'D' if family == 'modules' else 'C'}\nfamily: {family}\ninput_scope: file\n")
                  for family in families}
         self.sync()
-        self.record_cells(((owned[family], other) for family, path in zip(families, self.sources, strict=True)
-                           for other in self.sources if other != path), self.tip)
+        for family, path in zip(families, self.sources, strict=True):
+            for other in self.sources:
+                if other != path:
+                    self.record(owned[family], other, self.tip)
 
         for family in ("modules", *rules.FAMILY_RANKS):
             with self.subTest(family=family):
                 ticket = self.select_for_family("names", self.plan)
                 self.assertEqual((ticket["family"], ticket["rules"]), (family, [owned[family]]))
                 self.ledger().ticket_drop(ticket["id"])
-                self.record_cells(((owned[family], path) for path in self.sources), self.tip)
+                for path in self.sources:
+                    self.record(owned[family], path, self.tip)
 
     def test_one_and_four_units_keep_each_tickets_rule_family(self) -> None:
         _ = self.modules_unit()
@@ -635,8 +648,10 @@ class StylePlanTests(StylePlanFixture):
                  f"tier: {'D' if family == 'modules' else 'C'}\nfamily: {family}\ninput_scope: file\n")
                  for family in families}
         self.sync()
-        self.record_cells(((owned[family], other) for family, path in zip(families, self.sources, strict=True)
-                           for other in self.sources if other != path), self.tip)
+        for family, path in zip(families, self.sources, strict=True):
+            for other in self.sources:
+                if other != path:
+                    self.record(owned[family], other, self.tip)
         partitions = (tuple(StyleUnitAssignment(family, (family,)) for family in families),
                       (StyleUnitAssignment("names", families),))
         selections: list[set[tuple[str, str]]] = []
@@ -661,7 +676,9 @@ class StylePlanTests(StylePlanFixture):
         ledger = self.ledger()
         ledger.ticket_add("4001", ticket_owner_id("names"), "read", "names", "crates/alpha", [self.sources[0]], [names])
         ledger.ticket_add("4002", ticket_owner_id("names"), "read", "types", "crates/beta", [self.sources[2]], [types])
-        self.record_cells(((types, path) for path in self.sources if path != self.sources[2]), self.tip)
+        for path in self.sources:
+            if path != self.sources[2]:
+                self.record(types, path, self.tip)
 
         ticket = self.select_for_family("names", self.plan)
 
@@ -689,7 +706,9 @@ class StylePlanTests(StylePlanFixture):
         self.sync()
         names_issue = self.approved_decision(names, self.sources[:1], "type", name="names")
         types_issue = self.approved_decision(types, self.sources[2:3], "type", name="types")
-        self.record_cells(((rule, path) for rule in (names, types) for path in self.sources), self.tip)
+        for rule in (names, types):
+            for path in self.sources:
+                self.record(rule, path, self.tip)
 
         ticket = self.select_for_family("names", self.plan)
 
@@ -839,7 +858,8 @@ class StylePlanTests(StylePlanFixture):
         self.tip = self.commit()
         self.sync()
         self.unit_takes_tip()
-        self.record_cells(((read, path) for path in self.sources[1:]), self.tip)
+        for path in self.sources[1:]:
+            self.record(read, path, self.tip)
 
         self.assertEqual(next(cell.state for cell in self.ledger().cells(read) if cell.path == self.sources[0]), "stale")
         self.assertEqual(self.candidates(), ())
@@ -855,7 +875,9 @@ class StylePlanTests(StylePlanFixture):
         self.tip = self.commit()
         self.sync()
         self.unit_takes_tip()
-        self.record_cells(((rule, path) for path in self.sources[1:] for rule in (structure, read)), self.tip)
+        for path in self.sources[1:]:
+            self.record(structure, path, self.tip)
+            self.record(read, path, self.tip)
         self.assertEqual(next(cell.state for cell in self.ledger().cells(structure) if cell.path == self.sources[0]), "stale")
         self.assertEqual(self.candidates("modules"), ())
         self.assertEqual(self.candidates(), (
@@ -874,7 +896,8 @@ class StylePlanTests(StylePlanFixture):
         self.tip = self.commit()
         self.sync()
         self.unit_takes_tip()
-        self.record_cells(((read, path) for path in self.sources[1:]), self.tip)
+        for path in self.sources[1:]:
+            self.record(read, path, self.tip)
 
         self.assertEqual(self.candidates(), (
             style_plan.TicketSelection("read", "names", "crates/alpha", (self.sources[0],), (read,)),
@@ -888,7 +911,8 @@ class StylePlanTests(StylePlanFixture):
         self.tip = self.commit()
         self.sync()
         self.unit_takes_tip()
-        self.record_cells(((read, path) for path in self.sources[1:]), self.tip)
+        for path in self.sources[1:]:
+            self.record(read, path, self.tip)
         self.assertEqual(self.candidates(), ())
 
         for status in ("closed", "approved", "declined"):
@@ -906,7 +930,8 @@ class StylePlanTests(StylePlanFixture):
         self.tip = self.commit()
         self.sync()
         self.unit_takes_tip()
-        self.record_cells(((read, path) for path in self.sources[1:]), self.tip)
+        for path in self.sources[1:]:
+            self.record(read, path, self.tip)
 
         self.assertEqual(self.candidates(), (
             style_plan.TicketSelection("read", "names", "crates/alpha", (self.sources[0],), (read,)),
@@ -920,7 +945,8 @@ class StylePlanTests(StylePlanFixture):
         self.tip = self.commit()
         self.sync()
         self.unit_takes_tip()
-        self.record_cells(((read, path) for path in self.sources[1:]), self.tip)
+        for path in self.sources[1:]:
+            self.record(read, path, self.tip)
         self.assertEqual(self.candidates(), ())
 
         ledger = self.ledger()
@@ -945,7 +971,8 @@ class StylePlanTests(StylePlanFixture):
         self.tip = self.commit()
         self.sync()
         self.unit_takes_tip()
-        self.record_cells(((read, path) for path in self.sources[1:]), self.tip)
+        for path in self.sources[1:]:
+            self.record(read, path, self.tip)
 
         self.assertEqual(self.candidates(), (
             style_plan.TicketSelection("read", "names", "crates/alpha", (self.sources[0],), (read,)),

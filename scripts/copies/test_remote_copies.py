@@ -27,7 +27,7 @@ from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 from scripts.buildlog.store import host_name
 from scripts.copies import copies
 from scripts.lib.build_copies_test_support import private_copy_config
-from scripts.copies.copies_test_support import fake_remote_removal, publish_mirror
+from scripts.copies.copies_test_support import copies_environment, fake_remote_removal, publish_mirror
 from scripts.copies.remote_test_support import local_remote_transport, own_cgroup_process_scan, warm_claim_servers
 from scripts.lib import conf, file_lock, scratch
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
@@ -49,10 +49,6 @@ def expected_remote_lease_columns(state: str, session: str, holder_pid: str) -> 
     return state, session, holder_pid
 
 
-def remote_copy_environment(root: Path) -> dict[str, str]:
-    return {**private_copy_config(root).environment, "HOME": str(root)}
-
-
 @final
 class RemoteCopiesTests(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:
@@ -64,15 +60,13 @@ class RemoteCopiesTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.enterContext(mock.patch.dict(os.environ, remote_copy_environment(self.root)))
+        self.enterContext(mock.patch.dict(os.environ, copies_environment(self.root)))
+        private = private_copy_config(self.root)
+        self.enterContext(mock.patch.dict(os.environ, private.environment))
         self.enterContext(own_cgroup_process_scan())
-        self.source = self.root / "checkout"
-        self.mirror = self.root / "mirrors/repository"
-
-    def prepare_source(self) -> None:
         self.source = ImmutableGitSeed.create(self.root, "main", "Copy Tests", "copy@example.invalid",
-                                             {"Cargo.toml": "[workspace]\n", "source.txt": "committed\n",
-                                              "stable.txt": "stable\n"}).checkout
+                                             {"Cargo.toml": "[workspace]\n", "source.txt": "committed\n", "stable.txt": "stable\n"}).checkout
+        self.mirror = self.root / "mirrors/repository"
 
     def remote(self, owner: str = "alpha", path: str = "mirror/repository") -> copies.RemoteMirror:
         return copies.RemoteMirror(owner, copies.SelectedRepository(self.source.name), "host", path, "holder-session")
@@ -359,7 +353,6 @@ class RemoteCopiesTests(unittest.TestCase):
         self.assertEqual(copies.owned_remote_mirrors(str(unit.id)), [])
 
     def test_staged_source_keeps_only_index_content_without_source_changes(self) -> None:
-        self.prepare_source()
         original = self.source / "source.txt"
         _ = original.write_text("staged\n")
         _ = copies.git(self.source, "add", "source.txt")
@@ -384,7 +377,6 @@ class RemoteCopiesTests(unittest.TestCase):
         self.assertEqual((index.read_bytes(), index.stat().st_mtime_ns, original.stat().st_mtime_ns), before)
 
     def test_remote_rsync_keeps_lease_and_owner_metadata(self) -> None:
-        self.prepare_source()
         mirror = self.remote()
         command = copies.remote_rsync(self.source, mirror, self.root / "excludes", [])
         receiver = next(part for part in command if part.startswith("--rsync-path="))
@@ -434,7 +426,8 @@ class RemoteCopiesTests(unittest.TestCase):
             ("missing-status", 0, "", "remote status is missing"),
         )
         for cause, status, remote_output, detail in cases:
-            with self.subTest(cause=cause), mock.patch.dict(os.environ, remote_copy_environment(self.root / cause)):
+            with self.subTest(cause=cause), mock.patch.dict(os.environ, {**copies_environment(self.root / cause),
+                    **private_copy_config(self.root / cause).environment}):
                 mirrors = [self.remote(path=f"mirror/{cause}-{index}") for index in range(2)]
                 for mirror in mirrors:
                     copies.register_remote(mirror)
@@ -720,7 +713,6 @@ signal.pause()
                     receiver.kill()
 
     def test_normal_remote_rsync_releases_the_receiver_lease(self) -> None:
-        self.prepare_source()
         mirror = self.remote(path=str(self.mirror))
         exclude = self.root / "excludes"
         exclude.touch()

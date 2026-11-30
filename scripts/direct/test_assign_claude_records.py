@@ -6,10 +6,9 @@ import unittest
 from scripts.accounts import accounts
 from scripts.production.cli_fixture import process_boundary
 from scripts.direct import assign_claude_test_support as support
-from scripts.direct.assign_claude_native_test_support import ClaudeLauncherFixture
 from scripts.direct.assign_claude_test_support import DIRECT_DIR as DIRECT_DIR
 from scripts.lib.test_models_registry import claude_catalog_environment
-from typing import ClassVar, cast, override
+from typing import cast
 import json
 import os
 import subprocess
@@ -17,20 +16,7 @@ import sys
 from unittest.mock import patch
 
 
-class AssignClaudeLauncherWorkerTests(support.InProcessAssignClaudeLauncherFixture, ClaudeLauncherFixture):
-    completed_setups: ClassVar[dict[str, support.CompletedLauncherSetup]]
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        super().setUpClass()
-        cls.completed_setups = {}
-        cls.addClassCleanup(cls.completed_setups.clear)
-
-    @override
-    def cli_shim(self) -> str:
-        return support.STUB_CLAUDE
-
+class AssignClaudeLauncherWorkerTests(support.InProcessAssignClaudeLauncherFixture):
     def test_a_companion_fix_starts_after_the_resolver_lands_its_round(self) -> None:
         session = self.start_phase("landed-companion")
         self.open_repair_round(session)

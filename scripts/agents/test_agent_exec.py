@@ -14,12 +14,11 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from typing import ClassVar, TypedDict, cast, override
+from typing import TypedDict, cast, override
 import unittest
 from unittest.mock import patch
 
 from scripts.lib import models_registry
-from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import sessions
 from scripts.production.staff_test_support import (
@@ -71,7 +70,6 @@ class CodexCliLauncherTests(NixFixture):
         })
         self.launched = self.root / "codex-start.json"
         self.env.update(AGENT_NOTES_DIR=str(notes),
-                        **interpreter_cache_environment(self.root / "cache"),
                         MODELS_CONFIG_PUBLISH="0", CODEX_CATALOG_SYNC_STATE_FILE=str(registry),
                         CODEX_CONFIG_FILE=str(self.root / "codex.toml"),
                         CODEX_MODELS_CACHE_FILE=str(self.root / "models.json"),
@@ -167,27 +165,17 @@ if "NESTED_LAUNCH" not in os.environ:
 class ClaudeLauncherTests(unittest.TestCase):
     home: Path = Path()
     environment: dict[str, str] = {}
-    home_seed: ClassVar[Path]
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        super().setUpClass()
-        cls.home_seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
-        _ = copy_helpers(cls.home_seed)
-        _ = config_environment(cls.home_seed / "config")
 
     @override
     def setUp(self) -> None:
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _ = subprocess.run(["cp", "-Rp", str(self.home_seed / ".claude"), str(self.home_seed / "config"),
-                            str(self.home)], check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
         notes = self.home / "notes"
         notes.mkdir()
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(self.home), "PATH": os.environ.get("PATH", os.defpath),
             "AGENT_NOTES_DIR": str(notes), "STAFF_FILE": str(self.home / "staff.json"),
-            "CONF_DIR": str(self.home / "config"), "MODELS_CONFIG_FILE": "",
+            **config_environment(self.home / "config"),
             **source_environment(self.home / "sources")}, clear=True)))
+        _ = copy_helpers(self.home)
         _ = (self.home / ".claude.json").write_text("{}")
         for label in ("claude1", "claude3"):
             create_claude_account(label, f"{label}@example.invalid")
@@ -216,8 +204,7 @@ class ClaudeLauncherTests(unittest.TestCase):
         self.environment = {key: value for key, value in os.environ.items() if not key.startswith("CLAUDE")}
         self.environment.update(MODELS_CONFIG_PUBLISH="0", HOME=str(self.home), AGENT_NOTES_DIR=str(notes),
                                 CODEX_CATALOG_SYNC_STATE_FILE=str(registry),
-                                **interpreter_cache_environment(self.home / "cache"),
-                                XDG_STATE_HOME=str(self.home / "state"),
+                                XDG_CACHE_HOME=str(self.home / "cache"), XDG_STATE_HOME=str(self.home / "state"),
                                 PATH=str(binary.parent) + os.pathsep + os.environ["PATH"])
 
     def test_cli_agents_remove_operation_configuration_after_resolving_both_families(self) -> None:

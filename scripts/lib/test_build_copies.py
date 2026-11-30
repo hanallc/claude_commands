@@ -1,7 +1,7 @@
 """Numbered copies retain work, reuse files, and enforce their locks."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout
 import fcntl
@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from typing import ClassVar, cast, override
+from typing import cast, override
 import unittest
 from unittest import mock
 
@@ -32,48 +32,23 @@ from scripts.production import staff
 
 
 class BuildCopiesTests(unittest.TestCase):
-    fixture_seed: ClassVar[Path]
-    fixture_base: ClassVar[str]
-    fixture_environment: ClassVar[Mapping[str, str]]
     root: Path = Path()
     source: Path = Path()
     base: str = ""
 
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        cls.fixture_seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory())).resolve()
-        configuration = private_copy_config(cls.fixture_seed)
-        cls.fixture_environment = configuration.environment
-        source = cls.fixture_seed / "source-folder"
-        source.mkdir()
-        builder = cls("runTest")
-        with mock.patch.dict(os.environ, cls.fixture_environment):
-            _ = builder.git(source, "init", "-q", "-b", "trunk")
-            _ = builder.git(source, "remote", "add", "origin", "git@example.invalid:group/widget.git")
-            _ = (source / "same.txt").write_text("unchanged\n")
-            _ = (source / "change.txt").write_text("first commit\n")
-            _ = (source / ".gitignore").write_text("target/\n")
-            cls.fixture_base = commit_repository(source, "first")
-
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        _ = subprocess.run(["cp", "-Rp", f"{self.fixture_seed}/.", str(self.root)],
-                           check=True, timeout=TEST_HANG_GUARD_SECS)
-        seed_prefix = f"{self.fixture_seed}/"
-        case_prefix = f"{self.root}/"
-        settings = self.root / "config"
-        for name in ("build_folders.conf", "copies.conf"):
-            path = settings / name
-            _ = path.write_text(path.read_text().replace(seed_prefix, case_prefix))
-        environment = {
-            key: case_prefix + value.removeprefix(seed_prefix) if value.startswith(seed_prefix) else value
-            for key, value in self.fixture_environment.items()
-        }
-        self.enterContext(mock.patch.dict(os.environ, environment))
+        configuration = private_copy_config(self.root)
+        self.enterContext(mock.patch.dict(os.environ, configuration.environment))
         self.source = self.root / "source-folder"
-        self.base = self.fixture_base
+        self.source.mkdir()
+        _ = self.git(self.source, "init", "-q", "-b", "trunk")
+        _ = self.git(self.source, "remote", "add", "origin", "git@example.invalid:group/widget.git")
+        _ = (self.source / "same.txt").write_text("unchanged\n")
+        _ = (self.source / "change.txt").write_text("first commit\n")
+        _ = (self.source / ".gitignore").write_text("target/\n")
+        self.base = commit_repository(self.source, "first")
 
     def git(self, folder: Path, *arguments: str) -> str:
         return subprocess.run(["git", "-C", str(folder), *arguments], check=True, capture_output=True,
