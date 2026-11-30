@@ -1422,10 +1422,11 @@ class LinkedAnswerChanged(the_list.ListError):
     """A linked change has an answer the form did not show."""
 
 
-def mark_linked_changes_read(root: Path, keeper: staff.StaffId, observed: Mapping[str, str], item: the_list.ListItem) -> bool:
+def mark_linked_changes_read(root: Path, keeper: staff.StaffId, observed: Mapping[str, str],
+                             item: the_list.ListItem) -> frozenset[the_list.ReturnedAnswerId]:
     """Check every linked answer before marking any of them read."""
     if not item.reviews:
-        return False
+        return frozenset()
     members = staff.snapshot()
     changes = item_changes(ListRecord(keeper, item),
                            review_page.read_linked_changes(root, set(item.reviews), members, zone=user_zone()))
@@ -1445,7 +1446,8 @@ def mark_linked_changes_read(root: Path, keeper: staff.StaffId, observed: Mappin
         writes.append((source, production, answer.time))
     for source, production, stamp in writes:
         change_review.record_review_log(source.path, source.row['#'], 'Marked read', production, event_time=stamp)
-    return bool(observed)
+    # A retry can see the read in the change log before it sees the List receipt.
+    return frozenset(the_list.ReturnedAnswerId(key, revision) for key, revision in observed.items())
 
 
 def render_item_changes(changes: ItemChangesSection, browser: change_page.ReviewBrowser | None,
@@ -1455,12 +1457,12 @@ def render_item_changes(changes: ItemChangesSection, browser: change_page.Review
     rows: list[str] = []
     closed = 0
     for change, target in changes.items:
-        source = change.source
-        assert isinstance(source, review_items.ChangeSource)
         key = html.escape(change.key, quote=True)
         identity = html.escape(f'{target.keeper}-{target.item}-{change.key}', quote=True)
         verdict = review_page.linked_change_verdict(change)
-        closed += verdict == 'works'
+        state = review_page.linked_change_state(change)
+        works = state is review_items.ReviewState.DONE and verdict == 'works'
+        closed += works
         marker = question_path.NEW_ANSWER_HTML if change.key in unread else ''
         actions = review_page.linked_change_actions(change)
         buttons = ''.join(
@@ -1470,10 +1472,10 @@ def render_item_changes(changes: ItemChangesSection, browser: change_page.Review
             for action, label, icon in (('works', 'Works', 'thumbs-up'), ('not works', 'Does not work', 'thumbs-down')))
         pending = ('<span class="change-check-pending" role="img" aria-label="Showrunner check pending" '
                    + 'title="Showrunner check pending">' + change_icon('search-check') + '</span>'
-                   if change.state is not review_items.ReviewState.DONE and source.slots.validation_requested else '')
+                   if state is review_items.ReviewState.VALIDATING else '')
         fields = (html.escape(json.dumps(review_page.linked_change_fields(change, target, browser)), quote=True)
                   if browser is not None else '')
-        title_class = ' class="change-closed"' if verdict == 'works' else ''
+        title_class = ' class="change-closed"' if works else ''
         rows.append(f'<li data-studio-change="{key}"><details><summary id="change-{identity}">'
                     + f'<span class="list-chevron" aria-hidden="true">›</span><span{title_class}>'
                     + html.escape(change.title) + '</span>' + marker

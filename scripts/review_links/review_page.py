@@ -1467,6 +1467,14 @@ def linked_change_verdict(item: ReviewItem) -> str:
     return 'not works' if re.match(r'^not works(?:\s|:|$)', verdict, re.IGNORECASE) else ''
 
 
+def linked_change_state(item: ReviewItem) -> ReviewState:
+    source = item.source
+    assert isinstance(source, review_items.ChangeSource)
+    if change_review.linked_reviewed_fault(source.row):
+        return review_items.change_state(source.row | {'Verdict': ''}, source.slots)
+    return item.state
+
+
 def linked_change_answer(item: ReviewItem) -> review_events.ReviewLog | None:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
@@ -1496,13 +1504,14 @@ def linked_change_actions(item: ReviewItem) -> tuple[str, ...]:
     assert isinstance(source, review_items.ChangeSource)
     if not isinstance(source.assignment.production, Path) or source.row.get('Verdict') == change_review.WITHDRAWN:
         return ()
-    if item.state is ReviewState.DONE:
+    state = linked_change_state(item)
+    if state in (ReviewState.DONE, ReviewState.WAITING):
         return ('works', 'not works', 'feedback')
-    if item.state is ReviewState.VALIDATING:
+    if state is ReviewState.VALIDATING:
         question = () if isinstance(source.slots.question, change_page.OpenQuestion) else item.actions
         return ('works', 'not works', 'feedback', *question)
-    if item.state is ReviewState.WAITING:
-        return ('works', 'not works', 'feedback')
+    if state is ReviewState.OPEN and item.state is ReviewState.DONE:
+        return ('works', 'not works', 'validate', 'feedback', 'question')
     return item.actions
 
 
@@ -1734,9 +1743,10 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
     if linked is not None:
         age = max(0, int((the_list.now() - item.times.filed).total_seconds() // 60))
         age_label = f'{age // 1440} d' if age >= 1440 else f'{age // 60} h' if age >= 60 else f'{age} min'
-        tone = ' change-open' if item.state is ReviewState.OPEN else ''
+        state = linked_change_state(item)
+        tone = ' change-open' if state is ReviewState.OPEN else ''
         meta = (f'<div class="review-box-meta"><span>{html.escape(item.id)}</span><span>Change</span>'
-                + names.html(item.owner, owner) + f'<span class="list-state{tone}">{item.state}</span>'
+                + names.html(item.owner, owner) + f'<span class="list-state{tone}">{state}</span>'
                 + f'<time datetime="{item.times.filed.isoformat()}">{age_label}</time></div>')
         log = record_table.log_panel(log_id, log_html(item, inputs, owner))
         return ('<div class="studio-change-card">' + meta + '<div data-review-body>' + body + '</div>'

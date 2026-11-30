@@ -2652,8 +2652,35 @@ def linked_verdict(row: Mapping[str, str], *, attempt: str = '') -> str:
     return '' if attempt else row.get('Verdict', '')
 
 
+def linked_reviewed_fault(row: Mapping[str, str]) -> bool:
+    """Check if a linked row has a failed verdict in the Reviewed table."""
+    verdict = row.get('Verdict', '')
+    return bool(row.get(ITEM) and verdict and verdict != WITHDRAWN and not lands(verdict))
+
+
+def _retain_reviewed_fault(cells: dict[str, str], verdict: str, stamp: datetime) -> None:
+    events = list(review_events.decode(_plain(cells.get('Review log', ''))))
+    marker = LIST_VERDICT_MARK + 'standalone-' + uuid4().hex
+    for index in range(len(events) - 1, -1, -1):
+        event = events[index]
+        if event.feedback_request_id.startswith(LIST_VERDICT_MARK):
+            break
+        if event.words == verdict and event.who == 'nate' and not event.feedback_request_id:
+            events[index] = replace(event, feedback_request_id=marker)
+            cells['Review log'] = _cell(review_events.encode(tuple(events)))
+            return
+    try:
+        saved = datetime.fromisoformat(_plain(cells.get('Date', '')))
+    except ValueError:
+        saved = stamp
+    if saved.tzinfo is None:
+        saved = saved.replace(tzinfo=stamp.tzinfo)
+    events.append(review_events.ReviewLog(saved, 'nate', verdict, marker))
+    cells['Review log'] = _cell(review_events.encode(tuple(events)))
+
+
 def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
-                          day: date, attempt: str) -> VerdictRecorded:
+                          day: date, attempt: str | None) -> VerdictRecorded:
     """Keep the source fields when a linked change moves between tables."""
     for section in (SECTION, REVIEWED):
         if not any(line.strip() == section for line in lines):
@@ -2665,8 +2692,11 @@ def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
             break
     else:
         raise ChangeReviewError(f'{row} is no longer on the review list')
-    event = review_events.ReviewLog(datetime.now(user_zone()), 'nate', verdict, LIST_VERDICT_MARK + attempt)
-    append_row_review_log(cells, event)
+    stamp = datetime.now(user_zone())
+    if attempt is None:
+        _retain_reviewed_fault(cells, verdict, stamp)
+    else:
+        append_row_review_log(cells, review_events.ReviewLog(stamp, 'nate', verdict, LIST_VERDICT_MARK + attempt))
     target = REVIEWED if lands(verdict) else SECTION
     if target == REVIEWED:
         if not any(line.strip() == REVIEWED for line in lines):
@@ -2681,6 +2711,15 @@ def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
     columns, first, _ = _table(path, lines, target)
     _insert(lines, first, [_row(path, columns, {**dict.fromkeys(columns, ''), **cells})])
     return VerdictRecorded(row_merge(cells))
+
+
+def reopen_linked_fault(path: Path, row: Mapping[str, str], production: Path) -> None:
+    """Move a linked fault to To review before the next check or question."""
+    day = today()
+    local_row = row['#']
+    _ = _edit(path, production, day,
+              lambda lines: _write_linked_verdict(path, lines, local_row, row['Verdict'], day, None),
+              lambda _: f'reopen {local_row}')
 
 
 def _move_to_reviewed(path: Path, lines: list[str], cells: dict[str, str], verdict: str, day: date) -> None:

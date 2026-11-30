@@ -2693,7 +2693,8 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             current = answer_row(page, row_id)
             if linked is None and change_on_list(current):
                 raise ChangeHandoffRefused("Open the report on the List.")
-            if current.get("Verdict"):
+            reviewed_fault = linked is not None and change_review.linked_reviewed_fault(current)
+            if current.get("Verdict") and not reviewed_fault:
                 raise ChangeHandoffRefused("this row already has a saved answer")
             slots = status.slots(page, row_id)
             if during_validation:
@@ -2718,6 +2719,8 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             _ = row_production(page, row)
             destination = file_work(current)
             if linked is not None and outcome in ("question", "validate"):
+                if reviewed_fault:
+                    change_review.reopen_linked_fault(page.review_list, current, message_page.production)
                 retain_linked_exchange(status, page, current, slots, message_page.production)
             if outcome == "validate":
                 _ = next_item.move_to_end(next_item.CHANGE, page.production, key=queue_key(page, row_id), prepared=prepared)

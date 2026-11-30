@@ -5626,11 +5626,11 @@ def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
                 yield change
 
 
-def unread_answer_ids(item: ListItem) -> frozenset[UnreadAnswerId]:
+def unread_answer_ids(item: ListItem, *, linked_answers: Iterable[UnreadAnswerId] = ()) -> frozenset[UnreadAnswerId]:
     """Find replies that still need acknowledgment."""
     question = isinstance(item.native_question, NativeQuestionItem)
     read_times: list[datetime] = []
-    answers: set[UnreadAnswerId] = set()
+    answers = set(linked_answers)
     changes = _unread_question_replies(item) if question else _unread_changes(item, include_park_receipts=True)
     for change in changes:
         content = change.what
@@ -5667,7 +5667,7 @@ def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
 def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                    update: UnreadUpdate | NoUnreadUpdate | ReadCurrentUpdate,
                    page_request: PageRequest | NoPageRequest,
-                   read_linked_answers: Callable[[ListItem], bool] | None = None) -> ListEdit:
+                   read_linked_answers: Callable[[ListItem], frozenset[ReturnedAnswerId]] | None = None) -> ListEdit:
     """Return the result and the item read under the write lock.
 
     Mark read of an unread answer keeps the state of an ordinary item.
@@ -5683,9 +5683,11 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                 if isinstance(item.owner, UnassignedOwner):
                     raise ListError("The question has no owner for your words.")
                 console_text.require(page_request.words, "list field", refusal=ListError)
-        shown_linked_answer = read_linked_answers(item) if read_linked_answers is not None else False
+        linked_answers: frozenset[ReturnedAnswerId] = (
+            read_linked_answers(item) if read_linked_answers is not None else frozenset())
+        unread_answers = unread_answer_ids(item, linked_answers=linked_answers)
         if question:
-            if not question_can_mark_read(item, unread_answer_ids(item), shown_linked_answer=shown_linked_answer):
+            if not question_can_mark_read(item, unread_answers):
                 raise ListError(NEW_ANSWER_REFUSAL)
             if item.state is not ItemState.ANSWERED:
                 return _clear_unread(item)
@@ -5693,7 +5695,6 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
             return _move_question(item, QuestionMove.READ, state, moment, source, closing_words="Read by nate")
         if changed:
             return item
-        unread_answers = unread_answer_ids(item)
         read = _clear_unread(item)
         if unread_answers or not isinstance(page_request, PageRequest) or not _waits_for_nate(item, moment):
             return read
