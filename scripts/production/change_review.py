@@ -32,7 +32,7 @@ import stat
 import subprocess
 import sys
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
@@ -2210,6 +2210,8 @@ class _ListItemsAPI(Protocol):
     def file_change_verdict_report(self, saved_identity: str, key: str, words: str, *, title: str
                                    ) -> investigation.ListDestination | investigation.NoListDestination: ...
 
+    def apply_linked_change_fault(self, keeper: staff.StaffId, identity: str, key: str, attempt: str, words: str) -> None: ...
+
     def remap_change_item_keys(self, names: change_routing.ListRowRemap,
                                original_keys: Mapping[str, str],
                                locks: ExitStack | None) -> dict[Path, bytes]: ...
@@ -2386,7 +2388,13 @@ _held_review_locks: ContextVar[frozenset[Path]] = ContextVar("held_review_locks"
 
 @contextmanager
 def _list_lock(path: Path) -> Generator[None]:
-    folder = path.parent.resolve()
+    with _list_directory_lock(path.parent):
+        yield
+
+
+@contextmanager
+def _list_directory_lock(folder: Path) -> Generator[None]:
+    folder = folder.resolve()
     held = _held_review_locks.get()
     if folder in held:
         yield
@@ -2429,10 +2437,25 @@ def checked_review_write(path: Path, root: Path, check: Callable[[], Result]) ->
 
 
 @contextmanager
+def _list_image_lock(folder: Path) -> Generator[None]:
+    """Lock the Review directory and then the shared images."""
+    with _list_directory_lock(folder), _image_reference_lock():
+        yield
+
+
+@contextmanager
+def linked_answer_read_lock(root: Path) -> Generator[None]:
+    """Keep change answers stable while the List saves a read."""
+    folder = change_routing.lists_directory_if_configured()
+    with (review_delivery_lock(root),
+          _list_image_lock(folder) if folder is not None and folder.is_dir() else nullcontext()):
+        yield
+
+
+@contextmanager
 def item_link_write(path: Path) -> Generator[None]:
     """Keep the List destination stable until the Review row saves its Item."""
-    # Acquire the Review directory before the image lock, and the image lock before the List destination lock.
-    with _list_lock(path), _image_reference_lock(), record_store.list_destination_lock():
+    with _list_image_lock(path.parent), record_store.list_destination_lock():
         yield
 
 
@@ -2601,10 +2624,96 @@ def row_merge(cells: dict[str, str]) -> RecordedMerge | MergeNotRecorded:
     return RecordedMerge(text) if text else MergeNotRecorded()
 
 
+LIST_VERDICT_MARK = 'list-verdict:'
+
+
+def linked_verdict(row: Mapping[str, str], *, attempt: str = '') -> str:
+    """Read the verdict of a linked change, including an open fault."""
+    for event in reversed(review_events.decode(row.get('Review log', ''))):
+        if event.feedback_request_id.startswith(LIST_VERDICT_MARK):
+            if attempt:
+                return event.words if event.feedback_request_id == LIST_VERDICT_MARK + attempt else ''
+            if row.get('Verdict'):
+                break
+            return event.words
+    return '' if attempt else row.get('Verdict', '')
+
+
+def linked_reviewed_fault(row: Mapping[str, str]) -> bool:
+    """Check if a linked row has a failed verdict in the Reviewed table."""
+    verdict = row.get('Verdict', '')
+    return bool(row.get(ITEM) and verdict and verdict != WITHDRAWN and not lands(verdict))
+
+
+def _retain_reviewed_fault(cells: dict[str, str], verdict: str, stamp: datetime) -> None:
+    events = list(review_events.decode(_plain(cells.get('Review log', ''))))
+    marker = LIST_VERDICT_MARK + 'standalone-' + uuid4().hex
+    for index in range(len(events) - 1, -1, -1):
+        event = events[index]
+        if event.feedback_request_id.startswith(LIST_VERDICT_MARK):
+            break
+        if event.words == verdict and event.who == 'nate' and not event.feedback_request_id:
+            events[index] = replace(event, feedback_request_id=marker)
+            cells['Review log'] = _cell(review_events.encode(tuple(events)))
+            return
+    try:
+        saved = datetime.fromisoformat(_plain(cells.get('Date', '')))
+    except ValueError:
+        saved = stamp
+    if saved.tzinfo is None:
+        saved = saved.replace(tzinfo=stamp.tzinfo)
+    events.append(review_events.ReviewLog(saved, 'nate', verdict, marker))
+    cells['Review log'] = _cell(review_events.encode(tuple(events)))
+
+
+def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
+                          day: date, attempt: str | None) -> VerdictRecorded:
+    """Keep the source fields when a linked change moves between tables."""
+    for section in (SECTION, REVIEWED):
+        if not any(line.strip() == section for line in lines):
+            continue
+        columns, first, end = _table(path, lines, section)
+        index = next((index for index in range(first, end) if lines[index].startswith(f'| {row} |')), None)
+        if index is not None:
+            cells = dict(zip(columns, _cells(lines.pop(index))))
+            break
+    else:
+        raise ChangeReviewError(f'{row} is no longer on the review list')
+    stamp = datetime.now(user_zone())
+    if attempt is None:
+        _retain_reviewed_fault(cells, verdict, stamp)
+    else:
+        append_row_review_log(cells, review_events.ReviewLog(stamp, 'nate', verdict, LIST_VERDICT_MARK + attempt))
+    target = REVIEWED if lands(verdict) else SECTION
+    if target == REVIEWED:
+        if not any(line.strip() == REVIEWED for line in lines):
+            _insert(lines, len(lines), list(("\n" + BODY[BODY.index(REVIEWED):]).splitlines(keepends=True)))
+        cells.update(Verdict=_cell(verdict), Date=day.isoformat())
+    else:
+        _ = cells.pop('Verdict', None)
+        _ = cells.pop('Date', None)
+    for column, value in cells.items():
+        if value:
+            _add_column(path, lines, target, column)
+    columns, first, _ = _table(path, lines, target)
+    _insert(lines, first, [_row(path, columns, {**dict.fromkeys(columns, ''), **cells})])
+    return VerdictRecorded(row_merge(cells))
+
+
+def reopen_linked_fault(path: Path, row: Mapping[str, str], production: Path) -> None:
+    """Move a linked fault to To review before the next check or question."""
+    day = today()
+    local_row = row['#']
+    _ = _edit(path, production, day,
+              lambda lines: _write_linked_verdict(path, lines, local_row, row['Verdict'], day, None),
+              lambda _: f'reopen {local_row}')
+
+
 def _move_to_reviewed(path: Path, lines: list[str], cells: dict[str, str], verdict: str, day: date) -> None:
     """Write a closed row with its merge, history and recorded production."""
+    retain_fields = verdict == WITHDRAWN or bool(cells.get(ITEM))
     member = None
-    if verdict != WITHDRAWN:
+    if not retain_fields:
         identity = staff.initial_snapshot()
         member = identity.by_id(staff.StaffId(_plain(cells.get(PRODUCTION, ""))))
         if member is not None:
@@ -2624,7 +2733,7 @@ def _move_to_reviewed(path: Path, lines: list[str], cells: dict[str, str], verdi
     if cells.get(KIND):
         for column in (KIND, CHECK, PRODUCTION):
             _add_column(path, lines, REVIEWED, column)
-    if verdict == WITHDRAWN:
+    if retain_fields:
         for column, value in cells.items():
             if value:
                 _add_column(path, lines, REVIEWED, column)
@@ -2655,7 +2764,7 @@ def _verdict_write(
             return VerdictConflict(_plain(cells.get("Verdict", "")), _plain(cells.get("Date", "")))
         cells = dict(zip(columns, _cells(lines.pop(index))))
         image = _plain(cells.get(IMAGE, ""))
-        if image:
+        if image and not cells.get(ITEM):
             removed_image = image
             cells[IMAGE] = ""
         if superseded:
@@ -2695,7 +2804,7 @@ def record_verdict(
     publish: Callable[[Path, str], None] | None = None, superseded: str = '',
     commit_warning: Callable[[str], None] | None = None, file_linked_report: bool = False,
 ) -> VerdictRecorded | VerdictAlreadyRecorded | VerdictConflict:
-    """Record a verdict once and remove its image when no row uses it."""
+    """Record a verdict once. Remove unused images from unlinked rows."""
     change = _verdict_write(path, row, verdict, day, superseded=superseded, file_linked_report=file_linked_report)
     result = _edit(path, production, day, change.write, lambda _: f"verdict {row}",
                    report_warning=commit_warning or report_warning, publish=publish)
@@ -2927,7 +3036,9 @@ def append_row_review_log(cells: dict[str, str], event: review_events.ReviewLog)
     cells["Review log"] = _cell(review_events.encode(review_events.append(events, event)))
 
 
-def _append_review_log(path: Path, lines: list[str], row: str, event: review_events.ReviewLog) -> None:
+def _append_review_log(path: Path, lines: list[str], row: str, event: review_events.ReviewLog, *,
+                       legacy: review_events.ReviewLog | None = None,
+                       before: review_events.ReviewLog | None = None) -> None:
     for section in (SECTION, REVIEWED):
         if not any(line.strip() == section for line in lines):
             continue
@@ -2938,18 +3049,33 @@ def _append_review_log(path: Path, lines: list[str], row: str, event: review_eve
         columns, first, end = _table(path, lines, section)
         index = next(index for index in range(first, end) if lines[index].startswith(f"| {row} |"))
         cells = dict(zip(columns, _cells(lines[index])))
-        append_row_review_log(cells, event)
+        if legacy is None and before is None:
+            append_row_review_log(cells, event)
+        else:
+            events = review_events.decode(_plain(cells.get("Review log", "")))
+            if not any(saved.feedback_request_id == event.feedback_request_id for saved in events):
+                anchor = legacy or before
+                assert anchor is not None
+                event_index = len(events) - 1 - events[::-1].index(anchor)
+                tail = event_index
+                if legacy is not None:
+                    event = replace(legacy, feedback_request_id=event.feedback_request_id)
+                    tail += 1
+                cells["Review log"] = _cell(review_events.encode((*events[:event_index], event, *events[tail:])))
         lines[index] = _row(path, columns, cells)+"\n"
         return
 
 
 def record_review_log(path: Path, row: str, words: str, production: Path, who: str = "nate", *,
                       feedback_request_id: str = "",
-                      event_time: datetime | Literal["write-time"] = "write-time") -> None:
+                      event_time: datetime | Literal["write-time"] = "write-time",
+                      legacy: review_events.ReviewLog | None = None,
+                      before: review_events.ReviewLog | None = None) -> None:
     """Keep the user's Review action in the authoritative table row."""
     now = datetime.now().astimezone(user_zone())
     event = review_events.ReviewLog(now if event_time == "write-time" else event_time, who, words, feedback_request_id)
-    _edit(path, production, now.date(), lambda lines: _append_review_log(path, lines, row, event),
+    _edit(path, production, now.date(), lambda lines: _append_review_log(
+        path, lines, row, event, legacy=legacy, before=before),
           lambda _: f"review {row}")
 
 
@@ -3061,6 +3187,19 @@ NO_SAVED_WAIT_LOG_DESTINATION = NoSavedWaitLogDestination()
 
 
 @dataclass(frozen=True)
+class LinkedVerdictTarget:
+    keeper: staff.StaffId
+    item: str
+    attempt: str
+    validation_attempt: str = ''
+    fault_words: str = ''
+
+    def apply_fault(self, path: Path, row: str) -> None:
+        key = path.stem.removeprefix(PREFIX) + '/' + row
+        _list_items_api().apply_linked_change_fault(self.keeper, self.item, key, self.attempt, self.fault_words)
+
+
+@dataclass(frozen=True)
 class PendingVerdictCleanup:
     """Remove the saved row's scratch folders after the response."""
 
@@ -3072,6 +3211,7 @@ class PendingVerdictCleanup:
     superseded_wait: str = ''
     wait_log: WaitSupersessionDestination | NoSavedWaitLogDestination = NO_SAVED_WAIT_LOG_DESTINATION
     require_git_commit: bool = True
+    list_target: LinkedVerdictTarget | None = None
 
     @classmethod
     def for_row(cls, root: Path, path: Path, row: str) -> PendingVerdictCleanup:
@@ -3110,6 +3250,11 @@ class PendingVerdictCleanup:
                                    and event.words.endswith(' before the answer arrived.')), '')
                     cleanup = replace(cleanup, superseded_wait=reason)
                     break
+        if 'list_target' in fields:
+            target = cast(dict[str, str], fields['list_target'])
+            cleanup = replace(cleanup, list_target=LinkedVerdictTarget(
+                staff.StaffId(target['keeper']), target['item'], target['attempt'],
+                target.get('validation_attempt', ''), target.get('fault_words', cleanup.verdict.partition(': ')[2])))
         return cleanup
 
     def commit_failed(self, reason: str) -> None:
@@ -3135,6 +3280,11 @@ class PendingVerdictCleanup:
             fields['require_git_commit'] = False
         if isinstance(self.wait_log, WaitSupersessionDestination):
             fields['wait_log'] = self.wait_log.fields()
+        if self.list_target is not None:
+            fields['list_target'] = {'keeper': self.list_target.keeper, 'item': self.list_target.item,
+                                     'attempt': self.list_target.attempt,
+                                     'validation_attempt': self.list_target.validation_attempt,
+                                     'fault_words': self.list_target.fault_words}
         write_text_atomic(self.intent, json.dumps(fields)+'\n', new_file_mode=0o600)
 
     def finish(self, closeout: Callable[[PendingVerdictCleanup], None]) -> list[str]:
@@ -3194,13 +3344,44 @@ def clear_change_later(path: Path, row: str) -> Generator[None, None, None]:
         yield
 
 
-def _cleared_validation(delivery: Path, slots: delivery_state.DeliverySlots) -> str:
-    fields = cast(dict[str, object], json.loads(delivery.read_text()))
+COMPLETED_VALIDATION = 'completed_validation'
+
+
+def _cleared_validation(delivery: Path, slots: delivery_state.DeliverySlots, *, linked: bool,
+                        completed_attempt: str = '') -> str:
+    fields = delivery_state.read_fields(delivery)
     # A null slot prevents older fields from restoring the completed validation.
     fields["validation"] = None
-    if isinstance(slots.question, delivery_state.OpenQuestion):
+    if completed_attempt:
+        fields[COMPLETED_VALIDATION] = completed_attempt
+    else:
+        _ = fields.pop(COMPLETED_VALIDATION, None)
+    if not linked and isinstance(slots.question, delivery_state.OpenQuestion):
         fields["question"] = None
     return json.dumps(fields)+"\n"
+
+
+def _saved_validation_retry(delivery: Path, slots: delivery_state.DeliverySlots, validation_id: str,
+                            path: Path, row: str, verdict: str, *, lines: list[str] | None = None
+                            ) -> VerdictAlreadyRecorded | VerdictConflict | None:
+    """Confirm a retry of a saved Works check with the same validation ID."""
+    if not validation_id or slots.validation_requested:
+        return None
+    try:
+        fields = delivery_state.read_fields(delivery)
+    except (OSError, ValueError):
+        return None
+    if fields.get(COMPLETED_VALIDATION) != validation_id:
+        return None
+    if lines is None:
+        lines = read(path).splitlines(keepends=True)
+    for _, _, cells in _row_locations(path, lines, row, (REVIEWED,)):
+        saved, day = _plain(cells.get('Verdict', '')), _plain(cells.get('Date', ''))
+        if cells.get(ITEM) and lands(saved):
+            if saved == verdict:
+                return VerdictAlreadyRecorded(saved, day, row_merge(cells))
+            return VerdictConflict(saved, day)
+    return None
 
 
 def _validation_fault_output(shown: str) -> list[str]:
@@ -3220,14 +3401,20 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
     delivery = change_routing.delivery_path(root, path, local_row)
     with review_delivery_lock(root):
         slots = change_routing.delivery_slots(delivery)
-        if superseded and isinstance(cleanup, PendingVerdictCleanup):
+        retry = _saved_validation_retry(delivery, slots, validation_id, path, local_row, verdict)
+        if retry is not None:
+            return _verdict_output(path, local_row, shown, verdict, retry, warnings, cleanup=cleanup)
+        if isinstance(cleanup, PendingVerdictCleanup) and (superseded or cleanup.list_target is not None):
             slots = replace(slots, validation=delivery_state.NoDelivery(), question=delivery_state.NoQuestion())
         try:
             _require_verdict_exchange(slots, verdict, validation_id)
         except ChangeReviewError as error:
             return VerdictRefused([], str(error))
-        if slots.validation_requested and not lands(verdict) and any(item["#"] == local_row for item in pending(path)):
-            cleared = _cleared_validation(delivery, slots)
+        checking = (next((record for record in review_rows(path) if record["#"] == local_row), None)
+                    if slots.validation_requested else None)
+        linked = checking is not None and bool(checking.get(ITEM))
+        if checking is not None and not checking.get("Verdict") and not lands(verdict):
+            cleared = _cleared_validation(delivery, slots, linked=linked)
             event = _validation_fault_event(production, verdict)
             _edit(path, production, event.time.date(), lambda lines: _append_review_log(path, lines, local_row, event),
                   lambda _: f"review {local_row}", report_warning=warnings.append)
@@ -3244,13 +3431,24 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
                 except VerdictDurabilityUnconfirmed:
                     cleanup.sync()
 
-        if isinstance(cleanup, NoVerdictCleanup):
+        if isinstance(cleanup, PendingVerdictCleanup) and cleanup.list_target is not None:
+            day = today()
+            attempt = cleanup.list_target.attempt
+            result = _edit(path, production, day,
+                           lambda lines: _write_linked_verdict(path, lines, local_row, verdict, day, attempt),
+                           lambda _: f'verdict {local_row}', publish=publish,
+                           report_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append)
+        elif isinstance(cleanup, NoVerdictCleanup):
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
                                     file_linked_report=file_linked_report)
         else:
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
                                     publish=publish, superseded=superseded, file_linked_report=file_linked_report,
                                     commit_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append)
+        if linked and not isinstance(result, VerdictConflict):
+            with clear_change_later(path, local_row):
+                write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=True,
+                                                               completed_attempt=validation_id if lands(verdict) else ''))
     return _verdict_output(path, local_row, shown, verdict, result, warnings, cleanup=cleanup)
 
 
@@ -3871,16 +4069,27 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
         def record(lines: list[str]) -> Callable[[], list[str]]:
             delivery = change_routing.delivery_path(review_root, path, target.row)
             slots = change_routing.delivery_slots(delivery)
+            retry = _saved_validation_retry(delivery, slots, validation_id, path, target.row, verdict, lines=lines)
+            if isinstance(retry, VerdictConflict):
+                raise ChangeReviewError(f'{target.row} has the verdict "{retry.recorded}" from {retry.day}')
+            if retry is not None:
+                return lambda: _verdict_output(path, target.row, shown, verdict, retry, []).lines
             _require_verdict_exchange(slots, verdict, validation_id)
-            if slots.validation_requested and not lands(verdict):
-                _, first, end = _table(path, lines, SECTION)
-                if any(line.startswith(f"| {target.row} |") for line in lines[first:end]):
-                    cleared_validations[target] = _cleared_validation(delivery, slots)
+            linked = False
+            if slots.validation_requested:
+                pending_row = next((row for row in _review_table(path, lines, SECTION) if row["#"] == target.row), None)
+                linked = bool(pending_row and pending_row.get(ITEM))
+                if pending_row is not None and not lands(verdict):
+                    cleared_validations[target] = _cleared_validation(delivery, slots, linked=linked)
                     _append_review_log(path, lines, target.row, _validation_fault_event(doc, verdict))
                     return lambda: _validation_fault_output(shown)
             result = change_verdict.write(lines)
             if isinstance(result, VerdictConflict):
                 raise ChangeReviewError(f'{target.row} has the verdict "{result.recorded}" from {result.day}')
+
+            if linked:
+                cleared_validations[target] = _cleared_validation(delivery, slots, linked=True,
+                                                                  completed_attempt=validation_id)
 
             def after() -> list[str]:
                 change_verdict.after()

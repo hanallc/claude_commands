@@ -3229,6 +3229,20 @@ Send feedback sends the words and transfers the change to the showrunner.
 Each verdict saves the text from **Your words** as its comment.
 The existing `change_review.lands` function decides whether the verdict lands or returns the row.
 
+An open Studio item shows the changes that name the item and have a saved link on it.
+The Changes heading counts Works verdicts as closed.
+The thumbs set or change a verdict without expanding the change.
+A thumb sends the text in **Your words** with the verdict.
+The Studio loads a Review card when the user opens its change row.
+The card shows the change age and an amber **Open** badge.
+The Studio uses a muted title for a change with a **Works** verdict.
+The blue check icon stays visible until the showrunner saves a verdict.
+**Send feedback** saves and sends the words without changing the state of the change or the List item.
+**Ask question** keeps the question and answer with the change.
+The question and answer appear between the Review log and **Your words**.
+A new question keeps the previous answer unread.
+**Mark read** on the List item clears the linked answers that the page showed.
+
 **Ask showrunner to check** sends the showrunner the row ID and **the user asks you to validate this**.
 The message includes any feedback from the form.
 This answer writes no verdict and runs no feature-log command.

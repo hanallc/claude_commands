@@ -507,6 +507,39 @@ class NativeVerdictTests(unittest.TestCase):
                     finally:
                         case.doCleanups()
 
+    def test_linked_validation_works_retry_confirms_the_saved_verdict(self) -> None:
+        from scripts.review_links import change_page, test_review_page
+
+        case = test_review_page.ReviewPageTests('runTest')
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        page = case.fixture.page
+        listing = page.review_list
+        written, = change_review.append_rows(
+            listing, pictured_changes([Visible('Fix spacing', 'Open the menu', 'Check the spacing')]),
+            date(2026, 11, 1), '', page.production, producers=[case.fixture.unit.id], record=staff.snapshot(),
+            bind_items=True)
+        row = change_review.row_id(written)
+        attempt = case.status.begin(page, row, 'validation', 'Check the spacing.')
+        case.status.record(change_page.MessageDelivery(page, row, (), '', attempt))
+        verdict = 'works: The spacing is correct.'
+        args = ('verdict', '--production', 'page-owner', '--list', str(listing), '--row', row, '--verdict', verdict)
+        self.assertEqual(run(*args, '--validation', attempt)[0], 0)
+        self.assertFalse(case.status.slots(page, row).validation_requested)
+        record = case.status.path(page, row)
+        before = listing.read_bytes(), record.read_bytes()
+        code, output, errors = run(*args, '--validation', attempt)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertIn('already has this verdict', output)
+        self.assertEqual(run(*args, '--validation', 'another-check')[0], 1)
+        batch = case.fixture.temporary / 'batch.json'
+        _ = batch.write_text(json.dumps([{'op': 'verdict', 'production': 'page-owner', 'list': str(listing),
+                                          'row': row, 'verdict': verdict, 'validation': attempt}]))
+        code, output, errors = run('batch', '--file', str(batch))
+        self.assertEqual((code, errors), (0, ''))
+        self.assertIn('already has this verdict', output)
+        self.assertEqual((listing.read_bytes(), record.read_bytes()), before)
+
     def test_native_verdict_keeps_validation_when_a_second_question_is_refused(self) -> None:
         from scripts.review_links import change_page, question_record, review_page, test_review_page
 
@@ -818,23 +851,31 @@ class ProducerWriterTests(ProducerFixture):
                 date(2026, 11, 15), "", self.doc, producers=[self.unit.id], record=staff.snapshot())
         self.assertFalse(self.listing.exists())
 
-    def test_add_image_and_both_verdicts_remove_only_the_change_image(self) -> None:
+    def test_both_verdicts_keep_images_only_on_list_linked_rows(self) -> None:
         shot = self.root / "shot.png"
         _ = shot.write_bytes(b"fixture image")
-        for verdict in ("works", "return"):
-            with self.subTest(verdict=verdict):
-                code, output, errors = run("add", "--repo", str(self.repo), "--production", "top",
-                    "--change", "Preview", "--check", "Read", "--see", "The image", "--image", str(shot))
-                self.assertEqual((code, errors), (0, ""))
-                row = output.strip().splitlines()[-1]
-                pending = next(item for item in change_review.pending(self.listing) if item["#"] == row)
-                identity = pending[change_review.IMAGE]
-                folder = self.root / "links" / image_store.CHANGE_FOLDER / identity
-                self.assertTrue(folder.is_dir())
-                _ = change_review.record_verdict(self.listing, row, verdict, date(2026, 11, 15), self.doc)
-                self.assertFalse(folder.exists())
-                reviewed = next(item for item in change_review.review_rows(self.listing) if item["#"] == row)
-                self.assertEqual(reviewed.get(change_review.IMAGE, ""), "")
+        day = date(2026, 11, 15)
+        root = self.root / "links"
+        for linked in (False, True):
+            for verdict in ("works", "return"):
+                with self.subTest(linked=linked, verdict=verdict):
+                    identity = image_store.register_change(shot)
+                    written, = change_review.append_rows(
+                        self.listing, [Visible(f"Preview for {verdict}", "Read", "The image", image=identity)],
+                        day, "", self.doc, producers=[self.unit.id], record=staff.snapshot(), bind_items=linked)
+                    row = change_review.row_id(written)
+                    pending = next(item for item in change_review.pending(self.listing) if item["#"] == row)
+                    self.assertEqual(pending[change_review.IMAGE], identity)
+                    self.assertEqual(bool(pending.get(change_review.ITEM)), linked)
+                    self.assertTrue(image_store.change_image(root, identity))
+
+                    result = change_review.record_verdict(self.listing, row, verdict, day, self.doc)
+
+                    self.assertIsInstance(result, change_review.VerdictRecorded)
+                    reviewed = next(item for item in change_review.review_snapshot(self.listing).reviewed if item["#"] == row)
+                    self.assertEqual(reviewed.get(change_review.IMAGE, ""), identity if linked else "")
+                    self.assertEqual(bool(image_store.change_image(root, identity)), linked)
+                    self.assertEqual((root / image_store.CHANGE_FOLDER / identity).exists(), linked)
 
     def test_verdict_reports_failed_image_cleanup_after_the_write(self) -> None:
         shot = self.root / "shot.png"
@@ -5110,6 +5151,8 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
                 {'op': 'verdict', 'production': DOC, 'list': str(paths[1]), 'row': 'C1',
                  'verdict': 'works', 'validation': identity},
             ])
+            self.assertEqual(status.slots(page, 'C1').validation,
+                             change_page.DeliveryIntent(identity, 'validation', 'The current check.'))
         self.assertEqual((code, errors), (0, ''))
         self.assertIn('The accepted edit', output)
         self.assertIn('C1 landed', output)
