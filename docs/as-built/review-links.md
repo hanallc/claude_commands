@@ -1759,17 +1759,18 @@ If a save fails, the List reads the item's current tags.
 The editor shows a save error only for the latest edit.
 
 Parked includes items with an active park, no unread answer, and no open Go request.
-Needs me includes each item with an unread answer or an open Go request.
+Needs me includes items that need nate's attention for an unread answer or an open Go request.
 It also includes each unparked item with an unread delivery release.
-Producer answering includes other unparked items with an open question.
-It also includes question items with an open follow-up.
+Producer answering includes each unparked item with an open question that waits for the producer.
+This applies in every state except Closed, including Repaired and Scheduled.
+It also applies to unparked question items with an open follow-up.
 The Producer selection limits which items the chip shows and counts.
 Producer answering uses the Show value `producer-answering`.
 Saved links with `waiting-answer` or `morty-answering` select Producer answering.
 Needs me also includes unparked items in Waiting for nate or Delivered with no open question.
 Working includes other unparked items in New or Working.
 Blocked includes other unparked items in Blocked or Paused.
-Scheduled includes items in the Scheduled state.
+Scheduled includes the other items in the Scheduled state.
 All includes every open item, including parked items and Done items.
 The State cell shows the parking end time or delivery condition under the saved state.
 An unread item shows a dot, and the total counts the unread items.
