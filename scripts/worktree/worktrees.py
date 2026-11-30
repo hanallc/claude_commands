@@ -37,7 +37,7 @@ from uuid import uuid4
 
 from scripts.lib import (
     build_folder_lock, build_folders, cancellation, conf, conf_reads, copy_record, file_lock,
-    git_exclude, git_files, land_main, origin_branches, scratch, session_folder,
+    git_exclude, git_files, origin_branches, session_folder,
 )
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.process_failure import failure_detail
@@ -75,6 +75,7 @@ from scripts.worktree.worktree_records import (
 )
 
 if TYPE_CHECKING:
+    from scripts.lib import land_main, scratch
     from scripts.lint import tmp_sweep
     from scripts.production import staff
 
@@ -675,6 +676,8 @@ def dirty_check(path: Path, *, all_untracked: bool = False) -> Kept | Clean:
 
 
 def origin_cleanup_tip(repo: Path, branch: str | land_main.RemoteDefaultBranch) -> land_main.AdvertisedBranchTip:
+    from scripts.lib import land_main
+
     try:
         return land_main.remote_branch_tip(repo, "origin", branch)
     except land_main.RemoteBranchMissing as error:
@@ -714,6 +717,8 @@ def check_local_cleanup(path: Path) -> tuple[CheckedLocalTip, WorktreeRecord] | 
         if record.stage is MakeStage.MAKING:
             return Kept(path, "worktree creation is incomplete")
     if record is None or not record.merge_branch:
+        from scripts.lib import land_main
+
         target = origin_cleanup_tip(repo, land_main.RemoteDefaultBranch.HEAD)
         base = git(repo, "merge-base", f"refs/heads/{branch}", target.commit).stdout.strip()
         record = new_record(path, branch, repo, base, "", target.branch)
@@ -3456,6 +3461,8 @@ def _check_planned_clone_members(journal: MoveJournal) -> None:
 
 def _take_migration_locks(source: Path, folders: MigrationFolders, locks: ExitStack,
                           marks: scratch.BusyMarkScope, leased: set[Path], fds: list[int], *, create: bool) -> None:
+    from scripts.lib import scratch
+
     covered = _paths_overlap(source, folders.build_root) and not source.is_relative_to(folders.scratch)
     copy = copy_record.numbered_copy_checkout(source) if covered else copy_record.OutsideNumberedCopy()
     lease_path = copy.resolve() if isinstance(copy, Path) else source
@@ -3479,6 +3486,8 @@ def _take_migration_locks(source: Path, folders: MigrationFolders, locks: ExitSt
 
 
 def _probe_migration_locks(source: Path, folders: MigrationFolders) -> str:
+    from scripts.lib import scratch
+
     try:
         with ExitStack() as locks:
             _take_migration_locks(source, folders, locks, scratch.BusyMarkScope(), set(), [], create=False)
@@ -3547,6 +3556,8 @@ def _hold_worktree_relocation(
     ignore_stopped_pane_shells: bool = False,
     record_process_scan: Callable[[tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable], None] = lambda _: None,
 ) -> Generator[Callable[[], None]]:
+    from scripts.lib import scratch
+
     _check_planned_clone_members(journal)
     try:
         current = {member: locations.current(member) for member in dict.fromkeys((path, *journal.clone_members))}
