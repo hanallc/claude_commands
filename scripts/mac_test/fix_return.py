@@ -12,9 +12,10 @@ Two fix passes run on a copy of the worktree:
 
 apply_fix writes the files only when the worktree is unchanged since the copy.
 It reads `cargo-berth board --json` and writes only the paths that this
-worktree's reservations hold. It reports each other fixed path and does not
-write it. A path that another reservation holds is not a failure. A path that
-no reservation holds fails the pass, with the cargo-berth check command.
+worktree's reservations hold. It does not write any other fixed path, and
+that path keeps its findings in the worktree. So each such path fails the
+pass and is named with its holder and its fix diff. A path that no
+reservation holds also gets the cargo-berth check command.
 
 A roll-forward record in the git folder makes the return all or nothing:
 
@@ -40,6 +41,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+import difflib
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -56,6 +58,7 @@ import subprocess
 import sys
 from typing import Literal, TypedDict, cast
 
+from scripts.buildlog import repository, store
 from scripts.lib import berth_board
 
 
@@ -64,11 +67,13 @@ class Withheld:
     """A fixed path that this worktree does not hold, so the fix is not written.
 
     holder names the reservation that holds the path. It is empty when no
-    reservation holds the path.
+    reservation holds the path. fix is the unified diff from the worktree file
+    to the fixed file: the findings that stay in the worktree.
     """
 
     path: str
     holder: str
+    fix: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -80,7 +85,7 @@ class FixApplied:
     withheld: tuple[Withheld, ...] = ()
 
     def unheld(self) -> tuple[Withheld, ...]:
-        """The withheld paths that no reservation holds; each one fails the pass."""
+        """The withheld paths that no reservation holds; cargo-berth check can claim them."""
         return tuple(item for item in self.withheld if not item.holder)
 
 
@@ -127,7 +132,7 @@ DELETED_LINE = re.compile(r"\*deleting +(.+)")
 
 def fix_word(result: FixResult) -> str:
     if isinstance(result, FixApplied):
-        return "withheld" if result.unheld() else "applied"
+        return "withheld" if result.withheld else "applied"
     if isinstance(result, FixNone):
         return "none"
     if isinstance(result, FixRefused):
@@ -138,20 +143,56 @@ def fix_word(result: FixResult) -> str:
 
 
 def fix_passed(result: FixResult) -> bool:
-    """A fix pass passes only when the worktree now has every fix that no other reservation holds."""
-    return isinstance(result, FixNone) or (isinstance(result, FixApplied) and not result.unheld())
+    """A fix pass passes only when the worktree now has every fix.
+
+    A fix that is not written leaves its findings in the worktree, so a
+    withheld path fails the pass, whoever holds it.
+    """
+    return isinstance(result, FixNone) or (isinstance(result, FixApplied) and not result.withheld)
 
 
-def withheld_lines(result: FixResult) -> list[str]:
-    """One line for each fixed path that was not written."""
+# The most diff lines shown for one withheld file.
+WITHHELD_FIX_LINES = 40
+
+
+def withheld_fix(repo_root: Path, staging: Path, relative: str) -> tuple[str, ...]:
+    """The diff from the worktree file to the fixed file, at most WITHHELD_FIX_LINES lines."""
+    def read(path: Path) -> list[str]:
+        try:
+            return path.read_text(encoding="utf-8").splitlines(keepends=True)
+        except (OSError, ValueError):
+            return []
+
+    diff = [line.rstrip("\n") for line in difflib.unified_diff(
+        read(repo_root / relative), read(staging / relative),
+        fromfile=f"worktree/{relative}", tofile=f"fixed/{relative}", n=0)]
+    if len(diff) > WITHHELD_FIX_LINES:
+        diff = [*diff[:WITHHELD_FIX_LINES], f"... {len(diff) - WITHHELD_FIX_LINES} more diff lines"]
+    return tuple(diff)
+
+
+def withheld_lines(result: FixResult, prefix: str = "", stop: str = "") -> list[str]:
+    """For each fixed path that was not written: the cause, then the findings it keeps.
+
+    prefix and stop wrap each message line; the diff lines stay as the diff gives them.
+    """
     if not isinstance(result, FixApplied):
         return []
-    lines = [f"not written: {item.path} is held by reservation {item.holder}"
-             for item in result.withheld if item.holder]
+
+    def message(text: str) -> str:
+        return f"{prefix}{text}{stop}"
+
+    lines: list[str] = []
+    for item in result.withheld:
+        lines.append(message(f"not written: {item.path} is held by reservation {item.holder}" if item.holder
+                             else f"not written: no reservation holds {item.path}"))
+        lines.extend(f"  {line}" for line in item.fix)
     unheld = [item.path for item in result.unheld()]
     if unheld:
-        lines.append("not written: no reservation holds " + ", ".join(unheld)
-                     + "; run `cargo-berth check " + " ".join(unheld) + "`, then run lint again")
+        lines.append(message("not written: run `cargo-berth check " + " ".join(unheld) + "`, then run lint again"))
+    if result.withheld:
+        count = len(result.withheld)
+        lines.append(message(f"lint fails: the worktree keeps the findings above in {count} file{'s' if count != 1 else ''}"))
     return lines
 
 
@@ -336,13 +377,11 @@ def hold_filter(repo_root: Path, changes: MirrorChanges,
                 board: berth_board.Board) -> tuple[MirrorChanges, tuple[Withheld, ...]]:
     """Keep the paths that this worktree holds; withhold every other path.
 
-    A path that another worktree's blocking reservation holds is withheld with
-    that reservation, unless this worktree's own reservation names the same
-    file: berth then lets both hold it. A tree scope of this worktree does not
-    win over another worktree's hold. An outstanding reservation whose protected tip is in this
-    worktree's HEAD history holds nothing here: its work is already in this
-    branch. A path that no blocking reservation holds is withheld with no
-    holder. An unconfigured board keeps every path.
+    Use declared scopes for local ownership and merge protection for foreign holders.
+    An exact local file scope permits the write even when a foreign holder protects the file.
+    A foreign hold takes precedence over a local tree scope.
+    Ignore an outstanding reservation if its protected tip is in HEAD history.
+    Withhold an unheld path with no holder. An unconfigured board keeps every path.
     """
     if not board.configured:
         return changes, ()
@@ -356,7 +395,8 @@ def hold_filter(repo_root: Path, changes: MirrorChanges,
     def kept(paths: tuple[str, ...]) -> tuple[str, ...]:
         result: list[str] = []
         for path in paths:
-            holders = [(reservation, own) for reservation, own in reservations if reservation.blocks(path)]
+            holders = [(reservation, own) for reservation, own in reservations
+                       if (reservation.blocks(path) if own else reservation.blocks_foreign(path))]
             foreign = [reservation for reservation, own in holders if not own]
             if any(own and reservation.names_file(path) for reservation, own in holders):
                 result.append(path)
@@ -383,6 +423,8 @@ def apply_fix(repo_root: Path, staging: Path, changes: MirrorChanges,
     if isinstance(board, berth_board.BoardUnavailable):
         return FixFailed(f"cargo-berth board: {board.reason}")
     changes, withheld = hold_filter(repo_root, changes, board)
+    withheld = tuple(Withheld(item.path, item.holder, withheld_fix(repo_root, staging, item.path))
+                     for item in withheld)
     if not changes.changed and not changes.removed:
         return FixApplied((), (), withheld) if withheld else FixNone()
     try:
@@ -413,11 +455,11 @@ def apply_fix(repo_root: Path, staging: Path, changes: MirrorChanges,
     return FixApplied(changes.changed, changes.removed, withheld)
 
 
-COPY_NAME = "verify-lint-copy"
+COPY_NAME = repository.LINT_COPY_FOLDER_STEM
 OWNER_NAME = "owner"
-ALLOCATION_NAME = "allocation-id"
+ALLOCATION_NAME = repository.LINT_COPY_ALLOCATION_FILE
 SENT_NAME = "sent.json"
-TREE_NAME = "tree"
+TREE_NAME = repository.LINT_COPY_TREE_NAME
 FileStat = tuple[int, int, int, int]
 
 
@@ -518,8 +560,8 @@ def claim_folder(parent: Path, owner: int) -> ClaimedLintCopy:
     old_stage = parent / f".{COPY_NAME}-{owner}.new"
     if not old_stage.is_symlink() and old_stage.is_dir():
         report_retained_lint_copy(old_stage, "an earlier lint claim used this path")
-    allocation_id = secrets.token_hex(16)
-    for name in (COPY_NAME, f"{COPY_NAME}-{owner}", f"{COPY_NAME}-{owner}-{allocation_id}"):
+    allocation_id = secrets.token_hex(repository.LINT_COPY_ALLOCATION_BYTES)
+    for name in repository.lint_copy_folder_names(str(owner), allocation_id):
         folder = parent / name
         try:
             folder.mkdir(mode=0o700)
@@ -574,7 +616,11 @@ def make_copy(repo_root: Path, metadata: CargoMetadata, owner: int,
                 raise OSError(f"{relative} changed while the copy was made")
             sent[relative] = before
         _ = (folder / SENT_NAME).write_text(json.dumps(sent), encoding="utf-8")
-    except OSError as error:
+        source_key = repository.repository_key(str(root))
+        if source_key != store.UNKNOWN_IDENTITY:
+            marker = folder / repository.LINT_COPY_REPOSITORY_KEY_FILE
+            _ = marker.write_text(source_key + "\n", encoding="utf-8")
+    except (OSError, ValueError) as error:
         shutil.rmtree(folder, ignore_errors=True)
         return FixFailed(str(error))
     _CREATED_LINT_COPIES[folder.absolute()] = claimed
@@ -686,8 +732,8 @@ def report_copy(result: FixResult) -> None:
         print(f"verify.sh: the lint fix pass wrote {count} file{'s' if count != 1 else ''} into the worktree.")
     elif isinstance(result, (FixRefused, FixFailed)):
         print(f"verify.sh: the lint fix pass wrote no file: {result.reason}.", file=sys.stderr)
-    for line in withheld_lines(result):
-        print(f"verify.sh: {line}.", file=sys.stderr)
+    for line in withheld_lines(result, "verify.sh: ", "."):
+        print(line, file=sys.stderr)
 
 
 def main(arguments: Sequence[str]) -> int:

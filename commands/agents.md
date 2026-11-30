@@ -1,28 +1,53 @@
 ---
-description: Show, pause, exit, retire, rename, move, resume, stop, or restart sessions.
-argument-hint: 'move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT] | rename OLD NEW [--to-doc PATH] [--to-branch NAME] | retire NAME | pause NAME --why TEXT | exit NAME --why TEXT | help | status [ACCOUNT] [--json] [--here] | resume NAME [--retired] [--why TEXT] [--to ACCOUNT] | restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here] | stop SESSION [--dry-run] | stop --all [--dry-run] | remove-stray NAME SESSION | transfer NAME [--model MODEL --effort EFFORT]'
+description: Show, pause, exit, resume, clone, retire, rename, move, reboot, restart, or stop sessions; remove strays, transfer sessions, add producers, and set models.
+argument-hint: 'help | status [ACCOUNT] [--json] [--here] | pause NAME [--finish-step] [--keep-workers] --why TEXT | exit NAME [--finish-step] --why TEXT | pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT | resume NAME [--retired] [--why TEXT] [--to ACCOUNT] | resume PRODUCER --resend-opening-prompt | resume --production SHOWRUNNER | clone NAME NEW_NAME | retire NAME [--to PRODUCER] | rename OLD NEW [--to-doc PATH] [--to-branch NAME] | move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT] | reboot [--dry-run] | restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here] | stop SESSION [--dry-run] | stop --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT] | remove-stray NAME SESSION | transfer NAME [--model MODEL --effort EFFORT] | add-producer NAME [--model MODEL] [--effort EFFORT] [--job TEXT] | set-model ROLE MODEL [EFFORT]'
 ---
 
 Use the `agents` program.
 
 - `agents help`: show the usage. `agents` without arguments prints the same text.
 - `agents status [ACCOUNT] [--json] [--here]`: show live sessions. `--here` selects this machine.
-- `agents pause NAME --why TEXT`: stop the workers now. Let the director finish its turn and hold at its prompt.
+- Use `agents pause NAME [--keep-workers] --why TEXT` to pause a director.
+  The director finishes its turn and holds at the prompt. The workers stop by default.
 - `agents exit NAME --why TEXT`: stop the director and its workers. Keep their staff rows, tabs, and shells.
 - Add `--finish-step` to pause or exit after the workers finish their current tasks.
-- Use `agents pause --production SHOWRUNNER [--except UNIT ...] --why TEXT` to select a production.
+- Use `agents pause --production SHOWRUNNER [--except UNIT ...] [--keep-workers] --why TEXT` to select a production.
+- Add `--keep-workers` to let the workers continue during the pause.
+  When nate asks in his own words for a pause where the workers continue, use `--keep-workers` without a question to him.
+  For a Codex director, the command refuses `--keep-workers` and offers the default pause.
+  A production pause reports each refusal and pauses the other selected directors.
 - Use `agents resume --production SHOWRUNNER` to resume its units.
 - `agents resume NAME [--retired] [--why TEXT] [--to ACCOUNT]`: resume a staff name, staff id, launch reference, or native session id.
+- Use `agents clone NAME NEW_NAME` to fork a live Claude or Codex session beside its source tab.
 - Use `agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]` to rename a staff member.
 - `agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]`: move Claude sessions to a numbered account.
-- `agents retire NAME`: remove the unit worktree and branch. Keep its retired staff row and conversations.
-- `agents resume NAME --retired`: restore a retired unit and its retained workers.
-- Before running `--retired`, ask the user yes or no. Run it only after yes.
+- Use `agents retire NAME` to retire an active unit and keep its staff record.
+- Use `agents retire NAME --remove-record` to remove the staff records of a retired unit and its workers.
+  The command keeps the records if the local branch or the branch on the fetch origin has unmerged work or cannot be read.
+  Retry incomplete retirement cleanup with `agents retire NAME`.
+- Use `agents resume NAME --retired` to restore a retired unit and its retained workers.
+  Ask the user for a yes or no answer before you run the command. Run it only after yes.
+- Run `agents reboot [--dry-run]` from a terminal outside Herdr. See Reboot below.
 - `agents restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here]`: restore saved rows or restart local live rows with `--all`.
 - `agents stop SESSION [--dry-run]`: stop the session and its workers. Keep their rows, conversations, and panes at the shell.
+  A stop of a closed worker ends its open passes as canceled.
+  SESSION can be a staff path, such as `assembly/fix2` or `hana/assembly/fix2`. A unit path stops the unit and its workers.
+  A path that matches no staff row goes to the native session stop, which can match a saved session name such as `review/x`.
+  A path that matches more than one staff row stops nothing.
 - `agents stop --all [--dry-run]`: save the live local staff rows, then stop them without a restart.
 - `agents remove-stray NAME SESSION`: remove a stray producer conversation on this machine.
 - `agents transfer NAME [--model MODEL --effort EFFORT]`: give the producer role NAME to the session that runs the command.
+
+## Clone a session
+
+Run the command on the source session's machine.
+Use its staff name, saved launch name, staff ID, or native session ID.
+The source must have one proved Herdr pane.
+Show the current model and effort in that pane.
+For Codex, include Model with Reasoning in the status line.
+The clone uses the source folder and account.
+Its opening prompt names both sessions.
+Send messages to the clone by its new name.
 
 ## Create a producer
 
@@ -32,7 +57,7 @@ It creates the README if needed and prints the staff id, account and tab.
 Repeat the command with the same options after an interruption.
 
 First admission adopts one proved live Claude session or Codex thread with the producer name.
-It also checks live agents in matching tabs and panes in `PRODUCER_WORKSPACE`.
+It also checks live agents in matching tabs and panes in `producer_workspace`.
 Adoption writes the staff row with that native session. It launches nothing.
 Two live sessions cause refusal. An unproved live session also causes refusal.
 The refusal names each conflicting session and pane. It writes no staff row.
@@ -94,7 +119,7 @@ Codex uses the `workers` account. Claude units, showrunners, and producers use t
 Other Claude sessions use the units account; `--to ACCOUNT` overrides the account.
 The default reason is `resumed by name`.
 Retired units do not appear in active status or the board.
-Resume without `--retired` refuses a retired unit.
+Resume requires `--retired` for a retired unit.
 When resume selects a running conversation, it prints `unchanged` and returns status 0.
 A closed tab uses the existing restore path.
 An empty current pane can resume its own saved session.
@@ -111,6 +136,8 @@ A unit or showrunner rename updates its worker agent names and pane labels to `<
 Use `--to-branch NAME` for an explicit unit branch.
 Keep OLD and NEW equal to change that branch and migrate old qualified worker names.
 A showrunner document move requires both `--to-doc PATH` and `--to-branch NAME`.
+On exit 3, show the suggested document, branch, and command. Ask the user to reply `yes` to confirm.
+Run the printed command after `yes`. On `no`, stop without changes.
 A worker rename changes proved pane titles and keeps shared tab and workspace names.
 Use `agents rename OWNER OWNER` once per owner at deploy to migrate old qualified worker names.
 A qualified prefix must equal the owner name or end with `-<owner name>`.
@@ -175,3 +202,10 @@ A row without a saved tab says so on the same line.
 One anomaly does not prevent unrelated work.
 Stop uses the limits in `config/shutdown.conf`.
 See `docs/as-built/shutdown-and-restart.md` and `docs/accounts.md`.
+
+## Reboot
+
+`agents reboot` saves and stops the sessions, stops the Herdr server, moves session folders, and restarts the saved sessions.
+Run the same command to continue after a failed step.
+`agents reboot --dry-run` sizes idle folders and counts live folders that need a size check after the stop.
+Read the run logs in `~/.local/state/agents/reboot/`. `latest.log` points to the most recent run.

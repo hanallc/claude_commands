@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 from typing import final
+from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -56,7 +57,10 @@ printf 'owned child stopped; inherited job kept\\n'
                         pass_fds=(ready, announce), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                         text=True, start_new_session=True)
                     self.addCleanup(self.stop_verify, process)
-                    output, errors = process.communicate(timeout=5)
+                    try:
+                        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                    except subprocess.TimeoutExpired:
+                        self.fail("The token renewer did not stop and return the inherited job status.")
                     self.assertEqual(process.returncode, 0, output + errors)
                     self.assertEqual(output, "owned child stopped; inherited job kept\n")
                 finally:
@@ -67,9 +71,7 @@ printf 'owned child stopped; inherited job kept\\n'
         for released_by_command in (False, True):
             with self.subTest(released_by_command=released_by_command):
                 # This test owns a separate fixture for each release variant.
-                fixture = VerifyMacOffloadFixture("runTest")
-                fixture.setUp()
-                self.addCleanup(fixture.doCleanups)
+                fixture = set_up_fixture(self.addCleanup, VerifyMacOffloadFixture("runTest"))
                 cycle = fixture.routing_fixture()
                 process = fixture.start_routing()
                 if released_by_command:

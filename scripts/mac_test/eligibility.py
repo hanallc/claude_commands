@@ -7,15 +7,25 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import re
 from pathlib import Path
 import time
-from typing import Literal, NewType, cast
+from typing import TYPE_CHECKING, Literal, NewType, Protocol, cast
 from urllib.parse import quote
 
 from scripts.build_targets import target_config
 from scripts.buildlog import repository, store
 from scripts.lib import conf
 from scripts.mac_test import cargo_manifest
+from scripts.mac_test.mirror_root import RESOLVE_MAC_REPOSITORY, ResolveMacRepository
+
+if TYPE_CHECKING:
+    from scripts.mac_test import claim_state
+
+
+MAC_LINUX_TARGET = "mac-linux"
+# The guest route holds a repository claim on this Mac target while its run lasts.
+MAC_LINUX_CLAIM_TARGET = "mac"
 
 
 MacVerb = Literal["nextest", "check", "clippy", "mend-check", "mend-fix", "doc", "build"]
@@ -29,6 +39,7 @@ def step_kind(verb: str) -> str:
 NonBusyMacDeclineReason = Literal[
     "off",
     "repo",
+    "history_key_unavailable",
     "linux_only",
     "backoff",
     "blocked",
@@ -91,10 +102,11 @@ DEFAULT_MAC_SETTINGS = DefaultMacSettings()
 
 @dataclass(frozen=True)
 class SshConnectionSettings:
-    """The connection settings hold the SSH host and connection and cleanup timeouts."""
+    """The connection settings hold the SSH host, the connection and cleanup timeouts and the unreachable wait."""
     host: str
     connect_timeout_s: float
     leftover_timeout_s: float
+    unreachable_wait_s: int
 
 
 @dataclass(frozen=True)
@@ -124,6 +136,10 @@ class OffloadConfig:
         return self.connection.leftover_timeout_s
 
     @property
+    def unreachable_wait_s(self) -> int:
+        return self.connection.unreachable_wait_s
+
+    @property
     def fetch_limit_mib(self) -> float:
         return float(self.values["fetch_limit_mib"])
 
@@ -145,6 +161,7 @@ class SshProbeSettings:
     """Read only the settings needed by an SSH evidence probe."""
 
     configuration: conf.ConfigRead
+    unreachable_wait_s: int
 
     @property
     def host(self) -> str:
@@ -191,13 +208,114 @@ NO_BACKOFF = NoBackoff()
 ACTIVE_BACKOFF = ActiveBackoff()
 
 
+UNREACHABLE_WAIT_KEY = "unreachable_wait_seconds"
+# SSH sends a keepalive check at this interval.
+SERVER_ALIVE_INTERVAL_SECONDS = 15
+
+
+def server_alive_options(unreachable_wait_s: int) -> tuple[str, ...]:
+    """The SSH keepalive options: a session with no answer ends after the unreachable wait, on each route."""
+    count = math.ceil(unreachable_wait_s / SERVER_ALIVE_INTERVAL_SECONDS)
+    return ("-o", f"ServerAliveInterval={SERVER_ALIVE_INTERVAL_SECONDS}", "-o", f"ServerAliveCountMax={count}")
+
+
+class SshTimeouts(Protocol):
+    """The two SSH limits that every SSH and scp call takes."""
+
+    @property
+    def connect_timeout_s(self) -> float: ...
+
+    @property
+    def unreachable_wait_s(self) -> int: ...
+
+
+def ssh_options(config: SshTimeouts) -> list[str]:
+    """The options of every SSH and scp call: a lost connection ends after the unreachable wait."""
+    return ["-o", "BatchMode=yes", "-o", f"ConnectTimeout={config.connect_timeout_s:g}",
+            *server_alive_options(config.unreachable_wait_s)]
+
+
+def mac_ssh_options() -> list[str]:
+    """The SSH and scp options from the Mac settings and the build target registry."""
+    return ssh_options(probe_settings(conf.read("mac_test")))
+
+
+@dataclass(frozen=True)
+class MacOutageWindow:
+    """The first missed answer and the local deadline for the same outage."""
+
+    outage_since: float
+    deadline: float
+
+
+def mac_outage_window(seconds: int, at: float, now: float, *, keepalive_expired: bool = False) -> MacOutageWindow:
+    """Use the unanswered SSH keepalives as elapsed time in the outage wait."""
+    elapsed = (math.ceil(seconds / SERVER_ALIVE_INTERVAL_SECONDS) * SERVER_ALIVE_INTERVAL_SECONDS
+               if keepalive_expired else 0)
+    return MacOutageWindow(at - elapsed, now + seconds - elapsed)
+
+
+def ssh_keepalive_expired(line: str) -> bool:
+    return re.fullmatch(r"Timeout, server .+ not responding[.]?", line) is not None
+
+
+def ssh_local_error(line: str) -> bool:
+    """Recognize SSH errors that do not prove a missed answer."""
+    return re.search(
+        r"(?:^|: )(?:[Bb]ad configuration option|[Bb]ad owner or permissions|"
+        + r"[Cc]an't open user config file|[Cc]ould not resolve hostname|[Pp]ermission denied)\b"
+        + r"|^Host key verification failed\.", line) is not None
+
+
+def ssh_transport_failed(line: str) -> bool:
+    """Recognize transport diagnostics from the SSH client."""
+    return ssh_keepalive_expired(line) or re.fullmatch(
+        r"(?:ssh: connect to host \S+ port [0-9]+: |"
+        + r"(?:client_loop: send disconnect|kex_exchange_identification(?:: (?:read|write))?|"
+        + r"banner exchange: Connection to \S+ port [0-9]+): )"
+        + r"(?:Connection (?:closed by remote host|reset by peer|timed out|refused)|"
+        + r"Broken pipe|Operation timed out|No route to host|Network is unreachable)"
+        + r"|Connection (?:to \S+ closed by remote host|closed by (?:remote host|\S+ port [0-9]+)|"
+        + r"reset by \S+ port [0-9]+|timed out during banner exchange)\.?"
+        + r"|Read from remote host \S+: Connection reset by peer", line) is not None
+
+
 def config_path() -> Path:
     return conf.path("mac_test")
 
 
+def unreachable_wait_seconds(registry: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> int:
+    """Read how long a machine can stay silent before its run ends as unreachable."""
+    if isinstance(registry, conf.UseConfiguredValue):
+        registry = conf.read_or_repository("build_targets")
+    return registry.whole(UNREACHABLE_WAIT_KEY)
+
+
+def probe_settings(configuration: conf.ConfigRead,
+                   registry: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> SshProbeSettings:
+    """Build SSH probe settings from target settings and the build target registry."""
+    return SshProbeSettings(configuration, unreachable_wait_seconds(registry))
+
+
 def configured_ssh_target(target: str) -> target_config.SshTarget:
     """Resolve an SSH target before access to its coordination state."""
+    if target == MAC_LINUX_TARGET:
+        return mac_linux_target(conf.read("build_targets"))
     return target_config.configured_ssh_target(target)
+
+
+def mac_linux_target(registry: conf.ConfigRead) -> target_config.SshTarget:
+    """Read the guest registration for the gate."""
+    target = MAC_LINUX_TARGET
+    if (registry.text(f"kind.{target}", recover_invalid=False) != "ssh"
+            or registry.text(f"platform.{target}", recover_invalid=False) != "linux"):
+        raise conf.Unusable(f"{target} must use SSH and the Linux platform")
+    settings = Path(registry.text(f"settings.{target}", recover_invalid=False)).expanduser()
+    return target_config.SshTarget(target, "linux", registry.source.parent / settings)
+
+
+def mac_linux_enabled(registry: conf.ConfigRead) -> bool:
+    return registry.value(f"enabled.{MAC_LINUX_TARGET}", conf.on_off, recover_invalid=False)
 
 
 def ssh_target_state_directory(target: str) -> Path:
@@ -212,19 +330,22 @@ def state_directory(target: str = "mac") -> Path:
     return ssh_target_state_directory(target)
 
 
+def read_target_settings(path: Path | DefaultMacSettings = DEFAULT_MAC_SETTINGS) -> conf.ConfigRead:
+    """Read only the target settings file. A policy check uses this read; it needs no registry and no wait."""
+    return conf.read(config_path() if isinstance(path, DefaultMacSettings) else path.expanduser())
+
+
 def read_connection_settings(path: Path | DefaultMacSettings = DEFAULT_MAC_SETTINGS) -> SshConnectionSettings:
-    settings = config_path() if isinstance(path, DefaultMacSettings) else path.expanduser()
-    return connection_settings(conf.read(settings))
+    return connection_settings(read_target_settings(path))
 
 
 def connection_settings(config: conf.ConfigRead) -> SshConnectionSettings:
     return SshConnectionSettings(config.text("host"), config.number("connect_timeout_s"),
-                                 config.number("leftover_timeout_s"))
+                                 config.number("leftover_timeout_s"), unreachable_wait_seconds())
 
 
 def read_config(path: Path | DefaultMacSettings = DEFAULT_MAC_SETTINGS) -> OffloadConfig:
-    settings = config_path() if isinstance(path, DefaultMacSettings) else path.expanduser()
-    config = conf.read(settings)
+    config = read_target_settings(path)
     values = config.values()
     values["mirror_busy_backoff_s"] = str(conf.read("mac_test").number("mirror_busy_backoff_s"))
     values["abandoned_session_minutes"] = str(conf.read("mac_test").whole("abandoned_session_minutes"))
@@ -236,7 +357,7 @@ def read_config(path: Path | DefaultMacSettings = DEFAULT_MAC_SETTINGS) -> Offlo
         free_floor_gib=config.number("free_floor_gib"),
         default_target_budget_gib=config.text("target_budget_gib" if "target_budget_gib" in values else "mac_budget_gib"),
         values=values,
-        source=settings,
+        source=config.source,
         settings=config,
     )
 
@@ -258,7 +379,8 @@ def comma_values(value: str) -> set[str]:
 
 
 def backoff_path(target: str = "mac") -> Path:
-    return state_directory(target) / "unreachable_until"
+    directory = ssh_target_state_directory(target) if target == MAC_LINUX_TARGET else state_directory(target)
+    return directory / "unreachable_until"
 
 
 def read_backoff(now: float, target: str = "mac", *, strict: bool = False) -> BackoffState:
@@ -405,29 +527,19 @@ def linux_only_policy(config: OffloadConfig | conf.ConfigRead, repository: Known
     return repository
 
 
-_LINUX_STEP_KINDS = frozenset({'test', 'check', 'doc', 'lint', 'example', 'build'})
+LINUX_SSH_OFFLOAD_REFUSED = "target does not permit this command"
 
 
 def configured_step_policy(config: OffloadConfig | conf.ConfigRead, platform: target_config.Platform,
                            repository: RepositoryIdentity, repo_root: Path, package: str,
                            kind: str) -> KnownRepository | IneligibleMacStep:
     """Read the repository policy for a fixed candidate or a live probe."""
+    if not target_config.uses_legacy_mac_layout(platform):
+        return IneligibleMacStep(LINUX_SSH_OFFLOAD_REFUSED)
     if isinstance(repository, UnknownRepository):
         return IneligibleMacStep("repo")
-    if target_config.uses_legacy_mac_layout(platform):
-        return linux_only_policy(config, repository, repo_root, package, kind)
-    kinds = (comma_values(config.values.get("kinds", "")) if isinstance(config, OffloadConfig)
-             else config.value("kinds", _configured_linux_kinds, default=set(), allow_blank=True))
-    if not all(step in _LINUX_STEP_KINDS and step in kinds for step in remote_step_kinds(kind)):
-        return IneligibleMacStep("target does not permit this command")
-    return repository
+    return linux_only_policy(config, repository, repo_root, package, kind)
 
-
-def _configured_linux_kinds(value: str) -> set[str]:
-    kinds = comma_values(value)
-    if kinds - _LINUX_STEP_KINDS:
-        raise ValueError("expected Linux step kinds")
-    return kinds
 
 def remote_step_kinds(kind: str) -> tuple[str, ...]:
     """Return the kinds that a command must run on its pinned target."""
@@ -445,16 +557,26 @@ def recorded_step_kind(step: str) -> str:
 
 def mac_step_eligibility(config: OffloadConfig | conf.ConfigRead, repo_root: Path, package: str,
                          verb: MacVerb, target: str = "", *, kind: str = "",
-                         backoff: BackoffState | ReadBackoff = READ_BACKOFF) -> KnownRepository | IneligibleMacStep:
+                         backoff: BackoffState | ReadBackoff = READ_BACKOFF,
+                         mac_repository: claim_state.MacMirrorIdentity | claim_state.WholeMacScope
+                         | ResolveMacRepository = RESOLVE_MAC_REPOSITORY
+                         ) -> KnownRepository | IneligibleMacStep:
     """Share repository, package/workspace and backoff rules with eligible --kind."""
+    platform = configured_ssh_target(target).platform if target else "macos"
+    if not target_config.uses_legacy_mac_layout(platform):
+        return IneligibleMacStep(LINUX_SSH_OFFLOAD_REFUSED)
     enabled = config.enabled if isinstance(config, OffloadConfig) else config.value("offload", conf.on_off)
     if not enabled:
         return IneligibleMacStep("off")
-    repository = repository_identity(repo_root)
-    if isinstance(repository, UnknownRepository):
+    # A late import: most importers of this module never ask about a Mac step.
+    from scripts.mac_test import claim_state
+
+    if isinstance(mac_repository, ResolveMacRepository):
+        mac_repository = claim_state.mac_repository_identity(str(repo_root))
+    if isinstance(mac_repository, claim_state.WholeMacScope):
         return IneligibleMacStep("repo")
-    platform = configured_ssh_target(target).platform if target else "macos"
-    policy = configured_step_policy(config, platform, repository, repo_root, package, kind or verb_kind(verb))
+    repository = KnownRepository(mac_repository.mirror_name, mac_repository.key)
+    policy = linux_only_policy(config, repository, repo_root, package, kind or verb_kind(verb))
     if isinstance(policy, IneligibleMacStep):
         return policy
     return backoff_eligibility(policy, target, backoff)

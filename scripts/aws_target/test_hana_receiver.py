@@ -22,6 +22,7 @@ from scripts.aws_target import hana_guest, hana_payload, hana_protocol, hana_rec
 from scripts.aws_target.hana_generation import HanaHostGeneration
 from scripts.aws_target.hana_result import HanaAttemptKey, LogicalStepLink
 from scripts.build_queue import execution_identity
+from scripts.lib.socket_test_support import short_socket_directory
 
 
 def request_for(payload: bytes) -> hana_protocol.HanaExecutionRequest:
@@ -111,7 +112,8 @@ class HanaReceiverSettingsTests(unittest.TestCase):
             self.assertIn('--property=ExitType=main', arguments)
             self.assertNotIn('--property=ExitType=cgroup', arguments)
             self.assertIn('--uid=hana-runner', arguments)
-            self.assertIn('--property=TemporaryFileSystem=/run/hana-payload:mode=1777,nodev,nosuid,size=1048576', arguments)
+            self.assertIn('--property=TemporaryFileSystem=/var/lib/hana/runner/rust/hana/.git/hana-payload:'
+                          + 'mode=1777,nodev,nosuid,size=1048576', arguments)
             self.assertEqual(arguments[arguments.index('--') + 1:],
                              [*hana_receiver.BOOTSTRAP_COMMAND, '1048576', '120', '23'])
             self.assertEqual(json.loads((directory / 'input').read_bytes()),
@@ -120,9 +122,12 @@ class HanaReceiverSettingsTests(unittest.TestCase):
 
     def test_invalid_runtime_abi_or_policy_refuses_before_launch(self) -> None:
         requested = hana_protocol.RUNTIME_ABI + 1
+        previous = hana_protocol.RUNTIME_ABI - 1
         for abi, code, reason in (
             (requested, hana_guest.CommandAdmissionRefusalCode.RUNTIME_ABI_MISMATCH,
              f'The Hana runtime ABI {requested} differs from the image ABI {hana_protocol.RUNTIME_ABI}'),
+            (previous, hana_guest.CommandAdmissionRefusalCode.RUNTIME_ABI_MISMATCH,
+             f'The Hana runtime ABI {previous} differs from the image ABI {hana_protocol.RUNTIME_ABI}'),
             (hana_protocol.RUNTIME_ABI, hana_guest.CommandAdmissionRefusalCode.PRE_COMMAND_FAILED,
              'The image slot policy is invalid'),
         ):
@@ -183,22 +188,24 @@ import sys
 args = dict(zip(sys.argv[1::2], sys.argv[2::2], strict=True))
 source = os.pread(int(args['--bundle-fd']), int(args['--bundle-size']), int(args['--bundle-offset']))
 assert source == b'fixture source bundle'
+assert Path(__file__).is_relative_to(Path.home() / 'rust/hana/.git/hana-payload')
 assert sys.stdin.buffer.read() == Path(os.environ['FIXTURE_INPUT']).read_bytes()
 policy = (Path(os.environ['CONF_DIR']) / 'build_folders.conf').read_text()
-assert 'roots.slots.aws-hana=/fixture/slots' in policy
+assert 'roots.build=/fixture/build' in policy
 assert '# whole: 1..\\nslots.aws-hana.hana.max=1\\n' in policy
 assert '# range: 0..\\nlocks.probe_wait_seconds=0\\n' in policy
 assert '/bad' not in policy
-assert 'patterns.slot=fixture' in policy
+assert 'patterns.tool=fixture' in policy
 print(args['--command-timeout-s'])
 """
             payload = archive_bytes(('source.bundle', bundle, tarfile.REGTYPE),
                 ('runtime/runner.py', runner, tarfile.REGTYPE),
                 ('runtime/abi', f'{hana_protocol.RUNTIME_ABI}\n'.encode(), tarfile.REGTYPE),
                 ('runtime/config/build_folders.conf',
-                 b'patterns.slot=fixture\nroots.slots.aws-hana=/bad\nslots.aws-hana.hana.max.aws-hana=9\n',
+                 b'patterns.tool=fixture\nroots.build=/bad\nroots.build.aws-hana=/bad\n'
+                 + b'slots.aws-hana.hana.max.aws-hana=9\n',
                  tarfile.REGTYPE))
-            write_policy(root / 'policy.conf', Path('/fixture/slots'))
+            write_policy(root / 'policy.conf', Path('/fixture/build'))
             for label, cause in (
                 ('ready', ''),
                 ('import failed', 'failed to start'),
@@ -211,11 +218,11 @@ print(args['--command-timeout-s'])
                         payload = archive_bytes(('source.bundle', bundle, tarfile.REGTYPE),
                             ('runtime/runner.py', b'import missing_hana_fixture_module\n', tarfile.REGTYPE),
                             ('runtime/abi', f'{hana_protocol.RUNTIME_ABI}\n'.encode(), tarfile.REGTYPE),
-                            ('runtime/config/build_folders.conf', b'patterns.slot=fixture\n', tarfile.REGTYPE))
+                            ('runtime/config/build_folders.conf', b'patterns.tool=fixture\n', tarfile.REGTYPE))
                     if label in ('archive failed', 'wrong digest'):
                         payload = b'not a tar archive'
                     request = request_for(b'different archive' if label == 'wrong digest' else payload)
-                    command, content, env = bootstrap_fixture(root, root, payload, request)
+                    command, content, env = bootstrap_fixture(root, payload, request)
                     if label == 'download failed':
                         (root / 'payload.tar').unlink()
                     completed = subprocess.run(command, input=content, capture_output=True, timeout=10,
@@ -245,12 +252,13 @@ print(args['--command-timeout-s'])
                                  timeout=5, check=False)
         if manager.returncode != 0:
             self.skipTest('A Linux systemd user manager is required')
-        with tempfile.TemporaryDirectory() as temporary, socket.socket(socket.AF_UNIX) as listener:
+        with (tempfile.TemporaryDirectory() as temporary, short_socket_directory() as sockets,
+              socket.socket(socket.AF_UNIX) as listener):
             root = Path(temporary)
-            mount = root / 'payload'
-            mount.mkdir()
+            home = root / 'home'
+            mount = hana_payload.payload_mount(home)
             write_policy(root / 'policy.conf', root / 'slots')
-            address = root / 'ready.sock'
+            address = Path(sockets) / 'ready.sock'
             listener.bind(str(address))
             listener.listen()
             listener.settimeout(10)
@@ -265,8 +273,8 @@ with socket.socket(socket.AF_UNIX) as connection:
             payload = archive_bytes(('source.bundle', b'fixture bundle', tarfile.REGTYPE),
                 ('runtime/runner.py', runner, tarfile.REGTYPE),
                 ('runtime/abi', f'{hana_protocol.RUNTIME_ABI}\n'.encode(), tarfile.REGTYPE),
-                ('runtime/config/build_folders.conf', b'patterns.slot=fixture\n', tarfile.REGTYPE))
-            bootstrap, _, _ = bootstrap_fixture(root, mount, payload, request_for(payload))
+                ('runtime/config/build_folders.conf', b'patterns.tool=fixture\n', tarfile.REGTYPE))
+            bootstrap, _, _ = bootstrap_fixture(root, payload, request_for(payload))
             launch = ['systemd-run', '--user', '--wait', '--collect', '--property=PrivateUsers=yes',
                       '--property=KillSignal=SIGKILL',
                       f'--setenv=PATH={root}:{os.environ["PATH"]}',
@@ -274,6 +282,8 @@ with socket.socket(socket.AF_UNIX) as connection:
             command_dir = root / uuid.uuid4().hex
             command_dir.mkdir()
             unit = hana_receiver.command_unit(command_dir)
+            self.addCleanup(subprocess.run, ['systemctl', '--user', 'reset-failed', unit],
+                            capture_output=True, timeout=10, check=False)
             stop = ['systemctl', '--user', 'stop', unit]
             self.addCleanup(subprocess.run, stop, capture_output=True, timeout=10, check=False)
             settings = hana_receiver.ReceiverSettings(10, 1, 83, 1048576, 120, 23)
@@ -281,8 +291,8 @@ with socket.socket(socket.AF_UNIX) as connection:
             bash = shutil.which('bash')
             assert bash is not None
             environment_path = root / 'environment'
-            environment_path.touch()
-            with (mock.patch.object(hana_payload, 'PAYLOAD_MOUNT', mount),
+            _ = environment_path.write_text(f'HOME={home}\n')
+            with (mock.patch.object(hana_guest, 'RUNNER_HOME', home),
                   mock.patch.object(hana_receiver, 'RUNNER_ENVIRONMENT', environment_path),
                   mock.patch.object(hana_receiver, 'CAPTURE_COMMAND', (bash, *hana_receiver.CAPTURE_COMMAND[1:]))):
                 refusal = supervisor.start_source_update(request_for(payload), command_dir, launch)
@@ -299,13 +309,13 @@ with socket.socket(socket.AF_UNIX) as connection:
             self.assertEqual(list(mount.iterdir()), [])
 
 
-def write_policy(path: Path, slots: Path) -> None:
-    _ = path.write_text(f'roots.slots.aws-hana={slots}\n# whole: 1..\nslots.aws-hana.hana.max=1\n'
+def write_policy(path: Path, build_root: Path) -> None:
+    _ = path.write_text(f'roots.build={build_root}\n# whole: 1..\nslots.aws-hana.hana.max=1\n'
         + '# whole: 1..\nslots.aws-hana.hana.max_bytes=1073741824\n'
         + '# range: 0..\nlocks.probe_wait_seconds=0\n# range: 0..\nlocks.probe_retry_seconds=0.005\n')
 
 
-def bootstrap_fixture(root: Path, mount: Path, payload: bytes, request: hana_protocol.HanaExecutionRequest,
+def bootstrap_fixture(root: Path, payload: bytes, request: hana_protocol.HanaExecutionRequest,
                       *, action: str = 'execute') -> tuple[list[str], bytes, dict[str, str]]:
     _ = (root / 'payload.tar').write_bytes(payload)
     curl = root / 'curl'
@@ -315,19 +325,20 @@ def bootstrap_fixture(root: Path, mount: Path, payload: bytes, request: hana_pro
     content = hana_protocol.encode_document({'action': action, 'output_max_bytes': 32,
                                              'request': hana_protocol.request_fields(request)})
     _ = (root / 'input').write_bytes(content)
+    home = root / 'home'
+    hana_payload.payload_mount(home).mkdir(parents=True, exist_ok=True)
     command = [sys.executable, '-c', '''
 from pathlib import Path
 import sys
-sys.path.insert(0, sys.argv[3])
+sys.path.insert(0, sys.argv[2])
 from scripts.aws_target import hana_payload
 
 root = Path(sys.argv[1])
 hana_payload.IMAGE_SLOT_POLICY = root / 'policy.conf'
-hana_payload.PAYLOAD_MOUNT = Path(sys.argv[2])
-hana_payload.DATA_TEMP = root
 raise SystemExit(hana_payload.main(1048576, 7, 23.5))
-''', str(root), str(mount), str(Path(__file__).resolve().parents[2])]
-    env = {**os.environ, 'PATH': str(root) + ':' + os.environ['PATH'], 'FIXTURE_INPUT': str(root / 'input'),
+''', str(root), str(Path(__file__).resolve().parents[2])]
+    env = {**os.environ, 'HOME': str(home), 'PATH': str(root) + ':' + os.environ['PATH'],
+           'FIXTURE_INPUT': str(root / 'input'),
            'FIXTURE_ARCHIVE': str(root / 'payload.tar')}
     return command, content, env
 

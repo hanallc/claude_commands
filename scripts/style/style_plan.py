@@ -14,7 +14,7 @@ import math
 import os
 import posixpath
 import re
-import signal
+import select
 import sqlite3
 import subprocess
 import sys
@@ -24,15 +24,15 @@ import tomllib
 from collections import Counter, defaultdict
 from collections.abc import Generator, Iterable, Mapping
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from functools import cached_property
 from itertools import accumulate
 from pathlib import Path, PurePosixPath
 
-from types import FrameType, MappingProxyType
-from typing import Literal, assert_never, cast, override
+from types import MappingProxyType
+from typing import IO, Literal, TextIO, TypedDict, assert_never, cast, override
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
@@ -54,15 +54,17 @@ from scripts.style.approved_renames import (BindingProof, AppliedInCode, Applied
                               inline_modules, module_name)
 from scripts.style import rules, style_config
 from scripts.style import style_ledger
+from scripts.style.worker_group import worker_group
 from scripts.style import style_reader
 from scripts.style.refill_findings import FindingFootprint, decode_proof, encode_proof, proof_types
-from scripts.style.style_ledger import PendingPublication, publication_lock, publication_path
+from scripts.style.style_ledger import (PendingPublication, SplitDeadline as SplitDeadline,
+                                       SplitTimedOut as SplitTimedOut, publication_lock, publication_path)
 from scripts.style import approved_renames
 from scripts.style import style_footprint
 from scripts.style import style_proposals
 from scripts.production.issues import Issue, frontmatter
 from scripts.production import session_staff, staff
-from scripts.production.production_doc import Refusal, production_field
+from scripts.production.production_doc import Refusal
 from scripts.production.proposal_issue import ApprovedDecision, decision_answer, require_generated_body
 from scripts.style.unit_files import changed_files, git, report_unit_problems_once, unit_file_holders, unit_worktrees
 from scripts.style.unit_plans import (AllCrates, PilotScope, crate_in_scope, delegation_context, family_plan_texts, family_pilot_scopes,
@@ -2028,6 +2030,8 @@ class RefillContext:
         self.rule_texts: dict[tuple[str, str], bool] = {}
         self.current_held_texts: dict[tuple[str, str], bool] = {}
         self.blobs: dict[tuple[str, str], str] = {}
+        # Paths deleted on the unit tip since the synced tip, by (synced tip, unit tip).
+        self.deleted: dict[tuple[str, str], frozenset[str]] = {}
         self.reader: style_proposals.GitProposalReader = style_proposals.GitProposalReader(ledger)
 
     def observe(self) -> None:
@@ -2041,6 +2045,7 @@ class RefillContext:
             self.rule_texts.clear()
             self.current_held_texts.clear()
             self.blobs.clear()
+            self.deleted.clear()
             self.held.clear()
             for finding in self.ledger.held_findings(style_ledger.AllHeldFindings()):
                 if not isinstance(finding.state, style_ledger.Waived | style_ledger.Built | style_ledger.Withdrawn):
@@ -2164,10 +2169,13 @@ def _refill_cells(ledger: style_ledger.Ledger, cells: tuple[style_ledger.Cell, .
     own = (cell for cell in result if _unit_tickets(family, cell) and crate_in_scope(scope, cell.crate))
     if not isinstance(base, UnitBranchTip):
         return RefillCells(result, frozenset(), frozenset(), waits)
-    # Three dots diff from the merge base, so only commits on the unit tip after the synced tip count as deletes.
-    absent = git(ledger.repo, "diff", "-z", "--no-renames", "--name-only", "--diff-filter=D",
-                 f"{synced_tip(ledger)}...{base.commit}").split("\0")
-    return RefillCells(result, frozenset(ledger.judged_at_base(own, base.commit)), frozenset(filter(None, absent)), waits)
+    commits = (synced_tip(ledger), base.commit)
+    absent = context.deleted.get(commits)
+    if absent is None:
+        # Three dots diff from the merge base, so only commits on the unit tip after the synced tip count as deletes.
+        absent = context.deleted[commits] = frozenset(filter(None, git(
+            ledger.repo, "diff", "-z", "--no-renames", "--name-only", "--diff-filter=D", "...".join(commits)).split("\0")))
+    return RefillCells(result, frozenset(ledger.judged_at_base(own, base.commit)), absent, waits)
 
 
 def candidate_tickets(repo: Path, ledger: style_ledger.Ledger, busy: BusyFiles,
@@ -3363,12 +3371,10 @@ def _select_observed_phase(
     buildable = 0
     refusals: Counter[str] = Counter()
     try:
-        folder = Path(production_field(doc.read_text().splitlines(), "Proposals")).expanduser()
+        folder = style_config.proposals_folder(doc)
     except Refusal:
         decisions: tuple[Issue, ...] = ()
     else:
-        if not folder.is_absolute():
-            folder = doc.parent.parent / folder
         decisions = tuple(issue for issue in style_proposals.approved_decisions(folder, ledger.unit_name(unit))
                           if (definition := catalog_definition(definitions, issue.value("style_rule"))) is not None
                           and definition.family in families)
@@ -4231,12 +4237,10 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
     unsynced = unsynced_changes(ledger.repo, base, tip)
     directories = cache.tip(tip).crate_dirs
     try:
-        folder = Path(production_field(doc.read_text().splitlines(), "Proposals")).expanduser()
+        folder = style_config.proposals_folder(doc)
     except Refusal:
         selected: tuple[Issue, ...] = ()
     else:
-        if not folder.is_absolute():
-            folder = doc.parent.parent / folder
         selected = style_proposals.approved_decisions(folder, name)
     population: list[tuple[style_ledger.HeldFinding, Path]] = []
     decisions: dict[Path, bool] = {}
@@ -4320,68 +4324,140 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
     return style_ledger.RecordedSplit(counts["ready"], counts["changed"], counts["structure"], counts["other"], measured_at)
 
 
-@dataclass(frozen=True)
-class SplitDeadline:
-    at: float
-    timeout_minutes: float
-
-    def timeout_error(self) -> TimeoutError:
-        return TimeoutError(f"time limit of {self.timeout_minutes:g} min reached")
-
-    def remaining_seconds(self) -> float:
-        remaining = self.at - time.monotonic()
-        if remaining <= 0:
-            raise self.timeout_error()
-        return remaining
-
-
 @contextmanager
 def split_time_limit(minutes: float) -> Generator[SplitDeadline]:
     if not math.isfinite(minutes) or minutes <= 0:
         raise style_ledger.LedgerError("timeout-minutes must be positive and finite")
 
-    began = time.monotonic()
-    deadline = SplitDeadline(began + minutes * 60, minutes)
+    yield SplitDeadline(time.monotonic() + minutes * 60, minutes, time.monotonic)
 
-    def expired(_signum: int, _frame: FrameType | None) -> None:
-        raise deadline.timeout_error()
 
-    previous_handler = signal.signal(signal.SIGALRM, expired)
-    previous_timer = signal.setitimer(signal.ITIMER_REAL, minutes * 60)
+def measure_split(unit: str, repo: Path, database: Path, measured_at: str,
+                  deadline: SplitDeadline) -> style_ledger.RecordedSplit:
+    style_ledger.require_split_table(database)
+    _ = deadline.remaining_seconds()
+    doc = style_document(repo, unit)
+    row = next((row for row in unit_worktrees(doc) if row.unit == unit), None)
+    if row is None:
+        raise style_ledger.LedgerError(f"{unit}: no staff row under {doc}")
+    plan = unit_plan_path(unit, row.worktree)
+    scope = unit_plan_settings(plan.read_text(), repo).pilot_scope
+    _ = deadline.remaining_seconds()
+    board = berth_board.read_board(repo)
+    if isinstance(board, berth_board.BoardUnavailable):
+        raise style_ledger.LedgerError(f"board unavailable: {board.reason}")
+    _ = deadline.remaining_seconds()
+    cache = style_ledger.GitReadCache(repo)
+    with style_ledger.preview_ledger(repo, git_cache=cache) as ledger:
+        _ = deadline.remaining_seconds()
+        busy = busy_files(repo, doc, ledger, unit, board)
+        definitions = {rule.rule_id: rule for rule in rules.load_rules(repo)}
+        _ = deadline.remaining_seconds()
+        result = classify_split(ledger, unit, doc, unit_base(repo, row.branch), scope, busy, definitions, cache,
+                                measured_at)
+    _ = deadline.remaining_seconds()
+    return result
+
+
+@dataclass(frozen=True)
+class MeasuredSplit:
+    database: Path
+    split: style_ledger.RecordedSplit
+
+
+class SplitCounts(TypedDict):
+    ready: int
+    changed: int
+    structure: int
+    other: int
+    measured_at: str
+
+
+class SplitMeasured(TypedDict):
+    database: str
+    split: SplitCounts
+
+
+class SplitMeasurementFailed(TypedDict):
+    error: str
+
+
+class SplitMeasurementExpired(TypedDict):
+    expired: Literal[True]
+
+
+def keep_split_measurement(unit: str, repo: Path, measured_at: str, deadline: SplitDeadline,
+                           caller: IO[bytes], reply: TextIO) -> None:
+    """Own the temporary files until the scan ends or the caller exits."""
     try:
-        yield deadline
-    finally:
-        _ = signal.setitimer(signal.ITIMER_REAL, 0)
-        _ = signal.signal(signal.SIGALRM, previous_handler)
-        if previous_timer[0] > 0:
-            _ = signal.setitimer(signal.ITIMER_REAL, max(0.000001, previous_timer[0] - (time.monotonic() - began)),
-                                 previous_timer[1])
+        _ = deadline.remaining_seconds()
+        with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder("style-split-")) as directory:
+            def work() -> None:
+                os.environ["TMPDIR"] = str(directory)
+                tempfile.tempdir = str(directory)
+                result: dict[str, object]
+                try:
+                    location = style_ledger.ledger_location(repo)
+                    database = location.database.resolve()
+                    recorded = measure_split(unit, location.repo, database, measured_at, deadline)
+                    result = {"database": str(database), "split": asdict(recorded)}
+                except SplitTimedOut:
+                    result = {"expired": True}
+                except Exception as error:
+                    result = {"error": str(error)}
+                json.dump(result, reply)
+                reply.flush()
+
+            with worker_group(work) as worker:
+                ready, _, _ = select.select([caller, worker.ended], [], [], deadline.remaining_seconds())
+                if not ready:
+                    raise deadline.timeout_error()
+    except SplitTimedOut:
+        # The worker has stopped, so only the keeper can write the reply.
+        _ = reply.seek(0)
+        _ = reply.truncate()
+        json.dump({"expired": True}, reply)
+        reply.flush()
+
+
+def bounded_split_measurement(unit: str, repo: Path, measured_at: str, deadline: SplitDeadline) -> MeasuredSplit:
+    """Bound the read-only scan, including the Git lookup for the final write."""
+    _ = deadline.remaining_seconds()
+    with tempfile.TemporaryFile(mode="w+t") as reply:
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as caller, os.fdopen(write_fd, "wb") as alive:
+            keeper = os.fork()
+            if keeper == 0:
+                try:
+                    alive.close()
+                    os.setsid()
+                    keep_split_measurement(unit, repo, measured_at, deadline, caller, reply)
+                except Exception as error:
+                    _ = reply.seek(0)
+                    _ = reply.truncate()
+                    json.dump({"error": str(error)}, reply)
+                    reply.flush()
+                finally:
+                    os._exit(0)
+            caller.close()
+            _ = os.waitpid(keeper, 0)
+            _ = deadline.remaining_seconds()
+        _ = reply.seek(0)
+        measured = cast(SplitMeasured | SplitMeasurementFailed | SplitMeasurementExpired, json.load(reply))
+        if "expired" in measured:
+            raise deadline.timeout_error()
+        if "error" in measured:
+            raise style_ledger.LedgerError(measured["error"])
+        return MeasuredSplit(Path(measured["database"]), style_ledger.RecordedSplit(**measured["split"]))
 
 
 def split(unit: str, repo: Path, timeout_minutes: float = 90) -> style_ledger.RecordedSplit:
     """Scan a backup copy, then store only a complete split on the original ledger."""
     measured_at = datetime.now(UTC).isoformat()
     with split_time_limit(timeout_minutes) as deadline:
-        repo = repo.expanduser().resolve()
-        style_ledger.require_split_table(repo)
-        doc = style_document(repo, unit)
-        row = next((row for row in unit_worktrees(doc) if row.unit == unit), None)
-        if row is None:
-            raise style_ledger.LedgerError(f"{unit}: no staff row under {doc}")
-        plan = unit_plan_path(unit, row.worktree)
-        scope = unit_plan_settings(plan.read_text(), repo).pilot_scope
-        board = berth_board.read_board(repo)
-        if isinstance(board, berth_board.BoardUnavailable):
-            raise style_ledger.LedgerError(f"board unavailable: {board.reason}")
-        cache = style_ledger.GitReadCache(repo)
-        with style_ledger.preview_ledger(repo, git_cache=cache) as ledger:
-            busy = busy_files(repo, doc, ledger, unit, board)
-            definitions = {rule.rule_id: rule for rule in rules.load_rules(repo)}
-            result = classify_split(ledger, unit, doc, unit_base(repo, row.branch), scope, busy, definitions, cache,
-                                    measured_at)
-        style_ledger.record_split(repo, unit, result,
-                                  busy_timeout_seconds=min(style_ledger.BUSY_TIMEOUT_SECONDS, deadline.remaining_seconds()))
-    return result
+        measured = bounded_split_measurement(unit, repo, measured_at, deadline)
+        style_ledger.record_split_at(measured.database, unit, measured.split, deadline=deadline)
+    return measured.split
 
 
 def split_line(unit: str, result: style_ledger.RecordedSplit, minutes: float) -> str:

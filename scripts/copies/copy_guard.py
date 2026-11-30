@@ -47,7 +47,8 @@ ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 REPO_NAME = re.compile(r"(?:^|[_.])(?:repo|repository|checkout|worktree|clone)(?:$|[_.])")
 RUNNERS = frozenset({"run", "Popen", "check_call", "check_output", "call", "system", "command"})
 TREE_COMMAND = re.compile(r"\bgit\b.*\b(?:clone|worktree\s+add)\b|\b(?:cp|rsync)\b.*-[a-zA-Z]*[arR]")
-GIT_MODULES = frozenset({"bulk_run", "scripts.style.bulk_run", "copies", "scripts.copies.copies"})
+GIT_MODULES = frozenset({"copies", "scripts.copies.copies"})
+STATIC_SHELL_WORK_PER_CHARACTER = 4
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,19 @@ class UnresolvedOperation:
 
 
 PolicyOutcome = NoForbiddenOperation | ForbiddenOperation | UnresolvedOperation
+
+
+@dataclass
+class CopyInspection:
+    budget: syntax.ShellBudget = field(default_factory=syntax.ShellBudget)
+    outcome: PolicyOutcome = field(default_factory=NoForbiddenOperation)
+
+    def record(self, outcome: PolicyOutcome) -> PolicyOutcome:
+        self.outcome = _prefer(self.outcome, outcome)
+        return outcome
+
+    def exhausted(self, error: syntax.ShellWorkLimit) -> PolicyOutcome:
+        return self.record(_prefer(self.outcome, UnresolvedOperation(str(error))))
 
 
 @dataclass(frozen=True)
@@ -193,7 +207,12 @@ class UnknownProgramInput:
     reason: str
 
 
-ProgramInput = LiteralProgramInput | ExpandedProgramInput | ProgramWithChoiceTexts | UnknownProgramInput
+@dataclass(frozen=True)
+class ParsedHereDocument:
+    document: syntax.HereDocument
+
+
+ProgramInput = LiteralProgramInput | ExpandedProgramInput | ProgramWithChoiceTexts | UnknownProgramInput | ParsedHereDocument
 UNAVAILABLE_STDIN = UnknownProgramInput("cannot resolve interpreter stdin")
 
 
@@ -351,43 +370,66 @@ def _tree_making_text(text: str) -> bool:
 
 
 def inspect_invocation(words: list[Argument], cwd: Path, *, static: bool,
-                       stdin: ProgramInput = UNAVAILABLE_STDIN) -> PolicyOutcome:
-    """One decoder for shell commands, tool argv and Python subprocess vectors."""
+                       stdin: ProgramInput = UNAVAILABLE_STDIN,
+                       inspection: CopyInspection | None = None) -> PolicyOutcome:
+    """Inspect shell commands, tool argv, or Python subprocess vectors."""
+    active = CopyInspection() if inspection is None else inspection
+    try:
+        return active.record(_inspect_invocation(words, cwd, static=static, stdin=stdin, inspection=active))
+    except syntax.ShellWorkLimit as error:
+        if inspection is not None:
+            raise
+        return active.exhausted(error)
+
+
+def _inspect_invocation(words: list[Argument], cwd: Path, *, static: bool,
+                        stdin: ProgramInput, inspection: CopyInspection) -> PolicyOutcome:
     if any(isinstance(argument, ArgumentChoices) for argument in words):
         outcome: PolicyOutcome = NoForbiddenOperation()
         for vector in _choice_vectors(tuple(words)):
-            outcome = _prefer(outcome, inspect_invocation(list(vector), cwd, static=static, stdin=stdin))
+            outcome = _prefer(outcome, inspect_invocation(list(vector), cwd, static=static, stdin=stdin,
+                                                         inspection=inspection))
         return outcome
     actual = _unwrap(words)
-    operation = _operation(actual, cwd, static=static)
+    operation = inspection.record(_operation(actual, cwd, static=static))
     if _copies_command(actual):
         return operation
     invocation = decode_invocation(actual)
     if isinstance(invocation, (ScriptProgram, NoProgramInvocation, OrdinaryInvocation)):
         return operation
     source = stdin if isinstance(invocation, StdinProgram) else invocation.source
+    if isinstance(source, ParsedHereDocument):
+        document = source.document
+        if document.state is not syntax.HereDocumentState.COMPLETE:
+            source = LiteralProgramInput("")
+        elif document.generated:
+            source = ExpandedProgramInput(syntax.expanded_text(document, inspection.budget))
+        else:
+            source = LiteralProgramInput(document.body)
     if isinstance(source, UnknownProgramInput):
         # Static abstract shell helpers are checked at concrete call sites.
         return operation if static else _prefer(operation, UnresolvedOperation(source.reason))
     choices: PolicyOutcome = NoForbiddenOperation()
     if isinstance(source, ProgramWithChoiceTexts) and any(
             _tree_making_text(text) for text in (source.text, *source.choice_texts)):
-        choices = UnresolvedOperation("cannot resolve interpreter program choices")
+        choices = inspection.record(UnresolvedOperation("cannot resolve interpreter program choices"))
     if invocation.language == "shell":
-        parsed = inspect_shell(source.text, cwd, static=static)
+        parsed = inspect_shell(source.text, cwd, static=static, inspection=inspection)
     else:
-        try:
-            tree = ast.parse(source.text)
-        except SyntaxError:
-            if isinstance(source, (ExpandedProgramInput, ProgramWithChoiceTexts)) and _tree_making_text(source.text):
-                return _prefer(operation, UnresolvedOperation("cannot parse Python program"))
-            return _prefer(operation, choices)
-        parsed: PolicyOutcome = NoForbiddenOperation()
-        for finding in PythonPolicy(cwd / "<python-command>", static=static).scan(tree):
-            result: PolicyOutcome = (UnresolvedOperation(finding.operation.removeprefix("unresolved relevant operation: "))
-                                     if finding.operation.startswith("unresolved relevant operation: ")
-                                     else ForbiddenOperation(finding.operation))
-            parsed = _prefer(parsed, result)
+        with inspection.budget.nested():
+            inspection.budget.charge(len(source.text))
+            try:
+                tree = ast.parse(source.text)
+            except SyntaxError:
+                if isinstance(source, (ExpandedProgramInput, ProgramWithChoiceTexts)) and _tree_making_text(source.text):
+                    return _prefer(operation, UnresolvedOperation("cannot parse Python program"))
+                return _prefer(operation, choices)
+            parsed: PolicyOutcome = NoForbiddenOperation()
+            for finding in PythonPolicy(cwd / "<python-command>", static=static, inspection=inspection).scan(tree):
+                result: PolicyOutcome = (UnresolvedOperation(finding.operation.removeprefix("unresolved relevant operation: "))
+                                         if finding.operation.startswith("unresolved relevant operation: ")
+                                         else ForbiddenOperation(finding.operation))
+                parsed = _prefer(parsed, result)
     return _prefer(operation, _prefer(parsed, choices))
 
 
@@ -546,6 +588,7 @@ class ShellPolicy:
     static: bool
     variables: dict[str, tuple[Argument, ...]]
     directories: set[Path]
+    inspection: CopyInspection
 
     def expand(self, word: syntax.Word) -> list[Argument]:
         value = word.literal()
@@ -595,10 +638,10 @@ class ShellPolicy:
             programs = ((segment.program,) if isinstance(segment, syntax.Execution)
                         else segment.programs if isinstance(segment, syntax.Parameter) else ())
             for program in programs:
-                outcome = _prefer(outcome, self.program(program))
+                outcome = self.inspection.record(_prefer(outcome, self.program(program)))
             if isinstance(segment, syntax.ArrayElements):
                 for element in segment.words:
-                    outcome = _prefer(outcome, self.expansions(element))
+                    outcome = self.inspection.record(_prefer(outcome, self.expansions(element)))
         return outcome
 
     def assignment(self, word: syntax.Word) -> bool:
@@ -622,15 +665,15 @@ class ShellPolicy:
         outcome: PolicyOutcome = NoForbiddenOperation()
         words: list[Argument] = []
         for word in command.words:
-            outcome = _prefer(outcome, self.expansions(word))
+            outcome = self.inspection.record(_prefer(outcome, self.expansions(word)))
             if not words and self.assignment(word):
                 continue
             words.extend(self.expand(word))
         for redirect in command.redirects:
-            outcome = _prefer(outcome, self.expansions(redirect.target))
+            outcome = self.inspection.record(_prefer(outcome, self.expansions(redirect.target)))
             if isinstance(redirect.document, syntax.HereDocument):
                 for program in redirect.document.expansions:
-                    outcome = _prefer(outcome, self.program(program))
+                    outcome = self.inspection.record(_prefer(outcome, self.program(program)))
         actual = _unwrap(words)
         if actual and _text(actual[0]) == "cd" and len(actual) == 2 and isinstance(actual[1], KnownArgument):
             self.directories.update(directory / actual[1].text for directory in tuple(self.directories))
@@ -640,8 +683,7 @@ class ShellPolicy:
         inputs: dict[int, ProgramInput] = {0: UNAVAILABLE_STDIN}
         for redirect in command.redirects:
             if isinstance(redirect.document, syntax.HereDocument):
-                inputs[redirect.descriptor] = (ExpandedProgramInput(syntax.expanded_text(redirect.document.body))
-                                               if redirect.document.generated else LiteralProgramInput(redirect.document.body))
+                inputs[redirect.descriptor] = ParsedHereDocument(redirect.document)
             elif redirect.operator == "<<<":
                 values = self.expand(redirect.target)
                 inputs[redirect.descriptor] = (_program_input(values[0]) if len(values) == 1
@@ -663,7 +705,9 @@ class ShellPolicy:
                 if redirect.operator in {"&>", "&>>"}:
                     inputs[2] = inputs[redirect.descriptor]
         for directory in self.directories:
-            outcome = _prefer(outcome, inspect_invocation(actual, directory, static=self.static, stdin=inputs[0]))
+            result = inspect_invocation(actual, directory, static=self.static, stdin=inputs[0],
+                                        inspection=self.inspection)
+            outcome = self.inspection.record(_prefer(outcome, result))
         return outcome
 
     def program(self, program: syntax.Program) -> PolicyOutcome:
@@ -671,26 +715,26 @@ class ShellPolicy:
         for command in program.commands:
             if isinstance(command, syntax.Compound):
                 for word in command.headers:
-                    outcome = _prefer(outcome, self.expansions(word))
+                    outcome = self.inspection.record(_prefer(outcome, self.expansions(word)))
                 previous = dict(self.variables)
                 if command.kind == "alternatives":
                     branches: list[dict[str, tuple[Argument, ...]]] = []
                     for branch in command.body.commands:
                         self.variables = dict(previous)
-                        outcome = _prefer(outcome, self.program(syntax.Program((branch,))))
+                        outcome = self.inspection.record(_prefer(outcome, self.program(syntax.Program((branch,)))))
                         branches.append(dict(self.variables))
                     self.merge_branches(branches)
                     continue
                 if command.kind == "function" and self.static:
                     self.variables["@"] = (ForwardedArguments("function argv"),)
                     self.variables["*"] = (ForwardedArguments("function argv"),)
-                outcome = _prefer(outcome, self.program(command.body))
+                outcome = self.inspection.record(_prefer(outcome, self.program(command.body)))
                 if command.kind == "function":
                     self.variables = previous
                 elif command.kind in {"for", "loop"}:
                     self.merge_branches([previous, self.variables])
             else:
-                outcome = _prefer(outcome, self.command(command))
+                outcome = self.inspection.record(_prefer(outcome, self.command(command)))
         return outcome
 
     def merge_branches(self, branches: list[dict[str, tuple[Argument, ...]]]) -> None:
@@ -699,17 +743,47 @@ class ShellPolicy:
             choices = tuple(dict.fromkeys(branch.get(key, (UnknownArgument(key),)) for branch in branches))
             self.variables[key] = _merged_arguments(choices, key)
 
-    def parse(self, source: str) -> PolicyOutcome:
+    def inspect_recovered(self, command: syntax.SimpleCommand | syntax.Compound) -> PolicyOutcome:
+        parent = self.inspection
+        child = CopyInspection(budget=parent.budget)
+        self.inspection = child
         try:
-            return self.program(syntax.parse(source))
-        except (syntax.ShellSyntaxError, RecursionError, OSError):
-            parsed = self.program(syntax.readable_program(source))
-            return parsed if isinstance(parsed, ForbiddenOperation) else NoForbiddenOperation()
+            _ = self.program(syntax.Program((command,)))
+        finally:
+            self.inspection = parent
+            if isinstance(child.outcome, ForbiddenOperation):
+                _ = parent.record(child.outcome)
+        return child.outcome if isinstance(child.outcome, ForbiddenOperation) else NoForbiddenOperation()
+
+    def parse(self, source: str) -> PolicyOutcome:
+        outcome: PolicyOutcome = NoForbiddenOperation()
+
+        def consume(command: syntax.SimpleCommand | syntax.Compound, phase: syntax.CommandDeliveryPhase) -> None:
+            nonlocal outcome
+            # Keep unresolved results delivered before the error as an exception to main's recovery rule.
+            result = (self.inspect_recovered(command) if phase is syntax.CommandDeliveryPhase.RECOVERY
+                      else self.program(syntax.Program((command,))))
+            outcome = self.inspection.record(_prefer(outcome, result))
+
+        syntax.readable_program(source, self.inspection.budget, consume)
+        return outcome
 
 
-def inspect_shell(command: str, cwd: Path, *, static: bool = False) -> PolicyOutcome:
-    policy = ShellPolicy(cwd, static, {key: (KnownArgument(value),) for key, value in os.environ.items()}, {cwd})
-    return policy.parse(command)
+def inspect_shell(command: str, cwd: Path, *, static: bool = False,
+                  inspection: CopyInspection | None = None) -> PolicyOutcome:
+    active = CopyInspection() if inspection is None else inspection
+    if static and inspection is None:
+        # Allow work for tokens and nested input in proportion to the source length.
+        active.budget.remaining = max(active.budget.remaining, STATIC_SHELL_WORK_PER_CHARACTER * len(command))
+    variables: dict[str, tuple[Argument, ...]] = {key: (KnownArgument(value),) for key, value in os.environ.items()}
+    policy = ShellPolicy(cwd, static, variables, {cwd}, active)
+    try:
+        with active.budget.nested():
+            return active.record(policy.parse(command))
+    except syntax.ShellWorkLimit as error:
+        if inspection is not None:
+            raise
+        return active.exhausted(error)
 
 
 def _first_operation(command: str, cwd: Path, *, static: bool = False) -> str:
@@ -793,7 +867,23 @@ def _union(values: list[PythonValue]) -> PythonValue:
 
 
 def _join_bindings(target: dict[str, PythonValue], branches: list[dict[str, PythonValue]]) -> None:
-    for key in {key for branch in branches for key in branch}:
+    first, *rest = branches
+    every = set(first).union(*rest)
+    # A name that every branch holds with the target's own value keeps that value, so only other names join.
+    keys = {key for branch in branches for key, value in branch.items() if target.get(key) is not value}
+    for branch in branches:
+        if len(branch) != len(every):
+            keys.update(every - branch.keys())
+    for key in keys:
+        value = first.get(key)
+        # Branches copy one incoming scope, so most names keep one value; its union is that value.
+        if value is not None:
+            for branch in rest:
+                if branch.get(key) is not value:
+                    break
+            else:
+                target[key] = value
+                continue
         target[key] = _union([branch[key] if key in branch else ScalarValue(UnknownArgument(key)) for branch in branches])
 
 
@@ -869,13 +959,13 @@ class GitForwarder:
 
 
 def _scope_nodes(node: ast.AST) -> Iterator[ast.AST]:
-    """Nodes in one lexical scope, including nested definitions but not their bodies."""
-    yield node
-    for child in ast.iter_child_nodes(node):
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            yield child
-        else:
-            yield from _scope_nodes(child)
+    """Nodes in one lexical scope in source order, including nested definitions but not their bodies."""
+    pending = [node]
+    while pending:
+        part = pending.pop()
+        yield part
+        if part is node or not isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            pending.extend(reversed(list(ast.iter_child_nodes(part))))
 
 
 def _git_forwarder(node: ast.FunctionDef | ast.AsyncFunctionDef) -> GitForwarder | None:
@@ -893,28 +983,46 @@ def _git_forwarder(node: ast.FunctionDef | ast.AsyncFunctionDef) -> GitForwarder
     return None
 
 
-def _local_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
-    """Collect names that shadow enclosing bindings throughout a function."""
+def _function_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[tuple[str, ...], set[str]]:
+    """Read in one walk the global declarations in order and the names that shadow enclosing bindings."""
     names: set[str] = set()
     declarations: set[str] = set()
-    for part in _scope_nodes(node):
+    global_names: list[str] = []
+    # The _scope_nodes walk in one loop: this runs for every function in the repository scan.
+    pending: list[ast.AST] = [node]
+    while pending:
+        part = pending.pop()
         if isinstance(part, (ast.Global, ast.Nonlocal)):
             declarations.update(part.names)
-        elif isinstance(part, ast.Name) and isinstance(part.ctx, (ast.Store, ast.Del)):
-            names.add(part.id)
-        elif part is not node and isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(part.name)
+            if isinstance(part, ast.Global):
+                global_names.extend(part.names)
+        elif isinstance(part, ast.Name):
+            if isinstance(part.ctx, (ast.Store, ast.Del)):
+                names.add(part.id)
+        elif part is not node and isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            if not isinstance(part, ast.Lambda):
+                names.add(part.name)
+            continue
         elif isinstance(part, ast.alias):
             names.add(part.asname or part.name.split(".")[0])
         elif isinstance(part, ast.ExceptHandler) and part.name is not None:
             names.add(part.name)
+        children: list[ast.AST] = []
+        for field in part._fields:
+            value: object = getattr(part, field, None)
+            if isinstance(value, ast.AST):
+                children.append(value)
+            elif isinstance(value, list):
+                children.extend(item for item in cast(list[object], value) if isinstance(item, ast.AST))
+        children.reverse()
+        pending.extend(children)
     names.difference_update(declarations)
     names.update(parameter.arg for parameter in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs))
     if node.args.vararg is not None:
         names.add(node.args.vararg.arg)
     if node.args.kwarg is not None:
         names.add(node.args.kwarg.arg)
-    return names
+    return tuple(global_names), names
 
 
 @dataclass(frozen=True)
@@ -940,8 +1048,9 @@ class DeferredFunction:
 
 
 class PythonPolicy:
-    def __init__(self, path: Path, *, static: bool = True) -> None:
+    def __init__(self, path: Path, *, static: bool = True, inspection: CopyInspection | None = None) -> None:
         self.static: bool = static
+        self.inspection: CopyInspection | None = inspection
         self.path: Path = path
         self.found: list[TreeCreation] = []
         self.module_bindings: dict[str, PythonValue] = {}
@@ -951,6 +1060,9 @@ class PythonPolicy:
         self.final_executions: deque[tuple[DeferredFunction, FunctionExecution]] = deque()
         self.scopes: tuple[LexicalScopeSnapshot, ...] = ()
         self.scope_functions: list[DeferredFunction] = []
+        # A definition is read again for each branch and execution; its scope facts do not change.
+        self.forwarders: dict[ast.FunctionDef | ast.AsyncFunctionDef, GitForwarder | None] = {}
+        self.function_names: dict[ast.FunctionDef | ast.AsyncFunctionDef, tuple[tuple[str, ...], set[str]]] = {}
         # Verified public signature: copies.git(repo, *arguments) forwards
         # ["git", "-C", str(repo), *arguments]. Local definitions override it.
         self.standard_git: GitForwarder = GitForwarder(("repo",), "arguments", cast(ast.List,
@@ -978,7 +1090,8 @@ class PythonPolicy:
                                      else ScalarValue(UnknownArgument(parameter)))
             rest = node.args[len(signature.parameters):]
             values[signature.vararg] = _python_value(ast.List(elts=list(rest)), bindings)
-            return inspect_invocation(_argv(_python_value(signature.expression, values)), self.path.parent, static=self.static)
+            return inspect_invocation(_argv(_python_value(signature.expression, values)), self.path.parent,
+                                      static=self.static, inspection=self.inspection)
         if name in RUNNERS and arguments:
             value = _python_value(arguments[0], bindings)
             shell = name == "system" or any(keyword.arg == "shell" and isinstance(keyword.value, ast.Constant)
@@ -986,13 +1099,15 @@ class PythonPolicy:
             outcome: PolicyOutcome = NoForbiddenOperation()
             for alternative in _possibilities(value):
                 if shell and isinstance(alternative, ScalarValue) and isinstance(alternative.argument, (KnownArgument, UnknownArgument)):
-                    outcome = _prefer(outcome, inspect_shell(alternative.argument.text, self.path.parent, static=self.static))
+                    result = inspect_shell(alternative.argument.text, self.path.parent, static=self.static,
+                                           inspection=self.inspection)
+                    outcome = _prefer(outcome, result)
                 elif isinstance(alternative, ArgumentVector):
                     input_node = next((keyword.value for keyword in node.keywords if keyword.arg == "input"), None)
                     input_value = _python_value(input_node, bindings) if input_node is not None else ScalarValue(UnknownArgument("stdin"))
                     source = _program_input(input_value.argument) if isinstance(input_value, ScalarValue) else UNAVAILABLE_STDIN
                     outcome = _prefer(outcome, inspect_invocation(list(alternative.arguments), self.path.parent,
-                                                                 static=self.static, stdin=source))
+                                                                 static=self.static, stdin=source, inspection=self.inspection))
             return outcome
         return NoForbiddenOperation()
 
@@ -1002,6 +1117,8 @@ class PythonPolicy:
                 if isinstance(value, FunctionBinding):
                     self.enqueue(value.function, self.execution(value.function))
             outcome = self.call(node, bindings, helpers)
+            if self.inspection is not None:
+                _ = self.inspection.record(outcome)
             if not isinstance(outcome, NoForbiddenOperation):
                 self.found.append(TreeCreation(self.path, node.lineno, _description(outcome)))
         for child in ast.iter_child_nodes(node):
@@ -1039,7 +1156,9 @@ class PythonPolicy:
         self.scopes = (*scopes[:-1], LexicalScopeSnapshot(scopes[-1].scope, bindings, helpers))
         for statement in statements:
             if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                signature = _git_forwarder(statement)
+                if statement not in self.forwarders:
+                    self.forwarders[statement] = _git_forwarder(statement)
+                signature = self.forwarders[statement]
                 if statement not in self.deferred_functions:
                     self.deferred_functions[statement] = DeferredFunction(statement, self.scopes[-1].scope)
                 pending = self.deferred_functions[statement]
@@ -1121,14 +1240,15 @@ class PythonPolicy:
         self.scopes = execution.enclosing_scopes
         local = dict(self.scopes[-1].bindings)
         local_helpers = dict(self.scopes[-1].helpers)
-        for part in _scope_nodes(statement):
-            if isinstance(part, ast.Global):
-                for name in part.names:
-                    local[name] = module.bindings.get(name, ScalarValue(UnknownArgument(name)))
-                    _ = local_helpers.pop(name, None)
-                    if name in module.helpers:
-                        local_helpers[name] = module.helpers[name]
-        for name in _local_names(statement):
+        if statement not in self.function_names:
+            self.function_names[statement] = _function_names(statement)
+        declared, names = self.function_names[statement]
+        for name in declared:
+            local[name] = module.bindings.get(name, ScalarValue(UnknownArgument(name)))
+            _ = local_helpers.pop(name, None)
+            if name in module.helpers:
+                local_helpers[name] = module.helpers[name]
+        for name in names:
             local[name] = ScalarValue(UnknownArgument(name))
             _ = local_helpers.pop(name, None)
         if statement.args.vararg is not None:

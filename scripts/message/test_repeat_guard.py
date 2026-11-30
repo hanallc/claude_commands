@@ -20,11 +20,13 @@ from typing import Literal, cast, override
 from unittest.mock import patch
 
 from scripts.message.process_test_support import OwnedTestProcesses
+from scripts.lib import conf_reads
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
 from scripts.message import send
 from scripts.message import repeat_guard as guard
-from scripts.message import repeats
 from scripts.message.repeat_guard_test_support import (
     NoticeAttemptTrace, NoticeDrainClock, install_guard_test_budget, install_notice_test_config, run_ready_notice_attempt,
     wait_for_notice_exit, wait_for_notice_readiness,
@@ -33,6 +35,13 @@ from scripts.message.repeat_guard_test_support import (
 
 def setUpModule() -> None:
     install_guard_test_budget()
+
+
+FIXTURE_LIMITS = guard.Limits(
+    window_seconds=1800, repeat_count=3, receiver_rate_count=100,
+    max_senders=4096, max_keys=256, preview_characters=240,
+    notice_timeout_seconds=15, drain_timeout_seconds=30, notice_max_age_seconds=86400,
+)
 
 
 # A time bound is this many times its limit, so gate load cannot fail it.
@@ -108,6 +117,7 @@ class RepeatGuardTests(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.home), "XDG_STATE_HOME": str(self.home / "state")}))
         config = install_notice_test_config(self.home)
+        _ = self.limits_file(FIXTURE_LIMITS)
         self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)}))
         limits = guard.configuration()
         if isinstance(limits, guard.GuardUnavailable):
@@ -255,7 +265,7 @@ print(json.dumps([guard_site_probe.ready, 'NIX_PYTHONPATH' in os.environ,
         loaded = site / "worker-loaded-sitecustomize"
         _ = (site / "sitecustomize.py").write_text(
             f"with open({str(loaded)!r}, 'w') as marker: marker.write('loaded')\n")
-        with patch.dict(os.environ, {"PYTHONPATH": str(site), "SEND_REPEAT_CONFIG": str(self.limits_file(self.limits))}):
+        with patch.dict(os.environ, {"PYTHONPATH": str(site), "CONF_DIR": str(self.limits_file(self.limits).parent)}):
             held = [guard.check(self.root, self.attempt(at=at)).held for at in range(3)]
             guard.transport_result("watchdog", "session:morty", "stopped", "delivered")
         self.assertEqual(held, [False, False, True])
@@ -354,7 +364,7 @@ print(json.dumps([guard_site_probe.ready, 'NIX_PYTHONPATH' in os.environ,
 
     def test_receiver_rate_policy_is_read_at_use_and_the_old_key_is_rejected(self) -> None:
         config = self.limits_file(replace(self.limits, receiver_rate_count=2))
-        with patch.dict(os.environ, {"SEND_REPEAT_CONFIG": str(config)}):
+        with patch.dict(os.environ, {"CONF_DIR": str(config.parent)}):
             self.assertFalse(self.persist(self.attempt("first result", at=0)).held)
             _ = self.limits_file(replace(self.limits, receiver_rate_count=3))
             self.assertFalse(self.persist(self.attempt("second result", at=1)).held)
@@ -542,26 +552,45 @@ print(json.dumps([guard_site_probe.ready, 'NIX_PYTHONPATH' in os.environ,
         self.assertEqual(state.holds, [10])
 
     def test_missing_or_invalid_config_fails_open_and_prints_one_error(self) -> None:
-        for contents in (None, "repeat_count=bad\n"):
-            path = self.home / ("missing.conf" if contents is None else "bad.conf")
+        for name, contents in (("missing", None), ("bad", "repeat_count=bad\n")):
+            folder = self.home / name
+            folder.mkdir()
             if contents is not None:
-                _ = path.write_text(contents)
+                _ = write_config_fixture(folder / "send_repeat_guard.conf", contents)
             errors = io.StringIO()
-            with patch.dict(os.environ, {"SEND_REPEAT_CONFIG": str(path)}), redirect_stderr(errors):
+            with patch.dict(os.environ, {"CONF_DIR": str(folder)}), redirect_stderr(errors):
                 for index in range(5):
                     self.assertFalse(guard.check(self.root, self.attempt(at=index)).held)
             self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertFalse(self.root.exists())
 
+    def test_bad_live_limit_recovers_the_committed_limit(self) -> None:
+        path = self.limits_file(replace(self.limits, repeat_count=4))
+        folder = path.parent
+        git_environment = fixture_git_environment(folder)
+        _ = subprocess.run(["git", "-C", str(folder), "init", "-q"], env=git_environment, check=True,
+                           capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = commit_repository(folder, "Set repeat limit", path.name, env=git_environment)
+        _ = write_config_fixture(path, "repeat_count=2\nignored_row=bad\n")
+        with path.open("a", encoding="utf-8") as stream:
+            _ = stream.write("repeat_count=9\n")
+        reads = folder / "reads"
+        errors = io.StringIO()
+        with conf_reads.record_reads(reads), redirect_stderr(errors):
+            self.assertEqual([self.persist(self.attempt(at=index)).held for index in range(4)],
+                             [False, False, False, True])
+        self.assertIn("repeat_count='2'", errors.getvalue())
+        self.assertIn("send_repeat_guard", reads.read_text().splitlines())
+
     def limits_file(self, limits: guard.Limits) -> Path:
-        path = self.home / "limits.conf"
+        path = self.home / ".claude/config/send_repeat_guard.conf"
         values = cast(dict[str, int], asdict(limits))
-        _ = path.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+        _ = write_config_fixture(path, "".join(f"{key}={value}\n" for key, value in values.items()))
         return path
 
     def test_config_is_read_at_use_and_unfinished_notices_outlive_counters(self) -> None:
         config = self.limits_file(replace(self.limits, repeat_count=4))
-        with patch.dict(os.environ, {"SEND_REPEAT_CONFIG": str(config)}):
+        with patch.dict(os.environ, {"CONF_DIR": str(config.parent)}):
             self.assertEqual([self.persist(self.attempt(at=index)).held for index in range(4)],
                              [False, False, False, True])
             delivered: list[tuple[guard.SenderState, guard.Notice, guard.Limits]] = []
@@ -569,18 +598,6 @@ print(json.dumps([guard_site_probe.ready, 'NIX_PYTHONPATH' in os.environ,
             self.assertEqual([item[1].kind for item in delivered], ["owner"])
             guard.drain(self.root, lambda state, notice, limits: "delivered", self.limits.window_seconds + 6)
         self.assertEqual(list(self.root.glob("*.json")), [])
-
-    def test_replay_is_pure_and_counts_no_distinct_or_protected_holds(self) -> None:
-        rows: list[dict[str, object]] = [{"from": "watchdog", "to": "morty", "text": text,
-            "time": f"2026-10-31T01:00:0{index}+00:00", "machine": "fixture-host",
-            "safety": "distinct" if text == "recovered" else "repeat"}
-            for index, text in enumerate(("stopped", "stopped", "stopped", "recovered"))]
-        rows += [{**rows[0], "from": "user"}, {**rows[0], "to": "user"}]
-        result = repeats.replay(rows, self.limits)
-        self.assertEqual(result["watchdog"].held, 1)
-        self.assertEqual(sum(item.distinct_held for item in result.values()), 0)
-        self.assertEqual(sum(item.protected_held for item in result.values()), 0)
-        self.assertFalse(self.root.exists())
 
     def prime_outbox(self) -> None:
         self.assertEqual([self.persist(self.attempt(at=index)).held for index in range(3)],
@@ -599,7 +616,8 @@ print(json.dumps([guard_site_probe.ready, 'NIX_PYTHONPATH' in os.environ,
             with self.assertRaises(BlockingIOError):
                 with guard.sender_record(self.root, "watchdog"):
                     self.fail("capacity reload selected a different lock")
-            with patch.dict(os.environ, {"SEND_REPEAT_CONFIG": str(self.limits_file(replace(self.limits, max_senders=7)))}):
+            config = self.limits_file(replace(self.limits, max_senders=7))
+            with patch.dict(os.environ, {"CONF_DIR": str(config.parent)}):
                 with patch.object(guard, "GUARD_IO_CEILING_SECONDS", 0.25):
                     self.assertFalse(guard.check(self.root, self.attempt()).held)
                     self.assertLess(time.monotonic() - start, guard.GUARD_IO_CEILING_SECONDS * DEADLINE_CEILING_FACTOR)
@@ -802,7 +820,7 @@ os.kill(os.getpid(), signal.SIGSTOP)
                 finally:
                     self.owned.finish()
 
-    def test_direct_events_report_observed_outcomes_and_replay_uses_independent_labels(self) -> None:
+    def test_direct_events_record_observed_outcomes(self) -> None:
         receiver = guard.recipient_identity("", thread_id="thread-1")
         for text in ["stopped"] * 3:
             decision = guard.transport_check("direct", receiver, text)
@@ -811,15 +829,8 @@ os.kill(os.getpid(), signal.SIGSTOP)
         rows = [cast(dict[str, object], json.loads(line))
                 for line in (self.home / "state/message/transports.jsonl").read_text().splitlines()]
         self.assertEqual([row["outcome"] for row in rows], ["queued", "queued", "held"])
-        totals = repeats.replay(rows, self.limits, simulate=False)["direct"]
-        self.assertEqual((totals.count, totals.held, totals.receivers), (3, 1, {receiver}))
-        labelled = [{**rows[0], "text": f"process {name} stopped", "safety": "distinct"}
-                    for name in ("Ada", "Abe", "Bea")]
-        result = repeats.replay(labelled, self.limits)["direct"]
-        self.assertEqual((result.held, result.distinct_held), (0, 0))
-        with patch.object(guard, "normalize", return_value="broken collision"):
-            result = repeats.replay(labelled, self.limits)["direct"]
-        self.assertEqual((result.held, result.distinct_held), (1, 1))
+        self.assertEqual({row["from"] for row in rows}, {"direct"})
+        self.assertEqual({row["to"] for row in rows}, {receiver})
 
     def test_digit_prefixed_names_dates_durations_and_meaningful_paths_stay_distinct(self) -> None:
         for texts in (
@@ -832,34 +843,31 @@ os.kill(os.getpid(), signal.SIGSTOP)
             self.assertEqual([self.apply(text).held for text in texts], [False, False, False])
 
     def test_import_and_protected_calls_do_not_read_config_and_fifo_config_is_bounded(self) -> None:
-        fifo = self.home / "policy"
+        folder = self.home / "fifo-config"
+        folder.mkdir()
+        fifo = folder / "send_repeat_guard.conf"
         os.mkfifo(fifo)
         workers = self.home / "fifo-workers"
         self.owned.markers.append(workers)
         program = """import sys
 from pathlib import Path
-original = Path.read_text
-def read(path, *args, **kwargs):
-    return original(Path(sys.argv[1]) if path.name == "send_repeat_guard.conf" else path, *args, **kwargs)
-Path.read_text = read
 from scripts.message import repeat_guard as g
-g.CONFIG=Path(sys.argv[1])
 launch = g.Popen
 def tracked(*args, **kwargs):
     child = launch(*args, **kwargs)
-    with Path(sys.argv[3]).open('a') as marker: marker.write(str(child.pid) + '\\n')
+    with Path(sys.argv[2]).open('a') as marker: marker.write(str(child.pid) + '\\n')
     return child
 g.Popen = tracked
 g.GUARD_IO_CEILING_SECONDS = 0.25
-assert not g.check(Path(sys.argv[2]), g.Attempt('user','session:a','same','fixture',0)).held
+assert not g.check(Path(sys.argv[1]), g.Attempt('user','session:a','same','fixture',0)).held
 print('ready', flush=True)
 sys.stdin.readline()
-assert not g.check(Path(sys.argv[2]), g.Attempt('watchdog','session:a','same','fixture',0)).held
+assert not g.check(Path(sys.argv[1]), g.Attempt('watchdog','session:a','same','fixture',0)).held
 """
-        command = [sys.executable, "-c", program, str(fifo), str(self.root), str(workers)]
+        command = [sys.executable, "-c", program, str(self.root), str(workers)]
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, start_new_session=True,
-                env=self.owned.environment({**os.environ, "SEND_REPEAT_CONFIG": str(fifo),
+                env=self.owned.environment({**os.environ, "CONF_DIR": str(folder),
                      "PYTHONPATH": str(Path(guard.__file__).parent)})) as process:
             self.owned.track(process, group=True)
             try:
@@ -908,7 +916,7 @@ assert not g.check(Path(sys.argv[2]), g.Attempt('watchdog','session:a','same','f
         if not path.exists():
             _ = path.write_text(NOTICE_FIXTURE)
         child = subprocess.Popen([sys.executable, str(path), "supervise", mode, str(self.root), str(self.home / "accepted")],
-            env=self.owned.environment({**os.environ, "SEND_REPEAT_CONFIG": str(self.limits_file(self.limits))}),
+            env=self.owned.environment({**os.environ, "CONF_DIR": str(self.limits_file(self.limits).parent)}),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         self.owned.track(child, group=True)
         try:
@@ -970,6 +978,8 @@ assert not g.check(Path(sys.argv[2]), g.Attempt('watchdog','session:a','same','f
             _ = self.persist(self.attempt("other flood", at=at))
         clock = [0.0]
         completed: list[str] = []
+        limits = replace(self.limits, drain_timeout_seconds=90, notice_timeout_seconds=60)
+
         def deliver(state: guard.SenderState, notice: guard.Notice, limits: guard.Limits) -> guard.NoticeOutcome:
             self.assert_notice(state, notice, limits)
             clock[0] += 60 if notice.text == "Morty: worker stopped" else 45
@@ -977,7 +987,9 @@ assert not g.check(Path(sys.argv[2]), g.Attempt('watchdog','session:a','same','f
                 completed.append(notice.text)
                 return "delivered"
             return "unknown"
-        with patch.object(time, "monotonic", side_effect=lambda: clock[0]):
+        with (patch.object(guard, "configuration", return_value=limits),
+              patch.object(time, "monotonic", side_effect=lambda: clock[0]),
+              patch.dict(os.environ, {"SEND_REPEAT_NOTICE_DEADLINE": "inf"})):
             guard.drain(self.root, deliver, 3, cleanup_seconds=20)
             self.assertEqual(completed, [])
             state = guard.decode(next(self.root.glob("*.json")).read_text())

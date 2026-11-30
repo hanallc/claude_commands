@@ -30,6 +30,7 @@ from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.production.cli_fixture import invoke_cli, process_boundary_for_case
 from scripts.lib import test_hang_guard
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 SCRIPT = Path(__file__).with_name("bevy_upgrade.py")
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
@@ -79,13 +80,12 @@ class CliFixture(unittest.TestCase):
         self.env.update(cast(dict[str, str], json.loads((self.root / "environment.json").read_text())))
 
     def build_fixture(self) -> None:
-        self.checkout.mkdir()
+        _ = subprocess.run(["git", "init", "-q", str(self.checkout)], check=True, capture_output=True)
         _ = (self.checkout / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
         self.write_lock()
         self.doc = self.checkout / "different-document.md"
         _ = self.doc.write_text(
             "# Demo\n\n- **Merge branch:** demo\n"
-            + f"- **Showrunner checkout:** {self.checkout}\n"
             + f"- **Log:** log.md\n- **User zone:** {ZONE.key}\n",
             encoding="utf-8",
         )
@@ -145,7 +145,7 @@ class CliFixture(unittest.TestCase):
             "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
             "SHOWRUNNER_STATE_DIR": str(self.root / "showrunner"),
-            "STAFF_FILE": str(self.root / "staff.json"), "HERDR_BIN": "/nonexistent/herdr",
+            "STAFF_FILE": str(self.root / "staff.json"), "HERDR_BIN": MISSING_HERDR_BIN,
             "BEVY_UPGRADE_NOTIFIER": str(notifier), "BEVY_UPGRADE_SEND": str(sender),
             "TEST_TOOL_HELPER": str(helper), "NOTIFIER_CALLS": str(self.root / "notifier-calls"),
             "SEND_CALLS": str(self.root / "send-calls"), "TEST_SHOWRUNNER_ADDRESS": f"session:{CURRENT_ID}",

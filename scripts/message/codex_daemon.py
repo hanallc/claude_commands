@@ -350,6 +350,9 @@ def loaded_sessions(
         return sessions
     except TimeoutError:
         return DaemonUnreadable(deadline.timeout_reason)
+    except (ConnectionRefusedError, FileNotFoundError):
+        # A socket file with no listener is left by a stopped daemon, and a stopped daemon has no sessions.
+        return []
     except (ConnectionError, OSError, ValueError, json.JSONDecodeError) as error:
         reason = str(error).splitlines()[0] if str(error).splitlines() else type(error).__name__
         return DaemonUnreadable(reason)

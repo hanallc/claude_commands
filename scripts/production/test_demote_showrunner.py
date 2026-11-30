@@ -4,7 +4,9 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -17,8 +19,11 @@ from unittest import mock
 from scripts.accounts import accounts
 from scripts.herdr import herdr
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production import add_unit, demote_showrunner as demote, promote_showrunner, session_staff, showrunners, staff, transfer_unit, unit_config, unit_effort, unit_lookup, update_registration
 from scripts.production.production_doc import Production, read_production
+from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production.staff_test_support import StaffTestCase, fixture_member
 from scripts.agents import pane_record, remote, stop_resume
 
@@ -73,6 +78,11 @@ class DemoteShowrunnerTests(StaffTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
+        # The fixture files live in a temporary folder; no test reads their durability on disk.
+        _ = self.enterContext(mock.patch.object(os, "fsync", return_value=None))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **fixture_git_environment(self.root), "GIT_CONFIG_SYSTEM": os.devnull,
+        }, clear=True)))
         self.checkout = self.root / "parent"
         self.checkout.mkdir()
         self.child_tree = self.root / self.child_branch
@@ -83,9 +93,9 @@ class DemoteShowrunnerTests(StaffTestCase):
         for args in (("init", "-q", "-b", "main"), ("config", "user.email", "test@example.invalid"),
                      ("config", "user.name", "test"), ("config", "commit.gpgsign", "false")):
             _ = self.git(*args)
-        for path, text in ((self.doc, self.document(self.checkout) +
+        for path, text in ((self.doc, self.document() +
                             "\n## Units\n\n| Unit | Owns |\n| --- | --- |\n| existing | retained |\n"),
-                           (self.child_doc, self.document(self.child_tree, self.child_branch) +
+                           (self.child_doc, self.document(self.child_branch) +
                             ("- **Kind:** style\n" if self.style else "")), (self.plan, "# Unit plan\n")):
             write_text_atomic(path, text)
         _ = self.git("add", ".")
@@ -100,7 +110,7 @@ class DemoteShowrunnerTests(StaffTestCase):
         fixture_session(self.child.current_session, staff.ClaudeBackend())
         self.events = []
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "state"),
-            "NOTIFIER_STATE_DIR": str(self.root / "notifier"), "__ETC_ZSHENV_SOURCED": "1"})))
+            "NOTIFIER_STATE_DIR": str(self.root / "notifier"), **fixture_zsh_environment()})))
         _ = self.enterContext(mock.patch.object(showrunners, "own_name", return_value=self.parent_name))
         _ = self.enterContext(mock.patch.object(update_registration, "local_machine", side_effect=lambda: remote.local_machine()))
         self.observed = self.enterContext(mock.patch.object(unit_lookup, "observed_session_labels", side_effect=self.session_labels))
@@ -119,8 +129,8 @@ class DemoteShowrunnerTests(StaffTestCase):
         _ = self.enterContext(mock.patch.object(update_registration.QuestionStaff, "read", side_effect=self.question_staff))
 
     @staticmethod
-    def document(checkout: Path, branch: str = "main") -> str:
-        return f"# Production\n\n> **Status: PRODUCTION — running.**\n\n- **Merge branch:** {branch}\n- **Showrunner checkout:** {checkout}\n- **Log:** log.md\n"
+    def document(branch: str = "main") -> str:
+        return f"# Production\n\n> **Status: PRODUCTION — running.**\n\n- **Merge branch:** {branch}\n- **Log:** log.md\n"
 
     def git(self, *args: str) -> str:
         return subprocess.run(["git", "-C", str(self.checkout), *args], capture_output=True, text=True, check=True).stdout.strip()
@@ -222,7 +232,7 @@ class DemoteShowrunnerTests(StaffTestCase):
             _ = self.fixture_notifier(["new", f"showrunner-{row.id}", "--every", "15",
                                       "--to", f"session:{row.current_session}", "--command", "fixture"])
         other_doc = self.checkout / "other-production.md"
-        write_text_atomic(other_doc, self.document(self.checkout))
+        write_text_atomic(other_doc, self.document())
         other = self.root / "notifier" / f"showrunner-{self.parent.id}"
         unchanged = {path: path.read_bytes() for path in (*files[1:], other_doc, *other.iterdir())}
         before = int(self.git("-C", str(self.child_tree), "rev-list", "--count", "HEAD"))
@@ -376,7 +386,11 @@ class DemoteShowrunnerTests(StaffTestCase):
         self.assertEqual(self.events, ["detach", "timer", "stop", "start", "place"])
 
     def test_name_only_without_a_plan_reports_one_refusal_line(self) -> None:
-        self.child_doc = self.checkout / "child.md"
+        self.child_doc = self.checkout / "child-production-live.md"
+        write_text_atomic(self.child_doc,
+                          self.document(self.child_branch) + f"- **{MERGE_CHECKOUT_FIELD}:** {self.child_tree}\n")
+        with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as excluded:
+            _ = excluded.write(f"\n/{self.child_doc.name}\n")
         _ = staff.set_doc(self.child.id, staff.LiveDoc(remote.local_machine(), self.child_doc))
         with redirect_stderr(io.StringIO()) as errors:
             code = demote.main([self.child_name, "--check"])
@@ -445,19 +459,14 @@ class DemoteShowrunnerTests(StaffTestCase):
         before = self.staff_file.read_bytes()
         original = self.plan.read_text()
         untracked = self.child_tree / "untracked-plan.md"
-        branch_only = self.child_tree / "temporary-plan.md"
         ignored = self.child_tree / "ignored-plan.md"
         exclude = Path(self.git("rev-parse", "--git-path", "info/exclude"))
         if not exclude.is_absolute():
             exclude = self.checkout / exclude
         write_text_atomic(exclude, exclude.read_text() + "\nignored-plan.md\n")
         missing = self.child_tree / "missing-plan.md"
-        _ = self.git("-C", str(self.child_tree), "switch", "-c", "temporary-plan-branch")
-        write_text_atomic(branch_only, "# Temporary plan\n")
-        _ = self.git("-C", str(self.child_tree), "add", "--", branch_only.name)
-        _ = self.git("-C", str(self.child_tree), "commit", "-q", "-m", "commit the temporary plan")
         for plan in (self.plan, untracked, self.checkout / self.plan_relative,
-                     self.child_tree / ".." / "parent" / self.plan_relative, branch_only, ignored, missing):
+                     self.child_tree / ".." / "parent" / self.plan_relative, ignored, missing):
             with self.subTest(plan=plan):
                 if plan in (self.plan, untracked, ignored):
                     write_text_atomic(plan, "changed\n")
@@ -469,10 +478,6 @@ class DemoteShowrunnerTests(StaffTestCase):
                             self.assertEqual(code, 0 if accepted else 2, errors)
                             if accepted:
                                 self.assertEqual(errors, "")
-                            elif plan == branch_only:
-                                self.assertEqual(errors,
-                                    f"demote_showrunner: plan {branch_only.name} is committed only on temporary-plan-branch; "
-                                    + f"commit it on {self.child_branch} or keep it untracked\n")
                             elif plan == missing:
                                 self.assertEqual(errors,
                                     f"demote_showrunner: plan {missing.name} is missing in {self.child_tree}\n")
@@ -487,7 +492,7 @@ class DemoteShowrunnerTests(StaffTestCase):
 
         self.plan = untracked
         self.plan_relative = untracked.relative_to(self.child_tree)
-        content = "# Untracked plan kept across the branch switch\n"
+        content = "# Untracked plan kept during demotion\n"
         write_text_atomic(untracked, content)
 
         def launch_with_plan(args: list[str]) -> int:
@@ -591,12 +596,18 @@ class DemoteShowrunnerTests(StaffTestCase):
                 self.start.assert_not_called()
         self.detach.assert_called_once()
 
-    def test_refuses_the_parent_branch_before_any_change(self) -> None:
-        _ = self.git("switch", "-c", "wrong-parent-branch")
+    def test_refuses_a_detached_parent_before_any_change(self) -> None:
+        journal = self.journal()
+        _ = self.git("switch", "--detach")
         before = self.staff_file.read_bytes()
         for flags in (("--check",), ()):
-            self.assertEqual(self.run_command(*flags)[0], 2)
-            self.assert_no_actions(before)
+            result, _, errors = self.run_command(*flags)
+            self.assertEqual(result, 2)
+            self.assertIn("detached HEAD", errors)
+        self.assertEqual(self.events, [])
+        self.account.assert_not_called()
+        self.assertEqual(self.staff_file.read_bytes(), before)
+        self.assertFalse(journal.exists())
 
     def test_pending_demotion_checks_the_parent_branch_before_any_remaining_step(self) -> None:
         self.stop.side_effect = [False, True]
@@ -612,13 +623,48 @@ class DemoteShowrunnerTests(StaffTestCase):
         _ = self.git("rm", str(self.plan_relative))
         _ = self.git("commit", "-q", "-m", "keep the unit plan on the child branch")
         _ = self.retired_unit("old", "deleted-branch")
-        _ = self.git("-C", str(self.child_tree), "switch", "-c", "temporary-branch")
+        _ = self.git("-C", str(self.child_tree), "branch", "temporary-branch")
         fields: dict[str, object] = {}
-        for count, saved_completion in enumerate((False, True), start=1):
-            with self.subTest(saved_completion=saved_completion):
+        parent_text = self.doc.read_text()
+        child_text = self.child_doc.read_text()
+        snapshot = Path(self.enterContext(tempfile.TemporaryDirectory())) / "fixture"
+        _ = shutil.copytree(self.root, snapshot, symlinks=True)
+
+        def stop_child_after_branch_change(name: str, marked: unit_lookup.LabeledSession,
+                                           claude: unit_lookup.LiveClaude) -> bool:
+            self.assertTrue(self.stop_child(name, marked, claude))
+            _ = self.git("-C", str(self.child_tree), "switch", "temporary-branch")
+            return True
+
+        self.stop.side_effect = stop_child_after_branch_change
+
+        for scenario in ("legacy", "saved completion", "enrolled"):
+            with self.subTest(scenario=scenario):
+                if scenario != "legacy":
+                    shutil.rmtree(self.root)
+                    _ = shutil.copytree(snapshot, self.root, symlinks=True)
+                    self.events.clear()
+                    self.account.reset_mock()
+                saved_completion = scenario == "saved completion"
+                if scenario == "enrolled":
+                    _ = self.git("-C", str(self.child_tree), "switch", self.child_branch)
+                    integration = self.root / "parent-integration"
+                    _ = self.git("worktree", "add", "-qb", "parent-integration", str(integration), "main")
+                    parent_live = self.checkout / "parent-production-live.md"
+                    child_live = self.checkout / "child-production-live.md"
+                    write_text_atomic(parent_live, parent_text.replace(
+                        "- **Merge branch:** main\n", "")
+                        + f"- **{MERGE_CHECKOUT_FIELD}:** {integration}\n")
+                    write_text_atomic(child_live, child_text.replace("- **Log:** log.md", "- **Log:** child.log")
+                        + f"- **{MERGE_CHECKOUT_FIELD}:** {self.child_tree}\n")
+                    with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as output:
+                        _ = output.write("\n/*-production-live.md\n/log.md\n/child.log\n")
+                    _ = staff.set_doc(self.parent.id, staff.LiveDoc(remote.local_machine(), parent_live))
+                    self.doc, self.child_doc = parent_live, child_live
+                    _ = staff.set_doc(self.child.id, staff.LiveDoc(remote.local_machine(), self.child_doc))
                 if saved_completion:
-                    _ = staff.change_director(self.child.id, staff.ShowrunnerRole(self.child_name, self.parent.id, staff.LiveDoc(remote.local_machine(), self.child_doc)))
                     demote.save(self.journal(), fields, demote.Step.PLACED)
+                main = self.git("symbolic-ref", "HEAD"), self.git("rev-parse", "HEAD"), self.git("ls-files", "--stage")
                 with (mock.patch.object(demote, "save", wraps=demote.save) as save,
                       mock.patch.object(demote, "checked", wraps=demote.checked) as checked):
                     plan = self.plan_relative if saved_completion else self.plan
@@ -626,9 +672,8 @@ class DemoteShowrunnerTests(StaffTestCase):
                 self.assertEqual(code, 0, errors)
                 checked.assert_called_once()
                 fields = cast(dict[str, object], save.call_args.args[1])
-                self.assertEqual(self.events, ["detach", "timer", "stop", "start", "place"] * count)
-                self.assertEqual(self.account.call_count, count)
-                self.account.assert_called_with("unit", resume=True)
+                self.assertEqual(self.events, ["detach", "timer", "stop", "start", "place"])
+                self.account.assert_called_once_with("unit", resume=True)
                 self.assertEqual(staff.by_id(self.worker.id), self.worker)
                 document = self.doc.read_text()
                 self.assertIn(f"| {self.child_name} |  | {self.child_tree} | {self.child_branch} | {self.plan_relative} |", document)
@@ -637,11 +682,17 @@ class DemoteShowrunnerTests(StaffTestCase):
                 else:
                     self.assertNotIn("Port", document)
                 self.assertIn("| existing | retained |", document)
-                self.assertEqual(self.git("show", "main:production.md"), document.strip())
+                if scenario == "enrolled":
+                    self.assertEqual((self.git("symbolic-ref", "HEAD"), self.git("rev-parse", "HEAD"),
+                                      self.git("ls-files", "--stage")), main)
+                    self.assertIn("Status: ended", self.child_doc.read_text())
+                    self.assertEqual(self.git("ls-files", "--", str(self.doc), str(self.child_doc)), "")
+                else:
+                    self.assertEqual(self.git("show", "main:production.md"), document.strip())
                 self.assertEqual(self.git("status", "--porcelain"), "")
                 self.assertFalse(self.journal().exists())
                 self.assertEqual(self.run_command()[0], 2)
-                self.assertEqual(self.events, ["detach", "timer", "stop", "start", "place"] * count)
+                self.assertEqual(self.events, ["detach", "timer", "stop", "start", "place"])
 
     def test_placed_or_cleaned_journal_resumes_an_unchanged_unit_without_another_launch(self) -> None:
         with mock.patch.object(demote, "save", wraps=demote.save) as save:

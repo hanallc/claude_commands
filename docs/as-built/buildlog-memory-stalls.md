@@ -16,6 +16,7 @@ The build log records how long each build step waited on memory. A machine-wide 
 | `scripts/buildlog/health.py` | Recorder health: `calculate_snapshot()`, `write_snapshot()`, `read_snapshots()` and the freshness states (below). |
 | `scripts/buildlog/filesystem.py` | `FilesystemUsage` and `filesystem_usage(path)`, the one filesystem capacity and device reader. It imports `cgroup_capture` only. |
 | `scripts/buildlog/sample.py` | `sample()` (the `buildlog sample` command), the parsers `parse_meminfo`, `parse_pressure`, `parse_cpu_ticks` and `parse_boot_id`, the readers `read_pressure` and `read_cpu_ticks`, and `read_power_profile` with its path `POWER_PROFILE_STATE`. The `/proc` paths are module values (`MEMINFO`, `PRESSURE`, `CPU_PRESSURE`, `IO_PRESSURE`, `STAT`, `BOOT_ID`) that tests patch. Also the types `MachineMemoryUse`, `StallTotals`, `PartialStallTotals` (shared by memory, CPU and IO), `CpuTicks`, `PowerProfile` and `Unmeasured`. |
+| `scripts/buildlog/machine_facts.py` | `sample_once(path, at, probes)` saves the machine facts file; `read_facts(path)` reads it for the Builds feed, or returns `FactsUnread.VALUE` for a missing or invalid file. `Machine` names the three machines. `Probes` holds the command runner, the TCP connect, `/proc/loadavg`, the CPU count, the Mac SSH settings (`eligibility.SshProbeSettings`) and the gate box reader, which tests replace. `STALE_SECONDS` is three timer periods. |
 | `scripts/buildlog/store.py` | `sample_file(host, epoch)` names `<root>/<host>/samples-<YYYY-MM>.jsonl`. `append_line`, `locked_append`, `last_whole_row_end` and `read_last_whole_row_end` keep each monthly file whole (below). `note_error(context)` writes one timestamped line to `errors.log`. |
 | `scripts/buildlog/index.py` | The schema number is in [build-memory-admission.md](build-memory-admission.md). This module owns the step stall columns, `SAMPLE_COLUMNS`, `samples`, `add_sample`, `samples_host_at`, and `steps_host_started`. |
 | `scripts/buildlog/cli.py` | The `sample` command takes no arguments and exits 2 if given any. `usage-hours [YYYY-MM-DD]` reports the preceding 24 hours. |
@@ -52,11 +53,16 @@ Launches skip memory admission by design. Their `mem_wait_s` is null and the rep
 
 The one admission sampler `buildlog_sample_anon` in `scripts/lint/invoke.sh` opens a test-phase window on the first tick when a running executable in the step's scope has a direct parent folder named `deps` (`/deps/[^/]+$`), under any target folder name. Build scripts run from `<profile>/build/<pkg>-<hash>/` and do not open it. The peak is the scope's `memory.stat` `anon`, so it counts all parallel tests. The sampler writes the anon peak, the start time and the context from `record.py test-phase-context RESERVATION ARGV...` to `$BUILDLOG_PEAK.test-phase.json` (temp + `mv`). The same loop still writes admission's `.max` and `.wave` files.
 
+The sampler waits up to one second on a pipe between readings.
+Step cleanup closes the pipe and waits for the sampler before it releases memory.
+The sampler finishes its current reading and exits when it reads EOF.
+The stop pipe also closes if the step shell exits before cleanup.
+
 `record.py step` reads `BUILDLOG_TEST_PHASE_FILE` and validates the sidecar before it saves `PendingStep.test_phase`. An absent sidecar records null. An unreadable sidecar retains the sources and the pending record for a retry. The recorder writes one `pending record <path>` line to `errors.log`. The JSON row contains `test_phase_peak_bytes`, `test_phase_started_at`, and the selection fields from `TestPhaseContext`. The selection fields are `repo_identity`, `test_scope`, `package`, `filters`, `call_id`, and `test_threads`. The recorder and admission use `parse.test_threads` to read the width.
 
 The row keeps the sidecar's `reservation_id` when the sampler records one.
 
-`test_phase_charge` copies the charge that admission used for this reservation. The object contains `bytes`, `selected_at`, `reservation_id`, and `need`. The sampler saves the reservation identity before admission selects the charge. Admission release saves the evidence in `admission/anon_peaks.jsonl` before the recorder starts. The recorder finds that reservation's completed history row and copies `test_phase_charge_use` without a new estimate. Terminal and tee steps use the same path. A step without recorded charge evidence retains null. Admission publishes history only for a scoped step with a positive sampled peak; other steps record a null charge. The `steps.test_phase_charge_bytes` index column contains the charge bytes. Older rows and rows without a charge have SQL NULL. The other test-phase fields remain in the JSON rows.
+`test_phase_charge` copies the charge that admission used for this reservation. The object contains `bytes`, `selected_at`, `reservation_id`, and `need`. The sampler saves the reservation identity before admission selects the charge. Admission release saves the evidence in `admission/anon_peaks.jsonl` before the recorder starts. The recorder finds that reservation's completed history row and copies `test_phase_charge_use` without a new estimate. Terminal and tee steps use the same path. A step without recorded charge evidence retains null. Admission publishes history only for a scoped step with a positive sampled peak, and never for a first-step handoff; other steps record a null charge. The `steps.test_phase_charge_bytes` index column contains the charge bytes. Older rows and rows without a charge have SQL NULL. The other test-phase fields remain in the JSON rows.
 
 ### Old field names
 
@@ -89,6 +95,51 @@ The index maps each former step and call field name in `index.FORMER_FIELDS` to 
 3. The `samples` table stores the machine counters, power profile, slices, filesystem, jobserver, and zram.
    The resource objects use JSON `TEXT` columns.
    The index uses `(host, at)`. Older source rows retain NULL for fields that they lack.
+
+### Machine facts: `buildlog sample` → `~/.local/state/machine-facts.json`
+
+On natedev, `buildlog sample` then calls `machine_facts.sample_once(state_path(), at)`.
+`MACHINE_FACTS_FILE` moves the file; the default is beside the `BUILDLOG_DIR` folder.
+The pass probes three machines in parallel threads. Each machine records its own state, so one failed probe keeps the others.
+- natedev: the 1-minute load from `/proc/loadavg`, `os.cpu_count()`, and the UPS from `upsc cyberpower` (`battery.charge`; `ups.status` `OL` is mains, `OB` is battery). Without `upsc`, `battery` is `"no_battery"`. A `upsc` failure, or a status without `OL` or `OB`, records `battery` `"unreadable"`.
+- Mac: `eligibility.SshProbeSettings(conf.read("mac_test"))` gives `host`, `connect_timeout_s` and `probe_timeout_s`. `ssh -G <host>` resolves the `host` alias. A TCP connect to its SSH port gives `link_ms`, with `connect_timeout_s`. A name lookup or connect that fails or passes `connect_timeout_s` records `unreachable`; the lookup runs in a daemon thread, because `getaddrinfo` has no time limit. A lookup error, for example a `UnicodeError` from a bad host name, fails at once and does not wait for the time limit. Then one SSH call, with `offload.ssh_prefix()` options and `probe_timeout_s`, runs `sysctl -n vm.loadavg hw.ncpu; pmset -g batt`. A failed SSH call after a good connect records `load_unreadable` with `link_ms`. A Mac without `InternalBattery` in `pmset` records `"no_battery"`.
+- AWS: the newest `GateRunning` reservation in the cost ledger that has not expired. No such box records `no_box`. A running box records `box_running`: `GateSecurityGroup` has egress rules only, so natedev cannot connect to it.
+The file is `{"version":1,"written":<epoch>,"machines":{"natedev"|"mac"|"aws":{"state","link_ms","load","cpus","battery","detail"}}}`.
+`state` is `read`, `load_unreadable`, `unreachable`, `no_box`, `box_running` or `failed`; `battery` is `{"percent","mains"}`, `"unreadable"` or `"no_battery"`. A probe that reads no battery (`unreachable`, `no_box`, `box_running`, `failed`) also records `"no_battery"`.
+`failed` means the probe could not start: the `mac_test.conf` or `ssh -G` read failed, the cost ledger is unavailable, or a probe raised another exception.
+A failed write prints `buildlog sample: machine facts not saved: <error>` and the sample still exits 0.
+
+### Memory stop notices
+
+The natedev minute sample reads the journal after the machine checks. The first sample saves the journal tail cursor and sends no notices.
+Each later sample reads through the sample time. The journal record must show an earlyoom kill, a kernel `global_oom` kill, or a kernel OOM at the `builds.slice` limit.
+The kernel limit must give the full path of the queue slice in `oom_memcg`.
+The watch gets the queue slice path from `cgroup_capture.builds_path()`.
+The watch skips journal records that have no boot ID.
+
+The journal read uses `size.fast.seconds` in `waits.conf`. The current limit is 8 seconds.
+If the read reaches the limit or the setting is unusable, the sample reports the reason and keeps the cursor.
+The next sample reads again. Reports and `loan_starts.py` use their existing result for an unavailable journal.
+
+Each stop sends a session message to bob and builds. The message gives the stop time, the process name, and its PID.
+The key contains the host, boot ID, journal cursor, and recipient. The sender accepts each key once.
+The cursor advances after both recipients accept all notices from that read. A failed send retries with the same key on the next sample.
+
+On a stop, the watch reads `admission/queue.json` for the local queue steps, promises, and recorded peaks.
+The message gives the snapshot time and says whether the reading is before, at, or after the stop.
+Both recipients get the same message in each send attempt. A retry can use a newer snapshot and labels it by its time.
+The message still goes when the snapshot has no steps, has an invalid time, or is unavailable.
+The queue lifecycle log records admission times and final peaks. It cannot supply the running steps and their peaks at the stop time.
+
+An ended queue step with outcome `killed` adds context to the closest journal stop in the same sample window.
+Only minute samples set the window boundaries. The watch sorts them by time.
+If the watch cannot read the queue history, it sends the stop notice without queue steps and reports the read failure.
+If the watch cannot read the sample history, it reports the read failure and omits the killed steps.
+The watch uses the existing sample times for those windows, including on retry. A queue outcome alone sends no notice and gives no cause.
+
+A sample adds one journal command and decodes the records since its cursor. A stop adds a queue snapshot read and a read of the queue history tail.
+The watch scans the monthly sample files in the window only when it has queue ends to join. The cursor file is the only new saved state.
+The slowest probe sets the pass time. For the Mac it is at most three times `connect_timeout_s` (`ssh -G`, the name lookup, the connect) plus `probe_timeout_s`: 33 s with today's `mac_test.conf`, under the 60 s timer period.
 
 ### Hourly Rust cache readings
 
@@ -298,6 +349,9 @@ Missing records remain unknown.
 - **Old samples stay as written.** A sample line without the profile fields indexes as NULL; nothing infers or backfills a profile for it.
 - **Units differ by table, deliberately.** `steps` stores stall in seconds (`REAL`, the scope's own total). `samples` stores the raw counters since boot in microseconds (`INTEGER`).
 - **The file name hashes the schema SQL.** Bump `SCHEMA_VERSION` only when the way rows are derived changes.
+  The gate history indexes stay outside this hash.
+  The updater adds them to the existing file under the update lock, including after a shared refresh.
+  It keeps the file name and saved log offsets.
 - **`sample.py` has no import side effects.** `record.py` imports it after every step for `parse_pressure` and `Unmeasured`.
 - **The build-log modules import without a cycle.** `record.py` imports `memory_admit`, `memory_admit` imports `index`, and `scripts/lint/sweep.py` imports `record`. So `index.py` imports only `store` and `parse` of the buildlog modules, never `record`, and `sample.py` takes `FilesystemUsage` from `filesystem.py`, never from `disk.py` (which imports `sweep`). Check import cycles on a trial merge with builds; one branch alone may not hold every edge.
 - **The index never writes a source log.** A source `.jsonl` file is appended and never edited. To rewrite a month file by hand, truncate and write it in place under its flock; never rename a new file over it, since an appender that waits on the lock holds the old inode. Fix a bad line in a Mac host folder on the Mac: `sync.py` pulls those folders with `rsync -rt`, so a natedev edit is lost at the next sync.
@@ -332,12 +386,12 @@ Missing records remain unknown.
   An update that converts a `delete` index to WAL waits for open read transactions, up to the 30 s busy timeout.
   Phase 35 CLI readers waited on the update file lock and then succeeded; Phase 36 measured the direct SQL timeout.
   Load and source records differed between measurements, so wall times do not isolate the effect of spill.
-  `INDEX_SPILL_PAGES` remains 65536; the private roots were deleted.
+  `index_spill_pages` remains 65536; the private roots were deleted.
 - **The 5-minute gap rule.** `MAX_SAMPLE_GAP_S = 300`, five 60 s intervals. A counter rise across a longer gap cannot be placed on a day, so it is dropped. That happens when the timer stopped or the machine was off. A `boot_id` change also makes the interval unknown; a new counter cannot reveal its start time.
 - **Temp-folder steps are in the stall table.** They appear as `scratch (temp folders)` (`SCRATCH_LABEL`), and they count in every step's "at once". `SCRATCH` matches a cwd under `/tmp/`, `/var/folders/` or `/private/var/folders/`.
 - **Linux only.** `buildlog sample` without any of its three `/proc` files prints one line and exits 1. That includes a Linux kernel without PSI. A malformed `/proc/pressure/memory` raises and writes no row, and the next minute tries again. Step stalls need the systemd scope as well: a user manager, `systemd-run`, and `BUILDLOG_SCOPE` not set to `0`. That means natedev only, the same as `peak_mem_bytes`.
 - **The 60 s timer lives in `/etc/nixos`, on natedev.** It is a `nate.jobs` entry like the hourly `buildlog` job in `modules/linux/buildlog.nix`, not anything in `~/.claude`. Without it the `samples` table stays empty. The report then shows the stall table, if any, and `60 s samples: none; machine stall: unavailable.`
-- **Cost.** One `buildlog sample` run takes 0.04 s (median); the CPU, IO and stat reads add about 0.11 ms to the in-process `sample()` call (20-run median 0.234 ms → 0.347 ms). A month of samples is 43,200 rows; ingesting it costs 0.32 s the first time and 2 ms after that, because the index reads only bytes past its stored offset. `invoke.sh` prices the scope at 8 ms per step on top of the recorder's 2 ms (natedev, 2026-10-02); that figure predates the stall read.
+- **Cost.** One `buildlog sample` run takes 0.04 s (median) without the machine facts step. On natedev that step adds about 1.8 s (one live pass, 2026-11-22), mostly the Mac SSH round trip. The Mac probe imports `scripts.mac_test.offload` for its SSH options; that import costs about 100 ms once a minute (15-run median, 2026-11-22). The `eligibility` import in `machine_facts` costs about 21 ms. The CPU, IO and stat reads add about 0.11 ms to the in-process `sample()` call (20-run median 0.234 ms → 0.347 ms). A month of samples is 43,200 rows; ingesting it costs 0.32 s the first time and 2 ms after that, because the index reads only bytes past its stored offset. `invoke.sh` prices the scope at 8 ms per step on top of the recorder's 2 ms (natedev, 2026-10-02); that figure predates the stall read.
 - **The machine line has no host label.** It merges every host that has samples. Today only natedev samples, so it is natedev's figure. A second sampling host would add its stall into the same number.
 - **The scope file keeps its old name.** It is still `BUILDLOG_PEAK`, a `*.peak` temp file and `record.py step`'s `PEAK` argument, but it now holds peak and pressure.
 - **Peak still counts page cache.** The report's closing note says so. Stall, not peak, is the evidence of memory starvation.

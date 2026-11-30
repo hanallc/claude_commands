@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 # Hang guards allow for load 136 on natedev (2026-10-29).
 
-from scripts.lib.process_group import send_process_group
+from scripts.lib.process_group import send_process_group, stop_process_group
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.lib import relaunch
 from scripts.lib.state_home_test_support import isolate_state_home
@@ -26,6 +26,8 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff, worker
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.lib.resume_message import AccountMove, ResumeWorkers, resume_message
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.worktree import worktree_records
 
 SUPERVISOR = Path(__file__).with_name("relaunch.py")
 
@@ -111,25 +113,25 @@ class RelaunchTests(ShutdownTestCase):
         (self.state / "relaunch").mkdir(parents=True)
 
     def start(self, child: str) -> subprocess.Popen[str]:
+        def restore_sigint() -> None:
+            _ = signal.signal(signal.SIGINT, signal.SIG_DFL)
+
         process = subprocess.Popen(
             [sys.executable, str(SUPERVISOR), "run", "--", sys.executable, "-c", child],
             cwd=self.root, env={"PATH": os.defpath, "HOME": str(self.root),
                 "SHUTDOWN_STATE_DIR": str(self.state), "REMOVE_ON_RELAUNCH": "old"},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True, restore_signals=False,
+            text=True, start_new_session=True, restore_signals=False, preexec_fn=restore_sigint,
         )
         self.addCleanup(self.reap, process)
         return process
 
     def reap(self, process: subprocess.Popen[str]) -> None:
-        try:
-            send_process_group(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        stop_process_group(process)
 
-    def wait_for_file(self, path: Path, process: subprocess.Popen[str]) -> None:
-        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+    def wait_for_file(self, path: Path, process: subprocess.Popen[str], *, deadline: float | None = None) -> None:
+        if deadline is None:
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
         while not path.exists():
             self.assertIsNone(process.poll(), "supervisor exited before its child became ready")
             if time.monotonic() >= deadline:
@@ -170,8 +172,9 @@ class RelaunchTests(ShutdownTestCase):
             "note": "restarting fixture on its target account"}), encoding="utf-8")
         return request
 
-    def assert_relaunched(self, process: subprocess.Popen[str], request: Path) -> None:
-        stdout, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+    def assert_relaunched(self, process: subprocess.Popen[str], request: Path, *, deadline: float | None = None) -> None:
+        timeout = TEST_HANG_GUARD_SECS if deadline is None else max(0, deadline - time.monotonic())
+        stdout, stderr = process.communicate(timeout=timeout)
         self.assertEqual(process.returncode, 11, stderr)
         observed = cast(RelaunchObservation, json.loads((self.root / "observation.json").read_text()))
         self.assertEqual(observed["parent"], process.pid)
@@ -313,7 +316,7 @@ class RelaunchTests(ShutdownTestCase):
             fixture_session(director.current_session, staff.ClaudeBackend())
             workers = [fixture_worker(name, director.id) for name in ("impl", "review")]
             entry = pane_record.launch("w1:p2", director.current_session, str(self.root), {}, ["claude"])
-            from scripts.agents.test_pane_restore import FakeClient
+            from scripts.agents.test_pane_record_recovery import FakeClient
             from scripts.herdr import herdr
 
             client = FakeClient([{"pane_id": "w1:p2", "label": director.name, "workspace_id": "w1"}])
@@ -346,7 +349,7 @@ class RelaunchTests(ShutdownTestCase):
             + "{k:v for k,v in os.environ.items() if k.startswith('SHOWRUNNER_') or k in ('STAFF_ID','CLAUDE_CODE_SESSION_ID')}}))\n")
         program.chmod(0o700)
         environment = {"HOME": str(self.root), "PATH": os.defpath, "HERDR_ENV": "1",
-            "HERDR_SESSION": "agents", "HERDR_PANE_ID": "w1:p2", "HERDR_BIN": "/nonexistent/herdr",
+            "HERDR_SESSION": "agents", "HERDR_PANE_ID": "w1:p2", "HERDR_BIN": MISSING_HERDR_BIN,
             "HERDR_PANE_RECORD_DIR": str(self.root / "panes"), "SHUTDOWN_STATE_DIR": str(self.state)}
         native = {"CLAUDE_CODE_SESSION_ID": "2d058b83-b9da-46fd-9e87-877cd3f50a52"}
         marks = {"SHOWRUNNER_UNIT": "demo", "SHOWRUNNER_UNIT_ID": "alpha", **native}
@@ -446,6 +449,30 @@ class RelaunchTests(ShutdownTestCase):
         _ = (self.root / "release").touch()
         self.assert_relaunched(process, request)
 
+    def test_staged_request_relaunches_in_the_worktrees_new_folder(self) -> None:
+        process = self.start(self.waiting_child())
+        self.wait_for_file(self.root / "ready", process)
+        request = self.request(process.pid)
+        old = self.root / "next cwd"
+        new = self.root / "moved cwd"
+        identity = worktree_records.FolderIdentity.read(old)
+        _ = old.rename(new)
+        move = worktree_records.WorktreeMove(old, new, "fixture", "unit", "edit",
+                                             worktree_records.MoveOutput.LIVE_UNIT)
+        journal = worktree_records.MoveJournal(move, identity, identity, "", Path(".git"), (),
+                                               worktree_records.MoveStage.FINISHED)
+        state = self.root / ".local/state/worktrees"
+        with patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(state)}):
+            worktree_records.write_move(journal)
+        self.assertFalse(os.path.lexists(old))
+        _ = (self.root / "release").touch()
+        _, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, 11, errors)
+        observed = cast(RelaunchObservation, json.loads((self.root / "observation.json").read_text()))
+        self.assertEqual(observed["cwd"], str(new))
+        self.assertFalse(request.exists())
+        self.assertFalse(os.path.lexists(old))
+
     def test_hold_keeps_supervisor_alive_until_a_late_request_arrives(self) -> None:
         process = self.start(self.waiting_child())
         self.wait_for_file(self.root / "ready", process)
@@ -522,12 +549,14 @@ class RelaunchTests(ShutdownTestCase):
             "except KeyboardInterrupt:\n"
             " Path('interrupted').write_text(str(signal.SIGINT)); raise SystemExit(17)\n"
         )
+        # Leave time for cleanup before the 60-second watchdog stops the test.
+        deadline = time.monotonic() + 30
         process = self.start(child)
-        self.wait_for_file(self.root / "ready", process)
+        self.wait_for_file(self.root / "ready", process, deadline=deadline)
         self.assertEqual(int((self.root / "ready").read_text()), process.pid)
         request = self.request(process.pid)
         send_process_group(process.pid, signal.SIGINT)
-        self.assert_relaunched(process, request)
+        self.assert_relaunched(process, request, deadline=deadline)
         self.assertEqual((self.root / "interrupted").read_text(), str(signal.SIGINT))
 
     def test_resume_message_keeps_busy_and_idle_claude_children(self) -> None:

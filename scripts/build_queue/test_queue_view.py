@@ -18,12 +18,14 @@ from typing import cast, override
 from unittest import mock
 
 from scripts.build_queue import queue_view, queue_evidence
+from scripts.build_queue.queue_wait import recorded_step
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import admission_protocol as wire, cloud_progress, progress_profile
 from scripts.build_queue.admission_wire import CloudGroup
 from scripts.build_queue.admission_test_support import AdmissionFixture
-from scripts.build_queue.queue_fixture import NOW, QueueFixture
+from scripts.build_queue.queue_fixture import NOW, QueueFixture, head_reading
 from scripts.lint import memory_admit as gate
+from scripts.lib.build_steps import StepNames
 from scripts.message.unit_labels import UnitLabels
 from scripts.message import unit_labels
 from scripts.build_queue.queue_fixture import write_memory_config
@@ -33,12 +35,8 @@ def queue_model(fixture: QueueFixture) -> queue_view.QueueModel:
     """Read step labels from the queue fixture."""
     _ = (fixture.root / "build_steps.conf").write_text(
         "names.test-affected=test affected\n"
-        + "names.gate=merge gate\n"
-        + "prose.gate=merge gate\n"
-        + "owned.test-affected={unit} targeted\n"
-        + "owned.gate={unit} merge\n"
-        + "owned.showrunner-gate=showrunner merge\n"
-        + "owned.default={unit} {step}\n",
+        + "names.gate=gate\n"
+        + "prose.gate=the gate\n",
         encoding="utf-8",
     )
     with mock.patch.dict(os.environ, {"CONF_DIR": str(fixture.root)}):
@@ -46,21 +44,11 @@ def queue_model(fixture: QueueFixture) -> queue_view.QueueModel:
 
 
 class RecordedOwnerQueueTests(unittest.TestCase):
-    def test_repository_slot_wait_is_shown_without_a_memory_need(self) -> None:
-        with QueueFixture() as fixture:
-            model = queue_model(fixture)
-            base = model.reading
-            slot = wire.RepositorySlotRow(wire.Owner(701001, "start"),
-                wire.Identity("slot-session", "slot-showrunner", "gate", "proof", "slot-unit"),
-                base.explanation.now - 60, "natedev",
-                wire.RepositorySlotWaiting("widget", (1, 2), 2, "slots.natedev.widget.max"))
-            reading = wire.CloudQueueRead(base.view, base.explanation, base.ordered, base.diagnostics,
-                cloud_gate_stale_pushes=3, repository_slots=(slot,))
-            model = replace(model, reading=reading)
-            self.assertEqual(reading.explanation.totals, base.explanation.totals)
-            self.assertEqual(reading.explanation.room, base.explanation.room)
-            self.assertIn(slot, queue_view.waiting_builds(model))
-
+    def test_gate_uses_the_configured_queue_name(self) -> None:
+        for label, expected in (("  fixture   gate  ", "fixture gate"), ("$private", "gate")):
+            with self.subTest(label=label):
+                names = StepNames({"names.gate": label})
+                self.assertEqual(recorded_step("gate", names), expected)
 
     def test_detached_and_systemd_rows_resolve_the_recorded_staff_owner(self) -> None:
         from scripts.build_queue import admission_client
@@ -165,6 +153,71 @@ def empty_mac_reading(fixture: QueueFixture) -> None:
 
 
 class MacQueueViewTests(unittest.TestCase):
+    def mac_source_build(self, ancestors: tuple[str, ...], *, agent: str = "", placement: str = "",
+                         herdr: str = "", recorded_session: str = "") -> queue_view.MacBuild:
+        with QueueFixture(captured=False) as fixture:
+            folder = str(fixture.root)
+            programs = ("/bin/cargo", *ancestors)
+            processes = {100 - index: {
+                "parent": 99 - index if index + 1 < len(programs) else 1,
+                "command": executable + (" build" if index == 0 else ""),
+                "executable": executable, "resident_bytes": 1234, "started_at": NOW,
+            } for index, executable in enumerate(programs)}
+            environment = {"CODEX_THREAD_ID": agent, "MAC_PLACEMENT": placement, "HERDR_ENV": herdr}
+            data = struct.pack("i", 2) + b"/bin/cargo\0\0cargo\0build\0" + b"\0".join(
+                os.fsencode(key + "=" + value) for key, value in environment.items()) + b"\0\0"
+            script = queue_view.mac_build_script().replace("print(json.dumps(read_reading()))",
+                f"read_processes = lambda: {processes!r}\n"
+                + "read_captures = lambda processes: {}\n"
+                + "read_gate_records = lambda: {}\n"
+                + f"output = lambda arguments: 'p100\\nn{folder}\\n'\n"
+                + "repository_name = lambda folder: 'hana'\n"
+                + f"project_record = lambda folder: dict(recorded_unit='', session={recorded_session!r}, repository='')\n"
+                + f"process_environment = lambda pid: cargo_environment({data!r}) if pid == 100 else {{}}\n"
+                + "print(json.dumps(read_builds()))")
+            result = subprocess.run(["sh", "-c", script], text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            row, = cast(list[dict[str, object]], json.loads(result.stdout.removesuffix("rc=0\n")))
+            row["counter"] = {}
+            build = queue_view.mac_build_from_record(row)
+            self.assertEqual(queue_view.mac_build_from_record(queue_view.mac_build_record(build)), build)
+            return build
+
+    def test_mac_agent_id_takes_priority_over_the_app(self) -> None:
+        build = self.mac_source_build(("/Applications/Zed.app/Contents/MacOS/zed",), agent="agent-id")
+        self.assertEqual((build.session, build.source_name), ("agent-id", ""))
+
+    def test_mac_app_ancestors_use_terminal(self) -> None:
+        for executable in ("/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+                           "/Applications/Zed.app/Contents/MacOS/zed"):
+            with self.subTest(executable=executable):
+                build = self.mac_source_build(("/bin/zsh", executable))
+                self.assertEqual(build.source_name, "terminal")
+
+    def test_mac_launchd_scripts_use_the_program_under_launchd(self) -> None:
+        build = self.mac_source_build(("/bin/zsh", "/usr/local/bin/build-nightly"))
+        self.assertEqual(build.source_name, "script · build-nightly")
+        assert build.script_source is not None
+        self.assertEqual(build.script_source.program, "/usr/local/bin/build-nightly")
+
+    def test_mac_multiplexer_under_launchd_is_a_script(self) -> None:
+        build = self.mac_source_build(("/bin/zsh", "/opt/homebrew/bin/tmux"))
+        self.assertEqual(build.source_name, "script · tmux")
+
+    def test_mac_herdr_pane_without_an_agent_uses_terminal(self) -> None:
+        for recorded_session in ("", "old-agent"):
+            with self.subTest(recorded_session=recorded_session):
+                build = self.mac_source_build(("/bin/zsh", "/opt/homebrew/bin/herdr"), herdr="1",
+                                              recorded_session=recorded_session)
+                self.assertEqual((build.source_name, build.session), ("terminal", ""))
+                self.assertIsNone(build.script_source)
+
+    def test_mac_ci_and_placement_keep_their_source(self) -> None:
+        ci = self.mac_source_build(("/actions/Runner.Worker",))
+        self.assertEqual((ci.origin, ci.source_name), (queue_view.MacBuildOrigin.CI, ""))
+        placed = self.mac_source_build(("/usr/local/bin/mac_queue_run",), placement="episode/attempt")
+        self.assertEqual((placed.gate_placement, placed.source_name), ("episode/attempt", ""))
+
     def test_gate_records_classify_process_trees_and_reject_reused_pids(self) -> None:
         with QueueFixture(captured=False) as fixture:
             records = fixture.root / ".local/state/mac-gate/records"
@@ -302,6 +355,17 @@ class MacQueueViewTests(unittest.TestCase):
                     self.assertIs(restored.gate_label, expected)
                     if expected == queue_view.MacGateLabel.PLACEMENT:
                         self.assertEqual(queue_view.gate_label_text(restored), wire)
+        build = queue_view.MacBuild(100, "/Users/nate/hana", NOW, session="current-session")
+        for name, session_fields, session in (
+                ("legacy session only", {"launcher_session": "legacy-session"}, "legacy-session"),
+                ("empty shared session", {"session": "", "launcher_session": "legacy-session"}, "legacy-session"),
+                ("current session", {"session": "current-session", "launcher_session": "legacy-session"},
+                 "current-session")):
+            with self.subTest(name=name):
+                row = queue_view.mac_build_record(build)
+                del row["session"]
+                row.update(session_fields)
+                self.assertEqual(queue_view.mac_build_from_record(row).session, session)
 
     def test_mac_reader_marks_runner_ancestors_and_stops_at_parent_cycles(self) -> None:
         with QueueFixture(captured=False) as fixture:
@@ -339,19 +403,66 @@ class MacQueueViewTests(unittest.TestCase):
                     self.assertEqual(rows[0]["ci_runner"], "hana-mac-1" if expected == "ci" else "")
                     self.assertEqual(rows[0]["ci_job"], "test-hana" if expected == "ci" else "")
 
-    def test_mac_names_use_the_package_then_the_repository(self) -> None:
-        for command, repository, expected in (
-            ("cargo build --release -p hana", "", "hana build"),
-            ("cargo build -phana", "other", "hana build"),
-            ("cargo build --package=hana", "other", "hana build"),
-            ("cargo check --package hana", "other", "hana check"),
-            ("cargo nextest run", "cargo-liner", "cargo-liner nextest"),
-            ("cargo build", "", "build"),
-            ("", "", "cargo"),
+    def test_mac_reader_preserves_the_submitting_session_and_verify_call(self) -> None:
+        with QueueFixture(captured=False) as fixture:
+            folder = str(fixture.root)
+            for name, marker, environment, session, call, placement in (
+                ("Claude", "", {"CLAUDE_CODE_SESSION_ID": "session-a"}, "session-a", "", ""),
+                ("copy record", "session-b", {}, "session-b", "", ""),
+                ("live Claude", "session-b", {"CLAUDE_CODE_SESSION_ID": "other"}, "other", "", ""),
+                ("live Codex", "session-b", {"CODEX_THREAD_ID": "codex-c"}, "codex-c", "", ""),
+                ("Verify", "", {"CODEX_THREAD_ID": "session-c", "BUILDLOG_CALL_ID": "verify-id"}, "session-c", "verify-id", ""),
+                ("no record", "", {}, "", "", ""),
+                ("placed Verify", "", {"CODEX_THREAD_ID": "session-d", "BUILDLOG_CALL_ID": "placed-id",
+                    "MAC_PLACEMENT": "episode/attempt"}, "session-d", "placed-id", "episode/attempt"),
+            ):
+                with self.subTest(name=name):
+                    processes: dict[int, dict[str, object]] = {
+                        100: {"parent": 90, "command": "cargo build -p hana", "executable": "/bin/cargo",
+                              "resident_bytes": 1234, "started_at": NOW},
+                        90: {"parent": 1, "command": "/bin/zsh -c cargo build -p hana", "executable": "/bin/zsh",
+                             "resident_bytes": 0, "started_at": NOW},
+                    }
+                    script = queue_view.mac_build_script().replace("print(json.dumps(read_reading()))",
+                        f"read_processes = lambda: {processes!r}\n"
+                        + "read_captures = lambda processes: {}\n"
+                        + f"output = lambda arguments: 'p100\\nn{folder}\\n'\n"
+                        + "repository_name = lambda folder: 'hana'\n"
+                        + f"project_record = lambda folder: dict(recorded_unit='', session={marker!r}, repository='')\n"
+                        + "environment_reads = []\n"
+                        + "def process_environment(pid):\n"
+                        + "    environment_reads.append(pid)\n"
+                        + f"    return {environment!r} if pid == 100 else {{}}\n"
+                        + "reading = read_reading()\n"
+                        + "print(json.dumps([reading['builds'], environment_reads]))")
+                    result = subprocess.run(["sh", "-c", script], text=True, capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    rows, environment_reads = cast(tuple[list[dict[str, object]], list[int]],
+                        json.loads(result.stdout.removesuffix("rc=0\n")))
+                    row, = rows
+                    _ = row.pop("progress_tail")
+                    row["counter"] = {}
+                    build = queue_view.mac_build_from_record(row)
+                    self.assertEqual(build.session, session)
+                    self.assertEqual(build.verify_call_id, call)
+                    self.assertEqual(build.gate_placement, placement)
+                    if placement:
+                        self.assertEqual(environment_reads.count(build.pid), 1)
+                    self.assertEqual(queue_view.mac_build_from_record(queue_view.mac_build_record(build)), build)
+
+    def test_mac_command_step_reads_the_verb_and_the_package(self) -> None:
+        for command, expected in (
+            ("cargo build --release -p hana", ("build", "hana")),
+            ("cargo build -phana", ("build", "hana")),
+            ("cargo build --package=hana", ("build", "hana")),
+            ("cargo check --package hana", ("check", "hana")),
+            ("cargo nextest run", ("nextest", "")),
+            ("cargo build", ("build", "")),
+            ("", ("", "")),
         ):
             with self.subTest(command=command):
-                self.assertEqual(queue_view.mac_step_name(queue_view.MacBuild(1, "/project", 0,
-                    command, repository)), expected)
+                self.assertEqual(queue_view.mac_command_step(queue_view.MacBuild(1, "/project", 0,
+                    command, "other")), expected)
 
     def test_mac_command_jobs_reads_all_supported_positive_values(self) -> None:
         for argument in ("--test-threads 12", "--test-threads=12", "-j12", "-j 12", "--jobs 12", "--jobs=12"):
@@ -386,7 +497,7 @@ class MacQueueViewTests(unittest.TestCase):
                     self.assertEqual(build.stage, queue_view.MacTesting(710002))
                     self.assertEqual(build.resident_bytes, 1048576)
                     self.assertEqual(build.jobs, 4)
-                    self.assertEqual(queue_view.mac_step_name(build), "hana nextest")
+                    self.assertEqual(queue_view.mac_command_step(build), ("nextest", ""))
 
 
     def test_mac_reader_finds_all_three_tile_runs_and_their_counters(self) -> None:
@@ -406,7 +517,7 @@ class MacQueueViewTests(unittest.TestCase):
                     "repo": "cargo-liner" if index == 2 else "hana" if index == 1 else ""}))
                 if index == 0:
                     _ = (folder / "Cargo.toml").write_text(
-                        '[workspace.package]\nrepository = "https://github.com/natepiano/hana"\n')
+                        '[workspace.package]\nrepository = "https://github.com/hanallc/hana"\n')
                 generation = f"fixture-{pid}"
                 log = f"run-{generation}-{pid}.log"
                 arguments = ["build", "--release", "-p", "hana"] if index == 0 else ["nextest", "run", "--test-threads", "12"]
@@ -546,6 +657,18 @@ class MacQueueViewTests(unittest.TestCase):
 
 
 class CloudQueueViewTests(unittest.TestCase):
+    def test_ranked_cloud_waits_keep_the_service_order_beside_local_waits(self) -> None:
+        model, _fixture = self.cloud_model()
+        reading = model.reading
+        assert isinstance(reading, wire.CloudQueueRead)
+        local, = head_reading(since=reading.cloud[1].since).view.waiting
+        waiting_cloud = reading.cloud[1]
+        older = replace(waiting_cloud, since=local.since - 30)
+        ranked = replace(waiting_cloud, owner=wire.Owner(700003, "300"), since=local.since + 30)
+        updated = replace(reading, cloud=(ranked, older), view=replace(reading.view, waiting=(local,)))
+        shown = queue_view.waiting_builds(replace(model, reading=updated))
+        self.assertEqual(shown, [ranked, queue_view.WaitingBuild(1, local), older])
+
     def test_group_waits_sort_by_trial_start_before_a_newer_single_request(self) -> None:
         model, _fixture = self.cloud_model()
         reading = model.reading
@@ -555,16 +678,15 @@ class CloudQueueViewTests(unittest.TestCase):
             with self.subTest(trial_started=trial_started):
                 grouped = replace(single, owner=wire.Owner(700003, "300"), since=single.since + 30,
                     place=wire.CloudPlace("aws", CloudGroup("older", 2, trial_started, wire.Owner(700004, "400"))))
-                waiting = queue_view.waiting_builds(replace(model, reading=replace(reading, cloud=(single, grouped))))
-                self.assertEqual([row for row in waiting if isinstance(row, wire.CloudRow)], [grouped, single])
+                local, = head_reading(since=single.since + 15).view.waiting
+                updated = replace(reading, cloud=(grouped, single), view=replace(reading.view, waiting=(local,)))
+                waiting = queue_view.waiting_builds(replace(model, reading=updated))
+                self.assertEqual(waiting, [grouped, single, queue_view.WaitingBuild(1, local)])
 
-    def test_owner_templates_keep_the_step_name_and_prose(self) -> None:
+    def test_step_name_and_prose_use_the_configured_labels(self) -> None:
         model = self.cloud_model()[0]
-        settings = dict(model.names.settings)
-        settings["owned.test-affected"] = "targeted for {unit}"
-        configured = replace(model, names=type(model.names)(settings))
-        self.assertEqual(configured.names.shown("test-affected"), "test affected")
-        self.assertEqual(configured.names.prose("gate"), "merge gate")
+        self.assertEqual(model.names.shown("test-affected"), "test affected")
+        self.assertEqual(model.names.prose("gate"), "the gate")
 
     def cloud_model(self) -> tuple[queue_view.QueueModel, QueueFixture]:
         fixture = self.enterContext(QueueFixture(captured=False))

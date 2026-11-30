@@ -4,8 +4,8 @@
 Envrc files below ~/rust, ~/worktrees or ~/.claude* are allowed automatically.
 Linked worktrees registered by repositories below those roots also qualify.
 Numbered copies require a regular envrc that matches their recorded source commit.
-Legacy AWS slots require a regular envrc that matches their Git HEAD.
 Registered scratch copies qualify when their envrc matches their recorded source commit in a trusted repository.
+A `copies.py run` snapshot qualifies the same way, by the source commit its binding names.
 Other folders require explicit direnv approval.
 Without an envrc, the caller keeps its environment without running direnv.
 """
@@ -16,7 +16,6 @@ except FileNotFoundError:
     pass
 
 import os
-from enum import Enum, auto
 import stat
 import sys
 from pathlib import Path
@@ -25,11 +24,6 @@ from typing import TYPE_CHECKING, NamedTuple, cast
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from scripts.lib.conf import ConfigRead
-
-# Internal, one-session handoff from the healer to shutdown restart. These are
-# consumed before opening a pane and never exported to the resumed agent.
-HEAL_SESSION_ENV = "NIX_HEAL_PREPARED_SESSION"
-HEAL_DIRECTORY_ENV = "NIX_HEAL_PREPARED_DIRECTORY"
 
 
 class Loaded(NamedTuple):
@@ -120,39 +114,8 @@ def _envrc_matches_commit(envrc: Path, git_directory: Path, commit: str) -> bool
     return bool(expected.stdout.strip()) and expected.stdout.strip() == actual.stdout.strip()
 
 
-class SlotEnvrcTrust(Enum):
-    """A slot requires byte proof before any broader trust rule."""
-
-    NOT_A_SLOT = auto()
-    TRUSTED = auto()
-    NEEDS_APPROVAL = auto()
-
-
-def slot_envrc_trust(envrc: Path) -> SlotEnvrcTrust:
-    """Prove a slot's envrc against its checked-out source commit."""
-    import subprocess
-    from scripts.lib import git_files, slot_root
-
-    try:
-        root = slot_root.configured_slot_root()
-    except slot_root.SlotsNotConfigured:
-        return SlotEnvrcTrust.NOT_A_SLOT
-    try:
-        folder = envrc.parent.resolve(strict=True)
-        if not folder.is_relative_to(root):
-            return SlotEnvrcTrust.NOT_A_SLOT
-        if (folder.parent != root or envrc.name != ".envrc"
-                or not stat.S_ISREG(envrc.lstat().st_mode) or not registered_worktree(folder)):
-            return SlotEnvrcTrust.NEEDS_APPROVAL
-        checkout = git_files.at(folder)
-        return (SlotEnvrcTrust.TRUSTED if _envrc_matches_commit(envrc.absolute(), checkout.git_dir, "HEAD")
-                else SlotEnvrcTrust.NEEDS_APPROVAL)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        return SlotEnvrcTrust.NEEDS_APPROVAL
-
-
 def _legacy_copy_envrc(envrc: Path) -> bool:
-    """Compare a legacy copy's envrc with its recorded source commit."""
+    """Compare a legacy copy's or a run snapshot's envrc with its recorded source commit."""
     import subprocess
     from scripts.lib import copy_record, git_files
 
@@ -173,15 +136,12 @@ def _legacy_copy_envrc(envrc: Path) -> bool:
 
 def registered_copy(envrc: Path) -> bool:
     """Prove a copy's envrc against its source commit."""
-    from scripts.lib import build_slots
+    from scripts.lib import build_folders
 
     try:
-        numbered = build_slots.numbered_copy_envrc(envrc, trusted_source=trusted_root)
-        if numbered is not build_slots.NumberedCopyEnvrc.OUTSIDE_COPY:
-            return numbered is build_slots.NumberedCopyEnvrc.TRUSTED
-        slot = slot_envrc_trust(envrc)
-        if slot is not SlotEnvrcTrust.NOT_A_SLOT:
-            return slot is SlotEnvrcTrust.TRUSTED
+        numbered = build_folders.numbered_copy_envrc(envrc, trusted_source=trusted_root)
+        if numbered is not build_folders.NumberedCopyEnvrc.OUTSIDE_COPY:
+            return numbered is build_folders.NumberedCopyEnvrc.TRUSTED
         return _legacy_copy_envrc(envrc)
     except (OSError, ValueError, RuntimeError):
         return False
@@ -191,12 +151,12 @@ def generated_source(root: Path) -> bool:
     """Accept a scratch record that marks files written by our code."""
     try:
         folder = root.resolve(strict=True)
-        from scripts.lib import build_slots, copy_record
+        from scripts.lib import build_folders, copy_record
 
         if folder.parent != copy_record.root().resolve():
             return False
-        numbered = build_slots.numbered_copy_envrc(folder / ".envrc", trusted_source=trusted_root)
-        if numbered is not build_slots.NumberedCopyEnvrc.OUTSIDE_COPY:
+        numbered = build_folders.numbered_copy_envrc(folder / ".envrc", trusted_source=trusted_root)
+        if numbered is not build_folders.NumberedCopyEnvrc.OUTSIDE_COPY:
             return False
         record = copy_record.read_record(folder / copy_record.RECORD)
         return isinstance(record, copy_record.Registered) and record.fields.get("generated_source") is True
@@ -206,19 +166,16 @@ def generated_source(root: Path) -> bool:
 
 def trusted_envrc(envrc: Path) -> bool:
     """Check numbered copy proof before checking general approval."""
-    from scripts.lib import build_slots
+    from scripts.lib import build_folders
 
     try:
-        numbered = build_slots.numbered_copy_envrc(envrc, trusted_source=trusted_root)
-        if numbered is not build_slots.NumberedCopyEnvrc.OUTSIDE_COPY:
-            return numbered is build_slots.NumberedCopyEnvrc.TRUSTED
+        numbered = build_folders.numbered_copy_envrc(envrc, trusted_source=trusted_root)
+        if numbered is not build_folders.NumberedCopyEnvrc.OUTSIDE_COPY:
+            return numbered is build_folders.NumberedCopyEnvrc.TRUSTED
         resolved = envrc.resolve(strict=True)
-        if resolved != envrc.absolute() and build_slots.numbered_copy_envrc(
-                resolved, trusted_source=trusted_root) is not build_slots.NumberedCopyEnvrc.OUTSIDE_COPY:
+        if resolved != envrc.absolute() and build_folders.numbered_copy_envrc(
+                resolved, trusted_source=trusted_root) is not build_folders.NumberedCopyEnvrc.OUTSIDE_COPY:
             return False
-        slot = slot_envrc_trust(envrc)
-        if slot is not SlotEnvrcTrust.NOT_A_SLOT:
-            return slot is SlotEnvrcTrust.TRUSTED
         return trusted_root(resolved) or registered_worktree(resolved.parent) or _legacy_copy_envrc(envrc)
     except (OSError, ValueError, RuntimeError):
         return False
@@ -319,12 +276,32 @@ def main(arguments: list[str]) -> int:
         print(json.dumps(outcome.env))
         return 0
     if len(arguments) >= 2 and arguments[0] == "exec":
-        from scripts.lib.models_registry import agent_environment
+        return _exec_in_environment(arguments[1:])
+    print("nix_env: usage: nix_env.py ensure DIR | exec ABSOLUTE_PROGRAM [ARGS...]", file=sys.stderr)
+    return 2
 
-        program = arguments[1]
-        if not Path(program).is_absolute():
-            print("nix_env: exec requires an absolute program path", file=sys.stderr)
-            return 2
+
+def _exec_in_environment(arguments: list[str]) -> int:
+    import signal
+
+    from scripts.lib.cancellation import CANCELLATION_SIGNALS
+    from scripts.lib import verify_script_pin
+    from scripts.lib.operation_environment import agent_environment
+
+    program = Path(arguments[0])
+    if not program.is_absolute():
+        print("nix_env: exec requires an absolute program path", file=sys.stderr)
+        return 2
+    pin = verify_script_pin.from_code_root(Path(__file__).resolve().parents[2])
+    verify_reexec = isinstance(pin, verify_script_pin.VerifyScriptPin) and program == pin.folder / verify_script_pin.VERIFY_ENTRY
+    previous_handlers = {number: signal.getsignal(number) for number in CANCELLATION_SIGNALS} if verify_reexec else {}
+
+    def end_setup(number: int, _frame: object) -> None:
+        raise SystemExit(128 + number)
+
+    try:
+        for number in previous_handlers:
+            _ = signal.signal(number, end_setup)
         outcome = ensure(Path.cwd())
         if isinstance(outcome, Refused):
             print(outcome.reason, file=sys.stderr)
@@ -333,13 +310,15 @@ def main(arguments: list[str]) -> int:
             outcome.env["NIX_ENV_ENVRC"] = str(outcome.envrc.resolve())
         else:
             _ = outcome.env.pop("NIX_ENV_ENVRC", None)
-        try:
-            os.execvpe(program, arguments[1:], agent_environment(outcome.env))
-        except OSError as error:
-            print("nix_env: " + last_line(str(error), type(error).__name__), file=sys.stderr)
-            return 1
-    print("nix_env: usage: nix_env.py ensure DIR | exec ABSOLUTE_PROGRAM [ARGS...]", file=sys.stderr)
-    return 2
+        if verify_reexec:
+            outcome.env.update({key: os.environ[key] for key in verify_script_pin.PIN_ENV})
+        os.execvpe(str(program), arguments, agent_environment(outcome.env))
+    except OSError as error:
+        print("nix_env: " + last_line(str(error), type(error).__name__), file=sys.stderr)
+        return 1
+    finally:
+        for number, handler in previous_handlers.items():
+            _ = signal.signal(number, handler)
 
 
 if __name__ == "__main__":

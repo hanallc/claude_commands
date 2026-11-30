@@ -20,7 +20,7 @@ from unittest import mock
 
 
 from scripts.agents import pane_record
-from scripts.lib.models_registry import LaunchSettings
+from scripts.lib.models_registry import LaunchModelConfiguration, LaunchSettings
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.production import staff
@@ -29,8 +29,10 @@ from scripts.herdr import herdr, pane_launch
 from scripts.herdr.test_herdr import ClaudeForegroundSocket, codex_foreground_cases, native_process_commands
 from scripts.message import sessions
 from scripts.message import sessions as runtime_sessions
-from scripts.agents.test_pane_restore import FakeClient
+from scripts.agents.test_pane_record_recovery import FakeClient
 from scripts.whoami import account  # noqa: E402  Imported before a test sets the platform to the Mac: urllib checks it on import.
+
+NO_WINDOWS = LaunchModelConfiguration(Path("models.conf"), "", ())
 
 HOOK = Path(__file__).resolve().parent.parent / "hooks/session-start-pane-record.py"
 BASH = shutil.which("bash") or "/bin/sh"
@@ -180,7 +182,8 @@ class PaneRecordTests(unittest.TestCase):
         for configured in (False, True):
             with self.subTest(configured=configured):
                 arguments = (pane_record.configured_resume_arguments(entry, "plugin-session", "current-name",
-                    LaunchSettings("claude", "current-model", "max", "")) if configured else pane_record.resume_arguments(entry))
+                    LaunchSettings("claude", "current-model", "max", ""), configuration=NO_WINDOWS)
+                    if configured else pane_record.resume_arguments(entry))
                 parsed = pane_record.parse_claude_arguments(["claude", *arguments])
                 self.assertEqual(parsed.plugin_directories, tuple(directories))
                 self.assertFalse(parsed.has_prompt)
@@ -200,6 +203,21 @@ class PaneRecordTests(unittest.TestCase):
         self.assertEqual(arguments[arguments.index("--plugin-dir") + 1],
                          str(self.root / "work/shared/postmaster"))
         self.assertEqual(entry.get("plugin_directories"), [str(self.root / "work/shared/postmaster")])
+
+    def test_resume_translates_a_saved_plugin_directory(self) -> None:
+        from scripts.worktree import worktree_records
+
+        old = self.root / "former"
+        new = self.root / "current"
+        new.mkdir()
+        entry = pane_record.launch("w1:p2", "plugin-session", str(old), {},
+                                   ["claude", "--plugin-dir", "plugin"])
+        with mock.patch.object(worktree_records, "resolve_saved_path", return_value=new / "plugin") as resolve:
+            arguments = pane_record.resume_arguments(entry)
+        resolve.assert_called_once_with(old / "plugin")
+        parsed = pane_record.parse_claude_arguments(["claude", *arguments])
+        self.assertEqual(parsed.plugin_directories, (str(new / "plugin"),))
+        self.assertEqual(entry.get("plugin_directories"), [str(old / "plugin")])
 
     def test_plugin_options_after_the_terminator_are_only_prompt_text(self) -> None:
         arguments = ["claude", "--plugin-dir", "/wanted", "--", "--plugin-dir=/unwanted"]
@@ -226,7 +244,7 @@ class PaneRecordTests(unittest.TestCase):
                     _ = entry.pop("codex_policy", None)
                 if configured:
                     arguments = pane_record.configured_resume_arguments(entry, "current-thread", "current-name",
-                        LaunchSettings("codex", "current-model", "high", "priority"))
+                        LaunchSettings("codex", "current-model", "high", "priority"), configuration=NO_WINDOWS)
                     expected = ["resume", "current-thread", "--model", "current-model", "-c", 'model_reasoning_effort="high"',
                                 "-c", 'service_tier="priority"']
                     if recorded:

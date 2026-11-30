@@ -1,31 +1,185 @@
-"""Keep start paths available to sessions that still use them."""
+"""Move Claude project folders and find sessions that use former worktree paths."""
 from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 import sys
-from dataclasses import dataclass
+from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 
+from scripts.lib import session_folder
 from scripts.lib.transcripts import config_dirs
 
 
-def link_transcripts(old: Path, new: Path) -> None:
-    """Give the new start path access to each existing Claude transcript folder."""
-    old_name = re.sub(r"[^A-Za-z0-9]", "-", str(old))
-    new_name = re.sub(r"[^A-Za-z0-9]", "-", str(new))
-    if old_name == new_name:
-        return
-    for projects in sorted({(folder / "projects").resolve() for folder in config_dirs()}):
-        source, destination = projects / old_name, projects / new_name
-        if not source.is_dir():
-            continue
+_LEGACY_TEMP_PARENT = Path("/tmp")
+
+
+def project_folder(checkout: Path) -> str:
+    """Return Claude's project name for a working folder."""
+    return re.sub(r"[^A-Za-z0-9]", "-", str(checkout))
+
+
+class NoProjectLink(Enum):
+    ABSENT = "the destination is absent"
+
+
+class _ProjectKind(Enum):
+    TRANSCRIPT = "transcript folder"
+    TEMP = "session temp folder"
+
+
+def _project_link(source: Path, destination: Path, kind: _ProjectKind) -> str | NoProjectLink:
+    try:
+        entry = destination.lstat()
+    except FileNotFoundError:
+        return NoProjectLink.ABSENT
+    if stat.S_ISLNK(entry.st_mode) and destination.resolve() == source:
+        return os.readlink(destination)
+    raise ValueError(f"{destination}: existing {kind.value} differs from {source}")
+
+
+@dataclass(frozen=True)
+class ProjectFolderRename:
+    source: Path
+    destination: Path
+    kind: _ProjectKind
+    device: int
+    inode: int
+    link: str | NoProjectLink
+
+    def require_folder(self, path: Path) -> None:
+        entry = path.lstat()
+        if not stat.S_ISDIR(entry.st_mode) or (entry.st_dev, entry.st_ino) != (self.device, self.inode):
+            raise ValueError(f"{path}: the {self.kind.value} changed")
+
+    def require_ready(self) -> None:
+        self.require_folder(self.source)
+        if _project_link(self.source, self.destination, self.kind) != self.link:
+            raise ValueError(f"{self.destination}: the {self.kind.value} destination changed")
+
+    def apply(self) -> None:
+        self.require_ready()
+        if isinstance(self.link, str):
+            self.destination.unlink()
         try:
-            destination.symlink_to(source.name, target_is_directory=True)
-        except FileExistsError:
-            if destination.resolve() != source.resolve():
-                raise ValueError(f"{destination}: existing transcript folder differs from {source}") from None
+            os.rename(self.source, self.destination)
+        except OSError as error:
+            self.restore_link()
+            raise OSError(error.errno, error.strerror or str(error), self.source, None, self.destination) from error
+
+    def restore(self) -> None:
+        self.require_folder(self.destination)
+        if os.path.lexists(self.source):
+            raise FileExistsError(f"{self.source}: the {self.kind.value} source is occupied during rollback")
+        os.rename(self.destination, self.source)
+        self.restore_link()
+
+    def restore_link(self) -> None:
+        if isinstance(self.link, str):
+            self.destination.symlink_to(self.link, target_is_directory=True)
+
+
+@dataclass
+class TranscriptMoves:
+    folders: tuple[ProjectFolderRename, ...]
+    applied: list[ProjectFolderRename] = field(default_factory=list, init=False)
+
+    def require_idle(self) -> None:
+        if not self.folders:
+            return
+        starts = live_session_starts()
+        for folder in self.folders:
+            for session in starts.sessions:
+                for path in session.paths:
+                    project = folder.source.with_name(project_folder(path))
+                    if project in (folder.source, folder.destination) or project.resolve() == folder.source:
+                        raise ValueError(f"{folder.source}: live session {session.identity} can use the {folder.kind.value}")
+        if starts.unreadable:
+            raise ValueError(f"{self.folders[0].source}: cannot verify live session paths: {starts.unreadable[0]}")
+        temp_sources = tuple(folder.source for folder in self.folders if folder.kind is _ProjectKind.TEMP)
+        if temp_sources:
+            _require_idle_temp_folders(temp_sources)
+
+    def apply(self) -> None:
+        self.require_idle()
+        for folder in self.folders:
+            folder.require_ready()
+        try:
+            for folder in self.folders:
+                folder.apply()
+                self.applied.append(folder)
+        except BaseException:
+            self.restore()
+            raise
+
+    def restore(self) -> None:
+        errors: list[str] = []
+        while self.applied:
+            folder = self.applied.pop()
+            try:
+                folder.restore()
+            except (OSError, ValueError) as error:
+                errors.append(str(error))
+        if errors:
+            raise ValueError("Claude project rollback incomplete: " + ", ".join(errors))
+
+    @contextmanager
+    def renaming(self) -> Generator[None]:
+        self.apply()
+        try:
+            yield
+        except BaseException:
+            self.restore()
+            raise
+
+
+def _require_idle_temp_folders(sources: tuple[Path, ...]) -> None:
+    from scripts.herdr import herdr
+    from scripts.lint import tmp_sweep
+
+    prefixes = tuple(map(str, sources))
+    if sys.platform == "darwin":
+        uses = tmp_sweep.lsof_paths(prefixes)
+    else:
+        uses = tmp_sweep.process_paths(str(herdr.proc_root()), prefixes)
+    if isinstance(uses, tmp_sweep.ProcessUsesUnavailable):
+        raise ValueError(f"{sources[0]}: cannot check for live processes that use the session temp folders")
+    for name, pid, how in uses.paths:
+        path = Path(name.removesuffix(tmp_sweep.DELETED_SUFFIX))
+        if how in (tmp_sweep.WORKS_IN, tmp_sweep.HOLDS_FILE, tmp_sweep.WRITES_FILE) and any(
+                path.is_relative_to(source) for source in sources):
+            raise ValueError(f"{name}: pid {pid} {how}")
+
+
+def transcript_moves(old: Path, new: Path) -> TranscriptMoves:
+    """Check every Claude project destination before any rename."""
+    old_name, new_name = project_folder(old), project_folder(new)
+    if old_name == new_name:
+        return TranscriptMoves(())
+    roots = {(folder / "projects").resolve(): _ProjectKind.TRANSCRIPT for folder in config_dirs()}
+    temp_name = f"claude-{os.getuid()}"
+    legacy_temp = _LEGACY_TEMP_PARENT / temp_name
+    if legacy_temp.is_dir():
+        roots[legacy_temp.resolve()] = _ProjectKind.TEMP
+    for temp in session_folder.configured_root().glob(f"*/{temp_name}"):
+        if not temp.parent.name.startswith(".") and not temp.parent.is_symlink() and temp.is_dir():
+            roots[temp.resolve()] = _ProjectKind.TEMP
+    folders: list[ProjectFolderRename] = []
+    for projects, kind in sorted(roots.items()):
+        source, destination = projects / old_name, projects / new_name
+        try:
+            entry = source.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(entry.st_mode):
+            folders.append(ProjectFolderRename(source, destination, kind, entry.st_dev, entry.st_ino,
+                                               _project_link(source, destination, kind)))
+    return TranscriptMoves(tuple(folders))
 
 
 @dataclass(frozen=True)

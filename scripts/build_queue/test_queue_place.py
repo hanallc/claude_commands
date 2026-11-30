@@ -1,12 +1,13 @@
 """A queued program owns one reservation from before launch through finalization."""
 from __future__ import annotations
 
-from scripts.lib import atomic_file, cancellation
+from scripts.lib import atomic_file, build_folders, cancellation
 
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+import fcntl
 import functools
 import io
 import json
@@ -25,14 +26,17 @@ from typing import Unpack, cast
 from unittest import mock
 
 from scripts.build_queue import queue_place as queue, admission_client as client, admission_service as service, admission_protocol as wire
-from scripts.build_queue.admission_test_support import AdmissionFixture
+from scripts.build_queue.admission_test_support import AdmissionFixture, FakeClock
+from scripts.build_queue.program_start_test_support import FixtureChildPidPipe, PrivateScopeGuard
 from scripts.build_queue.queue_fixture import write_process
-from scripts.lib.process_group import send_process_group
+from scripts.lib.process_group import open_descendant_pidfd, send_process_group
+from scripts.lib.python_startup.sitecustomize import startup_environment
+from scripts.lib import process_stop, release_waiter
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
-from scripts.build_queue import admission_records as records, program_start, step_estimator
+from scripts.build_queue import admission_records as records, program_start, queue_snapshot, step_estimator
 from scripts.lint import memory_admit as gate
 
-from scripts.buildlog import store
+from scripts.buildlog import sample, store
 
 from scripts.lint.memory_test_support import commit_config_fixture, fake_memory_readings, gate_isolation_environment
 from scripts.build_queue.queue_fixture import write_memory_config
@@ -62,6 +66,8 @@ os.read(read_fd, 5)
 os.close(read_fd)
 print(descendant, flush=True)
 if sys.argv[1] == 'exit':
+    if len(sys.argv) > 3:
+        assert os.read(int(sys.argv[3]), 1) == b'R'
     sys.exit(0)
 os.read(int(os.environ["QUEUE_TEST_LIFELINE"]), 1)
 """
@@ -160,7 +166,8 @@ class HelperLifelineTests(unittest.TestCase):
         try:
             assert owner.stdout is not None
             self.assertTrue(select.select([owner.stdout], [], [], TEST_HANG_GUARD_SECS)[0], "helper owner did not become ready")
-            pids = cast(list[int], json.loads(cast(bytes, owner.stdout.readline())))
+            pids = [int(pid) for pid in cast(list[int], json.loads(cast(bytes, owner.stdout.readline())))]
+            self.assertTrue(all(pid > 0 for pid in pids))
             descriptors = [os.pidfd_open(pid) for pid in pids]
             owner.kill()
             self.assertEqual(owner.wait(timeout=3), -signal.SIGKILL)
@@ -174,20 +181,31 @@ class HelperLifelineTests(unittest.TestCase):
             if owner.poll() is None:
                 owner.kill()
             _ = owner.wait(timeout=3)
-            for pid in pids:
+            for descriptor in descriptors:
                 try:
-                    os.kill(pid, signal.SIGKILL)
+                    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+                finally:
+                    os.close(descriptor)
+            for pid in pids:
                 try:
                     _ = os.waitpid(pid, 0)
                 except ChildProcessError:
                     pass
-            for descriptor in descriptors:
-                os.close(descriptor)
             for stream in (owner.stdin, owner.stdout):
                 if stream is not None:
                     stream.close()
+
+
+def exported_step_scopes(pid: int) -> list[str]:
+    """Each BUILDLOG_STEP_SCOPE value in the environment of the live process pid."""
+    return [entry.removeprefix(gate.STEP_SCOPE_ENTRY).decode()
+            for entry in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if entry.startswith(gate.STEP_SCOPE_ENTRY)]
+
+
+def private_scope_name() -> str:
+    return f"queue-place-holder-{os.getpid()}-{time.monotonic_ns()}.scope"
 
 
 def private_slice_name() -> str:
@@ -215,6 +233,33 @@ def stop_orphan_private_slices() -> None:
 
 
 class PrivateSliceSweepTests(unittest.TestCase):
+    def test_guard_checks_every_cgroup_control_write(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            cgroups = root / "cgroups"
+            with mock.patch.object(process_stop, "CGROUP_ROOT", cgroups):
+                guard = PrivateScopeGuard(root, "queue-fixture.slice")
+                unit, marker = guard.new_scope()
+                scope = cgroups / guard.private_slice / unit
+                scope.mkdir(parents=True)
+                status = scope.stat()
+                _ = marker.write_text(f"{scope}\n{status.st_dev}\n{status.st_ino}\n")
+                freeze = scope / "cgroup.freeze"
+                freeze.touch()
+                self.assertEqual(guard.guarded_write(freeze, "1"), 1)
+                self.assertEqual(freeze.read_text(), "1")
+                other = cgroups / "builds.slice" / "cgroup.freeze"
+                other.parent.mkdir()
+                other.touch()
+                with self.assertRaisesRegex(AssertionError, "outside the fixture"):
+                    _ = guard.guarded_write(other, "1")
+                alias = root / "control-alias"
+                alias.symlink_to(freeze)
+                with self.assertRaisesRegex(AssertionError, "cgroup alias"):
+                    _ = guard.guarded_write(alias, "0")
+                self.assertEqual((other.read_text(), freeze.read_text()), ("", "1"))
+                self.assertEqual(guard.guarded_write(root / "ordinary-file", "fixture"), 7)
+
     def test_sweep_stops_only_empty_slices_of_ended_test_processes(self) -> None:
         live, ended = os.getpid(), 2**22 + 1
         units = {f"{PRIVATE_SLICE_PREFIX}{ended}_1.slice": "0", f"{PRIVATE_SLICE_PREFIX}{ended}_2.slice": "1",
@@ -257,28 +302,34 @@ class QueuePlaceFixture(ExitStack):
         # A short stop grace and sample interval: a test waits seconds on each with the live values.
         write_memory_config(self.config, program_stop_seconds="0.2", program_sample_seconds="0.1",
                             **{"program_first_peak_gib.rust-analyzer": "18"})
-        self.enter_context(mock.patch.dict(os.environ, {
+        # The startup hook gives the bare interpreter starts the dataclass code cache, as scripts/lib/py does.
+        self.enter_context(mock.patch.dict(os.environ, startup_environment({
             **gate_isolation_environment(self.root), **fake_memory_readings(self.root),
-            "LINT_CONFIG_FILE": str(self.config.with_name("lint.conf")), "BUILDLOG_DIR": str(self.log),
+            "BUILDLOG_DIR": str(self.log),
             "BUILDLOG_PROC": str(self.proc),
             "BUILDLOG_SCOPE": "0", "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
             "UNIT_SESSION_DIR": "", "UNIT_RUN_DIR": "", "CLAUDE_CODE_SESSION_ID": "queue-place-test",
             "QUEUE_TEST_LIFELINE": str(self.lifeline_read),
-        }))
+        })))
         self.admission: AdmissionFixture = self.enter_context(AdmissionFixture(root=self.root, skip_idle_spacing=True))
         self.admission.clock.epoch = time.time()
         _ = self.enter_context(self.admission.serving())
         self.children: list[subprocess.Popen[bytes]] = []
         self.complete_scoped_launch: bool = False
+        self.reserved_scopes: list[tuple[str, Path]] = []
         self.supply_process(os.getpid(), 0, parent=1)
         spawn = subprocess.Popen
 
         def start(argv: list[str], **kwargs: Unpack[queue.PopenArguments]) -> subprocess.Popen[bytes]:
             if "--scope-start" in argv:
+                unit, marker = (self.reserved_scopes.pop() if self.reserved_scopes
+                                else self.private_scopes.new_scope())
+                options_end = argv.index("--")
                 index = argv.index("--scope-start") - 2
-                argv = [*argv[:index], str(Path(__file__).resolve().parents[2] / "scripts/lib/py"), "-c",
+                argv = [*argv[:options_end], f"--unit={unit}", *argv[options_end:index],
+                        str(Path(__file__).resolve().parents[2] / "scripts/lib/py"), "-c",
                         "from scripts.build_queue.program_start_test_support import private_scope_start; private_scope_start()",
-                        self.private_slice, *argv[index + 2:]]
+                        self.private_slice, unit, str(marker), *argv[index + 2:]]
             if argv[:1] != ["git"]:
                 kwargs["pass_fds"] = (*kwargs.get("pass_fds", ()), self.lifeline_read)
             child = spawn(argv, **kwargs)
@@ -294,6 +345,10 @@ class QueuePlaceFixture(ExitStack):
         _ = self.enter_context(mock.patch.object(subprocess, "Popen", side_effect=start))
         _ = self.callback(self.stop_children)
 
+    @functools.cached_property
+    def private_scopes(self) -> PrivateScopeGuard:
+        return PrivateScopeGuard(self.root, self.private_slice)
+
     def use_private_scope(self) -> None:
         """Keep the real user manager outside the live build slice."""
         # A test process that ends without its cleanups leaves its slice; a later run stops it.
@@ -304,6 +359,20 @@ class QueuePlaceFixture(ExitStack):
         if probe.returncode:
             raise unittest.SkipTest("the user manager cannot create a private test slice")
         _ = self.enter_context(mock.patch.object(queue, "probe_scope_prefix", return_value=prefix))
+        scopes = self.private_scopes
+        stop_scope = queue.stop_scope
+
+        def stop_private_scope(scope: Path, deadline: float, sample_seconds: float) -> None:
+            expected = scopes.expected_identity(scope)
+            try:
+                status = scope.stat()
+            except FileNotFoundError:
+                return
+            scopes.check_identity(scope, status, expected)
+            stop_scope(scope, deadline, sample_seconds)
+
+        _ = self.enter_context(mock.patch.object(queue, "stop_scope", side_effect=stop_private_scope))
+        _ = self.enter_context(mock.patch.object(Path, "write_text", autospec=True, side_effect=scopes.guarded_write))
         holder_scope = next(line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines()
                             if line.startswith("0::"))
         if self.private_slice not in Path(holder_scope).parts:
@@ -394,13 +463,108 @@ class QueuePlaceFixture(ExitStack):
 
 
 class QueuePlaceTests(unittest.TestCase):
+    def test_dead_queue_place_keeps_an_active_child_lease(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            place = root / (build_folders.FOLDER_PREFIXES["queue-place"] + "123-456-test")
+            child = place / "child"
+            child.mkdir(parents=True)
+            with ((place / "child.lock").open("wb") as lock,
+                  mock.patch.object(build_folders, "inherited_temporary_parent", return_value=root),
+                  mock.patch.object(records, "process_start_time", return_value=None)):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                queue.cleanup_queue_place_folders()
+                self.assertTrue(child.is_dir())
+                self.assertTrue((place / "child.lock").is_file())
+            with (mock.patch.object(build_folders, "inherited_temporary_parent", return_value=root),
+                  mock.patch.object(records, "process_start_time", return_value=None)):
+                queue.cleanup_queue_place_folders()
+            self.assertFalse(place.exists())
+
+    def test_wait_for_placement_uses_the_timer_after_queue_json_changes(self) -> None:
+        from scripts.build_queue.placement_test_support import placement_request
+
+        with AdmissionFixture() as fixture:
+            fixture.configure(waiting_pass_seconds=1)
+            request = placement_request(fixture)
+            clock = FakeClock()
+            poll_times: list[float] = []
+
+            def poll(_request: wire.PlacementRequest) -> wire.PlacementWait | client.LeftQueue:
+                poll_times.append(clock.monotonic())
+                if len(poll_times) == 1:
+                    _ = (fixture.state_dir / "queue.json").write_text("{}")
+                    now = fixture.clock.now()
+                    queue_snapshot.write_view_snapshot(fixture.state_dir, now, now, b"{}")
+                    return wire.PlacementWait(request.episode, request.since, 1, ())
+                return client.LeftQueue()
+
+            def select_or_advance(readers: list[int], writers: list[int], errors: list[int],
+                                  timeout: float) -> tuple[list[int], list[int], list[int]]:
+                ready = select.select(readers, writers, errors, 0)
+                if not any(ready):
+                    clock.sleep(timeout)
+                return ready
+
+            with mock.patch.object(queue, "time", clock), \
+                    mock.patch.object(release_waiter, "time", clock), \
+                    mock.patch.object(release_waiter, "select", select=select_or_advance), \
+                    mock.patch.object(client, "acquire_placement", side_effect=poll), \
+                    mock.patch.object(client, "cancel_placement") as cancel:
+                answer = queue.wait_for_placement(request, "caller left")
+            self.assertIsInstance(answer, client.LeftQueue)
+            self.assertEqual(poll_times, [0, 1])
+            cancel.assert_called_once()
+
+    def test_detached_module_scope_stays_in_builds_slice(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            builds = Path(directory) / "builds.slice"
+            parent = "builds-detached-r1.slice"
+            step = builds / "builds-detached.slice" / parent / "run-step.scope"
+            step.mkdir(parents=True)
+            _ = (step / "memory.stat").write_text("anon 4096\nfile 16384\n")
+            _ = (builds / "memory.stat").write_text("anon 12288\nfile 32768\n")
+            read = Path.read_text
+
+            def read_membership(path: Path) -> str:
+                if path == Path("/proc/self/cgroup"):
+                    return f"0::/{step.relative_to(builds.parent)}\n"
+                return read(path)
+
+            with (mock.patch.dict(os.environ, {"DETACHED_RUN_SLICE": parent, "BUILDLOG_SCOPE": "1"}),
+                  mock.patch.object(Path, "read_text", autospec=True, side_effect=read_membership),
+                  mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["true"], 0)) as probe):
+                self.assertTrue(queue.in_builds_slice())
+                prefix = queue.suite_scope_prefix()
+                self.assertIn(f"--slice={parent}", prefix)
+                self.assertIn("--scope", prefix)
+                self.assertEqual(probe.call_args.args[0], [*prefix, "true"])
+
+            step_anon = sample.anon_bytes(step)
+            assert isinstance(step_anon, int)
+            self.assertEqual(step_anon, 4096)
+            self.assertEqual(sample.anon_bytes(builds), 8192 + step_anon)
+
     def test_fixture_removes_child_folders_after_exit_term_int_and_kill(self) -> None:
+        # A holder still alive at half the hang guard writes the stacks of all its threads to stderr.
+        # The SIGINT handler runs only at a signal check. A SIGINT just before a blocking read() starts never
+        # interrupts it, so the holder waits in select, and the wakeup pipe makes select see that SIGINT.
         source = """
+import faulthandler
+import os
 from pathlib import Path
+import select
+import signal
 import sys
+faulthandler.dump_traceback_later(float(sys.argv[2]))
+wake_read, wake_write = os.pipe()
+os.set_blocking(wake_write, False)
+signal.set_wakeup_fd(wake_write)
 from scripts.build_queue.queue_place import queue_place
 with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
     print(place.sidecar.parent, flush=True)
+    while sys.stdin.buffer not in select.select([sys.stdin.buffer, wake_read], [], [])[0]:
+        pass
     sys.stdin.buffer.read(1)
 """
         for ending in (0, signal.SIGTERM, signal.SIGINT, signal.SIGKILL):
@@ -408,7 +572,8 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                 caller = Path(directory)
                 with mock.patch.dict(os.environ, {"TMPDIR": str(caller)}):
                     with QueuePlaceFixture() as fixture:
-                        child = subprocess.Popen([sys.executable, "-c", source, str(fixture.root)],
+                        child = subprocess.Popen([sys.executable, "-c", source, str(fixture.root),
+                                                  str(TEST_HANG_GUARD_SECS / 2)],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
                         assert child.stdout is not None
                         self.assertTrue(select.select([child.stdout], [], [], TEST_HANG_GUARD_SECS)[0])
@@ -478,7 +643,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                 assert "queue_waiter" in row
                 waiter = row["queue_waiter"]
                 self.assertEqual(waiter.get("unit"), "queue-unit")
-                self.assertEqual(waiter.get("session_id"), records.waiter_identity("", "")["session_id"])
+                self.assertEqual(waiter.get("session_id"), records.waiter_identity("", "", records.request_owner(""))["session_id"])
 
     def analyzer(self, fixture: QueuePlaceFixture, source: str) -> Path:
         executable = fixture.root / "rust-analyzer"
@@ -553,6 +718,8 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                     self.assertEqual(child.stdout.readline(), b"ready\n")
                     scope = Path(place.sidecar.read_text().strip())
                     self.assertIn(child.pid, gate.scope_members(scope))
+                    # No reservation pays for the editor scope, so the editor does not name it to its cargo calls.
+                    self.assertNotIn(str(scope), exported_step_scopes(child.pid))
                     self.assertFalse(fixture.admission.server.reservations)
                     place.observe(2 * GIB, 2 * GIB)
                     self.assertEqual(place.peak_bytes, 2 * GIB)
@@ -667,7 +834,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
     def assert_nested_scope_cleanup(self, *, fork_during_scope_read: bool) -> None:
         self.require_transient_scope()
         private_slice = private_slice_name()
-        unit = f"queue-place-holder-{os.getpid()}-{time.monotonic_ns()}.scope"
+        unit = private_scope_name()
         command = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
                    "--expand-environment=no", f"--slice={private_slice}", f"--unit={unit}", "--",
                    str(Path(__file__).resolve().parents[2] / "scripts/lib/py"), "-c", "from scripts.build_queue.test_queue_place import QueuePlaceTests; "
@@ -697,7 +864,6 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
             leader_descriptor = -1
             descendant_descriptor = -1
             descendant = 0
-            scope_name = ""
             raced_scope_read = False
             release = client.release
             read_text = Path.read_text
@@ -707,7 +873,8 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                 if not stopped.wait(TEST_HANG_GUARD_SECS):
                     raise AssertionError("the sampler barrier exceeded its test deadline")
 
-            def release_after_descendant_exit(path: str, status: int, configuration: records.MemoryConfig | wire.CleanupTiming) -> None:
+            def release_after_descendant_exit(path: str, status: int, configuration: records.MemoryConfig | wire.CleanupTiming,
+                                              ending: wire.ReleaseEnding = "result") -> None:
                 if fork_during_scope_read:
                     self.assertTrue(raced_scope_read, "cleanup did not read the scope before release")
                     scope_pids = {int(pid) for procs in Path(scope_name).rglob("cgroup.procs")
@@ -716,7 +883,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                 if descendant_descriptor >= 0:
                     self.assertTrue(select.select([descendant_descriptor], [], [], 0)[0],
                                     "the reservation ended while its detached descendant still ran")
-                _ = release(path, status, configuration)
+                _ = release(path, status, configuration, ending)
 
             def fork_and_exit() -> None:
                 nonlocal descendant, descendant_descriptor
@@ -759,8 +926,10 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                         leader = int(cast(bytes, child.stdout.readline()))
                         leader_descriptor = os.pidfd_open(leader)
                         _, row = fixture.reservation()
-                        scope_name = Path(row["sidecar"]).read_text().strip()
-                        directory = Path(scope_name)
+                        directory = Path(Path(row["sidecar"]).read_text().strip())
+                        expected = fixture.private_scopes.expected_identity(directory)
+                        fixture.private_scopes.check_identity(directory, directory.stat(), expected)
+                        scope_name = str(directory)
                         self.assertTrue(directory.is_relative_to("/sys/fs/cgroup"))
                         self.assertIn(fixture.private_slice, Path(scope_name).parts)
                         self.assertNotEqual(directory, Path("/sys/fs/cgroup") / holder_scope.lstrip("/"))
@@ -784,18 +953,15 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                     released.assert_called_once()
                 fixture.assert_released(self, reservation_id)
             finally:
+                if descendant_descriptor >= 0:
+                    try:
+                        signal.pidfd_send_signal(descendant_descriptor, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 for descriptor in (fork_read, fork_write, exit_read, exit_write,
                                    leader_descriptor, descendant_descriptor):
                     if descriptor >= 0:
                         os.close(descriptor)
-                if descendant:
-                    try:
-                        os.kill(descendant, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                if scope_name:
-                    _ = subprocess.run(["systemctl", "--user", "stop", Path(scope_name).name],
-                                       capture_output=True, timeout=3, check=False)
 
     def test_normal_exit_records_the_exit_code_and_one_peak(self) -> None:
         with QueuePlaceFixture() as fixture:
@@ -812,7 +978,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                         with mock.patch.object(subprocess, "Popen", side_effect=start):
                             child = place.popen([sys.executable, "-c", CHILD, str(status)],
                                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-                        output, _ = child.communicate(b"queued protocol\x00\xff", timeout=3)
+                        output, _ = child.communicate(b"queued protocol\x00\xff", timeout=TEST_HANG_GUARD_SECS)
                         self.assertEqual(output, b"queued protocol\x00\xff")
                         _, row = fixture.reservation()
                         place.observe(GIB, GIB)
@@ -828,7 +994,11 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                 with queue.queue_place("rust-analyzer", fixture.root) as place:
                     places.append(place)
                     child = place.popen([sys.executable, "-c", "pass"])
-                    self.assertEqual(child.wait(timeout=3), 0)
+                    try:
+                        status = child.wait(timeout=TEST_HANG_GUARD_SECS)
+                    except subprocess.TimeoutExpired:
+                        self.fail("The queued program did not exit before the holder raised an error.")
+                    self.assertEqual(status, 0)
                     _, row = fixture.reservation()
                     reservation_id = str(row.get("reservation_id", ""))
                     place.observe(GIB, GIB)
@@ -840,13 +1010,14 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
         with QueuePlaceFixture() as fixture, mock.patch.dict(os.environ, {"BUILDLOG_SCOPE": "0"}):
             release = client.release
 
-            def release_after_reaping(path: str, status: int, configuration: records.MemoryConfig | wire.CleanupTiming) -> None:
+            def release_after_reaping(path: str, status: int, configuration: records.MemoryConfig | wire.CleanupTiming,
+                                      ending: wire.ReleaseEnding = "result") -> None:
                 self.assertEqual(len(fixture.children), 1)
                 child = fixture.children[0]
                 self.assertIsNotNone(child.returncode)
                 with self.assertRaises(ChildProcessError):
                     _ = os.waitpid(child.pid, os.WNOHANG)
-                _ = release(path, status, configuration)
+                _ = release(path, status, configuration, ending)
 
             with mock.patch.object(client, "release", side_effect=release_after_reaping) as released:
                 with queue.queue_place("rust-analyzer", fixture.root) as place:
@@ -861,9 +1032,10 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
     def test_running_program_is_stopped_before_its_place_is_released(self) -> None:
         with QueuePlaceFixture() as fixture:
             release = client.release
-            def release_after_stop(path: str, status: int, configuration: records.MemoryConfig | wire.CleanupTiming) -> None:
+            def release_after_stop(path: str, status: int, configuration: records.MemoryConfig | wire.CleanupTiming,
+                                   ending: wire.ReleaseEnding = "result") -> None:
                 self.assertIsNotNone(child.poll(), "reservation released while its program still ran")
-                _ = release(path, status, configuration)
+                _ = release(path, status, configuration, ending)
             with mock.patch.object(client, "release", side_effect=release_after_stop) as released:
                 with queue.queue_place("rust-analyzer", fixture.root) as place:
                     child = fixture.start_blocked(place)
@@ -899,17 +1071,18 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
             observe = queue.QueuePlace.observe
             sampled = threading.Event()
             descriptor = -1
-            descendant = 0
+            release_read, release_write = os.pipe()
 
             def observed(place: queue.QueuePlace, peak: int, current: int) -> None:
                 observe(place, peak, current)
                 if current == 3 * GIB:
                     sampled.set()
 
-            def release_after_descendant_exit(path: str, status: int, configuration: records.MemoryConfig | wire.CleanupTiming) -> None:
+            def release_after_descendant_exit(path: str, status: int, configuration: records.MemoryConfig | wire.CleanupTiming,
+                                              ending: wire.ReleaseEnding = "result") -> None:
                 self.assertTrue(select.select([descriptor], [], [], 0)[0],
                                 "reservation released while its descendant still ran")
-                _ = release(path, status, configuration)
+                _ = release(path, status, configuration, ending)
 
             try:
                 with mock.patch.object(client, "release", side_effect=release_after_descendant_exit) as released, \
@@ -917,11 +1090,12 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                     with queue.queue_place("rust-analyzer", fixture.root) as place:
                         leader = place.popen([sys.executable, "-c", DESCENDANT_CHILD,
                                               "exit" if leader_exits else "term",
-                                              "detach" if descendant_detaches else "group"], stdout=subprocess.PIPE)
+                                              "detach" if descendant_detaches else "group", str(release_read)],
+                                             stdout=subprocess.PIPE, pass_fds=(release_read,))
                         assert leader.stdout is not None
                         self.assertTrue(select.select([leader.stdout], [], [], TEST_HANG_GUARD_SECS)[0], "descendant never became ready")
                         descendant = int(cast(bytes, leader.stdout.readline()))
-                        descriptor = os.pidfd_open(descendant)
+                        descriptor = open_descendant_pidfd(descendant)
                         if descendant_detaches:
                             self.assertEqual(os.getsid(descendant), descendant)
                             self.assertEqual(os.getpgid(descendant), descendant)
@@ -932,6 +1106,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                             self.assertEqual(os.getpgid(descendant), leader.pid)
                         self.assertFalse(select.select([descriptor], [], [], 0)[0])
                         if leader_exits:
+                            _ = os.write(release_write, b"R")
                             self.assertEqual(leader.wait(timeout=3), 0)
                         else:
                             self.assertIsNone(leader.poll())
@@ -941,13 +1116,14 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                     released.assert_called_once()
                 fixture.assert_released(self, reservation_id)
             finally:
-                if descendant:
-                    try:
-                        os.kill(descendant, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
                 if descriptor >= 0:
-                    os.close(descriptor)
+                    try:
+                        with suppress(ProcessLookupError):
+                            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                    finally:
+                        os.close(descriptor)
+                os.close(release_read)
+                os.close(release_write)
 
     @unittest.skipUnless(hasattr(os, "pidfd_open"), "descendant exit checks need Linux pidfds")
     def test_descendant_of_an_exited_leader_is_stopped_before_release(self) -> None:
@@ -966,7 +1142,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
         with QueuePlaceFixture() as fixture:
             with queue.queue_place("rust-analyzer", fixture.root) as place:
                 child = place.popen([sys.executable, "-c", "pass"])
-                _ = child.wait(timeout=3)
+                _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
                 with self.assertRaises(queue.QueuePlaceRefused):
                     _ = place.popen([sys.executable, "-c", "raise SystemExit(99)"])
                 self.assertEqual(len(fixture.children), 1)
@@ -1006,7 +1182,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
             fixture.seed([GIB] * 5, program="unconfigured")
             with mock.patch.object(client, "admit", wraps=client.admit) as checked:
                 with self.assertRaisesRegex(queue.QueuePlaceRefused,
-                    r"no first peak for unconfigured in build_admission.conf \[memory\]"):
+                    r"build_admission\.conf: program_first_peak_gib\.unconfigured is missing or invalid$"):
                     with queue.queue_place("unconfigured", fixture.root):
                         self.fail("unconfigured program was admitted")
                 checked.assert_not_called()
@@ -1060,7 +1236,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                     with queue.queue_place("rust-analyzer", fixture.root) as place:
                         child = place.popen([sys.executable, "-c", CHILD, "0"],
                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-                        echoed, _ = child.communicate(b"Content-Length: 4\r\n\r\n{}\x00\xff", timeout=3)
+                        echoed, _ = child.communicate(b"Content-Length: 4\r\n\r\n{}\x00\xff", timeout=TEST_HANG_GUARD_SECS)
                         self.assertEqual(echoed, b"Content-Length: 4\r\n\r\n{}\x00\xff")
             self.assertIn("estimate_refresh_seconds='abc'", diagnostics.getvalue())
             self.assertIn(str(fixture.config), diagnostics.getvalue())
@@ -1178,7 +1354,8 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
         for checkpoint in ("popen-return", "on-started"):
             for number in (signal.SIGTERM, signal.SIGINT, signal.SIGKILL):
                 with self.subTest(checkpoint=checkpoint, signal=number), QueuePlaceFixture() as fixture:
-                    ready_read, ready_write = os.pipe()
+                    ready = FixtureChildPidPipe()
+                    ready_read, ready_write = ready.reader, ready.writer
                     resume_read, resume_write = os.pipe()
                     caught_read, caught_write = os.pipe()
                     exit_read, exit_write = os.pipe()
@@ -1200,7 +1377,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                                     raise AssertionError("the program did not start")
                                 if process.stdout.readline() != b"ready\n":
                                     raise AssertionError("the program did not announce readiness")
-                                _ = os.write(ready_write, str(process.pid).encode())
+                                ready.publish(process)
                                 _ = os.read(resume_read, 1)
                             def start(argv: list[str], **options: Unpack[queue.PopenArguments]) -> subprocess.Popen[bytes]:
                                 process = spawn(argv, **options)
@@ -1230,7 +1407,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                     program_pid = 0
                     try:
                         self.assertTrue(select.select([ready_read], [], [], TEST_HANG_GUARD_SECS)[0], "the start window never opened")
-                        program_pid = int(os.read(ready_read, 64))
+                        program_pid = ready.receive()
                         saved = list(queue.program_starts().glob("*.json"))
                         self.assertEqual(len(saved), 1)
                         record = wire.parse_record(saved[0].read_text(), program_start.ProgramStart)
@@ -1287,8 +1464,10 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                                 "memory.swap.current": "0", "memory.stat": f"anon {GIB}\nshmem 0\ninactive_file 0\n"}.items():
                 _ = (scope / name).write_text(value)
             read_fd, write_fd = os.pipe()
+            reported = FixtureChildPidPipe()
             holder = os.fork()
             if holder == 0:
+                os.close(reported.reader)
                 os.close(fixture.lifeline_write)
                 _ = signal.alarm(TEST_HANG_GUARD_SECS)
                 os.close(read_fd)
@@ -1299,17 +1478,21 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                         _ = (scope / "cgroup.procs").write_text(str(child.pid))
                         _ = place.sidecar.write_text(str(scope))
                         place.observe(GIB, GIB)
+                        reported.publish(child)
+                        os.close(reported.writer)
                         _ = os.write(write_fd, b"ready")
                         _ = os.read(fixture.lifeline_read, 1)
                 finally:
                     os._exit(99)
             os.close(write_fd)
+            os.close(reported.writer)
             try:
                 self.assertTrue(select.select([read_fd], [], [], TEST_HANG_GUARD_SECS)[0],
                                 "the holder did not report readiness")
                 self.assertEqual(os.read(read_fd, 5), b"ready")
                 _, row = fixture.reservation()
-                program_pid = int((scope / "cgroup.procs").read_text())
+                program_pid = reported.receive()
+                self.assertEqual(int((scope / "cgroup.procs").read_text()), program_pid)
                 os.kill(holder, signal.SIGKILL)
                 _ = os.waitpid(holder, 0)
                 shutil.rmtree(fixture.proc / str(holder))
@@ -1327,6 +1510,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                 fixture.assert_released(self, str(row.get("reservation_id", "")), outcome="owner_gone")
             finally:
                 os.close(read_fd)
+                os.close(reported.reader)
                 try:
                     os.kill(holder, signal.SIGKILL)
                     _ = os.waitpid(holder, 0)
@@ -1339,6 +1523,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
             fixture.use_private_scope()
             fixture.supply_scope_memory(GIB)
             fixture.complete_scoped_launch = leader_exits
+            fixture.reserved_scopes.append(fixture.private_scopes.new_scope())
             with mock.patch.dict(os.environ, {"BUILDLOG_SCOPE": "1"}), \
                  mock.patch.object(queue, "in_builds_slice", return_value=False), \
                  mock.patch.object(queue.QueuePlace, "_sample", return_value=None):
@@ -1369,13 +1554,11 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                         os._exit(99)
                 os.close(write_fd)
                 os.close(program_ready_write)
-                program_pid = 0
-                scope_name = ""
+                holder_fd = os.pidfd_open(holder)
                 try:
                     self.assertTrue(select.select([read_fd], [], [], TEST_HANG_GUARD_SECS)[0],
                                     "the holder did not return from popen")
                     message = cast(dict[str, object], json.loads(os.read(read_fd, 4096)))
-                    program_pid = cast(int, message["pid"])
                     scope_name = cast(str, message["scope"])
                     self.assertTrue(scope_name, "popen returned before the scope reached the sidecar")
                     directory = Path(scope_name)
@@ -1387,7 +1570,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                     self.assertTrue(select.select([program_ready_read], [], [], TEST_HANG_GUARD_SECS)[0],
                                     "the scoped program did not report readiness")
                     self.assertEqual(os.read(program_ready_read, 1), b"R", "the scoped program exited before readiness")
-                    os.kill(holder, signal.SIGKILL)
+                    signal.pidfd_send_signal(holder_fd, signal.SIGKILL)
                     _ = os.waitpid(holder, 0)
                     shutil.rmtree(fixture.proc / str(holder))
                     self.assertIsInstance(gate.reservation_lifetime(row, False), gate.PopulatedStepScope)
@@ -1400,7 +1583,8 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                                         for saved in (service.reservation_row(record) for record in fixture.admission.server.reservations.values())))
                     self.assertEqual(fixture.history(), [])
                     self.assertTrue((directory / "cgroup.procs").read_text().split())
-                    stopped = subprocess.run(["systemctl", "--user", "stop", directory.name],
+                    unit = fixture.private_scopes.owned_unit(directory)
+                    stopped = subprocess.run(["systemctl", "--user", "stop", unit],
                                              capture_output=True, timeout=TEST_HANG_GUARD_SECS, check=False)
                     self.assertEqual(stopped.returncode, 0, stopped.stderr)
                     check()
@@ -1409,19 +1593,11 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                 finally:
                     os.close(read_fd)
                     os.close(program_ready_read)
-                    try:
-                        os.kill(holder, signal.SIGKILL)
+                    with suppress(ProcessLookupError):
+                        signal.pidfd_send_signal(holder_fd, signal.SIGKILL)
+                    os.close(holder_fd)
+                    with suppress(ChildProcessError):
                         _ = os.waitpid(holder, 0)
-                    except ProcessLookupError:
-                        pass
-                    if scope_name:
-                        _ = subprocess.run(["systemctl", "--user", "stop", Path(scope_name).name],
-                                           capture_output=True, timeout=TEST_HANG_GUARD_SECS, check=False)
-                    if program_pid:
-                        try:
-                            send_process_group(program_pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
 
     def test_scope_is_published_at_popen_return_and_survives_holder_death(self) -> None:
         self.assert_scope_survives_holder_death(leader_exits=False)
@@ -1512,11 +1688,9 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                 os.close(resume_read)
                 os.close(spawned_write)
                 descriptor = -1
-                program_pid = 0
-                scope_name = ""
                 try:
                     self.assertTrue(select.select([spawned_read], [], [], TEST_HANG_GUARD_SECS)[0], "OS Popen never returned")
-                    program_pid = int(os.read(spawned_read, 64))
+                    _ = int(os.read(spawned_read, 64))
                     self.assertTrue(select.select([ready_read], [], [], TEST_HANG_GUARD_SECS)[0], "scope startup never reached its barrier")
                     wrapper_pid = int(os.read(ready_read, 64))
                     descriptor = os.pidfd_open(wrapper_pid)
@@ -1554,14 +1728,6 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                         _ = os.waitpid(holder, 0)
                     except ProcessLookupError:
                         pass
-                    if scope_name:
-                        _ = subprocess.run(["systemctl", "--user", "stop", Path(scope_name).name],
-                                           capture_output=True, timeout=3, check=False)
-                    if program_pid:
-                        try:
-                            send_process_group(program_pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
 
     def test_int_before_scope_publication_stops_the_published_scope_with_a_live_caller(self) -> None:
         self.require_transient_scope()
@@ -1643,7 +1809,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                       "print(int(signal.SIGTERM in mask),int(signal.SIGINT in mask),flush=True)")
             with queue.queue_place("rust-analyzer", fixture.root) as place:
                 process = place.popen([sys.executable, "-c", source], stdout=subprocess.PIPE)
-                output, _ = process.communicate(timeout=3)
+                output, _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(process.returncode, 0)
                 self.assertEqual(output, b"0 0\n")
 
@@ -1667,6 +1833,12 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                     directory = Path(Path(row["sidecar"]).read_text().strip())
                     self.assertTrue(directory.is_relative_to("/sys/fs/cgroup"))
                     self.assertIn(fixture.private_slice, directory.parts)
+                    # The program names its own scope, in the form the cargo wrapper compares with its cgroup.
+                    cgroup = next(line[3:] for line in Path(f"/proc/{child.pid}/cgroup").read_text().splitlines()
+                                  if line.startswith("0::"))
+                    named = exported_step_scopes(child.pid)
+                    self.assertEqual(named, [f"/sys/fs/cgroup{cgroup}"])
+                    self.assertEqual(Path(named[0]), directory)
                     self.assertIsInstance(gate.reservation_lifetime(row, True), gate.PopulatedStepScope)
                     self.assertEqual(int(place.path.with_suffix(".max").read_text()), 3 * GIB)
                     self.assertIsNone(child.poll())
@@ -1696,7 +1868,16 @@ class HeldReservationTests(unittest.TestCase):
                             raise RuntimeError("holder failed")
                 except RuntimeError:
                     self.assertTrue(failure)
-                release.assert_called_once_with("reservation-1", 7, self.grant.cleanup_timing)
+                release.assert_called_once_with("reservation-1", 7, self.grant.cleanup_timing, "result")
+
+    def test_release_runs_when_the_wait_message_fails(self) -> None:
+        with (mock.patch.object(client, "admit", return_value=self.grant),
+              mock.patch.object(client.WaitOutput, "finished", side_effect=BrokenPipeError("closed pipe")),
+              mock.patch.object(client, "release", return_value=wire.Ok()) as release,
+              self.assertRaisesRegex(BrokenPipeError, "closed pipe")):
+            with queue.held_reservation(self.step_request()):
+                self.fail("the holder ran after the wait message failed")
+        release.assert_called_once_with("reservation-1", 1, self.grant.cleanup_timing, "result")
 
     def test_refusal_and_queue_exit_raise_before_any_release(self) -> None:
         replies: tuple[tuple[wire.Refused | client.LeftQueue, str], ...] = (
@@ -1722,7 +1903,7 @@ class HeldReservationTests(unittest.TestCase):
                 held.status = 0
         service_admit.assert_called_once()
         self.assertEqual(service_admit.call_args, mock.call(request, mock.ANY))
-        release.assert_called_once_with("reservation-1", 0, self.grant.cleanup_timing)
+        release.assert_called_once_with("reservation-1", 0, self.grant.cleanup_timing, "result")
 
 
 QUEUE_ENTRY_CALLS = frozenset({"admit", "launch", "service_admit", "release", "wait_for_admission", "wait_for_launch"})

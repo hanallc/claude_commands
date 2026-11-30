@@ -19,8 +19,7 @@ from queue import SimpleQueue
 from threading import Lock, Thread
 from typing import NotRequired, TypedDict, cast
 
-from scripts.herdr import herdr
-from scripts.production import staff, worker
+from scripts.production import staff
 from scripts.agents import pane_record
 from scripts.agents.launch_names import LaunchNames
 from scripts.lib.agent_program import resolve_program
@@ -40,6 +39,8 @@ def restored_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[
     identity = parsed.value(pane_record.RESUME_FLAGS)
     if not identity:
         return argv, environment
+    # herdr and worker cost about half of this file's start; only a restored Claude pane uses them.
+    from scripts.herdr import herdr
     place = herdr.HerdrPlace(environment.get("HERDR_SESSION", "default"),
                             environment.get("HERDR_PANE_ID", ""))
     entry = pane_record.matching_launch(place, identity)
@@ -56,6 +57,7 @@ def restored_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[
             if row is not None:
                 workers = worker_mode()
                 if not isinstance(workers, WorkersHeld):
+                    from scripts.production import worker
                     workers = worker.resume_workers(row.id, record)
         except (OSError, ValueError) as error:
             print(f"{identity}: workers anomaly: {error}", file=sys.stderr)
@@ -137,7 +139,9 @@ def _execute_request(path: Path) -> None:
         _ = environment.pop(key, None)
     environment.update(request["environment"])
     if "cwd" in request:
-        os.chdir(request["cwd"])
+        from scripts.worktree.worktree_records import resolve_saved_path
+
+        os.chdir(resolve_saved_path(Path(request["cwd"])))
     print(" ".join(request["note"].splitlines()), flush=True)
     script = str(Path(__file__).resolve())
     os.execvpe(sys.executable, [sys.executable, script, "run", "--", *request["argv"]], environment)

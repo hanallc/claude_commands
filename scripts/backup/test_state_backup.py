@@ -1,8 +1,9 @@
 """Check backup and restore with private folders and local substitutes."""
 from __future__ import annotations
 
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from hashlib import sha256
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ from unittest.mock import patch
 from scripts.backup import state_backup
 from scripts.backup.state_backup import ALERT_KEY, READ_BLOCK_SIZE, LastBackup, checksum_path
 from scripts.lib.atomic_file import prepared_replacement
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -64,7 +66,7 @@ platform.natedev = linux
 kind.mac = ssh
 platform.mac = macos
 settings.mac = fixture-mac.conf
-""", encoding="utf-8")
+""" + UNREACHABLE_WAIT_FIXTURE, encoding="utf-8")
         _ = (config / "fixture-mac.conf").write_text("""\
 host = fixture-mac
 # range: 5e-324..
@@ -137,6 +139,17 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         _ = path.write_text(content.replace(old_line, new_line), encoding="utf-8")
 
     def command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        """Run the backup command in this process with the command line's environment and folder.
+
+        Each child of the command captures its own output, so the two streams hold all of it.
+        """
+        output, errors = StringIO(), StringIO()
+        with patch.dict(os.environ, self.env, clear=True), chdir(self.root), \
+                redirect_stdout(output), redirect_stderr(errors):
+            status = state_backup.main(list(arguments))
+        return subprocess.CompletedProcess([str(TOOL), *arguments], status, output.getvalue(), errors.getvalue())
+
+    def command_line(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(TOOL), *arguments], cwd=self.root, env=self.env,
             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=20,
@@ -206,7 +219,8 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         self.assertFalse(self.send_log.exists())
 
     def test_second_run_is_unchanged_and_status_lists_last_copy(self) -> None:
-        empty = self.command("status")
+        # The empty status starts the script itself, so the command line start keeps its test.
+        empty = self.command_line("status")
         self.assertEqual((empty.returncode, empty.stdout, empty.stderr), (0, "no saved backup\n", ""))
         self.put("cost-ledger.json")
         last = self.backup()
