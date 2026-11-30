@@ -5679,7 +5679,7 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
     def edit(item: ListItem, moment: datetime) -> ListItem:
         if isinstance(item.question_kind, QuestionItemKind):
             if isinstance(notice, PageItemNotice) and notice.action == "remove":
-                raise ListError("You cannot remove a question.")
+                raise ListError("You cannot close a question from the Studio.")
             native = question_item_exchanges(item)
             if (item.question_kind is not QuestionItemKind.TO_NATE or not isinstance(assigned_to, ListCloseCaller)
                     or not native or _native_prompt(native).asker != assigned_to.member.id):

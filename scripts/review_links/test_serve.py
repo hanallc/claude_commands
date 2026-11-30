@@ -11892,11 +11892,11 @@ addEventListener('DOMContentLoaded', async () => {
         body = urlencode({"keeper": keeper.id, "id": item.id, "request": prefix, "token": token,
                           "action": "remove", "words": "", "until": ""})
         page = list_page.render(self.root, include_counts=False)
-        self.assertNotIn(b'<button name="action" value="remove">Remove</button>', page)
+        self.assertNotIn(b'<button name="action" value="remove">Close</button>', page)
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             code, response = self.post(studio_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
         self.assertEqual(code, 400, response)
-        self.assertIn(b"You cannot remove a question.", response)
+        self.assertIn(b"You cannot close a question from the Studio.", response)
         self.assertEqual(the_list.load(keeper.id, item.id), item)
 
     def test_question_ask_and_tell_use_their_own_signed_recipients_on_retry(self) -> None:
@@ -14193,7 +14193,7 @@ addEventListener('DOMContentLoaded', async () => {
                     else:
                         self.assertTrue(sent.wait(TEST_HANG_GUARD_SECS))
                         expected = ("nate's words for item 1" if action == "tell" else
-                                "nate removed item 1." if action == "remove" else
+                                "nate closed item 1." if action == "remove" else
                                 "nate parked item 1 until 2026-12-03.")
                         self.assertIn(expected, cast(str, delivery.call_args.args[2]))
             self.assertEqual(the_list.load(morty.id, item.id).state, the_list.ItemState.CLOSED)

@@ -1681,8 +1681,8 @@ On a desktop, the log ends with the details beside it.
 On a narrow page, the log is at most `list_log_max_height_rem` tall, which each render reads.
 A refresh, a save result, a sort or a filter change keeps the log's first visible entry at the same place.
 Opening a List item leaves its unread state unchanged.
-After a lost Park or Remove reply, The List reads the current row state.
-A confirmed Park or Remove collapses the row.
+After a lost Park or Close reply, The List reads the current row state.
+A confirmed Park or Close collapses the row.
 An unconfirmed action keeps the row expanded.
 If the current state is unavailable, the row shows the last confirmed state.
 If a refresh removes an open item, its row closes.
@@ -2070,7 +2070,7 @@ The Answer event includes the question ID.
 Link and Unlink events include the review keys.
 Evidence cleanup events name the copy that was removed.
 Request receipts stay in the record and are hidden from the log display.
-The item dialog shows Remove, Park, and a text box for Ask question and `Tell <producer>` when available.
+The item dialog shows Close, Park, and a text box for Ask question and `Tell <producer>` when available.
 The text box uses `Your words for <producer> about this item` as its placeholder and accessible name.
 The page reads the producer name from the staff snapshot.
 A producer without a staff row shows as its staff ID.
@@ -2114,7 +2114,7 @@ The POST response includes the current unread state.
 The form keeps its signed update until a page refresh shows a new snapshot.
 The page clears the dot and Mark read button when that state is false.
 It restores both controls when the response reports a new unread update.
-Mark read, Park, and Remove release the link to the item.
+Mark read, Park, and Close release the link to the item.
 If the item stops matching the filters, it starts to fade as soon as the user submits the action.
 If the read write fails, the question or feedback remains saved and the sender can deliver it.
 The store keeps the unread update if the read write fails or a newer update exists.
@@ -2246,17 +2246,17 @@ If a sender stopped after it wrote the send marker, recovery reuses the same mes
 A closed item or a question that has an answer requires no send.
 The server clears that claim without a failure notice.
 If the server cannot start the send for another reason, it clears the claim and logs the error.
-Remove closes the item through `the_list.close` with source `the_list.PAGE_SOURCE`.
-Remove sits at the left edge of the open row above the four-line text box.
+The Close button closes the item through `the_list.close` with source `the_list.PAGE_SOURCE`.
+Close sits at the left edge of the open row above the four-line text box.
 Studio cancels native submission of its feedback forms before the script binds.
 The script blocks clicks in hidden rows and collapsed details.
-Remove saves the exact text from the box as closing words and adds it after the removal line in the notice.
+Close saves the exact text from the box as closing words and adds it after the closing line in the notice.
 A blank box uses the short Studio notice and the default closing words.
-Remove accepts a retry if trimming its reason gives the reason in an older receipt.
-After a confirmed Remove, the page clears the submitted draft if it still matches.
-Park and Remove collapse the row after the save.
+Close accepts a retry if trimming its reason gives the reason in an older receipt.
+After a confirmed Close, the page clears the submitted draft if it still matches.
+Park and Close collapse the row after the save.
 The table applies the saved state before the next refresh.
-Park, Remove, Tell, Ask question, and Mark read show a message if the page cannot confirm the save.
+Park, Close, Tell, Ask question, and Mark read show a message if the page cannot confirm the save.
 
 #### Schedule controls
 
@@ -2381,7 +2381,7 @@ A List notice that stays unconfirmed waits for confirmation and recovers.
 A refusal before transport is a failure on every path.
 Tell keeps the parking time.
 Tell moves a Waiting for nate or Delivered item to Working in the same write that saves the feedback.
-Remove hides the item at once and closes it when the save succeeds.
+Close hides the item at once and closes it when the save succeeds.
 Park moves an item to the parked group at once.
 The item stays visible in All if it matches the other filters.
 The row returns when the server reports an unread update and the row matches the current filters.
@@ -2401,7 +2401,7 @@ The document body must have focus.
 The button must be visible and enabled.
 Each row keeps its own inline failure notice.
 The List uses the same rules as Review for notices above the table.
-If Remove loses its response, the page restores the confirmed row and reports that the save is unconfirmed.
+If Close loses its response, the page restores the confirmed row and reports that the save is unconfirmed.
 If a Park retry fails, the List checks the original receipt and reads the current row.
 The List shows the shared failure line if the receipt cannot confirm Park.
 If the List cannot read the receipt, it restores the confirmed row.
@@ -2422,7 +2422,7 @@ The List record saves the request ID, action, and words with each change in one 
 The same write saves the pending notice and its recipient for actions that send a notice.
 Action messages add box text under `Nate's words:`. An empty box leaves the message text the same.
 For Tell, the recipient is the producer named when the page renders the form.
-For Remove and ordinary Park or Unpark, the recipient of the existing notice is the record keeper.
+For Close and ordinary Park or Unpark, the recipient of the existing notice is the record keeper.
 Park, Unpark, and Make top priority send words from the box to the producer.
 During a send, Make top priority saves only the priority and is available only if the send keeps the item open.
 For a Mark read notice, the recipient is the item's producer when the notice saves.
@@ -2470,8 +2470,8 @@ The Log keeps the sent record.
 The log and retry use the original recipient after reassignment.
 The page retains draft words, dates, actions, request IDs, and tokens during a refresh.
 An unchanged retry uses its saved request ID and token after a lost response.
-After a lost Park or Remove response, the List reads the current item before it restores the row.
-It checks the receipt for the exact request, including a Remove that saved without a notice.
+After a lost Park or Close response, the List reads the current item before it restores the row.
+It checks the receipt for the exact request, including a Close that saved without a notice.
 Changed feedback uses the fresh signed request from the page.
 A successful send clears the saved request ID and only the text that the user sent.
 Each successful POST returns a fresh signed request ID for the next action.
@@ -2673,7 +2673,7 @@ A flag before the title marks the top item in its row, also on the All tab.
 The top item has the **Clear top priority** button.
 Each other open item of an active producer has the **Make top priority** button.
 An item of a retired or unknown producer has no priority button or flag.
-`list_page.top_button` places the priority button beside Remove and Mark read in the shared form.
+`list_page.top_button` places the priority button beside Close and Mark read in the shared form.
 **Make top priority** posts `top` and replaces the producer's top item.
 Studio updates the band, both row flags, and the button labels as soon as the user presses the button.
 The save reply confirms the change and renders one band from the saved item and its producer.
@@ -2694,14 +2694,14 @@ The title keeps its usual color and weight and uses the same hover and focus sty
 A refresh keeps focus on the same top item link. If that link is gone, focus moves to Search.
 A producer with no top item shows **No top priority item** and **Open an item and click "Make top priority".**
 The Studio snapshot supplies the bands and row flags.
-When Remove reports Closed in the reply or readback, Studio removes the item's bands and flag before requesting a snapshot.
-Studio also updates the row and blocks form submissions when the panel reopened during Remove.
+When Close reports Closed in the reply or readback, Studio removes the item's bands and flag before requesting a snapshot.
+Studio also updates the row and blocks form submissions when the panel reopened during Close.
 Studio keeps the reopened panel's draft.
-A Closed readback without the scoped Remove receipt keeps the draft and reports that the save is unconfirmed.
+A Closed readback without the scoped Close receipt keeps the draft and reports that the save is unconfirmed.
 When the user presses Clear, Studio shows the empty band, removes the flag, and changes the button to **Make top priority**.
 Studio retries Clear once with the original signature if the first reply fails to confirm the save.
 The next accepted snapshot shows later changes.
-Studio requests a snapshot after Remove, a priority change, or a recovery read for either action.
+Studio requests a snapshot after Close, a priority change, or a recovery read for either action.
 A save makes earlier snapshot replies stale.
 A Clear request keeps its form disabled until Studio applies a snapshot.
 Studio keeps the draft and requires words for Tell and Ask.
@@ -3574,9 +3574,9 @@ Use `--list-fixture FOLDER` to serve a private List from an existing folder.
 The page owner button on the practice List opens the shared dialog with Send disabled.
 The server reads List records from `FOLDER/records` and staff records from `FOLDER/staff.json`.
 Open `/console/studio.html` on the fixture port.
-Remove uses the normal List save path in the fixture store.
+Close uses the normal List save path in the fixture store.
 The fixture reads dialog recipients from the private staff file.
-Remove is the only action that the fixture accepts.
+Close is the only action that the fixture accepts.
 The fixture omits counts from other pages.
 It skips message delivery, recovery, snapshot sweeps, and code restarts.
 The server checks the fixture folder before it checks the Tailscale address.
@@ -3649,7 +3649,7 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
 The following actions wait so the user can undo them.
 
 1. Review items hold all answers, Later, and Validate.
-2. The Studio holds Tell, Ask question, both Park choices, Unpark, Mark read, and Remove.
+2. The Studio holds Tell, Ask question, both Park choices, Unpark, Mark read, and Close.
 3. Images holds Approved, Send Feedback, and Ask question.
 4. The New item dialog waits on each console page.
 5. The change browser holds each answer and the question Skip action.
@@ -3672,7 +3672,7 @@ When `undo_seconds` is zero, the server does not hold the send and handles it at
 The toast says `Sent to <name>.` and shows an **Undo** button and a bar.
 If the page has no receiver name, the toast says "Sending."
 For an action that saves without a message, the toast says "Saved."
-Later, Validate, Park, Unpark, Mark read, Remove, and Skip also use "Saved."
+Later, Validate, Park, Unpark, Mark read, Close, and Skip also use "Saved."
 The existing sender delivers any notice after the hold ends.
 The toast reads the receiver name from the send control or the selected recipient.
 The control uses the same name in its visible or accessible label.
