@@ -37,7 +37,7 @@ from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.process_group import group_leader_has_exited, stop_process_group, wait_for_group_leader_exit
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib.user_zone import user_zone
+from scripts.lib.user_zone import shown_time, user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result, sessions
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
@@ -1408,6 +1408,24 @@ if(example.filterOn){
         steps = steps.replace('FRESH_PAGE', json.dumps(fresh).replace('</', '<\\/'))
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial,
                                      open_number=6, window_size=(1280, 800))
+
+    def test_version_notice_item_lists_its_linked_items_with_titles(self) -> None:
+        missing = self.add("Remove this fixture record", number=406)
+        closed = self.add("Close this check", number=512)
+        _ = self.add("Check the notice", number=713)
+        shown = self.add("Close works after a feedback button", number=716)
+        shown = the_list.update(MORTY.id, shown.id, {"related_to": (512, 713, 406)}, source="morty")
+        _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
+        (the_list.folder(MORTY.id) / f"{missing.id}.md").unlink()
+        markup = list_page.render(self.root / "reviews", include_counts=False,
+                                  version_item=list_page.ListRecord(MORTY.id, shown)).decode()
+        section = markup.split('data-linked-items>', 1)[1].split('</section>', 1)[0]
+        parsed = ElementTree.fromstring('<section>' + section.replace(' data-list-linked-card ', ' data-list-linked-card="" ')
+                                        + '</section>')
+        self.assertEqual(parsed.findtext('h3'), 'Linked items · 1 of 3 closed')
+        self.assertEqual([(row.findtext('a') or row.text, row.findtext('span')) for row in parsed.findall('ul/li')], [
+            ('#406 not found', None), ('#512 Close this check', 'Closed'), ('#713 Check the notice', 'Working'),
+        ])
 
     def test_studio_lists_linked_items_with_states_and_missing_records(self) -> None:
         closed = self.add("Close this check", number=210)
@@ -10379,10 +10397,22 @@ window.fetch=(url,options)=>{
                 delivered = the_list.load(MORTY.id, item.id)
                 self.assertEqual((delivered.state, delivered.state_entered),
                                  (the_list.ItemState.DELIVERED, NOW + timedelta(minutes=4)))
-                self.assertEqual(delivered.next_step, "")
+                self.assertEqual(delivered.next_step, the_list.NOTHING_OPEN)
+                live = shown_time(NOW + timedelta(minutes=3), labeled=True)
+                pressed = shown_time(NOW + timedelta(minutes=4), labeled=True)
+                self.assertEqual(delivered.latest_status, f"Done.\nHow: {instructions}\nWhen: Live since {live}.\n"
+                                 + f"Proof: nate pressed Works on {pressed}.")
+                self.assertEqual(delivered.log[-1].what, the_list.FieldChange("Updated", {
+                    "state": the_list.ItemState.DELIVERED, "latest_status": delivered.latest_status,
+                    "next_step": the_list.NOTHING_OPEN}))
                 panel = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
-                self.assertEqual(panel.get("next_step_html"), "")
-                self.assertNotIn('<h3>Next step</h3>', panel.get("detail_html", ""))
+                self.assertEqual(panel.get("next_step_html"), "<p>Nothing is open.</p>")
+                detail = panel.get("detail_html", "")
+                self.assertIn('<div class="list-panel"><div><section class="list-done" data-list-done>'
+                              + '<p class="list-done-mark"><span>✓ Done</span></p>'
+                              + f'<p><span>How</span><span>{instructions}</span></p>', detail)
+                self.assertIn(f'<p><span>Proof</span><span>nate pressed Works on {pressed}.</span></p>', detail)
+                self.assertNotIn('class="list-field-latest_status"', detail)
                 done_page = self.render_card_fixture(root, include_counts=False, query="show=needs-me").decode()
                 row = re.search(r'<tbody data-list-item [^>]+data-number="'+str(destination.number)+r'"[^>]*>', done_page)
                 self.assertIsNotNone(row)

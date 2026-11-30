@@ -22,7 +22,7 @@ from threading import Lock, local
 from typing import Literal, NamedTuple, cast
 
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, existing_writer_lock, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
-from scripts.lib.file_lock import exclusive
+from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib import conf, git_files
 from scripts.lib.showrunner_state import state_root as state_root
 from scripts.agents.remote import local_machine
@@ -760,9 +760,155 @@ def read_note_for_proof_move(path: Path) -> str | VanishedReviewNote:
         return VanishedReviewNote()
 
 
+@dataclass(frozen=True)
+class _SavedHeader:
+    stamp: FileStamp
+    # True when the whole file was read and decoded, as a strict read requires.
+    whole_file: bool
+    closing: bool
+    fields: dict[str, list[str]]
+
+
+@dataclass
+class _HeaderCache:
+    entries: dict[str, _SavedHeader]
+    changed: bool = False
+
+    def saved(self, path: Path, whole_file: bool) -> tuple[FileStamp, _SavedHeader | None]:
+        try:
+            stamp = file_stamp(path)
+        except OSError:
+            # The read below reports the error as an uncached read does.
+            return MISSING_STAMP, None
+        entry = self.entries.get(str(path))
+        if entry is None or entry.stamp != stamp or whole_file and not entry.whole_file:
+            return stamp, None
+        return stamp, entry
+
+    def remember(self, path: Path, entry: _SavedHeader) -> None:
+        if entry.stamp != MISSING_STAMP:
+            self.entries[str(path)] = entry
+            self.changed = True
+
+
+_header_cache: ContextVar[_HeaderCache | None] = ContextVar("_header_cache", default=None)
+_HEADER_CACHE_VERSION = 1
+
+
+def _header_file() -> Path:
+    return state_root() / "counts" / "record-headers.json"
+
+
+def _decoded_saved_header(value: object) -> _SavedHeader | None:
+    if not isinstance(value, list) or len(parts := cast(list[object], value)) != 4:
+        return None
+    stamp, whole_file, closing, fields = parts
+    if not isinstance(stamp, list) or not isinstance(whole_file, bool) or not isinstance(closing, bool):
+        return None
+    numbers = [number for number in cast(list[object], stamp) if isinstance(number, int)]
+    if len(numbers) != 6 or len(numbers) != len(cast(list[object], stamp)) or not isinstance(fields, dict):
+        return None
+    decoded: dict[str, list[str]] = {}
+    for key, values in cast(dict[str, object], fields).items():
+        if not isinstance(values, list):
+            return None
+        texts = [text for text in cast(list[object], values) if isinstance(text, str)]
+        if len(texts) != len(cast(list[object], values)):
+            return None
+        decoded[key] = texts
+    return _SavedHeader((numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5]),
+                        whole_file, closing, decoded)
+
+
+def _load_headers() -> dict[str, _SavedHeader]:
+    try:
+        value = cast(object, json.loads(_header_file().read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return {}
+    saved = cast(dict[str, object], value) if isinstance(value, dict) else {}
+    entries = saved.get("entries")
+    if saved.get("version") != _HEADER_CACHE_VERSION or not isinstance(entries, dict):
+        return {}
+    return {path: header for path, entry in cast(dict[str, object], entries).items()
+            if (header := _decoded_saved_header(entry)) is not None}
+
+
+def _save_headers(entries: dict[str, _SavedHeader]) -> None:
+    # Concurrent renders can each write; the last complete file wins, and a lost entry is read again later.
+    text = json.dumps({"version": _HEADER_CACHE_VERSION,
+                       "entries": {path: [list(entry.stamp), entry.whole_file, entry.closing, entry.fields]
+                                   for path, entry in entries.items()}}, ensure_ascii=False)
+    path = _header_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(path, text + "\n")
+    except OSError:
+        return
+
+
+@contextmanager
+def shared_record_headers() -> Generator[None]:
+    """Reuse decoded record headers while each file keeps its stamp (List 391).
+
+    The status line reads about 2,300 proposal and question headers in each render. The saved headers live
+    in the counts folder; a header is read again when its file stamp changes.
+    """
+    cache = _HeaderCache(_load_headers())
+    token = _header_cache.set(cache)
+    try:
+        yield
+    finally:
+        _header_cache.reset(token)
+        if cache.changed:
+            _save_headers(cache.entries)
+
+
+def _selected_fields(fields: dict[str, list[str]], keys: frozenset[str]) -> dict[str, list[str]]:
+    """Copy the fields, so that a caller that changes its result does not change the saved header."""
+    return {key: list(values) for key, values in fields.items() if not keys or key in keys}
+
+
+def _cached_header(cache: _HeaderCache, path: Path, sources: list[Path] | None, keys: frozenset[str],
+                   select: Callable[[Issue], bool] | None, strict: bool) -> dict[str, list[str]]:
+    """Give the same result as an uncached read_header, from a saved header when the file is unchanged."""
+    whole_file = strict or (sources is not None and "archive" in path.parts)
+    if sources is not None:
+        sources.append(path)
+    stamp, entry = cache.saved(path, whole_file)
+    if entry is None:
+        if whole_file:
+            try:
+                header = issues.issue_text_header(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError) as error:
+                raise OSError(f"Cannot read record {path}: {error}") from error
+        else:
+            try:
+                with path.open(encoding="utf-8", newline="") as stream:
+                    header = issues.read_issue_header(stream)
+            except (OSError, UnicodeError):
+                if sources is not None:
+                    raise
+                return {}
+        entry = _SavedHeader(stamp, whole_file, bool(header.closing), header.decoded_fields())
+        cache.remember(path, entry)
+    if whole_file:
+        fields = _selected_fields(entry.fields, ALL_FIELDS if select is not None else keys)
+        return fields if select is None or select(Issue(path, fields)) else {}
+    if not entry.closing:
+        if sources is not None:
+            raise ValueError(f"{path}: missing or unclosed frontmatter")
+        return {}
+    fields = _selected_fields(entry.fields, keys)
+    if select is None:
+        return fields
+    return _selected_fields(entry.fields, ALL_FIELDS) if select(Issue(path, fields)) else {}
+
+
 def read_header(path: Path, *, sources: list[Path] | None = None, keys: frozenset[str] = ALL_FIELDS,
                 select: Callable[[Issue], bool] | None = None, strict: bool = False) -> dict[str, list[str]]:
     """Read a header. A source collector requires readable files."""
+    if (cache := _header_cache.get()) is not None:
+        return _cached_header(cache, path, sources, keys, select, strict)
     if strict or (sources is not None and "archive" in path.parts):
         if sources is not None:
             sources.append(path)
@@ -1002,14 +1148,23 @@ class LockedRecordNumbers:
 
 
 @contextmanager
+def record_number_lock(kind: RecordKind, *, wait: bool = True) -> Generator[None]:
+    """Hold the publication lock for a record kind."""
+    path = _sequence_path(kind)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive(path.with_suffix(".lock"), wait=wait) as result:
+        if result is LockResult.BUSY:
+            raise BlockingIOError(f"{kind} publication is in progress")
+        yield
+
+
+@contextmanager
 def record_numbers(kind: RecordKind, read_id: Callable[[Path], str], *,
                    existing_only: bool = False) -> Generator[LockedRecordNumbers]:
     """Hold one sequence lock across its checks and native publication."""
     path = _sequence_path(kind)
-    if not existing_only:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.with_suffix(".lock")
-    with existing_writer_lock(lock_path) if existing_only else exclusive(lock_path):
+    lock = existing_writer_lock(path.with_suffix(".lock")) if existing_only else record_number_lock(kind)
+    with lock:
         yield LockedRecordNumbers(kind, read_id, _read_high_water(path))
 
 
