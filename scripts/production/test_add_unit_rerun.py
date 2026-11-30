@@ -6,9 +6,10 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+from uuid import UUID
 from unittest.mock import patch
 
-from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone
+from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, fixture_claude_pane_launch
 from scripts.production import add_unit
 from scripts.herdr import herdr
 from scripts.production import unit_lookup
@@ -120,12 +121,12 @@ class AddUnitRerunTests(AddUnitTestCase):
         row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
         before = (self.staff.staff_file.read_bytes(), self.doc.read_bytes(), (worktree / ".unit.toml").read_bytes(),
                   self.git("-C", str(worktree), "rev-parse", "HEAD"))
-        starts = sum(command[2:4] == ["agent", "start"] for command in self.herdr_calls())
+        starts = sum(fixture_claude_pane_launch(command) for command in self.herdr_calls())
         _ = self.successful("alpha", "--brief", "Keep the committed brief in the unit worktree.")
         self.assertEqual((self.staff.staff_file.read_bytes(), self.doc.read_bytes(), (worktree / ".unit.toml").read_bytes(),
                           self.git("-C", str(worktree), "rev-parse", "HEAD")), before)
         self.assertEqual(staff.by_id(row.id), row)
-        self.assertEqual(sum(command[2:4] == ["agent", "start"] for command in self.herdr_calls()), starts)
+        self.assertEqual(sum(fixture_claude_pane_launch(command) for command in self.herdr_calls()), starts)
 
     def test_retry_finishes_a_registered_unit_checkout(self) -> None:
         arguments = ("alpha", "--plan", "docs/plans/given.md")
@@ -207,7 +208,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertEqual(staff.find(kind="unit"), [])
         path = self.unit_tree("alpha") / ".unit.toml"
         before = path.read_bytes(), path.stat().st_mtime_ns
-        self.assertFalse(any(command[2:4] == ["agent", "start"] for command in self.herdr_calls()))
+        self.assertFalse(any(fixture_claude_pane_launch(command) for command in self.herdr_calls()))
         submitted: list[str] = []
 
         def submit(client: herdr.Herdr, pane: str, opening: herdr.OpeningPrompt,
@@ -232,7 +233,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
         self.assertEqual(staff.by_id(row.id), row)
         self.assertEqual([command for command in self.herdr_calls()[len(calls):]
-                          if command[2:4] in (["agent", "start"], ["pane", "close"], ["tab", "create"])], [])
+                          if fixture_claude_pane_launch(command) or command[2:4] in (["pane", "close"], ["tab", "create"])], [])
 
     def test_live_resumed_session_finishes_its_pending_opening_without_second_start(self) -> None:
         prior = self.root / "prior-session"
@@ -246,14 +247,14 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         marked = unit_lookup.LabeledSession("alpha", unit_lookup.LiveClaude("alpha", "62ccbd64-f22e-5647-b20e-7899aa39d766", "/fixture", 1234),
                                        herdr.HerdrPlace("agents", "w1:p1"), identity=unit_lookup.LiveSession(unit_membership("build-followups", "alpha").current_session))
-        before = sum(row[2:4] == ["agent", "start"] for row in self.herdr_calls())
+        before = sum(fixture_claude_pane_launch(row) for row in self.herdr_calls())
         with (patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(1234)),
               patch.object(add_unit, "launched_unit", return_value=add_unit.LabeledSessionFound(marked)),
               patch.object(add_unit, "wait_for_remote_control", return_value=marked)):
             finished = self.successful(*arguments)
         self.assertIn("alpha started:", finished.stdout)
         self.assertIn("Run /unit:direct", self.opening_prompt())
-        self.assertEqual(sum(row[2:4] == ["agent", "start"] for row in self.herdr_calls()), before)
+        self.assertEqual(sum(fixture_claude_pane_launch(row) for row in self.herdr_calls()), before)
         self.assertFalse((self.checkout / ".git/add-unit-openings/alpha.json").exists())
 
     def test_closed_pending_session_does_not_block_a_different_marked_session(self) -> None:
@@ -270,7 +271,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             finished = self.successful("alpha", "--plan", "docs/plans/given.md")
         self.assertIn("alpha started:", finished.stdout)
         self.assertFalse((self.checkout / ".git/add-unit-openings/alpha.json").exists())
-        self.assertFalse(any(row[2:4] in (["agent", "start"], ["agent", "prompt"])
+        self.assertFalse(any(fixture_claude_pane_launch(row) or row[2:4] == ["agent", "prompt"]
                              for row in self.herdr_calls()[before:]))
 
     def test_other_live_pending_session_is_refused_and_keeps_its_record(self) -> None:
@@ -293,7 +294,10 @@ class AddUnitRerunTests(AddUnitTestCase):
             stopped = self.cli("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         session_id = self.env["FAKE_CLAUDE_SESSION_ID"]
-        self.assertNotIn("--session-id", self.agent_arguments())
+        arguments = self.agent_arguments()
+        self.assertEqual(arguments[0], "--session-id")
+        self.assertEqual(UUID(arguments[1]).version, 4)
+        self.assertEqual(arguments.count("--session-id"), 1)
         marked = unit_lookup.LabeledSession("alpha", unit_lookup.LiveClaude("alpha", session_id, "/fixture", 1234),
                                        herdr.HerdrPlace("agents", "w1:p1"), identity=unit_lookup.LiveSession(unit_membership("build-followups", "alpha").current_session))
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.LabeledSessionFound(marked)),
@@ -334,10 +338,13 @@ class AddUnitRerunTests(AddUnitTestCase):
             stopped = self.cli("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         session_id = self.env["FAKE_CLAUDE_SESSION_ID"]
-        self.assertNotIn("--session-id", self.agent_arguments())
+        arguments = self.agent_arguments()
+        self.assertEqual(arguments[0], "--session-id")
+        self.assertEqual(UUID(arguments[1]).version, 4)
+        self.assertEqual(arguments.count("--session-id"), 1)
         marked = unit_lookup.LabeledSession("alpha", unit_lookup.LiveClaude("alpha", session_id, "/fixture", 1234),
                                        herdr.HerdrPlace("agents", "w1:p1"), identity=unit_lookup.LiveSession(unit_membership("build-followups", "alpha").current_session))
-        before = sum(row[2:4] == ["agent", "start"] for row in self.herdr_calls())
+        before = sum(fixture_claude_pane_launch(row) for row in self.herdr_calls())
         submitted: list[herdr.OpeningPrompt] = []
 
         def submit_prompt(_client: herdr.Herdr, _pane: str, opening: herdr.OpeningPrompt,
@@ -353,6 +360,6 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertIn("alpha started:", finished.stdout)
         self.assertEqual(len(submitted), 1)
         self.assertEqual(submitted[0].text, "/unit:direct docs/plans/given.md")
-        self.assertEqual(sum(row[2:4] == ["agent", "start"] for row in self.herdr_calls()), before)
+        self.assertEqual(sum(fixture_claude_pane_launch(row) for row in self.herdr_calls()), before)
         pending = self.checkout / ".git/add-unit-openings/alpha.json"
         self.assertFalse(pending.exists())

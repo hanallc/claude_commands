@@ -24,7 +24,7 @@ from scripts.herdr.herdr import HerdrPlace
 from scripts.agents.test_support import ShutdownTestCase
 
 
-from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, SCRIPT
+from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, fixture_claude_pane_launch, SCRIPT
 from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
 
 
@@ -76,7 +76,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertIn("StaffUnreadable", result.stderr)
         closed.assert_not_called()
         self.assertEqual((self.doc.read_bytes(), self.git("rev-parse", "HEAD"), self.staff.staff_file.read_bytes()), before)
-        self.assertFalse(any(row[2:4] == ["agent", "start"] for row in self.herdr_calls()))
+        self.assertFalse(any(fixture_claude_pane_launch(row) for row in self.herdr_calls()))
 
     def test_new_row_resume_closes_the_stopped_marked_tab_then_launches(self) -> None:
         prior = self.root / "prior-session"
@@ -176,7 +176,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         arguments = self.agent_arguments()
         self.assertEqual(arguments[arguments.index("--resume") + 1], "62ccbd64-f22e-5647-b20e-7899aa39d766")
         self.assertIn(str(prior), self.opened())
-        starts = [row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]]
+        starts = [row for row in self.herdr_calls() if fixture_claude_pane_launch(row)]
         self.assertEqual(len(starts), 1)
 
     def test_attach_stops_then_launches_once_with_staff_marks_and_finishes(self) -> None:
@@ -196,7 +196,7 @@ class AddUnitResumeTests(AddUnitTestCase):
             result = self.successful("alpha", "--unit-type", "merge", "--permanent", "--attach",
                                      identity, "--cwd", str(prior))
         self.assertEqual(trace, ["stop", "launch"])
-        starts = [row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]]
+        starts = [row for row in self.herdr_calls() if fixture_claude_pane_launch(row)]
         self.assertEqual(len(starts), 1)
         arguments = self.agent_arguments()
         self.assertEqual(arguments[arguments.index("--resume") + 1], "62ccbd64-f22e-5647-b20e-7899aa39d766")
@@ -263,7 +263,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertIn("ATTACH UNPROVEN", result.stderr)
         self.assertIn("pids found: [202, 303]", result.stderr)
         self.assertNotIn("attached 62ccbd64-f22e-5647-b20e-7899aa39d766 as", result.stdout)
-        self.assertEqual(len([row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]]), 1)
+        self.assertEqual(len([row for row in self.herdr_calls() if fixture_claude_pane_launch(row)]), 1)
         self.assertEqual([row for row in self.herdr_calls() if row[2:4] in (["agent", "stop"], ["server", "stop"])], [])
 
     def test_a_resume_in_its_row_worktree_off_the_naming_pattern_launches_there(self) -> None:
@@ -304,7 +304,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(result.stderr, f"add_unit: unit alpha has a removed worktree. Use agents retire {row.id} to free the name.\n")
         worktree_step.assert_not_called()
-        starts = [row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]]
+        starts = [row for row in self.herdr_calls() if fixture_claude_pane_launch(row)]
         self.assertEqual(starts, [])
         self.assertEqual(staff.by_id(row.id), row)
         self.assertEqual(self.repository_state(), before)
@@ -324,7 +324,7 @@ class AddUnitResumeTests(AddUnitTestCase):
 
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(result.stderr, f"add_unit: unit alpha has a removed worktree. Use agents retire {row.id} to free the name.\n")
-        self.assertFalse(any(call[2:4] == ["agent", "start"] for call in self.herdr_calls()))
+        self.assertFalse(any(fixture_claude_pane_launch(call) for call in self.herdr_calls()))
         self.assertEqual(staff.by_id(row.id), row)
         self.assertEqual(self.repository_state(), before)
         self.assertFalse((self.unit_tree("alpha")).exists())
@@ -343,9 +343,10 @@ class AddUnitResumeTests(AddUnitTestCase):
 
         _ = self.successful("alpha", "--plan", plan, "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(worktree))
 
-        starts = [row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]]
+        starts = [row for row in self.herdr_calls() if fixture_claude_pane_launch(row)]
         self.assertEqual(len(starts), 1)
-        self.assertEqual(starts[0][starts[0].index("--resume") + 1], "62ccbd64-f22e-5647-b20e-7899aa39d766")
+        arguments = self.agent_arguments()
+        self.assertEqual(arguments[arguments.index("--resume") + 1], "62ccbd64-f22e-5647-b20e-7899aa39d766")
         self.assertEqual(self.opened()[self.opened().index("--cwd") + 1], str(worktree))
         self.assertEqual(self.doc.read_bytes(), document)
 
@@ -373,7 +374,7 @@ class AddUnitResumeTests(AddUnitTestCase):
                             "--cwd", str(worktree))
 
         self.assertEqual(self.repository_state(), before)
-        self.assertEqual(len([call for call in self.herdr_calls() if call[2:4] == ["agent", "start"]]), 1)
+        self.assertEqual(len([call for call in self.herdr_calls() if fixture_claude_pane_launch(call)]), 1)
 
     def test_retired_plan_resume_reuses_its_worktree_after_a_failed_launch(self) -> None:
         worktree = self.unit_tree("alpha")
@@ -384,9 +385,10 @@ class AddUnitResumeTests(AddUnitTestCase):
                             "--cwd", str(worktree))
 
         self.assertEqual(self.repository_state(), before)
-        starts = [row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]]
+        starts = [row for row in self.herdr_calls() if fixture_claude_pane_launch(row)]
         self.assertEqual(len(starts), 1)
-        self.assertEqual(starts[0][starts[0].index("--resume") + 1], "62ccbd64-f22e-5647-b20e-7899aa39d766")
+        arguments = self.agent_arguments()
+        self.assertEqual(arguments[arguments.index("--resume") + 1], "62ccbd64-f22e-5647-b20e-7899aa39d766")
         self.assertEqual(self.opened()[self.opened().index("--cwd") + 1], str(worktree))
 
     def test_rerun_keeps_marked_herdr_and_prints_its_herdr_attach_command(self) -> None:

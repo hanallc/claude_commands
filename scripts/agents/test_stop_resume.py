@@ -107,8 +107,9 @@ class ProducerAdmissionWorld:
     def start_agent(self, name: str, pane: str, kind: str, agent_arguments: list[str],
                     opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
                     publication: herdr.LaunchPublicationTiming = herdr.LaunchPublicationTiming.ON_START,
+                    claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
                     ) -> herdr.PromptSubmissionNotRequired:
-        del name, timeout_ms, publication
+        del name, timeout_ms, publication, claude_pane
         self.openings.append(opening)
         if kind != self.kind or pane != self.pane:
             raise AssertionError("unexpected producer launch")
@@ -424,8 +425,9 @@ class StopResumeTests(unittest.TestCase):
                 original_close = case.client.close_tab_of
 
                 def launch(name: str, pane: str, kind: Literal["claude", "codex"], agent_arguments: list[str],
-                           opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt,
-                           timeout_ms: int) -> herdr.PromptSubmissionNotRequired:
+                           opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
+                           claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
+                           ) -> herdr.PromptSubmissionNotRequired:
                     if world.arguments:
                         self.assertEqual((kind, pane), (configured, world.pane))
                         self.assertEqual(case.client.closed, [world.started_panes[0]])
@@ -437,7 +439,8 @@ class StopResumeTests(unittest.TestCase):
                         world.identity = new_identity
                         world.record_start(pane, agent_arguments)
                     else:
-                        _ = world.start_agent(name, pane, kind, agent_arguments, opening, timeout_ms)
+                        _ = world.start_agent(name, pane, kind, agent_arguments, opening, timeout_ms,
+                                              claude_pane=claude_pane)
                     for row in case.client.rows:
                         if row["pane_id"] == pane:
                             row["agent_session"] = {"kind": "id", "value": world.identity}
@@ -656,9 +659,11 @@ class StopResumeTests(unittest.TestCase):
             _ = write_registry(registry, {"compact_windows": {"producer": "300000"}}, update=True)
 
             def launch(name: str, pane: str, kind: str, agent_arguments: list[str],
-                       opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt,
-                       timeout_ms: int) -> herdr.PromptSubmissionNotRequired:
-                outcome = world.start_agent(name, pane, kind, agent_arguments, opening, timeout_ms)
+                       opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
+                       claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
+                       ) -> herdr.PromptSubmissionNotRequired:
+                outcome = world.start_agent(name, pane, kind, agent_arguments, opening, timeout_ms,
+                                            claude_pane=claude_pane)
                 _ = write_registry(registry, {"producers": {"dwight": "codex:gpt-test:high"},
                                              "compact_windows": {"producer": "100000"}}, update=True)
                 return outcome
@@ -2316,7 +2321,9 @@ class StopResumeTests(unittest.TestCase):
     def test_own_empty_pane_executes_the_saved_launch(self) -> None:
         self.entry["ended"] = True
         pane_record.write("agents", self.entry)
-        with (patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2"}),
+        session_root = self.root / "session"
+        session_root.mkdir(exist_ok=True)
+        with (patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2", "SESSION_TEMP_ROOT": str(session_root)}),
               patch.object(os, "chdir") as directory,
               patch.object(os, "execvpe", side_effect=SystemExit(0)) as execute):
             with self.assertRaises(SystemExit):
@@ -2324,9 +2331,13 @@ class StopResumeTests(unittest.TestCase):
         directory.assert_called_once_with(str(self.root))
         arguments = cast(list[str], execute.call_args.args[1])
         self.assertEqual(arguments[0], str(self.root / "bin" / "claude"))
+        self.assertEqual(arguments[arguments.index("--resume") + 1], self.entry["session_id"])
+        self.assertNotIn("--session-id", arguments)
         self.assertIn("resumed by name", arguments[-1])
         environment = cast(dict[str, str], execute.call_args.args[2])
         self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(cast(staff.SessionHome, pane_launch.config_home(self.entry)).path))
+        self.assertEqual(Path(environment["TMPDIR"]).parent, session_root)
+        self.assertEqual(Path(environment["TMPDIR"]).name, environment["CLAUDE_SESSION_FOLDER"])
         self.assertTrue(pane_record.read("agents")["w1:p2"].get("ended", False))
         self.start.assert_not_called()
         observed = pane_record.launch("w1:p2", self.entry["session_id"], str(self.root),
