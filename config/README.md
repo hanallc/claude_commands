@@ -725,7 +725,10 @@ The scan runs in series if the setting is unusable.
 `slow_test_s` sets the minimum gate test time retained in the build log.
 `nextest_slow_test_s` sets the recording threshold for nextest rows.
 Failed tests, errors, and unexpected successes remain in the log at every duration.
-`top_runs` sets the number of recent gate runs used to rank each module by its median CPU time.
+`slowest.claude_commands.runs` limits the runs used to rank each gate module.
+`slowest.claude_commands.showrunner` names the staff showrunner whose checkout supplies the gate history.
+`slowest.claude_commands.aws_checkout` selects the checkout for `top --host aws`.
+`slowest.nextest.max_age_days` limits the age of runs in the rankings.
 `module_cost.max_output_replay_bytes` limits the bytes replayed from each module cost output stream.
 Callers read these settings through `scripts/lib/conf.py` at each use.
 `CONF_DIR` selects a fixture folder for tests.
