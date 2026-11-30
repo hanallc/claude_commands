@@ -463,31 +463,52 @@ def _report_at(path: Path) -> AccountCleanupReport:
         return AccountCleanupReport(())
 
 
+def _merge_account_notices(notices: tuple[CleanupNotice, ...]) -> tuple[CleanupNotice, ...]:
+    merged: dict[str, CleanupNotice] = {}
+    for notice in notices:
+        if first := merged.get(notice.key):
+            lines = dict.fromkeys((*first.text.splitlines(), *notice.text.splitlines()))
+            notice = CleanupNotice(first.recipient, "\n".join(lines), first.key)
+        merged[notice.key] = notice
+    return tuple(merged.values())
+
+
 def _queue_account_notices(path: Path, notices: tuple[CleanupNotice, ...]) -> None:
-    if not notices:
-        return
     with file_lock.exclusive(path.with_suffix(".lock")):
         try:
-            pending = {notice.key: notice for notice in _report_at(path).notices}
+            pending = _report_at(path).notices
         except ValueError:
             invalid = path.with_suffix(f".invalid-{time.time_ns()}")
             _ = path.rename(invalid)
             print(f"worker-capacity: saved the malformed report in {invalid}", file=sys.stderr, flush=True)
-            pending = {}
-        for notice in notices:
-            _ = pending.setdefault(notice.key, notice)
-        AccountCleanupReport(tuple(pending.values())).save(path)
+            pending = ()
+        AccountCleanupReport(_merge_account_notices((*pending, *notices))).save(path)
 
 
-def _retry_account_report(path: Path) -> int:
+def _record_account_notices(path: Path, notices: tuple[CleanupNotice, ...] = ()) -> None:
     from scripts.whoami import quota_alert
 
     with quota_alert.state_file(stop_on_mode_entry=False) as state:
         reports = state.get("weekly_zero_stop_reports", {})
-        if pending := reports.get(path.stem):
-            _queue_account_notices(path, tuple(CleanupNotice(notice["recipient"], notice["text"], key)
-                                               for key, notice in pending.items()))
-            del reports[path.stem]
+        saved = tuple(CleanupNotice(notice["recipient"], notice["text"], key)
+                      for key, notice in reports.get(path.stem, {}).items())
+        pending = _merge_account_notices((*saved, *notices))
+        if not pending:
+            return
+        try:
+            _queue_account_notices(path, pending)
+        except OSError as error:
+            if not notices:
+                raise
+            print(f"worker-capacity: cannot save the report: {error}", file=sys.stderr, flush=True)
+            state.setdefault("weekly_zero_stop_reports", {})[path.stem] = {
+                notice.key: {"recipient": notice.recipient, "text": notice.text} for notice in pending}
+        else:
+            _ = reports.pop(path.stem, None)
+
+
+def _retry_account_report(path: Path) -> int:
+    _record_account_notices(path)
     if not path.is_file():
         return 0
     with file_lock.exclusive(path.with_suffix(".delivery.lock"), wait=False) as delivery:
@@ -501,7 +522,7 @@ def _retry_account_report(path: Path) -> int:
             print(notice.text, flush=True)
             if _send_account_notice(notice):
                 with file_lock.exclusive(path.with_suffix(".lock")):
-                    remaining = tuple(item for item in _report_at(path).notices if item.key != notice.key)
+                    remaining = tuple(item for item in _report_at(path).notices if item != notice)
                     if remaining:
                         AccountCleanupReport(remaining).save(path)
                     else:
@@ -524,14 +545,8 @@ def _run_account_cleanup(home: Path, token: str) -> int:
             request = f"worker-capacity:{digest}"
             scope = ExhaustedAccountCleanup(home, {target["worker"]: target for target in workers})
             result, report = _account_report(scope, request)
-            try:
-                _queue_account_notices(path, report.notices)
-            except OSError as error:
-                print(f"worker-capacity: cannot save the report: {error}", file=sys.stderr, flush=True)
-                with quota_alert.state_file(stop_on_mode_entry=False) as state:
-                    pending = state.setdefault("weekly_zero_stop_reports", {}).setdefault(digest, {})
-                    for notice in report.notices:
-                        _ = pending.setdefault(notice.key, {"recipient": notice.recipient, "text": notice.text})
+            if report.notices:
+                _record_account_notices(path, report.notices)
             return result
 
         result = quota_alert.run_weekly_zero_cleanup(home, token, cleanup)

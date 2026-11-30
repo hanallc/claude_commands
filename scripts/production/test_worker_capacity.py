@@ -503,6 +503,7 @@ class WorkerCapacityTests(StaffTestCase):
     def test_report_delivery_failure_does_not_keep_account_cleanup_open(self) -> None:
         opened = self.open_worker()
         closed = worker_panes.ClosedWorker(self.codex)
+        stopped = worker_panes.StoppedWorker(self.codex, "p1", "t1")
         for check, responses in (
             ("no-worker mode", ()),
             ("failed", ((3, "FAILED: no such session"), (0, "SENT: delivered"))),
@@ -511,6 +512,7 @@ class WorkerCapacityTests(StaffTestCase):
             ("malformed", ((0, "SENT: delivered"),)),
             ("live detached run", ((3, "FAILED: no such session"), (0, "SENT: delivered"))),
             ("report write fails", ((0, "SENT: delivered"),)),
+            ("pane closes on retry", ((0, "SENT: delivered"), (0, "SENT: delivered"))),
         ):
             with self.subTest(check=check):
                 if check == "no-worker mode":
@@ -526,7 +528,8 @@ class WorkerCapacityTests(StaffTestCase):
                 target = codex_hard_stop.WorkerCleanupTarget(worker=self.codex.id, session=self.codex.current_session,
                     run=str(self.run_dir), open_pass="stopped-pass", director=self.parent.id, worker_name=self.codex.name)
                 write_fails = check == "report write fails"
-                has_detached_run = write_fails or check == "live detached run"
+                pane_retry = check == "pane closes on retry"
+                has_detached_run = write_fails or pane_retry or check == "live detached run"
                 killed = has_detached_run or check == "malformed"
                 if killed:
                     target["killed"] = True
@@ -538,10 +541,10 @@ class WorkerCapacityTests(StaffTestCase):
                     report_path.parent.mkdir(exist_ok=True)
                     _ = report_path.write_text("{broken report")
 
-                def observe(*_args: object) -> worker_panes.ClosedWorker:
+                def observe(*_args: object) -> worker_panes.ClosedWorker | worker_panes.StoppedWorker:
                     if check == "malformed":
                         self.assertEqual(report_path.read_text(), "{broken report")
-                    return closed
+                    return stopped if pane_retry else closed
 
                 def send_command(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
                     code, output = next(pending)
@@ -562,11 +565,22 @@ class WorkerCapacityTests(StaffTestCase):
                     with quota_alert.state_file() as state:
                         state["weekly_zero_stop_cleanups"] = {token: quota_alert.WeeklyZeroStopCleanup(
                             home=str(home), workers=[target], awaiting_exit=[], leader_signalled=True)}
+                    if pane_retry:
+                        self.close.reset_mock()
+                        self.close.side_effect = (worker_panes.Kept("a detached run is live"), worker_panes.Closed())
                     with (mock.patch.object(worker_capacity.AccountCleanupReport, "save", side_effect=OSError("fixture write failed"))
-                          if write_fails else nullcontext()):
-                        self.assertEqual(worker_capacity.main(["stop"]), 0)
-                    if write_fails:
+                          if write_fails or pane_retry else nullcontext()):
+                        self.assertEqual(worker_capacity.main(["stop"]), int(pane_retry))
+                    if write_fails or pane_retry:
                         send.assert_not_called()
+                    if pane_retry:
+                        with quota_alert.state_file() as state:
+                            request = state.get("weekly_zero_stop_cleanups", {})[token]
+                            self.assertIsNone(request.get("completed"))
+                        self.active.return_value = progress_history.NoActiveDispatch()
+                        self.live_runs.return_value = []
+                        self.assertEqual(worker_capacity.main(["stop"]), 0)
+                        self.assertEqual(self.close.call_count, 2)
                     with quota_alert.state_file() as state:
                         requests = state.get("weekly_zero_stop_cleanups", {})
                         self.assertTrue(requests[token].get("completed"))
@@ -574,11 +588,11 @@ class WorkerCapacityTests(StaffTestCase):
                     with mock.patch.object(quota_alert, "_start_detached", side_effect=start_report) as start:
                         quota_alert._retry_weekly_zero_reports()  # pyright: ignore[reportPrivateUsage]
                         quota_alert._retry_weekly_zero_reports()  # pyright: ignore[reportPrivateUsage]
-                    self.assertEqual(start.call_count, int(write_fails or len(responses) == 2))
+                    self.assertEqual(start.call_count, int(write_fails or (len(responses) == 2 and not pane_retry)))
                     if check == "malformed":
                         saved, = report_path.parent.glob(f"{digest}.invalid-*")
                         self.assertEqual(saved.read_text(), "{broken report")
-                    argv = cast(list[str], send.call_args.args[0])
+                    argv = cast(list[str], send.call_args_list[0].args[0])
                     self.assertEqual(argv[argv.index("--to") + 1], str(self.parent.id))
                     self.assertEqual(argv[argv.index("--from") + 1], worker_capacity.SENDER)
                     lines = [HEADING]
@@ -588,12 +602,19 @@ class WorkerCapacityTests(StaffTestCase):
                     if has_detached_run:
                         result = self.run_dir / detached_runs.DETACHED_RUNS_DIR / "run-7.json"
                         lines.append(f"Detached run of implementer continues: run-7: result {result}; log /logs/run-7.log.")
+                    if pane_retry:
+                        lines.append("Pane stays open: implementer: a detached run is live; it closes when its detached run ends.")
                     if killed:
                         lines.extend([f"Killed Codex session: {self.codex.current_session}.", "Canceled pass ID stopped-pass."])
                     self.assertEqual(argv[argv.index("--text") + 1], "\n".join(lines))
-                    self.assertEqual(send.call_args_list, [send.call_args_list[0]] * len(responses))
+                    if pane_retry:
+                        self.assertEqual(send.call_count, 2)
+                        fault_argv = cast(list[str], send.call_args_list[1].args[0])
+                        self.assertEqual(fault_argv[fault_argv.index("--to") + 1], FAULTS_TO)
+                    else:
+                        self.assertEqual(send.call_args_list, [send.call_args_list[0]] * len(responses))
                     self.assertIn("--once-per-key", argv)
-                    observed.assert_called_once()
+                    self.assertEqual(observed.call_count, 2 if pane_retry else 1)
                     self.cancel.assert_called_once_with(self.run_dir, self.codex.id)
 
     def test_main_accepts_only_stop(self) -> None:
