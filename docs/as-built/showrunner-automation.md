@@ -564,7 +564,7 @@ It calls the feature log only for projects that close work by change review (Han
 ### Smoke launch
 
 `smoke_launch.sh` resolves its checkout to an absolute path before any folder change.
-`checkout_cargo` runs `cargo build` and `cargo metadata` through `direnv exec` from that checkout.
+The script uses `nix_env.py exec` from the checkout for both Cargo calls and the Hana launch.
 The checkout's `.cargo/config.toml` applies even when another folder calls the script.
 The caller's working directory stays unchanged.
 
@@ -903,17 +903,10 @@ An open Review exchange requires the shared answer command and its current quest
 `records` skips invalid records, reports each path and cause on stderr, and watches those paths for cache refresh.
 Invalid UTF-8 receives the same refusal as invalid record fields.
 
-The status line counts only answer-ready investigations after questions.
-A unit or producer counts only its own investigations.
-A showrunner counts its own investigations and its units' investigations through the existing production unit scope.
-A showrunner without a production document counts its own investigations and watches its investigation folder.
-Child showrunners retain their own counts.
-Read investigations do not count.
 The console's Review page shows investigations with Owner and Show filters.
-The user selects Mark read on an answer-ready card to remove it from the default view and the status line count.
+The terminal footer shows no investigations count.
+The user selects Mark read on an answer-ready card to remove it from the default view.
 New answers mark the navigation entry until the user visits the page.
-The count cache watches each folder and record that it reads.
-A missing folder uses its nearest existing parent until the folder appears.
 
 ### Updates, time, log and questions: `update_registration.py`
 
@@ -1081,11 +1074,13 @@ Pane labels do not identify a consultation.
   Showrunner sessions retain the full production counts.
   `counts_row.py --unit <staff id>` writes `<showrunner state>/counts/<unit staff id>`.
   Each cache retains the counts line, deadline, and watched paths.
+  Successful reads add the `review-cache=1` format tag.
+  The status line refreshes a nonempty counts line without the current format tag.
   A refresh reads each proposal issue file once; the watched paths and the proposals count use that one read.
   A unit cache ends with `source=unit:<staff id>`.
   A source marker mismatch forces a refresh, even when the cache is newer than staff.
   The status line refreshes only that unit's cache when a watched path changes or the deadline passes.
-  Failed reads use the existing retry deadline.
+  Failed reads save a blank counts line and use the existing retry deadline.
 
 - **Configured zones.** The status line reads `USER_ZONE`, else `zone=` from `USER_ZONE_CONF` or `config/user_zone.conf`.
   `send_later.py --at` reads the user's zone and sends UTC to systemd.
