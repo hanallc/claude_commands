@@ -648,9 +648,13 @@ def proves(origins: Origins, expected: Origin) -> bool:
 def dotted(node: ast.AST) -> str:
     if isinstance(node, ast.Name):
         return node.id
-    if isinstance(node, ast.Attribute):
-        return f"{dotted(node.value)}.{node.attr}".lstrip(".")
-    return ""
+    names: list[str] = []
+    while isinstance(node, ast.Attribute):
+        names.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        names.append(node.id)
+    return ".".join(reversed(names))
 
 
 def string(node: ast.AST) -> str:
@@ -741,6 +745,10 @@ def functions(body: Iterable[ast.stmt]) -> dict[str, Function]:
     return {node.name: node for node in body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
 
+# These nodes hold no call: a name, a constant, a load or store context, or an operator.
+NO_CALLS = (ast.Name, ast.Constant, ast.expr_context, ast.operator, ast.boolop, ast.cmpop, ast.unaryop)
+
+
 @final
 class TestSource:
     def __init__(self, path: str, source: str) -> None:
@@ -756,16 +764,20 @@ class TestSource:
         self.calls: dict[ast.AST, tuple[ast.Call, ...]] = {}
 
     def target(self, node: ast.AST) -> str:
-        first, _, rest = dotted(node).partition(".")
+        return self.qualified(dotted(node))
+
+    def qualified(self, name: str) -> str:
+        first, _, rest = name.partition(".")
         qualified = self.imports.get(first, first)
         return f"{qualified}.{rest}" if rest else qualified
 
     def calls_in(self, node: ast.AST) -> tuple[ast.Call, ...]:
-        if node in self.calls:
-            return self.calls[node]
+        if (known := self.calls.get(node)) is not None:
+            return known
         if isinstance(node, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             return ()
-        calls = tuple(call for child in ast.iter_child_nodes(node) for call in self.calls_in(child))
+        calls = tuple([call for child in ast.iter_child_nodes(node) if not isinstance(child, NO_CALLS)
+                       for call in self.calls_in(child)])
         if isinstance(node, ast.Call):
             target = self.target(node.func)
             last = target.rpartition(".")[2]
@@ -913,7 +925,7 @@ class TestCaseScan:
         if node in frame.values:
             return frame.values[node]
         if key := dotted(node):
-            if self.source.target(node) in SPAWNS:
+            if self.source.qualified(key) in SPAWNS:
                 return frozenset({Origin.CHILD_FACTORY})
             if key in frame.paths:
                 return frame.paths[key]
@@ -927,7 +939,7 @@ class TestCaseScan:
                 frame.paths[key] = returned
                 return returned
             if key.rpartition(".")[2] == "CGROUP_ROOT":
-                api = short_api(self.source.target(node))
+                api = short_api(self.source.qualified(key))
                 return frame.isolation.patched.get(api, frozenset({Origin.CGROUP}))
             if isinstance(node, ast.Attribute):
                 owner = self.value(node.value, frame)
