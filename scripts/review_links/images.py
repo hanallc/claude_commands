@@ -27,7 +27,7 @@ from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.user_zone import shown_time
 from scripts.production.delivery_state import QuestionSendState
 from scripts.production import staff, the_list
-from scripts.review_links import staff_names
+from scripts.review_links import pasted_image, staff_names
 from scripts.review_links import question_record
 from scripts.review_links import change_browser, change_page, console, image_store, page_frame, page_question, page_version
 from scripts.review_links import review_link, send_hold
@@ -282,7 +282,8 @@ def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *
             + f'<input type="hidden" name="token" value="{token}">'
             + f'<input type="hidden" name="feedback_round" value="{round_id}">'
             + f'<label for="feedback-{identity}">Feedback</label>'
-            + f'<textarea id="feedback-{identity}" name="feedback" rows="{feedback_rows}" autocomplete="off"></textarea>'
+            + f'<textarea id="feedback-{identity}" name="feedback" rows="{feedback_rows}" autocomplete="off" '
+            + f'{pasted_image.ATTRIBUTE}></textarea>'
             + page_frame.review_action_groups(closing_buttons, returning_buttons)
             + routes + '<span role="status" data-image-status hidden></span></form>')
 

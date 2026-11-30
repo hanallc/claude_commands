@@ -3648,6 +3648,18 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   It gives 200 and marks the record used for the first check by the target, and 403 for each refusal.
 - Each request writes the standard access line to stderr.
 
+### Pasted images in words boxes
+
+List 707. nate can paste an image into a words box. The image goes with the words to the assignee.
+- The boxes: the Studio item words box and its schedule words box, the Review item words box, the Images Feedback box and the Builds Kill box. A box has the `data-paste-image` attribute.
+- Title, filter and search fields take no image. The New item window keeps its own image upload.
+- `pasted_image.py` holds the one shared script. `serve.owned_document` adds it to each owned console page.
+- A paste posts the image to `/console/pasted-image`. The server requires the same origin, checks the type and size against the New item limits, and checks the data with ImageMagick.
+- The server saves the image once as `<first 20 digest characters>.<type>` in `pasted/` under the Review attachment root.
+- The box gets one `Image: <path>` line at the cursor, and a preview row shows under the box. Each send path carries the line with the words, so the assignee reads the path.
+- A GET of `/console/pasted-image?name=<file>` serves the image for the preview.
+- An image whose line nate deletes before the send stays in `pasted/`.
+
 ### Undo after Send
 
 The following actions wait so the user can undo them.
