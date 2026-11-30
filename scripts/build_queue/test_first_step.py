@@ -6,6 +6,7 @@ from dataclasses import replace
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 from typing import cast
 import unittest
 from unittest import mock
@@ -135,6 +136,26 @@ class FirstStepTests(unittest.TestCase):
                 self.assertEqual(copies.main(["run", "--repo", str(source), "--commit", "HEAD", "--", "python3", str(script),
                                               "--tests-only"]), 0)
                 program.assert_called_once()
+
+    def test_gate_refuses_when_proc_is_missing(self) -> None:
+        with (tempfile.TemporaryDirectory() as temporary,
+              mock.patch.dict(os.environ, clear=True),
+              mock.patch.object(records, "process_start_time", return_value=None) as process_start):
+            source = Path(temporary)
+            proc = source / "proc"
+            with mock.patch.object(first_step, "PROC_ROOT", proc):
+                with (self.assertRaisesRegex(first_step.FirstStepRefused,
+                                             r"^gate\.py runs only on Linux; this host has no /proc$"),
+                      first_step.admitted_run(GATE_COMMAND, source, place_unnamed_gate=False)):
+                    self.fail("The gate received admission without /proc")
+                process_start.assert_not_called()
+
+                proc.mkdir()
+                with (self.assertRaisesRegex(first_step.FirstStepRefused,
+                                             r"^the command has no live process identity$"),
+                      first_step.admitted_run(GATE_COMMAND, source, place_unnamed_gate=False)):
+                    self.fail("The gate received admission without a live process identity")
+                process_start.assert_called_once_with(os.getpid())
 
     def test_gate_modes_submit_one_default_request(self) -> None:
         self.check_gate_mode_candidates(register_aws=True)
