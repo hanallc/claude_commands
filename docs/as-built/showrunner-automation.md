@@ -847,8 +847,8 @@ The `.list-handoffs.json` index in the showrunner state folder names each List r
 Each List save updates the index under `.list-handoffs.lock` and writes it only when its content changes.
 Review handoffs read the index and load only the rows that hold a wanted key, so the status line does not watch every List row.
 The `.list-handoffs.stamps` file holds the stamp of each List folder at the last index update.
-A changed stamp means a write the index did not record (old code, a crash).
-A reader of a missing or old index scans all List rows and writes nothing; the next List save rebuilds the index.
+A changed stamp means a write the index did not record (old code, a crash), and the next read rebuilds the index from all List rows.
+A reader does not create a missing index: it scans all List rows, and the next List save writes the index.
 The sequence is per machine, and the List's machine is the one source.
 If the counter is missing, the allocator reads the record names and the migration log in all existing List folders.
 This scan includes invalid and Closed records and the migration entries for removed records.
