@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from scripts.production.staff import StaffId
 
 SOURCE = "accounts fault watch"
-_TITLE_CHARS = 90
 
 
 class _EntryDocument(TypedDict):
@@ -180,8 +179,7 @@ def evidence(entry: Entry, zone: tzinfo) -> str:
 
 
 def title(fault: Fault) -> str:
-    words = f"Bug: Accounts fault: {fault.note}"
-    return words if len(words) <= _TITLE_CHARS else words[:_TITLE_CHARS - 1].rstrip() + "…"
+    return f"Bug: Accounts fault: {fault.note}"
 
 
 def watch(found: Iterable[Fault], now: datetime, zone: tzinfo, bugs: FaultList, *,
