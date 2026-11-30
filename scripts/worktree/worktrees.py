@@ -450,11 +450,13 @@ def ensure_output_folder(output: Path) -> None:
     raise FileNotFoundError(f"{output}: the build folder parent changed")
 
 
-def worktree_output(path: Path) -> RecordedWorktreeOutput | UnassignedOutput:
+def worktree_output(path: Path, *, require_record: bool = False) -> RecordedWorktreeOutput | UnassignedOutput:
     """Read the output assignment for this exact checkout."""
     try:
         record = read_record(record_file(path))
     except FileNotFoundError:
+        if require_record:
+            raise
         return UnassignedOutput()
     if Path(record.path) != path:
         raise ValueError(f"{path}: worktree record names a different path")
@@ -1208,7 +1210,7 @@ class UnitFolderRename:
                         or (name == entry.name and not entry.is_dir())):
                     raise ValueError(f"{entry}: cannot verify the output for the unit rename")
                 names.add(name)
-        old_leases: list[build_folders.HeldFolderRemovalLease] = []
+        old_leases: list[tuple[build_folders.HeldFolderRemovalLease, dict[str, build_folders.SidecarIdentity]]] = []
         with ExitStack() as locks:
             for folder in (old, new):
                 for name in sorted(names):
@@ -1218,11 +1220,11 @@ class UnitFolderRename:
                     if not isinstance(lease, build_folders.HeldFolderRemovalLease):
                         raise ValueError(f"{path}: the build folder lock is held. Rerun when idle")
                     if folder == old:
-                        old_leases.append(lease)
+                        old_leases.append((lease, lease.idle_sidecars()))
             yield
-            for lease in old_leases:
+            for lease, sidecars in old_leases:
                 if not os.path.lexists(lease.folder):
-                    lease.unlink_sidecars(lease.sidecar_identities())
+                    lease.release_moved_sidecars(sidecars)
             if old.is_dir():
                 report_retained_folder(old, "the unit name changed")
 
@@ -1231,12 +1233,30 @@ class UnitFolderRename:
         """Move the remaining source folders and repair the new output paths."""
         if self.source.is_symlink() or self.destination.is_symlink():
             raise ValueError(f"{self.source}: expected real unit folders")
-        with move_lock():
+        with move_lock(), ExitStack() as locks:
+            sources = tuple(sorted(self.source.iterdir())) if self.source.is_dir() else ()
+            checkouts = {item.name for item in sources if not item.is_symlink() and (item / ".git").is_file()}
+            if self.destination.is_dir():
+                for item in self.destination.iterdir():
+                    old = self.source / item.name
+                    journal = _existing_move(old)
+                    if (journal is not None and journal.move.new == item and not os.path.lexists(old)
+                            and journal.destination.matches(item)):
+                        checkouts.add(item.name)
+            leases: dict[str, tuple[build_folders.HeldFolderRemovalLease, dict[str, build_folders.SidecarIdentity]]] = {}
+            for name in sorted(checkouts):
+                old = self.source / name
+                lease = locks.enter_context(build_folders.hold_move_name(old, Path(old.anchor)))
+                if isinstance(lease, build_folders.HeldFolderRemovalLease):
+                    leases[name] = lease, lease.idle_sidecars()
+            sidecar_names = {name + suffix for name in checkouts for suffix in (".lease.json", ".lock")}
             self._move_build_folder()
             legacy_links: list[MoveJournal] = []
             if self.source.is_dir():
                 self.destination.mkdir(parents=True, exist_ok=True)
-                for item in sorted(self.source.iterdir()):
+                for item in sources:
+                    if item.name in sidecar_names:
+                        continue
                     prior = _existing_move(item) if item.is_symlink() else None
                     if prior is not None and prior.move.old == item and item.readlink() == prior.move.new:
                         legacy_links.append(prior)
@@ -1254,6 +1274,9 @@ class UnitFolderRename:
             if self.destination.is_dir():
                 for item in sorted(self.destination.iterdir()):
                     if not item.is_symlink() and (item / ".git").is_file():
+                        if item.name in leases:
+                            lease, sidecars = leases[item.name]
+                            lease.release_moved_sidecars(sidecars)
                         self._publish_checkout(self.source / item.name, item)
             for journal in legacy_links:
                 old, target = journal.move.old, journal.move.new
@@ -1538,11 +1561,15 @@ def _open_move(move: WorktreeMove, *, clone_members: tuple[Path, ...] = (), requ
     return journal
 
 
-type RenameGuard = Callable[[Path, MoveJournal], AbstractContextManager[Callable[[], None]]]
+type MoveNameLease = build_folders.HeldFolderRemovalLease | build_folders.UnreservedRemovalFolder
+type RenameGuard = Callable[[Path, MoveJournal, MoveNameLease], AbstractContextManager[Callable[[], None]]]
+type RelocatedNames = Callable[[MoveJournal], None]
+
+UNRESERVED_MOVE_NAME = build_folders.UnreservedRemovalFolder()
 
 
 @contextmanager
-def _unguarded_rename(_path: Path, _journal: MoveJournal) -> Generator[Callable[[], None]]:
+def _unguarded_rename() -> Generator[Callable[[], None]]:
     yield lambda: None
 
 
@@ -1625,7 +1652,7 @@ def _rename_copy_directory(source: Path, destination: Path) -> None:
             raise FileExistsError(f"{destination}: worktree destination already exists") from None
 
 
-def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard) -> MoveJournal:
+def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard, source_lease: MoveNameLease) -> MoveJournal:
     old, new = journal.move.old, journal.move.new
     stage = journal.staging
     published = os.path.lexists(new)
@@ -1643,7 +1670,7 @@ def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard) -> Move
             # An older journal can publish the copy before renaming the source.
             if os.path.lexists(stage):
                 raise ValueError(f"{new}: cannot verify the prior move destination")
-            with protect(new, journal) as final_check:
+            with protect(new, journal, source_lease) as final_check:
                 final_check()
                 if not journal.destination.matches(new):
                     raise ValueError(f"{new}: cannot verify the prior move destination")
@@ -1658,7 +1685,7 @@ def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard) -> Move
             journal = replace(journal, destination=journal.source, copy_tag=uuid4().hex)
             write_move(journal)
             stage = journal.staging
-        with protect(old, journal) as final_check:
+        with protect(old, journal, source_lease) as final_check:
             final_check()
             original = _source_signature(old)
             _copy_worktree_source(old, stage)
@@ -1704,7 +1731,8 @@ def _check_former_worktree_path(old: Path, new: Path) -> None:
         raise FileExistsError(f"{old}: the former worktree path is occupied")
 
 
-def _publish_move_source(journal: MoveJournal, protect: RenameGuard) -> tuple[MoveJournal, WorktreeRecord]:
+def _publish_move_source(journal: MoveJournal, protect: RenameGuard, source_lease: MoveNameLease,
+                         cleanup_names: RelocatedNames) -> tuple[MoveJournal, WorktreeRecord]:
     old, new = journal.move.old, journal.move.new
     new.parent.mkdir(parents=True, exist_ok=True)
     destination_exists = os.path.lexists(new)
@@ -1716,10 +1744,10 @@ def _publish_move_source(journal: MoveJournal, protect: RenameGuard) -> tuple[Mo
             write_move(journal)
     with ExitStack() as relocation:
         if journal.copy_tag:
-            journal = _copy_across_filesystems(journal, protect)
+            journal = _copy_across_filesystems(journal, protect, source_lease)
         elif not destination_exists:
             if journal.git_entry == Path(".git"):
-                final_check = relocation.enter_context(protect(old, journal))
+                final_check = relocation.enter_context(protect(old, journal, source_lease))
                 final_check()
                 _check_planned_clone_members(journal)
                 _ = old.rename(new)
@@ -1731,7 +1759,7 @@ def _publish_move_source(journal: MoveJournal, protect: RenameGuard) -> tuple[Mo
                 if any(tree.path == new for tree in linked_trees(main)):
                     raise FileExistsError(f"{new}: Git already registers the move destination")
                 options = _git_move_options(entry)
-                final_check = relocation.enter_context(protect(old, journal))
+                final_check = relocation.enter_context(protect(old, journal, source_lease))
                 final_check()
                 _ = git(main, "worktree", "move", *options, str(old), str(new))
         if not journal.destination.matches(new):
@@ -1749,6 +1777,7 @@ def _publish_move_source(journal: MoveJournal, protect: RenameGuard) -> tuple[Mo
             if git_files.at(member).common_dir != checkout.common_dir:
                 raise ValueError(f"{member}: Git still points to the old clone store")
         _check_former_worktree_path(old, new)
+        cleanup_names(journal)
     worktree_links.link_transcripts(old, new)
     _ = _update_worktree_staff(old, new)
     record = _relocate_worktree_records(journal)
@@ -1805,15 +1834,18 @@ def _relocate_worktree_records(journal: MoveJournal) -> WorktreeRecord:
     return record
 
 
-def _finish_worktree_move(journal: MoveJournal, *, protect: RenameGuard) -> MoveJournal:
+def _finish_worktree_move(journal: MoveJournal, *, protect: RenameGuard,
+                          source_lease: MoveNameLease = UNRESERVED_MOVE_NAME,
+                          cleanup_names: RelocatedNames = lambda _: None) -> MoveJournal:
     move = journal.move
     if journal.stage is not MoveStage.PLANNED:
         _check_former_worktree_path(move.old, move.new)
     if journal.stage is MoveStage.FINISHED:
         return journal
     if journal.stage is MoveStage.PLANNED:
-        journal, record = _publish_move_source(journal, protect)
+        journal, record = _publish_move_source(journal, protect, source_lease, cleanup_names)
     elif journal.destination.matches(move.new):
+        cleanup_names(journal)
         # An older journal can record the relocation before it moves the checkout record.
         record = _relocate_worktree_records(journal)
     else:
@@ -1859,6 +1891,84 @@ class MoveRepository(Enum):
     FROM_ORIGIN = "read the checkout's repository word"
 
 
+def _former_move_output(move: WorktreeMove) -> Path | UnassignedOutput:
+    record = checkout_record(move.old)
+    if record is not None and isinstance(record.layout, RecordedWorktreeOutput):
+        layout = record.layout
+        output = build_folders.output_path(move.repo, layout.unit, layout.short_name)
+        if layout.output != output:
+            raise ValueError(f"{layout.output}: invalid former worktree output in the record")
+        return output
+    names = _worktree_path_names(move.old, copy_record.worktree_root())
+    if isinstance(names, WorktreePathNames) and names.repo == move.repo:
+        try:
+            return build_folders.output_path(names.repo, names.unit, names.short_name)
+        except build_folders.InvalidFolderForm:
+            pass
+    return UnassignedOutput()
+
+
+def _move_old_output(lease: build_folders.HeldFolderRemovalLease,
+                     expected: dict[str, build_folders.SidecarIdentity], journal: MoveJournal, output: Path) -> None:
+    from scripts.lib.session_move import rename_exclusive
+
+    old = lease.folder
+    if expected != lease.idle_sidecars():
+        raise ValueError(f"{old}: the build folder lock is held. Rerun when idle")
+    try:
+        os.rmdir(old.name, dir_fd=lease.directory)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        if error.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.EBUSY, errno.ENOTDIR):
+            raise
+        target = journal.move.new / "target"
+        if (error.errno in (errno.ENOTEMPTY, errno.EEXIST)
+                and _target_matches(target, old) and not _tracked_target_paths(journal.move.new)
+                and not (journal.move.repo == "claude" and _legacy_claude_present())
+                and not os.path.lexists(output) and build_folders.may_remove_folder_tree(old)):
+            with build_folders.folder_removal_lease(output, root=build_folders.build_root(), create=True,
+                                                    wait=False, transient_lock=True) as destination:
+                if not isinstance(destination, build_folders.HeldFolderRemovalLease):
+                    raise ValueError(f"{output}: the build folder lock is held. Rerun when idle")
+                _ = destination.idle_sidecars()
+                try:
+                    rename_exclusive(lease.directory, old.name, destination.directory, output.name)
+                except OSError as rename_error:
+                    if rename_error.errno not in (errno.EXDEV, errno.EEXIST, errno.ENOTEMPTY, errno.EBUSY):
+                        raise
+                else:
+                    lease.release_moved_sidecars(expected)
+                    return
+        report_retained_folder(old, "the move could not take the old build folder")
+        return
+    lease.release_moved_sidecars(expected)
+
+
+def _finish_managed_move(journal: MoveJournal, *, protect: RenameGuard) -> MoveJournal:
+    if journal.stage is MoveStage.FINISHED:
+        return _finish_worktree_move(journal, protect=protect)
+    move = journal.move
+    with ExitStack() as names:
+        source = names.enter_context(build_folders.hold_move_name(move.old, Path(move.old.anchor)))
+        source_sidecars = source.idle_sidecars() if isinstance(source, build_folders.HeldFolderRemovalLease) else {}
+        old_output = _former_move_output(move)
+        output = build_folders.output_path(move.repo, move.unit, move.short_name)
+        root = build_folders.build_root()
+        former = (names.enter_context(build_folders.hold_move_name(old_output, root))
+                  if isinstance(old_output, Path) and old_output != output and old_output != move.old
+                  else UNRESERVED_MOVE_NAME)
+        old_sidecars = former.idle_sidecars() if isinstance(former, build_folders.HeldFolderRemovalLease) else {}
+
+        def cleanup(relocated: MoveJournal) -> None:
+            if isinstance(source, build_folders.HeldFolderRemovalLease) and not os.path.lexists(move.old):
+                source.release_moved_sidecars(source_sidecars)
+            if isinstance(former, build_folders.HeldFolderRemovalLease):
+                _move_old_output(former, old_sidecars, relocated, output)
+
+        return _finish_worktree_move(journal, protect=protect, source_lease=source, cleanup_names=cleanup)
+
+
 def move_worktree(old: Path, repo: str | MoveRepository, unit: str, short_name: str) -> Path:
     """Move a linked checkout and resume any interrupted publication."""
     old = _move_source(old)
@@ -1888,7 +1998,7 @@ def move_worktree(old: Path, repo: str | MoveRepository, unit: str, short_name: 
             if journal.require_branch and journal.stage is MoveStage.PLANNED and journal.source.matches(old):
                 _ = _required_branch(git_files.at(old))
         try:
-            _ = _finish_worktree_move(journal, protect=_direct_move_guard)
+            _ = _finish_managed_move(journal, protect=_direct_move_guard)
         except (MigrationInUse, MigrationPlanChanged) as error:
             raise Refused(1, f"{old}: {error}") from error
     return new
@@ -2002,10 +2112,11 @@ def _staff_unit_owner(snapshot: staff.StaffSnapshot, machine: str, path: Path,
     if record is not None and record.owner:
         owner = snapshot.by_member_reference(record.owner)
         if owner is None:
-            owner = next((row for row in snapshot.rows if row.kind == "unit" and row.name == record.owner), None)
-        elif owner.kind != "unit":
+            owner = next((row for row in snapshot.rows if row.kind in ("unit", "producer")
+                          and row.name == record.owner), None)
+        elif owner.kind not in ("unit", "producer"):
             owner = snapshot.parent_of(owner)
-        if owner is not None and owner.kind == "unit":
+        if owner is not None and owner.kind in ("unit", "producer"):
             return StaffUnitName(owner.name)
     return NoStaffUnitOwner()
 
@@ -2168,9 +2279,36 @@ class MigrationShortNames:
 
 
 @dataclass(frozen=True)
-class ShowrunnerCheckout:
-    path: Path
+class ArchivedShowrunnerCheckout:
+    name: str
+
+
+class ShowrunnerWithoutStaff(Enum):
+    HANA_MERGE_CHECKOUT = "the Hana merge checkout has no local showrunner row"
+
+
+class NoFlatOwner(Enum):
+    NONE = "none"
+
+
+@dataclass(frozen=True)
+class FlatFixCommand:
+    command: str
+
+
+@dataclass(frozen=True)
+class FlatFixUnavailable:
     reason: str
+
+
+@dataclass(frozen=True)
+class ShowrunnerMoveAdvice:
+    owner: staff.StaffRow | NoFlatOwner
+    fix: FlatFixCommand | FlatFixUnavailable
+
+
+class ShowrunnerAlreadyPlaced(Enum):
+    CHECKOUT = "showrunner checkout at its model path"
 
 
 def _production_checkout(lines: list[str]) -> Path:
@@ -2182,23 +2320,22 @@ def _production_checkout(lines: list[str]) -> Path:
     return path.resolve()
 
 
-def _archived_showrunner_checkouts(archive: Path) -> dict[Path, str]:
+def _archived_showrunner_checkouts(archive: Path) -> dict[Path, staff.StaffRow | ArchivedShowrunnerCheckout]:
     from scripts.production import production_doc
 
-    checkouts: dict[Path, str] = {}
+    checkouts: dict[Path, staff.StaffRow | ArchivedShowrunnerCheckout] = {}
     for doc in sorted(archive.rglob("*-production.md")):
         try:
             path = _production_checkout(doc.read_text(encoding="utf-8").splitlines())
         except (OSError, UnicodeError, production_doc.Refusal):
             continue
-        name = doc.name.removesuffix("-production.md")
-        checkouts[path] = f"showrunner checkout awaits question 4; archived production {name} at {doc}"
+        checkouts[path] = ArchivedShowrunnerCheckout(doc.name.removesuffix("-production.md"))
     return checkouts
 
 
 def _migration_names(trees: list[RegisteredTree], repos: dict[Path, RepositoryNames], mains: tuple[Path, ...],
                      snapshot: staff.StaffSnapshot, machine: str
-                     ) -> tuple[MigrationShortNames, dict[Path, str]]:
+                     ) -> tuple[MigrationShortNames, dict[Path, staff.StaffRow | ArchivedShowrunnerCheckout]]:
     from scripts.production import production_doc, staff
 
     machines = conf.read_or_repository("machines")
@@ -2221,8 +2358,6 @@ def _migration_names(trees: list[RegisteredTree], repos: dict[Path, RepositoryNa
         if row.doc.machine != machine:
             continue
         doc = row.doc.path
-        source = f"{row.name} staff row -> {doc}"
-        recorded: ShowrunnerCheckout | None = None
         try:
             lines = doc.read_text(encoding="utf-8").splitlines()
         except (OSError, UnicodeError):
@@ -2235,16 +2370,11 @@ def _migration_names(trees: list[RegisteredTree], repos: dict[Path, RepositoryNa
         try:
             checkout = _production_checkout(lines)
         except production_doc.Refusal:
-            pass
-        else:
-            recorded = ShowrunnerCheckout(checkout, f"{source} (Showrunner checkout)")
-        if recorded is None:
-            parent = next((path for path in doc.resolve().parents if path in by_path), None)
-            if parent is not None:
-                recorded = ShowrunnerCheckout(parent, f"{source} (document in checkout)")
-        if recorded is not None:
-            showrunners[recorded.path] = f"showrunner checkout awaits question 4; {recorded.reason}"
-        if recorded is not None and (tree := by_path.get(recorded.path)) is not None:
+            checkout = next((path for path in doc.resolve().parents if path in by_path), None)
+        if checkout is None:
+            continue
+        showrunners[checkout] = row if isinstance(row.doc, staff.LiveDoc) else ArchivedShowrunnerCheckout(row.name)
+        if (tree := by_path.get(checkout)) is not None:
             if (repo := repos.get(tree.store)) is not None:
                 checkout_words.setdefault(repo.word, set()).add(tree.path.name)
             if tree.branch.startswith("init/"):
@@ -2367,12 +2497,17 @@ class WorktreeMigration:
     moved: tuple[Path, ...] = ()
     # Other moved checkouts that have a folder with an earlier target.
     saved: tuple[Path, ...] = ()
+    showrunners: dict[Path, ShowrunnerMoveAdvice] = field(default_factory=dict[Path, ShowrunnerMoveAdvice])
+    unused: dict[Path, RegisteredTree] = field(default_factory=dict[Path, RegisteredTree])
+    protected_showrunners: frozenset[Path] = frozenset()
 
 
 @dataclass(frozen=True)
 class MigrationJournalView:
     relocated: tuple[MoveJournal, ...]
     kept: dict[Path, str]
+    closed: tuple[WorktreeMove, ...] = ()
+    orphaned_links: frozenset[Path] = frozenset()
 
 
 class MigrationLocationUnverified(ValueError):
@@ -2481,6 +2616,54 @@ def _live_migration_repos(units: list[staff.StaffRow], repos: dict[Path, Reposit
     return confirmed
 
 
+def _branch_worktree_names(tree: RegisteredTree, repo: RepositoryNames,
+                           short_names: MigrationShortNames) -> WorktreePathNames | UnrecognizedUnitName:
+    model = _worktree_path_names(tree.path, copy_record.worktree_root())
+    if (isinstance(model, WorktreePathNames) and model.repo == repo.word
+            and tree.branch == f"{model.unit}-{model.short_name}"):
+        return model
+    short_name = short_names.for_tree(tree, repo, "")
+    suffix = f"-{short_name}"
+    if tree.branch.endswith(suffix) and (unit := tree.branch.removesuffix(suffix)):
+        inferred = WorktreePathNames(repo.word, unit, short_name)
+        try:
+            _ = inferred.checked_path()
+        except build_folders.InvalidFolderForm:
+            pass
+        else:
+            return inferred
+    return UnrecognizedUnitName(tree.branch)
+
+
+def _unused_occupied_worktree(tree: RegisteredTree, occupant: Path) -> bool:
+    if tree.path == tree.store or not tree.branch or occupant.is_symlink():
+        return False
+    try:
+        checkout = git_files.at(tree.path)
+        occupied = git_files.at(occupant)
+        if occupied.toplevel != occupant or occupied.common_dir != checkout.common_dir:
+            return False
+        occupied_head = git_files.head(occupied)
+    except (git_files.GitFilesError, OSError):
+        return False
+    if not isinstance(occupied_head, git_files.OnBranch) or occupied_head.name == tree.branch:
+        return False
+    for ref in ("refs/remotes/origin/main", f"refs/heads/{occupied_head.name}"):
+        if git(tree.path, "merge-base", "--is-ancestor", "HEAD", ref, check=False).returncode == 0:
+            status = git(tree.path, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all",
+                         "--ignore-submodules=none", check=False)
+            return status.returncode == 0 and not status.stdout
+    return False
+
+
+class OccupiedNameAwaitsNate(Enum):
+    NO_NAME = "the new name waits for nate"
+
+
+def _free_short_name(_destination: Path) -> str | OccupiedNameAwaitsNate:
+    return OccupiedNameAwaitsNate.NO_NAME
+
+
 def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.StaffSnapshot,
                             folders: MigrationFolders, journals: MigrationJournalView,
                             locations: MigrationLocations) -> WorktreeMigration:
@@ -2549,17 +2732,29 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
             skipped[path] = _UNVERIFIED_SCRATCH
 
     short_names, showrunners = _migration_names(trees, repos, mains, snapshot, machine)
-    # Keep the known merge checkout if its staff document is unavailable.
-    _ = showrunners.setdefault(Path.home() / "rust/hana_catalyst",
-                               "showrunner checkout awaits question 4 (Hana merge checkout)")
+    hana_merge = Path.home() / "rust/hana_catalyst"
+    protected_showrunners = frozenset(showrunners) | {hana_merge}
+    showrunner_moves: dict[Path, ShowrunnerMoveAdvice] = {}
+    archived_sessions: worktree_links.SessionStarts | None = None
     missing: list[RegisteredTree] = []
     validated: list[RegisteredTree] = []
     for tree in trees:
         path = tree.path
         if not selection.includes(path) and (tree.store not in clones or not selection.includes(tree.store)):
             continue
-        if reason := showrunners.get(path):
-            skipped[path] = reason
+        if (showrunner := showrunners.get(path)) is not None:
+            if isinstance(showrunner, ArchivedShowrunnerCheckout) and archived_sessions is None:
+                archived_sessions = worktree_links.live_session_starts()
+            advice = _showrunner_move_advice(path, repos.get(tree.store), showrunner, archived_sessions)
+            if isinstance(advice, ShowrunnerAlreadyPlaced):
+                skipped[path] = _AT_DESTINATION
+            else:
+                showrunner_moves[path] = advice
+                skipped[path] = (f"Nate's go required; {advice.fix.command}" if isinstance(advice.fix, FlatFixCommand)
+                                 else advice.fix.reason)
+            continue
+        if path == hana_merge:
+            skipped[path] = ShowrunnerWithoutStaff.HANA_MERGE_CHECKOUT.value
             continue
         try:
             physical = locations.current(path)
@@ -2618,7 +2813,7 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
             continue
         except OSError as error:
             skipped[path] = f"cannot verify the finished move destination ({error})"
-    skipped.update(journals.kept)
+    skipped.update((path, reason) for path, reason in journals.kept.items() if path not in protected_showrunners)
     stale = [tree for tree in missing if tree.path not in skipped]
     already_placed: set[Path] = set()
     candidates: list[RegisteredTree] = []
@@ -2633,7 +2828,8 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
             candidates.append(tree)
 
     units = [row for row in snapshot.rows if row.kind == "unit"]
-    staff_names = frozenset(row.name for row in units)
+    producers = {row.name for row in snapshot.rows if row.kind == "producer"}
+    staff_names = frozenset(row.name for row in units) | producers
     relocated_repos = {path: journal.move.repo for journal in journals.relocated
                        if journal.stage is not MoveStage.FINISHED
                        for path in (journal.move.old, journal.move.new, journal.source_key)}
@@ -2657,6 +2853,7 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
     unit_words = {repo: sorted(known, key=lambda word: (-len(word), word))
                   for repo, known in known_by_repo.items()}
     moves: list[PlannedWorktree] = []
+    unused: dict[Path, RegisteredTree] = {}
     destinations: dict[Path, Path] = {}
     collisions: set[Path] = set()
     for tree in candidates:
@@ -2664,12 +2861,16 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
         supplied = listed.get(path)
         if supplied is not None:
             resolved, source = supplied.unit, "list"
+            short_name = supplied.short_name
         else:
             saved = checkout_record(path)
             owner = _staff_unit_owner(snapshot, machine, path, saved)
+            model = _worktree_path_names(path, copy_record.worktree_root())
             word = next((name for name in unit_words[repo.word] if _without_name(path.name, name) != path.name), "")
             if isinstance(owner, StaffUnitName):
                 name, source = owner.name, "staff row"
+            elif isinstance(model, WorktreePathNames) and model.repo == repo.word and model.unit in producers:
+                name, source = model.unit, "producer folder"
             elif word:
                 name, source = known_by_repo[repo.word][word], "folder name"
             elif saved is not None and isinstance(saved.layout, RecordedWorktreeOutput):
@@ -2687,15 +2888,22 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
                     skipped[path] = f"cannot read the Git commit subject ({error})"
                     continue
                 resolved, source = _resolve_migration_unit(name, staff_names, prefixes=prefixes), "commit subject"
-        if isinstance(resolved, UnrecognizedUnitName):
-            skipped[path] = "unit unknown"
-            continue
+                if isinstance(resolved, StaffUnitName) and (
+                    resolved.name.casefold() in (repo.word.casefold(), repo.origin.casefold())
+                    or (resolved.name in live_names and (repo.word, resolved.name) not in live)
+                ):
+                    resolved = UnrecognizedUnitName(resolved.name)
+            if isinstance(resolved, UnrecognizedUnitName):
+                inferred = _branch_worktree_names(tree, repo, short_names)
+                if isinstance(inferred, UnrecognizedUnitName):
+                    skipped[path] = "unit unknown"
+                    continue
+                resolved, short_name, source = StaffUnitName(inferred.unit), inferred.short_name, "branch name"
+            elif source == "producer folder" and isinstance(model, WorktreePathNames):
+                short_name = model.short_name
+            else:
+                short_name = short_names.for_tree(tree, repo, resolved.name)
         unit = resolved.name
-        if source == "commit subject" and (unit.casefold() in (repo.word.casefold(), repo.origin.casefold())
-                                           or (unit in live_names and (repo.word, unit) not in live)):
-            skipped[path] = "unit unknown"
-            continue
-        short_name = supplied.short_name if supplied is not None else short_names.for_tree(tree, repo, unit)
         if not short_name:
             skipped[path] = "the short name is empty"
             continue
@@ -2708,8 +2916,15 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
             skipped[path] = _AT_DESTINATION
             continue
         if os.path.lexists(new):
-            skipped[path] = f"short name occupied at {new}"
-            continue
+            if _unused_occupied_worktree(tree, new):
+                unused[path] = tree
+                continue
+            proposed = _free_short_name(new)
+            if isinstance(proposed, OccupiedNameAwaitsNate):
+                skipped[path] = f"short name occupied at {new}; {proposed.value}"
+                continue
+            short_name = proposed
+            new = _move_destination(repo.word, unit, short_name)
         prior = destinations.setdefault(new, path)
         if prior != path:
             collisions.add(new)
@@ -2729,6 +2944,8 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
             reason = f"{clone}: the clone and every linked worktree need move names"
             if blocked is not None and blocked in skipped:
                 reason = f"{clone}: linked worktree {blocked} stays ({skipped[blocked]})"
+            elif blocked is not None and blocked in unused:
+                reason = f"{clone}: linked worktree {blocked} is unused and stays for removal with Nate's go"
             for path in (clone, *(member.path for member in members)):
                 if path in selected:
                     del selected[path]
@@ -2747,10 +2964,13 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
     # Journal recovery handles the output for each unfinished move.
     moved = tuple(path for path in placed if path not in recovering
                   and (_is_real_target(path / "target") or not os.path.lexists(path / "target")))
+    # A document can still name an absent scratch clone after the source reaches its backup.
+    registered_showrunners = protected_showrunners & (registered_paths | repairs.keys())
     return WorktreeMigration(ordered, tuple(tree for tree in stale if selection.includes(tree.path)),
                              tuple(main_plans), clone_members,
                              {path: reason for path, reason in skipped.items() if selection.includes(path)},
-                             moved, tuple(path for path in placed if path not in moved and _saved_targets(path)))
+                             moved, tuple(path for path in placed if path not in moved and _saved_targets(path)),
+                             showrunner_moves, unused, frozenset(registered_showrunners))
 
 
 _NO_PROBE_FDS: frozenset[int] = frozenset()
@@ -2790,8 +3010,14 @@ def _migration_processes(paths: tuple[Path, ...], *, ignored_fds: frozenset[int]
         except (OSError, ValueError, KeyError):
             return tmp_sweep.ProcessUsesIncomplete()
         prefixes = tuple(dict.fromkeys(chain.from_iterable(spellings.values())))
-        uses = tmp_sweep.process_paths(tmp_sweep.PROC_DIR, prefixes, require_readable_user_processes=True,
-                                      ignored_self_fds=ignored_fds)
+
+        def scan_linux() -> tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable:
+            return tmp_sweep.process_paths(tmp_sweep.PROC_DIR, prefixes, require_readable_user_processes=True,
+                                          ignored_self_fds=ignored_fds)
+
+        uses = scan_linux()
+        if isinstance(uses, tmp_sweep.ProcessUsesKnown) and uses.unreadable_process_pids:
+            uses = scan_linux()
     else:
         spellings = {path: (str(path),) for path in paths}
         uses = tmp_sweep.lsof_paths(tuple(map(str, paths)), require_complete=True, ignored_self_fds=ignored_fds,
@@ -2804,7 +3030,20 @@ def _migration_processes(paths: tuple[Path, ...], *, ignored_fds: frozenset[int]
         for path, aliases in spellings.items():
             if any(alias in (name, live_name) or name.startswith(alias + os.sep) for alias in aliases):
                 paths_in_use.add((str(path), pid, how))
-    return replace(uses, paths=sorted(paths_in_use))
+    unreadable = uses.unreadable_process_pids
+    if sys.platform == "linux" and unreadable:
+        unreadable = tuple(pid for pid in unreadable if _unreadable_process_remains(tmp_sweep.PROC_DIR, pid))
+    return replace(uses, paths=sorted(paths_in_use), unreadable_process_pids=unreadable)
+
+
+def _unreadable_process_remains(proc: str, pid: int) -> bool:
+    try:
+        _ = (Path(proc) / str(pid)).stat()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except OSError:
+        pass
+    return True
 
 
 def _stopped_pane_shell(proc: Path, pid: int, checkout: Path, scanned: tmp_sweep.CwdOnlyProcess) -> bool:
@@ -2957,9 +3196,10 @@ def _is_model_worktree(path: Path, root: Path) -> bool:
     return True
 
 
-def _flat_candidates(root: Path, staff_locations: tuple[FlatStaffLocation, ...]) -> list[FlatPath]:
-    links: list[Path] = []
-    checkouts: list[Path] = []
+def _flat_candidates(root: Path, staff_locations: tuple[FlatStaffLocation, ...],
+                     migration: WorktreeMigration, orphaned_links: frozenset[Path]) -> list[FlatPath]:
+    links = set(orphaned_links)
+    checkouts = {path for path in migration.showrunners if path.is_dir() and not path.is_symlink()}
     folders: list[Path] = []
     protected: set[Path] = set()
     pending = [root]
@@ -2974,7 +3214,8 @@ def _flat_candidates(root: Path, staff_locations: tuple[FlatStaffLocation, ...])
                 protected.add(folder)
                 continue
             else:
-                checkouts.append(folder)
+                if folder not in migration.unused:
+                    checkouts.add(folder)
                 protected.add(folder)
                 continue
         try:
@@ -2986,7 +3227,7 @@ def _flat_candidates(root: Path, staff_locations: tuple[FlatStaffLocation, ...])
                     elif entry.is_dir(follow_symlinks=False):
                         pending.append(path)
                     elif (folder == root or folder.parent == root) and entry.is_symlink():
-                        links.append(path)
+                        links.add(path)
         except FileNotFoundError:
             protected.add(folder)
         except OSError:
@@ -2996,7 +3237,7 @@ def _flat_candidates(root: Path, staff_locations: tuple[FlatStaffLocation, ...])
 
     candidates = [FlatPath(path, FlatPathKind.LINK) for path in sorted(links, key=str)]
     candidates.extend(FlatPath(path, FlatPathKind.CHECKOUT) for path in sorted(checkouts, key=str))
-    if not folders:
+    if not folders and not migration.unused:
         return candidates
     sessions = worktree_links.live_session_starts()
     if sessions.unreadable:
@@ -3005,16 +3246,13 @@ def _flat_candidates(root: Path, staff_locations: tuple[FlatStaffLocation, ...])
     for session in sessions.sessions:
         occupied.update(path for start in session.paths for path in (start, start.resolve()))
     kept_parents = {parent for path in (*protected, *links, *occupied) for parent in (path, *path.parents)}
-    unused: set[Path] = set()
+    unused = {path for path in migration.unused if not any(
+        other.is_relative_to(path) or path.is_relative_to(other) for other in occupied)}
     for folder in sorted(folders, key=str):
         if (folder not in kept_parents and not any(parent in unused or parent in occupied for parent in folder.parents)):
-            candidates.append(FlatPath(folder, FlatPathKind.UNUSED))
             unused.add(folder)
+    candidates.extend(FlatPath(path, FlatPathKind.UNUSED) for path in sorted(unused, key=str))
     return candidates
-
-
-class NoFlatOwner(Enum):
-    NONE = "none"
 
 
 def _flat_owner(item: FlatPath, locations: tuple[FlatStaffLocation, ...]) -> staff.StaffRow | NoFlatOwner:
@@ -3029,23 +3267,56 @@ def _flat_owner(item: FlatPath, locations: tuple[FlatStaffLocation, ...]) -> sta
                default=NoFlatOwner.NONE)
 
 
-@dataclass(frozen=True)
-class FlatFixCommand:
-    command: str
+def _worktree_move_command(path: Path, unit: str, short_name: str) -> FlatFixCommand:
+    scripts = Path.home() / ".claude/scripts"
+    return FlatFixCommand(shlex.join([str(scripts / "lib/py"), str(scripts / "worktree/worktrees.py"),
+                                     "move", str(path), unit, short_name]))
 
 
-@dataclass(frozen=True)
-class FlatFixUnavailable:
-    reason: str
+def _staff_folder_move_command(row: staff.StaffRow, destination: Path) -> FlatFixCommand:
+    scripts = Path.home() / ".claude/scripts"
+    return FlatFixCommand(shlex.join([str(scripts / "lib/py"), str(scripts / "production/unit_move.py"),
+                                     "move-folder", "--unit", str(row.id), "--to", str(destination)]))
+
+
+def _showrunner_move_advice(path: Path, repo: RepositoryNames | None,
+                            showrunner: staff.StaffRow | ArchivedShowrunnerCheckout,
+                            sessions: worktree_links.SessionStarts | None) -> ShowrunnerMoveAdvice | ShowrunnerAlreadyPlaced:
+    from scripts.production import staff
+
+    owner = showrunner if isinstance(showrunner, staff.StaffRow) else NoFlatOwner.NONE
+    if repo is None:
+        return ShowrunnerMoveAdvice(owner, FlatFixUnavailable("showrunner checkout has no usable origin name"))
+    try:
+        destination = _move_destination(repo.word, showrunner.name, UNIT_WORKTREE_NAME)
+    except ValueError as error:
+        return ShowrunnerMoveAdvice(owner, FlatFixUnavailable(str(error)))
+    if destination == path:
+        return ShowrunnerAlreadyPlaced.CHECKOUT
+    if isinstance(showrunner, staff.StaffRow):
+        return ShowrunnerMoveAdvice(showrunner, _staff_folder_move_command(showrunner, destination))
+    if sessions is None or sessions.unreadable:
+        fix = FlatFixUnavailable("cannot verify live sessions for the archived showrunner checkout")
+    elif any(start.is_relative_to(path) or start.resolve().is_relative_to(path)
+             for session in sessions.sessions for start in session.paths):
+        fix = FlatFixUnavailable("a live session uses the archived showrunner checkout")
+    else:
+        return ShowrunnerMoveAdvice(owner, _worktree_move_command(path, showrunner.name, UNIT_WORKTREE_NAME))
+    return ShowrunnerMoveAdvice(owner, fix)
 
 
 def _flat_fix(item: FlatPath, owner: staff.StaffRow | NoFlatOwner,
-              snapshot: staff.StaffSnapshot, machine: str) -> FlatFixCommand | FlatFixUnavailable:
+              snapshot: staff.StaffSnapshot, machine: str,
+              migration: WorktreeMigration) -> FlatFixCommand | FlatFixUnavailable:
     path = item.path
     if item.kind is FlatPathKind.LINK:
         return FlatFixCommand(shlex.join(["rm", str(path)]))
     if item.kind is FlatPathKind.UNUSED:
+        if (tree := migration.unused.get(path)) is not None:
+            return FlatFixCommand(shlex.join(["git", "-C", str(tree.store), "worktree", "remove", "--", str(path)]))
         return FlatFixCommand(shlex.join(["rm", "-r", "--", str(path)]))
+    if (advice := migration.showrunners.get(path)) is not None:
+        return advice.fix
 
     from scripts.production import staff
 
@@ -3057,22 +3328,21 @@ def _flat_fix(item: FlatPath, owner: staff.StaffRow | NoFlatOwner,
         repo = _repository_names(store, follow_local_origin=False)
     except (build_folders.InvalidFolderForm, Refused):
         return FlatFixUnavailable("missing repository word")
-    scripts = Path.home() / ".claude/scripts"
-    python = str(scripts / "lib/py")
-    if isinstance(owner, staff.StaffRow):
+    if isinstance(owner, staff.StaffRow) and owner.kind != "producer":
         if owner.kind not in ("unit", "showrunner"):
             return FlatFixUnavailable(f"move-folder cannot move a {owner.kind} row")
         try:
             destination = _move_destination(repo.word, owner.name, UNIT_WORKTREE_NAME)
         except ValueError as error:
             return FlatFixUnavailable(str(error))
-        return FlatFixCommand(shlex.join([python, str(scripts / "production/unit_move.py"),
-                                         "move-folder", "--unit", str(owner.id), "--to", str(destination)]))
+        return _staff_folder_move_command(owner, destination)
 
     saved = checkout_record(path)
     known_owner = _staff_unit_owner(snapshot, machine, path, saved)
     if isinstance(known_owner, StaffUnitName):
         unit = known_owner.name
+    elif isinstance(owner, staff.StaffRow) and owner.kind == "producer":
+        unit = owner.name
     elif saved is not None and isinstance(saved.layout, RecordedWorktreeOutput):
         unit = saved.layout.unit
     else:
@@ -3088,7 +3358,7 @@ def _flat_fix(item: FlatPath, owner: staff.StaffRow | NoFlatOwner,
         _ = WorktreePathNames(repo.word, unit, short_name).checked_path()
     except build_folders.InvalidFolderForm as error:
         return FlatFixUnavailable(f"cannot use the proposed unit or short name. {error}")
-    return FlatFixCommand(shlex.join([python, str(scripts / "worktree/worktrees.py"), "move", str(path), unit, short_name]))
+    return _worktree_move_command(path, unit, short_name)
 
 
 def next_flat(*, as_json: bool) -> None:
@@ -3098,13 +3368,18 @@ def next_flat(*, as_json: bool) -> None:
         snapshot = staff_record()
         machine = local_machine()
         locations = _flat_staff_locations(snapshot, machine)
-        items = _flat_candidates(copy_record.worktree_root(), locations)
+        folders = MigrationFolders.configured()
+        selection = MigrationSelection(MigrationScope.ALL, {})
+        journals = _migration_journals(selection, folders, dry_run=True)
+        migration = plan_worktree_migration(selection, snapshot, folders, journals, _migration_locations(journals))
+        items = _flat_candidates(copy_record.worktree_root(), locations, migration, journals.orphaned_links)
         if not items:
             print('{"left": 0}' if as_json else "No old flat paths.")
             return
         item = items[0]
-        owner = _flat_owner(item, locations)
-        fix = _flat_fix(item, owner, snapshot, machine)
+        advice = migration.showrunners.get(item.path)
+        owner = advice.owner if advice is not None else _flat_owner(item, locations)
+        fix = _flat_fix(item, owner, snapshot, machine, migration)
     owner_name = owner.value if isinstance(owner, NoFlatOwner) else str(owner.id)
     left = len(items) - 1
     if as_json:
@@ -3251,6 +3526,7 @@ class MigrationPublication:
 @contextmanager
 def _hold_worktree_relocation(
     path: Path, journal: MoveJournal, locations: MigrationLocations, folders: MigrationFolders, *,
+    source_lease: MoveNameLease,
     ignore_stopped_pane_shells: bool = False,
     record_process_scan: Callable[[tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesUnavailable], None] = lambda _: None,
 ) -> Generator[Callable[[], None]]:
@@ -3264,6 +3540,9 @@ def _hold_worktree_relocation(
     with ExitStack() as locks:
         leases = _migration_leases(folders, paths)
         leased: set[Path] = set()
+        if isinstance(source_lease, build_folders.HeldFolderRemovalLease):
+            leased.add(source_lease.folder)
+            fds.extend((source_lease.directory, source_lease.descriptor))
         marks = scratch.BusyMarkScope()
         for source in paths:
             if reason := _migration_build_keep(source, folders):
@@ -3285,10 +3564,12 @@ def _hold_worktree_relocation(
         yield final_check
 
 
-def _direct_move_guard(path: Path, journal: MoveJournal) -> AbstractContextManager[Callable[[], None]]:
+def _direct_move_guard(path: Path, journal: MoveJournal,
+                       source_lease: MoveNameLease) -> AbstractContextManager[Callable[[], None]]:
     if journal.copy_tag:
-        return _hold_worktree_relocation(path, journal, MigrationLocations({}), MigrationFolders.configured())
-    return _unguarded_rename(path, journal)
+        return _hold_worktree_relocation(path, journal, MigrationLocations({}), MigrationFolders.configured(),
+                                         source_lease=source_lease)
+    return _unguarded_rename()
 
 
 @dataclass
@@ -3328,12 +3609,24 @@ class MigrationJournalState(Enum):
     UNMOVED = "unmoved"
     PUBLISHED_COPY = "published copy"
     OCCUPIED_COPY_DESTINATION = "occupied copy destination"
+    BOTH_PATHS_ABSENT = "both paths are absent"
     UNVERIFIED = "unverified"
 
 
-def _migration_journal_state(journal: MoveJournal) -> MigrationJournalState:
+def _move_path_absent(path: Path) -> bool:
+    try:
+        _ = path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def _migration_journal_state(journal: MoveJournal, *, orphaned_link: bool) -> MigrationJournalState:
     if journal.stage is MoveStage.FINISHED:
         return MigrationJournalState.RELOCATED
+    if ((orphaned_link or _move_path_absent(journal.move.old)) and _move_path_absent(journal.move.new)
+            and (not journal.copy_tag or (_move_path_absent(journal.backup) and _move_path_absent(journal.staging)))):
+        return MigrationJournalState.BOTH_PATHS_ABSENT
     if journal.stage is MoveStage.RELOCATED:
         if journal.destination.matches(journal.move.new):
             return MigrationJournalState.RELOCATED
@@ -3356,11 +3649,15 @@ def _migration_journal_state(journal: MoveJournal) -> MigrationJournalState:
 def _migration_journals(selection: MigrationSelection, folders: MigrationFolders, *, dry_run: bool) -> MigrationJournalView:
     relocated: list[MoveJournal] = []
     kept: dict[Path, str] = {}
+    closed: list[WorktreeMove] = []
+    orphaned_links: set[Path] = set()
     for path in sorted(move_folder().glob("*.json")):
         journal = read_move(path)
         move = journal.move
         try:
-            state = _migration_journal_state(journal)
+            orphaned_link = (journal.stage is not MoveStage.PLANNED and move.old.is_symlink()
+                             and move.old.readlink() == move.new and _move_path_absent(move.new))
+            state = _migration_journal_state(journal, orphaned_link=orphaned_link)
         except OSError as error:
             kept[move.old] = kept[move.new] = f"cannot verify the saved move ({error})"
             continue
@@ -3370,6 +3667,8 @@ def _migration_journals(selection: MigrationSelection, folders: MigrationFolders
                     kept[move.old] = kept[move.new] = _NUMBERED_BUILD_COPY
                 else:
                     relocated.append(journal)
+                    if orphaned_link:
+                        orphaned_links.add(move.old)
             case MigrationJournalState.UNMOVED:
                 if journal.require_branch:
                     kept[move.old] = kept[move.new] = "resume the pending managed move with worktrees.py move"
@@ -3383,9 +3682,18 @@ def _migration_journals(selection: MigrationSelection, folders: MigrationFolders
             case MigrationJournalState.OCCUPIED_COPY_DESTINATION:
                 kept[move.old] = f"review the occupied copy destination at {move.new} before retry"
                 kept[move.new] = f"the saved move from {move.old} names this path"
+            case MigrationJournalState.BOTH_PATHS_ABSENT:
+                if selection.includes_journal(journal):
+                    finished = replace(journal, stage=MoveStage.FINISHED)
+                    if not dry_run:
+                        write_move(finished)
+                    relocated.append(finished)
+                    closed.append(move)
+                    if orphaned_link:
+                        orphaned_links.add(move.old)
             case MigrationJournalState.UNVERIFIED:
                 kept[move.old] = kept[move.new] = "cannot verify the source identity in the saved move"
-    return MigrationJournalView(tuple(relocated), kept)
+    return MigrationJournalView(tuple(relocated), kept, tuple(closed), frozenset(orphaned_links))
 
 
 def _print_migration_resume(journal: MoveJournal) -> None:
@@ -3560,9 +3868,9 @@ def _switch_output(checkout: Path, output: Path, progress: MigrationProgress, *,
 def _moved_output(checkout: Path, publication: MigrationPublication) -> Path | str:
     """Give the recorded output of a moved checkout, or the reason its target stays."""
     try:
-        layout = worktree_output(checkout)
+        layout = worktree_output(checkout, require_record=True)
         if isinstance(layout, UnassignedOutput):
-            return "already moved; the record names no output for the real target"
+            return _ALREADY_MOVED
         output = checked_output(layout)
         form = build_folders.parse_form(output)
         if not isinstance(form, build_folders.WorktreeOutput):
@@ -3589,12 +3897,7 @@ def _link_output(checkout: Path, output: Path, *, save_existing: bool) -> str:
     return ""
 
 
-def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapshot,
-                     folders: MigrationFolders, *, dry_run: bool) -> int:
-    from scripts.lint import tmp_sweep
-
-    publication = MigrationPublication.read(snapshot, folders)
-    journals = _migration_journals(selection, folders, dry_run=dry_run)
+def _migration_locations(journals: MigrationJournalView) -> MigrationLocations:
     active_journals: dict[Path, MoveJournal] = {}
     for journal in journals.relocated:
         if journal.stage is MoveStage.FINISHED:
@@ -3603,12 +3906,23 @@ def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapsho
         if destination in active_journals:
             raise ValueError(f"{destination}: multiple unfinished move journals")
         active_journals[destination] = journal
-    locations = MigrationLocations(active_journals)
+    return MigrationLocations(active_journals)
+
+
+def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapshot,
+                     folders: MigrationFolders, *, dry_run: bool) -> int:
+    from scripts.lint import tmp_sweep
+
+    publication = MigrationPublication.read(snapshot, folders)
+    journals = _migration_journals(selection, folders, dry_run=dry_run)
+    locations = _migration_locations(journals)
     journals = _migration_recovery_locks(journals, publication, locations, selection)
     progress = MigrationProgress({}, {}, {})
 
-    def protect(path: Path, journal: MoveJournal) -> AbstractContextManager[Callable[[], None]]:
+    def protect(path: Path, journal: MoveJournal,
+                source_lease: MoveNameLease) -> AbstractContextManager[Callable[[], None]]:
         return _hold_worktree_relocation(path, journal, locations, folders,
+                                         source_lease=source_lease,
                                          ignore_stopped_pane_shells=not journal.copy_tag,
                                          record_process_scan=progress.record_process_scan)
 
@@ -3668,15 +3982,23 @@ def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapsho
     branch_blocked: set[Path] = set()
     for journal in journals.relocated:
         if (journal.stage is not MoveStage.FINISHED and selection.includes_journal(journal)
-                and journal.move.new not in journals.kept):
+                and journal.move.new not in journals.kept
+                and plan.protected_showrunners.isdisjoint((journal.move.old, journal.move.new, journal.source_key))):
             if not dry_run:
                 try:
-                    locations.record_publication(_finish_worktree_move(journal, protect=protect))
+                    finish = _finish_managed_move if journal.require_branch else _finish_worktree_move
+                    locations.record_publication(finish(journal, protect=protect))
                 except WorktreeBranchRequired as error:
                     branch_blocked.add(journal.move.new)
                     print(str(error), file=sys.stderr)
                     continue
             _print_migration_resume(journal)
+    for move in journals.closed:
+        reason = ("both checkout paths are absent; next-flat reports the old link"
+                  if move.old in journals.orphaned_links else "both paths are absent")
+        print(f"finish saved move {move.old} -> {move.new}: {reason}")
+    for path in sorted(plan.unused):
+        print(f"unused {path}: clean and merged; removal needs Nate's go")
     for tree in plan.missing:
         print(f"review {tree.path}: missing registration path")
         if not dry_run:

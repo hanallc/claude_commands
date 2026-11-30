@@ -98,7 +98,9 @@ The command stops the live unit, moves the worktree, updates staff, and resumes 
 The command refuses an occupied destination unless it can verify the checkout there as the unit's checkout.
 A pending rename or a concurrent row operation prevents a folder move.
 An open phase can continue after the move if its run records are outside the checkout.
-The old checkout path is absent after the move.
+The managed move removes the old checkout, lease, and lock names.
+It also clears the old build output name when it can move or remove the output.
+It reports the path of a nonempty output that it must keep.
 Staff supplies the new folder for runs, panes, recovery, and resume.
 The managed move record supplies the new path for a saved launch folder.
 Claude transcripts and Codex threads keep their native IDs.

@@ -8762,13 +8762,29 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         _ = write_send_config(self.root / "config/send.conf", "")
         binaries = self.root / "bin"
         binaries.mkdir()
+        # The fake ps prints an empty process table.
+        # On macOS, the start of one process comes from /bin/ps, because process_start reads it with ps.
         ps = binaries / "ps"
-        _ = ps.write_text("#!/bin/sh\nexit 0\n")
+        _ = ps.write_text("\n".join((
+            "#!/bin/sh",
+            *(('[ "$#:$1 $3 $4 $5 $6" = "6:-p -o lstart= -o stat=" ] && exec /bin/ps "$@"',
+               '[ "$#:$1 $2 $3" = "4:-o lstart= -p" ] && exec /bin/ps "$@"') if sys.platform == "darwin" else ()),
+            "exit 0", "")))
         ps.chmod(0o755)
         for command in ("ssh", "codex", "claude"):
             blocked = binaries / command
             _ = blocked.write_text("#!/bin/sh\necho 'unexpected external tool' >&2\nexit 91\n")
             blocked.chmod(0o755)
+        # Without herdr on PATH, installed_tool would find the live herdr in the system profile.
+        # This herdr gives the reply of the live herdr for a home with no running session.
+        herdr = binaries / "herdr"
+        listing = ('{"sessions":[{"default":true,"name":"default","running":false,'
+                   + '"session_dir":"%s/.config/herdr","socket_path":"%s/.config/herdr/herdr.sock"}]}')
+        _ = herdr.write_text("\n".join((
+            "#!/bin/sh",
+            f'[ "$*" = "--session default session list --json" ] && printf \'{listing}\\n\' "$HOME" "$HOME" && exit 0',
+            "echo 'unexpected external tool' >&2", "exit 91", "")))
+        herdr.chmod(0o755)
         for command in ("bash", "dirname"):
             program = shutil.which(command)
             assert program is not None
@@ -8777,7 +8793,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
             **interpreter_cache_environment(self.root / "cache"),
             "HOME": str(self.root), "PATH": str(binaries), "AGENT_NOTES_DIR": str(notes),
             "CONF_DIR": str(self.root / "config"),
-            "PROCESS_TABLE_PS": str(ps), "XDG_STATE_HOME": str(self.root / "state"),
+            "PROCESS_TABLE_PS": shlex.quote(str(ps)), "XDG_STATE_HOME": str(self.root / "state"),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "claude-sessions"),
             "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
             "ROSTER_RUN_ROOT": str(self.root / "runs"),

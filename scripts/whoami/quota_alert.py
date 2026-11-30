@@ -1993,6 +1993,7 @@ def _stop_exhausted_codex_accounts(state: State, readings: CodexAlertPassReading
     from scripts.accounts import accounts
 
     tracked = state.setdefault("weekly_zero_stop_accounts", {})
+    pending_owner_lookups: list[Callable[[], None]] = []
     homes = dict.fromkeys([*(str(checked.home) for checked in readings.checked_homes),
                            *(str(home) for home in codex_homes(observe_workers_home())), *tracked])
     for home in homes:
@@ -2018,8 +2019,10 @@ def _stop_exhausted_codex_accounts(state: State, readings: CodexAlertPassReading
             _ = tracked.pop(home, None)
             continue
         with accounts.hold_workers_move_for_stop() as held:
-            if held is file_lock.LockResult.ACQUIRED and _stop_codex_account(state, owner):
+            if held is file_lock.LockResult.ACQUIRED and _stop_codex_account(state, owner, pending_owner_lookups):
                 _ = tracked.pop(home, None)
+    for lookup in pending_owner_lookups:
+        lookup()
 
 
 def _worker_cleanup_target(row: staff.StaffRow, record: staff.StaffSnapshot, scanned: dict[str, list[str]],
@@ -2079,12 +2082,15 @@ def _capture_account_workers(home: Path, locks: ExitStack, exits: list[PendingPr
     backend = staff.CodexBackend(home)
     candidates = [row for row in initial.find(kind="worker") if initial.backends.get(row.id) == backend
                   or (row.id not in initial.backends and row.home == staff.SessionHome(home))]
+    unreadable_locks: dict[staff.StaffId, str] = {}
     for row in candidates:
         try:
             locks.enter_context(worker_panes.worker_id_lock(row.id))
         except BlockingIOError:
             # A busy worker still needs a cleanup request.
             continue
+        except OSError as error:
+            unreadable_locks[row.id] = f"cannot open the worker lock: {error}"
     if not candidates:
         return [WeeklyZeroStopCleanup(home=str(home), workers=[], awaiting_exit=exits)]
     current = staff.local_snapshot()
@@ -2104,9 +2110,12 @@ def _capture_account_workers(home: Path, locks: ExitStack, exits: list[PendingPr
             request["unresolved"] = target
         else:
             request["workers"].append(target)
-            if current_backend is None:
+            reason = unreadable_locks.get(row.id, "")
+            if not reason and current_backend is None:
+                reason = "the worker's current backend is unknown"
+            if reason:
                 request["unresolved"] = UnresolvedWorkerCleanup(worker=row.id, session=row.current_session,
-                    captured_at=captured_at, reason="the worker's current backend is unknown")
+                    captured_at=captured_at, reason=reason)
         requests.append(request)
     return requests
 
@@ -2150,7 +2159,8 @@ def _verify_unresolved_cleanup(request: WeeklyZeroStopCleanup, fault: Unresolved
     return True
 
 
-def _stop_codex_account(state: State, owner: agent_accounts.KnownCodexAccount) -> bool:
+def _stop_codex_account(state: State, owner: agent_accounts.KnownCodexAccount,
+                        pending_owner_lookups: list[Callable[[], None]]) -> bool:
     cleanups = state.setdefault("weekly_zero_stop_cleanups", {})
     captured: dict[str, WeeklyZeroStopCleanup] = {}
     captured_at = datetime.now(timezone.utc).timestamp()
@@ -2164,21 +2174,26 @@ def _stop_codex_account(state: State, owner: agent_accounts.KnownCodexAccount) -
             _write_state(state)
 
         def resolve_owners(processes: tuple[codex_hard_stop.CodexTreeProcess, ...]) -> None:
-            if not any(request["workers"] for request in captured.values()):
-                return
             by_session, unknown = _worker_processes(processes)
             for request in captured.values():
                 if not request["workers"]:
                     continue
                 target, = request["workers"]
-                request["awaiting_exit"] = by_session.get(target["session"], unknown)
+                owners = by_session.get(target["session"], unknown)
+                pending = {ProcessLifetime(**entry) for entry in owners}
+                request["awaiting_exit"] = [entry for entry in request["awaiting_exit"]
+                                            if ProcessLifetime(**entry) in pending]
                 if unknown and target["session"] not in by_session and "unresolved" not in request:
                     request["unresolved"] = UnresolvedWorkerCleanup(worker=target["worker"], session=target["session"],
                         captured_at=captured_at, reason="Herdr could not prove the process owner after SIGKILL")
             _write_state(state)
 
+        def queue_owner_lookup(processes: tuple[codex_hard_stop.CodexTreeProcess, ...]) -> None:
+            if any(request["workers"] for request in captured.values()):
+                pending_owner_lookups.append(lambda: resolve_owners(processes))
+
         try:
-            report = codex_hard_stop.stop_live(owner.home, before_signal=save_request, after_signals=resolve_owners)
+            report = codex_hard_stop.stop_live(owner.home, before_signal=save_request, after_signals=queue_owner_lookup)
         except (OSError, ValueError) as error:
             print(f"quota-alert: hard stop failed for {owner.label}: {error}", flush=True)
             return False
