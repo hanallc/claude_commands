@@ -54,8 +54,8 @@ REGISTRY = registry_text({
                               'design_roles': 'codex   # a trailing comment'}),
     'direct.codex': ExactRows({'impl': 'gpt-6-sol:high'}),
     'direct.claude': ExactRows({'impl': 'opus:high'}),
-    'cli.codex': ExactRows({'merge_branch': 'gpt-6-sol:high'}),
-    'cli.claude': ExactRows({'merge_branch': 'sonnet:high'}),
+    'cli.codex': ExactRows({}),
+    'cli.claude': ExactRows({}),
     'design_roles.codex': ExactRows({'reviewer': 'gpt-6-sol:xhigh'}),
     'design_roles.claude': ExactRows({'reviewer': 'opus:max'}),
     'codex.agents': ExactRows({'gpt-6-sol': 'low,medium,high,xhigh,max'}),
@@ -231,6 +231,8 @@ faults_to=natedev
 always=natedev
 """))
         _ = write_registry(self.root / "config/models.conf", base_text=REGISTRY)
+        _ = write_config_fixture(self.root / "config/cli.conf",
+            "merge_branch.codex.model=gpt-6-sol:high\ninteractive.codex.model=gpt-6-sol:high")
         (self.root / "catalog synced").touch()
 
     @staticmethod
@@ -464,6 +466,8 @@ faults_to=director
 always=director
 """))
         _ = write_registry(registry, base_text=REGISTRY)
+        _ = write_config_fixture(registry.with_name("cli.conf"),
+            "merge_branch.codex.model=gpt-6-sol:high\ninteractive.codex.model=gpt-6-sol:high")
         _ = self.enterContext(mock.patch.object(quota_alert, "STATE", self.root / "alerts.json"))
         _ = self.enterContext(mock.patch.object(os, "uname", return_value=os.uname_result(
             ("Linux", "natedev", "fixture", "fixture", "x86_64"))))

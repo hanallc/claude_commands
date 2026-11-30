@@ -1047,4 +1047,18 @@ test_inherited_editor_writes_without_catalog_sync
 test_spaced_keys_and_shell_quoting
 test_editor_uses_matching_text_and_values_after_a_concurrent_edit
 
+write_test_registry "$CONF_DIR/models.conf" --update assignments/cli=codex
+cat > "$CONF_DIR/cli.conf" <<'EOF'
+# agent: codex
+merge_branch.codex.model=gpt-test:high
+
+# agent: claude
+merge_branch.claude.model=sonnet:high
+EOF
+admin_output="$(admin cli)"
+[[ "$admin_output" == *"task=cli.merge_branch family=codex agent=gpt-test effort=high active=yes"* ]] \
+    || fail "CLI status did not read the active model from cli.conf"
+[[ "$admin_output" == *"task=cli.merge_branch family=claude agent=sonnet effort=high active=no"* ]] \
+    || fail "CLI status did not show the dormant model from cli.conf"
+
 echo "models_config tests passed"

@@ -71,7 +71,6 @@ class InternalLiteral:
 
 _TOML_PHASE = RemoveInPhase("TOML tunables to .conf")
 _SECTION_PHASE = RemoveInPhase("Remove section lines")
-_CLI_PHASE = RemoveInPhase("config/cli.conf")
 _CONTEXT_DEFERRAL_PHASE = RemoveInPhase("Context deferral rules to the common form")
 
 READER_EXCEPTIONS: tuple[ReaderException, ...] = (
@@ -296,10 +295,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     ExternalLiteral(
         "scripts/prioritize/strip_generated.py", "PACKET_DATA_LIMIT",
         "Git pkt-line sets the payload limit after the four-byte header.",
-    ),
-    TunableLiteral(
-        "scripts/production/hand_made_limit.py", "TAIL_BYTES", "64 * 1024",
-        "cli", "hand_made.output_tail_bytes", "# whole: 1..", _CLI_PHASE,
     ),
     InternalLiteral(
         "scripts/production/hand_made_route.py", "CHUNK_BYTES",
