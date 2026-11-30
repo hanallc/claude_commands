@@ -5,6 +5,7 @@ The server and the page script use the same rule:
 1. Empty words match every row.
 2. The words match when one text contains them exactly.
 3. Otherwise each typed word must be near one word of one text.
+   Words break at ASCII spaces and marks.
    A word is near when it is inside the text word, or when the text word,
    or its start of the same length, is at most `allowed_errors` edits away.
    One edit adds, removes, changes, or swaps two adjacent letters.
@@ -19,7 +20,10 @@ from collections.abc import Iterable
 # A typed word of fewer letters must match exactly; numbers and short words stay exact.
 ONE_ERROR_FROM = 4
 TWO_ERRORS_FROM = 8
-_WORD_BREAK = re.compile(r"[\W_]+")
+# Words break only at ASCII marks and spaces. A Unicode class would depend on the
+# Unicode version of Python or of the browser, and the two answers would differ.
+WORD_BREAK = r"[\x00-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+"
+_WORD_BREAK = re.compile(WORD_BREAK)
 
 
 def allowed_errors(word: str) -> int:
@@ -61,7 +65,7 @@ def matches(words: str, texts: Iterable[str]) -> bool:
 
 SCRIPT = (r'''
 const fuzzyErrorsFrom=''' + json.dumps((ONE_ERROR_FROM, TWO_ERRORS_FROM)) + r''';
-const fuzzyWordBreak=/[^\p{L}\p{N}]+/u;
+const fuzzyWordBreak=new RegExp(''' + json.dumps(WORD_BREAK) + r''');
 function fuzzyAllowedErrors(word){
  return word.length<fuzzyErrorsFrom[0] ? 0 : word.length<fuzzyErrorsFrom[1] ? 1 : 2;
 }

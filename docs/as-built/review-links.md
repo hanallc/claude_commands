@@ -1820,6 +1820,7 @@ For other names, such as sort and dir, the fragment value wins after load.
 Search folds case with a pinned Unicode 15.1 table in `search_fold.py`, the same in Python and the script.
 The filter uses fuzzy search (List 817), with one rule in `fuzzy_search.py` for Python and both page scripts.
 The words match when one text contains them exactly. Otherwise each typed word must be near one word of the row.
+Words break only at ASCII spaces and marks, so Python and the browser split the same words.
 A typed word of 4 to 7 letters can have one error, and a word of 8 or more letters can have two errors.
 An error adds, removes, changes, or swaps two adjacent letters. Shorter words and numbers stay exact.
 In All, each Owner and Producer chip counts matching parked items.

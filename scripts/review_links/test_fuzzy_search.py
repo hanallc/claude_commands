@@ -12,7 +12,7 @@ CASES = (
     ("", True), ("camera", True), ("new camera", True), ("camra", True), ("cmaera", True), ("camr", True),
     ("hana camra", True), ("cabel", True), ("waitng for nate", True), ("523", True),
     ("524", False), ("bog", False), ("zebra", False), ("camra zebra", False), ("cmra", False), ("- -", False),
-    ("smiling", False), ("photographs", False), ("😀", False),
+    ("smiling", False), ("photographs", False), ("😀", False), ("camera \u1c8a", False),
 )
 
 
