@@ -157,7 +157,7 @@ class UnitRenameFixture(StaffTestCase):
     def production_doc(self) -> str:
         return "\n".join([
             "# Production — demo", "", "## Production Context", "", "- **Merge branch:** `demo`",
-            f"- **Showrunner checkout:** `{self.checkout}`", "- **Log:** `production.log`",
+            "- **Log:** `production.log`",
             f"- **Proposals:** `{self.root / 'issues'}`", "",
             "## Hub files", "", "| File | Owner unit | Other units that touch it |", "| --- | --- | --- |",
             "| `docs/alpha-unit.md` | alpha | beta (after alpha Phase 2) |",
@@ -386,7 +386,6 @@ class FolderRenameFixture(StaffTestCase):
             "# Folder production\n"
             + f"- **Repository:** `{self.checkout}`\n"
             + "- **Merge branch:** `main`\n"
-            + f"- **Showrunner checkout:** `{self.checkout}`\n"
             + "- **Log:** `production.log`\n")
         with (self.checkout / ".git/info/exclude").open("a") as excludes:
             _ = excludes.write("\n/production.md\n")
