@@ -49,7 +49,7 @@ from scripts.lint import memory_admit as gate
 from scripts.production import gate as production_gate
 from scripts.production.gate_routes import ALL_MODULES, GateJobResult, GuestGateBlocked, ModuleCoverage, SuiteMode
 from scripts.message.unit_labels import UnitLabels
-from scripts.lib import atomic_file, conf, process_start
+from scripts.lib import atomic_file, conf, free_space, process_start
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
 from scripts.build_queue.placement_test_support import (
@@ -4333,7 +4333,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                               deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
                     self.assertEqual(arguments[0], "ssh")
                     self.assertEqual(arguments[-2], "fixture-box")
-                    self.assertIn('df -g "$HOME"', arguments[-1])
+                    self.assertIn(free_space.IMPORTANT_USAGE_KEY, arguments[-1])
                     self.assertIsInstance(deadline, offload.CommandTimeLimit)
                     return offload.CommandOutput(0, "free_gib=1000\nhost=fixture-box\nrc=0\n", "")
 

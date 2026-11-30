@@ -58,6 +58,7 @@ from scripts.lib import file_lock, process_group
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
 from scripts.lib import build_folders, conf, removal_guard
 from scripts.lib.display_text import display_field
+from scripts.lib.free_space import free_bytes as free_bytes
 from scripts.lib.cancellation import CANCELLATION_SIGNALS
 from scripts.lib.cargo_target_config import (
     NoCargoManifest,
@@ -3208,11 +3209,6 @@ def target_last_use(root: str, groups: list[Group], discovered: Sequence[str] = 
                 continue
         return newest
     return max(stamp_used, max((group.last_used for group in groups), default=0.0))
-
-
-def free_bytes(path: str) -> int:
-    stat = os.statvfs(path)
-    return stat.f_bavail * stat.f_frsize
 
 
 def floor_setting_key(keys: Collection[str], base: str, host: str) -> str:

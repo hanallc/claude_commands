@@ -1320,9 +1320,9 @@ class StaffTestCase(unittest.TestCase):
         commands: list[list[str]] = []
         for line in self.ssh_log.read_text().splitlines():
             arguments = cast(list[str], json.loads(line))
-            self.assertEqual(arguments[:2], ["-o", "BatchMode=yes"])
-            self.assertEqual(arguments[2], "natedev")
-            command = shlex.split(arguments[3]) if len(arguments) == 4 else arguments[3:]
+            self.assertEqual(arguments[:4], fake_ssh.STAFF_SSH_OPTIONS)
+            self.assertEqual(arguments[4], "natedev")
+            command = shlex.split(arguments[5]) if len(arguments) == 6 else arguments[5:]
             self.assertEqual(command[:2], ["~/.claude/scripts/lib/py", "~/.claude/scripts/production/staff.py"])
             self.assertIn("--json", command[2:])
             commands.append(command[2:])
