@@ -31,6 +31,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import Enum
+from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast
 
@@ -2026,53 +2027,64 @@ def _stop_exhausted_codex_accounts(state: State, readings: CodexAlertPassReading
         lookup()
 
 
-def _claude_at_weekly_zero(usage: usage_store.StoredUsage, now: datetime, stale_after: timedelta) -> bool:
-    reading = refusals.usage_reading_with_age("claude", usage, now, stale_after)
-    return (isinstance(reading, refusals.FreshReading) and reading.weekly.left == 0
-            and isinstance(reading.weekly.reset, refusals.KnownReset)
-            and reading.weekly.reset.at - run_out.WEEK <= reading.weekly.at <= now < reading.weekly.reset.at)
+class PreparedClaudeMoveRunner(Protocol):
+    def __call__(self, now: datetime, *, moved_groups: frozenset[role_map.ClaudeGroup]) -> list[str]: ...
+
+
+@dataclass(frozen=True)
+class ClaudeStopTarget:
+    config: agent_accounts.ClaudeConfigHome
+    identity: agent_accounts.NumberedAccount
 
 
 def _stop_exhausted_claude_accounts(notes: list[AgentNote], selection: ClaudeAccountsInUse,
                                     clock: Callable[[], datetime]) -> list[str]:
     if not role_map.is_role_map_host():
         return []
-    off: dict[str, str] = {}
+    off: dict[str, tuple[str, agent_accounts.CreditsOff]] = {}
     for note in notes:
         label = note_file.parse_account_label(note.label)
         if (isinstance(label, note_file.NumberedAccountLabel) and label.tool == "claude"
-                and isinstance(agent_accounts.claude_credits_setting(label.label), agent_accounts.CreditsOff)
+                and isinstance(credits := agent_accounts.claude_credits_setting(label.label), agent_accounts.CreditsOff)
                 and (login := note.get("login"))):
-            off[login.casefold()] = label.label
+            off[login.casefold()] = (label.label, credits)
     if not off:
         return []
     stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
     usage = usage_store.load()
     now = clock()
-    exhausted = {login: label for login, label in off.items()
-                 if _claude_at_weekly_zero(usage.get(login, {}), now, stale_after)}
+    exhausted = {login: label for login, (label, credits) in off.items()
+                 if isinstance(refusals.claude_weekly_credit_block(credits,
+                     refusals.usage_reading_with_age("claude", usage.get(login, {}), now, stale_after), now),
+                     refusals.KnownReset)}
     if not exhausted:
         return []
 
-    from scripts.accounts import accounts, refusal_watch
+    from scripts.accounts import accounts
 
-    identities = {identity.home: identity for identity in
+    identities = {agent_accounts.claude_home_for_directory(identity.home): identity for identity in
                   (selection.home_directory_account, *(account.identity for account in selection.named_accounts))
                   if isinstance(identity, agent_accounts.NumberedAccount)}
-    for directory in selection.live_directories:
-        if directory not in identities and isinstance(identity := accounts.account_identity(directory),
-                                                       agent_accounts.NumberedAccount):
-            identities[directory] = identity
-    targets = [identity for identity in identities.values() if exhausted.get(identity.login.casefold()) == identity.label]
+    explicit = (agent_accounts.ClaudeConfigHome(directory, agent_accounts.ClaudeConfigLayout.EXPLICIT)
+                for directory in dict.fromkeys((accounts.main_config_dir(), *selection.live_directories)))
+    implicit = codex_hard_stop.linked_implicit_claude_homes(accounts.account_dir(label) for label in exhausted.values())
+    for config in (*explicit, *implicit):
+        if config not in identities and isinstance(identity := accounts.account_identity(config),
+                                                   agent_accounts.NumberedAccount):
+            identities[config] = identity
+    targets = [ClaudeStopTarget(config, identity) for config, identity in identities.items()
+               if exhausted.get(identity.login.casefold()) == identity.label]
     if not targets:
         return []
 
     groups = accounts.group_accounts(fresh=True)
-    labels = {identity.label for identity in targets}
+    labels = {target.identity.label for target in targets}
     due = frozenset(group for group in accounts.CLAUDE_GROUPS
                     if isinstance(label := accounts.group_label(groups, group), str) and label in labels)
-    log = (refusal_watch.run_auto_moves(now, moved_groups=frozenset(accounts.CLAUDE_GROUPS) - due)
-           if due else [])
+    log: list[str] = []
+    if due:
+        run_moves = cast(PreparedClaudeMoveRunner, import_module("scripts.accounts.refusal_watch").run_auto_moves)
+        log.extend(run_moves(now, moved_groups=frozenset(accounts.CLAUDE_GROUPS) - due))
     with ExitStack() as claims:
         busy_groups: set[role_map.ClaudeGroup] = set()
         for group in accounts.CLAUDE_GROUPS:
@@ -2082,9 +2094,9 @@ def _stop_exhausted_claude_accounts(notes: list[AgentNote], selection: ClaudeAcc
                 busy_groups.add(group)
         protection = _claude_move_protection(busy_groups)
         with state_file(stop_on_mode_entry=False) as state:
-            for identity in targets:
-                if _claude_stop_is_due(identity, clock(), stale_after):
-                    _ = _stop_account(state, identity, clock, [], move_guard=protection.protects)
+            for target in targets:
+                if _claude_stop_is_due(target, clock(), stale_after):
+                    _ = _stop_account(state, target, clock, [], move_guard=protection.protects)
     return log
 
 
@@ -2133,13 +2145,15 @@ def _claude_move_protection(busy_groups: set[role_map.ClaudeGroup]) -> ClaudeMov
     return ClaudeMoveProtection(frozenset(sessions), staff_coverage_unverified=bool(unresolved))
 
 
-def _claude_stop_is_due(owner: agent_accounts.NumberedAccount, now: datetime, stale_after: timedelta) -> bool:
+def _claude_stop_is_due(target: ClaudeStopTarget, now: datetime, stale_after: timedelta) -> bool:
     from scripts.accounts import accounts
 
-    if (not isinstance(agent_accounts.claude_credits_setting(owner.label), agent_accounts.CreditsOff)
-            or accounts.account_identity(owner.home) != owner):
+    owner = target.identity
+    credits = agent_accounts.claude_credits_setting(owner.label)
+    if isinstance(credits, agent_accounts.CreditsOn) or accounts.account_identity(target.config) != owner:
         return False
-    return _claude_at_weekly_zero(usage_store.load().get(owner.login.casefold(), {}), now, stale_after)
+    reading = refusals.stored_reading_with_age("claude", owner.login, now, stale_after)
+    return isinstance(refusals.claude_weekly_credit_block(credits, reading, now), refusals.KnownReset)
 
 
 def _worker_cleanup_target(row: staff.StaffRow, record: staff.StaffSnapshot, scanned: dict[str, list[str]],
@@ -2276,10 +2290,11 @@ def _verify_unresolved_cleanup(request: WeeklyZeroStopCleanup, fault: Unresolved
     return True
 
 
-def _stop_account(state: State, owner: agent_accounts.KnownCodexAccount | agent_accounts.NumberedAccount,
+def _stop_account(state: State, target: agent_accounts.KnownCodexAccount | ClaudeStopTarget,
                   clock: Callable[[], datetime], pending_owner_lookups: list[Callable[[], None]], *,
                   move_guard: Callable[[codex_hard_stop.AccountProcess], bool] | codex_hard_stop.StopWithoutMoveGuard
                   = codex_hard_stop.StopWithoutMoveGuard.REQUESTED) -> bool:
+    owner = target.identity if isinstance(target, ClaudeStopTarget) else target
     cleanups = state.setdefault("weekly_zero_stop_cleanups", {})
     captured: dict[str, WeeklyZeroStopCleanup] = {}
     captured_at = datetime.now(timezone.utc).timestamp()
@@ -2287,9 +2302,9 @@ def _stop_account(state: State, owner: agent_accounts.KnownCodexAccount | agent_
         def save_request(processes: tuple[codex_hard_stop.CodexTreeProcess, ...]) -> None:
             exits = [PendingProcessExit(pid=item.member.lifetime.pid, start=item.member.lifetime.start)
                      for item in processes]
-            if isinstance(owner, agent_accounts.NumberedAccount):
+            if isinstance(target, ClaudeStopTarget):
                 stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
-                if not _claude_stop_is_due(owner, clock(), stale_after):
+                if not _claude_stop_is_due(target, clock(), stale_after):
                     raise PermissionError("the Claude account no longer needs a stop")
                 requests = [WeeklyZeroStopCleanup(home=str(owner.home), agent="claude", workers=[], awaiting_exit=exits)]
             else:
@@ -2319,8 +2334,8 @@ def _stop_account(state: State, owner: agent_accounts.KnownCodexAccount | agent_
                 pending_owner_lookups.append(lambda: resolve_owners(processes))
 
         try:
-            if isinstance(owner, agent_accounts.NumberedAccount):
-                report = codex_hard_stop.stop_live(owner.home, agent="claude", before_signal=save_request,
+            if isinstance(target, ClaudeStopTarget):
+                report = codex_hard_stop.stop_live(target.config, agent="claude", before_signal=save_request,
                                                    move_guard=move_guard)
             else:
                 report = codex_hard_stop.stop_live(owner.home, before_signal=save_request, after_signals=queue_owner_lookup)

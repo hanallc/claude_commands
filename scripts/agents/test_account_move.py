@@ -279,9 +279,13 @@ class AccountMoveTests(ShutdownTestCase):
 
 
     def test_target_with_exhausted_window_and_credits_can_still_be_previewed(self) -> None:
+        _ = write_config_fixture(accounts.accounts_config_file(), "claude_credit_accounts=claude3\n")
         at = datetime.now(timezone.utc)
         reading = refusals.FreshReading(refusals.ReadingWindow(0, refusals.NoResetKnown(), at),
-            refusals.ReadingWindow(0, refusals.NoResetKnown(), at), "5.00")
+            refusals.ReadingWindow(0, refusals.NoResetKnown(), at), "",
+            claude_credits=agent_accounts.ClaudeCreditUsage(
+                agent_accounts.ClaudeProviderCreditUse.ENABLED, balance_usd=5.0,
+                credits_can_pay=agent_accounts.ClaudeCreditsCanPay.YES))
         output, error = io.StringIO(), io.StringIO()
         before = self.disk_state()
         with (patch.object(refusals, "stored_reading", return_value=reading),

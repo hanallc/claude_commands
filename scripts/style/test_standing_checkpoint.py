@@ -159,8 +159,8 @@ class StandingCheckpointTests(unittest.TestCase):
         # The parent is outside style's excluded doc pattern; exclude it separately.
         with (self.repo / ".git/info/exclude").open("a") as exclude:
             _ = exclude.write("/docs/product-production.md\n")
-        self.write(parent, self.production("main", self.repo))
-        self.write(self.doc, self.production("style/main", self.style) + "\n- **Kind:** style\n- **Branch point:** main\n")
+        self.write(parent, self.production("main"))
+        self.write(self.doc, self.production("style/main") + "\n- **Kind:** style\n- **Branch point:** main\n")
         write_style_units(self.doc, (StyleUnitAssignment("names", ("names", "values", "types", "modules")),))
         _ = recorded_showrunner("sample", parent)
         owner = recorded_showrunner("sample-style", self.doc, parent="sample")
@@ -207,9 +207,9 @@ class StandingCheckpointTests(unittest.TestCase):
         """The fake rustfmt call of the format check for one changed file; the fixture packages have no edition."""
         return f"+nightly --check --files-with-diff --edition 2015 {self.unit.resolve() / path}"
 
-    def production(self, branch: str, checkout: Path) -> str:
+    def production(self, branch: str) -> str:
         return "\n".join([
-            "# Production", f"- **Merge branch:** {branch}", f"- **Showrunner checkout:** {checkout}",
+            "# Production", f"- **Merge branch:** {branch}",
             "- **Log:** docs/sample-style-log.md", "",
         ])
 

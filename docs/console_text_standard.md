@@ -6,8 +6,8 @@ Use this standard for all text that Nate reads on the Console.
 2. Give only facts that can change his answer. State each fact once. Use at most three fact lines for a small yes or no.
 3. Show the cause, the action, and the result. If Nate must act, say what the action changes in one line.
 4. Give one recommendation when he must choose. Give the result he sees as the reason.
-5. Describe what each thing does. Omit phase numbers, step letters, unit names, branches, files, test names, and run IDs.
-6. Show one short command only when Nate must run it. Put it in backticks after the label `Run this command:`.
+5. Describe what each thing does. Omit phase numbers, step letters, unit names, branches, test names, and run IDs. Omit file names from prose.
+6. Show one short command only when Nate must run it. Put it in backticks after `Run this command:`. Put each file or folder path that Nate must type inside the command. Omit paths from prose.
 7. Put a number that affects the answer in the point or the first fact line. Give its unit.
 8. Name a thing by Nate's own word for it. If he has no word, name it by where he sees it on the screen. Do not use a name that the team gave it, a code name or a new word.
 9. Do not give a behavior as a fact when Nate did not ask for it. Say that it is an addition, and give the choice to remove it.
