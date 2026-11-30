@@ -373,3 +373,9 @@ Constraints from efficiency (23:56 EST):
 - Keep the send.py pause parts: `current_director_hold`, `pause_delivery_complete`, `queued_pause_message`, `socket_reply_outcomes`, `PauseQueueTransfer`, `_pause_delivery`, and the pause gate in `_send_with_review`. Keep the staff.py pause writes and the resume paths in `agents/shutdown.py` and `stop_resume.py`.
 - A group or timer delivery to a paused producer goes into the pause hold, under `pause_lock`, through the same gate.
 - An urgent message to a paused producer waits in the pause hold.
+
+### Phase 33 — Cheaper starts for send, worktrees, scratch_guard and worker_panes (costprobe, List 779)  · status: todo
+
+linus 05:33 EST Nov 30 (List 779): judge the 10 postmaster-costprobe commits and send one tip joined with origin/linus. The work started Nov 29 01:49 EST as test-time work with no plan phase; this heading records it.
+
+Tip postmaster-costprobe2 9a9cf39bac on origin/linus ad171b092b. Kept: 2be9541d98, d4cea4534c, e85a688f43, 8c4ca5bb6b. Dropped: 6f54b02b0e, 5bbc6a70ab, 2345d6ccff (linus has a newer form), 5cf39c18e3 (copies_config.py is gone), 7943139111 and 8b4038fc63 (each cancels the other).
