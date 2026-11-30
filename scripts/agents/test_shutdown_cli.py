@@ -1337,7 +1337,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
             return subprocess.CompletedProcess(argv, code, output.getvalue(), errors.getvalue())
 
         def request(argv: list[str], *, input: str, timeout: float, **_options: object) -> subprocess.CompletedProcess[str]:
-            self.assertEqual(argv[:4], ["ssh", "-o", "BatchMode=yes", "natedev"])
+            self.assertEqual(argv[:6], ["ssh", "-o", "BatchMode=yes", "-o", "Compression=yes", "natedev"])
             self.assertEqual(timeout, 10.0 if short_timeout else 20.0)
             reply = authority_reply(argv, input)
             self.assertEqual(reply.returncode, 0, reply.stderr)
