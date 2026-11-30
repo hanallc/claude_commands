@@ -255,14 +255,14 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
     from typing import cast
 
     # Tests mock these functions, so the hook keeps the real ones from install time.
-    open_file, write_file, read_link, current_directory = os.open, os.write, os.readlink, os.getcwd
+    open_file, write_file, close_file = os.open, os.write, os.close
+    read_link, current_directory = os.readlink, os.getcwd
     file_status, is_regular, decode = os.stat, stat.S_ISREG, os.fsdecode
     normalize, join = os.path.normpath, os.path.join
     prefixes = tuple(root.rstrip("/") + "/" for root in roots)
     written: set[str] = set()
     write_flags = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC | os.O_EXCL
     copy_names = frozenset({"copy_file", "copy_with_bytecode", "copy_config_file_fixture"})
-    state = {"descriptor": -1}
 
     def under_roots(path: str) -> bool:
         return path.startswith(prefixes) or path in roots
@@ -272,9 +272,12 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
         if entry in written:
             return
         written.add(entry)
-        if state["descriptor"] < 0:
-            state["descriptor"] = open_file(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
-        _ = write_file(state["descriptor"], (entry + "\n").encode("utf-8", "surrogateescape"))
+        # A kept descriptor can name another file after a fork closes descriptors, so open the log each time.
+        descriptor = open_file(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        try:
+            _ = write_file(descriptor, (entry + "\n").encode("utf-8", "surrogateescape"))
+        finally:
+            close_file(descriptor)
 
     def is_file(path: str) -> bool:
         try:
