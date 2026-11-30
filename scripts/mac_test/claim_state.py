@@ -816,8 +816,9 @@ def locked(path: Path, *, wait: bool = True,
     """Hold the lock; a wait past the monotonic deadline raises OperationDeadlineExpired."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with record_after_unlock(), path.open("a+", encoding="utf-8") as lock_file:
-        worker_lifecycle.acquire_flock(lock_file, mode=fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB,
-                                       deadline=deadline)
+        mode = fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB
+        # Pass the descriptor, as flock takes it: test fixtures wrap fcntl.flock by descriptor.
+        worker_lifecycle.acquire_flock(lock_file.fileno(), mode=mode, deadline=deadline)
         try:
             yield
         finally:
