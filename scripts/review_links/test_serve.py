@@ -13023,12 +13023,33 @@ addEventListener('DOMContentLoaded', async () => {
         _ = self.enterContext(patch.object(change_browser, "waiting_changes", return_value=frozenset({"a/C1"})))
         questions = self.enterContext(patch.object(review_page, "waiting_items", return_value=frozenset({"q1"})))
         studio = self.enterContext(patch.object(list_page, "waiting_updates", return_value=frozenset({"L1"})))
+        now = 100.0
+        _ = self.enterContext(patch.object(console, "monotonic", side_effect=lambda: now))
+        seconds = conf.read("review_links").number("page_refresh_seconds")
+
         self.assertEqual(self.post("/console/news", "open=images"), (200, b'{"new": []}'))
+        seen = self.root / change_page.CONSOLE_FOLDER / console.SEEN_NAME
+        initial = seen.read_bytes()
+        written_at = seen.stat().st_mtime_ns
         questions.return_value = frozenset({"q1", "q2"})
+        now += seconds - 1
+        self.assertEqual(self.post("/console/news", "open=images"), (200, b'{"new": []}'))
+        self.assertEqual((questions.call_count, studio.call_count), (1, 1))
+        self.assertEqual(seen.read_bytes(), initial)
+        self.assertEqual(seen.stat().st_mtime_ns, written_at)
+
+        now += 1
         self.assertEqual(self.post("/console/news", "open=images"), (200, b'{"new": ["review"]}'))
+        self.assertEqual(seen.read_bytes(), initial)
         self.assertEqual(self.post("/console/news", "open=review"), (200, b'{"new": []}'))
+        self.assertEqual(self.post("/console/news", "open=images"), (200, b'{"new": []}'))
+        self.assertEqual((questions.call_count, studio.call_count), (2, 2))
+        decoded = cast(dict[str, list[str]], json.loads(seen.read_bytes()))
+        self.assertEqual(decoded["review"], ["q1", "q2"])
+
         # The Rebuilds page names no open page; the marks still follow new items.
         questions.return_value = frozenset({"q1", "q2", "q3"})
+        now += seconds
         self.assertEqual(self.post("/console/news", "open="), (200, b'{"new": ["review"]}'))
         self.assertEqual(self.post("/console/news", "open=settings"), (200, b'{"new": ["review"]}'))
         studio_items, review_questions = {"L1"}, {"q1", "q2", "q3"}
@@ -13037,15 +13058,56 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(self.post("/console/news", "open=review"), (200, b'{"new": []}'))
                 studio_items.add(item)
                 studio.return_value = frozenset(studio_items)
+                now += seconds
                 self.assertEqual(self.post("/console/news", "open=review"), (200, b'{"new": ["studio"]}'))
                 review_questions.add(question)
                 questions.return_value = frozenset(review_questions)
+                now += seconds
                 self.assertEqual(self.post("/console/news", body), (200, b'{"new": ["review"]}'))
         for body in ("open=nowhere", "", "open=images&open=review"):
             with self.subTest(body=body):
                 self.assertEqual(self.post("/console/news", body)[0], 400)
         self.assertEqual(self.request("/console/" + console.SEEN_NAME).status, 404)
         self.assertEqual(self.post("/console/news", "open=review"), (200, b'{"new": []}'))
+
+    def test_concurrent_console_news_shares_one_read_and_leaves_the_seen_lock_free(self) -> None:
+        tabs = threading.Barrier(4)
+        reading, release = threading.Event(), threading.Event()
+        seen_lock = change_page.console_folder(self.root) / console.SEEN_LOCK
+        report = self.server.news_items.report
+
+        def report_together(pages: tuple[console.ConsolePage, ...], opened: str, *,
+                            read_items: Callable[[], console.NewsItemSets]) -> tuple[str, ...]:
+            _ = tabs.wait(timeout=TEST_HANG_GUARD_SECS)
+            return report(pages, opened, read_items=read_items)
+
+        def hold_items(_request: console.NewsRequest) -> frozenset[str]:
+            reading.set()
+            if not release.wait(TEST_HANG_GUARD_SECS):
+                raise AssertionError("The test did not release the news item read.")
+            return frozenset({"L1"})
+
+        with (
+            patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1"}),
+            patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+            patch.object(console, "monotonic", return_value=100.0),
+            patch.object(self.server.news_items, "report", report_together),
+            patch.object(list_page, "waiting_updates", side_effect=hold_items) as read,
+            ThreadPoolExecutor(max_workers=4) as workers,
+        ):
+            requests = [workers.submit(self.post, "/console/news", f"open={page}")
+                        for page in ("studio", "review", "settings", "images")]
+            try:
+                self.assertTrue(reading.wait(TEST_HANG_GUARD_SECS))
+                with file_lock.exclusive(seen_lock, wait=False) as lock:
+                    self.assertIs(lock, file_lock.LockResult.ACQUIRED)
+                self.assertEqual(self.request(studio_page.PAGE_PATH).status, 200)
+                self.assertTrue(all(not request.done() for request in requests))
+            finally:
+                release.set()
+            for request in requests:
+                self.assertEqual(request.result(timeout=TEST_HANG_GUARD_SECS), (200, b'{"new": []}'))
+            read.assert_called_once()
 
     def test_investigation_mark_read_saves_and_reports_refused_or_failed_requests(self) -> None:
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
