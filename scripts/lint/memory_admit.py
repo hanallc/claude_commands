@@ -2338,6 +2338,11 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
                 runs.add(run_owner)
             if not reused:
                 new_started = True
+        elif remote_start_pending and local and not folder_busy and isinstance(order_hold, NoOrderHold):
+            # A row that starts on another machine keeps its place and its own need on natedev.
+            # Rows behind it start in the room that is left (List 705).
+            memory_head_seen = True
+            remaining -= extra
         elif local or folder_busy:
             if folder_busy and isinstance(first_folder_wait, NoWaiter):
                 first_folder_wait = records.stored_waiter(row)

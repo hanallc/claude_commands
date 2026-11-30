@@ -945,10 +945,11 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
                 if not _task_still_exists(task.path):
                     read_errors.difference_update(missing)
             if read_errors:
+                # A thread can hold a capability that its leader lacks, so the kernel can hide one thread alone.
                 access = (_kernel_hidden_process(task.path, pid, task.status, user, caller_capabilities)
-                          if strict and task is leader and read_errors == {EACCES} else UserProcessStatus.UNREADABLE)
+                          if strict and read_errors == {EACCES} else UserProcessStatus.UNREADABLE)
                 if isinstance(access, KernelHiddenProcess):
-                    kernel_hidden[pid] = access
+                    _ = kernel_hidden.setdefault(pid, access)
                 elif access is UserProcessStatus.UNREADABLE:
                     incomplete.add(pid)
             if stop_after_first_use and len(found) > first_path:

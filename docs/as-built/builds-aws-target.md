@@ -783,8 +783,8 @@ The trial folder's UUID supplies the id; `trial_branch_prefix` configures the pr
 At trial end, cleanup lists the trial's remote branch namespace and deletes each branch, including after errors and Ctrl-C.
 The trial installs no signal handler.
 Ctrl-C and terminal command exceptions stop the paired service.
-SIGTERM or SIGHUP to the terminal can skip branch cleanup.
-The separate trial service then runs to its normal end and cleans its boxes.
+SIGTERM or SIGHUP to a standalone terminal can skip branch cleanup.
+The trial controller can then run to its normal end and clean its boxes.
 The paired unit uses `ExecStopPost` with `aws_trial --paired-cleanup <folder>`.
 After a service stop, systemd runs this cleanup after killing the coordinator and its children.
 Cleanup requests termination for all recorded boxes before searching uncertain launches.
@@ -812,6 +812,30 @@ Guest expiry and the AWS expiry function remain independent termination controls
 AWS failures can delay termination beyond the configured expiry and confirmation timeout.
 Gate units also use `ExecStopPost` with `cloud_gate --cleanup`.
 Trials and gate runs use the same attempt cleanup code in `cloud_gate.py`.
+The caller records the exact unit name before it submits a worker or a cleanup command.
+A plain file in the attempt folder stores the registration.
+A detached run keeps a link to the registration in its runtime directory.
+A detached run stop and the queue action that calls it use this record after the local slice ends.
+Ctrl-C in the gate caller uses the same stop check.
+The worker and the cleanup command save their systemd invocation ID before they can use AWS.
+The stop reads the current invocation ID before it calls `systemctl --user stop` for the exact unit.
+The stop skips the unit when it reads a different invocation.
+The submission, cleanup submission, and stop use one lock in the attempt folder.
+Successful cleanup saves the invocation ID in its receipt.
+An invocation that started needs a matching receipt even after systemd collects its unit.
+An ended invocation without a receipt reports unconfirmed AWS cleanup and preserves the record.
+The stop saves the invocation ID in the `.ended` record when it confirms the end without a receipt.
+The detached run can then finish.
+Queue Kill shows `Stop unconfirmed` and logs the unit name.
+The dispatch journal keeps the queue claim while a registered controller has neither a matching receipt nor an end record.
+Reconciliation checks an ended caller's registered units before it checks for bookings.
+The paired trial sweep checks prior controller records even when they have no booking.
+The submission lock protects a trial whose caller is still active.
+The exact stop check records the end when systemd no longer knows the registered unit after a reboot.
+A unit that stays active reports a stop failure with the unit name.
+After any client exit without a matching receipt, the caller checks and stops the exact unit.
+A paired trial reports its recorded costs and unconfirmed cleanup after a stop failure.
+The worker checks for a stop before it starts work.
 The worker installs no signal handler.
 The ledger records each worker's PID, process start identity, and attempt folder.
 Reconciliation preserves live workers and workers whose identity cannot be read.

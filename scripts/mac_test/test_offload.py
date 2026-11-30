@@ -26,7 +26,7 @@ from scripts.build_queue import execution_identity
 from scripts.build_targets import build_targets
 from scripts.direct import verify_mac_offload_test_support
 from scripts.lint import prebuild
-from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS, config_environment,
+from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS,
                                               write_config_fixture,
                                               write_config_fault, commit_config_fixture)
 
@@ -670,9 +670,8 @@ class OffloadSettingsTests(unittest.TestCase):
             + "probe_timeout_s=15\nleftover_timeout_s=10\nunreachable_backoff_s=300\nfree_floor_gib=100\n")
         _ = write_config_fixture(self.root / "build_targets.conf", "platform.mac=macos\nunreachable_wait_seconds=45\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            **config_environment(self.root),
-            **copies_environment(self.root),
-            "MAC_TEST_CONFIG": str(self.settings), "CONF_DIR": str(Path(self.settings).parent),
+            **copies_environment(self.root, configuration=self.settings.parent),
+            "MAC_TEST_CONFIG": str(self.settings),
             "MAC_TEST_STATE_DIR": str(self.root / "state"),
         })))
         _ = self.enterContext(mock.patch.object(Path, "home", return_value=self.root))
@@ -1447,12 +1446,11 @@ class OffloadCommandTests(OffloadCommandFixture):
         self.assertEqual(len(self.events_for("rsync")), 1)
 
     def test_linux_ssh_refuses_before_placement_or_commands(self) -> None:
-        registry = self.root / "build_targets.conf"
+        registry = Path(self.environment["CONF_DIR"]) / "build_targets.conf"
         _ = registry.write_text(
-            "targets=builder\nkind.builder=ssh\nplatform.builder=linux\nsettings.builder=linux.conf\n"
+            f"targets=builder\nkind.builder=ssh\nplatform.builder=linux\nsettings.builder={self.root / 'linux.conf'}\n"
             + UNREACHABLE_WAIT_FIXTURE)
         _ = write_config_fixture(self.root / "linux.conf", "offload=on\nkinds=test\n", template="mac_test")
-        self.environment["BUILD_TARGETS_CONFIG"] = str(registry)
 
         with mock.patch.object(admission_client, "request_placement") as place:
             result = self.command(runner_options=("--target", "builder"), direct_placement=True)
@@ -1472,11 +1470,10 @@ class OffloadCommandTests(OffloadCommandFixture):
         self.sync_config()
         linux_settings = self.root / "linux.conf"
         _ = write_config_fixture(linux_settings, "offload=on\nhost=fixture-linux\nkinds=test\n", template="mac_test")
-        registry = self.root / "build_targets.conf"
+        registry = Path(self.environment["CONF_DIR"]) / "build_targets.conf"
         _ = registry.write_text("targets=mac,builder\nkind.mac=ssh\nplatform.mac=macos\n"
             + f"settings.mac={alternate}\nkind.builder=ssh\nplatform.builder=linux\nsettings.builder={linux_settings}\n"
             + UNREACHABLE_WAIT_FIXTURE)
-        self.environment["BUILD_TARGETS_CONFIG"] = str(registry)
         request_placement = admission_client.request_placement
 
         def submit(request: wire.PlacementRequest
@@ -1758,14 +1755,16 @@ class OffloadCommandTests(OffloadCommandFixture):
         self.assertEqual(attempt["cleanup"], "unconfirmed")
         self.assertIsNone(attempt["unresolved_count"])
 
-    def test_copy_refusal_keeps_rsync_stderr_in_output_and_the_result(self) -> None:
-        self.fixture["rsync_status"] = 23
+    def copy_refusal_stub(self, status: int, first_line: str, second_line: str) -> None:
+        """Make the fixture rsync print two stderr lines and exit with the status."""
+        self.fixture["rsync_status"] = status
         self.sync_fixture()
         stub = self.bin_directory / "command-stub"
-        source = stub.read_text().replace('    exit "$rsync_status"',
-            "    printf '%s\\n' 'rsync: destination denied' 'rsync error: code 23' >&2\n"
-            + '    exit "$rsync_status"')
-        _ = stub.write_text(source)
+        _ = stub.write_text(stub.read_text().replace('    exit "$rsync_status"',
+            f"    printf '%s\\n' '{first_line}' '{second_line}' >&2\n" + '    exit "$rsync_status"'))
+
+    def test_copy_refusal_keeps_rsync_stderr_in_output_and_the_result(self) -> None:
+        self.copy_refusal_stub(23, "rsync: destination denied", "rsync error: code 23")
 
         result = self.command()
 
@@ -1784,23 +1783,25 @@ class OffloadCommandTests(OffloadCommandFixture):
         self.assertNotIn("holder", self.wire_result())
         self.assertFalse((self.state_directory / "mirror-busy-hana.until").exists())
 
-        self.fixture["rsync_status"] = 12
-        self.sync_fixture()
+    def assert_busy_mirror_copy_names_the_holder(self, check: str) -> None:
+        # Each check is a separate test, so no earlier fixture placement holds the Mac scope (List 519).
+        self.copy_refusal_stub(12, f"copies: /mirror/hana: busy; held by session reader ({check})",
+                               "rsync error: code 12")
         backoff = self.state_directory / "mirror-busy-hana.until"
-        for check in ("mirror lease", "mirror process check"):
-            with self.subTest(check=check):
-                _ = stub.write_text(source.replace(
-                    "rsync: destination denied", f"copies: /mirror/hana: busy; held by session reader ({check})",
-                ).replace("code 23", "code 12"))
-                before = len(self.events_for("rsync"))
-                result = self.command(runner_options=("--target", "mac"))
-                self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
-                self.assert_wire("declined", "busy")
-                self.assertEqual(self.wire_result().get("holder"), f"last recorded mirror session reader ({check})")
-                self.assertEqual(len(self.events_for("rsync")), before + 1)
-                self.assertGreater(float(backoff.read_text()), time.time())
-                self.assertFalse(self.claim_file.exists())
-                backoff.unlink()
+        before = len(self.events_for("rsync"))
+        result = self.command(runner_options=("--target", "mac"))
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assert_wire("declined", "busy")
+        self.assertEqual(self.wire_result().get("holder"), f"last recorded mirror session reader ({check})")
+        self.assertEqual(len(self.events_for("rsync")), before + 1)
+        self.assertGreater(float(backoff.read_text()), time.time())
+        self.assertFalse(self.claim_file.exists())
+
+    def test_a_busy_mirror_lease_copy_names_the_holder(self) -> None:
+        self.assert_busy_mirror_copy_names_the_holder("mirror lease")
+
+    def test_a_busy_mirror_process_check_copy_names_the_holder(self) -> None:
+        self.assert_busy_mirror_copy_names_the_holder("mirror process check")
 
     def test_tracked_script_transfer_keeps_the_failed_command_error(self) -> None:
         controller = offload.ProcessController()

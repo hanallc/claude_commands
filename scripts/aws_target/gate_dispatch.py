@@ -5,6 +5,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
+import sys
 import time
 from typing import Literal, cast
 
@@ -14,6 +15,7 @@ from scripts.aws_target.ledger import (
 from scripts.build_queue import placement, snapshot_codec
 from scripts.lib.atomic_file import create_text_atomic, sync_folder, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
+from scripts.lib.process_stop import GateController
 
 
 def gate_dispatch_binding_path(sidecar: Path) -> Path:
@@ -127,6 +129,14 @@ class GateDispatchJournal:
                 if record.state != "prelaunch":
                     sync_folder(self.path.parent)
                     return record.state
+                try:
+                    controller_pending = any(controller for folder in record.folders
+                                             for controller in GateController.pending_in(folder))
+                except (OSError, ValueError, RecursionError) as error:
+                    print(f'Gate controller evidence is unavailable. {error}', file=sys.stderr, flush=True)
+                    controller_pending = True
+                if controller_pending:
+                    return placement.DispatchPathPending('launch settlement is pending')
                 state: GateDispatchSettlement = "no launch"
                 if record.folders:
                     book = CostLedger(record.binding.directory)
@@ -155,5 +165,5 @@ class GateDispatchJournal:
                         sync_folder(book.directory)
                 write_text_atomic(self.path, _gate_dispatch_text(replace(record, state=state)))
                 return state
-        except (OSError, ValueError, KeyError, TypeError) as error:
+        except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
             return placement.DispatchPathPending(f'Local AWS dispatch evidence is unavailable. {error}')

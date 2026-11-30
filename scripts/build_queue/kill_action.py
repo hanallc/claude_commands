@@ -1126,6 +1126,11 @@ class KillActions:
             return self._finish(action, {**action.result, "stop": StopState.ALREADY_ENDED})
         if not process_stop.slice_has_ended(route.run_slice):
             return action
+        units = process_stop.unconfirmed_gate_controllers(route.run_slice)
+        if units:
+            print(f"review-links build kill {action.run.reference}: cleanup unconfirmed for {', '.join(units)}",
+                  file=sys.stderr)
+            return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED})
         return self._stopped(action)
 
     def _refuse_detached(self, action: SavedKillAction) -> SavedKillAction:

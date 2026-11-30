@@ -16,6 +16,7 @@ from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import remote
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import accounts_page
+from scripts.whoami import run_out
 
 
 fetch_session_counts = cast(Callable[[], int], getattr(accounts, "_fetch_session_counts"))
@@ -38,6 +39,7 @@ class PeerCountsTests(unittest.TestCase):
             "AGENT_NOTES_DIR": str(home / "notes"), "USER_ZONE": "America/New_York",
         }))
         _ = self.enterContext(patch.object(accounts, "datetime", PeerCountsClock))
+        _ = self.enterContext(patch.object(run_out, "READINGS_LOG", home / "readings.jsonl"))
         _ = write_config_fixture(accounts.read_account_settings().source.parent / "statusline.conf")
         self.cache = home / ".local/state/accounts/peer_session_counts.json"
         self.cache.parent.mkdir(parents=True)
@@ -91,3 +93,12 @@ class PeerCountsTests(unittest.TestCase):
 
                 self.assertIn("<li>mac unavailable: counts are natedev only</li>", page)
                 self.assertNotIn("mac counts from", page)
+
+    def test_board_reports_one_problem_for_an_unreadable_peer_claude_registry(self) -> None:
+        _ = self.cache.write_text(json.dumps({"machine": "mac",
+            "at": PeerCountsClock.now(timezone.utc).isoformat(), "accounts": {}, "claude_registry_unreadable": True}))
+
+        page = self.board()
+
+        self.assertEqual(page.count("<li>mac Claude sessions unreadable: Claude counts are natedev only</li>"), 1)
+        self.assertNotIn("mac unavailable", page)

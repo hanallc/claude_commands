@@ -73,6 +73,7 @@ if TYPE_CHECKING:
 RSYNC_RECEIVER_WRITE_TIME_FLAGS = "-rlpc"
 LEGACY_WORKER_HOLD_REASON = "legacy crate worker"
 CLONE_STAGE = ".gate-clone"
+active_remote_leases: ContextVar[tuple[tuple[Path, str], ...]] = ContextVar("active_remote_leases", default=())
 PREPARED_GATE_FD = "BUILDLOG_PREPARED_GATE_FD"
 # A gate reads its placement from these. The gate takes them from its own first step.
 CALLER_PLACEMENT_VARIABLES = ("BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE", "BUILDLOG_PLACEMENT_SIDECAR")
@@ -410,9 +411,9 @@ class CopiesConfiguration:
 
 
 def config_settings() -> tuple[Path, dict[str, str]]:
-    path = Path(os.environ.get("COPIES_CONFIG") or Path(__file__).resolve().parents[2] / "config/copies.conf")
-    path = path.expanduser()
-    return path, conf.read(path).values()
+    source = "copies" if os.environ.get("CONF_DIR") else Path(__file__).resolve().parents[2] / "config/copies.conf"
+    settings = conf.read(source)
+    return settings.source, settings.values()
 
 
 def load_config() -> CopiesConfiguration:
@@ -1535,6 +1536,12 @@ except SystemExit as error:
 """
 
 
+def launches_copy_gate(command: Sequence[str]) -> bool:
+    """Check that a copy run starts the copy's own gate script, the one launch that takes the prepared handoff."""
+    program = parse_command_program(command, keep_path=True)
+    return not isinstance(program, OtherCommand) and Path(program[0]) in (Path(GATE_SCRIPT), Path("{tree}") / GATE_SCRIPT)
+
+
 def gate_command_source_check(command: Sequence[str], *,
                               numbered_copy: bool = False) -> Callable[[Path], None] | None:
     """Select the parser checkout for a gate script."""
@@ -2306,12 +2313,38 @@ def remote_host_lease(host: str, *, exclusive: bool) -> Generator[None]:
 @contextmanager
 def remote_lease(mirror: RemoteMirror) -> Generator[None]:
     """Take the mirror lease before admission, claims and record locks."""
-    with _remote_mirror_lock(mirror.host, remote_lease_path(mirror)) as state:
+    path = remote_lease_path(mirror)
+    with _remote_mirror_lock(mirror.host, path) as state:
         if state is file_lock.LockResult.BUSY:
-            record = remote_record_path(mirror)
-            session = read_remote_mirror(record).session if record.exists() else mirror.session
-            raise BusyRemoteMirror(f"{mirror.host}:{mirror.path}: busy; held by session {session}")
-        yield
+            raise BusyRemoteMirror(f"{mirror.host}:{mirror.path}: busy; {_remote_lease_holder(path)}")
+        token = active_remote_leases.set((*active_remote_leases.get(), (path, mirror.session)))
+        try:
+            yield
+        finally:
+            active_remote_leases.reset(token)
+
+
+def _remote_lease_holder(path: Path) -> str:
+    """Find the session of the process that holds the lock."""
+    for held_path, session in active_remote_leases.get():
+        if path == held_path and session and session.isprintable():
+            return f"held by session {session}"
+    pid = file_lock.lock_holder(str(path))
+    if pid is None:
+        return "holder unavailable"
+
+    from scripts.build_hold import owning_session
+    from scripts.herdr import herdr
+
+    try:
+        environment = herdr.process_environment(pid)
+    except OSError:
+        environment = {}
+    owner = owning_session.owning_session(environment)
+    session = owner.session_id if isinstance(owner, owning_session.OwningSession) else environment.get("CODEX_THREAD_ID", "")
+    if file_lock.lock_holder(str(path)) != pid:
+        return "holder unavailable"
+    return f"held by session {session}" if session and session.isprintable() else f"held by pid {pid}"
 
 
 @contextmanager
@@ -2882,6 +2915,11 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
         else:
             source_arguments = [part.replace("{tree}", str(source)) for part in command]
             targets = first_step.gate_targets(source_arguments, source, args.targets)
+            if targets and not launches_copy_gate(command):
+                # Only the copy's own gate script takes the prepared handoff, so another gate cannot take AWS.
+                targets = first_step.direct_gate_targets(targets)
+                if not targets:
+                    raise CopyError("A gate outside the copy requires natedev or mac-linux")
             prepared = scope.enter_context(_command_copy(owner, source, policy, command, merge=merge,
                                                          gate_targets=targets, check_source=check_source))
             tree = prepared.tree

@@ -510,7 +510,7 @@ def resolve_model(args: Arguments, role: str, env: dict[str, str]) -> tuple[str,
         refuse(str(error))
     result = call(["bash", "-c", '''source "$1" &&
 { IFS= read -r -d "" table; _models_table_load "$table"; } || exit 2
-export MODELS_LAUNCH_CONFIGURATION MODELS_CONFIG_FILE
+export MODELS_LAUNCH_CONFIGURATION
 agents_resolve "$2" || exit 2
 if [[ -n "$3" || -n "$4" ]]; then
  pair="${3:-$AGENT_WORD}"
@@ -1088,6 +1088,10 @@ def main() -> int:
     args = parse_arguments()
     if quota_state.no_worker_mode():
         refuse(quota_state.NO_WORKER_START)
+    from scripts.worktree.worktree_records import resolve_saved_path
+
+    if args.cwd:
+        args.cwd = str(resolve_saved_path(Path(args.cwd).expanduser().absolute()))
     if args.role == "simplify":
         # Only the simplify role starts the daily review; other roles skip this import.
         from scripts.direct import simplify_daily
@@ -1100,7 +1104,8 @@ def main() -> int:
         return execute_consultation(args, cwd)
     if args.target == "durable-design-role":
         return submission_result(execute_durable(args))
-    cwd, prompt = Path(args.cwd).expanduser().resolve(), Path(args.prompt).expanduser().resolve()
+    cwd = Path(args.cwd).expanduser().resolve()
+    prompt = resolve_saved_path(Path(args.prompt).expanduser().absolute()).resolve()
     if not cwd.is_dir() or not prompt.is_file():
         refuse("--cwd must be a directory and --prompt must be a readable file")
     if args.operation == AssignmentOperation.ASTRA_REVIEW:
