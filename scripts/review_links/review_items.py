@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import sys
 from zoneinfo import ZoneInfo
-from typing import TYPE_CHECKING, ClassVar, Protocol, cast, override
+from typing import TYPE_CHECKING, Protocol, cast, override
 
 from scripts.production import unit_lookup, showrunner_tree
 from scripts.agents.remote import local_machine
@@ -47,9 +47,7 @@ def source_stamp(path: Path) -> record_store.FileStamp:
 
 
 class ReviewSourceStamps(list[Path]):
-    """Record each source and its parent before a snapshot reads them."""
-    stamp_parents: ClassVar[bool] = True
-
+    """Record each file or directory before a snapshot reads it."""
     def __init__(self) -> None:
         super().__init__()
         self.before_read: dict[Path, record_store.FileStamp] = {}
@@ -82,9 +80,8 @@ class ReviewSourceStamps(list[Path]):
     @override
     def append(self, path: Path, /) -> None:
         super().append(path)
-        for source in (path, path.parent) if self.stamp_parents else (path,):
-            if source not in self.before_read:
-                self.before_read[source] = source_stamp(source)
+        if path not in self.before_read:
+            self.before_read[path] = source_stamp(path)
 
     @override
     def extend(self, paths: Iterable[Path], /) -> None:
@@ -94,9 +91,6 @@ class ReviewSourceStamps(list[Path]):
 
 class LinkedReviewSourceStamps(ReviewSourceStamps):
     """Track the projection that Studio reads for its linked reviews."""
-    # The readers add each directory they enumerate.
-    stamp_parents: ClassVar[bool] = False
-
     def __init__(self) -> None:
         super().__init__()
         self.retry_without_stamps: bool = False
