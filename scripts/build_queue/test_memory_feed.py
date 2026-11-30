@@ -1614,6 +1614,19 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertEqual([row.get("place") for row in page["waiters"]], [1, 3, 4, 5])
         self.assertEqual(page["waiters"][0].get("order_note"), "Took the place of its failed run.")
 
+    def test_kept_place_feed_names_the_verify_and_step_of_its_run(self) -> None:
+        # List 834: a kept place fills the Verify and Step cells as a run row does.
+        names = read_step_names()
+        cases = (("verify-lint", "mend", ("lint", "mend")),
+                 ("test-affected", "test-affected", ("", "test affected")),
+                 ("verify-test", "", ("test", "")))
+        for job, failed_step, expected in cases:
+            with self.subTest(job=job):
+                kept = admission_records.HeldPlace("queue", "fixture", job, 85, 90, 1890,
+                    "4242-99", ("natedev",), 1, "failed", failed_step=failed_step, position=1)
+                row = memory_feed.held_place_row(kept, UTC, names)
+                self.assertEqual((row["verify"], row["step"]), expected)
+
     def test_kept_place_follows_a_ci_job_that_started_before_it(self) -> None:
         from scripts.build_queue import build_queue
 

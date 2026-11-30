@@ -354,7 +354,7 @@ def register_output(output: Path) -> str:
             + '</style><pre>' + html.escape(text) + '</pre><script>'
             + 'document.title="output-size:"+Math.ceil(document.body.getBoundingClientRect().height)'
             + '</script>', encoding="utf-8")
-        chrome = ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
+        chrome = ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--hide-scrollbars",
             "--force-device-scale-factor=1",
             "--no-default-browser-check", "--no-first-run", f"--user-data-dir={folder / 'profile'}",
         ]

@@ -27,7 +27,7 @@ from scripts.build_queue.memory_files import PAGE_NAME
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.lib import test_hang_guard
-from scripts.lib.build_steps import RECORDED_STEP_NAMES
+from scripts.lib.build_steps import RECORDED_STEP_NAMES, read_step_names
 from scripts.message import unit_labels
 from scripts.review_links import page_frame
 from scripts.review_links.browser_test_support import chrome_page_dom
@@ -596,7 +596,8 @@ class MemoryHoverTests(unittest.TestCase):
                 "walk": [{"name": "phases", "queued": True, "last_move": move}],
                 "waiters": [{"name": "report", "since": 100, "need": 1, "place": 2, "last_move": move},
                             {"name": "fps", "since": 100, "need": 1, "place": 3}],
-                "held_places": [{"kind": "held", "position": 4, "unit": "queue", "kept_until": "22:37 PST"}]}
+                "held_places": [{"kind": "held", "position": 4, "unit": "queue", "verify": "", "step": "",
+                                 "kept_until": "22:37 PST"}]}
         rendered, running_tip, waiting_tip = cast(tuple[str, str, str], self.page_expression(
             "(renderWalk(data), [$('walk').innerHTML, tooltipHtml('moved:row:fixture-run-0', data),"
             + " tooltipHtml('moved:wait:fixture-wait-0', data)])", data, walk=True))
@@ -1584,6 +1585,8 @@ document.querySelector('#result').textContent = JSON.stringify([
         self.assertNotIn("wait", table.get("class", "").split())
         self.assertEqual([table.findtext(f"./td[@class='{name}']") for name in ("place", "duration")],
                          ["2", "until 22:37"])
+        # List 834: the kept place shows its Verify and Step in the cells of a run row.
+        self.assertEqual((table.findtext("./td[@class='verify']"), step_text(table, "./th[@class='step']")), ("lint", "mend"))
         self.assertEqual(len(table), len(grid.findall(".//tr[@class='queue-head']/th")))
         self.assertEqual(sum(int(cell.get("colspan", "1")) for cell in table), len(grid.findall(".//thead/tr/th")))
         action = table.find("./td[@class='row-action']")
@@ -1671,7 +1674,7 @@ document.querySelector('#result').textContent = JSON.stringify([
             with self.subTest(job=job):
                 kept = admission_records.HeldPlace("queue", "fixture", job, now - 60, now, now + 60,
                     "4242-99", ("natedev",), 1, "failed", failed_step="lint", position=2)
-                row = memory_feed.held_place_row(kept, UTC)
+                row = memory_feed.held_place_row(kept, UTC, read_step_names())
                 html = self.page_expression("tooltipHtml('held:4242-99', data)", {"held_places": [row]}, walk=True)
                 self.assertIn(f"({expected})", str(html))
 
@@ -1693,7 +1696,8 @@ document.querySelector('#result').textContent = JSON.stringify([
     def kept_place_row() -> dict[str, object]:
         return {"kind": "held", "key": "4242-99", "since": 50, "position": 2, "unit": "queue",
                 "failed_run": "4242-99", "failed_step": "lint", "failed_at": "22:07 PST",
-                "kept_until": "22:37 PST", "targets": ["natedev", "mac-linux"], "match_rule": "same repository and job"}
+                "kept_until": "22:37 PST", "targets": ["natedev", "mac-linux"], "match_rule": "same repository and job",
+                "verify": "lint", "step": "mend"}
 
     def test_guest_row_shows_confirmation_and_caller(self) -> None:
         for guest, state in (({"guest_run": {"attempt": "fixture-attempt"}}, ""),
