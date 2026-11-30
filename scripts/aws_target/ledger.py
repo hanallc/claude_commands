@@ -12,7 +12,7 @@ from enum import Enum
 import fcntl
 from hashlib import sha256
 import json
-from math import ceil, inf
+from math import ceil, inf, isfinite
 import os
 from pathlib import Path
 import re
@@ -481,11 +481,20 @@ class SpotQuotaPool:
 @dataclass(frozen=True)
 class GateQuotaRefusal:
     pool: SpotQuotaPool
+    # Keep the live count as historical evidence. No rule reads it.
     live_vcpus_at_refusal: int
     at: int
 
-    def is_active(self, live_vcpus: int, now: float, cooldown: float) -> bool:
-        return live_vcpus >= self.live_vcpus_at_refusal and now < self.at + cooldown
+    def within_cooldown(self, now: float, cooldown: float) -> bool:
+        return now < self.at + cooldown
+
+
+@dataclass(frozen=True)
+class NoGateLaunchSend:
+    """The launch has no confirmed send time."""
+
+
+NO_GATE_LAUNCH_SEND = NoGateLaunchSend()
 
 
 @dataclass(frozen=True)
@@ -848,11 +857,8 @@ class LedgerEvidence:
                 counts[pool] = counts.get(pool, 0) + gate_vcpus(row.instance_type)
         return counts
 
-    def clear_ended_quota_refusals(self, now: float, cooldown: float) -> None:
-        if self.gate_quota_refusals:
-            counts = self.live_gate_vcpus(now)
-            self.gate_quota_refusals = [row for row in self.gate_quota_refusals
-                                        if row.is_active(counts.get(row.pool, 0), now, cooldown)]
+    def clear_expired_quota_refusals(self, now: float, cooldown: float) -> None:
+        self.gate_quota_refusals = [row for row in self.gate_quota_refusals if row.within_cooldown(now, cooldown)]
 
 
 class ObservationRejected(ValueError):
@@ -2841,17 +2847,21 @@ class CostLedger:
             self._save(state)
 
     def record_gate_quota_refusal(self, pool: SpotQuotaPool, now: float) -> None:
-        """Save the time and live vCPU count for the refused quota class."""
+        """Save the latest refusal time and live vCPU count for the pool."""
         with self._locked() as state:
+            at = int(now)
+            if any(row.pool == pool and row.at > at for row in state.gate_quota_refusals):
+                return
             state.gate_quota_refusals = [row for row in state.gate_quota_refusals if row.pool != pool]
-            state.gate_quota_refusals.append(GateQuotaRefusal(pool, state.live_gate_vcpus(now).get(pool, 0), int(now)))
+            state.gate_quota_refusals.append(GateQuotaRefusal(pool, state.live_gate_vcpus(now).get(pool, 0), at))
             self._save(state)
 
     def resolve_gate(self, attempt: str, outcome: GateRunning | GateAbsent | GateTerminated, *, instance_type: str = '',
                      expected_owner: GateWorkerOwner | GateOwnerUnknown | NoGateCleanupOwnerCheck = NO_GATE_CLEANUP_OWNER_CHECK,
                      cleanup: GateCleanupTargets | GateCleanupNotStarted = GATE_CLEANUP_NOT_STARTED,
+                     launch_sent_at: float | NoGateLaunchSend = NO_GATE_LAUNCH_SEND,
                      lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available') -> None:
-        """Preserve confirmed termination against every later outcome."""
+        """Preserve termination and clear quota refusals only with a later launch send."""
         with self._locked(lock_wait=lock_wait) as state:
             if isinstance(expected_owner, NoGateCleanupOwnerCheck):
                 booking = next((row for row in state.gate_reservations if row.attempt == attempt), None)
@@ -2879,15 +2889,18 @@ class CostLedger:
                 try:
                     cooldown = conf.read_or_repository('cloud_gate').whole('capacity_cooldown_seconds')
                 except conf.Unusable:
-                    # Save the outcome and clear marks by count even if the cooldown is unavailable.
+                    # Keep refusal marks when the cooldown is unavailable.
                     pass
-            if isinstance(outcome, GateRunning):
-                # Clear expired marks before this launch increases the count.
-                state.clear_ended_quota_refusals(now, cooldown)
             state.gate_reservations = [replace(row, state=outcome, instance_type=instance_type or row.instance_type,
                                                cleanup=GATE_CLEANUP_NOT_STARTED)
                                        if row.attempt == attempt else row for row in state.gate_reservations]
-            state.clear_ended_quota_refusals(now, cooldown)
+            if (isinstance(outcome, GateRunning) and booking is not None
+                and not isinstance(launch_sent_at, NoGateLaunchSend) and isfinite(launch_sent_at)):
+                pool = SpotQuotaPool(booking.region, spot_quota_class(instance_type or booking.instance_type))
+                # An integer refusal time cannot establish order within the same second.
+                state.gate_quota_refusals = [row for row in state.gate_quota_refusals
+                                            if row.pool != pool or launch_sent_at < row.at + 1]
+            state.clear_expired_quota_refusals(now, cooldown)
             self.price_gates(state, self.read_bills(), now)
             self._save(state)
 
