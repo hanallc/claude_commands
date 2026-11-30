@@ -145,8 +145,8 @@ Helpers retain these values until the agent starts.
 ## Bare starts
 
 `scripts/accounts/bin/claude` and `scripts/accounts/bin/codex` call `accounts.py exec --bare`.
-The system does not yet add `scripts/accounts/bin` to `PATH` on either machine.
-Bare starts need that directory before `~/.local/bin` on `PATH`.
+Login shells on both machines put `scripts/accounts/bin` before `~/.local/bin` on `PATH`.
+The nixos repo sets it in `modules/linux/shell.nix` and `modules/darwin/shell.nix`.
 `--bare` keeps the caller's account and passes the original arguments to the executable.
 It also keeps the caller's `CLAUDE_CODE_REMOTE_MEMORY_DIR`.
 Each bare start checks the shell in its current directory.
