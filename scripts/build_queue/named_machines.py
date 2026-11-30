@@ -65,8 +65,8 @@ def requested_machines(request: wire.Request) -> tuple[str, ...]:
 
 
 def refusal(machines: tuple[str, ...], role: NotShowrunner) -> str:
-    return (f"named machines ({', '.join(machines)}) need a showrunner; the caller is {role.reason}. "
-            + "Ask your showrunner for this run.")
+    return (f"{wire.NAMED_MACHINES_RULE} This run names {', '.join(machines)}, and the caller is {role.reason}. "
+            + "Drop the machine names to use the configured machines, or ask your showrunner for this run.")
 
 
 def _process_stat(proc: Path, pid: int) -> _ProcessStat | None:
