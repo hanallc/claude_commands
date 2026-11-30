@@ -1595,6 +1595,13 @@ type ImmediateReviewRecords = ReviewRecords | Literal[LinkedReviewRead.FROM_DISK
 type ReviewDisplay = ReviewRecords | Literal[LinkedReviewRead.AFTER_RENDER]
 
 
+@dataclass(frozen=True)
+class FullReviewRead:
+    """Hold one complete Review read, so a key it lacks is also absent from disk."""
+
+    records: ReviewRecords
+
+
 def _review_detail_keys(item: the_list.ListItem, *, change_keys: frozenset[str] = NO_CHANGE_KEYS) -> tuple[str, ...]:
     keys = tuple(key for key in linked_review_keys(item) if key not in change_keys)
     report = item.report
@@ -1668,12 +1675,14 @@ def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetim
     return '<div data-list-review-links>' + links + '</div>'
 
 
-def render_review_updates(root: Path, members: staff.StaffSnapshot, review_records: ImmediateReviewRecords) -> str:
+def render_review_updates(root: Path, members: staff.StaffSnapshot,
+                          review_records: ImmediateReviewRecords | FullReviewRead) -> str:
     """Render Review links and report details for items on the List."""
     entries = [entry for entry in records() if _review_detail_keys(entry.item)]
     if not entries:
         return ""
-    reviews = linked_reviews(root, members, review_records, (entry.item for entry in entries))
+    reviews = (review_records.records if isinstance(review_records, FullReviewRead)
+               else linked_reviews(root, members, review_records, (entry.item for entry in entries)))
     today = the_list.now()
     changes = review_page.read_linked_changes(root, {key for entry in entries for key in entry.item.reviews},
                                              members, zone=user_zone())
@@ -6763,7 +6772,8 @@ async function refreshListCounts(source){
   versions.get(row.dataset.key)===row.dataset.listReviewVersion;
  try{
   const markup=await readListCounts(source);
-  if(source!==listCountsSource()) return;
+  // A failed read keeps the rows on Checking; the next page refresh reads them again.
+  if(source!==listCountsSource() || markup===undefined) return;
   const rows=pendingRows().filter(wasRequested);
   tableView.preserveRecordRowTop(()=>updateLinkedRows(rows,fillListCounts(source,markup)));
  }catch(_){}finally{
@@ -6772,7 +6782,7 @@ async function refreshListCounts(source){
  }
 }
 function fillListCounts(footer,markup){
- if(markup!==undefined) footer.innerHTML=markup;
+ footer.innerHTML=markup;
  const updates=new Map();
  for(const update of footer.querySelectorAll('template[data-list-review-key]')){
   updates.set(decodeURIComponent(update.dataset.listReviewKey),update);

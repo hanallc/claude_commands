@@ -9989,11 +9989,10 @@ window.fetch=(url,options)=>{
  check(summary(1).textContent==='Checking linked reviews…',
   'The old response also skips the changed row.');
  check(requests.length===2,'The latest snapshot starts one follow-up without another refresh.');
- const timedOut=changed(summary(1));
  deadlines.get(requests[1].signal).timer.abort();
- await timedOut;
- check(summary(1).textContent===UNAVAILABLE && document.querySelector('.list-toggle').matches(':enabled'),
-  'A timeout leaves the row usable and identifies the unavailable status.');
+ for(let turn=0;turn<10;turn++) await new Promise(resolve=>setTimeout(resolve,0));
+ check(summary(1).textContent==='Checking linked reviews…' && document.querySelector('.list-toggle').matches(':enabled'),
+  'A timeout leaves the row usable and keeps it on Checking for the next read.');
  check(requests.length===2,'A timeout does not repeat the same request.');
  await refresh();
  const loaded=changed(footer());
@@ -10035,8 +10034,7 @@ window.fetch=(url,options)=>{
 </script>""".replace("UPDATED_PAGE", json.dumps(refreshed).replace("</", "<\\/")).replace(
             "COUNTS_ONLY_PAGE", json.dumps(counts_only).replace("</", "<\\/")).replace(
             "FIRST_UPDATES", json.dumps(first_updates).replace("</", "<\\/")).replace(
-            "CURRENT_UPDATES", json.dumps(current_updates).replace("</", "<\\/")).replace(
-            "UNAVAILABLE", json.dumps(list_page.REVIEW_UNAVAILABLE))
+            "CURRENT_UPDATES", json.dumps(current_updates).replace("</", "<\\/"))
         self.browser_actions(markup, setup, probe)
 
     def test_counts_use_status_line_readers(self) -> None:
