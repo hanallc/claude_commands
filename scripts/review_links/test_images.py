@@ -1255,7 +1255,7 @@ window.fetch = async (url, options) => {
         await new Promise(resolve => { release = resolve; });
         return new Response(JSON.stringify({reason:'The producer is offline.'}), {status:503});
       }
-      return new Response(JSON.stringify({notice:'This picture was removed; your words went to shot-owner.'}));
+      return new Response(JSON.stringify({state:'done', notice:'This picture was removed.'}));
     }
     return new Response(FRESH);
   }
@@ -1288,8 +1288,8 @@ window.fetch = async (url, options) => {
    form().querySelector('[value=feedback]').click();
    await until('The confirmed send removes the form.', () => !form());
    check(posts.length === 2 && posts[0] === posts[1], 'The retry submits the same request.');
-   check(find('[data-image-notice]').textContent === 'This picture was removed; your words went to shot-owner.'
-     && !find('[data-image-notice]').hidden, 'The page names the recipient after success.');
+   check(!find('[data-image-notice]') && !document.body.innerText.includes('was removed'),
+     'The page shows no second message after the send.');
  } catch(error) { failures.push(String(error)); }
  await realFetch('/results', {method:'POST', body:JSON.stringify(failures)});
 })();</script>"""
@@ -3398,7 +3398,7 @@ function refreshImages() {
                           "feedback_round": images.feedback_round(set())})
         status, _, answer = self.http("POST", images.PAGE_PATH, body)
         self.assertEqual(status, 200)
-        self.assertIn(f"This picture was removed; your words went to shot-owner and {producer.name}.", answer.decode())
+        self.assertNotIn("notice", answer.decode())
         saved = the_list.load(keeper.id, item.id)
         self.assertIs(saved.state, the_list.ItemState.WORKING)
         self.assertIsInstance(saved.log[-1].what, str)
@@ -3432,7 +3432,7 @@ function refreshImages() {
         self.assertEqual(self.http("POST", released + "/send")[0], 200)
         status, _, answer = self.http("GET", released)
         self.assertEqual(status, 200, answer)
-        self.assertIn(f"This picture was removed; your words went to shot-owner and {producer.name}.".encode(), answer)
+        self.assertNotIn(b"notice", answer)
         self.assertEqual(self.http("GET", released)[2], answer)
         saved = the_list.load(keeper.id, item.id)
         self.assertIs(saved.state, the_list.ItemState.WORKING)
@@ -3526,7 +3526,7 @@ function refreshImages() {
             verified = {**stale, "receiver": shown}
             status, _, answer = self.http("POST", images.PAGE_PATH, urlencode(verified))
             self.assertEqual(status, 200, answer)
-            self.assertIn(f"This picture was removed; your words went to {shown}.".encode(), answer)
+            self.assertNotIn(b"notice", answer)
             self.assertEqual(self.http("POST", images.PAGE_PATH, urlencode(retry))[0], 200)
 
         self.assertEqual(calls, [(self.owner_id(), key), *([(producer.id, key)] * 4)])

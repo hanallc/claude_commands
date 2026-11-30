@@ -876,6 +876,7 @@ An unknown prior account supplies no rate.
 The **used / hour** tooltip shows the source of the rate:
 
 - **Whole last hour** lists the first and last readings that count in the lookback.
+- **No rise in the last hour** applies when the whole-window rate finds no rise. Weekly readings rise in whole points, so a slow account can hold no rise for a full hour. The rate then counts from the reading before the last rise to the newest reading. The tooltip lists those two readings. The search stops at a gap over 15 minutes, at an excluded span such as a weekly reset, or at `rate.last_rise_reach_minutes` (180), so an idle account keeps no rate. A rise inside the lookback keeps the whole-window rate.
 - **Partial data** lists the minutes that count since the move. The page can mix this rate with the last known good rate.
 - **Last known good** lists the prior account, rate, and move time for each role with a known rate.
 

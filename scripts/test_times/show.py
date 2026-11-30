@@ -560,6 +560,56 @@ def test(connection: sqlite3.Connection, host: str, text: str, runs: int) -> Non
                 output, f"no tests recorded matching {text}")
 
 
+def main_line(repo: Path) -> tuple[str, frozenset[str]]:
+    """Name the origin/main tip and the commits on its first-parent line.
+
+    A run is a run of main only when main pointed at its exact commit. A candidate tip that a merge took later
+    is an ancestor of main but is not on this line.
+    """
+    tip = ranking_git(repo, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}").strip()
+    return tip, frozenset(ranking_git(repo, "rev-list", "--first-parent", tip).split())
+
+
+def run_place(host: str) -> str:
+    return "aws" if host.startswith(AWS_HOST_PREFIX) or "compute.internal" in host else host
+
+
+def reds(connection: sqlite3.Connection, repo: Path, text: str, days: int) -> None:
+    """Split red results of matching tests into runs of main and runs of candidate tips."""
+    since = cutoff(days)
+    tip, main = main_line(repo)
+    print(f"main line: first parents of origin/main {tip[:10]}", file=sys.stderr)
+    rows = query(connection, """
+        SELECT t.started_at, t.run_id, r.host, r.sha, t.suite, t.module, t.test, t.status
+        FROM gate_tests t JOIN gate_runs r ON r.id = t.run_id
+        WHERE instr(t.test, ?) > 0 AND t.status IN ('fail', 'error') AND t.started_at >= ?
+        ORDER BY t.started_at, t.run_id, t.module, t.test
+    """, (text, since))
+    keys = sorted({(str(row["suite"]), str(row["module"])) for row in rows})
+    module_runs = {key: {(str(run["run_id"]), str(run["sha"])) for run in query(connection, """
+        SELECT m.run_id, r.sha FROM gate_modules m JOIN gate_runs r ON r.id = m.run_id
+        WHERE m.suite = ? AND m.module = ? AND m.started_at >= ?
+    """, (*key, since))} for key in keys}
+    commits = resolve_run_commits(repo, {str(row["sha"]) for row in rows}
+                                  | {sha for runs in module_runs.values() for _, sha in runs})
+
+    def on_main(sha: object) -> bool:
+        return commits.get(str(sha), "") in main
+
+    output = [[local_time(str(row["started_at"])), run_place(str(row["host"])), str(row["run_id"]),
+               str(row["sha"])[:10], "main" if on_main(row["sha"]) else "candidate",
+               f"{row['suite']}/{row['module']}", str(row["test"]), str(row["status"])] for row in rows]
+    print_table(["start", "place", "run", "sha", "role", "suite/module", "test", "status"],
+                output, f"no red results in {days} days for tests matching {text}")
+    for suite, module in keys:
+        red = [row for row in rows if (row["suite"], row["module"]) == (suite, module)]
+        main_red = {str(row["run_id"]) for row in red if on_main(row["sha"])}
+        candidate_red = {str(row["run_id"]) for row in red} - main_red
+        main_runs = sum(on_main(sha) for _, sha in module_runs[(suite, module)])
+        print(f"{suite}/{module}: red in {len(main_red)} of {main_runs} main runs; "
+              + f"red in {len(candidate_red)} candidate runs.")
+
+
 TREND_CACHE_VERSION = 4
 TREND_CACHE_NAME = "gate-trend.json"
 TREND_HEADERS = ["day", "runs", "CPU mean", "CPU p95", "wall mean", "wall p95",
@@ -737,7 +787,7 @@ def positive(value: str) -> int:
     return number
 
 
-ReportCommand = Literal["top", "suites", "suite", "module", "test", "trend"]
+ReportCommand = Literal["top", "suites", "suite", "module", "test", "reds", "trend"]
 
 
 @dataclass(init=False)
@@ -772,6 +822,11 @@ def arguments(argv: list[str]) -> ReportRequestArguments:
     test_parser = subcommands.add_parser("test", help="find kept test names by substring")
     _ = test_parser.add_argument("subject", metavar="text")
     _ = test_parser.add_argument("--runs", type=positive, default=20)
+    reds_parser = subcommands.add_parser(
+        "reds", help="split red results of matching tests into runs of main and runs of candidate tips")
+    _ = reds_parser.add_argument("subject", metavar="text")
+    _ = reds_parser.add_argument("--days", type=positive, default=7)
+    _ = reds_parser.add_argument("--repo", type=Path, default=TOOL_REPOSITORY)
     if not argv or argv[0].startswith("--") and argv[0] != "--help":
         argv = ["top", *argv]
     request = parser.parse_args(argv, namespace=ReportRequestArguments())
@@ -876,6 +931,12 @@ def main(argv: list[str] | None = None) -> int:
                 module(connection, host, request.subject, request.runs)
             case "test":
                 test(connection, host, request.subject, request.runs)
+            case "reds":
+                try:
+                    reds(connection, request.repo.expanduser().resolve(), request.subject, request.days)
+                except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                    print(f"red results unavailable: {error}", file=sys.stderr)
+                    return 1
         rows_as_of(connection)
     refresh_after_report()
     return 0

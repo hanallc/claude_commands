@@ -40,6 +40,8 @@ Older records without a `log` field have SQL NULL in that column.
 Each executed module attempt records its wall-clock start and end in UTC ISO format.
 `gate_modules.module_started_at` and `gate_modules.module_ended_at` hold those times.
 `gate_modules.started_at` remains the gate run's start for existing keys and window queries.
+`gate_modules.folder_scans_set` and `gate_modules.content_reads_set` name rows of `gate_read_sets`.
+That table keeps each distinct sorted JSON list once. The `gate_module_reads` view gives the JSON per module attempt.
 Older records have NULL module times because they did not record them.
 Results from older cloud boxes can omit these times.
 A cloud row with only one of the two times records neither.
