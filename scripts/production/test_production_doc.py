@@ -1,7 +1,6 @@
 """Production readers use explicit names and one document format."""
 from __future__ import annotations
 
-import inspect
 import json
 import os
 import re
@@ -18,11 +17,10 @@ from scripts.lib.user_zone import user_zone
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 
 
-def enrolled_document(doc: Path, integration: Path, *, log: str = "") -> None:
-    """Write an enrolled document; a log writes the legacy Log line that the staff fallback reads."""
+def enrolled_document(doc: Path, integration: Path) -> None:
+    """Write an enrolled document."""
     doc.parent.mkdir(parents=True, exist_ok=True)
-    legacy_log = f"- **Log:** `{log}`\n" if log else ""
-    _ = doc.write_text(f"- **{MERGE_CHECKOUT_FIELD}:** `{integration}`\n{legacy_log}")
+    _ = doc.write_text(f"- **{MERGE_CHECKOUT_FIELD}:** `{integration}`\n")
 
 
 class ProductionUnitsSourceTests(unittest.TestCase):
@@ -48,8 +46,6 @@ class ProductionUnitsSourceTests(unittest.TestCase):
     def test_scripts_do_not_read_or_write_production_log_lines(self) -> None:
         root = Path(__file__).resolve().parents[1]
         references = re.compile(r'''(?:\\?\*){2}Log:(?:\\?\*){2}|\b(?:production_field|optional_field)\([^)]*["']Log["']''')
-        fallback_source, first = inspect.getsourcelines(session_staff.showrunner_log_binding)
-        fallback = range(first, first + len(fallback_source))
         findings: list[str] = []
         for path in sorted(root.rglob("*")):
             relative = path.relative_to(root)
@@ -58,7 +54,7 @@ class ProductionUnitsSourceTests(unittest.TestCase):
                     or path.suffix not in {"", ".py", ".sh", ".zsh", ".bash", ".rs", ".js", ".ts"}):
                 continue
             for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if references.search(line) and not (relative == Path("production/session_staff.py") and number in fallback):
+                if references.search(line):
                     findings.append(f"{relative.as_posix()}:{number}")
         self.assertEqual(findings, [], "Read showrunner_log from staff.")
 
@@ -111,8 +107,24 @@ class ProductionDocumentTests(StaffTestCase):
             binding = staff.ShowrunnerLog(Path(log))
             with self.subTest(log=log), self.assertRaisesRegex(production_doc.Refusal, "must name a separate file"):
                 _ = production_doc.read_production(replace(row, showrunner_log=binding))
-        with self.assertRaisesRegex(production_doc.Refusal, "production doc lacks Log"):
+        with self.assertRaisesRegex(production_doc.Refusal, "the staff row has no showrunner_log"):
             _ = production_doc.read_production(replace(row, showrunner_log=staff.SHOWRUNNER_LOG_UNFILLED))
+
+    def test_no_reader_reads_a_document_log_line(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
+        document = self.root / "legacy-production.md"
+        _ = document.write_text("# Production\n- **Log:** `document.log`\n")
+        row = fixture_member("showrunner", name="legacy-log", doc=staff.LiveDoc("natedev", document),
+                             showrunner_log=staff.ShowrunnerLog(Path("staff.log")))
+        self.assertEqual(production_doc.read_production(row).log, self.root / "staff.log")
+        unfilled = replace(row, showrunner_log=staff.SHOWRUNNER_LOG_UNFILLED)
+        with self.assertRaisesRegex(production_doc.Refusal, "the staff row has no showrunner_log"):
+            _ = production_doc.read_production(unfilled)
+        with self.assertRaisesRegex(production_doc.Refusal, "the staff row has no showrunner_log"):
+            _ = session_staff.showrunner_log(document, staff.SHOWRUNNER_LOG_UNFILLED, self.root)
+        default = staff.ShowrunnerLog(Path("legacy-log-log.md"))
+        self.assertEqual(session_staff.showrunner_log_binding(document, staff.SHOWRUNNER_LOG_UNFILLED, default=default),
+                         default)
 
     def test_old_checkout_field_does_not_select_the_showrunner_folder(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "main")

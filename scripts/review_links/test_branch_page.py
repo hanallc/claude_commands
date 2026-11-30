@@ -294,8 +294,7 @@ class BranchPageTests(unittest.TestCase):
                     live_doc = fixture.repository / "docs/plans/production-live.md"
                     live_doc.parent.mkdir(parents=True)
                     _ = live_doc.write_text(
-                        f"- **Merge checkout:** `{fixture.root / 'integration'}`\n"
-                        + "- **Log:** `production.log`\n", encoding="utf-8")
+                        f"- **Merge checkout:** `{fixture.root / 'integration'}`\n", encoding="utf-8")
                     rows = [replace(row, doc=staff.LiveDoc("natedev", live_doc)) if row.id == fixture.publisher else row
                             for row in staff.snapshot().rows]
                     _ = fixture.staff_file.write_text(json.dumps({"schema": 2, "rows": [row.to_json() for row in rows]}),

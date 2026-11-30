@@ -3692,7 +3692,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         doc = checkout / "sdlc.md"
         _ = doc.write_text('# Production\n> **Status: PRODUCTION — running.**\n'
                            + f'- **Proposals:** `{self.root / "proposals"}`\n'
-                           + '- **Merge branch:** main\n- **Log:** progress.log\n')
+                           + '- **Merge branch:** main\n')
         owner = replace(OWNER, doc=staff.LiveDoc(local_machine(), doc))
         members = staff.StaffSnapshot((MORTY, owner))
         with (patch.object(staff, "snapshot", return_value=members),

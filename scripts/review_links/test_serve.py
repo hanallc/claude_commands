@@ -8794,7 +8794,7 @@ addEventListener('DOMContentLoaded', async () => {
         doc = vault / "restored" / "production.md"
         _ = doc.write_text("# Restored\n> **Status: PRODUCTION — running.**\n\n"
                            + "- **Merge branch:** main\n"
-                           + f"- **Log:** log.md\n- **Proposals:** `{issues}`\n")
+                           + f"- **Proposals:** `{issues}`\n")
         owner = fixture_member("showrunner", name="restored-vault", doc=staff.LiveDoc(local_machine(), doc))
         producer = fixture_member("producer", name="restored-state")
         members = staff.StaffSnapshot((owner, producer))
@@ -8870,7 +8870,7 @@ addEventListener('DOMContentLoaded', async () => {
         document = vault / "production.md"
         _ = document.write_text("# Restored\n> **Status: PRODUCTION — running.**\n\n"
                                 + "- **Merge branch:** main\n"
-                                + f"- **Log:** log.md\n- **Proposals:** `{folder}`\n")
+                                + f"- **Proposals:** `{folder}`\n")
         owner = fixture_member("showrunner", name="ownerless-question", doc=staff.LiveDoc(local_machine(), document))
         members = staff.StaffSnapshot((owner,))
         self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}))
@@ -8911,7 +8911,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
         parent_doc, child_doc = (checkout / f"{role}.md" for role in ("parent", "child"))
         text = ("# Showrunner\n> **Status: PRODUCTION — running.**\n\n"
-                + "- **Merge branch:** main\n- **Log:** log.md\n")
+                + "- **Merge branch:** main\n")
         _ = parent_doc.write_text(text)
         _ = child_doc.write_text(text)
         parent = fixture_member("showrunner", name="wrap-parent", doc=staff.LiveDoc(local_machine(), parent_doc))
@@ -12292,25 +12292,26 @@ addEventListener('DOMContentLoaded', async () => {
         assert owner is not None
         listing = case.fixture.review_list
         # Recreate a saved verdict and its legacy cleanup record.
+        saved_production = read_new_production(original, owner.name)
         cleanup = replace(change_review.PendingVerdictCleanup.for_row(case.root, listing, 'C1'),
                           verdict='works', superseded_wait=event,
-                          wait_log=change_review.WaitSupersessionDestination(
-                              owner.id, read_new_production(original, owner.name)))
+                          wait_log=change_review.WaitSupersessionDestination(owner.id, saved_production))
         cleanup.save()
         saved = change_review.save_verdict(listing, 'C1', 'works', original, cleanup=cleanup, superseded=event)
         self.assertIsInstance(saved, change_review.VerdictSaved)
         moved_doc = case.fixture.temporary / 'destination.md'
-        _ = moved_doc.write_text(original.read_text().replace('progress.log', 'destination.log'))
-        destination = fixture_member('showrunner', name='destination', doc=staff.LiveDoc(local_machine(), moved_doc))
+        _ = moved_doc.write_text(original.read_text())
+        destination = fixture_member('showrunner', name='destination', doc=staff.LiveDoc(local_machine(), moved_doc),
+                                     showrunner_log=staff.ShowrunnerLog(Path('destination.log')))
         with patch.object(change_page, 'log_wait_supersession', side_effect=OSError('The log is unavailable.')):
             _ = change_page.finish_saved_verdict(cleanup, case.status)
         self.assertTrue(cleanup.intent.exists())
         _ = staff.move(case.fixture.unit.id, staff.ReportsTo(destination.id))
-        _ = original.write_text(original.read_text().replace('progress.log', 'renamed.log'))
+        _ = staff.rename(owner.id, owner.name, showrunner_log=staff.ShowrunnerLog(Path('renamed.log')))
         with patch.object(change_page, 'send_to_staff'):
             for _ in range(2):
                 change_page.recover_pending(change_page.DeliveryStatus(case.root))
-        log_path = case.fixture.repo / 'progress.log'
+        log_path = saved_production.log
         log = log_path.read_text() if log_path.exists() else ''
         self.assertEqual(log.count(event), 1)
         self.assertFalse((case.fixture.repo / 'destination.log').exists())

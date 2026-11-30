@@ -104,7 +104,6 @@ class ReviewSubmissionTests(unittest.TestCase):
 > **Status: PRODUCTION — running.**
 
 - **Merge branch:** main
-- **Log:** log.md
 - **Proposals:** `{self.issues}`
 """)
         members = staff.StaffSnapshot((

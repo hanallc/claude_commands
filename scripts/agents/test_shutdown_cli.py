@@ -4989,6 +4989,24 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         with mock.patch.dict(os.environ, self.env, clear=True):
             _ = production_admission.capture_rollout_inventory([self.production_row().id])
 
+    def test_same_name_repairs_a_log_named_for_another_showrunner(self) -> None:
+        row = self.production_row()
+        assert isinstance(row.showrunner_log, staff.ShowrunnerLog)
+        folder_path = row.showrunner_log.path
+        for filename, expected in (("natedev-log.md", f"{row.name}-log.md"), ("handoff.md", "handoff.md")):
+            with self.subTest(filename=filename):
+                stale = staff.ShowrunnerLog(folder_path.with_name(filename))
+                row = staff.rename(row.id, row.name, showrunner_log=stale)
+                log = read_production(row).log
+                write_text_atomic(log, "Keep this log entry.\n")
+                result = self.run_command(row.name, row.name)
+                self.assert_success(result)
+                repaired = staff.ShowrunnerLog(folder_path.with_name(expected))
+                self.assertEqual(staff.by_id(row.id), replace(row, showrunner_log=repaired))
+                self.assertEqual(read_production(row.id).log.read_text(), "Keep this log entry.\n")
+                self.assertEqual(log.exists(), filename == expected)
+                row = staff.by_id(row.id) or row
+
     def test_same_name_keeps_a_pane_with_another_native_session(self) -> None:
         row = self.production_row()
         displays = support.RenameDisplays(row)
@@ -6519,8 +6537,7 @@ class UnitRenameTests(UnitRenameFixture):
                         document = destination / "docs/plans/alpha.md"
                         self.write(document, document.read_text() + "\n".join((
                             "", "## Production Context", "",
-                            f"- **Merge branch:** `{final_branch}`",
-                            "- **Log:** `production.log`", "",
+                            f"- **Merge branch:** `{final_branch}`", "",
                         )))
                         content = document.read_bytes()
                         promoted = staff.promote_unit(row.id, name="gamma", parent=row.parent.id,
