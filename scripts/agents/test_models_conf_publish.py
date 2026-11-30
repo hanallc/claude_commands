@@ -22,6 +22,7 @@ from scripts.lib import models_registry, atomic_file, registry_rows  # noqa: E40
 from scripts.lib.test_models_registry import ExactRows, registry_text, write_registry  # noqa: E402
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS  # noqa: E402
 from scripts.lib.main_push_lock_test_support import publish_after_contender
+from scripts.production.cli_fixture import invoke_cli
 
 AGENTS = Path(__file__).resolve().parent
 REPO = AGENTS.parents[1]
@@ -87,6 +88,7 @@ class RegistryFixture(unittest.TestCase):
         self.registry.parent.mkdir(parents=True, exist_ok=True)
         _ = write_registry(self.registry, base_text=DEFAULTS)
         self.environment = {**os.environ, **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.home),
+                            "XDG_STATE_HOME": str(self.home / ".local/state"),
                             "CONF_DIR": str(self.registry.parent),
                             "MODELS_CONFIG_PUBLISH": "1" if publishing else "0",
                             "MODELS_CONFIG_TIER_ONLY": "1", "CODEX_CONFIG_FILE": str(self.root / "codex.toml"),
@@ -96,14 +98,19 @@ class RegistryFixture(unittest.TestCase):
                             "GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": "Registry Test",
                             "GIT_AUTHOR_EMAIL": "registry@example.invalid", "GIT_COMMITTER_NAME": "Registry Test",
                             "GIT_COMMITTER_EMAIL": "registry@example.invalid"}
-        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG", "GIT_CONFIG_COUNT"):
+        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG", "GIT_CONFIG_COUNT",
+                    "MODELS_CONFIG_FILE", *models_registry.OPERATION_ENVIRONMENT):
             _ = self.environment.pop(key, None)
 
-    def command(self, *arguments: str, cwd: Path | None = None,
-                input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    def check_registry_target(self) -> Path:
         require_isolated_registry(self.environment)
         configured = models_registry.registry_path(self.environment).resolve()
         self.assertTrue(configured.is_relative_to(self.root), "registry fixture escaped its temporary folder")
+        return configured
+
+    def command(self, *arguments: str, cwd: Path | None = None,
+                input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        _ = self.check_registry_target()
         return subprocess.run(arguments, cwd=cwd or self.command_directory, env=self.environment, text=True,
                               input=input_text, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS)
 
@@ -337,6 +344,20 @@ class RegistryPublishingTests(RegistryFixture):
     def edit(self, operation: str = "agents_set_row direct.impl gpt-b:max") -> subprocess.CompletedProcess[str]:
         return self.bash(operation)
 
+    def publish_row(self) -> subprocess.CompletedProcess[str]:
+        """Run the publication entry point with a prepared row edit."""
+        registry = self.check_registry_target()
+        before = self.root / "before-edit"
+        after = self.root / "after-edit"
+        contents = registry.read_text()
+        _ = before.write_text(contents)
+        _ = after.write_text(registry_rows.replay(
+            contents, [registry_rows.RowChange("direct.codex", "impl", "impl=gpt-b:max")], False))
+        arguments = ["store", "--registry", str(registry), "--before", str(before),
+                     "--after", str(after), "--description", "set direct.impl to gpt-b:max"]
+        with mock.patch.object(models_registry, "DEFAULT_PATH", self.home / ".claude/config/models.conf"):
+            return invoke_cli(models_registry, models_registry.main, arguments, self.environment, self.checkout)
+
     def dirty_state(self) -> tuple[str, str, str]:
         return (self.git("diff", "--", "dirty.txt", "staged.txt"),
                 self.git("diff", "--cached", "--", "dirty.txt", "staged.txt"),
@@ -448,7 +469,7 @@ models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gp
         _ = self.registry.write_text(self.registry.read_text().replace("review=gpt-a:high", "review=gpt-b:max"))
         _ = self.install_push_race(always_refuse=False)
         before = self.dirty_state()
-        self.assert_ok(self.edit())
+        self.assert_ok(self.publish_row())
         self.assert_published(before)
         self.assertEqual(self.value("direct.codex", "review"), "gpt-b:max")
         self.assertIn("review=gpt-b:max", self.git("show", "HEAD:config/models.conf"))
@@ -457,17 +478,17 @@ models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gp
         count = self.install_push_race(always_refuse=False)
         self.environment["TEST_LOSE_ACK"] = "1"
         before = self.dirty_state()
-        self.assert_ok(self.edit())
+        self.assert_ok(self.publish_row())
         self.assert_published(before)
         self.assertEqual(count.read_text(), "1")
         self.assertEqual(self.git("rev-list", "--count", f"{self.initial}..HEAD").strip(), "1")
 
     def test_identical_edit_recovers_after_all_push_attempts_were_rejected(self) -> None:
         _ = self.install_push_race(always_refuse=True)
-        self.assertNotEqual(self.edit().returncode, 0)
+        self.assertNotEqual(self.publish_row().returncode, 0)
         self.environment["PATH"] = os.path.dirname(GIT) + os.pathsep + os.environ["PATH"]
         before = self.dirty_state()
-        self.assert_ok(self.edit())
+        self.assert_ok(self.publish_row())
         self.assert_published(before)
 
     def publish_pending(self) -> str:
@@ -545,7 +566,7 @@ models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gp
         index = Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "index").strip())
         registry_bytes, index_bytes = self.registry.read_bytes(), index.read_bytes()
         obstruction_bytes = local_obstruction.read_bytes()
-        refused = self.edit()
+        refused = self.publish_row()
         self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
         self.assertIn("the rows are live; main does not have them yet: registry publication refused",
                       refused.stdout + refused.stderr)
@@ -582,7 +603,7 @@ models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gp
         count = self.install_push_race(always_refuse=False)
         self.environment.update(TEST_LOSE_ACK="1", TEST_ADVANCE_ACCEPTED="1")
         before = self.dirty_state()
-        self.assert_ok(self.edit())
+        self.assert_ok(self.publish_row())
         self.assert_published(before, "impl=gpt-a:low")
         self.assertEqual(count.read_text(), "1")
         self.assertEqual(self.git("rev-list", "--count", f"{self.initial}..HEAD").strip(), "2")
@@ -646,7 +667,7 @@ models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gp
         _ = self.git("commit", "-m", "peer review row", cwd=self.competitor)
         _ = self.git("push", "origin", "main", cwd=self.competitor)
         before = self.dirty_state()
-        result = self.edit()
+        result = self.publish_row()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_published(before)
         self.assertIn("review=gpt-b:low", self.registry.read_text())
@@ -664,7 +685,7 @@ models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gp
         unrelated_files = {name: (self.checkout / name).read_bytes()
                            for name in ("dirty.txt", "staged.txt", "local-commit.txt")}
 
-        result = self.edit()
+        result = self.publish_row()
 
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("commits that are not on origin/main", result.stderr)
@@ -730,7 +751,7 @@ models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gp
         merge_bytes = merge_head.read_bytes() if merge_head_present else b""
         unmerged_entries = self.git("ls-files", "--unmerged")
 
-        refused = self.edit()
+        refused = self.publish_row()
 
         self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
         self.assertIn("the rows are live; main does not have them yet: registry publication refused",
@@ -770,7 +791,7 @@ models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gp
         _ = self.git("push", "origin", "main", cwd=self.competitor)
         before, contents = self.dirty_state(), self.registry.read_bytes()
         head = self.git("rev-parse", "HEAD")
-        result = self.edit()
+        result = self.publish_row()
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertRegex(result.stdout + result.stderr, "(?i)fast.forward|diverg")
         self.assert_live_only(contents)
@@ -870,7 +891,7 @@ os.execv(real, [real, *arguments])
         count = self.install_push_race(always_refuse=False,
                                        accepted_merge="unmerged_index" if unmerged else "merge_head")
 
-        refused = self.edit()
+        refused = self.publish_row()
 
         self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
         self.assertIn(f"{self.registry} is shared, but local reconciliation failed", refused.stderr)
@@ -914,7 +935,7 @@ os.execv(real, [real, *arguments])
         obstruction_bytes = (self.checkout / obstruction).read_bytes() if obstruction else b""
         head = self.git("rev-parse", "HEAD")
 
-        refused = self.edit()
+        refused = self.publish_row()
 
         self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
         self.assertEqual(count.read_text(), "1", refused.stdout + refused.stderr)
@@ -959,7 +980,7 @@ os.execv(real, [real, *arguments])
     def test_three_rejected_pushes_say_the_file_is_edited_but_not_shared(self) -> None:
         count = self.install_push_race(always_refuse=True)
         before = self.dirty_state()
-        result = self.edit()
+        result = self.publish_row()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(count.read_text(), "3")
         self.assertRegex(result.stdout + result.stderr, "(?i)edited.*not shared")
