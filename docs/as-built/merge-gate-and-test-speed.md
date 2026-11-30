@@ -405,7 +405,7 @@ The launcher fixture replaces non-Git commands; the formatter still runs real ta
 `scripts/production/gate.py` merges a checkpoint into the production's merge branch.
 It tests all modules before it pushes the merge.
 It discovers every `scripts/**/test_*.py` module outside `__pycache__`.
-Run a unit's targeted tests with `copies.py run` and `scripts/production/gate.py --affected`.
+In a Claude session, start a unit's affected gate as a [detached run](#targeted-tests).
 A direct `--affected` call prints the `copies.py run` command on standard error and exits with status 1.
 The command uses the Git worktree root and its current `HEAD` commit.
 The inner gate command always has one `--repo '{tree}'` option for the prepared checkout.
@@ -425,6 +425,8 @@ The daily `--nightly` run checks all of `scripts`, including hooks.
 The queue reservation and the runner governor use separate configuration keys.
 Gate startup checks recovery records for dead gate processes across checkouts.
 Checkpoint runs use the default SIGTERM disposition so the next gate can recover their rollback records.
+During an assigned AWS run, the gate reports settlement for the exact claim before SIGTERM or SIGINT ends the gate.
+The AWS route keeps the checkpoint rollback record available for recovery.
 Other gate modes run cleanup before SIGTERM exits when the default handler is active.
 The cleanup scope covers suite setup and any CPU pool that the caller opens separately.
 The gate preserves an existing SIGTERM handler.
@@ -508,8 +510,26 @@ See [Mac gate cleanup](mac-test-offload.md#mac-gate-cleanup) for the queue callb
 
 ### Targeted tests
 
-Run `gate.py --affected` through `copies.py run` from the unit worktree root.
-Use the command in `<FinalGate/>` in `docs/direct/final_gate_commit.md`.
+During an account move, Claude's shell cleanup sends SIGTERM to the background process group.
+A detached gate runs in a separate process session and continues after the move.
+The supervisor uses the caller's staff ID to send the result message to the current session.
+The log is beside the run record in `<run folder>/detached_runs/`.
+The next start in that folder deletes each delivered run's record and log.
+When the result arrives, copy the log to keep it as evidence.
+
+A Claude session uses this form: a unit director, a showrunner or a worker.
+Set `RUN_FOLDER` to the unit director's `SESSION_DIR` or the showrunner's `STATE_DIR`.
+A worker's run always uses its own run folder, so `--session-dir` has no effect for it.
+A terminal caller runs the inner `copies.py run` command directly.
+Run this command from the `claude_commands` worktree root.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
+  --session-dir "${RUN_FOLDER}" --kind python-tests --label "Affected gate" -- \
+  ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+  --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected
+```
+
 `SuiteMode.TARGETED` enables selection and takes the `test-affected` admission step.
 `SuiteMode.GATE` runs all modules and takes the `gate` step.
 Both modes accept `--full` because existing repository callers use it.
@@ -967,8 +987,12 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   A failed send prints one line and does not change the gate result.
   The gate record retains the key `cap_mib` for the governor value in MiB.
 - **Running job limit.** A module starts only when memory admits it and fewer than `max(1, (os.cpu_count() or 2) // 2)` jobs run: half the cores, with a minimum of one. The basedpyright job counts as one. `run_suites` accepts `max_running_jobs` for tests; there is no environment variable or command-line flag. The `Gate tests:` line names the limit once. On 2026-10-28, starting nearly all modules at once raised one-minute load from 71.6 to 339.7 and made every module 3–5 times slower.
-- **Cleanup.** When a job's leader exits, the runner kills its process group to stop leaked children.
-  Every exit kills and reaps running groups before removing the temporary root.
+- **Cleanup.** When a job's leader exits, the runner kills its process group to stop remaining children.
+  The gate uses one deadline to reap the leader and check for live group members after SIGKILL.
+  On Linux, the gate checks each member's pidfd. The pidfd becomes readable when all threads in the process exit.
+  The gate removes a group from the recovery record after it confirms that no live members remain.
+  If the gate cannot confirm that the group stopped, it keeps the group in the recovery record.
+  Every exit stops running groups before it removes the temporary root.
   `build_folders.temporary_build_folder` removes the private root after success, failure, TERM, HUP, or INT. It never kills a process outside its own groups.
 - **Report.** Each suite shows `OK` or `RED` and its wall time.
   Failed modules show their exit codes and full output; basedpyright shows its verdict and output.
@@ -1549,7 +1573,7 @@ The lint judgment tests call `run_lint_judgment`, `run_lint_held_sequence`, and 
 `FirstJudgmentRepairTests` calls `first_judgment_permits_repair` with a private log.
 Real verifier cases retain status 1 and signal-status coverage because the hold-stop path depends on status.
 A retry-deadline check retains its real routing path when a direct call would miss a removed consumer check.
-The measurement method and module costs remain in [Verify test cost](../plans/natedev-verify-test-cost.md).
+See [Verify test cost](verify-test-cost.md) for the measurement method and module costs.
 Compare paired runs under the same load; isolated wall-time changes do not prove a CPU improvement.
 
 Each fixture that reaches repository setup provides a root `Cargo.toml` at its temporary Git top level.

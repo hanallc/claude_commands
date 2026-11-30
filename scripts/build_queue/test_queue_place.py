@@ -488,14 +488,24 @@ class QueuePlaceTests(unittest.TestCase):
 
     def test_fixture_removes_child_folders_after_exit_term_int_and_kill(self) -> None:
         # A holder still alive at half the hang guard writes the stacks of all its threads to stderr.
+        # The SIGINT handler runs only at a signal check. A SIGINT just before a blocking read() starts never
+        # interrupts it, so the holder waits in select, and the wakeup pipe makes select see that SIGINT.
         source = """
 import faulthandler
+import os
 from pathlib import Path
+import select
+import signal
 import sys
 faulthandler.dump_traceback_later(float(sys.argv[2]))
+wake_read, wake_write = os.pipe()
+os.set_blocking(wake_write, False)
+signal.set_wakeup_fd(wake_write)
 from scripts.build_queue.queue_place import queue_place
 with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
     print(place.sidecar.parent, flush=True)
+    while sys.stdin.buffer not in select.select([sys.stdin.buffer, wake_read], [], [])[0]:
+        pass
     sys.stdin.buffer.read(1)
 """
         for ending in (0, signal.SIGTERM, signal.SIGINT, signal.SIGKILL):

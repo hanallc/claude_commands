@@ -852,7 +852,6 @@ with lock.open("a") as held:
             _ = self.git("worktree", "add", str(source), "production", cwd=primary)
             doc = primary / "cargo-liner-production.md"
             self.write(primary, doc.name, f"- **Merge checkout:** `{primary}`\n"
-                       + f"- **Showrunner checkout:** `{source}`\n"
                        + "- **Merge branch:** `production`\n- **Log:** `production.log`\n")
             name = "cargo-liner"
             policy = "cargo-liner"

@@ -898,3 +898,54 @@ Proposal steps to plan phases: step 1 → Phases 1 and 3; step 2 → Phase 2; st
 **Files:** `scripts/lib/conf.py`, `scripts/production/worker.py`, `scripts/lib/test_conf.py` (`test_file_byte_count_rejects_an_oversized_host_value`)
 
 **Binds later work:** A key whose value goes to a file seek or read uses `conf.file_byte_count`.
+
+### Phase 30 — Join with main 6ff37ef49c  · status: todo
+
+**Depends on:** Phase 29
+
+#### Work Order
+
+**Goal:** The branch holds main 6ff37ef49c, and the joined tip passes its checks.
+
+**Spec:**
+1. Resolve the 32 conflict hunks in 21 files of the merge of main 6ff37ef49c. Keep main's behavior and reapply the config moves, with no code default.
+2. Check the 7 rerere resolutions against both parents: `config/gate.conf`, `config/hana_aws.conf`, `scripts/build_targets/mac_linux.py`, `scripts/buildlog/test_machine_watch.py`, `scripts/mac_test/mac_test.py`, `scripts/mac_test/test_linux_runner.py`, `scripts/production/test_change_routing.py`.
+3. Do not change a config value or key name, add a key, a code default or a refusal.
+
+**Files:**
+- `config/cloud_gate.conf`
+- `config/gate.conf`
+- `config/hana_aws.conf`
+- `scripts/aws_target/ledger_test_support.py`
+- `scripts/build_queue/test_placement.py`
+- `scripts/build_targets/mac_linux.py`
+- `scripts/build_targets/test_mac_linux.py`
+- `scripts/buildlog/test_machine_watch.py`
+- `scripts/direct/test_phase_reservation.py`
+- `scripts/hooks/test_stop_direct_continue.py`
+- `scripts/lib/conf.py`
+- `scripts/lib/helper_tree_test_support.py`
+- `scripts/lib/test_conf.py`
+- `scripts/lint/test_memory_test_support.py`
+- `scripts/mac_test/mac_test.py`
+- `scripts/mac_test/test_linux_runner.py`
+- `scripts/notify/review.py`
+- `scripts/production/gate_test_support.py`
+- `scripts/production/stall_watch.py`
+- `scripts/production/test_change_routing.py`
+- `scripts/production/test_waiting.py`
+- `scripts/production/update_registration_test_support.py`
+- `scripts/review_links/test_new_item_dialog.py`
+- `scripts/review_links/test_review_page.py`
+- `scripts/test_times/module_cost.py`
+- `scripts/test_times/test_coverage_overlap.py`
+- `scripts/test_times/test_module_cost.py`
+- `scripts/worktree/test_worktrees.py`
+
+**Workers:** 2 writers, split by file group.
+- `impl` (fix): the config files, `scripts/lib/conf.py` and its tests, `helper_tree_test_support.py`, `notify/review.py`, `production/stall_watch.py`, `production/test_waiting.py`, `test_times/*`, `build_targets/*`, `mac_test/*`.
+- `test` (fix): the other test and test-support files.
+
+**Constraints from prior phases:** Phase 21: each main join conflict keeps main's behavior and reapplies the config moves. Phase 28: check each rerere file against both parents.
+
+**Acceptance gate:** no conflict marker; basedpyright clean on the resolved files; the tests of the resolved code pass by class; `fixture_conf_keys.py` reports 0 missing; the queued `gate.py --affected` run is green; `behavior_check.py run` with main's checker on the tip.

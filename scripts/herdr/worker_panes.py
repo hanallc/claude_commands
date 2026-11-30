@@ -26,17 +26,19 @@ from collections.abc import Callable, Generator, Hashable, Iterable, Mapping, Se
 from contextlib import ExitStack, contextmanager, redirect_stderr
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from enum import Enum, IntEnum
 from functools import cache, partial
 from importlib import import_module
 from typing import TYPE_CHECKING, Protocol, Literal, cast, final
 
+from scripts.accounts import role_map
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr import herdr_types
 from scripts.lib import conf, models_registry, nix_env, unit_runs
 from scripts.lib.transcripts import uncompressed_path
-from scripts.whoami import quota_state
-from scripts.production import session_staff, staff, worker_admission
+from scripts.whoami import note_file, quota_state
+from scripts.production import holds, session_staff, staff, worker_admission
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 from scripts.production.staff import serving_merge_unit
 from scripts.agents import detached_run_process, pane_record, shutdown_record, worker_lifecycle
@@ -1342,6 +1344,19 @@ def checked_role_policy(role: WorkerRole | WorkerRoleUnavailable,
         return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, f"{role}: {error}")
 
 
+def checked_worker_policy(role: WorkerRole | WorkerRoleUnavailable, existing: staff.StaffRow | None
+                          ) -> CheckedRolePolicy | StartRefused:
+    """Use the saved launch policy if it still applies to this worker role."""
+    saved = _checked_resume_policies.get({}).get(existing.current_session) if existing is not None else None
+    return saved if saved is not None and saved.role == role else checked_role_policy(role)
+
+
+def resume_launch_kind(role: WorkerRole | WorkerRoleUnavailable, existing: staff.StaffRow | None
+                       ) -> Literal["claude", "codex"] | None:
+    checked = checked_worker_policy(role, existing)
+    return checked.launch.settings.kind if isinstance(checked, CheckedRolePolicy) else None
+
+
 def parked_launch_policy(row: staff.StaffRow, passed: dict[str, object]
                          ) -> LaunchPolicy | progress_history.ParkedLaunchUnavailable:
     """Use the saved policy only for the same native conversation."""
@@ -1442,6 +1457,76 @@ def launch_arguments(policy: LaunchPolicy, identity: str, directory: Path | str)
     else:
         launch = ["--resume", identity] if identity else []
     return launch + _policy_arguments(policy)
+
+
+def _read_launch_role_map() -> role_map.RoleMap:
+    """Read the account routes without updating the cache."""
+    from scripts.accounts import accounts
+
+    if role_map.is_role_map_host():
+        return accounts.read_role_map()
+    try:
+        return role_map.decode_role_map(role_map.ssh_role_map(("role-map-read",)))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        with role_map.stored_role_map():
+            return accounts.read_role_map()
+
+
+def _configured_claude_label(now: datetime, *, workers: bool) -> str:
+    """Read the Claude account that the launcher will use."""
+    from scripts.accounts import accounts
+    from scripts.whoami import account as account_reader, agent_accounts
+
+    routes = _read_launch_role_map() if workers else None
+    if routes is not None:
+        target = routes.workers_claude
+        if isinstance(target, role_map.NamedWorkersClaudeAccount) and now < target.until:
+            return target.label
+    if configured := os.environ.get("CLAUDE_CONFIG_DIR"):
+        identity = accounts.account_identity(Path(configured).expanduser())
+        return identity.label if isinstance(identity, agent_accounts.NumberedAccount) else ""
+    if account_reader.claude_account(accounts.main_config_dir()) is not None:
+        return accounts.home_account_label("claude")
+    with role_map.supplied_role_map(routes if routes is not None else _read_launch_role_map()):
+        return accounts.role_account("showrunner").label
+
+
+def start_hold(
+    launch_kind: Callable[[], Literal["claude", "codex"] | None],
+    account: ConfiguredWorkerAccount | DestinationWorkerAccount | accounts.AccountSelection
+             = ConfiguredWorkerAccount.CURRENT,
+    *,
+    claude_workers: Callable[[], bool] = lambda: True,
+) -> holds.Hold | None:
+    """Resolve the launch account only when an account hold can apply."""
+    now = datetime.now(timezone.utc)
+    active = holds.in_force(now)
+    if not active:
+        return None
+    if universal := next((hold for hold in active if hold.scope == "workers"), None):
+        return universal
+    kind = launch_kind()
+    if kind is None:
+        return None
+    label = ""
+    if any(hold.scope.startswith("account:") for hold in active):
+        from scripts.accounts import accounts
+
+        try:
+            if isinstance(account, DestinationWorkerAccount):
+                label = note_file.canonical_label(account.label)
+            elif ((kind == "codex" and isinstance(account, accounts.CodexWorkersAccount))
+                    or (kind == "claude" and isinstance(account, accounts.NamedAccount))):
+                label = account.label
+            elif kind == "codex":
+                with role_map.supplied_role_map(_read_launch_role_map()):
+                    label = accounts.role_account("workers").label
+            else:
+                label = _configured_claude_label(now, workers=claude_workers())
+        except (OSError, ValueError):
+            # The launcher reports an account selection failure.
+            pass
+    return holds.blocking(kind, label, datetime.now(timezone.utc))
 
 
 def launch_environment(policy: LaunchPolicy, account: ConfiguredWorkerAccount | DestinationWorkerAccount | accounts.AccountSelection,
@@ -1702,8 +1787,7 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                                                   or existing.current_session != expected.current_session))):
                 return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "worker lock does not own this worker")
             if isinstance(policy, UseRolePolicy):
-                saved = _checked_resume_policies.get({}).get(existing.current_session) if existing is not None else None
-                checked = saved if saved is not None and saved.role == role else checked_role_policy(role)
+                checked = checked_worker_policy(role, existing)
                 if isinstance(checked, StartRefused):
                     return checked
                 policy = checked.launch
@@ -2371,8 +2455,13 @@ def main(arguments: list[str] | None = None) -> int:
         if quota_state.no_worker_mode():
             print(f"worker_panes.py: {quota_state.NO_WORKER_START}", file=sys.stderr)
             return ExitCode.REFUSED
+        role = cast(WorkerRole, args.role)
         account = DestinationWorkerAccount(args.account) if args.account else ConfiguredWorkerAccount.CURRENT
-        return _result(start_or_resume(owner.id, name, cast(WorkerRole, args.role), account=account))
+        existing = worker_admission.find_worker(record, owner.id, name.value)
+        if held := start_hold(partial(resume_launch_kind, role, existing), account):
+            print(f"worker_panes.py: {held.refusal()}", file=sys.stderr)
+            return ExitCode.REFUSED
+        return _result(start_or_resume(owner.id, name, role, account=account))
     except recorder_state.OldRecorderState as error:
         print(error, file=sys.stderr)
         return ExitCode.UNCERTAIN

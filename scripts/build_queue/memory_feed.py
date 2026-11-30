@@ -64,10 +64,10 @@ from scripts.build_queue.snapshot_codec import owner_name, row_what
 from scripts.build_queue.queue_view import reason_phrase
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
 from scripts.lib.build_steps import GATE_STEPS as GATE_STEPS
-from scripts.lib.build_steps import (RECORDED_STEP_NAMES,
+from scripts.lib.build_steps import (LONG_VALUE_OPTIONS, RECORDED_STEP_NAMES, VALUE_OPTIONS,
                                      CopiesRunCommand, OtherCommand, StepNames, build_call_arguments, command_script,
                                      copies_run_command, live_process_arguments,
-                                     gate_job_from_process, process_arguments, read_step_names)
+                                     gate_job_from_process, parse_command_program, process_arguments, read_step_names)
 from scripts.lib.build_steps import CommandUnreadable as CommandUnreadable
 from scripts.build_queue.queue_wait import QueueRowName as QueueRowName
 from scripts.build_queue.queue_wait import (SHELLS, NoNamedStep, QueueKind, command_programs,
@@ -716,15 +716,20 @@ def gate_placement_notes(step: admission_records.WaitingStep | admission_records
     candidates = tuple(row for row in cast(tuple[object, ...], recorded)
                        if isinstance(row, placement.CandidateEligibility)
                        and not isinstance(row.eligibility, placement.FixedExclusion))
-    guest = tuple(candidate.eligibility for candidate in candidates if candidate.destination.target == MAC_LINUX_TARGET)
-    if not guest:
+    if not any(candidate.destination.target == MAC_LINUX_TARGET for candidate in candidates):
         return None
-    reason = ""
-    if not any(isinstance(state, placement.AllowedHost) for state in guest):
-        reason = next((state.reason for state in guest if not isinstance(state, placement.AllowedHost)), "")
+    # Each AWS or guest target that refused the step gives its recorded reason, in route order.
+    refused: dict[str, str] = {}
+    for candidate in candidates:
+        target = candidate.destination.target
+        if target in refused or not (candidate.destination.provider == "scaler" or target == MAC_LINUX_TARGET):
+            continue
+        states = tuple(row.eligibility for row in candidates if row.destination.target == target)
+        if not any(isinstance(state, placement.AllowedHost) for state in states):
+            refused[target] = next((state.reason for state in states if not isinstance(state, placement.AllowedHost)), "")
     named = RunsOn(tuple(dict.fromkeys(candidate.destination.target for candidate in candidates)))
     return {"runs_on": named.text(), "targets": list(named.targets), "mac_text": "",
-            "because": f"{MAC_LINUX_TARGET}: {reason}" if reason else ""}
+            "because": "; ".join(f"{target}: {reason}" for target, reason in refused.items() if reason)}
 
 
 def step_target_notes(step: admission_records.WaitingStep | admission_records.RunningStep,
@@ -2588,14 +2593,30 @@ def python_test_command(command: tuple[str, ...]) -> bool:
     program = Path(command[0])
     if program.parts[-2:] != ("lib", "py") and not re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", program.name):
         return False
-    for index, arg in enumerate(command[1:], 1):
-        if arg == "-m":
-            return command[index + 1:index + 2] in (("unittest",), ("pytest",))
-        if arg in ("-c", "-"):
+    words = iter(command[1:])
+    for arg in words:
+        if arg == "--":
+            arg = next(words, "")
+        elif arg in LONG_VALUE_OPTIONS:
+            _ = next(words, "")
+            continue
+        elif arg.startswith("--"):
+            continue
+        elif arg == "-":
             return False
-        if not arg.startswith("-"):
-            name = Path(arg).name
-            return name in ("pytest", "py.test") or name.startswith("test_") and name.endswith(".py")
+        elif arg.startswith("-"):
+            for index, flag in enumerate(arg[1:], 2):
+                if flag == "m":
+                    return (arg[index:] or next(words, "")) in {"unittest", "pytest"}
+                if flag == "c":
+                    return False
+                if flag in VALUE_OPTIONS:
+                    if not arg[index:]:
+                        _ = next(words, "")
+                    break
+            continue
+        name = Path(arg).name
+        return name in ("pytest", "py.test") or name.startswith("test_") and name.endswith(".py")
     return False
 
 
@@ -2721,7 +2742,8 @@ def tool_group_members(path: Path) -> set[int]:
 
 def tool_group_children(path: Path) -> list[Path]:
     try:
-        return [child for child in path.iterdir() if child.is_dir()]
+        with os.scandir(path) as entries:
+            return [Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)]
     except OSError:
         return []
 
@@ -3079,6 +3101,64 @@ def is_outside_tree_wrapper(command: tuple[str, ...]) -> bool:
         Path(command[0]).name.lstrip("-") in SHELLS and not command_script(("sh", *command[1:])))
 
 
+NODE_VALUE_OPTIONS = frozenset({
+    "-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
+    "--env-file", "--env-file-if-exists", "--inspect-port", "--icu-data-dir", "--openssl-config",
+    "--experimental-policy", "--policy-integrity", "--redirect-warnings", "--trace-event-categories",
+    "--trace-event-file-pattern", "--diagnostic-dir", "--test-concurrency", "--test-name-pattern",
+    "--test-skip-pattern", "--test-reporter", "--test-reporter-destination", "--test-shard", "--test-timeout",
+})
+
+
+def outside_test_runner(command: tuple[str, ...]) -> bool:
+    if python_test_command(command):
+        return True
+    program = parse_command_program(command, keep_path=True)
+    if isinstance(program, OtherCommand):
+        return False
+    path, arguments = program
+    name = Path(path).name
+    if name == "gate.py":
+        return "--promote-only" not in arguments
+    if name in {"pytest", "py.test"} or name.startswith("test_") and name.endswith(".py"):
+        return True
+    if name == "verify.sh":
+        args = arguments[2:] if arguments[:1] == ("--session-dir",) else arguments
+        if not args:
+            return False
+        if "test" in args[0].split(","):
+            return True
+        value_options = verify_value_options()
+        words = iter(args[1:])
+        for word in words:
+            if word in value_options:
+                _ = next(words, "")
+            elif word == "+" and next(words, "") == "test":
+                return True
+    if name == "cargo-nextest":
+        args = arguments[1:] if arguments[:1] == ("nextest",) else arguments
+        return parse.cargo_subcommand(args) in {"run", "r"}
+    if name in kill_action.CARGO_PROGRAMS:
+        index = parse.cargo_subcommand_index(arguments)
+        if index is None:
+            return False
+        subcommand = arguments[index]
+        if subcommand != "nextest":
+            return subcommand in {"test", "t"}
+        return parse.cargo_subcommand(arguments[index + 1:]) in {"run", "r"}
+    if name == "node":
+        words = iter(arguments)
+        for word in words:
+            if word == "--test":
+                return True
+            if (word in {"-", "--", "-e", "-p"} or word.partition("=")[0] in {"--eval", "--print"}
+                    or not word.startswith("-")):
+                break
+            if word in NODE_VALUE_OPTIONS:
+                _ = next(words, "")
+    return False
+
+
 def outside_agent_rows(scopes: Iterable[Path], scan: OutsideQueueScan, limit: float) -> list[OutsideCommand]:
     """Measure command trees below agents and session launchers."""
     rows: list[OutsideCommand] = []
@@ -3100,6 +3180,7 @@ def outside_agent_rows(scopes: Iterable[Path], scan: OutsideQueueScan, limit: fl
             continue
         # Read the root first so a child it reaps during the scan cannot count twice.
         members = {pid}
+        has_test = scan.for_table and outside_test_runner(commands[pid])
         live = root_process.ticks
         limit_ticks = live + root_process.reaped_ticks
         for child in tree[1:]:
@@ -3110,6 +3191,10 @@ def outside_agent_rows(scopes: Iterable[Path], scan: OutsideQueueScan, limit: fl
                 limit_ticks += member.ticks + member.reaped_ticks
                 if not member.zombie:
                     live += member.ticks
+                    if scan.for_table and not has_test:
+                        has_test = outside_test_runner(scan.command(child))
+        if scan.for_table and not has_test:
+            continue
         seconds = (live + root_process.reaped_ticks) / scan.ticks_per_second
         over_limit = limit_ticks / scan.ticks_per_second > limit
         rows.append(scan.command_row(pid, commands[pid], seconds, live / scan.ticks_per_second,
@@ -3143,6 +3228,12 @@ def outside_detached_row(scope: Path, scan: OutsideQueueScan, limit: float) -> O
     commands = scan.scope_commands(scope, pids)
     if any(is_agent_command(command) or is_session_launcher(command) for command in commands.values()):
         return None
+    if scan.for_table:
+        test_trees = {ancestor for pid, command in commands.items()
+                      if outside_test_runner(command) and (runner := scan.current_process(pid)) is not None
+                      and not runner.zombie
+                      for ancestor in scan.ancestors(pid)}
+        commands = {pid: command for pid, command in commands.items() if pid in test_trees}
     for pid in sorted(commands, key=lambda item: (scan.processes[item].parent in pids, int(scan.processes[item].start))):
         if (not is_outside_tree_wrapper(commands[pid])
                 and (process := scan.current_process(pid)) is not None and not process.zombie):
@@ -3235,12 +3326,22 @@ class ToolGroup:
     kind: ToolGroupKind = ToolGroupKind.OTHER
 
 
-def detached_tool_groups(detached: Path, excluded: set[Path]) -> dict[Path, ToolGroup]:
+def empty_tool_subtree(path: Path, charge: Callable[[Path], int]) -> bool:
+    events = path / "cgroup.events"
+    gate.check_memory_reading(events)
+    try:
+        # Empty test scopes can still hold memory. Keep their charges in the split.
+        return "populated 0" in events.read_text().splitlines() and charge(path) == 0
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def detached_tool_groups(detached: Path, excluded: set[Path], charge: Callable[[Path], int]) -> dict[Path, ToolGroup]:
     groups: dict[Path, ToolGroup] = {}
     pending = [(detached, ToolGroupKind.UNMARKED)]
     while pending:
         path, kind = pending.pop()
-        if path in excluded:
+        if path in excluded or empty_tool_subtree(path, charge):
             continue
         # The detached launcher sets the scope name before the command starts.
         if path.suffix == ".scope":
@@ -3326,7 +3427,14 @@ def split_tool_groups(builds: Path, outside: set[Path], excluded: set[Path], cha
     reader = ToolProcessReader()
     waiting = waiting_tool_processes(waiters, reader)
     detached = builds / "builds-detached.slice"
-    groups = detached_tool_groups(detached, excluded)
+    charges: dict[Path, int] = {}
+
+    def charge(path: Path) -> int:
+        if path not in charges:
+            charges[path] = swap_backed_bytes(path)
+        return charges[path]
+
+    groups = detached_tool_groups(detached, excluded, charge)
     members = {pid for group in groups.values() for pid in group.members}
     non_tests = waiting.queued | waiting.wrappers | charged
     unmarked_members = {pid for group in groups.values() if group.kind is ToolGroupKind.UNMARKED for pid in group.members}
@@ -3335,13 +3443,6 @@ def split_tool_groups(builds: Path, outside: set[Path], excluded: set[Path], cha
         path = waiting_tool_group(pid, builds, outside, excluded)
         if path is not None and path not in groups:
             groups[path] = ToolGroup(tool_group_members(path), tool_group_children(path))
-
-    charges: dict[Path, int] = {}
-
-    def charge(path: Path) -> int:
-        if path not in charges:
-            charges[path] = swap_backed_bytes(path)
-        return charges[path]
 
     result: dict[Path, ToolGroupRam] = {}
     for path, group in groups.items():
@@ -3625,6 +3726,18 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
 
     processes: dict[int, gate.ProcessIdentity] | None = None
 
+    def running_kill_reference(run: kill_action.KillCandidate, step: admission_records.RunningStep) -> str:
+        nonlocal processes
+        if not isinstance(step.verify, admission_records.VerifyCall):
+            return run.reference
+        try:
+            if processes is None:
+                processes = gate.process_table(PROC)
+            target = kill_action.resolved_target(run, members.members, processes)
+        except (OSError, ValueError):
+            return ""
+        return target.candidate.reference if isinstance(target, kill_action.KillTarget) else ""
+
     def local_call_notes(step: admission_records.RunningStep | admission_records.WaitingStep) -> CallNotes:
         nonlocal processes
         if isinstance(step.verify, admission_records.VerifyCall):
@@ -3752,8 +3865,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         if step is not None else job_notes(job, names, kind="between-steps"))})
         if running is not None:
             stop_candidate = kill_action.candidate(*running, machine, ci=bool(ci_label))
-            if isinstance(stop_candidate, kill_action.KillCandidate):
-                walk[-1]["kill_ref"] = stop_candidate.reference
+            if (isinstance(stop_candidate, kill_action.KillCandidate)
+                    and (reference := running_kill_reference(stop_candidate, running[0]))):
+                walk[-1]["kill_ref"] = reference
         if program_memory is not None:
             trace_rows.append((hold.memory.owner, walk[-1]["started_at"]))
     if program_memory is not None:
