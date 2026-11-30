@@ -50,17 +50,20 @@ class AffectedReportTests(unittest.TestCase):
         with closing(sqlite3.connect(db)) as connection, connection:
             connection.executescript(
                 "CREATE TABLE gate_runs(id, started_at, ended_at, selection, aborted, host);"
-                + "CREATE TABLE gate_modules(run_id, suite, module, attempt, config_reads, folder_scans, content_reads);"
+                + "CREATE TABLE gate_modules(run_id, suite, module, attempt, config_reads, folder_scans_set, "
+                + "content_reads_set);"
+                + "CREATE TABLE gate_read_sets(id INTEGER PRIMARY KEY, digest, value);"
+                + "INSERT INTO gate_read_sets VALUES (1, x'01', '[]'), (2, x'02', '[\"data.txt\"]');"
                 + "INSERT INTO gate_runs VALUES ('prior', '2026-11-28T00:00:00Z', '2026-11-28T01:00:00Z',"
                 + "'full', 0, 'natedev'), ('boundary', '2026-11-28T02:00:00Z', '2026-11-28T03:00:00.000Z',"
                 + "'full', 0, 'natedev'), ('later', '2026-11-28T03:30:00Z', '2026-11-28T04:00:00Z',"
                 + "'full', 0, 'natedev');"
-                + "INSERT INTO gate_modules VALUES ('prior', 'checks', 'test_read.py', 1, '[]', '[]', '[\"data.txt\"]'),"
-                + "('prior', 'checks', 'test_other.py', 1, '[]', '[]', '[]'),"
-                + "('boundary', 'checks', 'test_read.py', 1, '[]', '[]', '[]'),"
-                + "('boundary', 'checks', 'test_other.py', 1, '[]', '[]', '[\"data.txt\"]'),"
-                + "('later', 'checks', 'test_read.py', 1, '[]', '[]', '[]'),"
-                + "('later', 'checks', 'test_other.py', 1, '[]', '[]', '[]');"
+                + "INSERT INTO gate_modules VALUES ('prior', 'checks', 'test_read.py', 1, '[]', 1, 2),"
+                + "('prior', 'checks', 'test_other.py', 1, '[]', 1, 1),"
+                + "('boundary', 'checks', 'test_read.py', 1, '[]', 1, 1),"
+                + "('boundary', 'checks', 'test_other.py', 1, '[]', 1, 2),"
+                + "('later', 'checks', 'test_read.py', 1, '[]', 1, 1),"
+                + "('later', 'checks', 'test_other.py', 1, '[]', 1, 1);"
             ).close()
         original = db.read_bytes()
         for cutoff, selected in (
