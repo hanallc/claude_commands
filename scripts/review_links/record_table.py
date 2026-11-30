@@ -1050,8 +1050,11 @@ if(options.mount){
 
 const sortValues=data=>options.sortValues?.(data) ?? JSON.parse(data.sortValues);
 const words=()=>content.querySelector('[data-filter-words]') ?? content.querySelector('#list-search');
+const wordsOf=control=>control.hasAttribute?.('data-filter-words') ? filterControl.getWords(control) : control.value;
 const sharedWords=()=>words().hasAttribute?.('data-filter-words');
-const currentWords=()=>sharedWords() ? filterControl.getWords(words()) : words().value;
+const currentWords=()=>wordsOf(words());
+// A page can move its words box out of the old root before replace, so replace reads the box that bind used.
+let boundWords=null;
 if(sharedWords()) addEventListener('pageshow',()=>setTimeout(()=>filterControl.setWords(words(),currentWords()),0));
 const chipRow=name=>filterControl.row(content,name);
 const isStaffChipFilter=name=>options.staffChipFilters?.includes(name);
@@ -1630,6 +1633,7 @@ function bind(){
  if(chipRow('type')) filterSelection('type').bind(value=>{if(value===type) return;type=value;changeFilter();});
  for(const name of filterNames)
   filterSelection(name).bind(value=>{if(value===filters[name]) return;filters[name]=value;changeFilter();});
+ boundWords=words();
  if(sharedWords()) filterControl.bind(words(),value=>{if(value!==query){query=value;changePlace();}});
  else words().addEventListener('input',event=>{query=event.target.value;changePlace();});
  content.querySelectorAll('[data-sort]').forEach(button=>button.addEventListener('click',()=>{
@@ -1696,7 +1700,7 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
  get hasActiveRowAnimations(){return rowMotion.size>0;},
  settled(){return Promise.all([...rowMotion.values()].map(motion=>motion.finished));},
  replace(draw=true){
-  const previous=currentWords(),previousQuery=query;
+  const previous=boundWords ? wordsOf(boundWords) : currentWords(),previousQuery=query;
   holdLog();
   openNeedsRecord=Boolean(openItem && options.mount);
   for(const gap of windowGaps.splice(0)) gap.remove();

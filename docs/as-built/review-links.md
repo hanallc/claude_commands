@@ -298,15 +298,16 @@ Images uses the page notice if the image is deleted and the list cannot refresh.
 The shared frame freezes the title, the action area, and the status line at the top of the page.
 Review also freezes Search.
 Search sits to the right of the status above 800 px and below the status at smaller widths.
-On a desktop, only the Producer picture tabs freeze among the Studio filters.
-The Tag, Owner and Show chips and Search scroll with the table.
+On a desktop, the Studio frozen top holds the Producer picture tabs, Search and the count line.
+The count line sits under Search.
+The Tag, Owner and Show chips scroll with the table.
 The Top priority card scrolls below these filters.
 The frozen top has an opaque page background.
 The content scrolls under it.
 At widths of 640 px or less, only the title stays in view.
 The action area and status line scroll with the content at these widths.
 Review Search also scrolls with the content at these widths.
-The Studio picture tabs scroll with the content at these widths.
+The Studio picture tabs, Search and the count line scroll with the content at these widths.
 In short desktop viewports, the Studio lets the picture tabs scroll inside the frozen top.
 The Studio table header scrolls with the rows.
 When a refresh increases the frozen top height, the Studio keeps a visible open row below the frozen top.
@@ -1841,7 +1842,7 @@ Blocked includes other unparked items in Blocked or Paused.
 Scheduled includes the other items in the Scheduled state.
 All includes every open item, including parked items and Done items.
 The State cell shows the parking end time or delivery condition under the saved state.
-An unread item shows a dot, and the total counts the unread items.
+An unread item shows a dot. The total does not count unread items.
 Each chip count reflects the words box and the filters in the other rows.
 The server applies the address query filters before the first paint. Python and the script share one filter rule and one list of address names.
 Each source first expands its legacy names (`showrunner` to `owner`, `show=unread` to All). Then, for each name the server reads (`LIST_QUERY_FIELDS`), the query wins when the query and the fragment both name it. A value that only the fragment names applies after load.
@@ -2624,9 +2625,10 @@ The page title is The Studio.
 The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
 The Tag and Owner chips follow the Producer picture tabs.
-Search sits at the right of the picture tabs when the row has room.
-Search moves below the tabs on phones and in short desktop views.
+Search sits at the right of the picture tabs when the row has room, and the count line sits under Search.
+Search and the count line move below the tabs when the row has no room.
 The Top priority band follows these filters and scrolls with the page.
+The band has 20 px of space above it and 20 px below it.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
 An expanded item shows a Lucide pencil after its title if the item is open.

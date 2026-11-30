@@ -2698,7 +2698,7 @@ addEventListener('DOMContentLoaded', async () => {
             headers={**headers, send_hold.REQUEST_HEADER: hold_id})
         self.assertEqual((status, hold, result["hold"]), (202, "held", hold_id))
 
-        self.assertTrue(self.server.send_holds.stop_if_idle())
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         restarted = send_hold.Holds(self.server.store_folder / send_hold.HOLD_FOLDER,
                                     send_hold.replay_to(self.server.bound_address, self.port),
                                     record_replay=self.server.review_attempts.record_hold_replay)
@@ -10280,7 +10280,7 @@ addEventListener('DOMContentLoaded', async () => {
             with self.assertRaises(RemoteDisconnected):
                 _ = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
         self.assertTrue(hold_file.is_file())
-        self.assertTrue(self.server.send_holds.stop_if_idle())
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         restarted = send_hold.Holds(hold_folder, send_hold.replay_to('127.0.0.1', self.port))
         self.addCleanup(restarted.stop_if_idle)
         with (patch.object(self.server, 'review_attempts', serve.ReviewSaveAttempts(folder)),
@@ -10404,7 +10404,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertTrue(bug.question.endswith(words))
         self.assertIsInstance(result, send_hold.HeldResponse)
         self.assertFalse(self.server.send_holds.send_now(hold_id))
-        self.assertTrue(self.server.send_holds.stop_if_idle())
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         restarted = send_hold.Holds(folder, send_hold.replay_to('127.0.0.1', self.port))
         self.addCleanup(restarted.stop_if_idle)
         reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
@@ -10463,7 +10463,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(held['hold'], hold_id)
         self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'),
                          (202, {'outcome': 'pending'}))
-        self.assertTrue(self.server.send_holds.stop_if_idle())
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         folder = self.server.store_folder / send_hold.HOLD_FOLDER
         guard = send_hold.released_file(send_hold.failed(send_hold.MAY_HAVE_LEFT))
         atomic_file.write_text_atomic(folder / f'{hold_id}.json', json.dumps(guard))
