@@ -3750,15 +3750,21 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def list_post(self) -> None:
         """Save a List item action before the shared sender starts."""
         server = cast(ReviewLinksServer, self.server)
+        replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
+        commit = self.headers.get(send_hold.LIST_COMMIT_HEADER)
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 100000:
                 raise ValueError("invalid List request size")
             body = self.rfile.read(length).decode("utf-8")
+            if commit is not None:
+                accepted = server.send_holds.take_list_commit(body, self.path, commit) if replay else None
+                if accepted is None:
+                    raise ValueError("The List send does not match an accepted hold.")
+                body = accepted.decode("utf-8")
         except ValueError as error:
             self.browser_failure(400, str(error), error)
             return
-        replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
         attempt = self.review_save_attempt()
         if replay:
             original, separator, held_attempt = body.rpartition("&failure_attempt=")
@@ -3771,10 +3777,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if admission is not ReviewSaveAdmission.ACCEPTED:
                 self.review_attempt_reply(admission)
                 return
-            self.save_list_action(server, body, fields, attempt)
+            self.save_list_action(server, body, fields, attempt, accepted_hold=commit is not None)
 
     def save_list_action(self, server: ReviewLinksServer, body: str, fields: dict[str, list[str]],
-                         attempt: str) -> None:
+                         attempt: str, *, accepted_hold: bool) -> None:
         fixture = server.mode is ServerMode.LIST_FIXTURE
         action = fields.get("action", [""])[0]
         hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE
@@ -3790,7 +3796,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 submission, current = list_page.save_action(
                     server.root, body, server.delivery_status,
                     review_records=server.list_review_records(), include_detail=True,
-                    top_priority=list_page.TopPriority.SHOWN)
+                    accepted_hold=accepted_hold, top_priority=list_page.TopPriority.SHOWN)
         except the_list.RepairCheckRefused as error:
             if fields.get("action") == [the_list.ReportVerdict.NOT_FIXED]:
                 receipt = list_page.NotFixedReceipt(request=error.request, state=list_page.NotFixedReceiptState.REFUSED)
@@ -4191,7 +4197,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             server = cast(ReviewLinksServer, self.server)
             server.review_attempts.finish(attempt, RefusedReviewSave(status, reason, attempt))
             fields['failure_attempt'] = attempt
-        self.json_response(status, fields)
+        marker = send_hold.HoldHeader.REFUSED if path in LIST_ACTION_PATHS else None
+        self.json_response(status, fields, hold=marker)
 
     def hold_post(self, route: SplitResult, seconds: int, request_id: str, review_attempt: str) -> None:
         """Hold a marked send for Undo."""
@@ -4219,6 +4226,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if len(body) != size:
             self.hold_admission_refusal(route.path, 400, "The send is incomplete.")
             return
+        original = body
+
+        def validate_list() -> None:
+            if size > 100000:
+                raise ValueError("invalid List request size")
+            list_page.validate_held_action(server.root, original.decode("utf-8"))
+
         if review_attempt and self.headers.get_content_type() == 'application/x-www-form-urlencoded':
             # Keep the attempt in the replay body. The browser uses the same hold for the same form.
             body += b'&failure_attempt=' + review_attempt.encode('ascii')
@@ -4226,7 +4240,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             # A restart waits until the browser has the hold id, so it can read the result from the next server.
             with server.send_holds.answering():
                 held = server.review_attempts.hold(review_attempt, request_id, lambda hold_id: server.send_holds.hold(
-                    route.path, dict(self.headers.items()), body, seconds, request_id=hold_id))
+                    route.path, dict(self.headers.items()), body, seconds, request_id=hold_id,
+                    validate_list=validate_list if route.path in LIST_ACTION_PATHS else None))
                 if isinstance(held, (ReviewSaveAttemptState, SavedReviewAttempt, RefusedReviewSave)):
                     self.review_attempt_reply(held, hold_admission=True)
                 else:
@@ -4246,6 +4261,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                                                   hold_admission=True))
                     return
             self.hold_admission_refusal(route.path, 503, reason)
+        except ValueError as error:
+            self.hold_admission_refusal(route.path, 400, str(error))
+        except OSError:
+            self.hold_admission_refusal(route.path, 503, "The server could not record the hold.")
 
     def hold_result(self, hold_id: str) -> None:
         """Answer with the response of a released send, or say that it is still held."""
