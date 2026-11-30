@@ -41,14 +41,14 @@ def hold_only(holder: build_hold.Holder, *owners: wire.Owner) -> Generator[None]
     """Put a natedev hold in force that holds only the named callers and keeps every other caller."""
     pids = {owner.pid for owner in owners}
 
-    def blocking(_holds: build_hold.NatedevHolds, _own_key: str,
+    def blocking(_holds: build_hold.HomeHolds, _own_key: str,
                  lineage: build_targets.CallerLineage) -> build_hold.Holder | build_targets.NoBlockingHold:
         if isinstance(lineage, build_targets.ConfirmedCallerLineage) and any(
                 process.pid in pids for process in lineage.processes):
             return holder
         return build_targets.NoBlockingHold()
 
-    with patch.object(build_hold, "natedev_holds", return_value=build_hold.NatedevHolds((holder,))), \
+    with patch.object(build_hold, "home_holds", return_value=build_hold.HomeHolds((holder,))), \
             patch.object(build_targets, "blocking_hold", side_effect=blocking):
         yield
 
@@ -1645,7 +1645,7 @@ class QueueMoveTests(unittest.TestCase):
             reply = wire.parse_reply(wire.encode_reply(reply))
             assert isinstance(reply, wire.ViewReply)
             by_pid = {step.pid: step for step in reply.reading.view.waiting}
-            self.assertIsInstance(by_pid[held.owner.pid].reason, records.NatedevHeld)
+            self.assertIsInstance(by_pid[held.owner.pid].reason, records.HomeHeld)
             self.assertEqual(by_pid[copy.owner.pid].placement_targets, ("mac",))
             feed = MemoryFeedTests()
             feed.setUp()
@@ -1848,7 +1848,7 @@ class QueueMoveTests(unittest.TestCase):
             directory = build_hold.holder_directory()
             self.assertEqual(directory, fixture.root / "holders")
             holder = build_hold.HolderIdentity("landing", "landing")
-            reason = records.NatedevHeld("landing", "the landing queue")
+            reason = records.HomeHeld("landing", "the landing queue")
             first, second = [replace(fixture.service_request(), argv=("cargo", "nextest", "run"))
                              for _ in range(2)]
             with land_runs.landing([commit]):
