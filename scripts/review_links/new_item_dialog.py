@@ -2198,6 +2198,10 @@ function bindDraft(dialog, fresh = false) {
    const prefix = saved?.payload?.kind === 'scheduled' ? 's1-' : 'r6-';
    if (!browserDraftId.test(id) || !id.startsWith(prefix)) throw new Error('Could not restore the submitted New item.');
    if (drafts.some(other => other !== draft && other.id === id)) continue;
+   if (saved.payload.kind === 'scheduled') {
+    delete saved.payload.evidence;
+    delete saved.payload.images;
+   }
    submittedDraft = {...saved, mode: saved.mode || 'retry'};
    submittedStorageKey = key;
    break;
@@ -2588,6 +2592,7 @@ function bindDraft(dialog, fresh = false) {
                    ...(ownerPage && {page: ownerPage, page_recipient: assignees ? 'producer' : 'selected'}),
                    ...(assignees && {assignee_id: selectedAssignee}),
                    ...(type === 'feedback' && {notice: {kind: type}})};
+  if (kind === 'scheduled') return payload;
   if (includesPageCapture() && hasCaptureSpace() && pageCapture.status === 'preparing') {
    await pageCapture.ready;
    startCapture();
