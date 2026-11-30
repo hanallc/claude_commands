@@ -1,4 +1,4 @@
-"""Keep copy operations outside live slot, gate, and session roots during tests."""
+"""Keep copy operations outside live build, gate, and session roots during tests."""
 from __future__ import annotations
 
 import json
@@ -12,15 +12,15 @@ from typing import cast
 from unittest.mock import patch
 
 from scripts.copies import copies
-from scripts.lib import build_folders, conf, session_folder
-from scripts.lib.build_slots_test_support import private_slot_config
+from scripts.lib import build_folders, conf, conf_reads, session_folder
+from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.cli_fixture import ImmutableGitSeed
 
 
 def live_roots() -> tuple[Path, ...]:
     values = conf.read_or_repository("build_folders").values()
-    root_keys = ("roots.build", "roots.slots", "roots.session", "roots.workspace")
+    root_keys = ("roots.build", "roots.session", "roots.workspace")
     configured = [Path(value).expanduser() for key, value in values.items()
                   if key in root_keys
                   or key.startswith(tuple(root + "." for root in root_keys))]
@@ -47,10 +47,10 @@ class LiveRootsGuardTests(unittest.TestCase):
             self.assertFalse(any(base.is_relative_to(parent) for parent in caller_roots), caller_roots)
             guarded = base / "guarded"
             root = base / "private"
-            protected = private_slot_config(guarded, repository="origin")
-            private = private_slot_config(root, repository="origin")
+            protected = private_copy_config(guarded)
+            private = private_copy_config(root)
             for fixture in (protected, private):
-                _ = write_config_fixture(Path(fixture.environment["COPIES_CONFIG"]),
+                _ = write_config_fixture(Path(fixture.environment["CONF_DIR"]) / "copies.conf",
                                          "git_timeout_seconds=30\nguard_timeout_seconds=30\n")
             guarded_temporary = guarded / "temporary"
             guarded_temporary.mkdir()
@@ -65,7 +65,7 @@ class LiveRootsGuardTests(unittest.TestCase):
             home = root / "home"
             home.mkdir()
             environment = {"PATH": os.environ.get("PATH", os.defpath), **private.environment,
-                           "TMPDIR": str(temporary), "HOME": str(home),
+                           **conf_reads.shift_child_environment(), "TMPDIR": str(temporary), "HOME": str(home),
                            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(Path(__file__).resolve().parents[2])}
             with patch.dict(os.environ, environment, clear=True):
                 source = ImmutableGitSeed.create(root, "main", "Copy Tests", "copy@example.invalid",
@@ -73,22 +73,31 @@ class LiveRootsGuardTests(unittest.TestCase):
             program = '''import json, os, pathlib, subprocess, sys
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
-from scripts.lib import build_folders, copy_record, scratch
+from scripts.lib import build_folders, conf_reads, copy_record, scratch
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 root, source = map(pathlib.Path, sys.argv[1:3])
+if conf_reads.shift_reads_enabled():
+    conf_reads.set_shift_read_log(str(root / 'shift-reads'))
 forbidden = tuple(pathlib.Path(value) for value in json.loads(sys.argv[3]))
+# The hook runs on each file event, so it compares path strings: pathlib costs about 25 times more.
+def prefixed(parent):
+    return str(parent), str(parent).rstrip('/') + '/'
+forbidden_prefixes = tuple(map(prefixed, forbidden))
+root_prefix = prefixed(root)
+def under(path, prefix):
+    return path == prefix[0] or path.startswith(prefix[1])
 def checked(value, descriptor=None, *, writing=False):
     if not isinstance(value, (str, bytes, os.PathLike)):
         return
-    path = pathlib.Path(os.fsdecode(value))
-    if not path.is_absolute():
-        base = pathlib.Path('/proc/self/fd/' + str(descriptor)).resolve() if descriptor not in (None, -1) else pathlib.Path.cwd()
-        path = base / path
-    path = path.resolve()
-    if any(path == parent or path.is_relative_to(parent) for parent in forbidden):
-        raise AssertionError('test writes under a live root: ' + str(path))
-    if writing and path != pathlib.Path('/dev/null') and not path.is_relative_to(root):
-        raise AssertionError('test writes outside its fixture root: ' + str(path))
+    path = os.fsdecode(value)
+    if not os.path.isabs(path):
+        base = os.path.realpath('/proc/self/fd/' + str(descriptor)) if descriptor not in (None, -1) else os.getcwd()
+        path = os.path.join(base, path)
+    path = os.path.realpath(path)
+    if any(under(path, prefix) for prefix in forbidden_prefixes):
+        raise AssertionError('test writes under a live root: ' + path)
+    if writing and path != '/dev/null' and not under(path, root_prefix):
+        raise AssertionError('test writes outside its fixture root: ' + path)
 def audit(event, arguments):
     if event == 'open':
         name, mode, flags = arguments
@@ -106,10 +115,10 @@ def audit(event, arguments):
         git = pathlib.Path(os.fsdecode(executable)).name == 'git'
         if cwd is not None:
             checked(cwd, writing=git)
-        base = pathlib.Path.cwd() if cwd is None else pathlib.Path(os.fsdecode(cwd)).resolve()
+        base = os.getcwd() if cwd is None else os.path.realpath(os.fsdecode(cwd))
         for position, argument in enumerate(argv):
-            path = pathlib.Path(os.fsdecode(argument))
-            checked(base / path, writing=git and position > 0 and path.is_absolute())
+            path = os.fsdecode(argument)
+            checked(os.path.join(base, path), writing=git and position > 0 and os.path.isabs(path))
 open_file = os.open
 def checked_open(path, flags, mode=0o777, *, dir_fd=None):
     if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):

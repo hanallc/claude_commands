@@ -16,6 +16,7 @@ import io
 import math
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -26,17 +27,29 @@ from tempfile import TemporaryFile
 import threading
 import time
 import traceback
+from collections.abc import Sequence
 from typing import Literal, TextIO, TypedDict, cast
 
 from scripts.lib import build_folders, conf
 from scripts.lib.descendants import adopt_descendants
 from scripts.lib.terminal_cells import print_table, seconds
-from scripts.production.merge_gate import test_module_environment
+from scripts.production.gate import compile_bytecode, test_module_environment
 from scripts.test_times import task_cpu
 
 
 STAGE_START = Struct("d")
-OUTPUT_REPLAY_LIMIT_BYTES = 1024 * 1024
+# A test process outside a gate asks systemd for the deadline of its own direct test scope (sitecustomize).
+SCOPE_CHECK_START = ["busctl", "--user", "--timeout=5s", "get-property", "org.freedesktop.systemd1"]
+SCOPE_CHECK_UNIT = re.compile(r"/org/freedesktop/systemd1/unit/claude_2ddirect_2dtest_2d[0-9a-f]{32}_2escope")
+SCOPE_CHECK_END = ["org.freedesktop.systemd1.Scope", "RuntimeMaxUSec", "KillSignal"]
+
+
+def is_direct_scope_check(arguments: Sequence[str]) -> bool:
+    """Match only the exact deadline check of a direct test scope, which a gate module does not run."""
+    return (len(arguments) == len(SCOPE_CHECK_START) + 1 + len(SCOPE_CHECK_END)
+            and list(arguments[:len(SCOPE_CHECK_START)]) == SCOPE_CHECK_START
+            and SCOPE_CHECK_UNIT.fullmatch(arguments[len(SCOPE_CHECK_START)]) is not None
+            and list(arguments[len(SCOPE_CHECK_START) + 1:]) == SCOPE_CHECK_END)
 
 
 class MeasuredTest(TypedDict):
@@ -70,6 +83,22 @@ class ModuleCost:
                 seconds(self.wall_s), status]
 
 
+@dataclass(frozen=True)
+class StageTimeout:
+    """A module whose time or trace stage passed the stage limit; it has no measures."""
+
+    module: str
+    stage: Literal["time", "trace"]
+    limit_s: float
+
+    @property
+    def passed(self) -> bool:
+        return False
+
+    def row(self) -> list[str]:
+        return [self.module, "-", "-", "-", "-", f"TIMEOUT ({self.stage} stage passed the {self.limit_s:g} s limit)"]
+
+
 def runner_command(tree: Path, module: str) -> list[str]:
     folder, filename = module.rsplit("/", 1)
     return [sys.executable, str(tree / "scripts/test_times/module_run.py"), f"scripts/{folder}", filename]
@@ -91,13 +120,18 @@ def wait_for_stage(pid: int, deadline: float, timeout_s: float) -> tuple[int, fl
     raise task_cpu.MeasurementTimeout(timeout_s, task_cpu.stop_pending())
 
 
-def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, *, command_rows: bool) -> ModuleCost:
+def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, *,
+            command_rows: bool) -> ModuleCost | StageTimeout:
     command = runner_command(tree, module)
-    with build_folders.tool_folder("module-cost") as temporary:
+    # Each module gets its folder under the gate root, as in a gate. A session caller's TMPDIR is a protected root.
+    with build_folders.tool_folder("module-cost", build_folders.tmpfs_temporary_parent()) as temporary:
         root = Path(temporary)
         environment = test_module_environment(root, dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
         report = root / "times.json"
         environment["TEST_TIMES_OUT"] = str(report)
+        _ = environment.pop("PYTHONPYCACHEPREFIX", None)
+        # As in a gate: a caller's PYTHONPATH can load a startup hook that selects another checkout.
+        _ = environment.pop("PYTHONPATH", None)
         lock_fd = build_folders.build_folder_lock_fd(root)
         with (root / "time.log").open("w+") as output:
             started = time.monotonic()
@@ -113,7 +147,11 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, *, co
                     output.flush()
                 finally:
                     os._exit(127)
-            test_status, cpu_s = wait_for_stage(pid, started + timeout_s, timeout_s)
+            try:
+                test_status, cpu_s = wait_for_stage(pid, started + timeout_s, timeout_s)
+            except task_cpu.MeasurementTimeout as error:
+                print(f"module_cost: {module} time run: {error}", file=sys.stderr, flush=True)
+                return StageTimeout(module, "time", timeout_s)
             wall_s = time.monotonic() - started
             if test_status:
                 _ = output.seek(0)
@@ -128,15 +166,20 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, *, co
             print(f"{module}: starting trace run", file=sys.stderr, flush=True)
             try:
                 trace = task_cpu.measure(command, cwd=tree, environment=environment, timeout_s=timeout_s,
-                                         pass_fds=(lock_fd,), command_rows=command_rows, output_fd=output.fileno())
+                                         pass_fds=(lock_fd,), command_rows=command_rows, output_fd=output.fileno(),
+                                         leave_out=is_direct_scope_check)
             except task_cpu.TraceStartFailure as error:
                 print(f"{module}: {error}", file=sys.stderr, flush=True)
                 trace = task_cpu.TaskCPU([], 0.0, 1, 0, 0)
+            except task_cpu.MeasurementTimeout as error:
+                print(f"module_cost: {module} trace run: {error}", file=sys.stderr, flush=True)
+                return StageTimeout(module, "trace", timeout_s)
             else:
                 if trace.status:
                     _ = output.seek(0)
                     _ = shutil.copyfileobj(output, sys.stderr)
-    return ModuleCost(module, cpu_s, wall_s, test_status, trace, tests)
+    # The time run is not traced; it leaves out the CPU that the trace run measured for the scope checks.
+    return ModuleCost(module, max(0.0, cpu_s - trace.left_out_cpu_s), wall_s, test_status, trace, tests)
 
 
 @dataclass(init=False)
@@ -145,6 +188,7 @@ class CostArguments(argparse.Namespace):
     modules: list[str]
     tests: int
     commands: int
+    no_bytecode: bool
 
 
 def stop_worker(descriptor: int) -> None:
@@ -324,15 +368,19 @@ def main(argv: list[str] | None = None) -> int:
     _ = parser.add_argument("--tree", type=Path, required=True)
     _ = parser.add_argument("--tests", type=int, default=0, metavar="N")
     _ = parser.add_argument("--commands", type=int, default=0, metavar="N")
+    _ = parser.add_argument("--no-bytecode", action="store_true",
+                            help="compile no tree first, so each process compiles each import that has no bytecode in the tree, "
+                            + "as the gate did before 2026-11-28")
     _ = parser.add_argument("modules", nargs="+", metavar="folder/file")
     request = parser.parse_args(argv, namespace=CostArguments())
     try:
         timeout_s = task_cpu.measurement_timeout_s()
+        replay_limit = conf.read("test_times").whole("module_cost.max_output_replay_bytes")
     except conf.Unusable as error:
         print(f"module_cost: {error}", file=sys.stderr, flush=True)
         return 1
     timeout_message = ""
-    with child_output(sys.stdout) as stdout, child_output(sys.stderr) as stderr:
+    with child_output(sys.stdout, replay_limit) as stdout, child_output(sys.stderr, replay_limit) as stderr:
         try:
             status = start_supervisor(request, timeout_s, stdout, stderr)
         except task_cpu.MeasurementTimeout as error:
@@ -344,14 +392,14 @@ def main(argv: list[str] | None = None) -> int:
 
 
 @contextmanager
-def child_output(stream: TextIO) -> Generator[TextIO]:
+def child_output(stream: TextIO, replay_limit: int) -> Generator[TextIO]:
     """Copy a limited snapshot and preserve the child's write offset."""
     stream.flush()
     with TemporaryFile(mode="w+", encoding="utf-8", errors="backslashreplace") as output:
         yield output
         descriptor = output.fileno()
         size = os.fstat(descriptor).st_size
-        limit = min(size, OUTPUT_REPLAY_LIMIT_BYTES)
+        limit = min(size, replay_limit)
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         offset = 0
         ends_with_newline = True
@@ -384,15 +432,28 @@ def run_measurements(request: CostArguments, timeout_s: float, stage_updates: in
 
 def report_costs(request: CostArguments, timeout_s: float, stage_updates: int) -> int:
     tree = request.tree.resolve()
-    costs = [measure(tree, module, timeout_s, stage_updates, command_rows=bool(request.commands))
-             for module in request.modules]
-    passed = all(cost.passed for cost in costs)
+    # As in a gate: compile the tree once in place; the test processes read this bytecode and write none.
+    if not request.no_bytecode:
+        compile_bytecode(tree)
+    results: list[ModuleCost | StageTimeout] = []
+    for module in request.modules:
+        result = measure(tree, module, timeout_s, stage_updates, command_rows=bool(request.commands))
+        results.append(result)
+        # Each row is written when its module ends, so a later stop of the worker keeps the rows before it.
+        print(f"{module}: ended: " + ", ".join(result.row()[1:]), file=sys.stderr, flush=True)
+    costs = [result for result in results if isinstance(result, ModuleCost)]
+    passed = all(result.passed for result in results)
     total = ["total", seconds(sum(cost.cpu_s for cost in costs)),
              str(sum(cost.trace.processes for cost in costs)), str(sum(cost.trace.execs for cost in costs)),
              seconds(sum(cost.wall_s for cost in costs)), "PASS" if passed else "RED"]
     print_table(["module", "CPU s", "processes", "execs", "wall s", "test status"],
-                [*[cost.row() for cost in costs], total])
+                [*[result.row() for result in results], total])
+    if timeouts := len(results) - len(costs):
+        print(f"The total leaves out the modules that passed the stage limit: {timeouts}.")
     print("Counts include the module_run supervisor: one extra process and no extra exec.")
+    if left_out := sum(cost.trace.left_out for cost in costs):
+        print(f"Counts leave out {left_out} direct test scope checks (busctl get-property), which a gate does not run: "
+              + f"{seconds(sum(cost.trace.left_out_cpu_s for cost in costs))} CPU s.")
     if request.tests:
         rows = [[cost.module, row["test"], row["kind"], seconds(row["cpu_s"]), seconds(row["s"])]
                 for cost in costs

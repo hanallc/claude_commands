@@ -376,6 +376,22 @@ class SnapshotCodecTests(unittest.TestCase):
                             self.assertEqual(cast(str, getattr(older_cause, "head_name")),
                                              "2 of 2 claude_commands runs on natedev")
 
+    def test_each_pinned_client_reads_a_machine_choice_row_and_the_current_client_keeps_it(self) -> None:
+        reading = head_reading()
+        row = replace(reading.view.waiting[0], reason=records.MachineChoiceWait())
+        reading = replace(reading, view=replace(reading.view, waiting=(row, *reading.view.waiting[1:])))
+        reply = wire.ViewReply(reading)
+        line = wire.encode_reply(reply)
+        self.assertEqual(wire.parse_reply(line), reply)
+        for revision in (*OLDER_CLIENTS, CI_CLIENT):
+            with self.subTest(revision=revision), pinned_snapshot_reader(revision) as (_parse, _schema, pinned):
+                older = cast(Callable[[str], object], getattr(pinned, "parse_reply"))(line)
+                view = cast(object, getattr(cast(object, getattr(older, "reading")), "view"))
+                waiting = cast(tuple[object, ...], getattr(view, "waiting"))
+                reason = cast(object, getattr(waiting[0], "reason"))
+                self.assertEqual(type(reason).__name__, "BehindHead")
+                self.assertEqual(cast(str, getattr(reason, "head_name")), "a machine choice")
+
     def test_the_pinned_ci_client_reads_a_natedev_hold_as_a_wait_and_the_current_client_keeps_it(self) -> None:
         held = records.NatedevHeld("fps", "Phase 3 timing")
         snapshot = wait_reply(records.NeedsMemory()).snapshot
@@ -390,7 +406,7 @@ class SnapshotCodecTests(unittest.TestCase):
             self.assertEqual(cast(str, getattr(reason, "head_name")), "the natedev hold by fps for Phase 3 timing")
         self.assertEqual(cast(str, getattr(older, "text")), "natedev is held by fps for Phase 3 timing; waiting for release")
 
-    def test_gpu_slot_wait_keeps_its_shape_in_a_field_with_no_wait_behind_the_head(self) -> None:
+    def test_gpu_capacity_wait_keeps_its_shape_in_a_field_with_no_wait_behind_the_head(self) -> None:
         waiting = wait_reply(records.NeedsMemory()).snapshot
         decision = replace(waiting.decision, gpu=records.GpuSlotWait(1, 1))
         status = snapshot_with_head_cause(waiting, records.GpuSlotWait(1, 1)).head_reason
@@ -462,6 +478,16 @@ class SnapshotCodecTests(unittest.TestCase):
         for value in ("unknown", 0, None):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 _ = codec.parse_snapshot_value(value, schema)
+
+    def test_mac_outage_reports_preserve_evidence_in_saved_state(self) -> None:
+        for evidence in placement.MacOutage:
+            report = placement.TerminalAttemptReport(placement.AttemptLost(evidence, 10.0),
+                placement.DispatchPathSettled(), 610.0)
+            self.assertEqual(codec.snapshot_value(evidence), evidence.name)
+            self.assertEqual(wire.parse_record(wire.encode_record(report), placement.TerminalAttemptReport), report)
+        for value in ("unknown", 1, None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "invalid Mac outage evidence"):
+                _ = codec.parse_snapshot_value(value, placement.MacOutage)
 
     def test_nested_union_records_keep_tags_and_optional_fields(self) -> None:
         for record in (Ready(3), Unavailable("not read")):

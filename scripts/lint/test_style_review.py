@@ -49,7 +49,7 @@ class PreparationTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = self.root / "lint.conf"
         _ = config.write_text("style_review=on\n")
-        _ = (self.root / "build_folders.conf").write_text("""\
+        _ = (self.root / "build_folders.conf").write_text(f"roots.build={self.root / 'build'}\n" + """\
 # whole: 1..
 names.suffix_length=11
 names.suffix_characters=abcdefghijklmnopqrstuvwxyz0123456789_
@@ -59,7 +59,7 @@ locks.probe_wait_seconds=0.25
 # range: 0.001..1
 locks.probe_retry_seconds=0.005
 """)
-        environment = {**fixture_git_environment(self.root), "LINT_CONFIG_FILE": str(config), "CONF_DIR": str(self.root)}
+        environment = {**fixture_git_environment(self.root), "CONF_DIR": str(self.root)}
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment, clear=True)))
         self.repo = self.root / "repo"
         self.repo.mkdir()

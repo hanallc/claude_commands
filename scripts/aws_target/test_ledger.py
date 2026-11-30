@@ -662,6 +662,15 @@ class LedgerTests(CostFixture):
         later = self.allowance_bill('2026-01-16', multiplier=Decimal(10))
         self.assertEqual(ledger.gate_allowance(self.book.priced_snapshot(later.period_end).gate_reservations[0]), expected)
 
+    def test_period_cost_counts_only_charges_inside_the_period(self) -> None:
+        def charge(start: int, end: int) -> ledger.ChargedInterval:
+            return ledger.ChargedInterval(start, end, Decimal(10), 'test', 'instance')
+
+        inside = [charge(100, 100), charge(150, 250)]
+        outside = [charge(200, 200), charge(99, 99), charge(0, 100), charge(200, 300)]
+        self.assertEqual(ledger.period_cost([*outside, *inside], 100, 200), Decimal(15))
+        self.assertEqual(ledger.period_cost(outside, 100, 200), Decimal(0))
+
     def test_gate_allowance_uses_the_day_rule_and_retains_the_open_reserve(self) -> None:
         request = self.allowance_gate()
         old = self.allowance_bill('2026-01-14')
@@ -2310,6 +2319,13 @@ class SpotPriceEvidenceTests(CostFixture):
         _ = path.write_text(json.dumps(dict(time=1)) + '\n' + json.dumps(recent) + '\n{"time":')
         self.assertEqual(ledger.recent_gate_launches(self.state, 100), (recent,))
 
+
+    def test_all_gate_launches_reads_every_row_and_skips_a_damaged_row(self) -> None:
+        rows = [dict(time=1, result='launched'), dict(time=100, result='refused')]
+        _ = (self.state / 'cloud-gate-launches.jsonl').write_text(
+            json.dumps(rows[0]) + '\n{"time":\n' + json.dumps(rows[1]) + '\n')
+        self.assertEqual(ledger.all_gate_launches(self.state), tuple(reversed(rows)))
+        self.assertEqual(ledger.all_gate_launches(self.root / 'absent'), ())
 
 if __name__ == "__main__":
     _ = unittest.main()

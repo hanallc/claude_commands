@@ -270,7 +270,9 @@ def worker_directory(record: staff.StaffSnapshot, reference: staff.StaffId) -> P
         if owner is not None:
             if owner.kind == "showrunner" and isinstance(owner.doc, staff.LiveDoc):
                 from scripts.production.production_doc import read_production
-                return read_production(owner).checkout
+
+                production = read_production(owner)
+                return production_session_directory(production.doc, production.checkout)
             tree = RowResolver(record).unit_worktree(row)
             if isinstance(tree, PresentWorktree):
                 return tree.path
@@ -278,6 +280,32 @@ def worker_directory(record: staff.StaffSnapshot, reference: staff.StaffId) -> P
                 return Path.cwd()
     report_anomaly(f"{reference}: staff worktree is unavailable")
     return Path.cwd()
+
+
+def enrolled_launch_directory(lines: list[str], legacy: Path) -> Path:
+    from scripts.production.production_doc import FieldPresent, Refusal, cell_value, optional_field, production_field
+    from scripts.production.production_names import MERGE_CHECKOUT_FIELD
+
+    if not staff.declares_merge_checkout(lines):
+        declared = optional_field(lines, "Showrunner checkout")
+        if isinstance(declared, FieldPresent) and (value := cell_value(declared.text)):
+            checkout = Path(value).expanduser()
+            if checkout.is_absolute() and legacy.resolve().is_relative_to(checkout.resolve()):
+                return checkout.resolve()
+        return legacy
+    try:
+        directory = Path(production_field(lines, "Repository"))
+        if not directory.is_absolute() or directory != Path(production_field(lines, MERGE_CHECKOUT_FIELD)):
+            raise Refusal("Repository must match the absolute main checkout path")
+        return directory
+    except Refusal as error:
+        raise ValueError(str(error)) from error
+
+
+def production_session_directory(document: Path, legacy: Path) -> Path:
+    """Use the main checkout for an enrolled showrunner."""
+    lines = document.read_text(encoding="utf-8").splitlines()
+    return enrolled_launch_directory(lines, legacy)
 
 
 @dataclass(frozen=True)
@@ -384,9 +412,21 @@ def _read_facts(requests: list[tuple[str, str]]) -> dict[str, tuple[str, str]]:
     for kind, path in requests:
         key = kind + ":" + path
         try:
-            if kind == "git":
+            if kind in ("git", "merge-branch"):
+                folder = Path(path)
+                if kind == "merge-branch":
+                    from scripts.production.production_doc import Refusal, read_new_production
+
+                    lines = folder.read_text(encoding="utf-8").splitlines()
+                    if staff.declares_merge_checkout(lines):
+                        try:
+                            folder = read_new_production(folder, folder.stem).checkout
+                        except Refusal as error:
+                            raise OSError(str(error)) from error
+                    else:
+                        folder = folder.parent
                 result = subprocess.run(
-                    ["git", "--no-optional-locks", "-C", path, "rev-parse", "--abbrev-ref", "HEAD"],
+                    ["git", "--no-optional-locks", "-C", str(folder), "rev-parse", "--abbrev-ref", "HEAD"],
                     capture_output=True, text=True, check=False,
                 )
                 if result.returncode or not result.stdout.strip():
@@ -444,7 +484,7 @@ class RowResolver:
             if isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)) and owner.doc.machine == machine:
                 requests.add(("file", str(owner.doc.path)))
                 if not production_documents_only:
-                    requests.add(("git", str(owner.doc.path.parent)))
+                    requests.update((("git", str(owner.doc.path.parent)), ("merge-branch", str(owner.doc.path))))
         return sorted(requests)
 
     def production_document_facts(self) -> ProductionDocumentFacts:
@@ -565,7 +605,9 @@ class RowResolver:
         doc = self.production_doc(row)
         if not isinstance(doc, ProductionDoc):
             return BranchUnreadable(doc.reason)
-        state, text = self._fact(doc.machine, "git", doc.path.parent)
+        state, text = (self._fact(doc.machine, "merge-branch", doc.path)
+                       if staff.declares_merge_checkout(doc.text.splitlines())
+                       else self._fact(doc.machine, "git", doc.path.parent))
         return Branch(text) if state == "value" else BranchUnreadable(text)
 
     def unit_state(self, row: staff.StaffRow) -> ActiveUnit | RetiredUnit | LocationUnfilled:
@@ -963,8 +1005,12 @@ class LabeledProductions:
 
     @property
     def failures(self) -> tuple[str, ...]:
-        return (*self.registry_failures, *(item.reason for item in self.unreadable_pane_lists),
-                *(item.reason for item in self.unassigned_panes))
+        """Failures that can prevent a unit's absence proof."""
+        return (*self.registry_failures, *(item.reason for item in self.unreadable_pane_lists))
+
+    @property
+    def report_failures(self) -> tuple[str, ...]:
+        return (*self.failures, *(item.reason for item in self.unassigned_panes))
 
     def checked_unit(self, production_name: str, name: str) -> UnitOwner:
         owner = checked_unit_owner(self.units.get(production_name, {}).get(name), self.failures)
@@ -972,6 +1018,13 @@ class LabeledProductions:
             return owner
         registered = self.registry_owners.get(production_name, {}).get(name)
         return registered if registered is not None else owner
+
+    def reported_unit(self, production_name: str, name: str) -> UnitOwner:
+        """Keep failed pane observations visible in the report."""
+        owner = self.checked_unit(production_name, name)
+        if isinstance(owner, ProvedAbsentUnit) and (failures := self.report_failures):
+            return UnknownUnit(failures[0])
+        return owner
 
     def status_units(self, production_name: str) -> dict[str, LabeledSession]:
         """Return pane details only when the enumeration is complete."""

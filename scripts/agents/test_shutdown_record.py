@@ -15,8 +15,10 @@ from unittest.mock import patch
 
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
-from scripts.agents import shutdown_record
+from scripts.agents import remote, shutdown_record
 from scripts.agents.test_support import ShutdownTestCase
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.worktree import worktree_records
 
 
 class ShutdownRecordTests(ShutdownTestCase):
@@ -27,7 +29,25 @@ class ShutdownRecordTests(ShutdownTestCase):
         super().setUp()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
-            "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"), "HERDR_BIN": "/nonexistent/herdr"})))
+            "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"), "HERDR_BIN": MISSING_HERDR_BIN})))
+
+    def test_row_folder_translates_only_local_saved_paths(self) -> None:
+        old = self.root / "former"
+        new = self.root / "current"
+        new.mkdir()
+        machine = remote.local_machine()
+        other = "mac" if machine != "mac" else "natedev"
+        owner = fixture_member("showrunner", name="record-owner")
+        unit = fixture_member("unit", name="moved", parent=owner.id)
+        rows = staff.StaffSnapshot(())
+        with patch.object(worktree_records, "resolve_saved_path", return_value=new) as resolve:
+            launch = replace(unit, launch_folder=staff.SessionLaunchFolder(machine, old))
+            self.assertEqual(shutdown_record.row_folder(launch, rows), (machine, new))
+            tree = replace(unit, worktree=staff.PresentWorktree(machine, old))
+            self.assertEqual(shutdown_record.row_folder(tree, rows), (machine, new))
+            remote_tree = replace(tree, worktree=staff.PresentWorktree(other, old))
+            self.assertEqual(shutdown_record.row_folder(remote_tree, rows), (other, old))
+        self.assertEqual([call.args for call in resolve.call_args_list], [(old,), (old,)])
 
     def test_shutdown_rerun_after_first_worker_stop(self) -> None:
         owner = fixture_member("showrunner", name="record-owner")

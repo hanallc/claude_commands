@@ -2,7 +2,7 @@
   "generated_on": "2026-10-29",
   "sources": [
     "docs/plans/builds-production.md",
-    "docs/plans/natedev-production.md",
+    "docs/plans/linus-production.md",
     "docs/plans/sdlc-production.md"
   ],
   "rules": [
@@ -253,10 +253,6 @@
     {
       "path": "scripts/message/",
       "owner": "shutdown-unit"
-    },
-    {
-      "path": "scripts/model_study/",
-      "owner": "models-unit"
     },
     {
       "path": "scripts/shot_report/",

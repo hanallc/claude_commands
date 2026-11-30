@@ -16,7 +16,7 @@ from unittest import mock
 from scripts.herdr import fake_herdr
 from scripts.production import showrunners
 from scripts.production.cli_fixture import invoke_cli
-from scripts.production.rename_test_support import bind_staff_fixture
+from scripts.production.bind_staff_test_support import bind_staff_fixture
 from scripts.production.staff_test_support import StaffTestCase, fixture_runtime_id, unit_membership
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import write_fixture_git_config
@@ -76,7 +76,6 @@ class UnitTransferFixture(StaffTestCase):
             (showrunners, "SEND", self.root / "fake_send.py"),
             (showrunners, "NOTIFIER_STATE_DIR", self.root / "state/notifier"),
             (showrunners, "SHOWRUNNER_STATE_DIR", self.root / "state/showrunner"),
-            (showrunners, "CONFIG", self.root / "home/.claude/showrunners.json"),
         ):
             _ = self.enterContext(mock.patch.object(module, name, value))
 
@@ -98,7 +97,6 @@ class UnitTransferFixture(StaffTestCase):
             "NOTIFIER_SESSIONS_DIR": str(self.root / "state/sessions"),
             "SHOWRUNNER_STATE_DIR": str(self.root / "state/showrunner"),
             "RENAME_UNIT_STOP_WAIT": "0", "RENAME_UNIT_LIVE_WAIT": "0",
-            "SHOWRUNNERS_CONFIG": str(config / "showrunners.json"),
             "SHOWRUNNERS_SEND": str(self.root / "fake_send.py"),
             "TRANSFER_MESSAGE_LOG": str(self.root / "messages.jsonl"),
             "STAFF_FILE": str(self.root / "staff.json"),

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bump idle unit directors and notify their showrunners once per stretch.
 
-Notify the owner after PROMPT_ALERT_SECONDS at a permission prompt.
+Notify the owner after prompt_alert_seconds at a permission prompt.
 Send a phone alert after the grace period and open an RCA case.
 Retire the alert when the prompt ends. Staff ids identify files and alert keys.
 """
@@ -35,7 +35,10 @@ from uuid import uuid4
 
 
 from scripts.agents import detached_runs
-from scripts.lib import conf_reads
+from scripts.build_targets.target_config import pinned_target_names
+from scripts.build_targets.targets import (
+    ConfigError, Held, LocalTarget, StateUnreadable, local_hold_states, read_targets, ssh_target_state,
+)
 from scripts.lib import conf as tunables
 from scripts.message import session_send
 from scripts.lib.atomic_file import write_text_atomic
@@ -43,7 +46,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_group import send_process_group
 
 from scripts.production import showrunners, staff, session_staff
-from scripts.production import unit_lookup
+from scripts.production import stall_watch_config, unit_lookup
 from scripts.production.session_pane import HerdrFailure, agent_status, read_place
 from scripts.whoami import account, usage_store
 
@@ -55,17 +58,22 @@ from scripts.message import sessions  # noqa: E402
 from scripts.herdr import herdr, worker_panes  # noqa: E402
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterable, Iterator
+    from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 
 STATE_DIR = Path(os.environ.get("STALL_WATCH_STATE_DIR") or Path.home() / ".local/state/stall-watch")
 PROJECTS_DIR = Path(os.environ.get("STALL_WATCH_PROJECTS_DIR") or Path.home() / ".claude/projects")
 SESSIONS = Path(os.environ.get("STALL_WATCH_SESSIONS") or Path(__file__).resolve().parent.parent / "message/sessions.py")
 SEND = Path(os.environ.get("STALL_WATCH_SEND") or session_send.SEND_SCRIPT)
 PS = os.environ.get("STALL_WATCH_PS") or "ps"
-WATCH_DEFAULTS = Path(__file__).resolve().parents[2] / "config/stall_watch.conf"
+WATCH_DEFAULTS = stall_watch_config.WATCH_DEFAULTS
 WAITING_KINDS = ("done", "blocked", "gate", "decision")
 COMPACTION_WAKE_KIND = "blocked"
 HOLDING_KIND = "holding"
+BUILD_HOLD_WAIT = re.compile(
+    r"\bwait(?:s|ing)?\s+(?:for|on)\s+(?:\w+(?:[.-]\w+)*\s+){0,3}"
+    + r"hold\s+(?:releases?|ends|to\s+(?:end|lift))\b",
+    re.IGNORECASE,
+)
 TURN_END = re.compile(rf"^\s*(?:[●⏺]\s+)?(?P<status>(?:— )?(?P<kind>{'|'.join((*WAITING_KINDS, HOLDING_KIND))}):.*)$",
                       re.MULTILINE)
 # A time a holding line names: a date, with or without its year, is optional, and UTC or GMT marks a time
@@ -465,18 +473,18 @@ def login_limited(pid: int, session_id: str, pattern: re.Pattern[str]) -> LoginV
         return LoginVerdict.LIMITED
 
 
-def context_near_compaction(session_id: str) -> bool:
+def context_near_compaction(session_id: str, pid: int) -> bool:
     """Wake at the context hook's shared handoff threshold using its bounded tail reading."""
     try:
         transcript = sessions.latest_transcript(session_id, PROJECTS_DIR)
         if transcript is None:
             return False
-        reading = context_usage.latest_reading(transcript)
+        reading = context_usage.latest_reading(transcript, tunables.read("context_usage"))
     except OSError:
         return False
     if reading is None:
         return False
-    window = context_usage.auto_compact_window(reading["model"])
+    window = context_usage.auto_compact_window(reading["model"], pid=pid)
     return (window is not None
             and context_usage.estimate_tokens(reading, 0) >= context_usage.handoff_threshold(window))
 
@@ -643,26 +651,17 @@ def watched_staff_unit(production_name: str, unit: str, row: staff.StaffRow) -> 
 
 
 def prompt_alert_seconds() -> float:
-    return tunables.read("production").number("PROMPT_ALERT_SECONDS")
+    return tunables.read("production").number("prompt_alert_seconds")
 
 
-def watch_config(*, status_defaults: bool = False, packaged_only: bool = False) -> dict[str, str]:
-    """Read person-edited settings at use, without an import-time cache."""
-    defaults = WATCH_DEFAULTS
-    path = defaults if packaged_only else Path(os.environ.get("STALL_WATCH_CONFIG") or defaults)
-    paths = (defaults, path) if status_defaults and path != defaults else (path,)
-    fields: dict[str, str] = {}
-    for source in paths:
-        try:
-            content = conf_reads.read_text(source)
-        except FileNotFoundError:
-            if status_defaults and source != defaults:
-                continue
-            raise
-        for line in content.splitlines():
-            if line.strip() and not line.lstrip().startswith("#") and "=" in line:
-                key, value = line.split("=", 1)
-                fields[key] = value
+def watch_config(*, status_defaults: bool = False, packaged_only: bool = False) -> Mapping[str, str]:
+    """Read the current watch settings and recover missing status patterns when requested."""
+    if packaged_only or os.environ.get("STALL_WATCH_CONFIG"):
+        return stall_watch_config.watch_config(status_defaults=status_defaults, packaged_only=packaged_only,
+                                               defaults=WATCH_DEFAULTS)
+    fields = tunables.read("stall_watch").values()
+    if status_defaults:
+        return {**stall_watch_config.watch_config(packaged_only=True, defaults=WATCH_DEFAULTS), **fields}
     return fields
 
 
@@ -698,6 +697,46 @@ def status_defers_bump(status: str, peers: Iterable[str], own_names: tuple[str, 
     return names_outside(owner, fields["external_owner_pattern"].strip(), peers, own_names, at_start=True)
 
 
+class BuildHolds(NamedTuple):
+    configured_targets: frozenset[str]
+    held_targets: frozenset[str]
+    local_hold_live: bool = False
+
+    def status_waits_on_hold(self, status: str) -> bool:
+        any_hold = self.local_hold_live or bool(self.held_targets)
+        if not any_hold or BUILD_HOLD_WAIT.search(status) is None:
+            return False
+        named = {target for target in self.configured_targets if name_spans(status, target)}
+        return not named or bool(named & self.held_targets)
+
+
+def read_build_holds() -> BuildHolds:
+    local_hold_live = False
+    for state in local_hold_states():
+        if isinstance(state, StateUnreadable):
+            print(f"stall-watch: local build hold state unreadable: {state.reason}", file=sys.stderr)
+        elif isinstance(state, Held):
+            local_hold_live = True
+    try:
+        configuration = tunables.read("build_targets")
+        targets = read_targets(configuration=configuration)
+        pinned = pinned_target_names(configuration)
+    except ConfigError as error:
+        print(f"stall-watch: build targets unreadable: {error}", file=sys.stderr)
+        return BuildHolds(frozenset(), frozenset(), local_hold_live)
+    held_targets = {target.name for target in targets if isinstance(target, LocalTarget) and local_hold_live}
+    for target in targets:
+        if isinstance(target, LocalTarget) or target.platform != "macos":
+            continue
+        state = ssh_target_state(target)
+        if isinstance(state, StateUnreadable):
+            print(f"stall-watch: {target.name}: build hold state unreadable: {state.reason}", file=sys.stderr)
+        elif isinstance(state, Held):
+            held_targets.add(target.name)
+    known_targets = frozenset(target.name for target in targets).union(pinned)
+    return BuildHolds(known_targets, frozenset(held_targets), local_hold_live)
+
+
 def holding_names_outside(status: str, peers: Iterable[str], own_names: tuple[str, ...]) -> bool:
     """A holding line must name an outside party, anywhere in the line."""
     pattern = watch_config(status_defaults=True)["holding_party_pattern"].strip()
@@ -706,24 +745,24 @@ def holding_names_outside(status: str, peers: Iterable[str], own_names: tuple[st
 
 def prompt_grace_seconds() -> float:
     """Read the person-edited grace each tick; missing or invalid settings are reported by the caller."""
-    fields = watch_config()
     try:
-        grace = float(fields["prompt_grace_seconds"].strip())
-        if not math.isfinite(grace) or grace < 0:
-            raise ValueError("expected a finite nonnegative number")
-    except (KeyError, ValueError) as error:
+        return tunables.read("stall_watch").value("prompt_grace_seconds", nonnegative_seconds)
+    except tunables.Unusable as error:
         raise ValueError(f"invalid prompt_grace_seconds: {error}") from error
-    return grace
+
+
+def nonnegative_seconds(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("expected a finite nonnegative number")
+    return value
 
 
 def delivery_reserve_seconds() -> float:
     """Leave the configured part of the pass for alert delivery."""
     try:
-        reserve = float(watch_config(status_defaults=True)["delivery_reserve_seconds"])
-        if not math.isfinite(reserve) or reserve < 0:
-            raise ValueError("expected a finite nonnegative number")
-        return reserve
-    except (OSError, KeyError, ValueError) as error:
+        return tunables.read("stall_watch").value("delivery_reserve_seconds", nonnegative_seconds)
+    except tunables.Unusable as error:
         print(f"stall-watch: invalid delivery reserve: {error}; using zero reserve", file=sys.stderr)
         return 0.0
 
@@ -738,26 +777,29 @@ class SenderConfiguration(NamedTuple):
     exit_code: int
 
 
-def sender_limits(fields: dict[str, str]) -> SenderLimits:
-    values: list[float] = []
-    for key in ("sender_batch_seconds", "sender_cleanup_seconds"):
-        try:
-            value = float(fields[key])
-        except (KeyError, ValueError) as error:
-            raise ValueError(f"invalid {key}: expected a finite positive number") from error
-        if not math.isfinite(value) or value <= 0:
-            raise ValueError(f"invalid {key}: expected a finite positive number")
-        values.append(value)
-    return SenderLimits(*values)
+def positive_sender_seconds(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("expected a finite positive number")
+    return value
+
+
+def sender_limit(settings: tunables.ConfigRead, key: str) -> tunables.UsableLiveValue[float] | tunables.RecoveredValue[float]:
+    limit = settings.origin(key, positive_sender_seconds)
+    if isinstance(limit, tunables.UnavailableValue):
+        raise tunables.Unusable(f"{limit.reason}; no usable committed value")
+    return limit
 
 
 def sender_configuration() -> SenderConfiguration:
     """A bad override must not suppress pending work; retain failure in the pass result."""
-    try:
-        return SenderConfiguration(sender_limits(watch_config(status_defaults=True)), 0)
-    except (OSError, ValueError) as error:
-        print(f"stall-watch: sender config: {error}; using packaged defaults", file=sys.stderr)
-        return SenderConfiguration(sender_limits(watch_config(packaged_only=True)), 1)
+    settings = tunables.read("stall_watch")
+    batch = sender_limit(settings, "sender_batch_seconds")
+    cleanup = sender_limit(settings, "sender_cleanup_seconds")
+    recovered = [limit.reason for limit in (batch, cleanup) if isinstance(limit, tunables.RecoveredValue)]
+    if recovered:
+        print(f"stall-watch: sender config: {', '.join(recovered)}; using recovered values", file=sys.stderr)
+    return SenderConfiguration(SenderLimits(batch.value, cleanup.value), int(bool(recovered)))
 
 
 def inspection_order(work: list[PaneInspection]) -> list[PaneInspection]:
@@ -1066,7 +1108,7 @@ def tool_request(pending: PendingTool) -> str | None:
         return None
     verb, key = FILE_TOOLS[pending.name]
     path = arguments.get(key)
-    return f"{verb} {file_name(path)}" if isinstance(path, str) else None
+    return f"{verb} {' '.join(file_name(path).split())}" if isinstance(path, str) else None
 
 
 def bash_paragraphs(above: list[str]) -> list[list[str]] | None:
@@ -1398,6 +1440,7 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
     busy_pane_workers: PaneWorkersUnread | BusyPaneWorkerParents = PaneWorkersUnread()
     inspection_started = False
     labels_by_session: dict[str, dict[str, str]] = {}
+    build_holds = read_build_holds() if work else BuildHolds(frozenset(), frozenset())
     for production_name, configured, zone, peers, name, unit, claude, row in inspection_order(work):
         if isinstance(rows, ProcessSnapshotFailure):
             continue
@@ -1523,7 +1566,9 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
             own_names = (name, unit.unit, claude.name, labels.get(unit.place.pane, ""), f"session:{session_id}")
             try:
                 deferred = bool(turn) and status_defers_bump(last, peers, own_names)
-                holding = turn is not None and turn.group("kind") == HOLDING_KIND and holding_names_outside(last, peers, own_names)
+                holding = (turn is not None and turn.group("kind") == HOLDING_KIND
+                           and (holding_names_outside(last, peers, own_names)
+                                or build_holds.status_waits_on_hold(last)))
             except (OSError, UnicodeError, KeyError, ValueError, re.error, IndexError) as error:
                 print(f"stall-watch: {name}: no bump: invalid status rule: {error}", file=sys.stderr)
                 continue
@@ -1531,7 +1576,7 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
             held_until = (stated_hold_end(turn.group(0), now, zone)
                           if turn and turn.group("kind") == HOLDING_KIND else None)
             if deferred or (turn and (turn.group("kind") in WAITING_KINDS or (held_until is not None and held_until > now))
-                            and not (turn.group("kind") == COMPACTION_WAKE_KIND and context_near_compaction(session_id))):
+                            and not (turn.group("kind") == COMPACTION_WAKE_KIND and context_near_compaction(session_id, pid))):
                 stretch = Stretch(pane_hash=hashlib.sha256(pane.encode()).hexdigest(), since=now,
                                   bump_sent=False, tell_sent=False, reported_status="")
                 save_stretch(path, stretch)
@@ -1563,7 +1608,8 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
             if not holding and socket and not stretch["bump_sent"]:
                 report.decision = "idle bump requested"
                 text = (f"stall-watch: you have been idle since {since_text} with nothing running. "
-                        "Continue your run; if you are waiting on someone, say on whom in one line.")
+                        + "Continue your run. If you wait for someone, name that person in your status line. "
+                        + "Do not reply to stall-watch.")
                 pending.append(delivery(path, "bump", socket, f"{key}:bump", text))
             if not holding and socket and not stretch["tell_sent"] and showrunner_socket:
                 text = f"{name} idle since {since_text}, nothing running; bumped. Last status: {last}"

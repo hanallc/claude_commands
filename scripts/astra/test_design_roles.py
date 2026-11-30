@@ -27,12 +27,12 @@ from unittest.mock import patch
 
 from scripts.astra import astra_roles  # noqa: E402
 from scripts.accounts import role_map  # noqa: E402
-from scripts.agents import worker_lifecycle  # noqa: E402
+from scripts.agents import remote, worker_lifecycle  # noqa: E402
 from scripts.astra import astra_review, astra_work, design_roles  # noqa: E402
 from scripts.direct import progress_history, recorder_state
 from scripts.astra.design_role_test_support import HeldRolePaneCase, write_empty_binding_record
 from scripts.herdr import worker_panes
-from scripts.herdr.test_worker_panes import PaneWorld, idle_transcript
+from scripts.herdr.test_worker_panes import PaneWorld, idle_transcript, prepare_recorder_history
 from scripts.whoami import agent_accounts  # noqa: E402
 from scripts.lib.stop_injection_test_support import InjectedStop, stop_once
 
@@ -234,6 +234,9 @@ class HeldRolePaneTests(HeldRolePaneCase):
         parent = staff.snapshot().parent_of(self.panes.command_case.fixture.parent)
         if parent is None:
             self.fail("fixture has no showrunner")
+        doc = self.panes.root / "showrunner-production.md"
+        write_text_atomic(doc, "# Production\n")
+        parent = staff.set_doc(parent.id, staff.LiveDoc(remote.local_machine(), doc))
         transcript = Path.home() / ".claude/projects/fixture" / f"{parent.current_session}.jsonl"
         write_text_atomic(transcript, json.dumps({"type": "assistant", "message": {"model": "fixture"},
                                                  "effort": "high"}) + "\n")
@@ -334,7 +337,7 @@ class HeldRolePaneTests(HeldRolePaneCase):
     def assert_held_role_family(self, family: Literal["claude", "codex"],
                                 models: tuple[str, str], efforts: tuple[str, str],
                                 permission_flag: str, permissions: tuple[str, str]) -> None:
-        _ = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]), {
+        _ = write_registry((Path(os.environ["CONF_DIR"]) / "models.conf"), {
             "assignments": {"design_roles": family},
             "design_roles." + family: dict(zip(("designer", "reviewer"),
                 (model + ":" + effort for model, effort in zip(models, efforts, strict=True)), strict=True)),
@@ -460,14 +463,13 @@ class DurableRolesTests(HeldRolePaneCase):
         assert unit is not None
         _ = staff.update_current_session(unit.current_session, staff.native_id(self.holder_session))
         _ = staff.set_worktree(unit.id, staff.PresentWorktree("natedev", self.repository), expected=unit.worktree)
-        config = self.root / "models.conf"
+        config = Path(os.environ["CONF_DIR"]) / "models.conf"
         _ = write_registry(config, {'assignments': {'design_roles': 'codex'}, 'design_roles.codex': {'designer': 'gpt-fixture:xhigh', 'reviewer': 'gpt-review-fixture:high'}, 'codex.agents': {'gpt-fixture': 'xhigh', 'gpt-review-fixture': 'high'}})
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.root / "home"), "DESIGN_ROLES_STATE": str(self.root / "roles"),
             "DESIGN_OWNERSHIP_STATE": str(self.root / "ownership"), "DESIGN_ROLES_HOST": "natedev",
             "ASTRA_ROLES_STATE": str(self.root / "holds"), "CODEX_THREAD_ID": self.holder_session,
             "USAGE_STATE_DIR": str(self.root / "usage"),
-            "MODELS_CONFIG_FILE": str(config),
         })))
         _ = self.enterContext(patch.object(design_roles, "authority_request", side_effect=self.authority))
         _ = self.enterContext(patch.object(design_roles, "dispatch_turn", side_effect=self.dispatch))
@@ -661,8 +663,9 @@ class DurableRolesTests(HeldRolePaneCase):
         _ = (phase / "delegated_phase_reservation_state.json").write_text(json.dumps({
             "kind": "enrolled_awaiting_first_touch", "phase": "1"}))
         _ = (phase / "files").write_text("design.md\n")
+        history = prepare_recorder_history(self.root / (name + ".jsonl"))
         _ = (directory / "progress_history_state.json").write_text(json.dumps({
-            "run_id": name, "owner_staff_id": owner.id, "history_file": str(self.root / (name + ".jsonl")),
+            "run_id": name, "owner_staff_id": owner.id, "history_file": str(history),
             "phase": {"id": "1", "instance_id": instance, "status": "open"},
             "open_phases": [{"id": "1", "instance_id": instance, "status": "open"}],
         }))
@@ -1290,13 +1293,13 @@ class DurableRolesTests(HeldRolePaneCase):
         self.assertEqual(list((self.root / "roles").glob("*/design.json")), [])
 
     def test_invalid_model_registry_refuses_before_thread_creation(self) -> None:
-        write_text_atomic(Path(os.environ["MODELS_CONFIG_FILE"]), "[design_roles.codex\ndesigner=gpt-fixture:xhigh\n")
+        write_text_atomic((Path(os.environ["CONF_DIR"]) / "models.conf"), "[design_roles.codex\ndesigner=gpt-fixture:xhigh\n")
         with self.assertRaises(design_roles.RoleRefused):
             _ = self.open_designer()
         self.assertEqual(self.launches, [])
 
     def test_missing_or_disallowed_configured_model_never_uses_a_fallback(self) -> None:
-        config = Path(os.environ["MODELS_CONFIG_FILE"])
+        config = (Path(os.environ["CONF_DIR"]) / "models.conf")
         for index, model in enumerate((None, "unlisted-model:xhigh", "gpt-fixture:invalid-effort")):
             document = f"configuration-{index}.md"
             write_text_atomic(self.repository / document, "# Private design\n")

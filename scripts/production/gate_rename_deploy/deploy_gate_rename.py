@@ -35,7 +35,7 @@ OVERRIDES = (
     *override_guard.OVERRIDE_VARIABLES,
     "BUILDLOG_DIR", "BUILD_TARGETS_STATE_DIR", "VERIFY_STEPS_DIR", "VERIFY_PROC_ROOT",
     "BUILD_HOLD_ENFORCER_DIR", "BUILD_HOLD_CGROUP_ROOT", "GATE_STATE_DIR", "MERGE_GATE_STATE_DIR",
-    session_folder.ROOT_ENV, "TMPDIR", "TEMP", "TMP", "USER_ZONE_CONF", conf_reads.CONF_READ_LOG,
+    session_folder.ROOT_ENV, "TMPDIR", "TEMP", "TMP", conf_reads.CONF_READ_LOG,
     "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_COUNT",
     "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL",
@@ -329,7 +329,7 @@ def in_force_holder() -> build_hold.Holder:
 def stop_waiting_gates(settings: DeploymentSettings) -> None:
     """Stop each gate that only waits, by its run record or its exact pid and start time."""
     holder = in_force_holder()
-    processes = build_hold.read_audit_processes(PROC_ROOT)
+    processes = build_hold.read_audit_processes(PROC_ROOT, build_hold.DRAIN_BUILD_AUDIT)
     runs = hold_enforcer.classify_drain_runs(processes, hold_enforcer.admitted_processes(),
                                              hold_enforcer.claimed_processes(PROC_ROOT))
     if isinstance(runs, build_hold.ClaimsUnreadable):

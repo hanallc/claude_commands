@@ -1,31 +1,210 @@
 """Check complete configuration fixtures and successive value changes."""
 
+from collections.abc import Callable
+import math
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+from typing import cast
 import unittest
 from unittest import mock
 
-from scripts.lint.memory_test_support import ConfigFixtureRefused, commit_config_fixture, write_config_fixture
+from scripts.lib import conf, conf_fixture
+from scripts.lint import memory_test_support
+from scripts.lib.registry_rows import registry_path
+from scripts.lint.memory_test_support import (
+    ADMISSION_CONFIG_FIXTURE, ConfigFixtureRefused, commit_config_fixture, config_environment,
+    copy_config_file_fixture, copy_config_fixture, write_config_fixture,
+)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 class ConfigFixtureTests(unittest.TestCase):
+    def test_config_environment_clears_an_inherited_registry_pin(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            caller_registry = "/home/worker/.claude/config/models.conf"
+            with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": caller_registry}):
+                fixture_environment = {**os.environ, **config_environment(folder)}
+                self.assertFalse(fixture_environment.get("MODELS_CONFIG_FILE"))
+                self.assertEqual(registry_path(fixture_environment), folder / "models.conf")
+                self.assertEqual(os.environ["MODELS_CONFIG_FILE"], caller_registry)
+    def test_copy_omits_an_unpinned_word(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            templates = root / "templates"
+            templates.mkdir()
+            source = templates / "template.conf"
+            _ = source.write_text("# one of: on, off\nunpinned=on\n# whole: 1..\nnumber=3\n")
+            fixture = copy_config_fixture(templates, root / "fixtures") / source.name
+            self.assertNotIn("unpinned", fixture.read_text())
+            self.assertEqual(conf.read(fixture).whole("number"), 4)
+            with self.assertRaisesRegex(conf.Unusable, "key is missing"):
+                _ = conf.read(fixture).text("unpinned")
+
+    def test_copy_uses_the_word_pin_in_place_of_the_live_value(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "mac_test.conf"
+            _ = source.write_text("# one of: on, off\noffload=off\noffload=off # duplicate\n")
+            fixture = copy_config_file_fixture(source, root / "fixture.conf")
+            self.assertIn("# one of: on, off\noffload=on\n", fixture.read_text())
+            self.assertNotIn("offload=off", fixture.read_text())
+            self.assertEqual(conf.read(fixture).text("offload"), "on")
+
+    def test_copy_applies_fixture_settings_to_nested_config_files(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            templates = root / "templates"
+            nested = templates / "subdir" / "child"
+            nested.mkdir(parents=True)
+            _ = (nested / "mac_test.conf").write_text(
+                "# one of: on, off\noffload=off\nunpinned=live\n# whole: 1..\ncount=3\n")
+            _ = (nested / "note.txt").write_text("unpinned=live\n")
+
+            fixture = copy_config_fixture(templates, root / "fixtures") / nested.relative_to(templates)
+            settings = conf.read(fixture / "mac_test.conf")
+            self.assertEqual(settings.text("offload"), "on")
+            self.assertEqual(settings.whole("count"), 4)
+            with self.assertRaisesRegex(conf.Unusable, "key is missing"):
+                _ = settings.text("unpinned")
+            self.assertEqual((fixture / "note.txt").read_text(), "unpinned=live\n")
+
     def test_partial_config_keeps_values_and_receives_committed_defaults_and_limits(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "direct.conf"
-            _ = path.write_text("MAX_FIX_ATTEMPTS=17\nfixture_only=kept\n")
-            _ = write_config_fixture(path, "MAX_REOPENS=19\n")
+            root = Path(directory)
+            template = root / "template.conf"
+            _ = template.write_text(
+                "# whole: 1..\nmax_fix_attempts=3\n"
+                + "# whole: 1..\nmax_reopens=3\n"
+                + "# whole: 1..4\ncount=4\n"
+                + "# whole: 2..2\nfixed=2\n"
+                + "# range: 0..10\ntimeout=9\n"
+                + "# range: 0..0.5\nretry=0\n"
+                + "# one of: 1, 2\nmode=1\n"
+                + "unbounded=7\n")
+            path = root / "direct.conf"
+            _ = path.write_text("max_fix_attempts=17\nfixture_only=kept\n")
+            with mock.patch("scripts.lint.memory_test_support._template", return_value=template):
+                _ = write_config_fixture(path, "max_reopens=19\n")
+                _ = write_config_fixture(path)
             text = path.read_text()
-        committed = Path(__file__).resolve().parents[2] / "config" / "direct.conf"
-        expected = dict(line.split("=", 1) for line in committed.read_text().splitlines()
-                        if "=" in line and not line.startswith("#"))
-        expected.update(MAX_FIX_ATTEMPTS="17", MAX_REOPENS="19", fixture_only="kept")
+        expected = {
+            "max_fix_attempts": "17", "max_reopens": "19", "fixture_only": "kept",
+            "count": "3", "fixed": "2", "timeout": "4.5", "retry": "0.25", "mode": "1", "unbounded": "7",
+        }
         actual = dict(line.split("=", 1) for line in text.splitlines()
                       if "=" in line and not line.startswith("#"))
         self.assertEqual(actual, expected)
-        self.assertIn("# whole: 1..\nMAX_FIX_ATTEMPTS=17\n", text)
+        self.assertIn("# whole: 1..\nmax_fix_attempts=17\n", text)
+        self.assertIn("# test config shift: 4 3\n# whole: 1..4\ncount=3\n", text)
+
+    def test_config_environment_shifts_unpinned_values_and_uses_short_deadlines(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            committed = root / "committed"
+            committed.mkdir()
+            _ = (committed / "copies.conf").write_text(
+                "# range: 1..\ngit_timeout_seconds=600\n# whole: 1..\nfixture_count=4\n")
+            _ = (committed / "build_admission.conf").write_text("# range: 0..\nmin_pass_gap_seconds=0.25\n")
+            private = root / "private"
+            def template(name: str) -> Path:
+                return committed / name
+
+            with mock.patch("scripts.lint.memory_test_support._template", side_effect=template):
+                _ = config_environment(private)
+            settings = conf.read(private / "copies.conf")
+            self.assertEqual(settings.whole("fixture_count"), 5)
+            self.assertEqual(settings.number("git_timeout_seconds"), 30)
+            self.assertEqual(conf.read(private / "build_admission.conf").number("min_pass_gap_seconds"), 0)
+            self.assertIn("# test config shift: 4 5", (private / "copies.conf").read_text())
+            self.assertNotIn("# test config shift: 600", (private / "copies.conf").read_text())
+
+    def test_config_environment_writes_each_committed_template_as_its_uncached_merge(self) -> None:
+        template = cast(Callable[[str], Path], getattr(memory_test_support, "_template"))
+        committed = {source.name for source in template("build_targets.conf").parent.glob("*.conf")}
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = Path(directory) / "first", Path(directory) / "second"
+            _ = config_environment(first)
+            _ = config_environment(second)
+            names = sorted(path.name for path in first.iterdir())
+            self.assertEqual(set(names), committed | {ADMISSION_CONFIG_FIXTURE.name})
+            for name in names:
+                source = template(name)
+                expected = "\n".join(conf_fixture.config_lines(
+                    name, source.read_text(encoding="utf-8"), settings=conf.settings, decimal=conf.decimal,
+                    explicit=source == ADMISSION_CONFIG_FIXTURE)) + "\n"
+                with self.subTest(name=name):
+                    self.assertEqual((first / name).read_text(encoding="utf-8"), expected)
+                    self.assertEqual((second / name).read_bytes(), (first / name).read_bytes())
+
+    def test_config_environment_reads_a_changed_template_and_folder_again(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            committed = root / "committed"
+            committed.mkdir()
+            source = committed / "copies.conf"
+            _ = source.write_text("# whole: 1..\nfixture_count=4\n")
+
+            def template(name: str) -> Path:
+                return committed / name
+
+            def settle(path: Path, seconds: int) -> None:
+                # A fixed timestamp per state keeps the check apart from the coarse file clock.
+                os.utime(path, ns=(seconds * 10**9, seconds * 10**9))
+
+            settle(source, 1)
+            settle(committed, 1)
+            # With no settle time, the first state of each file is kept, so only a changed state reads it again.
+            with (mock.patch.object(memory_test_support, "_template", side_effect=template),
+                  mock.patch.object(memory_test_support, "_SETTLED_TEMPLATE_NS", 0)):
+                _ = config_environment(root / "before")
+                _ = source.write_text("# whole: 1..\nfixture_count=40\n")
+                _ = (committed / "lint.conf").write_text("# whole: 1..\nlimit=7\n")
+                settle(source, 2)
+                settle(committed, 2)
+                _ = config_environment(root / "after")
+            self.assertEqual(conf.read(root / "before" / "copies.conf").whole("fixture_count"), 5)
+            self.assertFalse((root / "before" / "lint.conf").exists())
+            self.assertEqual(conf.read(root / "after" / "copies.conf").whole("fixture_count"), 41)
+            self.assertEqual(conf.read(root / "after" / "lint.conf").whole("limit"), 8)
+
+    def test_config_environment_reads_again_a_template_changed_within_one_file_clock_tick(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            committed = root / "committed"
+            committed.mkdir()
+            source = committed / "copies.conf"
+            _ = source.write_text("# whole: 1..\nfixture_count=4\n")
+            before = source.stat()
+
+            def template(name: str) -> Path:
+                return committed / name
+
+            with mock.patch.object(memory_test_support, "_template", side_effect=template):
+                _ = config_environment(root / "before")
+                # The same size and the same timestamp: only the recent change time shows the new text.
+                _ = source.write_text("# whole: 1..\nfixture_count=7\n")
+                os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+                self.assertEqual(source.stat().st_size, before.st_size)
+                # A recent change time keeps the template out of the process cache, whatever the rest of its state.
+                settled_state = cast(Callable[[Path], object], getattr(memory_test_support, "_settled_state"))
+                self.assertIsNone(settled_state(source))
+                _ = config_environment(root / "after")
+            self.assertEqual(conf.read(root / "before" / "copies.conf").whole("fixture_count"), 5)
+            self.assertEqual(conf.read(root / "after" / "copies.conf").whole("fixture_count"), 8)
+
+    def test_decimal_shift_uses_high_midpoint_when_only_high_side_has_room(self) -> None:
+        setting = conf.Setting("4", "# range: 4..4.5", 0)
+        self.assertEqual(conf_fixture.shifted_number(setting, conf.decimal), "4.25")
+
+    def test_narrow_decimal_range_uses_an_endpoint_or_an_adjacent_float(self) -> None:
+        narrow = conf.Setting("1", "# range: 1..1.0000000000000002", 0)
+        smallest = conf.Setting("5e-324", "# range: 5e-324..", 0)
+        self.assertEqual(conf_fixture.shifted_number(narrow, conf.decimal), "1.0000000000000002")
+        self.assertEqual(float(conf_fixture.shifted_number(smallest, conf.decimal)),
+                         math.nextafter(float(smallest.value), math.inf))
 
     def test_successive_overrides_keep_prior_values_and_allow_an_explicit_empty_value(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

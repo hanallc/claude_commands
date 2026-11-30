@@ -11,17 +11,24 @@ from pathlib import Path
 import errno
 import os
 import select
-import subprocess
 import sys
 import time
+from typing import Protocol
 
-from scripts.direct.local_release_wait import RELEASE_CHANGES, IntervalReleasePolling, local_release_waiter
+from scripts.lib.release_waiter import RELEASE_CHANGES, IntervalReleasePolling, local_release_waiter
 from scripts.lib import inotify
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
+class WatchedProcess(Protocol):
+    """A child whose exit ends a wait: a Popen or a forked test child."""
+
+    @property
+    def pid(self) -> int: ...
+
+
 def wait_until(ready: Callable[[], bool], directory: Path, timeout: float = TEST_HANG_GUARD_SECS,
-               *, processes: Sequence[subprocess.Popen[str] | subprocess.Popen[bytes]] = (),
+               *, processes: Sequence[WatchedProcess] = (),
                watch_writes: bool = False) -> None:
     deadline = time.monotonic() + timeout
     descriptors: list[int] = []
@@ -74,7 +81,7 @@ def wait_for_file(path: Path) -> None:
 
 
 def wait_for_pid(path: Path, *,
-                 processes: Sequence[subprocess.Popen[str] | subprocess.Popen[bytes]] = ()) -> int:
+                 processes: Sequence[WatchedProcess] = ()) -> int:
     """Read a pid file once it holds a pid: a writer that does not publish by
     rename leaves the file created and still empty for a moment."""
     wait_until(lambda: path.exists() and path.read_text() != "", path.parent, processes=processes)

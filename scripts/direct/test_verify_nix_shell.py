@@ -83,6 +83,7 @@ class VerifyNixShellTests(NixFixture):
         self.script(scripts / "lib/py", PYTHON_SHIM)
         (scripts / "lib/nix_env.py").symlink_to(SCRIPTS / "lib/nix_env.py")
         (scripts / "lib/conf_record.sh").symlink_to(SCRIPTS / "lib/conf_record.sh")
+        _ = shutil.copy2(SCRIPTS / "lib/buildlog_run.sh", scripts / "lib/buildlog_run.sh")
         (scripts / "lint").mkdir()
         _ = shutil.copy2(SCRIPTS / "lint/invoke.sh", scripts / "lint/invoke.sh")
         _ = shutil.copy2(SCRIPTS / "lib/build_folders.py", scripts / "lib/build_folders.py")
@@ -212,10 +213,10 @@ class VerifyNixShellTests(NixFixture):
         self.script(self.bin / "python3", PYTHON_SHIM)
         self.script(self.bin / "date", 'import os\nprint(os.environ["TZ"])\n')
         configuration = self.root / "user_zone.conf"
-        _ = configuration.write_text("zone=Europe/Paris\n", encoding="utf-8")
+        _ = write_config_fixture(configuration, "zone=Europe/Paris\n")
         result = subprocess.run(["bash", str(clock)], cwd=self.work,
                                 env={**self.env, "PY": str(self.bin / "python3"),
-                                     "USER_ZONE_CONF": str(configuration)},
+                                     "CONF_DIR": str(configuration.parent)},
                                 capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "Europe/Paris\n")

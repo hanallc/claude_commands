@@ -68,8 +68,8 @@ def _observe_units(production_name: str, record: staff.StaffSnapshot, sources: u
                    check: Callable[[int, str], session_staff.ReportProcessIdentity] | None = None) -> UnitListing:
     with session_staff.anomalies(check) as lines, herdr.observation_snapshot():
         every = unit_lookup.every_labeled_session(record=record, sources=sources)
-        units = _with_status(production_name, every, record=record)
-    return UnitListing(units, tuple(lines), every.unassigned_panes, every.unreadable_pane_lists, every.failures)
+        units = _with_status(production_name, every, record=record, owner_of=every.reported_unit)
+    return UnitListing(units, tuple(lines), every.unassigned_panes, every.unreadable_pane_lists, every.report_failures)
 
 
 def units_of(production_name: str) -> list[LiveUnit]:
@@ -81,7 +81,7 @@ def units_of(production_name: str) -> list[LiveUnit]:
 
 
 def _with_status(production_name: str, every: unit_lookup.LabeledProductions, *,
-                 record: staff.StaffSnapshot) -> list[LiveUnit]:
+                 record: staff.StaffSnapshot, owner_of: Callable[[str, str], session_staff.UnitOwner]) -> list[LiveUnit]:
     names = every.members.get(production_name, ())
     if not names:
         return []
@@ -93,7 +93,7 @@ def _with_status(production_name: str, every: unit_lookup.LabeledProductions, *,
     for name in names:
         row = members.get(name)
         observed = panes.get(name)
-        owner = every.checked_unit(production_name, name)
+        owner = owner_of(production_name, name)
         activity: session_state.LiveActivity | session_state.NoLiveSession
         match owner:
             case session_staff.ProvedLiveUnit(owner=unit_lookup.LabeledSession(
@@ -117,48 +117,13 @@ def units_in(production_name: str, every: unit_lookup.LabeledProductions) -> lis
     """Join the named production to the caller's session snapshot."""
     if not every.members.get(production_name):
         return []
-    return _with_status(production_name, every, record=staff.snapshot())
+    return _with_status(production_name, every, record=staff.snapshot(), owner_of=every.checked_unit)
 
 
 def listing_in(production_name: str, every: unit_lookup.LabeledProductions) -> UnitListing:
     """Keep report failures with the resulting units."""
     return UnitListing(units_in(production_name, every), every.failures, every.unassigned_panes,
                        every.unreadable_pane_lists, every.failures)
-
-
-class LiveUnitIds(NamedTuple):
-    """Keep unknown units and observation failures with the proved Claude IDs."""
-
-    proved_ids: list[str]
-    unknown: dict[str, session_staff.UnknownUnit]
-    failures: tuple[str, ...]
-
-
-def live_unit_ids(runner: showrunners.Showrunner) -> LiveUnitIds:
-    """Return proved Claude directors and retain unknown units."""
-    name = runner["name"]
-    try:
-        record = staff.snapshot()
-        listing = read_units(name, record=record)
-    except OSError as error:
-        reason = f"live_units: the units of {name} could not be listed: {error}"
-        print(reason, file=sys.stderr)
-        return LiveUnitIds([], {}, (reason,))
-    for line in listing.anomalies:
-        print(line, file=sys.stderr)
-    live: list[str] = []
-    unknown: dict[str, session_staff.UnknownUnit] = {}
-    for unit in listing.units:
-        if isinstance(unit.owner, session_staff.UnknownUnit):
-            unknown[unit.unit] = unit.owner
-        elif isinstance(unit.owner, session_staff.ProvedLiveUnit):
-            owner = unit.owner.owner
-            claude = owner.claude if isinstance(owner, unit_lookup.LabeledSession) else owner
-            if isinstance(claude, unit_lookup.LiveClaude):
-                member = record.by_current_session(claude.session_id)
-                if member is not None:
-                    live.append(str(member.id))
-    return LiveUnitIds(live, unknown, listing.failures)
 
 
 def main(arguments: list[str]) -> int:

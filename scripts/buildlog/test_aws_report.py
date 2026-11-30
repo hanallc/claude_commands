@@ -24,7 +24,7 @@ from scripts.buildlog.test_index import use_test_log
 use_test_log()
 
 from scripts.aws_target import ledger, measurement, run_cost
-from scripts.aws_target.ledger_test_support import numeric_settings
+from scripts.aws_target.ledger_test_support import account_fixture_path, numeric_settings
 from scripts.aws_target.measurement_test_support import DAY, MIDNIGHT, NOW, MeasurementFixture, narrow, read_only_evidence
 
 
@@ -39,6 +39,7 @@ class AwsReportTests(MeasurementFixture):
             + "# range: 0..5\nvault.lock_retry_delay_s=3\n")
         self.state: Path = self.root / ".local/state/build-targets/aws"
         self.seed_cost()
+        _ = write_config_fixture(self.root / "build_steps.conf", "names.gate=gate\n")
         mac_settings = self.root / "mac_test.conf"
         source = mac_settings.read_text().splitlines()
         _ = mac_settings.write_text("\n".join(
@@ -125,12 +126,14 @@ class AwsReportTests(MeasurementFixture):
                 self.assertEqual(original.count("**Today (UTC"), 1)
                 self.assertLess(original.index("### Mac\n"), original.index("### AWS\n"))
                 self.assertLess(original.index("### AWS\n"), original.rindex("Mac copies: none started."))
-        account = self.root / 'account/aws_target.conf'
-        account.parent.mkdir()
+        account_home = self.root / 'account'
+        account = account_fixture_path(account_home)
+        account.parent.mkdir(parents=True)
         _ = account.write_bytes(self.settings.read_bytes())
         numeric_settings(account, {'daily_limit_usd': '7'})
-        self.costs({'daily_limit_usd': '1'})
-        with self.subTest(settings='installed account'), mock.patch.dict(os.environ, {'AWS_TARGET_CONFIG': str(account)}):
+        numeric_settings(self.root / 'aws_target.conf', {'daily_limit_usd': '1'})
+        account_environment = {'HOME': str(account_home), 'BUILD_TARGETS_STATE_DIR': str(self.state.parent)}
+        with self.subTest(settings='installed account'), mock.patch.dict(os.environ, account_environment):
             output = self.render()
             self.assertIn('of the $7.00 daily limit', output)
             self.assertIn('**Today (UTC 2026-01-15, estimate):', output)
@@ -297,7 +300,7 @@ class AwsReportTests(MeasurementFixture):
                         self.assertIn('**Today (UTC 2026-01-15, estimate): $1.00', output)
 
     def test_gate_type_comparison_uses_finished_times_and_billed_days_in_the_window(self) -> None:
-        numeric_settings(self.settings, {'gate_type_window_days': '2'})
+        numeric_settings(self.root / 'aws_target.conf', {'gate_type_window_days': '2'})
         launches: list[dict[str, object]] = []
         for attempt, size, mode, at, box_s, gate_s in (
             ('merge-m', 'm7a.8xlarge', 'gate', MIDNIGHT - 3600, 100, 60),
@@ -336,7 +339,7 @@ class AwsReportTests(MeasurementFixture):
             _ = (charges / f'{day}.json').write_text(json.dumps(ledger.charge_record(reading)))
         output = self.render()
         # The runs launched in us-east-2, so the USW2 bill goes to no run.
-        self.assertIn('| Machine type | Merge gates | Targeted tests | All runs |', output)
+        self.assertIn('| Machine type | Gates | Targeted tests | All runs |', output)
         self.assertIn('| m7a.8xlarge | $0.0667 per run (2) | $0.1333 per run (1) | $0.1000 per run (3) |', output)
         self.assertIn('| c7a.8xlarge | $0.6750 per run (1) | $0.2250 per run (2) | $0.4500 per run (3) |', output)
         self.assertIn('| All types | $0.3708 per run (3) | $0.1792 per run (3) | $0.2750 per run (6) |', output)
@@ -392,7 +395,7 @@ class AwsReportTests(MeasurementFixture):
              'reason': 'fixture future reason'},
         ]
         _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in events))
-        numeric_settings(self.settings, {'gate_type_window_days': '1'})
+        numeric_settings(self.root / 'aws_target.conf', {'gate_type_window_days': '1'})
         output = self.render()
         lines = [line for line in output.splitlines() if line.startswith('- Cloud gate uses natedev:')]
         self.assertEqual(len(lines), 2)
@@ -434,7 +437,7 @@ class AwsReportTests(MeasurementFixture):
         with read_only_evidence(self, self.root):
             comparison = aws_report.gate_type_report(self.state, DAY, 14)
         lines = comparison.tables
-        self.assertIn('| Machine type | Merge gates | Targeted tests | All runs |', lines)
+        self.assertIn('| Machine type | Gates | Targeted tests | All runs |', lines)
         self.assertIn('| All shown days | 0 | — | — | 0 | — | — | — |', lines)
         self.assertIn('UTC 2026-01-02 through 2026-01-15 (14 days)', comparison.source)
 
@@ -543,6 +546,16 @@ class AwsReportTests(MeasurementFixture):
         self.assertIn("latest failure none", mac)
         self.assertNotIn("AWS report data synchronized at", output)
         self.assertNotIn("AWS report data never synchronized", output)
+
+    def test_natedev_day_report_names_no_peer_for_the_mac_linux_guest(self) -> None:
+        path = self.root / 'build_targets.conf'
+        _ = path.write_text(path.read_text().replace('targets=natedev,mac', 'targets=natedev,mac,mac-linux')
+            + 'kind.mac-linux=ssh\nplatform.mac-linux=linux\nsettings.mac-linux=mac_linux.conf\n')
+        _ = (self.root / 'mac_linux.conf').write_text('ssh.hops=mac linux-guest\nguest.user=gate-runner\n')
+        self.exchange("mac", ok=True, at=NOW - 60)
+        output = self.render()
+        self.assertIn("current", self.peer_line(output, "mac"))
+        self.assertNotIn("mac-linux (", output)
 
     def test_mac_failure_does_not_mark_the_aws_exchange_as_failed(self) -> None:
         self.add_spare_peer()

@@ -27,7 +27,6 @@ OVERRIDE_VARIABLES: tuple[str, ...] = (
     "MAC_TEST_STATE_DIR",
     "MAC_TEST_CONFIG",
     "BUILD_TARGETS_SCRIPT",
-    "BUILD_TARGETS_CONFIG",
     "BUILD_TARGETS_NOW",
     # The same folder under its name before the rename, which unit_runs.environ still reads.
 )
@@ -90,8 +89,9 @@ class SharedStateWriteRefused(RuntimeError):
 
 
 @cache
-def _shared_state_roots(home: Path) -> tuple[Path, ...]:
-    return tuple(path.resolve() for path in (
+def _shared_state_roots(home: Path) -> tuple[str, ...]:
+    # Each root ends in one slash, so a prefix test matches whole path parts.
+    return tuple(os.path.join(path.resolve(), "") for path in (
         home / Path(store.DEFAULT_ROOT_DISPLAY).relative_to("~"),
         home / shared_state_defaults.DEFAULT_HOLDER_DIRECTORY, home / shared_state_defaults.DEFAULT_RELEASE_DIRECTORY,
         home / shared_state_defaults.DEFAULT_ENFORCER_DIRECTORY, shared_state_defaults.DEFAULT_PROC_ROOT,
@@ -107,7 +107,7 @@ def shared_state_access(
     shared = _shared_state_roots(home)
     for directory in directories:
         actual = directory.resolve()
-        if any(actual.is_relative_to(root) for root in shared):
+        if os.path.join(actual, "").startswith(shared):
             if not is_installed_file(script, relative, home):
                 installed = home / ".claude/scripts" / relative
                 return SharedStateRefused(f"{script.name}: shared build state at {actual} requires {installed}")
@@ -119,6 +119,12 @@ def require_shared_state_write(script: Path, relative: str, *directories: Path) 
     result = shared_state_access(script, relative, directories)
     if isinstance(result, SharedStateRefused):
         raise SharedStateWriteRefused(result)
+
+
+def require_hold_write(*paths: Path) -> None:
+    require_shared_state_write(
+        Path(__file__).with_name("build_hold.py"), "build_hold/build_hold.py",
+        shared_state_defaults.holder_directory(), shared_state_defaults.release_directory(), *paths)
 
 
 def require_checkout(script: Path) -> None:

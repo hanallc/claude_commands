@@ -1,4 +1,4 @@
-"""Merge gate suites contracts."""
+"""Test the gate suite runner."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import signal
-import socket
 import shutil
 import subprocess
 import sys
@@ -17,11 +16,14 @@ import tempfile
 from typing import cast, final
 from unittest import mock
 from scripts.build_queue import admission_records
-from scripts.lib import build_folders
-from scripts.lib.process_start import Zombie
+from scripts.copies import copies
+from scripts.lib import build_folders, cancellation, conf
+from scripts.lib.process_start import Gone, Started, Unreadable, Zombie
+from scripts.lib.python_startup.sitecustomize import GATE_PARENT_SOURCE_FD
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.process_group import send_process_group
 from scripts.production import gate, gate_suites_test_support
+from scripts.production.gate_modules import GateRefused
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.production.gate_test_support import gate_suites
 from scripts.production.gate_suites_test_support import GateSuitesFixture
@@ -30,6 +32,53 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 @final
 class GateProcessStateTests(unittest.TestCase):
+    def test_gate_jobs_only_name_descriptors_passed_to_them(self) -> None:
+        request = build_folders.UniqueBuildFolder("gate-job-fds-", build_folders.InheritedTemporaryParent())
+        with ExitStack() as stack:
+            root = stack.enter_context(build_folders.temporary_build_folder(request))
+            lease = stack.enter_context(Path(os.devnull).open("rb"))
+            second_lease = stack.enter_context(Path(os.devnull).open("rb"))
+            omitted = stack.enter_context(Path(os.devnull).open("rb"))
+            source = stack.enter_context(Path(gate.__file__).open("rb"))
+            leases = (lease.fileno(), second_lease.fileno())
+            token = copies.COMMAND_LOCKS.set(leases)
+            _ = stack.callback(copies.COMMAND_LOCKS.reset, token)
+            _ = stack.enter_context(mock.patch.object(gate, "_gate_program_source", return_value=source))
+            _ = stack.enter_context(mock.patch.object(gate, "python_shim", return_value=Path(sys.executable)))
+            _ = stack.enter_context(mock.patch.object(cancellation, "defer_cleanup_signals", side_effect=ExitStack))
+            environment = {
+                "BUILDLOG_CALLER": "gate",
+                build_folders.NUMBERED_COPY_LOCK_ENV: str(lease.fileno()),
+                "BUILD_FOLDER_LOCK_FD": str(omitted.fileno()),
+                "EXAMPLE_LOCK_FD": str(omitted.fileno()),
+                "EXAMPLE_LEASE_FDS": f"{second_lease.fileno()},{omitted.fileno()},{lease.fileno()}",
+                "LISTEN_FDS": str(lease.fileno()),
+                "COPIES_COMMAND_LEASE_FDS": f"{lease.fileno()},{omitted.fileno()}",
+                "COPIES_MIRROR_LEASE_FDS": str(omitted.fileno()),
+                "COPIES_STEP_SOURCE_LOCK_FD": str(source.fileno()),
+                "STAFF_ROW_FD_fixture": str(omitted.fileno()),
+                GATE_PARENT_SOURCE_FD: str(omitted.fileno()),
+            }
+
+            for kind in (gate.GateJobKind.TEST_MODULE, gate.GateJobKind.TYPE_CHECK):
+                with self.subTest(kind=kind), mock.patch.object(subprocess, "Popen") as launch:
+                    job = gate.start_gate_job("hooks", root / "test_fixture.py", [], root, environment,
+                                              root / "output.log", kind=kind)
+                    job.output.close()
+                    expected = {
+                        "BUILDLOG_CALLER": "gate", "GATE_PARENT_PID": str(os.getpid()),
+                        build_folders.NUMBERED_COPY_LOCK_ENV: str(lease.fileno()),
+                        "COPIES_COMMAND_LEASE_FDS": str(lease.fileno()),
+                        "EXAMPLE_LEASE_FDS": f"{second_lease.fileno()},{lease.fileno()}",
+                    }
+                    passed = leases
+                    if kind is gate.GateJobKind.TEST_MODULE and sys.platform == "linux":
+                        passed += (source.fileno(),)
+                        expected[GATE_PARENT_SOURCE_FD] = str(source.fileno())
+                    launch.assert_called_once()
+                    self.assertEqual(cast(tuple[int, ...], launch.call_args.kwargs["pass_fds"]), passed)
+                    self.assertEqual(cast(dict[str, str], launch.call_args.kwargs["env"]), expected)
+
     def test_recovery_keeps_canaries_and_saved_gate_folders(self) -> None:
         root = Path(tempfile.mkdtemp(prefix="gate-recovery-test-")).resolve()
         self.addCleanup(shutil.rmtree, root)
@@ -47,8 +96,8 @@ class GateProcessStateTests(unittest.TestCase):
               mock.patch.object(admission_records, "read_memory_config",
                                 return_value=mock.Mock(program_stop_seconds=0)),
               redirect_stderr(io.StringIO()) as error):
-            gate.recover_gate_directory(directory)
-            gate.recover_gate_directory(directory)
+            gate.recover_gate_directory(directory, own_directory=directory)
+            gate.recover_gate_directory(directory, own_directory=directory)
         self.assertEqual(error.getvalue().splitlines(), [
             f"kept for a manual removal list: {folder} (gate, the gate owner ended)"
             for folder in recovery.folders
@@ -58,6 +107,55 @@ class GateProcessStateTests(unittest.TestCase):
         saved = cast(dict[str, object], json.loads(recovery.path.read_text()))
         self.assertEqual(saved["folders"], recovery.folders)
         self.assertIs(saved["finished"], True)
+
+    def test_recovery_reports_foreign_refusals_and_recovers_later_records(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="gate-recovery-test-")))
+        checkout, other = root / "checkout", root / "other"
+        _ = self.enterContext(mock.patch.object(gate, "gate_state_dir", return_value=root / "state"))
+        directory = gate.gate_run_directory(other)
+        directory.mkdir(parents=True)
+        unreadable_owner = gate.GateRecovery(directory / "a-owner.json", str(other), 5000001, "fixture")
+        unreadable_group = gate.GateRecovery(directory / "b-group.json", str(other), 5000002, "fixture",
+                                             groups={5000003: "fixture"})
+        recoverable = gate.GateRecovery(directory / "c-dead.json", str(other), 5000004, "fixture")
+        for recovery in (unreadable_owner, unreadable_group, recoverable):
+            recovery.save()
+        identities = {
+            unreadable_owner.pid: Unreadable("owner status\ncannot be read"),
+            unreadable_group.pid: Gone(),
+            5000003: Unreadable("group status cannot be read"),
+            recoverable.pid: Gone(),
+            os.getpid(): Started("caller"),
+        }
+        with (mock.patch.object(gate, "process_start", side_effect=identities.__getitem__) as read_start,
+              mock.patch.object(admission_records, "read_memory_config",
+                                return_value=mock.Mock(program_stop_seconds=0)),
+              redirect_stderr(io.StringIO()) as report):
+            gate.recover_gate_runs(checkout)
+            with gate.gate_recovery(checkout) as current:
+                self.assertTrue(current.path.is_file())
+        self.assertEqual(read_start.call_args_list.count(mock.call(unreadable_owner.pid)), 2)
+        self.assertEqual(report.getvalue().splitlines(), [
+            f"Gate recovery kept {str(unreadable_owner.path)!r}: cannot recover gate 5000001: owner status cannot be read",
+            f"Gate recovery kept {str(unreadable_group.path)!r}: cannot recover gate group 5000003: group status cannot be read",
+        ])
+        self.assertTrue(unreadable_owner.path.is_file())
+        self.assertTrue(unreadable_group.path.is_file())
+        self.assertFalse(recoverable.path.exists())
+
+    def test_recovery_refuses_the_callers_checkout(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="gate-recovery-test-")))
+        checkout = root / "checkout"
+        _ = self.enterContext(mock.patch.object(gate, "gate_state_dir", return_value=root / "state"))
+        directory = gate.gate_run_directory(checkout)
+        directory.mkdir(parents=True)
+        recovery = gate.GateRecovery(directory / "unreadable.json", str(checkout), 5000001, "fixture")
+        recovery.save()
+        with (mock.patch.object(gate, "process_start", return_value=Unreadable("owner status cannot be read")),
+              self.assertRaisesRegex(GateRefused, "cannot recover gate 5000001: owner status cannot be read"),
+              gate.gate_recovery(checkout)):
+            self.fail("the gate started with an unreadable owner in its checkout")
+        self.assertEqual(list(directory.iterdir()), [recovery.path])
 
     def test_process_exit_counts_as_stopped_at_stat_read_or_pidfd_event(self) -> None:
         fixture = GateSuitesFixture()
@@ -184,6 +282,51 @@ sys.stdin.read(1)
                     self.assertTrue(recovery.path.is_file())
                 self.assertEqual(list(directory.glob("*.json")), [recovery.path])
 
+    def test_rollback_refusal_only_blocks_the_checkout_it_names(self) -> None:
+        self.supply_jobserver(b"Q")
+        _ = self.git(self.checkout, "merge", "--no-ff", "--no-edit", self.checkpoint)
+        merged = self.git(self.checkout, "rev-parse", "HEAD")
+        self.write(self.checkout / "concurrent.txt", "concurrent change\n")
+        head = self.commit(self.checkout, "concurrent change")
+        with mock.patch.dict(os.environ, self.environment, clear=True):
+            directory = gate.gate_run_directory(self.checkout)
+            directory.mkdir(parents=True)
+            refused = gate.GateRecovery(directory / "a-refused.json", str(self.checkout), os.getpid(),
+                                        "ended-owner", rollback=self.base, rollback_head=merged,
+                                        rollback_source=self.checkpoint)
+            refused.save()
+            resources = gate.GateRecovery(directory / "z-resources.json", str(self.checkout), os.getpid(), "ended-owner")
+            with subprocess.Popen(
+                    [sys.executable, "-c", "import signal; signal.pause()"], env=self.environment,
+                    stdin=subprocess.DEVNULL, start_new_session=True) as child:
+                try:
+                    resources.add_group(child.pid)
+                    descriptor = os.open(self.environment["BUILDLOG_JOBSERVER_FIFO"], os.O_RDWR | os.O_NONBLOCK)
+                    try:
+                        resources.tokens.append(resources.token(descriptor, os.read(descriptor, 1)))
+                        resources.save()
+                    finally:
+                        os.close(descriptor)
+                    with mock.patch.object(gate, "run_gate_suites",
+                                           return_value=gate.GateRun((), 0, 0, tests_reused=True)):
+                        other = self.run_gate("--tests-only", "--repo", str(self.unit))
+                    self.assertEqual(other.returncode, 0, other.stdout + other.stderr)
+                    self.assertIn(f"rollback kept HEAD {head}", other.stderr)
+                    self.assert_process_stopped(child.pid)
+                    self.assertEqual(self.jobserver_tokens(), b"Q")
+                    self.assertFalse(resources.path.exists())
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+
+            blocked = self.run_gate("--tests-only")
+            self.assertEqual(blocked.returncode, 1, blocked.stdout + blocked.stderr)
+            self.assertIn(f"rollback kept HEAD {head}", blocked.stderr)
+            self.assertTrue(refused.path.is_file())
+        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.git(self.checkout, "status", "--porcelain"), "")
+        self.assert_not_pushed()
+
     def test_recovery_drops_a_non_fifo_token_without_writing(self) -> None:
         pool = self.root / "token-pool"
         self.write(pool, "original pool")
@@ -205,7 +348,7 @@ sys.stdin.read(1)
         parent = self.root / "nested-temporary"
         parent.mkdir()
         self.environment["TMPDIR"] = str(parent)
-        host = socket.gethostname().partition(".")[0]
+        host = conf.local_host_key_name()
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
                                  f"roots.gate.{host}={parent}\n")
         record = self.state / "nested-folders.json"
@@ -296,17 +439,26 @@ gate.run_suites(Path.cwd(), full=True)
     def test_gate_keeps_its_folder_and_record_when_removal_refuses(self) -> None:
         parent = self.root / "kept-gate"
         parent.mkdir()
+        expected_mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, ())
+        self.assertNotIn(signal.SIGTERM, expected_mask)
+        original_report = gate.report_retained_gate_folder
+
+        def report_with_restored_mask(path: str, reason: str) -> None:
+            self.assertEqual(signal.pthread_sigmask(signal.SIG_UNBLOCK, ()), expected_mask)
+            original_report(path, reason)
+
         with mock.patch.dict(os.environ, self.environment, clear=True):
             for scope in ("shared", "private"):
                 with self.subTest(scope=scope):
                     recovery_scope = (gate.gate_recovery(self.checkout) if scope == "shared"
                                       else gate.private_gate_recovery(self.checkout, parent))
                     with (recovery_scope as recovery,
-                          mock.patch.object(build_folders, "remove_build_folder", return_value=False) as remove,
+                          mock.patch.object(build_folders, "may_remove_build_path", return_value=False) as remove,
+                          mock.patch.object(gate, "report_retained_gate_folder", side_effect=report_with_restored_mask),
                           redirect_stderr(io.StringIO()) as report):
                         with gate.gate_temporary(recovery, "merge-gate", parent) as folder:
                             self.assertTrue(folder.is_dir())
-                    remove.assert_called_once()
+                    remove.assert_called_once_with(folder)
                     self.assertTrue(folder.is_dir())
                     saved = cast(dict[str, object], json.loads(recovery.path.read_text()))
                     self.assertEqual(saved["folders"], [str(folder)])
@@ -352,12 +504,12 @@ gate.run_suites(Path.cwd(), full=True)
         parent = self.root / "gate-temporary"
         parent.mkdir()
         self.environment["TMPDIR"] = str(parent)
-        host = socket.gethostname().partition(".")[0]
+        host = conf.local_host_key_name()
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
                                  f"roots.gate.{host}={parent}\n")
         self.write(self.state / "red-hooks", "red")
 
-        result = self.run_gate(own_process=True)
+        result = self.run_gate(forked=True)
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(list(parent.iterdir()), [], result.stdout + result.stderr)
@@ -380,15 +532,109 @@ def stop_after_start(*arguments, **options):
     return job
 gate.start_gate_job = stop_after_start
 """
-        result = self.run_gate("--tests-only", own_process=True, preamble=preamble)
+        result = self.run_gate("--tests-only", forked=True, preamble=preamble)
         self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
         self.assertEqual(len(launched.read_text().splitlines()), 1)
         (self.state / "hold-module").unlink()
-        recovered = self.run_gate("--tests-only", "--full", own_process=True)
+        recovered = self.run_gate("--tests-only", "--full", forked=True)
         self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
         self.assert_process_stopped(int(launched.read_text()))
         self.assertEqual(self.jobserver_tokens(), b"Q")
         self.assert_gate_released()
+
+    def test_guest_sigterm_removes_the_suite_folder_and_lease(self) -> None:
+        saved_folder = self.state / "guest-suite-folder"
+        preamble = f"""from contextlib import contextmanager
+from scripts.lib import build_folders
+allocate = gate.gate_temporary
+
+@contextmanager
+def terminate_after_allocation(*args):
+    with allocate(*args) as folder:
+        assert build_folders.lease_path(folder).is_file()
+        Path({str(saved_folder)!r}).write_text(str(folder))
+        signal.raise_signal(signal.SIGTERM)
+        yield folder
+
+gate.gate_temporary = terminate_after_allocation
+gate.run_suites(Path({str(self.checkout)!r}), machine=gate.WholeMachine())
+"""
+        result = self.run_gate_fork(preamble=preamble)
+        self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
+        folder = Path(saved_folder.read_text())
+        self.assertEqual(build_folders.temporary_allocation_entries(folder), ())
+
+    def test_sigterm_at_allocation_mask_release_clears_the_recovery_entry(self) -> None:
+        marker = self.state / "allocation"
+        parent = self.root / "gate-allocating"
+        parent.mkdir()
+        preamble = f"""save = gate.GateRecovery.save
+
+def signal_after_folder_save(recovery):
+    save(recovery)
+    if recovery.folders:
+        assert signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, ())
+        Path({str(marker)!r}).write_text(str(recovery.path) + '\\n' + recovery.folders[0])
+        signal.raise_signal(signal.SIGTERM)
+        assert signal.SIGTERM in signal.sigpending()
+
+gate.GateRecovery.save = signal_after_folder_save
+with gate.unwind_gate_on_sigterm(), gate.gate_recovery(Path({str(self.checkout)!r})) as recovery:
+    recovery.rollback = {self.base!r}
+    with gate.gate_temporary(recovery, "merge-gate", Path({str(parent)!r})):
+        raise AssertionError("the gate entered the suite after SIGTERM")
+"""
+        result = self.run_gate_fork(preamble=preamble)
+        self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
+        record_path, folder = map(Path, marker.read_text().splitlines())
+        record = cast(dict[str, object], json.loads(record_path.read_text()))
+        self.assertEqual(record["rollback"], self.base)
+        self.assertEqual(record["folders"], [])
+        self.assertEqual(build_folders.temporary_allocation_entries(folder), ())
+
+    def test_sigterm_after_lease_release_finishes_suite_cleanup(self) -> None:
+        marker = self.state / "suite-cleanup"
+        parent = self.root / "gate-cleanup"
+        parent.mkdir()
+        preamble = f"""from scripts.lib import build_folders
+release = build_folders._release_build_folder
+
+with gate.unwind_gate_on_sigterm(), gate.gate_recovery(Path({str(self.checkout)!r})) as recovery:
+    recovery.rollback = {self.base!r}
+    with gate.gate_temporary(recovery, "merge-gate", Path({str(parent)!r})) as folder:
+        Path({str(marker)!r}).write_text(str(recovery.path) + '\\n' + str(folder))
+
+        def release_then_signal(path, *, descriptor=None):
+            release(path, descriptor=descriptor)
+            if path == folder:
+                assert folder.is_dir()
+                signal.raise_signal(signal.SIGTERM)
+
+        build_folders._release_build_folder = release_then_signal
+"""
+        result = self.run_gate_fork(preamble=preamble)
+        self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
+        record_path, folder = map(Path, marker.read_text().splitlines())
+        record = cast(dict[str, object], json.loads(record_path.read_text()))
+        self.assertEqual(record["rollback"], self.base)
+        self.assertEqual(record["folders"], [])
+        self.assertEqual(build_folders.temporary_allocation_entries(folder), ())
+
+    def test_nightly_skips_the_sweep_on_sigterm(self) -> None:
+        sweep_started = self.state / "nightly-sweep"
+        preamble = f"""from contextlib import nullcontext
+
+def terminate_nightly(*args):
+    signal.raise_signal(signal.SIGTERM)
+    raise AssertionError("the nightly continued after SIGTERM")
+
+gate.scratch.copy_lock = lambda checkout: nullcontext()
+gate.nightly = terminate_nightly
+gate._sweep_nightly_build_folders = lambda: Path({str(sweep_started)!r}).touch()
+"""
+        result = self.run_gate("--nightly", forked=True, preamble=preamble)
+        self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
+        self.assertFalse(sweep_started.exists())
 
     @gate_suites("hooks", "lib")
     def test_stop_with_pending_modules_returns_owned_slot_and_reservation(self) -> None:
@@ -409,7 +655,7 @@ gate.start_gate_job = stop_after_start
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(process.returncode, -signal.SIGTERM, output + errors)
             (self.state / "hold-module").unlink()
-            recovered = self.run_gate("--tests-only", "--full", own_process=True)
+            recovered = self.run_gate("--tests-only", "--full", forked=True)
             self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
             self.assertEqual(self.jobserver_tokens(), b"S")
             self.assert_gate_released()
@@ -481,6 +727,15 @@ gate.run_gate_suites = whole_gate
                     fields = Path(f"/proc/{leftover}/stat").read_text().rsplit(")", 1)[1].split()
                     self.assertEqual(fields[2:4], [str(leftover), str(leftover)])
                     self.assertEqual(self.jobserver_tokens(), b"")
+                    records = set(active_runs.glob("*/*.json")) - previous_records
+                    self.assertEqual(len(records), 1)
+                    record_path, = records
+                    live = cast(dict[str, object], json.loads(record_path.read_text()))
+                    folders = [Path(folder) for folder in cast(list[str], live["folders"])]
+                    self.assertTrue(folders)
+                    for folder in folders:
+                        self.assertTrue(folder.is_dir())
+                        self.assertTrue(build_folders.lease_path(folder).is_file())
                     process.send_signal(sig)
                     output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                     self.assertEqual(process.returncode, -sig, output + errors)
@@ -493,31 +748,39 @@ gate.run_gate_suites = whole_gate
                     record = cast(dict[str, object], json.loads(record_path.read_text()))
                     self.assertEqual(record["pid"], process.pid)
                     self.assertEqual(record["rollback"], self.base)
-                    folders = [Path(folder) for folder in cast(list[str], record["folders"])]
-                    self.assertTrue(folders)
-                    self.assertTrue(all(folder.is_dir() for folder in folders))
+                    if sig == signal.SIGTERM:
+                        self.assertEqual(record["folders"], [])
+                        for folder in folders:
+                            self.assertEqual(build_folders.temporary_allocation_entries(folder), ())
+                        self.assertEqual(self.jobserver_tokens(), b"Q")
+                    else:
+                        self.assertEqual(record["folders"], live["folders"])
+                        self.assertTrue(all(folder.is_dir() for folder in folders))
                     (self.state / "hold-module").unlink()
                     (self.state / "leak-child").unlink()
                     if sig == signal.SIGTERM:
                         merged = self.git(self.checkout, "rev-parse", "HEAD")
                         self.write(self.checkout / "later.txt", "an unrelated later commit")
                         later = self.commit(self.checkout, "Add an unrelated later commit")
-                        refused = self.run_gate("--tests-only", "--full", own_process=True)
+                        refused = self.run_gate("--tests-only", "--full", forked=True)
                         self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
-                        self.assertIn("differs from the recorded merge", refused.stderr)
+                        self.assertIn(f"rollback kept HEAD {later}: it differs from the gate merge", refused.stderr)
                         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), later)
                         self.assertTrue(record_path.is_file())
                         _ = self.git(self.checkout, "reset", "--hard", merged)
-                    recovered = self.run_gate("--tests-only", "--full", own_process=True)
+                    recovered = self.run_gate("--tests-only", "--full", forked=True)
                     self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
                     self.assertIn("merge undone", recovered.stdout)
                     self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
                     self.assert_process_stopped(child)
                     self.assert_process_stopped(leftover)
-                    self.assertTrue(all(folder.is_dir() for folder in folders))
-                    saved = cast(dict[str, object], json.loads(record_path.read_text()))
-                    self.assertEqual(saved["folders"], record["folders"])
-                    self.assertIs(saved["finished"], True)
+                    if sig == signal.SIGTERM:
+                        self.assertFalse(record_path.exists())
+                    else:
+                        self.assertTrue(all(folder.is_dir() for folder in folders))
+                        saved = cast(dict[str, object], json.loads(record_path.read_text()))
+                        self.assertEqual(saved["folders"], record["folders"])
+                        self.assertIs(saved["finished"], True)
                     self.assertEqual(self.jobserver_tokens(), b"Q")
                     self.assert_not_pushed()
                 finally:
@@ -557,7 +820,7 @@ gate.run_gate_suites = whole_gate
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(process.returncode, -signal.SIGTERM, output + errors)
             hook.unlink()
-            recovered = self.run_gate("--tests-only", "--full", own_process=True)
+            recovered = self.run_gate("--tests-only", "--full", forked=True)
             self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
             self.assertIn("merge undone", recovered.stdout)
             self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)

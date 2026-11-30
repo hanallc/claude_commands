@@ -6,11 +6,13 @@ from pathlib import Path
 import subprocess
 import unittest
 
-from scripts.build_queue.admission_test_support import caller_admission
+from scripts.build_queue.admission_records import process_start_time
+from scripts.build_queue.admission_test_support import caller_admission, only_admitted
 from scripts.build_queue import admission_protocol as wire
 from scripts.direct.verify_doc_test_support import VERIFY, VerifyDocFixture
 from scripts.direct.verify_mac_offload_test_support import processes_carrying, reap
 from scripts.direct.wait_for_test_state import wait_until
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 CONNECT_OBSERVER = '''import os, runpy, sys
@@ -30,10 +32,11 @@ else:
 class VerifyAdmissionSignalsTests(VerifyDocFixture):
     def test_nested_verify_refuses_before_a_token_or_admission_wait(self) -> None:
         admission = caller_admission(self, self.root, self.environment)
-        grant = admission.occupy_host()
+        start = process_start_time(os.getpid())
+        assert start is not None
+        outer = admission.request(owner=wire.Owner(os.getpid(), start))
         with admission.loop_turn():
-            outer = next(row for row in admission.server.reservations.values()
-                         if row.reservation_id == grant.reservation)
+            grant = only_admitted(admission.server.handle_request(outer))
         self.environment["BUILDLOG_RESERVED_STEP"] = (
             f"{grant.reservation}\t{outer.owner.pid}\t{admission.state_dir.resolve()}")
         result = subprocess.run(["bash", str(VERIFY), "doc"], cwd=self.repo,
@@ -69,11 +72,14 @@ class VerifyAdmissionSignalsTests(VerifyDocFixture):
                 process = subprocess.Popen(["bash", str(VERIFY), "doc"], cwd=self.repo,
                                            env=environment, stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE, text=True, start_new_session=True)
-                self.addCleanup(process.wait, timeout=5)
+                self.addCleanup(process.wait, timeout=TEST_HANG_GUARD_SECS)
                 self.addCleanup(reap, marker)
                 wait_until(ready.exists, self.root, processes=(process,))
                 process.terminate()
-                output, errors = process.communicate(timeout=5)
+                try:
+                    output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                except subprocess.TimeoutExpired:
+                    self.fail("The doc step did not exit after SIGTERM during admission.")
                 self.assertEqual(process.returncode, 143, output + errors)
                 self.assertEqual(processes_carrying(marker), set())
                 self.assertEqual(list((self.root / "slots").glob("*")), [])

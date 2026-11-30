@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 import threading
 import tempfile
@@ -14,7 +15,7 @@ from unittest.mock import call, patch
 from scripts.lib import atomic_file, process_start
 from scripts.message import send_result
 from scripts.production import delivery_state, staff
-from scripts.review_links import change_page, image_store, page_question, question_record
+from scripts.review_links import change_page, image_store, page_question, question_path, question_record
 
 
 def question_outcome(outcome: send_result.Outcome = "sent", detail: str = "fixture receipt"
@@ -82,6 +83,23 @@ class PageQuestionTests(unittest.TestCase):
         target = change_page.QuestionDeliveryTarget(self.root / item, item, staff.StaffId('fixture-owner'),
             'Images '+item, 'The gate', 'images.py answer --id {item} --question {question_id} --text "<answer>"')
         return page_question.ask(self.store, target, words, self.status)
+
+    def test_queue_places_an_unread_answer_before_later(self) -> None:
+        queue = question_path.Queue
+        cases = {
+            queue.NEEDS_ME: (queue.NEEDS_ME, queue.LATER, queue.NEEDS_ME, queue.NEEDS_ME),
+            queue.WAITING_FOR_ANSWER: (queue.WAITING_FOR_ANSWER, queue.LATER, queue.NEEDS_ME, queue.NEEDS_ME),
+            queue.WORKING: (queue.WORKING, queue.LATER, queue.NEEDS_ME, queue.NEEDS_ME),
+            queue.BLOCKED: (queue.BLOCKED, queue.LATER, queue.NEEDS_ME, queue.NEEDS_ME),
+            queue.VALIDATING: (queue.VALIDATING, queue.LATER, queue.NEEDS_ME, queue.NEEDS_ME),
+            queue.DONE: (queue.DONE, queue.LATER, queue.NEEDS_ME, queue.NEEDS_ME),
+            queue.CLOSED: (queue.CLOSED, queue.CLOSED, queue.CLOSED, queue.CLOSED),
+        }
+        flags = ((False, False), (False, True), (True, False), (True, True))
+        for base, expected in cases.items():
+            for (answer, later), shown in zip(flags, expected, strict=True):
+                with self.subTest(base=base, answer=answer, later=later):
+                    self.assertEqual(question_path.queue(base, unread_answer=answer, later=later), shown)
 
     def test_question_ids_start_at_one_for_each_item_and_increase_after_answers(self) -> None:
         _ = self.ask()
@@ -240,7 +258,7 @@ class PageQuestionTests(unittest.TestCase):
                 item = f"{number:012x}"
                 folder = store.root / item
                 folder.mkdir(parents=True)
-                image: image_store.ImageRecord = {"id": item, "file": "gate.png", "caption": "The gate",
+                image: image_store.ImageRecord = {"id": item, "file": "gate.png", "title": "The gate", "look_for": [],
                     "owner": "fixture-owner", "subject": "Test", "registered_at": "2026-11-20T12:00:00+00:00"}
                 image_store.write_record(folder, image)
                 target = change_page.image_question_target(folder / image_store.RECORD, image)
@@ -261,8 +279,7 @@ class PageQuestionTests(unittest.TestCase):
                 recovered = self.attempt(first)
                 self.assertEqual(recovered.state, delivery_state.QuestionSendState.SENT)
                 self.assertEqual(recovered.attempt_id, attempt.attempt_id)
-                self.assertEqual(recovered.receipt, delivery_state.QuestionSendReceipt("kept" if accepted else "sent",
-                                                                                       "fixture receipt"))
+                self.assertEqual(recovered.receipt, delivery_state.QuestionSendReceipt("sent", "fixture receipt"))
                 self.assertEqual([question.question_id for question in store.questions(item)], ["Q1"])
 
     def test_stale_job_cannot_replace_the_new_result(self) -> None:
@@ -325,7 +342,7 @@ class PageQuestionTests(unittest.TestCase):
     def test_typed_transport_results_set_the_delivery_state(self) -> None:
         state = delivery_state.QuestionSendState
         cases: tuple[tuple[send_result.Outcome, delivery_state.QuestionSendState], ...] = (
-            ("sent", state.SENT), ("kept", state.SENT), ("queued", state.QUEUED),
+            ("sent", state.SENT), ("kept", state.UNKNOWN), ("queued", state.QUEUED),
             ("failed", state.FAILED), ("refused", state.FAILED), ("skipped", state.SENT),
             ("replaced", state.FAILED), ("held", state.UNKNOWN), ("pending", state.UNKNOWN),
             ("retry", state.UNKNOWN),
@@ -343,7 +360,26 @@ class PageQuestionTests(unittest.TestCase):
                 self.assertNotIn('"resend_requests"', path.read_text())
                 self.assertEqual(set(self.status.take_deferred_questions()), {path} if expected is state.UNKNOWN else set())
                 if outcome == "skipped":
-                    self.assertEqual(result.receipt, delivery_state.QuestionSendReceipt("kept", "fixture receipt"))
+                    self.assertEqual(result.receipt, delivery_state.QuestionSendReceipt("sent", "fixture receipt"))
+
+    def test_a_refusal_before_transport_fails_and_a_send_without_a_header_stays_unconfirmed(self) -> None:
+        state = delivery_state.QuestionSendState
+
+        def send(recipient: staff.StaffId, message: str, key: str) -> tuple[change_page.ConsoleWordsOutcome, str]:
+            return change_page.console_words_outcome("session:fixture", "fixture", message, key, recipient)
+
+        for code, expected in ((2, state.FAILED), (1, state.UNKNOWN)):
+            stopped = subprocess.CompletedProcess([], code, "", "send.py: the roster entry cannot receive messages")
+            with (self.subTest(code=code), patch.object(change_page, "alert_delivery_failures"),
+                  patch.object(change_page, "send_question", side_effect=send),
+                  patch.object(subprocess, "run", return_value=stopped)):
+                delivery = self.ask(f"image-exit-{code}")
+                change_page.deliver(delivery, self.status)
+                result = self.attempt(delivery)
+                self.assertEqual(result.state, expected)
+                self.assertEqual(result.error, "send.py: the roster entry cannot receive messages")
+                path = self.status.path(delivery.page, delivery.row)
+                self.assertEqual(set(self.status.take_deferred_questions()), {path} if expected is state.UNKNOWN else set())
 
     def test_an_empty_question_does_not_write_or_claim(self) -> None:
         with self.assertRaisesRegex(question_record.AnswerRefused, 'Enter a question first'):

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from io import BytesIO, StringIO
 import base64
@@ -780,16 +780,18 @@ elif name == 'cargo':
         self.assertIn('nextest setup error\ninvalid: \ufffd', diagnostic)
 
     def test_nextest_tail_stops_at_the_byte_limit_on_a_large_log(self) -> None:
-        payload = b'outside the byte limit\n' + b'x' * (3 * trial.NEXTEST_LOG_TAIL_BYTES) + b'\nfinal diagnostic\n'
+        limit = 131_071
+        override_fixture_settings(conf.path('cloud_gate'), f'gpu_size_trial.nextest_log_tail_bytes={limit}\n')
+        payload = b'outside the byte limit\n' + b'x' * (3 * limit) + b'\nfinal diagnostic\n'
         reader = LogReadProbe(payload)
-        with mock.patch.object(Path, 'open', return_value=reader) as opened:
-            tail = trial.nextest_log_tail(self.root / 'nextest.log')
+        opened = mock.Mock(return_value=reader)
+        tail = trial.nextest_log_tail(mock.Mock(spec=Path, open=opened))
         opened.assert_called_once_with('rb')
         sizes = reader.read_sizes
-        self.assertEqual(sum(sizes), trial.NEXTEST_LOG_TAIL_BYTES)
+        self.assertEqual(sum(sizes), limit)
         self.assertTrue(all(0 < size <= trial.NEXTEST_LOG_TAIL_CHUNK_BYTES for size in sizes))
         offsets = reader.offsets
-        self.assertEqual(min(offsets), len(payload) - trial.NEXTEST_LOG_TAIL_BYTES)
+        self.assertEqual(min(offsets), len(payload) - limit)
         self.assertEqual(offsets, sorted(offsets, reverse=True))
         self.assertTrue(tail.endswith('\nfinal diagnostic\n'))
         self.assertNotIn('outside the byte limit', tail)
@@ -800,8 +802,7 @@ elif name == 'cargo':
                 lines = [f'{number}: ' + 'x' * 1000 for number in range(500)]
                 payload = ('\n'.join(lines) + ending).encode()
                 reader = LogReadProbe(payload)
-                with mock.patch.object(Path, 'open', return_value=reader):
-                    tail = trial.nextest_log_tail(self.root / 'nextest.log')
+                tail = trial.nextest_log_tail(mock.Mock(spec=Path, open=mock.Mock(return_value=reader)))
                 self.assertEqual(tail, '\n'.join(lines[-200:]) + ending)
                 sizes = reader.read_sizes
                 self.assertLess(sum(sizes), len(payload))
@@ -2387,7 +2388,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertNotIn('signal.signal', guest)
         self.assertIn('publish(run)', guest)
 
-    def test_cancel_stops_the_assigned_unit_and_terminates_the_box(self) -> None:
+    def prepare_assigned_trial(self) -> str:
         claim = self.folder.name
         self.fake.manifest['trial'] = claim
         self.fake.manifest['tree'] = 'b' * 40
@@ -2397,6 +2398,27 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             trial.mapping(self.fake.manifest['sha256']).items() if name not in
             ('hana-tests.tar.zst', 'gpu_trial_wrapper.py', 'inventory.json')}
         trial.write_json(self.folder / 'manifest.json', self.fake.manifest)
+        return claim
+
+    def test_assigned_gpu_service_passes_an_absolute_state_root(self) -> None:
+        _ = self.prepare_assigned_trial()
+        cwd = self.root.resolve()
+        execute = mock.Mock(return_value=0)
+        with chdir(cwd), mock.patch.dict(os.environ, {'BUILD_TARGETS_STATE_DIR': 'target-state'}):
+            self.assertEqual(trial.start_service(self.folder, self.state, self.settings, execute, assigned=True), 0)
+        execute.assert_called_once()
+        command = cast(list[str], execute.call_args.args[0])
+        self.assertIn('--setenv=BUILD_TARGETS_STATE_DIR=' + str(cwd / 'target-state'), command)
+        execute.reset_mock()
+        with mock.patch.dict(os.environ):
+            _ = os.environ.pop('BUILD_TARGETS_STATE_DIR', None)
+            self.assertEqual(trial.start_service(self.folder, self.state, self.settings, execute, assigned=True), 0)
+        execute.assert_called_once()
+        command = cast(list[str], execute.call_args.args[0])
+        self.assertEqual([arg for arg in command if arg.startswith('--setenv=BUILD_TARGETS_STATE_DIR=')], [])
+
+    def test_cancel_stops_the_assigned_unit_and_terminates_the_box(self) -> None:
+        claim = self.prepare_assigned_trial()
         commands: list[Sequence[str]] = []
 
         def launch(command: Sequence[str]) -> int:
@@ -2428,7 +2450,8 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertEqual(trial.read_json(trial.cleanup_receipt(self.folder)), {'trial': claim})
 
         cancel = shell_functions(trial.ROOT / 'scripts/direct/verify.sh',
-                                 'stop_assigned_gpu_unit', 'cancel_tree_run', 'forward_mac_runner_signal')
+                                 'remove_tool_folder', 'remove_tree_watch', 'stop_assigned_gpu_unit',
+                                 'cancel_tree_run', 'forward_mac_runner_signal')
         cancel += """
 after_tree_change() { return 0; }
 find_mac_runner_pid() { runner_pid=42; }
@@ -2449,6 +2472,7 @@ CMD=test
                 result = subprocess.run(['bash', '-c', cancel + command, 'verify.sh', str(self.root)],
                                         capture_output=True, text=True, timeout=5)
                 self.assertEqual(result.returncode, status, result.stderr)
+                self.assertNotIn('command not found', result.stderr)
                 self.assertEqual(result.stdout.splitlines(),
                     ['42 TERM', 'build_targets.py stop-hana-gpu --assignment-file assignment.json'])
 

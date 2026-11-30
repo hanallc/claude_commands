@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from typing import cast, override
 from unittest.mock import MagicMock, patch
@@ -26,7 +27,7 @@ from unittest.mock import MagicMock, patch
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib import process_group
 from scripts.lib.helper_tree_test_support import verify_test_environment
-from scripts.lib.shell_test_support import refusing_bash_startup
+from scripts.lib.shell_test_support import refusing_bash_startup, shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment
 
@@ -111,56 +112,61 @@ def unguarded_group_signals(scripts: Path) -> list[str]:
     """Inspect source without executing any candidate signal."""
     findings: list[str] = []
     for path in sorted(scripts.rglob("*")):
-        if not path.is_file():
-            continue
-        if path.suffix not in {".py", ".sh", ".bash"}:
-            with path.open("rb") as candidate:
-                header = candidate.readline()
-            if not header.startswith(b"#!"):
-                continue
-        relative = path.relative_to(scripts)
-        source = path.read_text(encoding="utf-8")
-        # Each finding needs the word kill: a parse of each other file only costs time.
-        if "kill" not in source.replace("\\\n", ""):
-            continue
-        lines: set[int] = set()
-        if path.suffix == ".py" or (source.startswith("#!") and "python" in source.partition("\n")[0]):
-            tree = ast.parse(source, filename=str(path))
-            direct_names = {"killpg"}
-            names: list[ast.Name] = []
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom):
-                    for alias in node.names:
-                        if alias.name == "killpg":
-                            direct_names.add(alias.asname or alias.name)
-                            lines.add(node.lineno)
-                elif isinstance(node, ast.Attribute) and node.attr == "killpg":
-                    lines.add(node.lineno)
-                elif isinstance(node, ast.Name):
-                    names.append(node)
-                elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                    text = node.value.replace("\\\n", "")
-                    if "kill" in text and any("kill" in line and (shell_group_kills(line)
-                                                                  or re.search(r"\.\s*killpg\s*\(", line))
-                                              for line in text.splitlines()):
-                        lines.add(node.lineno)
-            lines.update(node.lineno for node in names if node.id in direct_names)
-        else:
-            for number, line in enumerate(source.replace("\\\n", "").splitlines(), 1):
-                if "kill" in line and (re.search(r"(?:\.\s*|\b)killpg\s*\(|\bfrom\s+os\s+import\s+killpg\b", line)
-                                       or shell_group_kills(line)):
-                    lines.add(number)
-        if relative == Path("lib/process_group.py"):
-            allowed = next((node for node in ast.walk(ast.parse(source))
-                            if isinstance(node, ast.FunctionDef) and node.name == "_send_checked_group"), None)
-            if allowed is not None:
-                send_line = next((node.lineno for node in ast.walk(allowed)
-                                  if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                                  and isinstance(node.func.value, ast.Name)
-                                  and node.func.value.id == "os" and node.func.attr == "killpg"), 0)
-                lines.discard(send_line)
-        findings.extend(f"{relative}:{number}" for number in sorted(lines))
+        if path.is_file() and scans_group_signals(path):
+            findings.extend(group_signal_findings(path, path.relative_to(scripts), path.read_text(encoding="utf-8")))
     return findings
+
+
+def scans_group_signals(path: Path) -> bool:
+    """Select Python and shell files, and other files that start with a #! line."""
+    if path.suffix in {".py", ".sh", ".bash"}:
+        return True
+    with path.open("rb") as candidate:
+        return candidate.readline().startswith(b"#!")
+
+
+def group_signal_findings(path: Path, relative: Path, source: str, tree: ast.Module | None = None) -> list[str]:
+    """Give the unguarded group signal lines of one file; tree is the parse of source when the caller has one."""
+    # Each finding needs the word kill: a parse of each other file only costs time.
+    if "kill" not in source.replace("\\\n", ""):
+        return []
+    lines: set[int] = set()
+    if path.suffix == ".py" or (source.startswith("#!") and "python" in source.partition("\n")[0]):
+        tree = ast.parse(source, filename=str(path)) if tree is None else tree
+        direct_names = {"killpg"}
+        names: list[ast.Name] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name == "killpg":
+                        direct_names.add(alias.asname or alias.name)
+                        lines.add(node.lineno)
+            elif isinstance(node, ast.Attribute) and node.attr == "killpg":
+                lines.add(node.lineno)
+            elif isinstance(node, ast.Name):
+                names.append(node)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                text = node.value.replace("\\\n", "")
+                if "kill" in text and any("kill" in line and (shell_group_kills(line)
+                                                              or re.search(r"\.\s*killpg\s*\(", line))
+                                          for line in text.splitlines()):
+                    lines.add(node.lineno)
+        lines.update(node.lineno for node in names if node.id in direct_names)
+    else:
+        for number, line in enumerate(source.replace("\\\n", "").splitlines(), 1):
+            if "kill" in line and (re.search(r"(?:\.\s*|\b)killpg\s*\(|\bfrom\s+os\s+import\s+killpg\b", line)
+                                   or shell_group_kills(line)):
+                lines.add(number)
+    if relative == Path("lib/process_group.py"):
+        allowed = next((node for node in ast.walk(tree if tree is not None else ast.parse(source))
+                        if isinstance(node, ast.FunctionDef) and node.name == "_send_checked_group"), None)
+        if allowed is not None:
+            send_line = next((node.lineno for node in ast.walk(allowed)
+                              if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                              and isinstance(node.func.value, ast.Name)
+                              and node.func.value.id == "os" and node.func.attr == "killpg"), 0)
+            lines.discard(send_line)
+    return [f"{relative}:{number}" for number in sorted(lines)]
 
 
 class PrivateGroupFixture(unittest.TestCase):
@@ -217,6 +223,39 @@ class ProcessGroupTests(PrivateGroupFixture):
         with patch.object(os, "killpg") as send:
             self.assertEqual(process_group.main([str(child.pid), "KILL"]), 0)
             send.assert_called_once_with(child.pid, signal.SIGKILL)
+
+
+def process_ended(pid: int) -> bool:
+    """Wait a short time for a process to leave or become a zombie."""
+    deadline = time.monotonic() + process_group.STOP_WAIT_SECONDS + 5
+    while time.monotonic() < deadline:
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
+                               timeout=TEST_HANG_GUARD_SECS, check=False).stdout.strip()
+        if not state or state.startswith("Z"):
+            return True
+        time.sleep(.05)
+    return False
+
+
+class RunProcessGroupTests(unittest.TestCase):
+    def test_a_finished_command_returns_at_once_and_leaves_no_child(self) -> None:
+        started = time.monotonic()
+        done = process_group.run_process_group(
+            ["sh", "-c", r"sleep 30 & echo $!; printf 'said \377' >&2"], timeout=TEST_HANG_GUARD_SECS)
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual((done.returncode, done.stderr), (0, "said \ufffd"))
+        self.assertTrue(process_ended(int(done.stdout)))
+
+    def test_a_timeout_stops_the_command_and_its_child(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        record = folder / "child"
+        written = shlex.quote(str(folder / "child.new"))
+        with self.assertRaises(subprocess.TimeoutExpired) as stopped:
+            _ = process_group.run_process_group(
+                ["sh", "-c", f"sleep 30 & echo $! > {written}; mv {written} {shlex.quote(str(record))}; echo waiting; wait"],
+                timeout=15)
+        self.assertEqual(cast(str, stopped.exception.output), "waiting\n")
+        self.assertTrue(process_ended(int(record.read_text())))
 
 
 class ShellProcessGroupTests(PrivateGroupFixture):
@@ -284,10 +323,12 @@ class ShellProcessGroupTests(PrivateGroupFixture):
             + f"raise SystemExit({status})\n")
 
     def cancel_step(self, function: str, child: subprocess.Popen[str]) -> subprocess.CompletedProcess[str]:
-        source = (self.root / "scripts/direct/verify.sh").read_text()
-        definition = re.search(rf"^{function}\(\) \{{\n.*?^\}}", source, re.MULTILINE | re.DOTALL)
-        self.assertIsNotNone(definition)
-        assert definition is not None
+        verify = self.root / "scripts/direct/verify.sh"
+        definitions = shell_functions(
+            verify, "first_free_fd", "save_verify_exit_stderr", "finish_exit_diagnostics", "wait_for_verify_child",
+            "wait_for_verify_step_group", "finish_verify_temp_allocation", "close_verify_session_temp",
+            "stop_verify_step", function,
+        )
         watch = self.root / "watch"
         watch.mkdir(exist_ok=True)
         driver = """
@@ -305,10 +346,20 @@ note_event() { :; }
 interrupt_hold_wait() { :; }
 verify_cleanup() { :; }
 final_pass_finish() { :; }
+finish_verify_run() { :; }
+stop_interrupted_run_log() { :; }
+"""
+        if function == "verify_interrupted":
+            driver += """
+VERIFY_START_DIR="$4"
+PY="$VERIFY_START_DIR/../lib/py"
+save_verify_exit_stderr
+exit_diagnostics="$TREE_WATCH_DIR/exit-diagnostics"
 """
         return subprocess.run(
-            ["bash", "-c", driver + definition.group() + f"\n{function} 15\n", "fixture",
-             str(child.pid), str(self.root / "scripts/direct/step_record.py"), str(watch)],
+            ["bash", "-c", definitions + driver + f"\n{function} 15\n", "fixture",
+             str(child.pid), str(verify.with_name("step_record.py")), str(watch),
+             str(Path(__file__).resolve().parents[1] / "direct")],
             env=self.environment, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
         )
 

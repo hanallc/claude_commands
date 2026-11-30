@@ -386,17 +386,6 @@ Until that threshold, no OFF result is saved; on 2026-11-09 the director n was 8
 - **Verdict.** `Weighted usage per checkpointed phase: before …; after …; <change>` compares the whole `Before` window with the last `After` piece, with notes for different weight versions, unweighted turns left out, and the Mac's freshness (`Mac as of <time>` or `Mac never read in full`). It is the last line, after the `Sources` block from `usage_report.sources(db, UTC)`.
 - **Switches.** A switch is a change of the account holding the `workers` role (`accounts.CODEX_ROLE`) in `account_role_changes`, read by `store_switch_history(db) -> RoleSwitchHistory(start, switches)`. Readings before the stored history begins still count reading-label changes. `credits_per_day` sums each account's own decreases.
 
-### Compaction replay: `scripts/usage/compaction_replay.py`
-
-`~/.claude/scripts/lib/py -m scripts.usage.compaction_replay [--db PATH] [--since DAY] [--until DAY] [--follow-up-prompt TOKENS]` replays stored Codex threads under other compaction limits, to set `UNIT_COMPACT_ABOVE_TOKENS`. Defaults: the collector's store, follow-up prompt 11,000 tokens. `--since` and `--until` are read in the user's zone and select whole threads by their first request.
-
-- Covered: `codex` threads with a compaction and a request, every request of which has a weight entry. A thread's requests, in `(at, turn_key)` order, are cut into segments at each compaction; a request at the same instant as a compaction stays in the earlier segment.
-- `RULES`: `LimitRule` at 100,000, 150,000, 200,000 and 250,000; `NeverRule()`; `NewWorkerRule()` (limit 100,000, and a new worker when the kept size is over 90,000).
-- `fit_segments(threads) -> FittedLine(intercept, slope) | FitUnavailable(reason)`: least squares of the next segment's first size on the previous segment's last size. `FittedLine.kept` is never under 0.
-- `boundary_outcome(rule, fit, end, first_size, prompt) -> CarriedOn | Compacted | NewWorker`. A carried segment's first request costs `end` at the cached weight, the prompt, and its stored output; a compacted or new-worker one costs its start size and that output. Each later request costs its stored weighted tokens plus `max(difference, -cache_read)` at the cached weight. A thread's first segment costs what is stored under every rule.
-- Output: covered counts, the fit line, the median first-request size, the exclusion line, the rule table (`simulated compactions`, `new workers`, `weighted tokens`, `change against limit 100,000`, `requests over 272,000`), stored weighted tokens, threads left out by reason, rows of size 0 skipped, and requests held at the cache-read floor per rule. With no fit it prints `fit unavailable: <reason>` and no table, exit 0.
-- Refusals print one `compaction_replay: <reason>` line, nothing on stdout, and leave the store's bytes unchanged: exit 2 for bounds (`invalid bounds; …`) and a prompt that is negative, NaN or infinite; exit 1 for an older store, a non-database file and a missing path.
-
 ### Waste watch: `scripts/usage/waste_watch.py`
 
 `scripts/lib/py scripts/usage/waste_watch.py [--db PATH] [--production-docs DIR] [--dry-run] [--now ISO]` runs after each successful collector pass.
@@ -407,7 +396,14 @@ The context query orders requests by `(at, turn_key)` and compares `input + cach
 The script prints nothing when no alert applies.
 
 - **Units**: each folder's unit comes from the `## Units` tables of every registered showrunner's production doc and of `--production-docs`, longest worktree first, else the folder's last component, else `unknown`.
-- **Wait alert**: a unit whose Codex worker threads (`impl`, `test`, `fix`, `review`, `worker` or unassigned) spend over 10% of their weighted usage on waiting requests, on at least 1,000,000 of their weighted tokens in the window. Claude sessions and other Codex roles never count toward it: a Claude session reads a background task's output once after its completion notice, which the classifier labels wait but is the required step, not a poll. On 2026-10-16 00:30–01:20 EDT those reads alone put two units at 9–11% while no worker polled. Their waiting stays visible in `wait_share`.
+- **Wait alert**. A unit needs at least 1,000,000 weighted tokens from Codex workers in the window.
+  The watch reads `alert.max_wait_share` from `config/waste_watch.conf` once per pass.
+  If the limit is unusable, the watch reports the fault on stderr, skips wait alerts, sends context alerts, and exits with status 1.
+  The alert requires a waiting share above that limit, which ships at 10%.
+  Codex worker roles are `impl`, `test`, `fix`, `review`, `worker`, and unassigned.
+  Waiting by Claude sessions and other Codex roles stays visible in `wait_share`.
+  The classifier counts a Claude session's read of a completed background task as waiting.
+  On 2026-10-16 from 00:30 to 01:20 EDT, these reads gave two units a waiting share of 9–11% without worker polls.
 - **Context flag**: a Codex worker thread alerts after five consecutive requests exceed their models’ compaction limits.
   Worker roles are `impl`, `test`, `fix`, `review`, `worker`, and unassigned.
   Each request uses `turns.model`.
@@ -430,7 +426,7 @@ The script prints nothing when no alert applies.
 - **Delivery**: the registered showrunner (`showrunners.registered_showrunners()`) whose doc lists the unit, running ones first, through `send.py --to uds:<socket> --from usage-waste-watch --text` (`WASTE_WATCH_SEND` replaces the script path in tests). Exit 0 or 1 (queued) is delivered. No showrunner listing the unit, a stopped one or a failed lookup prints the alert to stdout with the reason; a failed send prints it too.
 - **Throttle**: at most one alert per unit per 6 hours, in `<state_dir()>/waste_watch.json` (unit → UTC time), written atomically after a delivery or a printed no-showrunner alert; a failed send is not recorded.
 - **Dry run**: `--dry-run`, and any store other than the default `collect.store_path()`, print each alert with its destination, send nothing, write no state and ignore the throttle. Tests and scratch stores therefore never send.
-- When the window's total waiting is at most 100,000 weighted tokens and no thread is flagged, no unit can alert and no showrunner is looked up.
+- The watch skips showrunner discovery when no thread has a context flag and total worker waiting is at most the configured share of 1,000,000 tokens.
 
 ### Timer
 
@@ -450,7 +446,6 @@ The hourly pass lives outside this repository, in `/etc/nixos/modules/linux/usag
 | `scripts/usage/outcomes.py` | Checkpoints and their mapping, readings, baseline readings, account role changes; `default_sources`, `repositories` |
 | `scripts/usage/weights.py` | `MODEL_WEIGHTS`, `weights_at`, `sql_weights`, `register` |
 | `scripts/usage/usage_report.py` | Metric, dimension and outcome registries; `open_read_store`, `check_store_version`, `sources` |
-| `scripts/usage/compaction_replay.py` | Compaction-limit replay |
 | `scripts/whoami/worker_usage.py` | Codex before/after worker readout over the store |
 | `scripts/lib/user_zone.py`, `config/user_zone.conf` | The zone report bounds and times are read in |
 | `scripts/direct/prepare_session.sh`, `scripts/direct/claude_worker.py`, `scripts/production/update_registration.py`, `scripts/direct/review.sh` | Role writers |
@@ -509,7 +504,7 @@ The hourly pass lives outside this repository, in `/etc/nixos/modules/linux/usag
   | `limit 250,000` | 683 | 8,066,593,866 | +39.6% | 111,029 |
   | `never` | 0 | 23,242,221,181 | +302.3% | 210,404 |
 
-  The new-worker row equals `limit 100,000` with 0 new workers: the fitted slope is negative, so the kept size never passes about 84,000. Stored weighted tokens of the same threads: 5,551,641,863; the replay's base is about 4% over it, because it does not cost the compaction request and does not simulate Codex compacting a full context. `UNIT_COMPACT_ABOVE_TOKENS` stays 100000.
+  The new-worker row equals `limit 100,000` with 0 new workers: the fitted slope is negative, so the kept size never passes about 84,000. Stored weighted tokens of the same threads: 5,551,641,863; the replay's base is about 4% over it, because it does not cost the compaction request and does not simulate Codex compacting a full context. `unit_compact_above_tokens` stays 100000.
 - **Compaction reread share** by role and model: `gpt-6.1-sol` 4.4% (director) and 6.8% (unassigned); Claude director models 4.9% to 7.0%; `gpt-5.6-sol` 0.4% to 0.5%.
 
 - **Unclassified rows**: a row stored before version 10 whose file is gone (or a Mac file not yet re-read) stays `unclassified`; the report counts such turns in its coverage.
@@ -521,7 +516,7 @@ The hourly pass lives outside this repository, in `/etc/nixos/modules/linux/usag
 - **The watch's thresholds.** The measured median is 2.1M weighted tokens per folder per two hours.
   A request uses about 19K weighted tokens, so 1M represents about 50 requests.
   Below that minimum, a few waiting requests can dominate the share.
-  The 10% threshold requires at least 100K weighted tokens of waiting usage.
+  The shipped 10% threshold requires more than 100K weighted tokens of waiting usage.
   This exceeds the cost of the showrunner alert.
   Five consecutive requests above the model compaction limit trigger a context alert.
   The `gpt-6.1-sol` cache window of 500,000 tokens gives a compaction limit of 450,000 tokens.
@@ -573,12 +568,14 @@ The shared `modules/common/transcript-retention.nix` in the nixos repo schedules
 
 `scripts/lib/transcripts.py` owns the seekable binary reader for both forms.
 Decompression uses zstd and temporary disk storage rather than holding the transcript in memory.
-Usage collection, context economy, screenshot reports, model study, reply review, nightly review, Codex pacing, inventory, and build-launch collection use it.
+Usage collection, context economy, and screenshot reports use it.
+Reply review, nightly review, and Codex pacing use it.
+Inventory and build-launch collection also use it.
 The folder audit uses it for transcript discovery, creation commands, and session start times.
 The screenshot report sends the same reader source to the Mac.
 The hana_shot report reads timing records rather than transcripts and needs no change.
 `usage/rollouts.py` already parses supplied streams and needs no reader change.
-Model-study reports, usage outcomes, and screenshot episode reports read saved measurements and need no transcript change.
+Usage outcomes and screenshot episode reports read saved measurements.
 Active hooks, `production/worker_admission.py`, and worker lifecycle readers retain plain reads.
 Recent worker transcripts stay plain through the age rule.
 `message/sessions.py` and `message/rca.py` locate active sessions and do not parse historical transcripts.

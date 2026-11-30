@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import sqlite3
@@ -11,7 +12,8 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import closing
+from collections.abc import Generator
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast, override
@@ -164,7 +166,7 @@ def ci_run(run_id: int, attempt: int, jobs: list[Record]) -> Record:
     return {
         "kind": "ci_run",
         "v": 1,
-        "repo": "natepiano/hana",
+        "repo": "hanallc/hana",
         "run_id": run_id,
         "attempt": attempt,
         "workflow": "CI",
@@ -176,7 +178,7 @@ def ci_run(run_id: int, attempt: int, jobs: list[Record]) -> Record:
         "created_at": "2026-10-02T12:00:00Z",
         "started_at": "2026-10-02T12:00:00Z",
         "updated_at": "2026-10-02T12:10:00Z",
-        "url": f"https://github.com/natepiano/hana/actions/runs/{run_id}",
+        "url": f"https://github.com/hanallc/hana/actions/runs/{run_id}",
         "jobs": jobs,
     }
 
@@ -236,6 +238,10 @@ from scripts.buildlog import store
 
 for module in json.loads(sys.argv[1]):
     importlib.import_module(module)
+# A preload must not set the log, so each fork still proves its own module sets it.
+loaded = sorted(name for name in sys.modules if name.startswith("scripts.buildlog.test_"))
+if loaded or "BUILDLOG_DIR" in os.environ:
+    raise SystemExit(f"a preload set the log: {loaded}")
 
 results = []
 for module in sys.argv[2:]:
@@ -266,7 +272,8 @@ print(json.dumps(results))
             and module.name != "__init__.py"
         )
         parent = subprocess.run(
-            [str(CLI.parents[1] / "lib/py"), "-c", bootstrap, json.dumps(production_modules),
+            [str(CLI.parents[1] / "lib/py"), "-c", bootstrap,
+             json.dumps([*production_modules, *shared_support_modules(modules)]),
              *("scripts.buildlog." + module.stem for module in modules)],
             cwd=Path(__file__).resolve().parents[2], env=environment,
             capture_output=True, text=True, check=True,
@@ -277,6 +284,31 @@ print(json.dumps(results))
                 result = subprocess.CompletedProcess([module.name], status, output, errors)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotEqual(Path(result.stdout.strip()), real_root, module.name)
+
+
+def shared_support_modules(modules: list[Path]) -> list[str]:
+    """Return the modules the test modules import that load no buildlog test module.
+
+    The isolation test imports them once before its forks, so each fork imports only its own module.
+    """
+    names: set[str] = set()
+    for module in modules:
+        for node in ast.walk(ast.parse(module.read_text())):
+            if isinstance(node, ast.Import):
+                names.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                names.add(node.module)
+                names.update(f"{node.module}.{alias.name}" for alias in node.names)
+    checkout = Path(__file__).resolve().parents[2]
+    shared: list[str] = []
+    for name in sorted(names):
+        path = checkout / (name.replace(".", "/") + ".py")
+        if not name.startswith("scripts.") or path.name.startswith("test_") or not path.is_file():
+            continue
+        source = path.read_text()
+        if "scripts.buildlog.test_" not in source and "from scripts.buildlog import test_" not in source:
+            shared.append(name)
+    return shared
 
 
 def encode(record: Record) -> bytes:
@@ -341,7 +373,7 @@ class IndexTests(unittest.TestCase):
                           ("test_read.py", '["scripts/a.py", "scripts/z.py"]')])
 
     def test_update_enables_the_configured_spill_threshold(self) -> None:
-        spill_pages = conf.read("buildlog").whole("INDEX_SPILL_PAGES")
+        spill_pages = conf.read("buildlog").whole("index_spill_pages")
         with closing(index.open_for_update(index.index_path())) as writer:
             self.assertEqual(writer.execute("PRAGMA cache_spill").fetchone(), (spill_pages,))
 
@@ -389,6 +421,55 @@ class IndexTests(unittest.TestCase):
             _ = index.update()
         self.assertEqual(self.rows("SELECT value FROM meta WHERE key='updated_at'"), [("200.0",)])
         self.assertEqual(self.ids(), ["new", "retained"])
+
+    def test_a_waiting_update_reads_nothing_after_an_update_that_started_later(self) -> None:
+        self.write(self.host_file, step("first"))
+        real_lock = index.update_lock_in
+
+        @contextmanager
+        def lock_after_another_update(root: Path) -> Generator[None]:
+            # Another caller takes the lock after this caller's request and completes an update.
+            with mock.patch.object(index, "update_lock_in", real_lock):
+                self.assertEqual(index.update(), 1)
+            with real_lock(root):
+                yield
+
+        with mock.patch.object(index, "update_lock_in", lock_after_another_update):
+            self.assertEqual(index.update(), 0)
+        self.assertEqual(self.ids(), ["first"])
+        self.assertEqual(index.read_started_path_in(self.root).read_text(encoding="utf-8").split(),
+                         [index.index_path_in(self.root).name, "1", "1"])
+
+    def test_a_waiting_update_reads_lines_written_after_an_earlier_update_started(self) -> None:
+        self.write(self.host_file, step("first"))
+        _ = index.update()
+        name = index.index_path_in(self.root).name
+        # Another update started its reads before this caller's request and still holds the lock.
+        index.record_read_counts(self.root, index.ReadCounts(name, 2, 1))
+        real_lock = index.update_lock_in
+
+        @contextmanager
+        def lock_after_an_earlier_update(root: Path) -> Generator[None]:
+            # A line comes after the reads of that update, and then that update completes.
+            self.write(self.host_file, step("first"), step("second"))
+            index.record_read_counts(root, index.ReadCounts(name, 2, 2))
+            with real_lock(root):
+                yield
+
+        with mock.patch.object(index, "update_lock_in", lock_after_an_earlier_update):
+            _ = index.update()
+        self.assertEqual(self.ids(), ["first", "second"])
+        self.assertEqual(index.read_started_path_in(self.root).read_text(encoding="utf-8").split(), [name, "3", "3"])
+
+    def test_an_update_after_a_completed_update_repairs_the_update_time_with_an_earlier_clock(self) -> None:
+        self.write(self.host_file, step("first"))
+        _ = index.update()
+        with closing(sqlite3.connect(index.index_path_in(self.root))) as writer, writer:
+            writer.execute("UPDATE meta SET value='invalid' WHERE key='updated_at'").close()
+        # The clock reads earlier than the completed update. The update reads again and repairs the time.
+        with mock.patch.object(time, "time", return_value=5.0):
+            _ = index.update()
+        self.assertEqual(self.rows("SELECT value FROM meta WHERE key='updated_at'"), [("5.0",)])
 
     def test_reader_keeps_complete_rows_during_an_uncommitted_refresh(self) -> None:
         self.write(self.host_file, step("retained"))
@@ -466,7 +547,7 @@ class IndexTests(unittest.TestCase):
 
     def test_cleanup_reads_the_unused_schema_age_from_config_at_use(self) -> None:
         config = configure_cleanup(self, self.root)
-        _ = write_config_fixture(config / "buildlog.conf", "INDEX_UNUSED_DAYS=30")
+        _ = write_config_fixture(config / "buildlog.conf", "index_unused_days=30")
         self.write(self.host_file, step("retained"))
         self.assertEqual(index.update(), 1)
         active_path = index.index_path()
@@ -487,7 +568,7 @@ class IndexTests(unittest.TestCase):
             os.utime(path, (accessed, modified))
         self.assertEqual(index.update(), 0)
         self.assertTrue(old_path.is_file())
-        _ = write_config_fixture(config / "buildlog.conf", "INDEX_UNUSED_DAYS=1")
+        _ = write_config_fixture(config / "buildlog.conf", "index_unused_days=1")
         os.utime(active_path, (old, old))
         self.assertEqual(index.update(), 0)
         self.assertFalse(old_path.exists())
@@ -498,7 +579,7 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(index.update(), 0)
         self.assertFalse(recent_path.exists())
         self.assertEqual(self.ids(), ["retained"])
-        _ = write_config_fixture(config / "buildlog.conf", "INDEX_UNUSED_DAYS=0")
+        _ = write_config_fixture(config / "buildlog.conf", "index_unused_days=0")
         self.assertEqual(index.update(), 0)
         self.assertTrue(active_path.is_file())
 
@@ -517,7 +598,7 @@ class IndexTests(unittest.TestCase):
 
     def test_update_finishes_interrupted_index_cleanup_and_removes_orphan_sidecars(self) -> None:
         config = configure_cleanup(self, self.root)
-        _ = write_config_fixture(config / "buildlog.conf", "INDEX_UNUSED_DAYS=1")
+        _ = write_config_fixture(config / "buildlog.conf", "index_unused_days=1")
         self.write(self.host_file, step("retained"))
         self.assertEqual(index.update(), 1)
         old = time.time() - 2 * 86400
@@ -580,7 +661,7 @@ class IndexTests(unittest.TestCase):
         now = time.time()
         for minutes, age, touches in ((120, 61, False), (60, 59, False), (60, 61, True)):
             with self.subTest(minutes=minutes, age=age):
-                _ = write_config_fixture(config / "buildlog.conf", f"INDEX_TOUCH_MINUTES={minutes}")
+                _ = write_config_fixture(config / "buildlog.conf", f"index_touch_minutes={minutes}")
                 stamp = now - age * 60
                 os.utime(current, (stamp, stamp))
                 self.assertEqual(index.update(), 0)
@@ -691,7 +772,7 @@ class IndexTests(unittest.TestCase):
 
     def test_mac_nextest_rows_use_the_call_repository_from_local_steps_or_ssh_attempts(self) -> None:
         config = configure_cleanup(self, self.root)
-        _ = write_config_fixture(config / "test_times.conf", "NEXTEST_SLOW_TEST_S=1.0")
+        _ = write_config_fixture(config / "test_times.conf", "nextest_slow_test_s=1.0")
         identity = "https://github.com/example/hana"
         facts = parse.log_facts("nextest", "        PASS [ 2.000s] hana tests::slow\n")
         mac_file = self.root / "Mac" / "2026-10.jsonl"
@@ -823,7 +904,7 @@ class IndexTests(unittest.TestCase):
             (1.25, {"tests::above_higher_boundary", "tests::failed", "tests::retried", "tests::reported_slow"}),
         ):
             with self.subTest(threshold=threshold):
-                _ = write_config_fixture(config / "test_times.conf", f"NEXTEST_SLOW_TEST_S={threshold}")
+                _ = write_config_fixture(config / "test_times.conf", f"nextest_slow_test_s={threshold}")
                 tests = parse.test_results(lines).timing_rows
                 self.assertEqual({test["test"] for test in tests}, expected)
                 self.write(self.host_file, step("threshold", step="nextest", tests=tests))
@@ -832,8 +913,8 @@ class IndexTests(unittest.TestCase):
 
     def test_fast_passes_get_a_gpu_class_only_with_proof(self) -> None:
         config = configure_cleanup(self, self.root)
-        _ = write_config_fixture(config / "test_times.conf", "NEXTEST_SLOW_TEST_S=1.0")
-        _ = write_config_fixture(config / "buildlog.conf", "INDEX_SPILL_PAGES=65536\nINDEX_TOUCH_MINUTES=60")
+        _ = write_config_fixture(config / "test_times.conf", "nextest_slow_test_s=1.0")
+        _ = write_config_fixture(config / "buildlog.conf", "index_spill_pages=65536\nindex_touch_minutes=60")
         passed = "PASS [ 0.010s] hana tests::fast\n"
         summary = "Summary [ 0.010s] 1 test run: 1 passed, 0 skipped\n"
         partial = "Summary [ 0.020s] 2 tests run: 2 passed, 0 skipped\n"

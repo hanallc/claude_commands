@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Smoke launch for /showrunner:produce <PromoteMain/>: builds hana at a checkout
-# that sits at the sha being promoted, starts it on a test port, waits until BRP
-# answers, and shuts it down over BRP. Exits 0 only when every step passed.
+# Build Hana in an item 143 test copy at the commit to promote.
+# Start Hana on a test port, wait for BRP, then shut it down through BRP.
+# Exit 0 only when every step passes.
 #
-# Usage: smoke_launch.sh <checkout> <sha> <log> [port]
+# Usage: smoke_launch.sh <test-copy> <sha> <log> [port]
 #
 # The app starts with XDG_CONFIG_HOME at an empty scratch directory, the way
 # units launch Hana for screenshots, so it never reads or writes the user's
@@ -15,9 +15,9 @@ HANA_TEST_PURPOSE="${HANA_TEST_PURPOSE:-}"
 HANA_TEST_OWNER="${HANA_TEST_OWNER:-${CODEX_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-}}}"
 export HANA_TEST_PURPOSE HANA_TEST_OWNER
 
-CHECKOUT="${1:?Usage: smoke_launch.sh <checkout> <sha> <log> [port]}"
-SHA="${2:?Usage: smoke_launch.sh <checkout> <sha> <log> [port]}"
-LOG="${3:?Usage: smoke_launch.sh <checkout> <sha> <log> [port]}"
+CHECKOUT="${1:?Usage: smoke_launch.sh <test-copy> <sha> <log> [port]}"
+SHA="${2:?Usage: smoke_launch.sh <test-copy> <sha> <log> [port]}"
+LOG="${3:?Usage: smoke_launch.sh <test-copy> <sha> <log> [port]}"
 LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" && pwd)"
 source "$LIB/conf.sh"
 PORT="${4:-$(conf_value production smoke_port)}"
@@ -58,7 +58,7 @@ brp() {
 }
 brp rpc.discover >/dev/null 2>&1 && fail "port $PORT already answers BRP"
 
-checkout_cargo() ( cd "$CHECKOUT" && direnv exec "$CHECKOUT" cargo "$@" )
+checkout_cargo() ( cd "$CHECKOUT" && "$LIB/py" "$LIB/nix_env.py" exec /usr/bin/env cargo "$@" )
 
 log "build: cargo build -p hana at $CHECKOUT ($SHA)"
 checkout_cargo build --manifest-path "$CHECKOUT/Cargo.toml" -p hana --bin hana >>"$LOG" 2>&1 \
@@ -88,9 +88,12 @@ mkdir "$SCRATCH/xdg"
 # The binary runs directly, so BEVY_ASSET_ROOT replaces cargo's
 # CARGO_MANIFEST_DIR for asset lookup.
 log "launch: port $PORT, config $SCRATCH/xdg"
-setsid direnv exec "$CHECKOUT" env XDG_CONFIG_HOME="$SCRATCH/xdg" BRP_EXTRAS_PORT="$PORT" \
-    HANA_TEST_PURPOSE="$HANA_TEST_PURPOSE" HANA_TEST_OWNER="$HANA_TEST_OWNER" \
-    BEVY_ASSET_ROOT="$CHECKOUT/crates/hana" RUST_BACKTRACE=1 "$BIN" >>"$LOG" 2>&1 &
+(
+    cd "$CHECKOUT" && exec setsid "$LIB/py" "$LIB/nix_env.py" exec /usr/bin/env \
+        XDG_CONFIG_HOME="$SCRATCH/xdg" BRP_EXTRAS_PORT="$PORT" \
+        HANA_TEST_PURPOSE="$HANA_TEST_PURPOSE" HANA_TEST_OWNER="$HANA_TEST_OWNER" \
+        BEVY_ASSET_ROOT="$CHECKOUT/crates/hana" RUST_BACKTRACE=1 "$BIN"
+) >>"$LOG" 2>&1 &
 HANA_PID=$!
 
 deadline=$((SECONDS + READY_SECONDS))

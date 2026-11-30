@@ -8,17 +8,20 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 from typing import Self, cast, override
 import unittest
 from unittest import mock
 
-from scripts.aws_target import aws_trial, cloud_gate, gate_box, ledger
+from scripts.aws_target import aws_trial, cloud_gate, gate_box, gate_source, ledger
 from scripts.aws_target import test_aws_trial as trial_tests
 from scripts.aws_target.ledger_test_support import write_gate_config
+from scripts.lib.python_startup import sitecustomize as python_startup
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import gate
 from scripts.test_times import gate_record
@@ -29,6 +32,26 @@ TRANSFER_MARKER = 'fixture-transfer-query-marker'
 
 
 class GateBoxTests(unittest.TestCase):
+    def test_old_candidate_reads_both_wire_modes_from_its_commit(self) -> None:
+        repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = gate.checked_git(repo, 'init', '-q')
+        runner = repo / 'scripts/production/merge_gate.py'
+        runner.parent.mkdir(parents=True)
+        _ = runner.write_text('''from enum import Enum
+
+class SuiteMode(Enum):
+    MERGE_GATE = "merge-gate"
+    TARGETED_TEST = "targeted-test"
+''')
+        _ = gate.checked_git(repo, 'add', '.')
+        _ = gate.checked_git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+                             'commit', '-qm', 'Add the old gate layout')
+        candidate = gate.checked_git(repo, 'rev-parse', 'HEAD')
+        runner.unlink()
+        for mode in gate.SuiteMode:
+            with self.subTest(mode=mode):
+                self.assertTrue(cloud_gate.accepts_suite_mode(repo, candidate, mode))
+
     def test_paired_guest_uploads_warm_up_round_and_finish_stages_in_run_order(self) -> None:
         fixture = trial_tests.PairedTrialTests()
         self.addCleanup(fixture.doCleanups)
@@ -162,16 +185,18 @@ subprocess.run = fail_log_put
         self.assertIs(aws_trial.GUEST, gate_box.GUEST)
         _ = compile(gate_box.GUEST, '<gate guest>', 'exec')
         self.assertNotIn('basedpyright', gate_box.GUEST)
+        startup = repr(inspect.getsource(python_startup))
+        self.assertIn(startup, gate_box.GUEST)
         self.assertNotIn('merge_gate', gate_box.GUEST)
-        self.assertIn('merge_gate.SelectedModules', gate_box.CANDIDATE_GUEST)
+        self.assertIn('gate_runner.SelectedModules', gate_box.CANDIDATE_GUEST)
         self.assertIn("'HEAD^{tree}'", gate_box.GUEST)
         self.assertIn("'update-ref', 'refs/remotes/origin/main', gate_request['origin_main']", gate_box.GUEST)
         self.assertIn("'fetch', str(root / 'source.bundle'), links['commit']", gate_box.GUEST)
 
-    def test_guest_names_no_merge_gate_signal_function(self) -> None:
+    def test_guest_names_no_gate_signal_function(self) -> None:
         for code in (gate_box.GUEST, gate_box.CANDIDATE_GUEST, gate_box.PAIRED_GUEST):
             self.assertNotIn('rollback_signals', code)
-            self.assertNotRegex(code, r'\bmerge_gate\.\w*signal\w*')
+            self.assertNotRegex(code, r'\bgate_runner\.\w*signal\w*')
             self.assertNotIn('signal.signal', code)
 
     def test_boot_timestamps_use_local_kernel_and_cached_metadata(self) -> None:
@@ -234,14 +259,63 @@ subprocess.run = fail_log_put
         for name in ('guest.py', 'request.json'):
             with self.subTest(download=name):
                 self.assertIn(f'-o "$box_dir/{name}"', script)
-        session = shlex.split(script[script.index('nix --extra-experimental-features'):])[-1]
+        session = trial_tests.boot_session(script)
         self.assertLess(session.index("gate_curl 'GET guest'"), session.index('exec python3'))
         check = session.index('if ! bwrap --ro-bind / / true; then')
         self.assertLess(session.index('stage=tools ready'), check)
         self.assertLess(session.index('runuser -u gate-trial'), check)
-        self.assertLess(session.index('export PATH="$tool_path:$PATH"'), check)
+        self.assertLess(session.index('export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'), check)
+        # The fixtures expect the natedev layout: /build and /session exist, and tools run from the system profile.
+        self.assertLess(session.index('install -d -m 1775 -o root -g users /build'), session.index('runuser -u gate-trial'))
+        self.assertLess(session.index('install -d -m 755 -o gate-trial -g users /session'), session.index('runuser -u gate-trial'))
+        profile = session.index('cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"')
+        self.assertLess(profile, session.index('ln -sf "$tool" "$box_dir/tool-profile/"'))
+        self.assertLess(session.index('ln -sf "$tool" "$box_dir/tool-profile/"'),
+                        session.index('mount --bind "$box_dir/tool-profile" /run/current-system/sw/bin'))
         self.assertLess(check, session.index('stage=bwrap ready'))
         self.assertLess(session.index('stage=bwrap ready'), session.index('exec python3'))
+        # The box has no fonts: fontconfig reads the font folders of the pinned packages.
+        self.assertIn('shell "$@" --command bash -ec', script)
+        self.assertTrue(script.rstrip().endswith('gate-tools "$@"'), script[-200:])
+        self.assertLess(session.index('path-info "$@"'), session.index('runuser -u gate-trial'))
+        self.assertLess(session.index('export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'),
+                        session.index('export FONTCONFIG_FILE="$box_dir/fonts.conf"'))
+        self.assertLess(session.index('export FONTCONFIG_FILE="$box_dir/fonts.conf"'), check)
+
+    def test_the_tool_profile_links_each_pinned_tool_and_the_first_folder_wins(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = Path('/nix/store')
+            if not store.is_dir():
+                self.skipTest('requires a Nix store')
+            # The loop reads only /nix/store folders, so the fixture uses two real store bin folders.
+            folders = tuple(dict.fromkeys(Path(os.path.realpath(found)).parent for name in ('sh', 'python3', 'git')
+                                          if (found := shutil.which(name)) and found.startswith('/')))
+            folders = tuple(folder for folder in folders if folder.is_relative_to(store))
+            if len(folders) < 2:
+                self.skipTest('requires two tool folders in the Nix store')
+            script = gate_box.user_data({'production': 'true', 'expires': '1800000000', 'step': 'size',
+                                         'guest': 'https://fixture.invalid/guest.py',
+                                         'result': 'https://fixture.invalid/result.json',
+                                         'log': 'https://fixture.invalid/gate.log'}, 'f' * 40, 20, 5, 1800)
+            session = trial_tests.boot_session(script)
+            start = session.index('cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"')
+            loop = session[session.index('\n', start) + 1:session.index('ln -sf "$(command -v python3)"')]
+            profile = root / 'tool-profile'
+            profile.mkdir()
+            (profile / 'stale').symlink_to('/nonexistent')
+            # The loop needs ln from a folder outside the store, as on the box.
+            system = os.path.dirname(shutil.which('ln') or '/bin/ln')
+            result = subprocess.run(['sh', '-ec', loop], env={'PATH': ':'.join(map(str, folders)) + ':' + system,
+                                    'box_dir': str(root)}, text=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS,
+                                    check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            first = {tool.name: tool for tool in folders[0].iterdir() if os.access(tool, os.X_OK) and not tool.is_dir()}
+            self.assertTrue(first)
+            for name, tool in first.items():
+                with self.subTest(tool=name):
+                    self.assertEqual(os.readlink(profile / name), str(tool))
+            self.assertEqual(os.readlink(profile / 'stale'), '/nonexistent')
 
     def test_full_gate_downloads_program_and_request_without_inlining_modules(self) -> None:
         modules = [f'scripts/fixture/test_module_{index:04d}.py' for index in range(740)]
@@ -257,7 +331,7 @@ subprocess.run = fail_log_put
         self.assertNotIn('test_module_', script)
         self.assertNotIn('"modules"', script)
         self.assertNotIn(base64.b64encode(gate_box.GUEST.encode()).decode(), script)
-        session = shlex.split(script[script.index('nix --extra-experimental-features'):])[-1]
+        session = trial_tests.boot_session(script)
         downloads = session[:session.index('ln -sf')]
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -277,6 +351,74 @@ subprocess.run = fail_log_put
             self.assertEqual((root / 'guest.py').read_text(), gate_box.GUEST)
             self.assertEqual(json.loads((root / 'request.json').read_text()), {'modules': modules})
 
+    def test_guest_checks_the_current_files_hash_and_both_trees(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repo = root / 'source'
+            repo.mkdir()
+            _ = gate_source.git(repo, 'init', '-q')
+            _ = gate_source.git(repo, 'config', 'user.name', 'Fixture')
+            _ = gate_source.git(repo, 'config', 'user.email', 'fixture@example.invalid')
+            _ = (repo / 'removed').write_text('Historical file')
+            _ = gate_source.git(repo, 'add', 'removed')
+            historical_blob = gate_source.git(repo, 'rev-parse', ':removed')
+            _ = gate_source.git(repo, 'commit', '-qm', 'Fixture history')
+            previous = gate_source.git(repo, 'rev-parse', 'HEAD')
+            _ = gate_source.git(repo, 'rm', 'removed')
+            _ = (repo / 'tracked').write_text('Main file')
+            _ = gate_source.git(repo, 'add', 'tracked')
+            _ = gate_source.git(repo, 'commit', '-qm', 'Fixture main')
+            main = gate_source.git(repo, 'rev-parse', 'HEAD')
+            _ = (repo / 'tracked').write_text('Candidate file')
+            _ = gate_source.git(repo, 'commit', '-qam', 'Fixture candidate')
+            candidate = gate_source.git(repo, 'rev-parse', 'HEAD')
+            gate_source.archive(repo, root, (candidate, main))
+            archive = root / gate_source.SOURCE_ARCHIVE
+            links = {'commit': candidate, 'tree': gate_source.git(repo, 'rev-parse', 'HEAD^{tree}'),
+                     'source_sha256': gate_source.archive_sha256(archive)}
+            request: dict[str, object] = {'origin_main': main,
+                'origin_main_tree': gate_source.git(repo, 'rev-parse', main + '^{tree}')}
+
+            def get(name: str, destination: Path) -> None:
+                self.assertEqual(name, 'source')
+                _ = destination.write_bytes(archive.read_bytes())
+
+            box = root / 'valid'
+            box.mkdir()
+            checkout = gate_box.restore_current_files(box, links, request, get)
+            self.assertEqual(gate_source.git(checkout, 'rev-parse', 'HEAD'), candidate)
+            self.assertEqual(gate_source.git(checkout, 'rev-parse', 'origin/main'), main)
+            self.assertEqual(gate_source.git(checkout, 'show', 'origin/main:tracked'), 'Main file')
+            self.assertEqual((checkout / 'tracked').read_text(), 'Candidate file')
+            self.assertEqual(set(gate_source.git(checkout, 'rev-list', '--all').splitlines()), {candidate, main})
+            lookup = subprocess.run(['git', '-C', str(checkout), 'cat-file', '--batch-check'],
+                input=f'{previous}\n{historical_blob}\n', text=True, capture_output=True, check=True)
+            self.assertEqual(lookup.stdout.splitlines(), [f'{previous} missing', f'{historical_blob} missing'])
+            self.assertFalse((box / gate_source.SOURCE_ARCHIVE).exists())
+
+            for field, diagnostic in (('source_sha256', 'source checksum'),
+                                      ('tree', 'commit or tree'), ('origin_main_tree', 'commit or tree')):
+                with self.subTest(field=field):
+                    box = root / field
+                    box.mkdir()
+                    modified_links = {**links, field: '0' * 64} if field in links else links
+                    modified_request = {**request, field: '0' * 40} if field in request else request
+                    with self.assertRaisesRegex(gate_box.GuestSourceRejected, diagnostic):
+                        _ = gate_box.restore_current_files(box, modified_links, modified_request, get)
+
+    def test_private_boot_uses_only_verified_nix_store_paths(self) -> None:
+        links = {**dict.fromkeys(('guest', 'request', 'log', 'result', 'boot_error'), 'https://example.invalid/fixture'),
+                 'production': 'true', 'expires': '1800000000', 'step': 'size'}
+        paths = ('/nix/store/' + 'a' * 32 + '-fixture',)
+        script = gate_box.user_data(links, 'a' * 40, 20, 5, 30, tool_paths=paths)
+        self.assertNotIn('github', script)
+        self.assertIn('set -- ' + paths[0], script)
+        self.assertIn('path-info --recursive "$@"', script)
+        self.assertIn('copy --from https://cache.nixos.org "$@"', script)
+        self.assertIn('shell "$@"', script)
+        self.assertIn("message='GateToolsUnavailable'", script)
+        self.assertLess(len(script.encode()), 16 * 1024)
+
     def test_production_boot_stages_and_errors_with_local_stubs(self) -> None:
         self.production_boot_stubs(('', 'boot', 'nix', 'tools shell', 'tools ready', 'bwrap unavailable',
                                     'source ready', 'tests start', 'result upload'))
@@ -294,6 +436,9 @@ subprocess.run = fail_log_put
     def test_shell_boot_error_filters_the_completed_record(self) -> None:
         self.production_boot_stubs(('boot error record',))
 
+    def test_shell_retries_the_source_rejection_after_the_guest_put_fails(self) -> None:
+        self.production_boot_stubs(('source rejection upload',))
+
     def test_production_boot_powers_off_when_the_error_record_write_fails(self) -> None:
         self.production_boot_stubs(('boot error write',))
 
@@ -302,7 +447,7 @@ subprocess.run = fail_log_put
         links = {**dict.fromkeys(('guest', 'request', 'log', 'result', 'boot_error'), signed), 'step': 'size'}
         script = gate_box.user_data(links, 'fixture-revision', 20, 5, 1800)
         self.assertTrue(script.startswith('#!/bin/sh\nset +x +v\n'))
-        session = shlex.split(script[script.index('nix --extra-experimental-features'):])[-1]
+        session = trial_tests.boot_session(script)
         self.assertTrue(session.startswith('set +x +v\n'))
         self.assertFalse(TRANSFER_MARKER in session)
         curls = [line for line in script.splitlines() if 'gate_curl ' in line]
@@ -329,12 +474,16 @@ subprocess.run = fail_log_put
         self.production_boot_stubs(('',), candidate_change='missing')
 
     def test_bootstrap_renders_with_mock_process_memory_mib(self) -> None:
-        code = '''from unittest import mock
-from scripts.production import merge_gate
-with mock.patch.object(merge_gate, 'process_memory_mib'):
+        code = '''import inspect
+from unittest import mock
+from scripts.lib.python_startup import sitecustomize as python_startup
+from scripts.production import gate
+with mock.patch.object(gate, 'process_memory_mib'):
     from scripts.aws_target import gate_box
     compile(gate_box.GUEST, '<bootstrap>', 'exec')
-    assert 'merge_gate' not in gate_box.GUEST
+    startup = repr(inspect.getsource(python_startup))
+    assert startup in gate_box.GUEST
+    assert 'merge_gate' not in gate_box.GUEST.replace(startup, '')
     assert 'inspect.getsource' not in gate_box.GUEST
 '''
         reply = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True,
@@ -354,6 +503,7 @@ with mock.patch.object(merge_gate, 'process_memory_mib'):
             'bwrap unavailable': 'stage=bwrap unavailable: bwrap or unprivileged user namespaces do not work for gate-trial (exit 1)',
             'result upload': 'The box failed at stage result upload (exit 1)',
             'paired request download': 'The box failed at stage tools ready (exit 7)',
+            'source rejection upload': 'GuestSourceRejected: source checksum differs',
         }
         for failure in failures:
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
@@ -363,6 +513,9 @@ with mock.patch.object(merge_gate, 'process_memory_mib'):
                 (root / 'home').mkdir()
                 if failure == 'boot error write':
                     (box / 'boot-error.json').mkdir(parents=True)
+                if failure == 'boot error record':
+                    box.mkdir()
+                    _ = (box / 'boot-error.json').write_text('{"verdict":"error","error":"previous boot"}')
                 for name in ('scripts', 'scripts/production', 'scripts/aws_target', 'scripts/lib', 'config'):
                     folder = repo / name
                     folder.mkdir(parents=True, exist_ok=True)
@@ -372,7 +525,10 @@ with mock.patch.object(merge_gate, 'process_memory_mib'):
                 _ = (library / 'py').write_text('#!/bin/sh\nexec python3 "$@"\n')
                 self.assertFalse((library / 'python_startup/sitecustomize.py').exists())
                 _ = (library / 'cancellation.py').write_bytes((ROOT / 'scripts/lib/cancellation.py').read_bytes())
-                _ = (repo / 'scripts/production/merge_gate.py').write_text(
+                for name in ('conf.py', 'conf_reads.py'):
+                    _ = (library / name).write_bytes((ROOT / 'scripts/lib' / name).read_bytes())
+                _ = (repo / 'config/cloud_gate.conf').write_text('# range: 10..300\nresult_margin_s=60\n')
+                _ = (repo / 'scripts/production/gate.py').write_text(
                     'from __future__ import annotations\nfrom types import SimpleNamespace\nfrom enum import Enum\nfrom typing import override\nimport os\n'
                     + inspect.getsource(gate.SuiteMode)
                     + 'WholeMachine = lambda times: times\nSelectedModules = tuple\n'
@@ -391,7 +547,7 @@ with mock.patch.object(merge_gate, 'process_memory_mib'):
                     + '\ndef encode_run(run): return {"passed": run.passed}\n'
                     + 'def completion_record(*args, **kwargs): return {"kind": "gate_run"}\n')
                 if candidate_change == 'rename':
-                    for relative in ('scripts/aws_target/gate_box.py', 'scripts/production/merge_gate.py'):
+                    for relative in ('scripts/aws_target/gate_box.py', 'scripts/production/gate.py'):
                         path = repo / relative
                         _ = path.write_text(path.read_text().replace('run_suites', 'candidate_suites'))
                 elif candidate_change == 'missing':
@@ -411,12 +567,14 @@ def run_guest(root, links, result):
 ''')
                 _ = (root / 'source.py').write_text(gate_box.GUEST)
                 request_mode = mode.wire if wire else mode.value
+                source_fields = ({'source_form': 'current-files', 'origin_main_tree': 'e' * 40}
+                                 if failure == 'source rejection upload' else {})
                 _ = (root / 'request.json').write_text(json.dumps({
                     'clone_url': 'https://example.invalid/repo.git', 'origin_main': 'b' * 40, 'modules': [],
                     'mode': request_mode,
-                    'head': 'e' * 40, 'dirty_paths': ['scripts/fixture/test_one.py']}))
-                stub = '#!' + sys.executable + '\n' + r'''import json, os, pathlib, shutil, signal, subprocess, sys
-from urllib.parse import urlsplit
+                    'head': 'e' * 40, 'dirty_paths': ['scripts/fixture/test_one.py'], **source_fields}))
+                # Isolated mode, no site import and late imports keep each stub start small.
+                stub = '#!' + sys.executable + ' -IS\n' + r'''import os, pathlib, sys
 root = pathlib.Path(os.environ['FIXTURE'])
 name, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
 def event(value):
@@ -426,18 +584,14 @@ def fail(stage, url=''):
     if os.environ['FAIL_STAGE'] == stage and not marker.exists():
         marker.touch()
         if url:
+            from urllib.parse import urlsplit
             parsed = urlsplit(url)
             print('curl: request failed for ' + parsed.path + '?' + parsed.query, file=sys.stderr)
             print('403', end='')
         sys.exit(7)
 event(name)
-if name == 'nix':
-    command = args[args.index('--command') + 1:]
-    event('tools shell')
-    if os.environ['FAIL_STAGE'] == 'nix': sys.exit(7)
-    fail('tools shell')
-    sys.exit(subprocess.call(command))
-elif name == 'curl':
+if name == 'curl':
+    import json, shutil, signal
     config = pathlib.Path(args[args.index('--config') + 1])
     assert config.stat().st_mode & 0o077 == 0
     url = json.loads(config.read_text().partition('= ')[2])
@@ -477,6 +631,12 @@ elif name == 'curl':
     else:
         source = args[args.index('--data-binary') + 1]
         body = sys.stdin.read() if source == '@-' else pathlib.Path(source[1:]).read_text()
+        if destination.endswith('/boot-error.json') and os.environ['FAIL_STAGE'] == 'source rejection upload':
+            box = root / 'box'
+            assert json.loads(body)['error'] in (box / 'gate.log').read_text()
+            if not (root / 'failed').exists():
+                event('source rejection upload failed')
+                fail('source rejection upload', url)
         if destination.endswith('/gate.log') and 'Cloud gate: uploading' in body:
             fail('final log upload', url)
         event('upload result' if destination.endswith(('result.json', 'boot-error.json')) else 'upload log')
@@ -484,46 +644,70 @@ elif name == 'curl':
             output.write(json.dumps({'destination': destination, 'body': body, 'retries': retries}) + '\n')
     print('200', end='')
 elif name == 'runuser':
+    import subprocess
     command = args[args.index('--') + 1:]
     command = ['HOME=' + str(root / 'home') if word.startswith('HOME=') else word for word in command]
     sys.exit(subprocess.call(command))
-elif name == 'bwrap':
-    assert args == ['--ro-bind', '/', '/', 'true'], args
-    fail('bwrap unavailable')
-elif name == 'ps':
-    if 'etimes,pcpu,rss,args' in args:
-        print('1 0.0 0 fixture-process')
-        print('1 0.0 0 transfer-wrapper ' + os.environ['FIXTURE_SIGNED_LINK'])
-elif name == 'id':
-    if not (root / 'user').exists(): sys.exit(1)
-    print('1000')
-elif name == 'useradd':
-    (root / 'user').touch()
-elif name == 'git' and args[0] == 'clone':
-    fail('source ready')
-    print('Cloning the fixture repository.')
-    shutil.copytree(root / 'repo', args[-1])
-elif name == 'git' and 'fetch' in args:
-    event('fetch ' + args[-1])
-elif name == 'git' and 'rev-parse' in args:
-    print('c' * 40)
-elif name == 'loginctl':
-    fail('boot')
-    fail('boot error record')
-    fail('boot error write')
-elif name == 'shutdown':
-    assert args == ['-h', 'now'], args
-    event('shutdown -h now')
-elif name in ('systemd-run', 'mount', 'chown', 'ln', 'cp', 'git'):
-    pass
-else:
-    print('fixture-version')
 '''
-                for name in ('nix', 'runuser', 'systemd-run', 'loginctl', 'useradd', 'mount', 'curl', 'ps',
-                             'id', 'git', 'chown', 'ln', 'cp', 'shutdown', 'cargo', 'rustc', 'rustdoc', 'rustup',
-                             'cargo-nextest', 'uv', 'sqlite3', 'bwrap'):
+                for name in ('runuser', 'curl'):
                     command = tools / name
                     _ = command.write_text(stub)
+                    command.chmod(0o700)
+                # The other stubs are shell scripts: the boot calls them often, and a shell start costs
+                # about 2 ms, a Python start about 18 ms. Each one writes the same trace line first.
+                def fail_at(stage: str) -> str:
+                    return (f'if [ "$FAIL_STAGE" = {shlex.quote(stage)} ] && [ ! -e "$FIXTURE/failed" ]; then\n'
+                            + '    : > "$FIXTURE/failed"\n    exit 7\nfi\n')
+                def expect(*words: str) -> str:
+                    return (f'if [ "$*" != {shlex.quote(" ".join(words))} ] || [ "$#" != {len(words)} ]; then\n'
+                            + '    printf "unexpected arguments: %s\\n" "$*" >&2\n    exit 1\nfi\n')
+                shell_stubs = {
+                    'nix': ('path_info=0\nafter=0\nfor word in "$@"; do\n'
+                            + '    if [ "$path_info" = 1 ]; then after=1; fi\n'
+                            + '    if [ "$word" = path-info ]; then path_info=1; fi\ndone\n'
+                            + 'if [ "$path_info" = 1 ]; then\n'
+                            + '    if [ "$after" = 0 ]; then\n'
+                            + '        printf "unexpected arguments: %s\\n" "$*" >&2\n        exit 1\n    fi\n'
+                            + '    mkdir -p "$FIXTURE/font-package/share/fonts"\n'
+                            + '    echo "$FIXTURE/font-package"\n    echo "$FIXTURE/tool-package"\n    exit 0\nfi\n'
+                            + 'echo nix >> "$FIXTURE/trace"\n'
+                            + 'while [ "$#" -gt 0 ] && [ "$1" != --command ]; do shift; done\n'
+                            + 'if [ "$#" = 0 ]; then\n    echo "nix: no --command word" >&2\n    exit 1\nfi\nshift\n'
+                            + 'echo "tools shell" >> "$FIXTURE/trace"\n'
+                            + 'if [ "$FAIL_STAGE" = nix ]; then\n    exit 7\nfi\n'
+                            + fail_at('tools shell') + 'exec "$@"\n'),
+                    'git': ('for last in "$@"; do :; done\n'
+                            + 'if [ "$1" = clone ]; then\n'
+                            + ''.join('    ' + line + '\n' for line in fail_at('source ready').splitlines())
+                            + '    echo "Cloning the fixture repository."\n'
+                            # The cp on the fixture PATH is a stub, so the clone names the host cp.
+                            + f'    {shlex.quote(shutil.which("cp") or "cp")} -RL "$FIXTURE/repo" "$last"\n    exit\nfi\n'
+                            + 'for word in "$@"; do\n'
+                            + '    if [ "$word" = fetch ]; then\n'
+                            + '        echo "fetch $last" >> "$FIXTURE/trace"\n        exit\n    fi\ndone\n'
+                            + 'for word in "$@"; do\n'
+                            + '    if [ "$word" = rev-parse ]; then\n'
+                            + '        echo cccccccccccccccccccccccccccccccccccccccc\n        exit\n    fi\ndone\n'),
+                    'bwrap': expect('--ro-bind', '/', '/', 'true') + fail_at('bwrap unavailable'),
+                    'ps': ('for word in "$@"; do\n    if [ "$word" = etimes,pcpu,rss,args ]; then\n'
+                           + "        printf '1 0.0 0 fixture-process\\n1 0.0 0 transfer-wrapper %s\\n' \"$FIXTURE_SIGNED_LINK\"\n"
+                           + '        break\n    fi\ndone\n'),
+                    'id': '[ -e "$FIXTURE/user" ] || exit 1\necho 1000\n',
+                    'useradd': ': > "$FIXTURE/user"\n',
+                    'loginctl': fail_at('boot') + fail_at('boot error record') + fail_at('boot error write'),
+                    'shutdown': expect('-h', 'now') + 'echo "shutdown -h now" >> "$FIXTURE/trace"\n',
+                    # The boot links each tool of each Nix store folder on PATH.
+                    **dict.fromkeys(('systemd-run', 'mount', 'chown', 'ln', 'cp', 'install'), ''),
+                    **dict.fromkeys(('cargo', 'rustc', 'rustdoc', 'rustup', 'cargo-nextest', 'uv', 'sqlite3'),
+                                    'echo fixture-version\n'),
+                }
+                for name, body in shell_stubs.items():
+                    command = tools / name
+                    # The nix stub notes its call itself: a path-info call writes no trace line.
+                    # The ln line keeps its words, so the test can see each tool that the loop links.
+                    note = {'nix': '', 'ln': 'echo "ln $*" >> "$FIXTURE/trace"\n'}.get(
+                        name, f'echo {name} >> "$FIXTURE/trace"\n')
+                    _ = command.write_text('#!/bin/sh\n' + note + body)
                     command.chmod(0o700)
                 (tools / 'python3').symlink_to(sys.executable)
                 links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size', 'region': 'us-west-2',
@@ -536,11 +720,21 @@ else:
                          'boot_error': 'https://fixture.invalid/artifacts/attempt/boot-error.json'}
                 if failure == 'paired request download':
                     links['paired'] = 'true'
+                if failure == 'transient result upload':
+                    # With no history limit and a near box expiry, the box life less the result margin sets the limit.
+                    del links['gate_time_limit_s']
+                    links['expires'] = str(int(time.time()) + 90)
                 if failure == 'timings download':
                     links['module_seconds'] = 'https://fixture.invalid/artifacts/attempt/module_seconds.json'
+                if failure == 'source rejection upload':
+                    links['source_sha256'] = '0' * 64
                 signed = {key: value + '?key=' + key + '&signature=' + TRANSFER_MARKER
                           if key != 'origin' and value.startswith('https://') else value for key, value in links.items()}
                 script = gate_box.user_data(signed, 'f' * 40, 20, 5, 1800)
+                # The stub mount binds no profile, so the stub folder takes the place of the linked system profile.
+                profile_path = 'export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'
+                self.assertIn(profile_path, script)
+                script = script.replace(profile_path, f'export PATH="{tools}:$tool_path:$PATH"')
                 if failure == 'boot error record':
                     script = script.replace('"error":"%s (exit %s)"', '"error":"%s (exit %s)","detail":"%s"')
                     script = script.replace('"$message" "$status" > "$file"',
@@ -550,10 +744,31 @@ else:
                 self.assertNotIn('instance-id', script)
                 boot_script = root / 'boot.sh'
                 _ = boot_script.write_text(script)
+                environment = dict(os.environ)
+                _ = environment.pop('PYTHONPATH', None)
+                # A Nix store folder on PATH, as the AWS box has, makes the boot link each of its tools.
+                # The bash folder holds few tools, so the loop runs with few links.
+                bash_tools = Path(os.path.realpath(shutil.which('bash') or '/')).parent
+                store_tools = [bash_tools] if bash_tools.is_relative_to('/nix/store') else []
+                # The host store folders on PATH become one folder of links outside the store. The boot
+                # still finds each host tool, and the link loop sees the same one store folder on each machine.
+                host_tools = root / 'host-tools'
+                host_tools.mkdir()
+                inherited_path: list[str] = []
+                for entry in os.environ['PATH'].split(os.pathsep):
+                    if not entry.startswith('/nix/store/'):
+                        inherited_path.append(entry)
+                        continue
+                    if str(host_tools) not in inherited_path:
+                        inherited_path.append(str(host_tools))
+                    for tool in Path(entry).iterdir() if Path(entry).is_dir() else ():
+                        link = host_tools / tool.name
+                        if not link.is_symlink():
+                            link.symlink_to(tool)
                 reply = subprocess.run(['bash', '-x', str(boot_script)], text=True, capture_output=True, check=False,
-                    timeout=TEST_HANG_GUARD_SECS, cwd=root, env={**os.environ, 'FIXTURE': str(root),
+                    timeout=TEST_HANG_GUARD_SECS, cwd=root, env={**environment, 'FIXTURE': str(root),
                     'GATE_BOX_DIR': str(box), 'FAIL_STAGE': failure, 'FIXTURE_SIGNED_LINK': signed['log'],
-                    'PATH': str(tools) + os.pathsep + os.environ['PATH']})
+                    'PATH': os.pathsep.join([str(tools), *inherited_path, *map(str, store_tools[:1])])})
                 log = (box / 'boot.log').read_text()
                 uploaded = (root / 'uploads').read_text()
                 for output in (log, reply.stdout, reply.stderr, uploaded):
@@ -563,6 +778,14 @@ else:
                 results = [ledger.mapping(cast(object, json.loads(ledger.text(row, 'body'))))
                            for row in uploads if ledger.text(row, 'destination').endswith(('/result.json', '/boot-error.json'))]
                 trace = (root / 'trace').read_text().splitlines()
+                if failure == '' and not candidate_change:
+                    linked = [path for folder in store_tools for path in folder.iterdir() if os.access(path, os.X_OK)]
+                    made = {line.split()[2] for line in trace if line.startswith('ln -sf ')}
+                    self.assertLessEqual({str(path) for path in linked}, made)
+                    fonts = (box / 'fonts.conf').read_text()
+                    self.assertIn(f'<dir>{root}/font-package/share/fonts</dir>', fonts)
+                    self.assertNotIn('tool-package', fonts)
+                    self.assertIn('<include ignore_missing="yes">/etc/fonts/fonts.conf</include>', fonts)
                 if failure == 'boot error write':
                     self.assertIn('boot-error.json:', log)
                     self.assertIn('shutdown -h now', trace)
@@ -572,7 +795,18 @@ else:
                 self.assertTrue(results, log + reply.stderr)
                 passed = failure in ('', 'final log upload', 'shell log signal', 'transient result upload')
                 expected_error = not passed or candidate_change in ('missing', 'old transfer')
-                self.assertEqual(results[-1]['verdict'], 'error' if expected_error else 'pass', log)
+                self.assertEqual(results[-1]['verdict'], 'error' if expected_error else 'pass',
+                                 log + '\n' + str(results[-1].get('error', '')))
+                if failure == 'source rejection upload':
+                    rejection = boot_errors[failure]
+                    self.assertEqual(reply.returncode, 1, log + reply.stderr)
+                    self.assertIn('source rejection upload failed', trace)
+                    self.assertIn(rejection, (box / 'gate.log').read_text())
+                    self.assertIn(rejection, ledger.text(uploads[-2], 'body'))
+                    self.assertNotIn('stage=tests start', log)
+                    self.assertNotIn('stage=result upload', log)
+                    self.assertEqual(len(results), 1)
+                    self.assertFalse(any(row['destination'] == links['result'] for row in uploads))
                 if candidate_change == 'old transfer':
                     error = ledger.text(results[-1], 'error')
                     self.assertIn('CalledProcessError', error)
@@ -588,6 +822,7 @@ else:
                     self.assertEqual(json.loads(ledger.text(refusals[0], 'body'))['error'],
                                      'candidate predates guest entry point')
                     self.assertNotIn('stage=tests start', log)
+                    self.assertFalse(any(row['destination'] == links['result'] for row in uploads))
                 if failure == 'shell log signal':
                     self.assertTrue((root / 'signaled').exists())
                     self.assertIn('PUT log failed (curl exit 143, HTTP 000)', log)
@@ -625,7 +860,12 @@ else:
                 else:
                     self.assertTrue(all(row['retries'] == 2 for row in uploads))
                 if failure in ('', 'transient result upload') and candidate_change not in ('missing', 'old transfer'):
-                    self.assertEqual((root / 'received-limit').read_text(), '2.5')
+                    limit = float((root / 'received-limit').read_text())
+                    if failure == 'transient result upload':
+                        self.assertGreater(limit, 0)
+                        self.assertLessEqual(limit, 30)
+                    else:
+                        self.assertEqual(limit, 2.5)
                     self.assertEqual((root / 'received-mode').read_text(), mode.value)
                     self.assertEqual(reply.returncode, 0, log + reply.stderr)
                     result = results[-1]
@@ -716,7 +956,7 @@ else:
                     }
                     with (mock.patch.object(gate, "checked_git", return_value="head"),
                           mock.patch.object(cloud_gate, "import_record") as import_record):
-                        result = cloud_gate.run_service(folder, folder, request, (), lambda _: 0)
+                        result = cloud_gate.run_service(folder, folder, request, (), lambda _: 0, ledger.CostLedger(folder))
                     self.assertIsInstance(result, cloud_gate.CloudCompleted)
                     import_record.assert_called_once_with(folder, {**row, "record": {**guest_record, "selection": selection}})
 
@@ -800,6 +1040,47 @@ else:
                     _ = gate_box.decode_run(row)
         with self.assertRaises(KeyError):
             _ = gate_box.decode_run({})
+
+    def test_log_push_line_gives_the_memory_use_and_the_guest_notes_the_gate_pid(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            meminfo = Path(folder) / 'meminfo'
+            _ = meminfo.write_text('MemTotal:       131072000 kB\nMemFree:          1000 kB\nMemAvailable:   100000000 kB\n')
+            used = subprocess.run(['awk', gate_box.MEMORY_USED_AWK, str(meminfo)], capture_output=True, text=True, check=True)
+        self.assertEqual(int(used.stdout), (131072000 - 100000000) * 1024)
+        loop = gate_box.log_push_loop({}, 5)
+        self.assertIn('cpu_busy_percent=%s memory_used_bytes=%s\\n', loop)
+        self.assertIn(f'"$(awk {shlex.quote(gate_box.MEMORY_USED_AWK)} /proc/meminfo)"', loop)
+        self.assertIn("output.write(f'gate_pid={os.getpid()}\\n')", gate_box.CANDIDATE_GUEST)
+
+    def test_boot_failure_waits_for_the_log_upload_that_runs(self) -> None:
+        # Before this wait, the log upload that ran at the failure lived on after the boot script ended.
+        # It wrote into the box folder later, and a late log PUT could replace the final log.
+        box = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tools = box / 'bin'
+        tools.mkdir()
+        curl = tools / 'curl'
+        _ = curl.write_text('#!/bin/sh\ncat > /dev/null\nprintf 200\nif [ ! -e "$box_dir/upload-pid" ]; then\n'
+                            + '    echo $$ > "$box_dir/upload-pid.new"\n    mv "$box_dir/upload-pid.new" "$box_dir/upload-pid"\n'
+                            + '    sleep 0.5\n    echo pusher >> "$box_dir/puts"\nelse\n    echo final >> "$box_dir/puts"\nfi\n')
+        curl.chmod(0o700)
+        _ = (box / 'boot.log').write_text('2026-11-29T00:00:00Z stage=boot\n')
+        # As in the boot, the output goes to the boot log, so no upload holds the test pipes open.
+        script = (f'set -eu\nbox_dir={shlex.quote(str(box))}\nexport box_dir\nexec >> "$box_dir/boot.log" 2>&1\n'
+                  + 'safe_gate_record() {\n    cat\n}\n' + gate_box.SHELL_CURL
+                  + gate_box.boot_trap('boot-error', 'boot-error', production=False)
+                  + gate_box.log_push_loop({}, 0.01)
+                  + 'until [ -e "$box_dir/upload-pid" ]; do sleep 0.01; done\nexit 1\n')
+        reply = subprocess.run(['bash', '-c', script], text=True, capture_output=True, check=False,
+                               timeout=TEST_HANG_GUARD_SECS, env={**os.environ, 'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}'})
+        self.assertEqual(reply.returncode, 1, (box / 'boot.log').read_text())
+        # The upload of the loop ends first; the final log PUT and the error record PUT follow it.
+        puts = (box / 'puts').read_text().split()
+        self.assertEqual(puts[0], 'pusher')
+        self.assertEqual(set(puts[1:]), {'final'})
+        upload = Path('/proc') / (box / 'upload-pid').read_text().strip() / 'stat'
+        # An ended upload can stay a zombie until its new parent reaps it.
+        state = upload.read_text().rpartition(')')[2].split()[0] if upload.exists() else 'gone'
+        self.assertIn(state, ('gone', 'Z'))
 
 
 class GateResourcesTests(unittest.TestCase):
