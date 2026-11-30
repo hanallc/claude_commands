@@ -37,7 +37,7 @@ from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue import admission_records, cloud_progress
 from scripts.build_queue.admission_wire import CloudGroup, Owner
 from scripts.agents import remote
-from scripts.lib import file_lock, origin_deletion, process_stop
+from scripts.lib import conf, file_lock, origin_deletion, process_stop
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import gate, staff
@@ -63,7 +63,7 @@ def write_guest_config(root: Path, *, slow_test_s: float = 1.0) -> None:
         'packages=git python3 cargo rustc rustup cargo-nextest uv curl openssh rsync gnupg ripgrep jq '
         + 'gcc pkg-config tmux taplo zsh bash gh sqlite chromium nodejs util-linux bubblewrap\n')
     _ = write_config_fixture(root / 'test_times.conf',
-        f'slow_test_s={slow_test_s}\ngate_failure_log_kib=64\ntop_runs=5\n'
+        f'slow_test_s={slow_test_s}\ngate_failure_log_kib=64\nslowest.claude_commands.runs=5\n'
         + 'module_cost.max_output_replay_bytes=1048576\n')
 
 
@@ -94,6 +94,9 @@ class GuestTests(unittest.TestCase):
             + '# range: 0.001..60\nlocks.probe_wait_seconds=0.25\n'
             + '# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n')
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, config_environment(root))))
+
+    def test_guest_config_limits_module_ranking_to_five_runs(self) -> None:
+        self.assertEqual(conf.read("test_times").whole("slowest.claude_commands.runs"), 5)
 
     def test_user_data_fits_ec2_limit_with_module_times_and_400_character_signed_links(self) -> None:
         prefix = 'https://fixture.invalid/object?X-Amz-Signature='

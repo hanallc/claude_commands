@@ -501,8 +501,12 @@ On the Builds page, `queueRowLabels` in `memory_live.html` gives the row start a
 A unit at the row start always shows in the unit color, by its role, also when it has no staff entry. `StaffNames.unit_open` makes the opening tag of that span with `role_span_open`, the same code as `StaffNames.html`. The feed sends it as `unit_open`, and `staffNames.unit(text)` in the shared script adds the name.
 A row with no unit starts with its owner. Mac rows carry the owner and step in separate fields.
 For other rows with no unit, the text before `: ` gives the owner. The text after `: ` goes in Step.
-An owner with a staff entry, such as a showrunner, shows in its staff color. Another owner, such as hana CI, shows in plain ink.
-A row with no unit has no small line, because the line would repeat the owner.
+An owner with a staff entry shows in its staff color. An owner without a staff entry shows in plain ink.
+For natedev and Mac CI, the feed sends the showrunner from the text before ` CI` in the `ci_label` setting.
+The current setting gives `hana`.
+A CI row shows the step in the heading, for example `CI nextest`, and `hana` below it.
+The runner and job appear only in the tooltip title.
+Other rows with no unit leave the small line empty.
 The "what" is the caller's own text when the request identity has a `what` field, and else the step name. `mac_queue_run.py` writes its `--what` text as the `what` field of the `--assignment-file` JSON, next to `episode` and `pid`. `place-step` reads that field before placement and the queue record keeps it, so a Mac run row shows, for example, `cargo-liner: run 6 installs`. An assignment file with no `what` keeps the step name.
 `snapshot_codec.owner_name` gives the owner of local, remote, and cloud rows in this order.
 1. The recorded unit, then the staff unit.
@@ -554,7 +558,18 @@ Every pass reads one `MemoryConfig` from `[memory]` in `config/build_admission.c
 It collects recovery diagnostics and emits them only after a successful read.
 Estimates receive the cargo peak and history factors from that configuration.
 A recovered setting remains usable and produces one warning per process.
-An unavailable setting stops grants and returns a refusal that names the file and key.
+An unavailable setting stops grants.
+The following paths check the watched sources before they can return a refusal for an unusable configuration.
+
+1. An admission pass checks before it can refuse admission waiters or Verify run slot waiters.
+   A `ServiceEstimateRequest` runs that pass before it can return the configuration refusal.
+2. A `VerifyRunSlotRequest` checks before it processes the request and any Verify run slot waiters.
+3. `ViewRequest`, `ExplainRequest`, and `MineRequest` use the check in a pending pass.
+   With no pending pass, they check the sources before returning a cached configuration refusal.
+4. The request size limit path checks before it can refuse an oversized request with the configuration error.
+   That path uses the configuration error only before the first usable configuration read.
+
+A configuration refusal reports the configuration read error.
 The service listens during a refusal and watches the nearest existing configuration directory.
 `scripts.lib.inotify` reports directory replacement, permission repairs, completed writes, and overflow events.
 Each relevant event re-arms the watch before a configuration read; no stamp filter discards repairs.
@@ -1312,6 +1327,24 @@ The service, snapshot decoder, and Builds page use `resolve_queue_caller`.
 The resolver uses the first usable name from the record, the reservation, and the staff snapshot.
 It returns `unregistered session` when no candidate is usable.
 A later read can replace this fallback with a usable name.
+The service refuses new admissions and placements that resolve to this fallback.
+A terminal, CI runner, named timer, or named session can still submit work.
+A showrunner needs no unit.
+The service sends bob one alert per cause through the outage alert ledger.
+The first hash uses only the resolved absolute working folder.
+The second hash uses the given ID or name and the command program.
+The key has no process ID or time.
+The source alert sender claims and clears ledger entries outside the admission pass.
+The alert shows the command, process, and parent program names.
+The alert shows the repository and folder. The sender reads the repository name if the request does not give it.
+The alert shows `Given: not resolved.` in place of a caller ID or name.
+A named admission clears alerts sent before the admission for that folder, even if the repository changes.
+The service saves pending alerts and clears in the lifecycle outbox.
+The service resumes that work after a reload.
+After upgrade, an old delivery can cause one more alert for the same cause under the new folder key.
+The sender processes entries in order for each folder.
+A refusal after a clear keeps its own entry, even if it matches an earlier refusal.
+A failed entry leaves other folders eligible.
 The shared name check rejects blank text, dashes, raw IDs, text with `$`, and the fallback label.
 A staff unit uses its own name for priority. A worker uses its parent unit.
 A showrunner keeps its caller name and has an empty unit.
@@ -1405,9 +1438,18 @@ It sends `READY=1` after listener setup.
 The main loop clears the outage claim once after `silence_seconds` of continuous operation.
 It uses the last usable configuration and retries a failed clear on a later loop.
 A shorter service start preserves the claim.
-Source changes stop the service after the settle interval. A missing source also counts as a change.
+As before, a service that starts with an unusable configuration has no scheduled source check until it reads a usable configuration.
+The first deployment must load the new service code before the reload guard can apply.
+If a check before a configuration refusal finds a pending source change, the service saves its state and stops for immediate reload.
+After the reload decision, the service sends no replies and writes no more queue state.
+Clients can retry unacknowledged priority changes after the service restarts.
+The journal gives the unusable configuration as the reason for skipping the settle interval.
+If no source change is pending, the pass preserves the next scheduled check time.
+With a usable configuration, the service waits for the settle interval before it reloads.
+A missing source also counts as a change.
 Under systemd, the service then runs the new code in the same process with `execv`, and keeps the inherited socket.
 It sends `RELOADING=1` before `execv` and `READY=1` when the new listener is ready, so the systemd restart delay does not apply.
+One case keeps the delay: a source change found while the service restores its state at start, with an unusable first configuration, stops the service before it takes the inherited socket. systemd then restarts it after its normal delay.
 The service logs the changed source paths before `execv`.
 The replacement sends `READY=1`, then hashes the Python sources under `scripts` and logs the hash.
 The hash includes sources that load only after startup.
@@ -2760,11 +2802,21 @@ The feed uses the source checkout and submitting session from the placement to f
 After the placement leaves the queue, the feed reads the Verify calls in one SQLite query.
 When the index lacks a call, the row shows `unregistered session` until a refresh finds the call.
 The Mac reader records the Verify call ID from `BUILDLOG_CALL_ID`.
-It reads the session from the copy record or the process environment.
+The reader uses a live agent ID before the session from the copy record.
 The decoder also accepts `launcher_session` from older readings when the shared session field is empty or absent.
 A Mac unit row shows the unit in its unit color and the showrunner below it.
 A showrunner's own row shows the showrunner in the showrunner color.
-If the feed finds no staff row, the row shows the checkout folder name with no small line.
+If the reader and staff lookup find no owner, the row shows the checkout folder name with no small line.
+For a direct non-CI Mac build, the reader uses the agent ID from the process environment when available.
+A herdr pane with no live agent ID gives the name `terminal`.
+The reader uses `HERDR_ENV` to identify the pane.
+Without an agent ID or a recorded session, a macOS app ancestor also gives the name `terminal`.
+This rule covers terminal apps and editors such as Zed.
+If the chain reaches launchd with no app ancestor, the row shows `script · <program>`.
+The name comes from the program that launchd started.
+A shell in another multiplexer shows as a script when launchd starts its server.
+The feed sends bob one alert for that script source.
+It uses the same ledger with an empty ID and the program that launchd started.
 The Step column uses the shared layout.
 The Mac reader identifies hana CI by a `Runner.Worker` or `Runner.Listener` process ancestor.
 A placed Mac row shows only its step name; the placement id stays in the row's `gate_label`.
@@ -2772,7 +2824,7 @@ The Mac build field in the hover shows gate labels such as `user`, `unplaced`, a
 The stage uses a test counter or a running test binary as evidence for `testing`.
 The reader resolves the target folder from Cargo arguments, the process environment, and Cargo configuration.
 It embeds the shared Cargo folder reader in the same Mac reading.
-The Mac kernel supplies only the selected Cargo path environment fields.
+The reader keeps only the selected Cargo, CI, placement, and source fields from the Mac process environment.
 Observed compiler output folders also identify test binaries, as they do in cargo tile.
 The reader resolves symlinks before it compares directory components.
 A test binary under a custom target folder can supply `testing` without a counter.
@@ -2795,7 +2847,7 @@ It aligns Machine, Started, Used, and Reading age in labelled rows.
 A readable counter adds a Progress row.
 A failed or old reading replaces the Mac run rows with one short `Mac builds` status.
 The feed log retains raw errors; the page shows only the status and reading age.
-CI runner records supply the `hana CI` owner for their Running and Waiting steps.
+The CI showrunner name appears below the heading for the Running and Waiting steps.
 The feed matches each step's recorded runner unit to the CI runner records.
 The feed reads runner and Cargo scope membership before it reads the process table.
 It reads anonymous RAM only from live runner processes outside admitted Cargo process trees and scopes.
@@ -3038,7 +3090,8 @@ See [Synchronous verify helpers](build-targets.md#synchronous-verify-helpers) fo
 
 A drag acts like a bump: main's claim rules run on the shared order.
 
-Use the three-line handle on the Builds page to move a natedev wait to any place in the list.
+Use the three-line handle on the Builds page to move a wait to any place in the list.
+A wait of a natedev caller can move, whichever host it waits for, the Mac included (List 836).
 To use the keyboard, press Space on the handle, press an arrow key, then press Enter.
 Press Escape to cancel.
 The numbers show queue positions.

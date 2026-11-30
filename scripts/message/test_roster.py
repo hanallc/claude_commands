@@ -2738,6 +2738,19 @@ class RosterTests(unittest.TestCase):
         self.assertEqual(entry.account, roster.AccountLabel("codex1"))
         self.assertEqual(entry.daemon, codex_daemon.CodexDaemon(home, path))
 
+    def test_a_stopped_codex_daemon_is_no_roster_problem(self) -> None:
+        # L848: a stopped workers daemon refused agents add-producer, though it has no live sessions.
+        directory = short_socket_directory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "app-server-control" / "app-server-control.sock"
+        path.parent.mkdir()
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(path))
+        with mock.patch.dict(os.environ, {"ROSTER_CODEX_SOCKET": str(path)}):
+            found = roster.roster(os.environ, roster.ThisMachine())
+        self.assertEqual(found.problems, [])
+        self.assertFalse([entry for entry in found.entries if entry.daemon == codex_daemon.CodexDaemon(path.parent.parent, path)])
+
     def test_reviewers_require_a_readable_environment_before_using_the_default_home(self) -> None:
         _ = self.account_note(1)
         _ = self.account_note(2)
