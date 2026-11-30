@@ -377,9 +377,12 @@ def launch_request(args: argparse.Namespace, *,
                   and isinstance(member.row.worktree, staff.PresentWorktree)
                   else default_worktree(production, name))
         try:
-            saved_plan = unit_config.default_plan(folder, production.doc, name)
+            saved = unit_config.read(folder, cleanup=False)
         except unit_config.ConfigRefused as error:
             raise Refusal(str(error)) from error
+        if isinstance(saved, unit_config.ConfigMissing):
+            raise Refusal(f"plan default is missing from {folder / '.unit.toml'}")
+        saved_plan = saved.plan
         if isinstance(saved_plan, unit_config.PlanFile):
             given_plan = str(saved_plan.path)
         else:
