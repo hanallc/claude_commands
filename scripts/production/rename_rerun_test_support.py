@@ -7,7 +7,10 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
+
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 @contextmanager
@@ -15,11 +18,13 @@ def saved_fixture(root: Path) -> Generator[Callable[[], None]]:
     """Restore the pre-command files at their original absolute paths."""
     with tempfile.TemporaryDirectory(prefix="rename-rerun-") as directory:
         snapshot = Path(directory) / "snapshot"
-        _ = shutil.copytree(root, snapshot, symlinks=True)
+        _ = subprocess.run(["cp", "-a", str(root), str(snapshot)], check=True,
+                           capture_output=True, timeout=TEST_HANG_GUARD_SECS)
 
         def restore() -> None:
             shutil.rmtree(root)
-            _ = shutil.copytree(snapshot, root, symlinks=True)
+            _ = subprocess.run(["cp", "-a", str(snapshot), str(root)], check=True,
+                               capture_output=True, timeout=TEST_HANG_GUARD_SECS)
 
         yield restore
 

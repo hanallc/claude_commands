@@ -2503,13 +2503,13 @@ ConsoleWordsOutcome = send_result.ConfirmedSendOutcome | send_result.Unconfirmed
 
 def console_words_outcome(recipient: str, sender: str, message: str, key: str, recipient_key: str,
                           *options: str) -> tuple[ConsoleWordsOutcome, str]:
-    """Send the user's words through a review hold and check session delivery."""
+    """Send the user's words urgently and check session delivery."""
     outcome, error = unrouted_alert.message_outcome(
         recipient, sender, message, *options, *review_send_options(key, recipient_key, urgent=True))
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
         header = outcome.header
         if header.outcome == "kept" or (header.outcome == "skipped" and " is already held for " in header.detail):
-            return UnprovedDelivery("The review hold kept the message."), error
+            return UnprovedDelivery("The message is still held."), error
         if header.outcome == "skipped":
             detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
             if not detail.startswith("postmaster confirmed delivery of entry "):

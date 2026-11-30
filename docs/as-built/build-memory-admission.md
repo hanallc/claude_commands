@@ -322,7 +322,7 @@ An older caller sends `--token required` (`TokenUnavailable`) and gets no local 
 Remote rows carry execution evidence and the assigned host.
 Physical grouping includes the host, generation, PID, and start time.
 Unavailable remote identity remains uncertain.
-Remote memory remains unavailable and contributes zero to local admission accounting.
+Remote memory contributes zero to local admission accounting.
 A Mac host run shows on the Builds page as its Mac build row; the page hides its queue row, so the run shows once.
 A `mac-linux` gate row has machine `mac-linux` after the gate consumes its launch permission.
 The service sets the remote `started_at` when the gate consumes its launch permission.
@@ -331,8 +331,8 @@ The feed adds the guest setup allowance and `query_timeout_seconds` to `started_
 Before the deadline, an unconfirmed row shows `starting`.
 At or after the deadline, it shows `not confirmed`.
 The Builds page shows both attempts in Running with the recorded job, unit, and caller.
-The Machine cell shows one bright Apple icon with a 🐧 badge.
-The Apple icon has a white fill and a black outline in light and dark modes.
+The Machine cell shows one bright Tux icon with a small Apple badge.
+The Apple badge has a white fill and a black outline in light and dark modes.
 The cell shows the unconfirmed state next to the icon. A confirmed row shows the icon alone.
 The tooltip shows `Runs on` and `Named targets`.
 The tooltip keeps label and title words intact. Long values wrap or clip in the value column.
@@ -340,7 +340,20 @@ On a viewport 900 px or wider, a step tooltip with a Folder can grow to 36rem, s
 A step tooltip with program memory charts is 36rem wide on such a viewport, and the charts fill that width.
 The tooltip fits the visible viewport when it opens, its content changes, or the window changes size.
 The tooltip clips content that exceeds the available height and lets clicks reach the rows beneath it.
-The memory column shows `on mac-linux`. The vCPU column shows `—`.
+The guest reads the gate process tree's RSS every five seconds.
+The guest sends a sample on the reply pipe when the pipe can accept it immediately.
+The gate continues if the sampler cannot start.
+The caller stamps the sample with the natedev time and saves it with the placement progress files.
+The service publishes confirmed guest memory only for the current attempt and only while the sample is less than 15 seconds old.
+The feed also checks the sample age on natedev before it writes a new or retained reading.
+The page displays the memory reading from the feed.
+The Builds page shows the guest's measured memory in the same bar as a Mac run.
+The guest tooltip shows Uses, Reading age, and In queue cap.
+The memory column shows `Used unavailable` when the guest has no fresh sample.
+The guest uses the same progress bar as other runs when it has a counter.
+The gate caller saves the CPU count from the guest request with the placement attempt.
+The vCPU column shows the count after the service confirms the attempt.
+The column shows `—` before confirmation or when the count is unavailable.
 The admission service reads the module counter from the current guest's placement request sidecar.
 It publishes the counter before and after the guest confirms the attempt.
 The Builds page uses the AWS counter format for Stage, Done, and the module count in the tooltip.
@@ -355,8 +368,12 @@ That place keeps the run's own need in the natedev room.
 It is not a head hold: rows behind it start in the room that is left (List 705).
 The AWS gate reports no start, so its hold ends only when the run ends or `remote_start_hold_seconds` passes.
 The view leaves that place out of Waiting, so the run shows one time, in Running.
-The Machine cell shows the cloud icon with a 🐧 badge. The memory column shows `on claude-aws`.
-The tooltip shows `Runs on` and `Named targets`.
+The Machine cell shows the cloud icon with a 🐧 badge.
+One run has one box, so the box memory is the memory of the run (List 864).
+The AWS gate writes the newest box `memory_used_bytes` from each pushed log into the run's remote use record.
+The feed puts that value in `used` and its time in `read_at`.
+The memory column shows the used bar in the same form as a Mac or guest row, or `Used unavailable` before the first log push.
+The tooltip shows `Runs on`, `Named targets`, and Uses, Reading age and In queue cap `no`.
 The admission service reads the module counter of a consumed scaler assignment from its placement request sidecar.
 The AWS gate worker writes that counter. Stage and Done show it. Without a counter, they show `—`.
 The console server sends `X-Builds-Page-Version` on GET and HEAD for the published Builds page.
@@ -803,7 +820,10 @@ A missing or unreadable view file gives the queue read error.
 The service saves a `HeldPlace` when a failed run qualifies to keep its place.
 The record keeps the failed step, the run identity, its targets, and the expiry time.
 An older record can omit the failed step.
+The record also keeps a queue id and the session and folder of the failed run's caller.
 The view uses the queue rank, including priority, to place each kept row in the waiting order.
+A kept place is a member of the move line, so a move or a bump moves it as it moves a waiting step (List 835).
+The next run of the same key takes the kept place's place, and a moved kept place hands its move to that run.
 The service supplies the full waiting order for moves, including waiters without a display name.
 The Builds page uses that order to number the preview and the confirmed move.
 The Builds page shows the unit in its role color in the row label.
@@ -813,7 +833,8 @@ The row has no reorder control or memory bar.
 The hover shows the failed run, step, failure time, and deadline.
 The hover includes the time zone in the failure time and deadline.
 The hover shows the match rule for the saved job.
-`build_queue.py` uses the same place numbers and reports a kept place when the user selects it.
+`build_queue.py` uses the same place numbers.
+It finds a kept place by number, session or folder, as it finds a waiting step, and records a bump for its unit.
 
 The snapshot contains the pass readings, its policy, and the remaining waiters.
 The AWS controller reads this snapshot without a live queue request.
@@ -1715,7 +1736,7 @@ The types include `HolderIdentity(key, name)`, `HoldState = NoHolders | ActiveHo
 `ReleaseRequest = NoReleaseEta | ClockReleaseEta | DatedReleaseEta` describes the request.
 `write_hold` and `start_hold` take the resolved identity.
 Holder files supply state to status and Rust release checks.
-`natedev_holds(directory) -> NatedevHolds(in_force)` reads holder files once and never reads the cycle.
+`home_holds(directory) -> HomeHolds(in_force)` reads holder files once and never reads the cycle.
 Every present holder file remains in force, including when the cycle has `released_at` or `release_started_at`.
 There is no releasing state.
 Only removal ends the holder's hold.
@@ -1767,13 +1788,14 @@ A request from an older client has `SessionNotSent` and falls back to the sessio
 The service finds the own hold key once for each session in a pass.
 An unreadable staff record gives no own hold key for that pass, so the step waits.
 A waiter that joined before the hold is held too; the check runs at each pass, not only when the waiter joins.
-A held waiter keeps its place, gets a `NatedevHeld` wait and starts at the release in its order.
+A held waiter keeps its place, gets a `HomeHeld` wait and starts at the release in its order.
 A held waiter claims no between-steps slot and gives back a slot it claimed, so that slot can expire during the hold.
 View and explain replies between passes show the holds of the last pass.
 Only an unreadable hold state gives a legacy CI request `ReadingUnavailable`, which the client refuses after its retry time.
 Other local waiters are not held while the hold state is unreadable; the enforcer stays their guard.
-The CI client that nixos pins (bbc8803f4) does not know `NatedevHeld`.
-`snapshot_codec` writes it as `BehindHead` with a `_natedev_hold` field, and current readers restore it.
+The CI client that nixos pins (bbc8803f4) does not know `HomeHeld`.
+`snapshot_codec` writes it as `BehindHead` with a `_home_hold` field, and current readers restore it.
+Current readers also read records written before List 846: the `_natedev_hold` field and the `NatedevHeld` kind.
 GPU slot waits use the same shape with a `_gpu_slot` field.
 Repository run limits use `max_runs.<machine>.<repository>` in `build_admission.conf`.
 An absent key sets no repository run limit.
@@ -1928,7 +1950,7 @@ Runs shorter than one pass can finish first, so call guards refuse those starts.
 The Bash front reads stdin once.
 It starts no Python when the hold directory has no entry.
 The input must also name `cargo` or `gate.py` before the Bash front starts Python.
- An unreadable hold path also starts the decision reader. Otherwise it passes the same input to `pre-tool-use-build-hold-guard.py` and relays its output and status. The guard refuses raw building `cargo` verbs (including short forms and `+toolchain`) while a non-holder natedev hold applies; removal ends that holder’s hold. All `verify.sh` calls pass, with or without a step record: verify routes eligible steps to the Mac during the hold and waits for other steps. Non-building calls pass. The Python guard checks the command through `tool_call_text.py`, checks for a hold entry, then imports `scripts/build_hold/hold_applies.py` in the same process. The helper uses `target_state(local_target())`, `natedev_holds` and `caller_holds_only_own()`. The sole in-force holder may build. Other sessions see `natedev builds are held by <holder>. Keep working, writes included. Use verify.sh: eligible steps go to the Mac; other steps wait. Raw cargo and gate jobs must wait for the hold to end.` Only in-force holders are named, with `holder_text`. The helper exits 0 with that refusal on stdout, 1 silently when builds may run, or 2 with a read error on stderr. The guard denies hold read errors and any other exception in its decision path with a one-line reason that names the failed read. Only an explicit allow decision permits a build; no wait is registered.
+ An unreadable hold path also starts the decision reader. Otherwise it passes the same input to `pre-tool-use-build-hold-guard.py` and relays its output and status. The guard refuses raw building `cargo` verbs (including short forms and `+toolchain`) while a non-holder natedev hold applies; removal ends that holder’s hold. All `verify.sh` calls pass, with or without a step record: verify routes eligible steps to the Mac during the hold and waits for other steps. Non-building calls pass. The Python guard checks the command through `tool_call_text.py`, checks for a hold entry, then imports `scripts/build_hold/hold_applies.py` in the same process. The helper uses `target_state(local_target())`, `home_holds` and `caller_holds_only_own()`. The sole in-force holder may build. Other sessions see `natedev builds are held by <holder>. Keep working, writes included. Use verify.sh: eligible steps go to the Mac; other steps wait. Raw cargo and gate jobs must wait for the hold to end.` Only in-force holders are named, with `holder_text`. The helper exits 0 with that refusal on stdout, 1 silently when builds may run, or 2 with a read error on stderr. The guard denies hold read errors and any other exception in its decision path with a one-line reason that names the failed read. Only an explicit allow decision permits a build; no wait is registered.
 The cargo verbs include `mend` and `miri`; the guard does not match `verify.sh` step names or options.
 The guard applies the same hold decision to all `gate.py` modes.
 This applies to direct calls and calls through Python or `lib/py`.
@@ -2736,6 +2758,9 @@ The small text is empty when the showrunner is the same name as the unit.
 `queueRowLabels` gives the row start, the small text, and the `Step` and `Verify` cells from one place.
 For running rows, the table shows `Stage`, `Done`, `Dur`, `Verify`, `Step`, `Pid`, `Machine`, `vCPU`, and `Tokens`.
 The waiting table uses `#` and `Waiting`, and omits `Tokens`.
+The headers and values for `Done`, `Dur`, `Pid`, `vCPU`, and `Tokens` align to the right.
+The waiting rows also align the `#` and `Waiting` headers and values to the right.
+The table has no `Unit` or `Slot` column.
 The Disks page reads its own drive and session data.
 On 2026-11-23, Nate asked again for the Unit column to go because the row start shows the unit.
 At 10:00 he asked why the Slot column still showed; natedev has no slots, so each of its rows showed `—`.
@@ -2743,16 +2768,18 @@ On 2026-11-23, Nate said: “where it is running should be what shows in the run
 On 2026-11-23, Nate approved the machine icons proposal of bob (List item 260): the `Machine` column shows icons, not names.
 `MACHINE_ICONS` in `memory_live.html` gives each known machine its icon.
 
-- `natedev` uses the 🐧 emoji by itself.
+- `natedev` uses a drawing of the full Tux figure.
 - `mac` uses the Apple silhouette.
-- `mac-linux` uses the Apple silhouette with a 🐧 badge.
-- `aws` uses the cloud with a 🐧 badge.
+- `mac-linux` uses Tux with a small Apple badge.
+- `aws` uses the cloud with a small Tux badge.
 - `hana-aws` uses the cloud with a 🌸 badge.
 - `hana-gpu` uses the cloud with a ⚡ badge.
 
-A hidden `<svg>` defines the Apple and cloud symbols once.
-Each SVG icon references its symbol with `<use href>`.
-CSS draws each badge from the icon's `data-badge` value.
+A hidden `<svg>` defines the Tux, Apple, and cloud symbols.
+The Tux and the Apple show in their own colors, not the machine color. The Tux has a white outline on every machine. The cloud uses the machine color.
+On 2026-11-24, bob ruled one Tux form for natedev, mac-linux and the AWS badge, because two Tux colors read as two things.
+Each SVG icon and SVG badge references its symbol with `<use href>`.
+CSS uses the icon's `data-badge` value for emoji badges.
 Each icon records its machine in `data-machine` and uses that name in `aria-label`.
 A running row shows one bright icon in a faint box for the machine that runs the step.
 The feed's `machine` field is the one source for that machine.

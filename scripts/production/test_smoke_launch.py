@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from enum import Enum, auto
 import os
 from pathlib import Path
 import shutil
@@ -25,7 +26,13 @@ class SmokeLaunchTests(unittest.TestCase):
     def test_relative_checkout_uses_absolute_paths_for_both_cargo_calls(self) -> None:
         self.assert_checkout_shell(relative=True)
 
-    def assert_checkout_shell(self, *, relative: bool) -> None:
+    def test_scene_starts_hana_on_a_stripped_copy_and_its_toolbox(self) -> None:
+        self.assert_checkout_shell(relative=False, scene=SceneRun.PASSES)
+
+    def test_scene_run_fails_when_hana_creates_a_screen(self) -> None:
+        self.assert_checkout_shell(relative=False, scene=SceneRun.CREATES_SCREEN)
+
+    def assert_checkout_shell(self, *, relative: bool, scene: SceneRun | None = None) -> None:
         with tempfile.TemporaryDirectory(prefix="smoke-launch-") as temporary:
             root = Path(temporary).resolve()
             checkout = root / "checkout with spaces"
@@ -35,7 +42,7 @@ class SmokeLaunchTests(unittest.TestCase):
             home = root / "home"
             for directory in (checkout, caller, programs, shell_programs, home):
                 directory.mkdir()
-            for name in ("bash", "git", "jq", "dirname", "date", "tee", "mktemp", "mkdir", "rm", "sleep"):
+            for name in ("bash", "git", "jq", "dirname", "date", "tee", "mktemp", "mkdir", "rm", "sleep", "grep", "cp"):
                 executable = shutil.which(name)
                 if executable is None:
                     self.fail(f"The fixture needs {name}")
@@ -44,6 +51,7 @@ class SmokeLaunchTests(unittest.TestCase):
             records = root / "commands.tsv"
             target = root / "target folder"
             launch = root / "launch.txt"
+            seen = root / "config.txt"
             shutdown = root / "shutdown"
             os.mkfifo(shutdown)
             environment = {
@@ -59,6 +67,8 @@ class SmokeLaunchTests(unittest.TestCase):
                 "SMOKE_TEST_TARGET": str(target),
                 "SMOKE_TEST_LAUNCH": str(launch),
                 "SMOKE_TEST_SHUTDOWN": str(shutdown),
+                "SMOKE_TEST_CONFIG": str(seen),
+                "SMOKE_TEST_SCREEN": "1" if scene is SceneRun.CREATES_SCREEN else "",
             }
 
             def run(arguments: list[str], folder: Path) -> subprocess.CompletedProcess[str]:
@@ -119,14 +129,44 @@ Path(os.environ["SMOKE_TEST_LAUNCH"]).write_text("\\n".join((
     os.getcwd(), os.environ["NIX_ENV_ENVRC"], os.environ["BRP_EXTRAS_PORT"],
     os.environ["BEVY_ASSET_ROOT"], str(os.getpid()), str(os.getpgrp()),
 )))
+config = Path(os.environ["XDG_CONFIG_HOME"]) / "Hana"
+Path(os.environ["SMOKE_TEST_CONFIG"]).write_text("\\n".join((
+    os.environ["HOME"], os.environ["XDG_CONFIG_HOME"],
+    *(f"{path.name}: {path.read_text()}" for path in sorted(config.iterdir())),
+)))
+if os.environ["SMOKE_TEST_SCREEN"]:
+    print("Created Screen", flush=True)
 with open(os.environ["SMOKE_TEST_SHUTDOWN"]) as source:
     raise SystemExit(0 if source.readline() == "shutdown\\n" else 2)
 ''')
+            options: list[str] = []
+            if scene is not None:
+                saved = root / "saved config" / "Hana"
+                saved.mkdir(parents=True)
+                _ = (saved / "scene.hana.ron").write_text("scene")
+                _ = (saved / "toolbox.hana.ron").write_text("toolbox")
+                strip = home / ".local" / "share" / "hana-tools" / "strip_scene.py"
+                strip.parent.mkdir(parents=True)
+                _ = strip.write_text("""import sys
+from pathlib import Path
+
+Path(sys.argv[2]).write_text("stripped " + Path(sys.argv[1]).read_text())
+""")
+                options = ["--scene", str(saved / "scene.hana.ron")]
 
             log = root / "smoke.log"
             argument = str(Path("..") / checkout.name) if relative else str(checkout)
-            result = run(["bash", str(COMMAND), argument, head, str(log), "18489"], caller)
+            result = run(["bash", str(COMMAND), *options, argument, head, str(log), "18489"], caller)
+            if scene is SceneRun.CREATES_SCREEN:
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("SMOKE FAILED: the log shows 'Created Screen'", log.read_text())
+                return
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr + log.read_text())
+            home_seen, config_seen, *files = seen.read_text().splitlines()
+            self.assertEqual(config_seen, f"{home_seen}/xdg")
+            self.assertTrue(home_seen.startswith(str(root)))
+            self.assertEqual(files, ["scene.hana.ron: stripped scene", "toolbox.hana.ron: toolbox"]
+                             if scene is SceneRun.PASSES else [])
             self.assertIn(f"SMOKE PASSED: {head}", log.read_text())
             calls = [line.split("\t", 2) for line in records.read_text().splitlines()]
             cargo = [call for call in calls if call[0] == "cargo"]
@@ -145,6 +185,11 @@ with open(os.environ["SMOKE_TEST_SHUTDOWN"]) as source:
                 str(checkout), str(checkout / ".envrc"), "18489",
                 str(checkout / "crates" / "hana"), session_pid, session_pid,
             ])
+
+
+class SceneRun(Enum):
+    PASSES = auto()
+    CREATES_SCREEN = auto()
 
 
 def write_executable(path: Path, text: str) -> None:

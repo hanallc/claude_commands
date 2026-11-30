@@ -160,7 +160,8 @@ An empty or blank box sends the notice with no words.
 The box accepts up to 10,000 characters.
 Both verdicts clear the repair instructions from Next step.
 A saved Not fixed verdict puts the item under All and Working while the owner and producer receive the notice.
-The row stays off all chips during Undo. The row returns when Undo ends, including when the server rejects Undo.
+The row stays off all chips during Undo. When Undo ends, including when the server rejects Undo, the row returns as Working before the server reply.
+So the row does not come back to Needs me. If the server does not save the verdict, the row returns as Repaired.
 The action releases a direct link that kept the item visible outside the selected filter.
 The browser stores the signed Not fixed request and its hold ID before sending.
 The card keeps Not fixed available after an unknown result, including after a reload.
@@ -1651,7 +1652,6 @@ The page reads its color tokens and base type from `console_theme.py`, and its m
 It refreshes every 15 seconds through `page_refresh_seconds` while the page is visible.
 It also refreshes when the console shows it again and when the tab becomes visible.
 Review, Images and Accounts use the same refresh helper in `page_frame.py`.
-Images has no interval timer.
 
 The shared status line shows the last server render time.
 The render value's hover text shows the median of at most 10 successful renders.
@@ -1817,6 +1817,7 @@ It also includes each unparked item with an unread delivery release.
 Producer answering includes each unparked item with an open question that waits for the producer.
 This applies in every state except Closed, including Repaired and Scheduled.
 It also applies to unparked question items with an open follow-up.
+A question item in Working whose filed question still waits for a staff answer also shows there.
 The Producer selection limits which items the chip shows and counts.
 Producer answering uses the Show value `producer-answering`.
 Saved links with `waiting-answer` or `morty-answering` select Producer answering.
@@ -2000,6 +2001,8 @@ An older address with `show=closed`, `show=done`, or `state=Closed` opens All.
 A link to a Closed item shows “Item #N is closed.”
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
 The search field matches the item number, owner name, title, state words, or original request text.
+The search skips a file path pasted into the request text (List 754): a path in quotes, a path with `\ ` spaces, or a bare path of two or more parts.
+A single part such as `/new_item` stays searchable.
 Numbers can include `L` or `#`.
 One match function ignores case for every field.
 Parked items also match the word `Parked`.
@@ -2364,7 +2367,7 @@ A Go next-step notice names the item's producer as its recipient.
 The existing sender delivers the notice with its retry and alert rules.
 A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
-Console words use the urgent send route, so they pass a session's review hold.
+Console words use the urgent send route, so a producer gets them at once and not in its next message group.
 A kept message, a queued message, a send with no result header and a busy key leave delivery unconfirmed.
 A question send that stays unconfirmed retries later.
 A Change verdict send that stays unconfirmed after the last try is a failure that alerts.
@@ -2607,9 +2610,10 @@ The Top priority band follows these filters and scrolls with the page.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
 An expanded item shows a Lucide pencil after its title if the item is open.
-Select the pencil to edit the title.
+Select the pencil to edit the title. The box opens with the cursor after the title and no text selected, so a first drag selects part of the title.
 While you edit, the title box reaches left over the cells after **#** that share its line, so it shows more of the title.
 On a phone the cells stack, and the box keeps its cell width.
+A drag that starts in a text field and ends on the row selects text; it does not close the item.
 Press Enter or select **Save** to save it.
 Press Escape or select **Cancel** to discard the edit.
 Save updates the row and shows the shared fading **Undo** notice.
@@ -2727,7 +2731,18 @@ Add `--apply` to file the exchanges and print their List numbers.
 Each source question has one List item.
 Follow-ups use that item and keep their own read state.
 An ordinary List item that receives an exchange keeps its state and links.
-Closed staff questions without a saved answer stay outside the migration.
+A source files when one of its exchanges is open or has an answer.
+The item then also gets the closed original question, so its title and state come from that question.
+A closed staff question with no answer in any exchange stays outside the migration.
+
+Run `./scripts/lib/py -m scripts.review_links.answer_sources move-open` to preview the questions that move.
+Add `--apply` to file them with the live List route and print their List numbers.
+The command files each open staff question and each open sent question that has no List item.
+A sent question with a native receipt files as a new item, as a live send does.
+It also adds the missing exchanges of a question that the List holds only in part.
+It also closes a **Working** question to Nate whose original question is closed and that has no open exchange.
+A second run finds nothing to move and changes no file.
+Review hides each moved question.
 
 #### Question items in the Studio
 
@@ -2770,6 +2785,7 @@ A question to Nate starts in **Waiting for nate** and appears under **Questions*
 **Answer question** opens the answer window in the item.
 After Nate answers, the item shows **Working** until the asker closes it.
 The asker can use `the_list close` while that question is **Working**.
+A filing that brings a closed original question with no open exchange closes a **Working** question to Nate.
 A question Nate sends from **New item** starts in **Working**.
 Send and restart recovery file the question with the stable request key from the locked submission.
 They keep the original keeper and number for a reserved row.
@@ -2796,6 +2812,8 @@ The fallback preserves the route for recovery if the keeper returns before the c
 The pending delivery marker remains if row verification or fallback saving fails.
 A reply to the native question or a Studio follow-up changes the item from **Working** to **Answered**.
 An open follow-up in **Working** keeps the item under **Producer answering** until it gets a reply.
+A sent question that waits for its first reply also stays under **Producer answering**.
+A closed staff question with an open follow-up files in **Working**.
 An unread reply puts a question item with no open follow-up under **Answers**.
 This includes question items in **Closed** or **Waiting for nate**.
 Only **Mark read** clears a reply mark.
@@ -2997,7 +3015,8 @@ The panel stays in place while the cards scroll.
 Each row shows a hover color, and a click on a row goes to the first image of its group.
 On a narrow screen the panel goes above the cards and scrolls with them, and its owner column takes the spare width.
 When no images wait for an answer, the page shows **No images registered.**
-The page refreshes its cards when the console shows it again and when the tab becomes visible.
+The page reads its cards every `page_refresh_seconds` while the tab is visible, as Accounts and List do.
+It also reads them when the console shows it again and when the tab becomes visible.
 A hidden frame makes no request.
 When a refresh brings a newer page script, the shared `reloadForNewScript` loads the page again in place of the swap.
 An older script does not bind the new card forms, so a form would post outside the script.
@@ -3219,6 +3238,21 @@ An unregistered unit writes an empty cell and one named note.
 `change_review.py add --repo <directory>` stores the unit id of that worktree.
 A showrunner directory or an unowned directory stores an empty cell.
 A verdict retains the Producer cell in Reviewed.
+Publication saves the row with an empty `Item` cell.
+Publication uses a direct `ListItem.reviews` key when it identifies one item.
+If `joined_rows` shows that the key moved, publication requires proof that the join moved the List links.
+If no link qualifies, publication creates an item and removes the key from the other items in the same List write.
+A second edit saves the item number. If filing or the edit fails, publication keeps the row and prints a warning.
+A withdrawal keeps the `Item` cell in Reviewed.
+A failed verdict uses a Closed item only while that item holds the review key.
+A list join moves the review key on its holder and records the current key for each report.
+Each report keeps its original evidence key in storage.
+`change_review.py backfill-items` reports the verdict and proposed List item from both tables without writing files.
+Backfill can use an exact alias from `joined_rows`.
+It can also propose one explicit `List <n>` reference from the subject or body of a commit that matches the row title.
+It skips List references in trailers.
+It proposes a new item when it finds conflicting references or no link.
+The `Does not work` verdict uses the normal List report state rules.
 Delivery records store fixed staff ids.
 Each send reads `staff.snapshot()` and sends to `session:<current_session>` from the saved staff row.
 An account move changes the next recipient address without changing the stored staff id.
@@ -3623,6 +3657,7 @@ Only the owner can read the folder and its files. The server answers 202 with `X
 The 202 body gives the hold ID and the remaining Undo time in `seconds`.
 The server allows a one-second grace period for late Undo requests.
 After a visible Undo window, the browser waits for the remaining grace period before it reads the result.
+The page sets the countdown start time to the time it shows the toast. A busy page could otherwise start the countdown at an older frame time, so the countdown ends before its Undo time.
 If the reply gives zero Undo time, the browser reads the result at once and allows for any remaining grace in the deadline.
 The result reads and retry delays share the request timeout from the page or dialog settings.
 Nothing is saved and nothing is sent before the time ends.
@@ -3662,8 +3697,19 @@ The page adds bottom scroll space and scroll padding from the top of the stack t
 A linked Review card reduces its height by the same amount.
 The card body scrolls when it has enough space between the header and footer.
 The full card scrolls when the body cannot fit between them.
-Closing the List item from the New version loaded notice hides its frame while the send finishes.
-The console keeps Undo available for the rest of the hold.
+A link in the New version loaded notice opens its List item inside the notice, under its row.
+The item shows whole, down to its buttons, with no scroll bar of its own.
+While an item is open, the notice has no height limit, and the console page moves down below it.
+The page scrolls to show the item down to its buttons, and it keeps the row of the item in view.
+A click on another row opens that item under its row.
+Escape, Close or the Clear button of the row closes the item. The item also closes when its row goes away.
+The item frame does not move in the page, because a move loads its page again. The flex order puts it under its row.
+A held action on a List item from the New version loaded notice hides the item and its notice row when the Undo toast appears.
+Unpark, Unschedule and the priority buttons do not hide them.
+The notice hides when no row stays visible.
+Undo or a failed save shows the item and its row again.
+A confirmed save closes the item and clears its row, as the row's Clear button does.
+Closing the List item from the notice hides its frame while a save finishes.
 Close and Escape both return focus to the notice link.
 The server releases an accepted hold when its timer expires, even after a reload.
 The page removes the scroll space from frames that close or when no toast is visible.

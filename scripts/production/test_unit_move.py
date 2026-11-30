@@ -1739,35 +1739,42 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                 self.assertEqual(pushes, [])
 
     def test_immediate_staff_rename_recovers_each_git_stage(self) -> None:
-        from scripts.agents import shutdown
-
         cases = ((self.old_name, self.new_name, False), ("alpha", "beta-alpha", False),
                  ("alpha", "beta-alpha", True), ("alpha-beta", "beta", False),
                  ("alpha-beta", "beta", True), ("liner-alpha", "alpha", False))
-        for old_name, new_name, custom_branch in cases:
-            stages = ["staff", "move", "branch", "publication", "cleanup"]
-            if old_name == "alpha" and new_name == "beta-alpha" and not custom_branch:
-                stages.append("new rename")
+        with saved_fixture(self.root) as restore:
+            for old_name, new_name, custom_branch in cases:
+                with ExitStack() as case:
+                    _ = case.callback(restore)
+                    self.assert_immediate_rename_stages(old_name, new_name, custom_branch)
+
+    def assert_immediate_rename_stages(self, old_name: str, new_name: str, custom_branch: bool) -> None:
+        from scripts.agents import shutdown
+
+        owner = self.owner
+        source = self.source
+        destination = self.destination
+        target_branch = "cargo-liner-destination"
+        if old_name != self.old_name:
+            source = self.source.with_name(f"cargo-liner-{old_name}")
+            destination = source.with_name(f"cargo-liner-{new_name}")
+            _ = self.git("worktree", "move", str(self.source), str(source))
+            owner = staff.set_worktree(owner.id, staff.PresentWorktree(remote.local_machine(), source),
+                                      expected=owner.worktree)
+            owner = staff.rename(owner.id, old_name)
+            _ = self.git("branch", "-m", "feature" if custom_branch else f"demo-{old_name}", cwd=source)
+            target_branch = "feature" if custom_branch else f"demo-{new_name}"
+        _ = unit_move.prepare_rename(owner, destination, target_branch, new_name)
+        shutdown.rename_prepare_notice(owner, new_name)
+        renamed = staff.rename(owner.id, new_name)
+        stages = ["staff", "move", "branch", "publication", "cleanup"]
+        if old_name == "alpha" and new_name == "beta-alpha" and not custom_branch:
+            stages.append("new rename")
+        with saved_fixture(self.root) as restore:
             for stage in stages:
                 with (self.subTest(old=old_name, new=new_name, custom=custom_branch, stage=stage),
-                      saved_fixture(self.root) as restore, ExitStack() as recovery):
+                      ExitStack() as recovery):
                     _ = recovery.callback(restore)
-                    owner = self.owner
-                    source = self.source
-                    destination = self.destination
-                    target_branch = "cargo-liner-destination"
-                    if old_name != self.old_name:
-                        source = self.source.with_name(f"cargo-liner-{old_name}")
-                        destination = source.with_name(f"cargo-liner-{new_name}")
-                        _ = self.git("worktree", "move", str(self.source), str(source))
-                        owner = staff.set_worktree(owner.id, staff.PresentWorktree(remote.local_machine(), source),
-                                                  expected=owner.worktree)
-                        owner = staff.rename(owner.id, old_name)
-                        _ = self.git("branch", "-m", "feature" if custom_branch else f"demo-{old_name}", cwd=source)
-                        target_branch = "feature" if custom_branch else f"demo-{new_name}"
-                    _ = unit_move.prepare_rename(owner, destination, target_branch, new_name)
-                    shutdown.rename_prepare_notice(owner, new_name)
-                    renamed = staff.rename(owner.id, new_name)
                     if stage != "staff":
                         _ = self.git("worktree", "lock", "--reason", f"staff:{owner.id}", str(source))
                         _ = self.git("worktree", "move", "--force", "--force", str(source), str(destination))

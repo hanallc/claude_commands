@@ -1606,7 +1606,7 @@ def current_caller_lineage() -> CallerLineage:
     return read_caller_lineage(build_hold.PROC_ROOT, pid, build_hold.process_start_time(pid, build_hold.PROC_ROOT))
 
 
-def hold_waited_on(holds: build_hold.NatedevHolds,
+def hold_waited_on(holds: build_hold.HomeHolds,
                    owner: OwningSession | NoOwningSession,
                    directory: Path, caller_lineage: CallerLineage) -> build_hold.Holder | NoBlockingHold:
     """Choose the oldest hold that applies to the caller and belongs to another session."""
@@ -1625,7 +1625,7 @@ def own_hold_key(owner: OwningSession | NoOwningSession, directory: Path) -> str
     return ""
 
 
-def blocking_hold(holds: build_hold.NatedevHolds, own_key: str,
+def blocking_hold(holds: build_hold.HomeHolds, own_key: str,
                   caller_lineage: CallerLineage) -> build_hold.Holder | NoBlockingHold:
     """Choose the oldest hold that applies to the caller, other than the hold of its own session."""
     for holder in holds.in_force:
@@ -1636,7 +1636,7 @@ def blocking_hold(holds: build_hold.NatedevHolds, own_key: str,
     return NoBlockingHold()
 
 
-def caller_waits_on_hold(holds: build_hold.NatedevHolds, directory: Path) -> bool:
+def caller_waits_on_hold(holds: build_hold.HomeHolds, directory: Path) -> bool:
     """Check whether a hold makes the calling session wait."""
     from scripts.build_hold import build_hold
 
@@ -1709,7 +1709,7 @@ def command_wait_local(call_id: str, *, pid: int = 0, leave_hook: str = "", call
                 print(wait_diagnostic(state.reason, caller), file=sys.stderr, flush=True)
                 return 12
             directory = build_hold.holder_directory()
-            holds = build_hold.natedev_holds(directory)
+            holds = build_hold.home_holds(directory)
             if not holds.in_force:
                 return 0
             session = claim_state.submitting_session(session)
@@ -1809,7 +1809,7 @@ def command_check_local(caller: str = "", *,
             print(wait_diagnostic(state.reason, "" if caller == "verify" else caller), file=output)
             return 12
         directory = build_hold.holder_directory()
-        holds = build_hold.natedev_holds(directory)
+        holds = build_hold.home_holds(directory)
         if not holds.in_force:
             return 0
         owner = claim_state.submitting_session(session)
