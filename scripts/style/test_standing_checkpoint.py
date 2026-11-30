@@ -210,7 +210,7 @@ class StandingCheckpointTests(unittest.TestCase):
     def production(self, branch: str) -> str:
         return "\n".join([
             "# Production", f"- **Merge branch:** {branch}",
-            "- **Log:** docs/sample-style-log.md", "",
+            "",
         ])
 
     def refill(self) -> subprocess.CompletedProcess[str]:
