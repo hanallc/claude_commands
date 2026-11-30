@@ -1793,11 +1793,6 @@ def _recipient_choices(members: staff.StaffSnapshot, *,
             continue
 
 
-def has_recipient_choice(members: staff.StaffSnapshot) -> bool:
-    """Check whether the dialog has a recipient without reading Proposal folders."""
-    return any(_recipient_choices(members))
-
-
 def recipient_options(members: staff.StaffSnapshot, *,
                       owner: staff.StaffRow | PageOwnerUnavailable = _NO_PAGE_OWNER
                       ) -> list[RecipientOption]:
@@ -2133,7 +2128,7 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
             unrouted_alert.notify(
                 root, f"List of {saved.claim.keeper}", {"#": saved.id, "Change": notice.text},
                 f"The assignment notice to {notice.recipient} could not be delivered.", (notice.recipient,),
-                still_unrouted=lambda: True)
+                still_unrouted=lambda: True, instruction=f"Pass the notice on to {notice.recipient}.")
 
 
 def pending_scheduled_notices(root: Path) -> Iterator[new_item_dialog.ScheduledDraftId]:

@@ -118,6 +118,40 @@ class RunCopyTests(unittest.TestCase):
                 self.assertEqual(errors.getvalue(), "Gate cleanup failed. cannot release gate placement\n")
 
 
+    def test_only_the_copy_gate_script_is_placed_on_aws(self) -> None:
+        installed = str(Path(copies.__file__).resolve().parents[1] / "production/gate.py")
+        tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for script, requested, placed in (
+            ("scripts/production/gate.py", ("claude-aws", "mac-linux", "natedev"), ("claude-aws", "mac-linux", "natedev")),
+            ("{tree}/scripts/production/gate.py", ("claude-aws", "natedev"), ("claude-aws", "natedev")),
+            (installed, ("claude-aws", "mac-linux", "natedev"), ("mac-linux", "natedev")),
+            (installed, ("claude-aws",), None),
+        ):
+            command = ["python3", script, "--checkout", "{tree}", "--tests-only"]
+            with self.subTest(script=script, requested=requested), redirect_stderr(io.StringIO()) as errors:
+                run_gate = mock.Mock(return_value=subprocess.CompletedProcess(command, MAC_LINUX_PRELAUNCH_REFUSED_STATUS))
+                admitted = mock.Mock(spec=first_step.FirstStepAdmission, run_gate=run_gate)
+                targets: list[tuple[str, ...]] = []
+
+                @contextmanager
+                def command_copy(*_: object, gate_targets: tuple[str, ...], **_options: object
+                                 ) -> Generator[copies.AdmittedCommandCopy]:
+                    targets.append(gate_targets)
+                    yield copies.AdmittedCommandCopy(tree, admitted)
+
+                with (mock.patch.object(copies, "caller_owner", return_value="fixture"),
+                      mock.patch.object(first_step, "gate_targets", return_value=requested),
+                      mock.patch.object(copies, "_command_copy", side_effect=command_copy)):
+                    result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--", *command])
+                if placed is None:
+                    self.assertEqual(targets, [])
+                    self.assertIn("A gate outside the copy requires natedev or mac-linux", errors.getvalue())
+                    self.assertNotEqual(result, 0)
+                else:
+                    self.assertEqual(targets, [placed])
+                    self.assertEqual(result, MAC_LINUX_PRELAUNCH_REFUSED_STATUS)
+
+
 def hold_clone_leases(root: Path, owner: str, session: str, names: tuple[str, ...], ready: int, release: int) -> int:
     """Take real folder leases, report their paths, and hold them until the release input closes."""
     with ExitStack() as leases:
@@ -157,6 +191,46 @@ class LeaseMaker:
         result = self.child.result(timeout)
         _ = sys.stderr.write(result.stderr)
         return result.returncode
+
+
+class RemoteMirrorLeaseTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "The Linux lock table identifies the holder.")
+    def test_busy_error_names_the_holder_before_the_mirror_record_changes(self) -> None:
+        registry = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("hana"), "host", "mirror/hana", "previous")
+        with mock.patch.object(copies, "remote_registry", return_value=registry):
+            copies.register_remote(mirror)
+            record = copies.remote_record_path(mirror)
+            previous = record.read_bytes()
+        program = dedent("""
+            import os
+            from pathlib import Path
+            import subprocess
+            import sys
+            from unittest import mock
+            from scripts.copies import copies
+
+            registry, program, session = sys.argv[1:]
+            mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("hana"), "host", "mirror/hana", session)
+            with mock.patch.object(copies, "remote_registry", return_value=Path(registry)):
+                if session == "live":
+                    with copies.remote_lease(mirror):
+                        subprocess.run([sys.executable, "-c", program, registry, program, "contender"],
+                                       env={**os.environ, "CLAUDE_CODE_SESSION_ID": "contender"}, check=True)
+                else:
+                    try:
+                        with copies.remote_lease(mirror):
+                            raise AssertionError("The contender acquired the lease.")
+                    except copies.BusyRemoteMirror as error:
+                        print(error)
+            """)
+        environment = {**os.environ, "CLAUDE_CODE_SESSION_ID": "live"}
+        for name in ("UNIT_RUN_DIR", "PLAN_DELEGATE_BOARD_DIR", "UNIT_SESSION_DIR", "PLAN_DELEGATE_SESSION_DIR"):
+            _ = environment.pop(name, None)
+        result = subprocess.run([sys.executable, "-c", program, str(registry), program, "live"], env=environment,
+                                check=True, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(record.read_bytes(), previous)
+        self.assertIn("busy; held by session live", result.stdout)
 
 
 class StandingTests(unittest.TestCase):

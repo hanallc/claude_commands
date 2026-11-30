@@ -5815,21 +5815,70 @@ class _ListQuestionStore:
         file_exchange(self.keeper, changed)
 
 
+def _check_list_producer_available(member: staff.StaffRow) -> bool:
+    try:
+        _ = session_pane.session_place(member.current_session)
+    except (session_pane.NoSuchTarget, OSError, session_pane.HerdrFailure, ValueError):
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class _ListProducerAvailabilityObservation:
+    checked_at: float
+    available: bool
+
+
+class _UncheckedListProducer(Enum):
+    UNCHECKED = "availability has not been checked"
+
+
+class _ListProducerSessionAvailability:
+    def __init__(self, session: staff.StaffId) -> None:
+        self.session: staff.StaffId = session
+        self.lock: threading.Lock = threading.Lock()
+        self.observation: _ListProducerAvailabilityObservation | _UncheckedListProducer = _UncheckedListProducer.UNCHECKED
+
+
+class ListProducerAvailabilityCache:
+    """Reuse a recent check for the same producer and session."""
+
+    def __init__(self) -> None:
+        self._sessions: dict[staff.StaffId, _ListProducerSessionAvailability] = {}
+        self._lock: threading.Lock = threading.Lock()
+
+    def check(self, member: staff.StaffRow, *, max_age: float) -> bool:
+        with self._lock:
+            entry = self._sessions.get(member.id)
+            if entry is None or entry.session != member.current_session:
+                entry = _ListProducerSessionAvailability(member.current_session)
+                self._sessions[member.id] = entry
+        with entry.lock:
+            observed = entry.observation
+            if isinstance(observed, _ListProducerAvailabilityObservation) and monotonic() - observed.checked_at < max_age:
+                return observed.available
+            available = _check_list_producer_available(member)
+            entry.observation = _ListProducerAvailabilityObservation(monotonic(), available)
+            return available
+
+
 class ListQuestionRouting:
     """Use one producer availability check per List read."""
 
-    def __init__(self, members: staff.StaffSnapshot) -> None:
+    def __init__(self, members: staff.StaffSnapshot, *,
+                 check_available: Callable[[staff.StaffRow], bool] = _check_list_producer_available) -> None:
         self.members: staff.StaffSnapshot = members
         self.producers: dict[staff.StaffId, staff.StaffRow] = {
             row.id: row for row in staff.active(members, "producer")
         }
         self.available: dict[staff.StaffId, bool] = {}
+        self._check_available: Callable[[staff.StaffRow], bool] = check_available
 
     def receiver(self, keeper: staff.StaffId, producer: staff.StaffId) -> ListQuestionReceiver:
         return self.name_recipient(self._recipient(keeper, producer))
 
-    def followup_receiver(self, owner: staff.StaffId) -> ListQuestionReceiver:
-        return replace(self.name_recipient(owner), followup=True)
+    def followup_receiver(self, keeper: staff.StaffId, producer: staff.StaffId) -> ListQuestionReceiver:
+        return replace(self.receiver(keeper, producer), followup=True)
 
     def name_recipient(self, recipient: staff.StaffId | question_record.KeeperForUnavailableProducer
                        ) -> ListQuestionReceiver:
@@ -5851,11 +5900,7 @@ class ListQuestionRouting:
         member = self.producers.get(producer)
         if member is None or isinstance(member.exited, staff.Exited):
             return False
-        try:
-            _ = session_pane.session_place(member.current_session)
-        except (session_pane.NoSuchTarget, OSError, session_pane.HerdrFailure, ValueError):
-            return False
-        return True
+        return self._check_available(member)
 
 
 def _require_question_receiver(shown: ListQuestionSignature | ListQuestionRoute, receiver: ListQuestionReceiver) -> None:
@@ -5917,7 +5962,7 @@ def ask_question(keeper: staff.StaffId, identity: str, request: PageRequest,
                 raise question_record.AnswerRefused("The question has no owner for your words.")
             if seen is not ReadCurrentUpdate.CURRENT and unread_update(item) != seen:
                 raise question_record.AnswerRefused("The question changed. Check it again before sending.")
-            current = routing.followup_receiver(item.owner)
+            current = routing.followup_receiver(keeper, item.producer)
         else:
             current = routing.receiver(keeper, item.producer)
         receiver = current if prepared is ListQuestionRoute.CURRENT else replace(prepared, followup=followup)
@@ -6253,9 +6298,10 @@ def _cli_item_id(text: str) -> str:
     return f"L{text}" if text.isascii() and text.isdecimal() else text
 
 
-def _send_assignment_notice(recipient: staff.StaffRow, text: str) -> None:
+def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: bool = False) -> None:
+    """An urgent notice passes the recipient's review hold at once."""
     command = session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
-                                     "--from", "morty", "--text", text)
+                                     "--from", "morty", "--text", text, *(("--urgent",) if urgent else ()))
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     if send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True):
         return

@@ -43,6 +43,7 @@ BACKUP_BRANCH = "refs/heads/main"
 SSH_OPTIONS = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15",
                "-o", "ServerAliveCountMax=4")
 BACKUP_MARKER = ".production-backup"
+PEER_STATUS = "log_backup-status="
 BACKUP_MARKER_TEXT = "production backup checkout\n"
 HOURLY_ACTIVE = ".hourly-active"
 FAILURE_ALERT_TEXT = "The hourly production backup failed. Read ~/.local/state/notifier/production-backup/run.log."
@@ -87,6 +88,18 @@ def command(*arguments: str, env: Mapping[str, str] | None = None) -> str:
     if result.returncode:
         raise OSError(result.stderr.strip() or f"{arguments[0]} exited with code {result.returncode}")
     return result.stdout.strip()
+
+
+def on_peer(peer: str, script: str) -> str:
+    """Run a shell script on the peer and return its output; the status line it prints decides, not ssh.
+
+    ssh to the Mac always exits 0 (Tailscale SSH runs each command under login).
+    """
+    result = limited((*SSH_OPTIONS, peer, f"(\n{script}\n)\nprintf '\\n{PEER_STATUS}%s\\n' \"$?\""))
+    body, _, status = result.stdout.rstrip("\n").rpartition("\n")
+    if result.returncode or status != f"{PEER_STATUS}0":
+        raise OSError(result.stderr.strip() or f"{peer}: the script ended with {status or 'no status line'}")
+    return body.strip()
 
 
 def git(repository: Path, *arguments: str) -> str:
@@ -272,7 +285,8 @@ def mirror_setup(home: str, root: PurePosixPath, identity: staff.StaffId) -> str
         f"for entry in {parents} {private}; do",
         '  if [ -L "$entry" ]; then echo "log_backup: $entry is a symbolic link" >&2; exit 1; fi',
         '  [ -d "$entry" ] || mkdir -- "$entry"', "done",
-        f"for entry in {private}; do", '  chmod 0700 -- "$entry"', "done",
+        # No "--": the Mac's chmod reads each word after the mode as a path. Each entry is absolute.
+        f"for entry in {private}; do", '  chmod 0700 "$entry"', "done",
         f"[ -f {repository}/HEAD ] || git init --quiet --bare --initial-branch=main {repository}",
         *(f"git --git-dir={repository} config {name} {value}" for name, value in (
             ("receive.denyNonFastForwards", "true"), ("receive.denyDeletes", "true"),
@@ -288,10 +302,10 @@ def mac_mirror(identity: staff.StaffId, peer: str) -> BackupMirror:
         measure = f"du -sk -- {remote_path}"
         check = f"test -d {remote_path}/objects"
         collect = f"git --git-dir={remote_path} gc --no-prune"
-        return command(*SSH_OPTIONS, peer, " && ".join([check, collect, measure] if repack else [check, measure]))
+        return on_peer(peer, " && ".join([check, collect, measure] if repack else [check, measure]))
 
     def prepare() -> None:
-        _ = command(*SSH_OPTIONS, peer, mirror_setup('"$HOME"', PurePosixPath(BACKUP_ROOT.as_posix()), identity))
+        _ = on_peer(peer, mirror_setup('"$HOME"', PurePosixPath(BACKUP_ROOT.as_posix()), identity))
 
     return BackupMirror(f"{peer}:{relative}", maintenance, prepare)
 

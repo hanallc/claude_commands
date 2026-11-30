@@ -1543,15 +1543,39 @@ class ChangePageTests(unittest.TestCase):
         with (patch.object(change_page, "send_message", side_effect=self.fail_all_but_alerts(calls)),
               redirect_stderr(StringIO()) as errors):
             self.assertEqual(self.request(self.page_path, self.answer()).status, 303)
-        self.assertEqual(len(calls), 3)
-        self.assertEqual(self.messages, [])
-        self.assertIn("socket unavailable; no separate showrunner for the alert", errors.getvalue())
+        self.assertEqual(len(calls), 4)
+        self.assertEqual([target for target, _, _ in self.messages], ["page-owner"])
+        self.assertIn("socket unavailable", self.messages[0][2])
+        self.assertNotIn("no separate showrunner for the alert", errors.getvalue())
         self.assert_record_cleared()
         path, forms, content = self.browser()
         del path
         self.assertEqual(forms.counts["page-owner"], 2)
         self.assertEqual(footer_counts.changes(self.production), forms.counts["page-owner"])
         self.assert_no_delivery_controls(content)
+
+    def test_works_keeps_the_alert_when_its_only_showrunner_refuses_every_send(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer()), status)
+        self.assertIsInstance(delivery, change_page.MessageDelivery)
+        with (patch.object(change_page, "send_to_staff", side_effect=change_page.FinalSendFailure("offline")) as send,
+              redirect_stderr(StringIO())):
+            _ = change_page.deliver_with_outcome(delivery, status)
+        self.assertEqual(send.call_count, 4)
+        [alert] = status.closeout_fields(self.page, "C1").get("pending_alerts", [])
+        assert "recipient" in alert
+        self.assertEqual(alert["recipient"], self.showrunner_id)
+        self.assertIn("works", alert["message"])
+        key = alert.get("key", "")
+        self.assertTrue(key)
+        self.assert_record_cleared()
+
+        restarted = change_page.DeliveryStatus(self.root)
+        with patch.object(change_page, "send_to_staff", return_value=None) as send:
+            change_page.recover_pending(restarted)
+            change_page.recover_pending(restarted)
+        send.assert_called_once_with(self.showrunner_id, change_page.SENDER, alert["message"], key=key)
+        self.assertEqual(restarted.closeout_fields(self.page, "C1").get("pending_alerts"), [])
 
     def test_submission_message_recovery_reuses_the_claim_and_receipt(self) -> None:
         recipient = fixture_member('producer', name='producer')
@@ -1587,7 +1611,7 @@ class ChangePageTests(unittest.TestCase):
                 change_page.recover_review_messages(restarted)
             change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
             send.assert_called_once_with(recipient.id, change_page.SENDER, sent_message,
-                key=change_page.review_delivery_key(first.page.review_list, first.row, first.attempt))
+                key=change_page.review_delivery_key(first.page.review_list, first.row, first.attempt), urgent=True)
         self.assertNotIn(native.reply_token, status.path(first.page, first.row).read_text(encoding="utf-8"))
         self.assertNotIn(native.reply_token, status.closeout_path(first.page, first.row).read_text(encoding="utf-8"))
         self.assertIsInstance(review_actions.prepare_submission_delivery(native, request.words, restarted),
@@ -1826,7 +1850,11 @@ class ChangePageTests(unittest.TestCase):
         calls: list[str] = []
         with patch.object(change_page, "send_message", side_effect=self.fail_all_but_alerts(calls)), patch.object(time, "sleep") as pause:
             self.assertEqual(self.request(self.page_path, self.answer()).status, 303)
-        self.assertEqual(len(calls), 2)
+        first, second, alert = calls
+        self.assertEqual(first, second)
+        self.assertIn("Change review page-owner/C1: works", first)
+        self.assertIn("delivery needs attention", alert)
+        self.assertEqual(self.messages, [("page-owner", change_page.SENDER, alert)])
         pause.assert_called_once_with(0)
 
     def test_pending_and_legacy_failed_records_have_no_delivery_controls_on_either_page(self) -> None:
@@ -2560,7 +2588,7 @@ class ChangePageTests(unittest.TestCase):
             "recipient": showrunner.id, "message": "Pass the answer on by hand.", "key": "review:fixture-alert"}]
         status.write_closeout(path, fields)
 
-        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> None:
+        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> None:
             self.assertEqual(key, "review:fixture-alert")
             with (self.root / ".review-link-delivery.lock").open("a", encoding="utf-8") as contender:
                 fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -4899,8 +4927,12 @@ class ChangePageTests(unittest.TestCase):
             self.assertEqual(self.request(self.page_path, self.answer()).status, 303)
         (feature_log.state_dir() / "proposals/page-owner/C1.json").unlink()
         self.assert_no_delivery_controls(self.request(self.page_path, {}).body)
-        change_page.recover_pending(change_page.DeliveryStatus(self.root))
-        self.assertEqual([target for target, _, _ in self.messages], [])
+        for _ in range(2):
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        [(target, sender, alert)] = self.messages
+        self.assertEqual((target, sender), ("page-owner", change_page.SENDER))
+        self.assertIn("delivery needs attention", alert)
+        self.assertIn("socket unavailable", alert)
 
     def test_other_projects_close_the_row_without_a_feature_log_proposal(self) -> None:
         _ = self.git("remote", "add", "origin", "https://github.com/hanallc/nixos.git")
@@ -5056,6 +5088,34 @@ class ChangePageTests(unittest.TestCase):
         change_page.recover_pending(change_page.DeliveryStatus(self.root))
         self.assertEqual(self.review_list.read_bytes(), before)
 
+    def test_not_works_keeps_the_unit_alert_if_the_server_stops_before_sending_it(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome="not works", feedback="Keep these words")), status)
+        self.assertIsInstance(delivery, change_page.MessageDelivery)
+
+        def stop_at_alert(recipient: staff.StaffId, _sender: str, message: str, *, key: str = "",
+                          **_options: bool) -> None:
+            if "delivery needs attention" in message:
+                self.assertTrue(key)
+                raise SystemExit("server stopped")
+            if recipient == self.unit.id:
+                raise RuntimeError("unit offline")
+
+        with patch.object(change_page, "send_to_staff", side_effect=stop_at_alert):
+            with self.assertRaisesRegex(SystemExit, "server stopped"):
+                _ = change_page.deliver_with_outcome(delivery, status)
+        self.assert_record_cleared()
+        [alert] = status.closeout_fields(self.page, "C1").get("pending_alerts", [])
+        self.assertIn("Keep these words", alert["message"])
+        key = alert.get("key", "")
+        self.assertTrue(key)
+
+        restarted = change_page.DeliveryStatus(self.root)
+        with patch.object(change_page, "send_to_staff", return_value=None) as send:
+            change_page.recover_pending(restarted)
+            change_page.recover_pending(restarted)
+        send.assert_called_once_with(self.showrunner_id, change_page.SENDER, alert["message"], key=key)
+
     def test_the_showrunner_receives_its_first_attempt_before_the_unit_receives_its_second(self) -> None:
         events: list[str] = []
 
@@ -5094,6 +5154,34 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual([target for target, _, _ in self.messages], ["builder-unit", "page-owner"])
         pause.assert_called_once_with(0)
         self.assert_record_cleared()
+
+    def test_saved_verdict_keeps_the_feature_closeout_until_its_alert_arrives(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        review = "page-owner/C1"
+        with patch.object(change_page, "closeout_before_save", return_value=review):
+            delivery = change_page.submit(self.page, urlencode(self.answer()), status, defer_verdict_cleanup=True)
+        self.assertIsInstance(delivery, change_page.MessageDelivery)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        cleanup = delivery.scratch_cleanup
+        self.assertIsInstance(cleanup, change_review.PendingVerdictCleanup)
+        assert isinstance(cleanup, change_review.PendingVerdictCleanup)
+
+        blocked = feature_log.ProposalCloseoutBlocked("The proposal already has a different verdict.")
+        with patch.object(change_page, "close_feature_log", side_effect=blocked):
+            with patch.object(change_page, "send_to_staff", return_value="pending") as send:
+                _ = change_page.finish_verdict_cleanup(delivery, status)
+            send.assert_called_once()
+            first_send = send.call_args
+            status.record(delivery)
+            self.assertEqual(change_review.PendingVerdictCleanup.load(cleanup.intent).feature_review, review)
+
+            restarted = change_page.DeliveryStatus(self.root)
+            with patch.object(change_page, "send_to_staff", return_value=None) as send:
+                change_page.recover_pending(restarted)
+                change_page.recover_pending(restarted)
+            self.assertEqual(send.call_args_list, [first_send])
+        self.assertFalse(cleanup.intent.exists())
+        self.assertIn("feature log failed", cast(str, first_send.args[2]))
 
     def test_a_failed_feature_log_save_keeps_the_form_and_hides_error_details(self) -> None:
         _ = self.git("remote", "add", "origin", "https://github.com/hanallc/claude_commands.git")

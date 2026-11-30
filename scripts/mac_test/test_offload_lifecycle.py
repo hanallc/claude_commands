@@ -580,7 +580,8 @@ class OffloadCommandTests(OffloadCommandFixture):
             with self.subTest(outcome=outcome):
                 self.reset_leftover_case()
                 self.set_leftover_answer(outcome)
-                process = self.start_command("--workspace")
+                # Each case is a separate coordinator, so its placement owner ends with it (List 519).
+                process = self.start_command("--workspace", direct_placement=True)
                 try:
                     _ = self.read_until_output(process, "fixture acknowledgement\n")
                     process.send_signal(signal.SIGTERM)
@@ -602,7 +603,8 @@ class OffloadCommandTests(OffloadCommandFixture):
                 self.fixture["hold_probe"] = stage == "probe"
                 self.fixture["hold_copy"] = stage == "copy"
                 self.sync_fixture()
-                process = self.start_command()
+                # Each case is a separate coordinator, so its placement owner ends with it (List 519).
+                process = self.start_command(direct_placement=True)
                 try:
                     self.wait_for_path(self.stub_directory / f"{stage}-started")
                     process.send_signal(signal.SIGTERM)

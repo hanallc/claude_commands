@@ -6487,6 +6487,32 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertEqual(gate.passed_rows(fault.policy.walk, fault.rows[2].owner, inputs.pending_remote_starts),
                          gate.PassedRows(0, 0, 0, 0, 0, 2))
 
+    def test_rows_behind_a_pending_remote_start_use_the_room_left_after_its_need(self) -> None:
+        # The head starts on another machine. It keeps its place and its need on natedev (List 705).
+        _ = self.waiting(300, 20 * GIB, 20)
+        _ = self.waiting(400, 2 * GIB, 10)
+        snapshot = replace(self.snapshot_inputs(), host=admission_records.HostMemory(60 * GIB, 60 * GIB))
+        head_row = snapshot.ordered[0][1]
+        inputs = replace(snapshot, pending_remote_starts=frozenset({admission_records.waiter_owner(head_row)}))
+        policy = admission_policy_fixture()
+        result = gate.admission_pass(inputs, inputs.now, policy)
+        self.assertEqual([row.decision.state for row in result.rows], ["hold", "admit"])
+        self.assertEqual(cast(admission_records.HeadAdmissionStatus, result.rows[0].reason).cause,
+                         admission_records.BehindHead("remote startup", head_row["since"], ""))
+        self.assertEqual(self.passed_by_started_owner(inputs, result),
+                         {result.rows[1].owner: gate.PassedRows(0, 0, 1, 0, 0, 0)})
+
+        # A row that fits only without the head's need waits for room, not for the head's order.
+        path, waiter = inputs.ordered[1]
+        large = replace(inputs, ordered=[inputs.ordered[0], (path, {**waiter, "need": 50 * GIB})])
+        alone = replace(large, ordered=large.ordered[1:], pending_remote_starts=frozenset())
+        self.assertEqual([row.decision.state for row in gate.admission_pass(alone, inputs.now, policy).rows], ["admit"])
+        held = gate.admission_pass(large, inputs.now, policy)
+        self.assertEqual([row.decision.state for row in held.rows], ["hold", "hold"])
+        behind = held.policy.walk[1].decision
+        self.assertIsInstance(behind.order_hold, admission_records.NoOrderHold)
+        self.assertIsInstance(behind.room.basis, admission_records.DoesNotFit)
+
     def test_verify_waiting_only_for_its_run_limit_does_not_hold_another_repository(self) -> None:
         _ = self.waiting(300, 2 * GIB, 20, repository_name="hana", step="nextest")
         _ = self.waiting(400, 2 * GIB, 10, repository_name="claude_commands", step="nextest")
