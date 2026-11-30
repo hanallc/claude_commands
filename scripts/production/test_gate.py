@@ -43,7 +43,6 @@ from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_steps import (
     GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS,
 )
-from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.process_start import Gone, Started, Zombie, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -562,7 +561,6 @@ class MergeGateCheckpointTests(MergeGateFixture):
 
     @override
     def setUp(self) -> None:
-        _ = self.enterContext(fsync_skipped())
         super().setUp()
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", self.environment))
         _ = fixture_member("showrunner", name="unrelated")
@@ -854,7 +852,7 @@ exit 0
 
     def test_rollback_completes_when_the_prepare_hook_writes_large_diagnostics(self) -> None:
         marker = self.install_rollback_prepare_hook('sys.stderr.write("x" * (256 * 1024) + "\\n")')
-        result = self.run_gate(forked=True, preamble='''\
+        result = self.run_gate(own_process=True, preamble='''\
 def fail_suites(*args, **kwargs):
     raise gate.GateRefused("fixture suite failure")
 
@@ -1526,11 +1524,6 @@ gate.run_gate_suites = fail_suites
 
 @final
 class GateRecoveryTests(MergeGateFixture):
-    @override
-    def setUp(self) -> None:
-        _ = self.enterContext(fsync_skipped())
-        super().setUp()
-
     def test_recovery_skips_record_removed_during_owner_check(self) -> None:
         directory = self.root / "recovery"
         directory.mkdir()

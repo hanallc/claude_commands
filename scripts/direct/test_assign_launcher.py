@@ -83,8 +83,7 @@ class FailedLaunchRunTests(HookAssignmentFixture):
         command = self.session_dir.parent / "worker-python"
         calls = self.session_dir.parent / "failed-worker-commands.jsonl"
         existing = next(iter(self.assignment_records().values())) if after_pass_start else {}
-        startup = "" if after_pass_start else " -S"
-        _ = command.write_text(f"#!{sys.executable}{startup}\n" + "\n".join((
+        _ = command.write_text(f"#!{sys.executable}\n" + "\n".join((
             "import json, os, sys",
             "from pathlib import Path",
             "arguments = sys.argv[1:]",

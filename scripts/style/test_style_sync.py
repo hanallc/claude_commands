@@ -41,9 +41,7 @@ from scripts.production.cli_fixture import invoke_cli
 from scripts.production.production_doc import Refusal
 from scripts.style.style_plan_test_support import run_style_command
 from scripts.production.staff_test_support import fixture_unit_location, recorded_showrunner
-from scripts.style.ledger_test_support import (
-    seeded_ledger_init, style_staff_fixture, style_unit_id, ticket_owner_id, write_style_units,
-)
+from scripts.style.ledger_test_support import style_staff_fixture, style_unit_id, ticket_owner_id, write_style_units
 from scripts.style.style_config import StyleUnitAssignment
 from scripts.message import send_budget, session_send
 from scripts.message.test_send_budget import write_configs
@@ -171,8 +169,6 @@ class StyleSyncTests(unittest.TestCase):
     lint_temp: Path = Path()
     resolve_owner = staticmethod(style_sync.gate_owner)
     initial_repository: ClassVar[Path]
-    initial_tip: ClassVar[str]
-    ledger_seed: ClassVar[Path]
 
     @classmethod
     @override
@@ -191,18 +187,9 @@ class StyleSyncTests(unittest.TestCase):
             ["config", "user.email", "sync@example.invalid"],
             ["add", "--all"],
             ["commit", "-qm", "Initial"],
-            ["update-ref", "refs/remotes/origin/main", "HEAD"],
         ):
             _ = subprocess.run(["git", "-C", str(cls.initial_repository), *arguments],
                                capture_output=True, text=True, check=True)
-        for sample in (cls.initial_repository / ".git/hooks").glob("*.sample"):
-            sample.unlink()
-        cls.initial_tip = subprocess.run(
-            ["git", "-C", str(cls.initial_repository), "rev-parse", "HEAD"],
-            capture_output=True, text=True, check=True,
-        ).stdout.strip()
-        cls.ledger_seed = cls.initial_repository.parent / "ledger.sqlite"
-        style_ledger.Ledger(cls.initial_repository, cls.ledger_seed).close()
 
     @override
     def setUp(self) -> None:
@@ -210,9 +197,15 @@ class StyleSyncTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="style-sync-test-")))
         self.repo = self.root / "sample"
         self.style = self.root / "sample-style"
-        _ = shutil.copytree(self.initial_repository, self.repo)
+        self.repo.mkdir()
+        for relative, content in INITIAL_FILES.items():
+            path = self.repo / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _ = path.write_text(content)
+        _ = shutil.copytree(self.initial_repository / ".git", self.repo / ".git")
         _ = self.git("remote", "add", "origin", str(self.root / "unused-origin/sample"))
-        self.tip = self.initial_tip
+        self.tip = self.git("rev-parse", "HEAD")
+        _ = self.git("update-ref", "refs/remotes/origin/main", self.tip)
         self.doc = self.style / "docs/sample-style-production.md"
         rule_root = self.root / "nate_style"
         (rule_root / "rust").mkdir(parents=True)
@@ -238,7 +231,6 @@ class StyleSyncTests(unittest.TestCase):
             "PYTHONPATH": startup_pythonpath(os.environ.get("PYTHONPATH", "")),
         })))
         _ = os.environ.pop("CLAUDE_PYTHON", None)
-        _ = self.enterContext(mock.patch.object(style_ledger.Ledger, "__init__", seeded_ledger_init(self.ledger_seed)))
         _ = self.enterContext(style_staff_fixture(self.root, self.repo))
         owner = next(row for row in staff.snapshot().find(kind="showrunner") if row.name == "sample-style")
         assert isinstance(owner.doc, staff.LiveDoc)

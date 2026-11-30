@@ -92,7 +92,6 @@ with open(os.environ["TEST_SENT"], "a") as handle:
 
 
 from scripts.production.staff_test_support import fixture_member, StaffTestCase
-from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import config_environment
@@ -116,7 +115,6 @@ class LifecycleFixture(unittest.TestCase):
     fixture_root: ClassVar[Path]
     fixture_snapshot: ClassVar[Path]
     running_snapshot: ClassVar[Path]
-    merged_snapshot: ClassVar[Path]
     fixture_env: ClassVar[dict[str, str]]
 
     @classmethod
@@ -128,7 +126,6 @@ class LifecycleFixture(unittest.TestCase):
         cls.fixture_root.mkdir()
         cls.fixture_snapshot = cls.fixture_root.with_name("snapshot")
         cls.running_snapshot = cls.fixture_root.with_name("running")
-        cls.merged_snapshot = cls.fixture_root.with_name("merged")
         builder = cls()
         builder.root = cls.fixture_root
         builder.build_fixture()
@@ -136,16 +133,11 @@ class LifecycleFixture(unittest.TestCase):
         _ = shutil.copytree(cls.fixture_root, cls.fixture_snapshot)
         builder.build_running_repository()
         _ = shutil.copytree(cls.fixture_root, cls.running_snapshot)
-        # Preserve the local merges and let each test decide when to push them.
-        _ = builder.side_commit(builder.alpha, "alpha-branch", "alpha", "1")
-        _ = builder.side_commit(builder.beta, "beta-branch", "beta", "1")
-        _ = shutil.copytree(cls.fixture_root, cls.merged_snapshot)
         shutil.rmtree(cls.fixture_root)
 
     @override
     def setUp(self) -> None:
         labeled_sessions = unit_lookup.labeled_sessions
-        _ = self.enterContext(fsync_skipped())
         self.staff = StaffTestCase()
         self.addCleanup(self.staff.doCleanups)
         self.staff.setUp()
@@ -281,14 +273,11 @@ class LifecycleFixture(unittest.TestCase):
                     unit_config.PlanFile(Path(f"docs/plans/{name}.md")), unit_config.NoAppPort(), ()))
 
     def running(self) -> None:
-        self.restore_running_fixture(self.running_snapshot)
-
-    def restore_running_fixture(self, snapshot: Path) -> None:
         # Keep the per-test state and the fixed paths in Git worktree links.
         for directory in (self.origin, self.checkout, self.alpha, self.beta):
             if directory.exists():
                 shutil.rmtree(directory)
-            _ = shutil.copytree(snapshot / directory.name, directory)
+            _ = shutil.copytree(self.running_snapshot / directory.name, directory)
         runner = fixture_member("showrunner", name="example",
                               doc=staff.LiveDoc(remote.local_machine(), self.doc))
         for name, worktree in (("alpha", self.alpha), ("beta", self.beta)):
@@ -394,7 +383,9 @@ class LifecycleFixture(unittest.TestCase):
         return [cast(list[str], json.loads(line)) for line in path.read_text(encoding="utf-8").splitlines()]
 
     def merged_units(self) -> None:
-        self.restore_running_fixture(self.merged_snapshot)
+        self.running()
+        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
+        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
         _ = self.git("push", "origin", "production")
 
     def calls(self) -> str:

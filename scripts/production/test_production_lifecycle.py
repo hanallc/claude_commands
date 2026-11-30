@@ -1442,11 +1442,10 @@ esac
                     shutil.rmtree(self.root)
                     _ = shutil.copytree(snapshot, self.root)
                     _ = self.staff.staff_file.write_bytes(staff_bytes)
+                    self.running()
                     if landed != "equal-patch":
-                        self.restore_running_fixture(self.merged_snapshot)
-                        alpha = self.git("rev-parse", "alpha-branch")
+                        alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
                     else:
-                        self.running()
                         self.write(self.alpha / "alpha-1.txt", "alpha work\n")
                         _ = self.git("add", "alpha-1.txt", cwd=self.alpha)
                         _ = self.git("commit", "-m", "alpha work", cwd=self.alpha)
@@ -1454,7 +1453,7 @@ esac
                         _ = self.git("push", "origin", "alpha-branch", cwd=self.alpha)
                         _ = self.git("cherry-pick", "--no-commit", alpha)
                         _ = self.git("commit", "-m", "Copy alpha patch")
-                        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+                    _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
                     if landed == "protected local branch":
                         _ = self.git("push", "origin", "production")
                         document = self.checkout / "peer-production.md"

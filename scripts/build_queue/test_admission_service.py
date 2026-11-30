@@ -52,7 +52,6 @@ from scripts.build_hold import override_guard
 from scripts.build_hold.owning_session import OwningSession
 
 from scripts.lib import atomic_file, conf
-from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib import process_start as process_identity
 from scripts.lib import inotify, test_hang_guard
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
@@ -78,12 +77,10 @@ TRACE_POLICY = memory_trace.MemoryTracePolicy(2, 100, 8192, 7, 16, 1024,
                                             final_replay_bytes=131072,
                                             max_pending_commands=8, general_trace_share_percent=50,
                                             scope_loss_grace_seconds=5, seal_retry_count=4, shutdown_timeout_seconds=3)
-REAL_FSYNC = os.fsync
 
 
 def setUpModule() -> None:
     forbid_real_sender()
-    _ = unittest.enterModuleContext(fsync_skipped())
 
 
 class PlacementStatusTests(unittest.TestCase):
@@ -8207,7 +8204,7 @@ class ServiceTests(unittest.TestCase):
             self.assertTrue(fixture.server.stopped)
 
     def test_start_provisions_the_mac_linux_state_root_before_ready(self) -> None:
-        with mock.patch.object(os, "fsync", REAL_FSYNC), AdmissionFixture() as fixture:
+        with AdmissionFixture() as fixture:
             fixture.server.close()
             root = fixture.root / "target-state" / "guest-state"
             server = fixture.new_server(start=False)

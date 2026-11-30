@@ -35,7 +35,6 @@ from scripts.direct import assign, progress_history
 from scripts.herdr import herdr, pass_notices, side_pane, turn_end, worker_panes
 from scripts.herdr.test_worker_panes import live_detached_run, prepare_recorder_history
 from scripts.lib import atomic_file, copy_record, process_start, scratch, unit_runs
-from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.message import send
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
@@ -195,17 +194,6 @@ class TurnEndTests(unittest.TestCase):
         self.case = test_worker.WorkerCommandTests("runTest")
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
-
-    @contextmanager
-    def independent_case(self) -> Generator[None]:
-        """Keep records from earlier subtests out of retry scans."""
-        previous = self.case
-        with ExitStack() as cleanup:
-            self.case = set_up_fixture(cleanup.callback, test_worker.WorkerCommandTests("runTest"))
-            try:
-                yield
-            finally:
-                self.case = previous
 
     def parked_worker_with_run(self) -> tuple[staff.StaffRow, Path, detached_runs.RunRecord]:
         self.case.agent.finish_after = 1
@@ -1893,13 +1881,13 @@ class TurnEndTests(unittest.TestCase):
 
         for family in ("claude", "codex"):
             for case in ("question", "empty-turn", "old-marker", "stale-transcript", "outage", "end-worker"):
-                with self.subTest(family=family, case=case), self.independent_case():
+                with self.subTest(family=family, case=case):
                     self.check_native_stop_notifies_while_pending(family, case)
             for case in ("reversed-handlers", "delayed-callback", "older-snapshot", "empty-then-question",
                          "question-then-question", "verified-done", "failed-send"):
-                with self.subTest(family=family, case=case), self.independent_case():
+                with self.subTest(family=family, case=case):
                     self.check_transcript_notice_order(family, case)
-            with self.subTest(family=family, case="changed-path"), self.independent_case():
+            with self.subTest(family=family, case="changed-path"):
                 self.check_notice_stream_change(family, "changed-path")
 
         decision = turn_end._prepare_notice("worker", self.case.fixture.parent, self.case.run_dir,  # pyright: ignore[reportPrivateUsage]
@@ -2668,28 +2656,22 @@ class TurnEndTests(unittest.TestCase):
         self.assertNotIn(pane, self.case.fixture.world.locations)
         self.assertEqual(sum(": done; reply " in message for message in self.case.agent.notices), 1)
 
-        previous_reply = self.case.reply.read_bytes()
         for family in ("claude", "codex"):
             for case in ("no further result", "later result", "torn without saved evidence"):
-                with self.subTest(family=family, case=case), self.independent_case():
+                with self.subTest(family=family, case=case):
                     self.check_native_done_after_notice(family, case)
             for order in ("older_transcript_after_native_outage", "later_transcript_after_saved_done"):
-                with self.subTest(family=family, order=order), self.independent_case():
-                    atomic_file.write_bytes_atomic(self.case.reply, previous_reply)
+                with self.subTest(family=family, order=order):
                     self.check_done_recovery_after_transcript_outage(family, order)
             for order, stop_text in (("markerless-stop", ""), ("old-stop", "DONE older-stage")):
-                with (self.subTest(family=family, case="markerless_or_old_stop_recovers_without_runs", order=order),
-                      self.independent_case()):
-                    atomic_file.write_bytes_atomic(self.case.reply, previous_reply)
+                with self.subTest(family=family, case="markerless_or_old_stop_recovers_without_runs", order=order):
                     self.check_done_recovery_after_transcript_outage(family, order, stop_text=stop_text)
             for source in ("native", "reap"):
-                with (self.subTest(family=family, case="pending_verification_allows_finished_result", source=source),
-                      self.independent_case()):
-                    atomic_file.write_bytes_atomic(self.case.reply, previous_reply)
+                with self.subTest(family=family, case="pending_verification_allows_finished_result", source=source):
                     self.check_pending_verification_allows_finished_result(family, source)
             for order in ("repeated_done_after_native_outage", "same_reply_after_native_outage_and_new_result",
                           "same_reply_after_delayed_stop_failed_retry_and_live_run"):
-                with self.subTest(family=family, order=order), self.independent_case():
+                with self.subTest(family=family, order=order):
                     self.check_repeated_done_after_native_outage(family, order)
 
     def check_native_done_after_notice(self, family: str, case: str) -> None:

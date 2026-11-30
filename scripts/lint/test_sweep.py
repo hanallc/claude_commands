@@ -44,7 +44,6 @@ from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.lib import atomic_file, build_folders, conf, copy_record, removal_guard
 from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
-from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.process_start import Gone, ProcessStart, Started, proc_table_start
 from scripts.lib.sizes import MIB, gib
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -278,10 +277,8 @@ class SweepCase(unittest.TestCase):
         self.build_home.mkdir()
         self.output_root = state / "output"
         self.output_root.mkdir()
-        with fsync_skipped():
-            environment = copies_environment(state)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            **environment, "HOME": str(self.build_home),
+            **copies_environment(state), "HOME": str(self.build_home),
             tmp_sweep.STATE_ENV: str(state / "sweep"),
             "BUILDLOG_DIR": str(state / "buildlog"),
             "BUILD_HOLD_DIR": str(state / "hold"),
@@ -1793,17 +1790,6 @@ FLOOR_TEST_SETTINGS = (
 
 
 class FloorTests(SweepCase):
-    empty_step_index: ClassVar[bytes]
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        super().setUpClass()
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "steps.sqlite"
-            create_step_index(path)
-            cls.empty_step_index = path.read_bytes()
-
     @override
     def setUp(self) -> None:
         super().setUp()
@@ -3962,19 +3948,14 @@ class FloorTests(SweepCase):
         """Make a sweep fixture folder. A scope removes it and its patches when the scope ends."""
         enter = self.enterContext if scope is None else scope.enter_context
         base = self.output_fixture(scope)
-        with fsync_skipped():
-            environment = copies_environment(base)
-        del environment["HOME"]
         enter(mock.patch.dict(os.environ, {
-            **environment,
+            **{key: value for key, value in copies_environment(base).items() if key != "HOME"},
             tmp_sweep.STATE_ENV: str(base),
             "BUILDLOG_DIR": str(base / "buildlog"),
             "BUILD_HOLD_DIR": str(base / "build-hold"),
         }))
         self.declare_output_root(base)
-        step_index = build_index.index_path()
-        step_index.parent.mkdir(parents=True, exist_ok=True)
-        _ = step_index.write_bytes(self.empty_step_index)
+        create_step_index(build_index.index_path())
         _ = enter(mock.patch.object(sweep, "output_device", return_value=base.stat().st_dev))
         _ = enter(mock.patch.object(sessions, "live_sessions", return_value=[]))
         _ = enter(mock.patch.object(sweep, "process_uses", return_value={}))

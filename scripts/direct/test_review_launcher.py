@@ -144,6 +144,11 @@ exec bash "''' + str(agent_exec) + '''" "$@"
                "patch_sha256": hashlib.sha256(b"sample fix").hexdigest(),
                "time": "2026-10-31T12:00:00+00:00", "review": "pending"}
         _ = (directory / "records.jsonl").write_text(json.dumps(row) + "\n")
+        # Keep the real command and its imports; only its fixture entry path changes.
+        command = self.root / "scripts/production/fast_track.py"
+        real_command = Path(__file__).resolve().parents[1] / "production/fast_track.py"
+        _ = command.write_text("import os, sys\nos.execv(sys.executable, [sys.executable, "
+                               + repr(str(real_command)) + ", *sys.argv[1:]])\n")
         agent = self.root / "scripts/agents/agent_exec.sh"
         with agent.open("a") as output:
             # Concurrent reviews write this file; cp can fail with "File exists" when two create it at once.
@@ -187,12 +192,10 @@ exec bash "''' + str(agent_exec) + '''" "$@"
         self.assertIsNone(shutil.which("perl", path=environment["PATH"]))
         calls = session / "snapshot-calls"
         script = self.root / "scripts/production/fast_track.py"
-        entry = 'if __name__ == "__main__":\n'
-        trace = f'''    if "--pending" in sys.argv:
-        with Path({str(calls)!r}).open("a") as output:
-            output.write("pending\\n")
-'''
-        _ = script.write_text(script.read_text().replace(entry, entry + trace, 1))
+        _ = script.write_text("from pathlib import Path\nimport sys\n"
+                              + "if '--pending' in sys.argv:\n"
+                              + "    with Path(" + repr(str(calls)) + ").open('a') as output:\n"
+                              + "        output.write('pending\\n')\n" + script.read_text())
         lenses = ("contract", "adversary")
         with ThreadPoolExecutor(max_workers=len(lenses)) as executor:
             reviews = [executor.submit(subprocess.run, self.review_command(session, lens, ""),

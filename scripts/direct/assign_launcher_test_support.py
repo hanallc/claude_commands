@@ -3,16 +3,14 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
 import unittest
 from contextlib import contextmanager
 from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, ClassVar, TextIO, cast, override
+from typing import Callable, TextIO, cast, override
 from unittest.mock import patch
 
 from scripts.lib.fixture_test_support import set_up_fixture
@@ -243,30 +241,7 @@ def read_object(path: Path) -> dict[str, object]:
     return cast(dict[str, object], json.loads(path.read_text()))
 
 
-def initialize_project(project: Path, environment: dict[str, str]) -> None:
-    project.mkdir(parents=True)
-    _ = subprocess.run(["git", "init", "-q", str(project)], env=environment, check=True,
-                       capture_output=True, timeout=TEST_HANG_GUARD_SECS)
-    _ = (project / "plan.md").write_text("# Assignment fixture\n\n## Delegation Context\n\n- **Project:** Test\n")
-    _ = commit_repository(project, "Initial fixture", allow_empty=True, env=environment)
-
-
 class AssignLauncherFixture(unittest.TestCase):
-    project_seed: ClassVar[Path]
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        super().setUpClass()
-        directory = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
-        templates = directory / "git-templates"
-        templates.mkdir()
-        cls.project_seed = directory / "project"
-        initialize_project(cls.project_seed, {
-            **fixture_git_environment(directory), "GIT_TEMPLATE_DIR": str(templates),
-        })
-        cls.addClassCleanup(delattr, cls, "project_seed")
-
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
         self.native: test_worker.WorkerCommandTests = test_worker.WorkerCommandTests("runTest")
@@ -291,11 +266,11 @@ class AssignLauncherFixture(unittest.TestCase):
         _ = cast(object, self.enterContext(patch.dict(os.environ, model)))
         self.session_dir = self.native.run_dir
         self.project = self.home / "rust" / "project"
-        if hasattr(type(self), "project_seed"):
-            # Give each test private Git metadata and a private working tree.
-            _ = shutil.copytree(self.project_seed, self.project)
-        else:
-            initialize_project(self.project, os.environ.copy())
+        self.project.mkdir(parents=True)
+        _ = subprocess.run(["git", "init", "-q", str(self.project)], check=True, capture_output=True,
+                           timeout=TEST_HANG_GUARD_SECS)
+        _ = (self.project / "plan.md").write_text("# Assignment fixture\n\n## Delegation Context\n\n- **Project:** Test\n")
+        self.commit_project()
         self.project = make_fixture_worktree(self.project, "fixture", "project")
         # Git ignores .unit.toml, so the unit configuration goes in the linked checkout the unit uses.
         _ = unit_config.write(self.project, unit_config.UnitConfig(unit_config.PlanFile(Path("plan.md")),

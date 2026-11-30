@@ -57,32 +57,6 @@ RETIRED_HOOKS = (
     "stop-assistant-prose-banned-words.py",
 )
 
-LEGACY_HOOK_DRIVER = """
-import io, json, os, runpy, sys
-from pathlib import Path
-from scripts.lib.fork_test_support import forked_main
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-
-payload = sys.stdin.read()
-environment = dict(os.environ)
-cwd = Path.cwd()
-
-def run_script(path):
-    def main():
-        sys.stdin = io.StringIO(payload)
-        sys.path.insert(0, str(path.parent))
-        runpy.run_path(str(path), run_name='__main__')
-        return 0
-
-    return forked_main(main, [str(path)], environment, cwd, timeout=TEST_HANG_GUARD_SECS)
-
-results = []
-for filename in sys.argv[1:]:
-    result = run_script(Path(filename))
-    results.append((result.returncode, result.stdout, result.stderr))
-print(json.dumps(results))
-"""
-
 
 def object_fields(value: object) -> dict[str, object]:
     assert isinstance(value, dict), value
@@ -205,21 +179,14 @@ class RealHookEquivalenceTests(IsolatedHookTests):
         self.assertEqual((result.returncode, result.stdout), (2, ""))
         self.assertEqual(result.stderr, "Compaction runs by itself mid-work; do the work now.\n")
 
-    def legacy_hook_outcomes(self, event: str, payload: dict[str, object]) -> list[HookOutcome]:
-        paths = [HOOKS / filename for filename, matcher, _timeout in LEGACY[event]
-                 if not matcher or payload.get("tool_name") in matcher.split("|")]
-        if len(paths) == 1:
-            result = self.run_python([str(paths[0])], payload)
-            return [HookOutcome(paths[0].name, result.returncode, result.stdout, result.stderr)]
-        batch = self.run_python(["-c", LEGACY_HOOK_DRIVER, *(str(path) for path in paths)], payload)
-        self.assertEqual(batch.returncode, 0, batch.stderr)
-        outcomes = cast(list[tuple[int, str, str]], json.loads(batch.stdout))
-        return [HookOutcome(path.name, *outcome) for path, outcome in zip(paths, outcomes, strict=True)]
-
     def compare(self, event: str, payload: dict[str, object]) -> EventOutcome:
-        results = self.legacy_hook_outcomes(event, payload)
-        for result in results:
-            self.assertEqual(result.code, 0, f"{result.filename}: {result.stderr}")
+        results: list[HookOutcome] = []
+        for filename, matcher, _timeout in LEGACY[event]:
+            if matcher and payload.get("tool_name") not in matcher.split("|"):
+                continue
+            result = self.run_python([str(HOOKS / filename)], payload)
+            self.assertEqual(result.returncode, 0, f"{filename}: {result.stderr}")
+            results.append(HookOutcome(filename, result.returncode, result.stdout, result.stderr))
         expected = old_hook_combination(results)
         actual = self.run_python([str(DISPATCH), event], payload)
         self.assertEqual(self.event_outcome(actual), expected)
