@@ -30,6 +30,18 @@ from scripts.review_links import console_theme, page_frame, review_link
 PAGE_NAME = 'aws_prices.html'
 # The user's order for the region filter, 2026-11-15: the groups in this order, then each group A to Z.
 REGION_GROUPS = ('us', 'eu', 'ap', 'ca', 'sa')
+# The names the AWS console gives each region.
+AWS_REGION_NAMES = {
+    'us-east-1': 'US East (N. Virginia)', 'us-east-2': 'US East (Ohio)',
+    'us-west-1': 'US West (N. California)', 'us-west-2': 'US West (Oregon)',
+    'ca-central-1': 'Canada (Central)', 'sa-east-1': 'South America (São Paulo)',
+    'eu-central-1': 'Europe (Frankfurt)', 'eu-west-1': 'Europe (Ireland)', 'eu-west-2': 'Europe (London)',
+    'eu-west-3': 'Europe (Paris)', 'eu-south-1': 'Europe (Milan)', 'eu-south-2': 'Europe (Spain)',
+    'eu-north-1': 'Europe (Stockholm)', 'ap-south-1': 'Asia Pacific (Mumbai)',
+    'ap-northeast-1': 'Asia Pacific (Tokyo)', 'ap-northeast-2': 'Asia Pacific (Seoul)',
+    'ap-northeast-3': 'Asia Pacific (Osaka)', 'ap-southeast-1': 'Asia Pacific (Singapore)',
+    'ap-southeast-2': 'Asia Pacific (Sydney)',
+}
 
 
 def region_filter_key(region: str) -> tuple[int, str]:
@@ -253,6 +265,7 @@ class PageData(TypedDict):
     settled_notes: list[str]
     # Every region a table shows, for the region filter.
     regions: list[str]
+    region_names: dict[str, str]
     snapshot: list[SnapshotLine]
     prices: list[TableRowsData]
     placement_scores: TableData
@@ -510,7 +523,8 @@ def quota_request_note(reason: str) -> str:
 
 def quota_request_columns(reading: quota_requests.QuotaRequestReading,
                           applied: Decimal | AppliedQuotaUnavailable, now: int) -> QuotaRequestColumns:
-    if isinstance(reading, quota_requests.QuotaRequest):
+    # The columns show only a request that AWS has not closed.
+    if isinstance(reading, quota_requests.QuotaRequest) and reading.status not in quota_requests.CLOSED_QUOTA_REQUEST_STATUSES:
         wanted = reading.requested_vcpus
         outcome = quota_request_outcome(reading, applied, wanted)
         columns: QuotaRequestColumns = {'wanted': f'{wanted:f}', 'request': outcome, 'age': quota_request_age(reading, now)}
@@ -518,7 +532,7 @@ def quota_request_columns(reading: quota_requests.QuotaRequestReading,
             columns.update(request='not measured', detail=outcome)
         return columns
     unavailable: QuotaRequestColumns = {'wanted': '—', 'request': 'not measured', 'age': '—'}
-    if isinstance(reading, quota_requests.NoQuotaRequest):
+    if isinstance(reading, quota_requests.NoQuotaRequest | quota_requests.QuotaRequest):
         unavailable['request'] = '—'
     elif isinstance(reading, quota_requests.QuotaRequestReadFailed):
         unavailable['detail'] = 'request read failed'
@@ -585,6 +599,7 @@ def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
         'spend': spend,
         'settled_notes': list(settled_notes),
         'regions': sorted(regions, key=region_filter_key),
+        'region_names': {region: AWS_REGION_NAMES[region] for region in regions if region in AWS_REGION_NAMES},
         'snapshot': [{'region': region, 'text': text} for region, text in tables.snapshot_rows],
         'prices': [table_rows_data(table) for table in tables.prices],
         'placement_scores': table_data(placement),

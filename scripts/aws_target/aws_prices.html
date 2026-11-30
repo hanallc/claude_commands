@@ -57,6 +57,7 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 #price-table .region-quota { width: 1%; color: var(--ink); font-weight: 600;
   background: color-mix(in srgb, var(--accent) 12%, var(--card)); }
 #price-table .spot-status { margin-left: 6px; color: var(--ink-3); }
+#price-table .region-name { margin-left: 8px; color: var(--ink-2); white-space: nowrap; }
 /* A click on a column header sorts the rows; a second click reverses them. */
 #price-table th[aria-sort] { cursor: pointer; }
 #price-table th[aria-sort]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -133,6 +134,8 @@ __PAGE_TITLE__
   <div class="chips" role="group" aria-labelledby="show-label" id="show"></div>
   <span class="regions-label" id="types-label">Types</span>
   <div class="chips" role="group" aria-labelledby="types-label" id="types"></div>
+  <span class="regions-label" id="offers-label">Rows</span>
+  <div class="chips" role="group" aria-labelledby="offers-label" id="offers"></div>
   <span class="regions-label" id="runs-label">Runs</span>
   <div class="chips" role="group" aria-labelledby="runs-label" id="runs-chips"></div>
 </nav>
@@ -204,6 +207,8 @@ const query = new URLSearchParams(location.search);
 let shown = new Set(data.regions);
 const measures = new Set(query.has("show") ? query.get("show").split(",") : SHOW.map(([key]) => key));
 let types = query.get("types") === "gpu" ? "gpu" : "standard";
+// By default the price table hides a region with no Spot offer for any type.
+let offeredOnly = query.get("offers") !== "all";
 const savedScope = query.get("runs");
 let scope = RUN_SCOPE_ALIASES.get(savedScope) ?? savedScope;
 
@@ -539,6 +544,7 @@ function pricesAndQuotas(quota, spot, sources, rows, requests) {
     const row = body.insertRow();
     const region = quota.rows[index][0];
     const name = row.appendChild(element("td", region));
+    if (data.region_names?.[region]) name.appendChild(element("span", data.region_names[region], "region-name"));
     const status = data.cached_spot_status?.[region];
     if (status && measures.has("spot") && spot.values[index].some(value => typeof value === "number")) {
       name.appendChild(element("small", status, "spot-status"));
@@ -560,6 +566,7 @@ function pricesAndQuotas(quota, spot, sources, rows, requests) {
 
 const showChips = document.getElementById("show");
 const typesChips = document.getElementById("types");
+const offersChip = document.getElementById("offers");
 const runsChips = document.getElementById("runs-chips");
 const scopeFilters = [runsChips, document.getElementById("filter")];
 
@@ -569,6 +576,7 @@ function drawPrices() {
     if (chip.dataset.measure === "cost") chip.textContent = costViewLabel();
   }
   for (const chip of typesChips.children) chip.setAttribute("aria-pressed", String(chip.dataset.types === types));
+  for (const chip of offersChip.children) chip.setAttribute("aria-pressed", String(offeredOnly));
   runsChips.hidden = document.getElementById("runs-label").hidden = !measures.has("cost");
   const group = types === "gpu" ? 1 : 0;
   const quota = data.quotas[group];
@@ -584,7 +592,9 @@ function drawPrices() {
       return {key, table, label, unit, marks};
     });
   const regionRows = new Map(quota.rows.map(([region], index) => [region, index]));
-  const visibleRegions = new Set(data.regions.filter(region => shown.has(region) && regionRows.has(region)));
+  const offered = region => tables.spot.values[regionRows.get(region)].some(value => typeof value === "number");
+  const visibleRegions = new Set(data.regions.filter(region => shown.has(region) && regionRows.has(region)
+    && (!offeredOnly || offered(region))));
   const rows = [...visibleRegions].map(region => regionRows.get(region));
   const holder = document.getElementById("price-table");
   const scrollLeft = holder.querySelector(".scroll")?.scrollLeft || 0;
@@ -721,6 +731,7 @@ function keepInUrl() {
   const next = new URLSearchParams(location.search);
   next.set("show", SHOW.map(([key]) => key).filter(key => measures.has(key)).join(","));
   next.set("types", types);
+  if (offeredOnly) next.delete("offers"); else next.set("offers", "all");
   next.set("runs", scopeCosts().scope);
   try { history.replaceState(null, "", `?${next}${location.hash}`); } catch (error) { /* The URL keeps no choice. */ }
 }
@@ -752,6 +763,10 @@ for (const [key, label] of SHOW) showChips.appendChild(button(label, "measure", 
 }));
 for (const [key, label] of TYPES) typesChips.appendChild(button(label, "types", key, value => {
   types = value;
+  updatePriceFilters();
+}));
+offersChip.appendChild(button("only with offers", "offers", "only", () => {
+  offeredOnly = !offeredOnly;
   updatePriceFilters();
 }));
 for (const group of scopeFilters) {

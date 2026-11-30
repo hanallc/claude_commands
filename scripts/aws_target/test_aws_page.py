@@ -49,15 +49,15 @@ class AwsPageQuotaHelpTests(ledger_test_support.CostFixture):
 
     def test_quota_request_uses_plain_labels_when_values_are_missing(self) -> None:
         applied = aws_page.AppliedQuotaUnavailable.NOT_MEASURED
+        known = {'wanted': '32', 'age': 'age unknown'}
         for status, expected in (
-            ('APPROVED', {'request': 'not measured', 'detail': 'closed, quota unknown'}),
-            ('IN_PROGRESS', {'request': 'open'}),
-            ('FIXTURE_UNKNOWN', {'request': 'not measured', 'detail': 'status unknown'}),
+            ('APPROVED', {'wanted': '—', 'request': '—', 'age': '—'}),
+            ('IN_PROGRESS', {**known, 'request': 'open'}),
+            ('FIXTURE_UNKNOWN', {**known, 'request': 'not measured', 'detail': 'status unknown'}),
         ):
             with self.subTest(status=status):
                 request = quota_requests.quota_request(status, Decimal(32), None, None)
-                self.assertEqual(aws_page.quota_request_columns(request, applied, 0),
-                                 {'wanted': '32', 'age': 'age unknown', **expected})
+                self.assertEqual(aws_page.quota_request_columns(request, applied, 0), expected)
         reading = quota_requests.QuotaRequestReadFailed('fixture private diagnostic')
         self.assertEqual(aws_page.quota_request_columns(reading, applied, 0),
                          {'wanted': '—', 'request': 'not measured', 'age': '—', 'detail': 'request read failed'})
@@ -349,8 +349,8 @@ class AwsCombinedTableTests(PageCostFixture):
         self.assertIn('AWS bill settlement unavailable', errors.getvalue())
         self.assertIn('cost_explorer_interval_seconds', errors.getvalue())
 
-    def fixture_page(self, *, blocked: bool = False,
-                     quota_history: tuple[dict[str, object], ...] = ()) -> Path:
+    def fixture_page(self, *, blocked: bool = False, quota_history: tuple[dict[str, object], ...] = (),
+                     no_offer: str = '') -> Path:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
         regions = ('us-east-1', 'us-east-2', 'eu-west-1')
         standard = ('c7a.4xlarge', 'm7a.8xlarge')
@@ -366,7 +366,7 @@ class AwsCombinedTableTests(PageCostFixture):
         prices = [
             {'region': region, 'instance_type': size, 'zone': region + 'a', 'usd_per_hour': usd, 'read_at': now - 240}
             for region, row in zip(regions, (('0.1', '0.6', '0.7'), ('0.2', '0.5', '0.8'), ('0.3', '', '0.9')), strict=True)
-            for size, usd in zip((*standard, gpu), row, strict=True) if usd
+            for size, usd in zip((*standard, gpu), row, strict=True) if usd and region != no_offer
         ]
         _ = (self.state / 'gate-deployment.json').write_text(json.dumps({'regions': [
             {'region': region, 'subnets': [{'id': 'subnet-' + region, 'zone': region + 'a'}]} for region in regions
@@ -398,8 +398,8 @@ class AwsCombinedTableTests(PageCostFixture):
         return aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
 
     def run_browser_checks(self, query: str, checks: str, *, blocked: bool = False,
-                           quota_history: tuple[dict[str, object], ...] = ()) -> None:
-        page = self.fixture_page(blocked=blocked, quota_history=quota_history)
+                           quota_history: tuple[dict[str, object], ...] = (), no_offer: str = '') -> None:
+        page = self.fixture_page(blocked=blocked, quota_history=quota_history, no_offer=no_offer)
         probe = """<script>
 (async () => {
   const result = document.createElement("p");
@@ -528,6 +528,21 @@ class AwsCombinedTableTests(PageCostFixture):
           "Refresh shows the last good launch and latest attempt");
 """, blocked=True)
 
+    def test_a_region_with_no_spot_offer_is_hidden_until_the_filter_is_off(self) -> None:
+        self.run_browser_checks('?show=spot', """
+    const regions = () => [...document.querySelectorAll("#price-table tbody tr")].map(row => row.cells[0].firstChild.textContent).join("|");
+    const chip = document.querySelector("#offers button");
+    check(regions() === "us-east-1|us-east-2" && chip.getAttribute("aria-pressed") === "true",
+          "By default a region with no offer is hidden");
+    check(!new URLSearchParams(location.search).has("offers"), "The default is not in the URL");
+    chip.click();
+    check(regions() === "us-east-1|us-east-2|eu-west-1" && chip.getAttribute("aria-pressed") === "false",
+          "With the filter off, every region shows");
+    check(new URLSearchParams(location.search).get("offers") === "all", "The URL keeps the choice");
+    check(document.querySelector("#price-table tbody tr .region-name").textContent === "US East (N. Virginia)",
+          "Each row shows the AWS region name");
+""", no_offer='eu-west-1')
+
     def test_default_table_marks_and_shared_filters(self) -> None:
         self.run_browser_checks('?prices=cost', """
     check(scope === null && scopeCosts().scope === "gate", "The default scope shows gate prices");
@@ -648,14 +663,15 @@ class AwsCombinedTableTests(PageCostFixture):
         self.run_browser_checks('?types=gpu&show=quota', """
     const summary = document.querySelector("#gpu-quota-summary");
     const cells = region => [...document.querySelectorAll("#price-table tbody tr")]
-      .find(row => row.cells[0].textContent === region).cells;
+      .find(row => row.cells[0].firstChild.textContent === region).cells;
     const request = region => [...cells(region)].slice(1, 5).map(cell => cell.textContent).join("|");
     const headers = [...document.querySelectorAll("#price-table thead th")].slice(2, 5);
     check(headers.map(cell => cell.textContent).join("|") === "wanted|request|request age", "Request headings");
     check(summary?.textContent === "G and VT quota (32 vCPUs): 1 granted · 1 open · 1 closed, not granted",
           "GPU progress across the three regions");
     check(request("us-east-2") === "32|32|granted|4 days", "The applied quota meets an open request");
-    check(request("us-east-1") === "8|32|closed, not granted|4 days", "The applied quota is below the approved request");
+    check(request("us-east-1") === "8|—|—|—", "A closed request does not show");
+    check(cells("us-east-2")[0].querySelector(".region-name").textContent === "US East (Ohio)", "The AWS region name");
     check(request("eu-west-1") === "8|32|open|2 hours", "Age uses the update time without a creation time");
     check([1, 2, 4].every(index => getComputedStyle(cells("us-east-2")[index]).textAlign === "right"),
           "Quota, wanted, and request age align right");
