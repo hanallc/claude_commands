@@ -990,8 +990,9 @@ def end_absent_record(pending: PendingWorktreeEnd) -> Ended | Kept:
 def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) -> list[Ended | Kept]:
     """Scan current records and handle the selected worktrees.
 
-    A present worktree needs this run's merge branch. An absent one ends on any run of its repository,
-    because its merge branch can stop running checkpoints; cleanup still proves its tips are on main.
+    A present worktree needs this run's merge branch. An absent one with a merge branch ends on any run of
+    its repository, because its merge branch can stop running checkpoints; cleanup still proves its tips are
+    on main. A record with an empty merge branch needs a run with an empty merge branch.
     """
     from scripts.production.staff import StaffRefused
 
@@ -1017,7 +1018,8 @@ def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) ->
             revision = worktree_record_revision(path)
             record = read_record(path)
             tree_path = Path(record.path)
-            if Path(record.repo).resolve() != main_repo:
+            # An empty merge branch means no production merge ends this tree.
+            if Path(record.repo).resolve() != main_repo or not record.merge_branch and merge_branch:
                 continue
             if registered is None:
                 registered = worktree_branches(main_repo)
