@@ -38,6 +38,7 @@ LEGACY: dict[str, tuple[tuple[str, str, float], ...]] = {
         ("pre-tool-use-change-review-gate.py", "Bash", 600),
         ("pre-tool-use-checkpoint-doc-gate.py", "Bash", 600),
         ("pre-tool-use-git-guard.py", "Bash", 10),
+        ("pre-tool-use-transcript-guard.py", "Bash|Write|Edit|MultiEdit|NotebookEdit", 10),
         ("pre-tool-use-scratch-guard.py", "Bash|Write|NotebookEdit", 10),
     ),
     "post_tool_use": (
@@ -646,7 +647,7 @@ class SettingsRegistrationTests(IsolatedHookTests):
         registrations = object_fields(settings["hooks"])
         # The retired banned-word hooks leave 600 s in the PostToolUse and Stop registrations.
         for event, settings_event, registered_timeout, retired_allowance in (
-            ("pre_tool_use", "PreToolUse", 3050, 0),
+            ("pre_tool_use", "PreToolUse", 3060, 0),
             ("post_tool_use", "PostToolUse", 2430, 600),
             ("stop", "Stop", 1850, 600),
         ):
@@ -689,7 +690,7 @@ class SettingsRegistrationTests(IsolatedHookTests):
         settings = object_fields(cast(object, json.loads((ROOT / "settings.json").read_text(encoding="utf-8"))))
         registrations = object_fields(settings["hooks"])
         for event, settings_event, matcher in (
-            ("pre_tool_use", "PreToolUse", "Bash|Write|NotebookEdit"),
+            ("pre_tool_use", "PreToolUse", "Bash|Write|Edit|MultiEdit|NotebookEdit"),
             ("post_tool_use", "PostToolUse", ""),
             ("stop", "Stop", ""),
         ):

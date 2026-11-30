@@ -134,6 +134,7 @@ PRE_TOOL_USE = (
     HookSpec("pre-tool-use-change-review-gate.py", "Bash"),
     HookSpec("pre-tool-use-checkpoint-doc-gate.py", "Bash"),
     HookSpec("pre-tool-use-git-guard.py", "Bash", 10),
+    HookSpec("pre-tool-use-transcript-guard.py", "Bash|Write|Edit|MultiEdit|NotebookEdit", 10),
     CopyPolicyHook(),
 )
 POST_TOOL_USE = (

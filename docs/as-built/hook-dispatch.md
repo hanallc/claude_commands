@@ -29,9 +29,18 @@ git-guard (`scripts/hooks/git_guard.py`) has two checks:
    before the first commit. `make_worktree.sh` makes the same check.
    `config/origin_branches.conf` sets the time for the origin reads; a slower origin allows the branch.
 
+transcript-guard (`scripts/hooks/transcript_guard.py`, List 922) denies a change to a
+conversation file: a `.jsonl` file under a `~/.claude*/projects` folder. It denies Write,
+Edit and MultiEdit on such a file. In Bash it denies a redirection, `tee`, `rm`, `mv`,
+`truncate`, a copy to one, `sed -i`, `dd of=`, `find -delete`, and inline program text that
+writes while it names a projects folder. It also denies a move or removal of a folder that
+holds a conversation file. Reads and memory files stay allowed. The check reads command
+text, so a script that builds the path at run time gets past it.
+
 | Event | Hooks, in order | Matcher |
 | --- | --- | --- |
 | `pre_tool_use` | heredoc-guard, tool-output-read, showrunner-move-guard, change-review-gate, checkpoint-doc-gate, git-guard (10 s) | `Bash` |
+| | transcript-guard (10 s) | `Bash\|Write\|Edit\|MultiEdit\|NotebookEdit` |
 | | copy and scratch policy (`scripts/copies/copy_guard.py`, `guard_timeout_seconds` in `config/copies.conf`) | `Bash\|Write\|NotebookEdit` |
 | `post_tool_use` | basedpyright, fn-length | `Edit\|MultiEdit\|Write` |
 | | context-usage (message off in `config/context_usage.conf`) | all tools |
@@ -41,11 +50,12 @@ git-guard (`scripts/hooks/git_guard.py`) has two checks:
 
 `settings.json` has one dispatcher entry per event:
 
-- PreToolUse: matcher `Bash|Write|NotebookEdit`, timeout 3050 s.
+- PreToolUse: matcher `Bash|Write|Edit|MultiEdit|NotebookEdit`, timeout 3060 s.
 - PostToolUse: no matcher, timeout 2430 s.
 - Stop: no matcher, timeout 1850 s.
 
 Each outer timeout covers the largest sum of hook budgets that match one tool.
+`permissions.deny` also holds `Write(~/.claude*/projects/**/*.jsonl)` and `Edit(~/.claude*/projects/**/*.jsonl)`.
 It also covers 30 s of dispatcher overhead.
 The PostToolUse and Stop timeouts retain 600 s each from the retired hooks.
 

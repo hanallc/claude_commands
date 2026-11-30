@@ -108,6 +108,8 @@
       "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/style/style_plan.py *)"
     ],
     "deny": [
+      "Write(~/.claude*/projects/**/*.jsonl)",
+      "Edit(~/.claude*/projects/**/*.jsonl)",
       "Bash(git stash)",
       "Bash(git stash *)",
       "Bash(git stash:*)",
@@ -323,12 +325,12 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash|Write|NotebookEdit",
+        "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
         "hooks": [
           {
             "type": "command",
             "command": "\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/hooks/hook_dispatch.py\" pre_tool_use",
-            "timeout": 3050
+            "timeout": 3060
           }
         ]
       },
