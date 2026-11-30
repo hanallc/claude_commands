@@ -604,6 +604,42 @@ class SessionMoveTests(unittest.TestCase):
         self.assertEqual(keep.read_bytes(), b"foreign data")
         self.assertEqual(session_folder.read_record(foreign), record)
 
+    def test_move_replaces_an_index_link_to_a_removed_folder(self) -> None:
+        source = self.leaf("old")
+        self.index(source.name, "gone").rmdir()
+        transcript = self.base / "claude-home" / "projects" / self.project / f"{source.name}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = transcript.write_text(json.dumps({"cwd": str(self.base / "demo")}) + "\n", encoding="utf-8")
+
+        status, _, errors = self.invoke()
+
+        self.assertEqual(status, 0, errors)
+        destination = self.root / "demo"
+        self.assertEqual(session_folder.folder_for(self.root, source.name), destination)
+        self.assertEqual((destination / self.claude / self.project / source.name / "draft.md").read_bytes(),
+                         b"scratch content\n")
+
+    def test_a_copy_runs_without_the_root_lock_and_keeps_its_reservation(self) -> None:
+        source = self.leaf("copied")
+        transcript = self.base / "claude-home" / "projects" / self.project / f"{source.name}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = transcript.write_text(json.dumps({"cwd": str(self.base / "demo")}) + "\n", encoding="utf-8")
+        copy = session_move.resume_copy
+        chosen: list[Path] = []
+
+        def unlocked(job: session_move.MoveJournal, journal: int, roots: session_move.MoveRoots, root_fd: int,
+                     session_pids: frozenset[int]) -> int:
+            with session_folder.root_lock(self.root, deadline=0):
+                chosen.append(session_folder.select_folder(self.root, "demo", {"owner": "other", "session_id": "other"}))
+            return copy(job, journal, roots, root_fd, session_pids)
+
+        with mock.patch.object(session_move, "resume_copy", side_effect=unlocked):
+            status, _, errors = self.invoke()
+
+        self.assertEqual(status, 0, errors)
+        self.assertEqual(chosen, [self.root / "demo-2"])
+        self.assertEqual(session_folder.folder_for(self.root, source.name), self.root / "demo")
+
     def merge_into_existing_leaf(self, session: str) -> tuple[Path, Path]:
         source = self.leaf(session)
         target = self.index(session, "demo") / self.claude / self.project / session
@@ -1526,10 +1562,10 @@ finally:
         requested = session_folder.claude_launch(["--session-id", str(holder)])
 
         with (mock.patch.object(staff, "local_snapshot", return_value=snapshot),
-              mock.patch.object(session_records, "read_registry", return_value=self.live_registry(str(current))),
               session_folder.prepare_launch(launch, {session_folder.ROOT_ENV: str(self.root)}, self.base, member=member),
               session_folder.prepare_launch(launch, {session_folder.ROOT_ENV: str(launcher_root)}, self.base, member=member),
-              session_folder.prepare_launch(requested, {session_folder.ROOT_ENV: str(launcher_root)}, self.base, member=member) as prepared):
+              session_folder.prepare_launch(requested, {session_folder.ROOT_ENV: str(launcher_root)}, self.base, member=member) as prepared,
+              mock.patch.object(session_records, "read_registry", return_value=self.live_registry(str(current)))):
             launcher = Path(prepared["TMPDIR"])
             status, output, errors = self.invoke("--dry-run")
             self.assertEqual(status, 0, errors)
