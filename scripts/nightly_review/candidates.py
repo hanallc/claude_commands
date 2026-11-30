@@ -54,7 +54,7 @@ from scripts.review_links import efficiency_reviews, review_events
 
 
 # The List item side imports the Review reader, which imports this module.
-EFFICIENCY_ITEMS = "scripts.nightly_review.efficiency_items"
+DECISION_ITEMS = "scripts.review_links.decision_items"
 
 
 def state_root() -> Path:
@@ -334,7 +334,7 @@ def record_outcome(identity: str, state: str, applied: str, ledger: Path, *, wai
     """
     changed, line = _write_outcome(identity, state, applied, ledger, waiting_why=waiting_why)
     if state != "deferred":
-        close_line = cast(Callable[[Path, int, str], None], import_module(EFFICIENCY_ITEMS).close_ledger_line)
+        close_line = cast(Callable[[Path, int, str], None], import_module(DECISION_ITEMS).close_ledger_line)
         found = EFFICIENCY_ID.match(identity)
         assert found is not None
         close_line(ledger, int(found["number"]) - 1, line)

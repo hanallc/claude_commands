@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import secrets
 import shlex
@@ -1258,6 +1259,15 @@ def approval_assignees(members: staff.StaffSnapshot) -> tuple[staff.StaffRow, ..
                         key=lambda member: (member.name.casefold(), member.id)))
 
 
+def close_proposal_item(key: str, action: str) -> None:
+    """Close the List item of a proposal after Approve or Decline; the next move run closes it on a failure."""
+    words = 'You approved the proposal.' if action == 'approve' else 'You declined the proposal.'
+    try:
+        the_list.close_reports(the_list.ReportKind.PROPOSAL, key, words, source='moved from Review')
+    except (OSError, ValueError, the_list.ListError) as error:
+        logging.getLogger(__name__).warning('List item of %s not closed: %s', key, error)
+
+
 def decision_action(item: review_items.ReviewItem, action: str, words: str,
                     status: change_page.DeliveryStatus, *, assignee: str = '',
                     verify_revision: Callable[[], object] | None = None, feedback_revision: str = ''
@@ -1353,6 +1363,8 @@ def decision_action(item: review_items.ReviewItem, action: str, words: str,
             if waiting:
                 with review_items.after_store_write(item.key):
                     log_superseded(item, events[0])
+            if action in ('approve', 'decline'):
+                close_proposal_item(item.key, action)
         delivery = send(item,issue,issue.stem,message,save,status,recipient=recipient,
                         question_text=words if action == 'question' else '', scoped=scoped)
     return delivery,answer

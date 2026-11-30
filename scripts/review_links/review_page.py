@@ -94,8 +94,9 @@ STUDIO_DECISIONS = ('approve', 'decline')
 
 
 def studio_decision_open(item: ReviewItem) -> bool:
-    """An open efficiency line takes Approve or Decline on its Studio item."""
-    return (isinstance(item.source, review_items.EfficiencySource) and item.state != ReviewState.DONE
+    """An open efficiency line or proposal takes Approve or Decline on its Studio item."""
+    return (isinstance(item.source, (review_items.EfficiencySource, review_items.ProposalSource))
+            and item.state != ReviewState.DONE
             and all(action in item.actions for action in STUDIO_DECISIONS))
 
 

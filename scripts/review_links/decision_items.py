@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""File each efficiency ledger line or proposal as a List item with its tag.
+
+Usage: decision_items.py move <efficiency|proposal>           print what moves; write nothing
+       decision_items.py move <efficiency|proposal> --write   file, tag and close the List items
+
+The ledger line or the proposal issue stays the record and its outcome. The List item holds it as a
+report and links back to it, so the Review page shows no card for it. While it is open, the Studio
+shows it with Approve and Decline. A closed one becomes a closed item. Each run also tags List items
+that an earlier move filed, and closes the open List item of each closed record.
+"""
+from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
+
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from scripts.production import investigation, proposal_issue, staff, the_list
+from scripts.production import issues
+from scripts.production.issues import Issue
+from scripts.review_links import review_actions, review_items, review_link
+
+USAGE = "usage: decision_items.py move <efficiency|proposal> [--write]"
+
+
+def efficiency_words(line: str) -> str:
+    """Name the ledger outcome that closed the line."""
+    return "The efficiency ledger records: " + line.partition(" — ")[2].strip() + "."
+
+
+def proposal_words(issue: Issue) -> str:
+    """Name the outcome that closed the proposal."""
+    if isinstance(proposal_issue.decision_answer(issue), proposal_issue.DeclinedDecision):
+        return "You declined the proposal."
+    if isinstance(proposal_issue.proposal_progress(issue), proposal_issue.InProgress):
+        return "You approved the proposal."
+    if issue.value("status") != "open":
+        return f"The proposal is {issue.value('status')}."
+    return "You answered the proposal on the Review page."
+
+
+def closing_words(item: review_items.ReviewItem) -> str:
+    source = item.source
+    return proposal_words(source.record) if isinstance(source, review_items.ProposalSource) else efficiency_words(item.text)
+
+
+@dataclass(frozen=True)
+class Decision:
+    review_type: review_items.ReviewType
+    report: the_list.ReportKind
+    tag: the_list.Tag
+    plural: str
+    source: str
+    words: Callable[[review_items.ReviewItem], str]
+
+
+DECISIONS = {
+    "efficiency": Decision(review_items.ReviewType.EFFICIENCY, the_list.ReportKind.EFFICIENCY, the_list.Tag("efficiency"),
+                           "efficiencies", "efficiency ledger", lambda item: item.title),
+    "proposal": Decision(review_items.ReviewType.PROPOSAL, the_list.ReportKind.PROPOSAL, the_list.Tag("proposal"),
+                         "proposals", "moved from Review", review_actions.migrate_report_words),
+}
+
+
+@dataclass(frozen=True)
+class MovePlan:
+    file: list[review_items.ReviewItem]
+    tag: list[investigation.ListDestination]
+    close: list[tuple[investigation.ListDestination, str]]
+
+
+def file_item(decision: Decision, item: review_items.ReviewItem, members: staff.StaffSnapshot) -> investigation.ListDestination:
+    """File one record as a tagged List item, then mark its Review card as moved."""
+    route = the_list.report_route(item.owner, members)
+    expected = the_list.moved_report_candidate(route.keeper, item.key)
+    filed: list[investigation.ListDestination] = []
+
+    def file_current() -> None:
+        report = the_list.ListReport(decision.report, item.key, decision.words(item))
+        destination = the_list.file_report(
+            route.keeper, report, " ".join(item.title.split()),
+            owner=item.owner or the_list.UnassignedOwner.NOT_RECORDED, producer=route.producer,
+            unit=route.unit, source=decision.source, state=the_list.ItemState.WORKING)
+        the_list.verify_report_destination(destination, report)
+        filed.append(destination)
+
+    marker = f"moved to List item {expected.number}"
+    if any(event.words == marker for event in item.log):
+        file_current()
+    else:
+        review_actions.record_action(item, marker, check=file_current)
+    destination = filed[-1]
+    identity = f"L{destination.number}"
+    if destination.number != expected.number:
+        raise the_list.ListError(f"{item.id} moved to {identity}, not L{expected.number}. Run the move again.")
+    saved = the_list.load(destination.keeper, identity)
+    if decision.tag not in saved.tags:
+        saved = the_list.add_tag(destination.keeper, identity, decision.tag, source=decision.source)
+    if item.state is review_items.ReviewState.DONE and saved.state is not the_list.ItemState.CLOSED:
+        _ = the_list.close(destination.keeper, identity, closing_words(item), source=decision.source)
+    return destination
+
+
+def plan(decision: Decision, members: staff.StaffSnapshot) -> MovePlan:
+    """Find each record to file, each filed List item without the tag, and each to close."""
+    moving = MovePlan([], [], [])
+    items = review_items.read(review_link.review_root(), members=members, kinds=(decision.review_type,))
+    for item in items:
+        destination = item.moved_report
+        if not isinstance(destination, investigation.ListDestination):
+            moving.file.append(item)
+            continue
+        saved = the_list.load(destination.keeper, f"L{destination.number}")
+        if decision.tag not in saved.tags:
+            moving.tag.append(destination)
+        if item.state is review_items.ReviewState.DONE and saved.state is not the_list.ItemState.CLOSED:
+            moving.close.append((destination, closing_words(item)))
+    if decision.report is the_list.ReportKind.PROPOSAL:
+        moving.close.extend(closed_proposals({item.key for item in items}))
+    return moving
+
+
+def closed_proposals(read: set[str]) -> list[tuple[investigation.ListDestination, str]]:
+    """Find each open List item of a proposal that the Review page no longer reads because it is not open."""
+    found: list[tuple[investigation.ListDestination, str]] = []
+    for entry in the_list.display_list_records(include_closed=False):
+        report = entry.item.report
+        if (not isinstance(report, the_list.ListReport) or report.kind is not the_list.ReportKind.PROPOSAL
+                or report.evidence_key in read or not report.evidence_key.startswith("proposal/")):
+            continue
+        path = Path(report.evidence_key.removeprefix("proposal/"))
+        fields = issues.frontmatter(path)
+        if fields and (issue := Issue(path, fields)).value("status") != "open":
+            found.append((investigation.ListDestination(entry.keeper, entry.item.number), proposal_words(issue)))
+    return found
+
+
+def apply(decision: Decision, moving: MovePlan, members: staff.StaffSnapshot) -> int:
+    """File, tag and close each planned item. Return 1 when one fails."""
+    failed = 0
+    for item in moving.file:
+        try:
+            destination = file_item(decision, item, members)
+        except (OSError, ValueError, the_list.ListError, staff.StaffRefused) as error:
+            failed += 1
+            print(f"{item.id}: not moved to the List: {error}", file=sys.stderr)
+        else:
+            print(f"{item.id}: List item {destination.number}")
+    for destination in moving.tag:
+        try:
+            _ = the_list.add_tag(destination.keeper, f"L{destination.number}", decision.tag, source=decision.source)
+        except (OSError, ValueError, the_list.ListError) as error:
+            failed += 1
+            print(f"List item {destination.number}: no tag: {error}", file=sys.stderr)
+        else:
+            print(f"List item {destination.number}: tag {decision.tag.text}")
+    for destination, words in moving.close:
+        try:
+            _ = the_list.close(destination.keeper, f"L{destination.number}", words, source=decision.source)
+        except (OSError, ValueError, the_list.ListError) as error:
+            failed += 1
+            print(f"List item {destination.number}: not closed: {error}", file=sys.stderr)
+        else:
+            print(f"List item {destination.number}: closed")
+    return 1 if failed else 0
+
+
+def move(kind: str, *, write: bool) -> int:
+    decision = DECISIONS[kind]
+    members = staff.snapshot()
+    moving = plan(decision, members)
+    closed = sum(item.state is review_items.ReviewState.DONE for item in moving.file)
+    print(f"{len(moving.file)} {decision.plural} move: {len(moving.file) - closed} open, {closed} closed.")
+    print(f"{len(moving.tag)} List items of {decision.plural} get the tag {decision.tag.text}.")
+    print(f"{len(moving.close)} List items of closed {decision.plural} close.")
+    return apply(decision, moving, members) if write else 0
+
+
+def close_ledger_line(ledger: Path, index: int, line: str) -> None:
+    """Close the List item of a ledger line after the ledger records its outcome."""
+    the_list.close_reports(the_list.ReportKind.EFFICIENCY, f"efficiency/{ledger}/{index}", efficiency_words(line),
+                           source=DECISIONS["efficiency"].source)
+
+
+def main(arguments: list[str]) -> int:
+    match arguments:
+        case ["move", kind] if kind in DECISIONS:
+            return move(kind, write=False)
+        case ["move", kind, "--write"] if kind in DECISIONS:
+            return move(kind, write=True)
+        case _:
+            print(USAGE, file=sys.stderr)
+            return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

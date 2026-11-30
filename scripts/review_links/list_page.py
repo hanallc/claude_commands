@@ -1046,10 +1046,13 @@ def panel_questions(item: the_list.ListItem, today: datetime, unread_answers: fr
     return ''.join(sections)
 
 
-def efficiency_decision(item: the_list.ListItem) -> str:
-    """Show the proposal line of an open efficiency; the Review card adds Approve and Decline."""
+DECISION_REPORTS = (the_list.ReportKind.EFFICIENCY, the_list.ReportKind.PROPOSAL)
+
+
+def decision_report(item: the_list.ListItem) -> str:
+    """Show the proposal of an open efficiency or proposal; the Review card adds Approve and Decline."""
     report = item.report
-    if (not isinstance(report, the_list.ListReport) or report.kind is not the_list.ReportKind.EFFICIENCY
+    if (not isinstance(report, the_list.ListReport) or report.kind not in DECISION_REPORTS
             or item.state is the_list.ItemState.CLOSED):
         return ''
     key = html.escape(report.evidence_key, quote=True)
@@ -1418,7 +1421,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                              ("next_step", item.next_step), ("done_when", item.done_when))
         if (field != "latest_status" or not duplicate_status) and (field != "next_step" or progress.show_next_step)
         and (not question or value and value is not the_list.EtaStatus.NOT_ASKED))
-    report = (efficiency_decision(item) or review_page.list_report_details(item.report)
+    report = (decision_report(item) or review_page.list_report_details(item.report)
               if isinstance(item.report, the_list.ListReport) else '')
     links = item_links_html(entry, log, progress.next_step)
     exchanges = filed_exchange_sections(item, today, names, unread_answers)

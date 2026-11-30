@@ -6027,6 +6027,14 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
                    unread=False, page_action=notice, assigned_to=producer_access, question_move=QuestionMove.ASKER_CLOSE).item
 
 
+def close_reports(kind: ReportKind, evidence_key: str, words: str, *, source: str) -> None:
+    """Close each open List item that holds this report."""
+    for entry in display_list_records(include_closed=False):
+        report = entry.item.report
+        if isinstance(report, ListReport) and report.kind is kind and report.evidence_key == evidence_key:
+            _ = close(entry.keeper, entry.item.id, words, source=source)
+
+
 def reopen(keeper: staff.StaffId, identity: str, *, source: str,
            assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED) -> ListItem:
     def edit(item: ListItem, _: datetime) -> ListItem:

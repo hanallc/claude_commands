@@ -1417,17 +1417,22 @@ A proposal keeps its page log in the `review_log` front matter list and its page
 An efficiency keeps them in `<ledger stem>.review.json` beside the ledger.
 That file is keyed by the `E<n>` id and holds only the log and the mark, never a copy of the ledger line.
 
-### Efficiencies on the List
+### Efficiencies and proposals on the List
 
-`scripts/nightly_review/efficiency_items.py move` counts the ledger lines that have no List item and writes nothing.
-`move --write` files each such line as a List item with the tag `efficiency`.
-The item holds an Efficiency report with the line's Review key, so the Review page shows no card for it.
-An open line becomes a Working item; a closed line becomes a Closed item that names the ledger outcome.
-A rerun files only the lines that still have no item.
-An open efficiency item shows its proposal line in the Studio, and the inline Review card adds Approve and Decline.
+`scripts/review_links/decision_items.py move efficiency` and `move proposal` count what moves and write nothing.
+`move <kind> --write` files each ledger line or proposal that has no List item as a List item.
+The item gets the tag `efficiency` or `proposal`.
+The item holds an Efficiency or Proposal report with the Review key, so the Review page shows no card for it.
+An open record becomes a Working item; a closed record becomes a Closed item that names its outcome.
+Each run also tags each List item that an earlier move filed without the tag.
+Each run also closes the open List item of each closed record.
+A rerun files only the records that still have no item.
+An open item shows the proposal in the Studio, and the inline Review card adds Approve and Decline.
 These two buttons act as they do on the Review card.
-A final ledger outcome closes the item, so Decline and a recorded `accepted` close it at once.
-The ledger stays the record of each line and its outcome.
+A final ledger outcome closes an efficiency item, so Decline and a recorded `accepted` close it at once.
+Approve and Decline on a proposal close its item at once.
+A proposal closed in another way, such as `/close_issue`, keeps its item open until the next move run.
+The ledger line or the proposal issue stays the record and its outcome.
 The mark is `waiting` after Ask question and `done` after Approve or Send feedback.
 
 ### Accounts page

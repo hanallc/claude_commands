@@ -42,7 +42,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.agents.remote import local_machine
 from scripts.for_you.action import ActionStore, PRICE_READ_REQUESTER
-from scripts.nightly_review import candidates, efficiency_items
+from scripts.nightly_review import candidates
 from scripts.production.production_doc import read_production
 from scripts.production.issues import Issue
 from scripts.production import issues as issue_store
@@ -51,7 +51,7 @@ from scripts.production.staff_test_support import fixture_member
 from scripts.production import change_review, change_routing, footer_counts, investigation, next_item, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
 from scripts.review_links import page_version, question_path, question_record, review_link
-from scripts.review_links import list_page, send_hold, staff_names, test_change_page
+from scripts.review_links import decision_items, list_page, send_hold, staff_names, test_change_page
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_submissions
 from scripts.review_links.browser_test_support import (
     FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
@@ -2513,10 +2513,13 @@ function installCardTransport(view){
         _ = doc.write_text(doc.read_text() + f'- **Efficiency ledger:** {ledger}\n')
         open_key, closed_key = f'efficiency/{ledger}/0', f'efficiency/{ledger}/1'
         with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(efficiency_items.move(write=True), 0)
-            self.assertEqual(efficiency_items.file_pending(), 0)
+            self.assertEqual(decision_items.move('efficiency', write=True), 0)
+            self.assertEqual(decision_items.move('efficiency', write=True), 0)
         self.assertEqual(output.getvalue().splitlines(),
-                         ['2 efficiencies move: 1 open, 1 closed.', 'page-owner/E1: List item 1', 'page-owner/E2: List item 2'])
+                         ['2 efficiencies move: 1 open, 1 closed.', '0 List items of efficiencies get the tag efficiency.',
+                          '0 List items of closed efficiencies close.', 'page-owner/E1: List item 1', 'page-owner/E2: List item 2',
+                          '0 efficiencies move: 0 open, 0 closed.', '0 List items of efficiencies get the tag efficiency.',
+                          '0 List items of closed efficiencies close.'])
         opened, closed = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
         efficiency = the_list.Tag('efficiency')
         self.assertEqual((opened.title, opened.state, opened.tags), ('tests: Faster checks', the_list.ItemState.WORKING, (efficiency,)))
@@ -2527,9 +2530,9 @@ function installCardTransport(view){
                           for key, title in ((open_key, 'tests: Faster checks'), (closed_key, 'tests: An old change'))])
         snapshot = review_page.build_snapshot(self.root)
         self.assertFalse([entry['key'] for entry in snapshot.entries if entry['key'].startswith('efficiency/')])
-        section = list_page.efficiency_decision(opened)
+        section = list_page.decision_report(opened)
         self.assertIn(f'data-studio-question-card="{html.escape(open_key, quote=True)}"><h3>Proposal</h3>', section)
-        self.assertEqual(list_page.efficiency_decision(closed), '')
+        self.assertEqual(list_page.decision_report(closed), '')
         inline = review_page.ReviewBodyView.STUDIO_INLINE
         card = snapshot.body(open_key, view=inline, studio_item=f'{keeper.id}/L1').decode()
         self.assertIn('<h3>Proposal</h3>', card)
@@ -2546,7 +2549,56 @@ function installCardTransport(view){
         self.assertTrue(ledger.read_text().splitlines()[0].endswith(' — declined'))
         done = the_list.load(keeper.id, 'L1')
         self.assertEqual((done.state, done.closing_words), (the_list.ItemState.CLOSED, 'The efficiency ledger records: declined.'))
-        self.assertEqual(list_page.efficiency_decision(done), '')
+        self.assertEqual(list_page.decision_report(done), '')
+
+    def test_proposals_become_tagged_list_items_with_approve_and_decline(self) -> None:
+        keeper = fixture_member("producer", name="morty")
+        folder = self.fixture.temporary / 'moved-proposals'
+        folder.mkdir()
+        head = f'---\ntags: [proposal]\nstage: backlog\nproposed_by: {self.fixture.unit.id}\ndate_created: 2026-11-01\n'
+        for number, extra, title in ((1, 'status: open\n', 'Fewer checks'),
+                                     (2, 'status: open\nstyle_answer: declined\n', 'Old idea'),
+                                     (3, 'status: open\n', 'Some later idea')):
+            _ = (folder / f'{title}.md').write_text(f'{head}{extra}proposal_id: P{number}\n---\n# {title}\n\nRun fewer checks.\n')
+        doc = self.fixture.production
+        _ = doc.write_text(doc.read_text() + f'- **Proposals:** {folder}\n')
+        open_key, declined_key, later_key = (f'proposal/{folder}/{title}.md' for title in ('Fewer checks', 'Old idea', 'Some later idea'))
+        with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(decision_items.move('proposal', write=True), 0)
+        lines = output.getvalue().splitlines()
+        self.assertEqual(lines[:3], ['3 proposals move: 2 open, 1 closed.', '0 List items of proposals get the tag proposal.',
+                                     '0 List items of closed proposals close.'])
+        opened, declined, later = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
+        proposal = the_list.Tag('proposal')
+        self.assertEqual([(row.title, row.state, row.tags) for row in (opened, declined, later)],
+                         [('Fewer checks', the_list.ItemState.WORKING, (proposal,)),
+                          ('Old idea', the_list.ItemState.CLOSED, (proposal,)),
+                          ('Some later idea', the_list.ItemState.WORKING, (proposal,))])
+        self.assertEqual(declined.closing_words, 'You declined the proposal.')
+        self.assertEqual([(row.report.kind, row.report.evidence_key) for row in (opened, declined, later)
+                          if isinstance(row.report, the_list.ListReport)],
+                         [(the_list.ReportKind.PROPOSAL, key) for key in (open_key, declined_key, later_key)])
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertFalse([entry['key'] for entry in snapshot.entries if entry['key'].startswith('proposal/')])
+        section = list_page.decision_report(opened)
+        self.assertIn(f'data-studio-question-card="{html.escape(open_key, quote=True)}"><h3>Proposal</h3>', section)
+        self.assertIn('Run fewer checks.', section)
+        self.assertEqual(list_page.decision_report(declined), '')
+        card = snapshot.body(open_key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=f'{keeper.id}/L1').decode()
+        self.assertEqual(re.findall(r'name="outcome" value="([a-z]+)"', card), ['approve', 'decline'])
+        delivery, result = review_page.submit(self.root, self.card_body(snapshot, open_key, 'approve'), self.status)
+        self.assertTrue(result.startswith('approved'))
+        assert isinstance(delivery, change_page.MessageDelivery)
+        approved = the_list.load(keeper.id, 'L1')
+        self.assertEqual((approved.state, approved.closing_words), (the_list.ItemState.CLOSED, 'You approved the proposal.'))
+        later_issue = folder / 'Some later idea.md'
+        _ = later_issue.write_text(later_issue.read_text().replace('status: open', 'status: closed', 1))
+        with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(decision_items.move('proposal', write=True), 0)
+        self.assertEqual(output.getvalue().splitlines(),
+                         ['0 proposals move: 0 open, 0 closed.', '0 List items of proposals get the tag proposal.',
+                          '1 List items of closed proposals close.', 'List item 3: closed'])
+        self.assertEqual(the_list.load(keeper.id, 'L3').closing_words, 'The proposal is closed.')
 
     def test_save_projection_matches_the_current_snapshot_for_every_source(self) -> None:
         issue, efficiency = self.decisions()
