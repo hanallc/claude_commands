@@ -3906,6 +3906,8 @@ class AdmissionServer:
         }
         if isinstance(place, WaiterPlace) and place.episode == request.episode and place.move_id:
             row["move_id"] = place.move_id
+        if isinstance(request, wire.AdmitRequest) and request.memory_kill_retry:
+            row["memory_kill_retry"] = True
         if identity.what:
             row["what"] = identity.what
         if isinstance(identity.verify, records.VerifyCall):
@@ -6464,7 +6466,8 @@ done
             return wire.LaunchRequest(request.episode, owner, request.since, identity, request.profile)
         return wire.AdmitRequest(request.episode, owner, local.argv, local.cwd, request.since, local.sidecar,
             identity, local.call, local.test_width, request.profile, local.fresh_test, local.token_back_at, request.run,
-            session=request.constraints.session, trace_sampling=local.trace_sampling)
+            session=request.constraints.session, trace_sampling=local.trace_sampling,
+            memory_kill_retry=local.memory_kill_retry)
 
     def _placement_row(self, request: wire.PlacementRequest) -> records.Waiter:
         admission = self._placement_admission(request)

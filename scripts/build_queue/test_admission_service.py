@@ -5192,6 +5192,21 @@ class RunnerAuthorizationTests(unittest.TestCase):
                     self.assertIsInstance(fixture.connect(wire.BuildHistoryRequest()).replies()[0], wire.BuildHistoryReply)
                     fixture.release(grant)
 
+    def test_a_memory_stop_retry_mark_reaches_its_waiter_row(self) -> None:
+        with AdmissionFixture() as fixture:
+            # The step that starts alone keeps the next two in the line.
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=200 * GIB)))
+            first = fixture.request(need=200 * GIB)
+            retry = replace(fixture.request(need=200 * GIB), memory_kill_retry=True)
+            for request in (first, retry):
+                waiting, = fixture.server.handle_request(request)
+                self.assertIsInstance(waiting, wire.Wait)
+            snapshot = queue_snapshot.read_queue_snapshot(fixture.state_dir)
+            assert isinstance(snapshot, queue_snapshot.QueueSnapshot)
+            rows = {row["pid"]: row for _, row in snapshot.inputs.ordered}
+            self.assertNotIn("memory_kill_retry", rows[first.owner.pid])
+            self.assertIs(rows[retry.owner.pid].get("memory_kill_retry"), True)
+
     def test_release_completes_when_the_runner_owns_a_read_only_sample_folder(self) -> None:
         with AdmissionFixture() as fixture:
             folder = fixture.root / "runner-samples"

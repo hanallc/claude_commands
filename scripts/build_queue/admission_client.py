@@ -2109,6 +2109,7 @@ class ClientArguments(argparse.Namespace):
     assignment_file: Path = Path()
     token: str = "none"
     writes_tree: bool = False
+    memory_kill_retry: bool = False
     local_only: bool = False
     local_reason: str = ""
     mac_only: bool = False
@@ -2246,7 +2247,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         request = wire.PlacementRequest(episode, owner, args.since, local.profile, constraints,
             identity=identity, run=local.run,
             local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
-                local.test_width, local.fresh_test, local.token_back_at), prerequisite=prerequisite,
+                local.test_width, local.fresh_test, local.token_back_at,
+                memory_kill_retry=args.memory_kill_retry), prerequisite=prerequisite,
             purpose=placement.SpeculativeCopy(args.parent_episode, args.call_started)
                 if args.parent_episode else placement.NormalStep(),
             route=constrained_step_route(target_config.step_route(
@@ -2297,7 +2299,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                     local = cast(wire.AdmitRequest, _refreshed(local, refresh_local))
                     request = replace(request, profile=local.profile,
                         local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
-                            local.test_width, local.fresh_test, local.token_back_at))
+                            local.test_width, local.fresh_test, local.token_back_at,
+                            memory_kill_retry=args.memory_kill_retry))
                     continue
             if args.once:
                 if answer.eligibility:
@@ -2374,6 +2377,7 @@ def main(argv: list[str] | None = None) -> int:
     _ = placement_parser.add_argument("--request-file", type=Path)
     _ = placement_parser.add_argument("--token", choices=(*TOKEN_REQUIRED_CHOICES, "held", "none"), default="none")
     _ = placement_parser.add_argument("--writes-tree", action="store_true")
+    _ = placement_parser.add_argument("--memory-kill-retry", action="store_true")
     _ = placement_parser.add_argument("--local-only", action="store_true")
     _ = placement_parser.add_argument("--local-reason", default=os.environ.get("BUILD_QUEUE_LOCAL_REASON", ""))
     _ = placement_parser.add_argument("--mac-only", action="store_true")

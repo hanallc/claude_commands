@@ -106,6 +106,7 @@ from scripts.build_queue.admission_records import (
     NeedSourceNotRecorded,
     NeedsMemory,
     NextStartAt,
+    RetryAfterMemoryStop,
     NoFloor,
     NoHeadroom,
     NoOrderHold,
@@ -1876,6 +1877,13 @@ def queue_wait_reason(decision: AdmissionDecision, need: int, available: int,
     return ReadyForAdmission()
 
 
+def memory_stop_retry_cause(cause: HeadCause, row: Waiter) -> HeadCause:
+    """Mark a memory wait of a retry after a memory stop, so the page names why it waits."""
+    if row.get("memory_kill_retry", False) and isinstance(cause, (MemoryPressure, NeedsMemory)):
+        return replace(cause, attempt=RetryAfterMemoryStop())
+    return cause
+
+
 @dataclass(frozen=True)
 class QueuedHead:
     waiter: Waiter
@@ -2251,7 +2259,8 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         need = row["need"]
         extra = max(0, need - held)
         reused = claim is not None
-        within = reused and need <= held
+        # A retry after a memory stop takes no slot loan: it waits for room and calm pressure (List 888).
+        within = reused and need <= held and not row.get("memory_kill_retry", False)
         remote_start_pending = owner in inputs.pending_remote_starts
         state = QueuedWaiter(row) if remote_start_pending else waiter_state(row)
         fresh = not estimate_expired(row, now, policy)
@@ -2475,7 +2484,8 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
             elif expired:
                 cause = EstimateExpired(row.get("estimated_at", now))
             else:
-                cause = cast(HeadCause, queue_wait_reason(decision, row["need"], available, RecordedQueueIdentities()))
+                cause = memory_stop_retry_cause(
+                    cast(HeadCause, queue_wait_reason(decision, row["need"], available, RecordedQueueIdentities())), row)
             if isinstance(cause, StartSpacingWait):
                 spacing_waits[owner] = cause.at
             reason = HeadAdmissionStatus(decision, row["need"], available, cause=cause) if first else cause
