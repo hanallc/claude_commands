@@ -13,7 +13,8 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
+from uuid import UUID
 
 from scripts.herdr.herdr import is_claude_process, is_codex_process, proc_root
 from scripts.lib import conf, process_start
@@ -41,6 +42,10 @@ class WorkerCleanupTarget(TypedDict):
     session: str
     run: str
     open_pass: NotRequired[str]
+    pass_unreadable: NotRequired[str]
+    killed: NotRequired[Literal[True]]
+    director: NotRequired[str]
+    worker_name: NotRequired[str]
 
 
 @dataclass(frozen=True)
@@ -99,15 +104,68 @@ class AccountProcess:
     arguments: tuple[str, ...]
 
     def runs_codex(self) -> bool:
-        name = Path(self.executable).name
-        return name in {"codex", "codex-real"} or (
-            name in {"node", "nodejs"} and len(self.arguments) > 1
-            and is_codex_process((name, self.arguments[1])))
+        return _runs_codex(Path(self.executable).name, self.arguments)
+
+
+def _runs_codex(name: str, arguments: tuple[str, ...]) -> bool:
+    return name in {"codex", "codex-real"} or (
+        name in {"node", "nodejs"} and len(arguments) > 1 and is_codex_process((name, arguments[1])))
 
 @dataclass(frozen=True)
 class CodexTreeProcess:
     member: AccountProcess
     leader: ProcessLifetime
+
+
+@dataclass(frozen=True)
+class RecordedCodexSession:
+    session: str
+
+
+class CodexSessionUnreadable(Enum):
+    CURRENT = "the leader has no proved current session"
+
+
+def leader_session(home: Path, leader: ProcessLifetime) -> RecordedCodexSession | CodexSessionUnreadable:
+    """Read the leader's writable rollout from the Linux process table."""
+    from scripts.production.staff_sources import codex_thread_host
+
+    root = proc_root()
+    started = process_start.Started(leader.start)
+    try:
+        observed = _process_identity(root, leader.pid)
+    except OSError:
+        return CodexSessionUnreadable.CURRENT
+    if (not isinstance(observed, AccountProcess) or observed.lifetime != leader or not observed.runs_codex()
+            or not observed.arguments or codex_thread_host(list(observed.arguments))):
+        return CodexSessionUnreadable.CURRENT
+    entry = root / str(leader.pid)
+    sessions: set[str] = set()
+    try:
+        sessions_directory = (home / "sessions").resolve(strict=True)
+        for descriptor in (entry / "fd").iterdir():
+            try:
+                rollout = descriptor.readlink()
+                if (not rollout.is_relative_to(sessions_directory) or rollout.suffix != ".jsonl"
+                        or not rollout.name.startswith("rollout-")):
+                    continue
+                session = rollout.stem[-36:]
+                if str(UUID(session)) != session:
+                    continue
+            except (FileNotFoundError, ValueError):
+                continue
+            try:
+                fields = (entry / "fdinfo" / descriptor.name).read_text().splitlines()
+                flags = next((line.split()[1] for line in fields if line.startswith("flags:\t")), "0")
+                if (int(flags, 8) & os.O_ACCMODE) in (os.O_WRONLY, os.O_RDWR) and descriptor.readlink() == rollout:
+                    sessions.add(session)
+            except FileNotFoundError:
+                continue
+    except (OSError, ValueError, IndexError):
+        return CodexSessionUnreadable.CURRENT
+    if len(sessions) != 1 or process_start.proc_table_start(leader.pid, root) != started:
+        return CodexSessionUnreadable.CURRENT
+    return RecordedCodexSession(sessions.pop())
 
 
 def _process_identity(root: Path, pid: int) -> AccountProcess | ProcessNotEligible:
@@ -120,8 +178,6 @@ def _process_identity(root: Path, pid: int) -> AccountProcess | ProcessNotEligib
     if not isinstance(start, process_start.Started):
         return ProcessNotEligible.NO_LIVE_MATCH
     arguments = tuple(os.fsdecode(value) for value in (entry / "cmdline").read_bytes().split(b"\0") if value)
-    if not arguments:
-        raise OSError("the command line is unavailable")
     executable = os.readlink(entry / "exe").removesuffix(" (deleted)")
     if Path(executable).name == "claude" or is_claude_process(arguments):
         return ProcessNotEligible.NO_LIVE_MATCH
@@ -132,7 +188,11 @@ def _process_identity(root: Path, pid: int) -> AccountProcess | ProcessNotEligib
 
 def _process_uses_home(root: Path, process: AccountProcess, home: AccountDirectory) -> bool:
     pid = process.lifetime.pid
-    entry = root / str(pid)
+    return (_read_process_home(root / str(pid)) == home
+            and process_start.proc_table_start(pid, root) == process_start.Started(process.lifetime.start))
+
+
+def _read_process_home(entry: Path) -> AccountDirectory | ProcessNotEligible:
     environment = (entry / "environ").read_bytes().split(b"\0")
     homes = tuple(value.removeprefix(b"CODEX_HOME=") for value in environment if value.startswith(b"CODEX_HOME="))
     if len(homes) > 1:
@@ -144,16 +204,38 @@ def _process_uses_home(root: Path, process: AccountProcess, home: AccountDirecto
     else:
         defaults = tuple(value.removeprefix(b"HOME=") for value in environment if value.startswith(b"HOME="))
         if len(defaults) != 1 or not os.path.isabs(defaults[0]):
-            return False
+            return ProcessNotEligible.NO_LIVE_MATCH
         directory = os.path.join(defaults[0], b".codex")
-    return (_process_home(entry / "root", directory) == home
-            and process_start.proc_table_start(pid, root) == process_start.Started(process.lifetime.start))
+    return _process_home(entry / "root", directory)
+
+
+def _unverified_for_account(entry: Path, account: AccountDirectory) -> bool:
+    """Check whether an unreadable process is relevant to the account scan."""
+    try:
+        owned = entry.stat().st_uid == os.getuid()
+    except OSError:
+        return False
+    if not owned:
+        return False
+    try:
+        return _read_process_home(entry) == account
+    except OSError:
+        try:
+            name = Path(os.readlink(entry / "exe").removesuffix(" (deleted)")).name
+            arguments = (tuple(os.fsdecode(part) for part in (entry / "cmdline").read_bytes().split(b"\0") if part)
+                         if name in {"node", "nodejs"} else ())
+            return _runs_codex(name, arguments)
+        except OSError:
+            pass
+        return False
 
 
 def _codex_tree_process(root: Path, pid: int, home: AccountDirectory) -> CodexTreeProcess | ProcessNotEligible:
     member = _process_identity(root, pid)
     if isinstance(member, ProcessNotEligible):
         return member
+    if not member.arguments:
+        raise OSError("the command line is unavailable")
     branch = member
     visited = {pid}
     member_home_verified = False
@@ -174,10 +256,14 @@ def _codex_tree_process(root: Path, pid: int, home: AccountDirectory) -> CodexTr
         if pid <= 1 or pid in visited:
             return ProcessNotEligible.NO_LIVE_MATCH
         visited.add(pid)
-        branch = _process_identity(root, pid)
+        try:
+            branch = _process_identity(root, pid)
+        except PermissionError:
+            branch = ProcessNotEligible.NO_LIVE_MATCH
 
 
 AccountCleanupStep = Callable[[tuple[CodexTreeProcess, ...]], None]
+AccountSignalStep = Callable[[tuple[ProcessLifetime, ...]], None]
 
 
 @dataclass(frozen=True)
@@ -198,20 +284,18 @@ def _scan_account(account: AccountDirectory, root: Path) -> AccountProcessScan:
         try:
             if isinstance(process := _codex_tree_process(root, pid, account), CodexTreeProcess):
                 processes.append(process)
-        except FileNotFoundError as error:
-            if entry.is_dir():
-                unverified.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
         except OSError as error:
-            unverified.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
+            if _unverified_for_account(entry, account):
+                unverified.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
     return AccountProcessScan(tuple(processes), tuple(unverified))
 
 
 def _signal_matches(processes: tuple[CodexTreeProcess, ...], kill: Callable[[CodexTreeProcess], None],
                     before_signal: AccountCleanupStep | StopWithoutCleanup,
-                    after_signals: AccountCleanupStep | StopWithoutCleanup) -> HardStopReport:
+                    after_signals: AccountSignalStep | StopWithoutCleanup) -> HardStopReport:
     if processes and not isinstance(before_signal, StopWithoutCleanup):
         before_signal(processes)
-    killed: list[int] = []
+    killed: list[ProcessLifetime] = []
     failures: list[ProcessStopFailure] = []
     for process in processes:
         pid = process.member.lifetime.pid
@@ -220,10 +304,10 @@ def _signal_matches(processes: tuple[CodexTreeProcess, ...], kill: Callable[[Cod
         except OSError as error:
             failures.append(ProcessStopFailure(pid, f"cannot kill process: {error}"))
         else:
-            killed.append(pid)
-    if killed and not isinstance(after_signals, StopWithoutCleanup):
-        after_signals(processes)
-    return HardStopReport(tuple(killed), tuple(failures))
+            killed.append(process.member.lifetime)
+    if processes and not isinstance(after_signals, StopWithoutCleanup):
+        after_signals(tuple(killed))
+    return HardStopReport(tuple(process.pid for process in killed), tuple(failures))
 
 
 def _account_directory(home: Path) -> AccountDirectory:
@@ -234,7 +318,7 @@ def _account_directory(home: Path) -> AccountDirectory:
 
 def stop(home: Path, *, root: Path, kill: Callable[[ProcessLifetime], None],
          before_signal: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED,
-         after_signals: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED) -> HardStopReport:
+         after_signals: AccountSignalStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED) -> HardStopReport:
     """Signal each account match in a snapshot of the process table."""
     scan = _scan_account(_account_directory(home), root)
     report = _signal_matches(scan.matches, lambda member: kill(member.member.lifetime), before_signal, after_signals)
@@ -275,7 +359,7 @@ def _remaining_processes(processes: set[ProcessLifetime], root: Path) -> tuple[P
 
 def stop_live(home: Path, *,
               before_signal: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED,
-              after_signals: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED) -> HardStopReport:
+              after_signals: AccountSignalStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED) -> HardStopReport:
     """Check every pinned match, then send SIGKILL."""
     if not supported():
         raise HardStopUnsupported("the host does not support Linux pidfd stop")
@@ -285,11 +369,21 @@ def stop_live(home: Path, *,
     scan = _scan_account(account, root)
     unverified = list(scan.unverified)
     with ExitStack() as pins:
-        checked: dict[CodexTreeProcess, int] = {}
+        pinned: dict[CodexTreeProcess, int] = {}
         for member in scan.matches:
             process = member.member.lifetime
             try:
-                descriptor = pins.enter_context(pin_process(process))
+                pinned[member] = pins.enter_context(pin_process(process))
+            except OSError as error:
+                unverified.append(ProcessStopFailure(process.pid, str(error)))
+        if pinned and not isinstance(before_signal, StopWithoutCleanup):
+            before_signal(tuple(pinned))
+            if _account_directory(home) != account:
+                raise OSError("the account home changed before the stop")
+        checked: dict[CodexTreeProcess, int] = {}
+        for member, descriptor in pinned.items():
+            process = member.member.lifetime
+            try:
                 if _codex_tree_process(root, process.pid, account) != member:
                     raise PermissionError("the process no longer matches the account and Codex tree")
             except OSError as error:
@@ -297,10 +391,12 @@ def stop_live(home: Path, *,
             else:
                 checked[member] = descriptor
         if not checked:
+            if pinned and not isinstance(after_signals, StopWithoutCleanup):
+                after_signals(())
             return HardStopReport((), (), unverified=tuple(unverified))
 
         report = _signal_matches(tuple(checked), lambda member: signal.pidfd_send_signal(checked[member], signal.SIGKILL),
-                                 before_signal, after_signals)
+                                 StopWithoutCleanup.REQUESTED, after_signals)
 
         killed = set(report.killed)
         pending = {fd: member.member.lifetime for member, fd in checked.items() if member.member.lifetime.pid in killed}
