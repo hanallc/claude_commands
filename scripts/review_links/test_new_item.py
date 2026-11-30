@@ -728,6 +728,20 @@ class NewItemTests(ServerFixture):
         self.assertFalse(path.exists())
 
 
+class ScheduledNoticeTests(unittest.TestCase):
+    def test_a_notice_uses_the_urgent_route_and_a_kept_notice_is_not_delivered(self) -> None:
+        notice = review_submissions.ListAssignmentNotice(staff.StaffId("staff-producer"), "producer", "Fix the page.")
+        for word, code, delivered in (("SENT", 0, True), ("KEPT", 0, False), ("QUEUED", 1, True)):
+            with self.subTest(outcome=word):
+                result = subprocess.CompletedProcess([], code, f"{word}: fixture\n", "")
+                with (mock.patch.object(subprocess, "run", return_value=result) as run,
+                      redirect_stderr(io.StringIO())):
+                    self.assertEqual(new_item._deliver_scheduled_notice(notice, "L7", "review:notice"), delivered)  # pyright: ignore[reportPrivateUsage]
+                argv = cast(list[str], run.call_args.args[0])
+                self.assertIn("--urgent", argv)
+                self.assertEqual(argv[argv.index("--recipient-kind") + 1], "producer")
+
+
 class NewItemServerTests(unittest.TestCase):
     def test_scheduled_send_checks_the_live_words_limit_only_on_first_filing(self) -> None:
         server = test_serve.ReviewLinksServerTests()

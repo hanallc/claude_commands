@@ -1126,6 +1126,41 @@ window.fetch=async (path,options={})=>{
 '''.replace('OWNER', json.dumps(OWNER.id)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_blocks_remove_clicks_in_hidden_details(self) -> None:
+        hidden = self.add("Review the earlier change", number=406, evidence="Check this inside the change of item 512.")
+        visible = self.add("Check a result", number=512)
+        with (patch.object(serve.ReviewLinksHandler, "do_POST", autospec=True,
+                           side_effect=serve.ReviewLinksHandler.do_POST) as post,
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "?q=512#sort=%23&dir=asc")
+            self.studio_review_check(r"""
+ const match=[...document.querySelectorAll('tbody tr')].find(row=>/512/.test(row.cells?.[0]?.innerText||''));
+ check(match?.closest('[data-list-item]')===row(406) && row(406).hidden && match.hidden,
+  'The text selector picks the hidden detail of item 406.');
+ const checkRemove=detail=>{
+  const button=detail.querySelector('button');
+  check(button.value==='remove','The first detail button is Remove.');
+  let clicks=0,submits=0,cancelled=false;
+  button.addEventListener('click',()=>clicks++);
+  button.form.addEventListener('submit',event=>{
+   submits++;cancelled=event.defaultPrevented;
+  });
+  button.click();
+  check(clicks===0 && submits===0,'The hidden Remove click never reaches the button or submits.');
+  button.form.requestSubmit(button);
+  check(submits===1 && cancelled,'The rendered form cancels submit before a List handler binds.');
+ };
+ checkRemove(match);
+ const collapsed=row(512).querySelector('[data-detail]');
+ check(!row(512).hidden && collapsed.hidden,'The matching item is visible with its detail closed.');
+ checkRemove(collapsed);
+ await paint();
+""")
+            post.assert_not_called()
+        self.assertEqual(the_list.load(MORTY.id, hidden.id), hidden)
+        self.assertEqual(the_list.load(MORTY.id, visible.id), visible)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_filter_chip_applies_words_before_the_search_timer_ends(self) -> None:
         _ = self.add("Deploy alpha", number=1)
         _ = self.add("Deploy beta", number=2)
@@ -1974,7 +2009,7 @@ window.fetch=()=>new Promise(resolve=>{
             return studio.split(f'data-number="{item.number}"', 1)[1].split('</tbody>', 1)[0]
 
         waiting = waiting_row()
-        self.assertIn('<form method="post" data-feedback-form>', waiting)
+        self.assertIn('<form method="post" data-feedback-form onsubmit="return false">', waiting)
         self.assertIn('data-send-receiver="morty" name="action" value="tell" disabled>Tell morty</button>', waiting)
         self.assertIn('<button name="action" value="top">Make top priority</button>'
                       + '<div class="list-parking-actions">', waiting)
@@ -5147,7 +5182,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         item = self.studio_team_question()
         alerted = threading.Event()
 
-        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> None:
+        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> None:
             self.assertTrue(key.startswith("review:"))
             if recipient == DWIGHT.id:
                 raise RuntimeError("The owner is offline.")
@@ -5180,7 +5215,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         tries = conf.read("review_links").whole("delivery_tries")
         keys: list[str] = []
 
-        def send_pending(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> str:
+        def send_pending(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> str:
             keys.append(key)
             if len(keys) == tries:
                 pending.set()
@@ -5319,7 +5354,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         _ = the_list.update(MORTY.id, source.id, {"related_to": (item.number,)}, source="morty")
         alerted = threading.Event()
 
-        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> None:
+        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> None:
             self.assertTrue(key.startswith("review:"))
             if recipient == DWIGHT.id:
                 raise RuntimeError("The owner is offline.")
@@ -9540,6 +9575,40 @@ window.fetch=async(_path,options={})=>{
                 self.assertEqual(schedule.rule.rrule, rule)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_park_width_follows_the_content_on_desktop_and_phone(self) -> None:
+        _ = self.add("Check the Park window", number=1)
+        for width in (1440, 390):
+            with self.subTest(width=width):
+                self.browser_action_sequence(r"""
+ const toggle=form.querySelector('[data-later-toggle]');
+ const menu=form.querySelector('[data-later-menu]');
+ const preset=menu.querySelector('[data-later-preset="week"]');
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ function checkBounds(){
+  const box=menu.getBoundingClientRect();
+  check(box.left>=15 && box.right<=document.documentElement.clientWidth-15,
+   'Park fits inside the viewport: '+JSON.stringify(box));
+  check(menu.scrollWidth===menu.clientWidth,'Park has no horizontal overflow.');
+ }
+ toggle.click();
+ await paint();
+ const initial=menu.offsetWidth;
+ preset.querySelector('small').textContent='Wednesday at 09:00';
+ await paint();
+ check(menu.offsetWidth>initial,'A longer preset makes Park wider: '+initial+' -> '+menu.offsetWidth);
+ checkBounds();
+ menu.querySelector('[data-later-choose]').click();
+ await paint();
+ checkBounds();
+ const custom=menu.querySelector('[data-later-custom]');
+ check(custom.getBoundingClientRect().width<=menu.clientWidth,'The date and schedule controls fit.');
+ const calendar=custom.querySelector('[data-later-grid]').getBoundingClientRect();
+ const schedule=custom.querySelector('[data-schedule-fields]').getBoundingClientRect();
+ check(innerWidth>1100 ? schedule.left>=calendar.right : schedule.top>=calendar.bottom,
+  'The schedule stays beside the calendar on desktop and below it on the phone.');
+""", add_item=False, reduced_motion=True, window_size=(width, 900))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_park_opens_the_shared_picker_and_submits_the_chosen_time(self) -> None:
         self.browser_action_sequence(r"""
  Date.now=()=>Date.parse('2026-12-02T13:00:00Z');
@@ -11629,7 +11698,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             current = the_list.load(MORTY.id, identity)
             markup = (list_page.render(root, include_counts=False, status=status).decode() if full_page else
                       list_page.action_state(MORTY.id, current, status=status, include_detail=True).get("detail_html", ""))
-            feedback = markup.split('<form method="post" data-feedback-form>', 1)[1].split('</form>', 1)[0]
+            feedback = markup.split('<form method="post" data-feedback-form onsubmit="return false">', 1)[1].split('</form>', 1)[0]
             fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', feedback))
             button = re.search(r'<button[^>]+value="question"[^>]+>', feedback)
             assert button is not None
@@ -11981,7 +12050,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         item = self.add("The item with four questions")
         cases = (("Already answered?", question_outcome()), ("Sent to the owner?", question_outcome()),
                  ("The owner refused?", question_outcome("refused", "The owner is offline.")),
-                 ("What happened?", (send_result.UnconfirmedSendOutcome(), "The response is missing.")))
+                 ("What happened?", question_outcome("retry", "Another sender owns the key.")))
         for words, outcome in cases:
             current = the_list.load(MORTY.id, item.id)
             delivery = list_page.submit(root, urlencode(self.fields(current, "question", words=words)), status)
@@ -14698,8 +14767,7 @@ const park=preset=>card=>{
         tries = conf.read("review_links").whole("delivery_tries")
         attempts: dict[tuple[staff.StaffId, str], int] = {}
 
-        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str,
-                 **_options: bool) -> Literal["pending"] | None:
+        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str, **_options: str) -> Literal["pending"] | None:
             delivery = recipient, key
             attempts[delivery] = attempts.get(delivery, 0) + 1
             pending_tries = tries if "Words for second Park." in message else int(
@@ -16425,9 +16493,7 @@ window.fetch=async(_path,options={})=>{
         self.assertEqual(the_list.feedback_requests(the_list.load(MORTY.id, item.id)),
                          {key: replace(value, state="sent") for key, value in the_list.feedback_requests(saved).items()})
         delivery = list_page.submit(root, urlencode(self.fields(item, "remove")))
-        def fail_message(recipient: staff.StaffId, _sender: str, _message: str, *, key: str,
-                         urgent: bool = False) -> None:
-            self.assertFalse(urgent)
+        def fail_message(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> None:
             self.assertTrue(key.startswith("review:"))
             if recipient == MORTY.id:
                 raise RuntimeError("fixture offline")
@@ -16512,7 +16578,7 @@ window.fetch=async(_path,options={})=>{
         other = self.add("Mark this item read")
         delivery = list_page.submit(root, urlencode(self.fields(item, "tell", words="Keep these words.")))
         entered, release = threading.Event(), threading.Event()
-        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> None:
+        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> None:
             self.assertTrue(key.startswith("review:"))
             entered.set()
             if not release.wait(TEST_HANG_GUARD_SECS):
