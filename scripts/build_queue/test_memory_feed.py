@@ -58,6 +58,7 @@ from scripts.herdr import herdr
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.lint.memory_test_support import write_pressure_reading
 from scripts.lib import atomic_file, build_folders, conf, test_hang_guard, waits
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.process_group import run_process_group
 from scripts.review_links import console_theme, page_frame, review_link, test_page_frame, test_serve
@@ -239,6 +240,7 @@ def fixture_published_view(reading: admission_records.QueueRead) -> queue_snapsh
 
 def write_outside_queue_fixture(root: Path, *, siblings: tuple[int, ...] = ()) -> staff.StaffSnapshot:
     """Write process trees and staff for a private CPU time reading."""
+    write_session_retries_fixture(root)
     _ = write_config_fixture(root / "test_times.conf",
         "[direct_test]\n# whole: 1..\ndirect_test.time_limit_seconds=120\n")
     runner = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),

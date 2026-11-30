@@ -2,13 +2,16 @@
 
 from collections.abc import Iterator
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 import unittest
-from typing import final
+from typing import cast, final, override
 from unittest.mock import patch
 
+from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_records
 
 
@@ -34,6 +37,31 @@ class TranscriptScanTests(unittest.TestCase):
 
 @final
 class SessionRegistryFolderTests(unittest.TestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.retry_config = Path()
+
+    @override
+    def setUp(self) -> None:
+        config = Path(self.enterContext(TemporaryDirectory()))
+        self.retry_config = config / "session_retries.conf"
+        _ = write_config_fixture(self.retry_config, "registry_reads=4\nregistry_delay_seconds=0.1\n")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)})))
+
+    def test_retry_policy_reads_the_current_fixture_values(self) -> None:
+        self.assertEqual(session_records.retry_policy(), session_records.SessionRetryPolicy(4, 0.1))
+        _ = write_config_fixture(self.retry_config, "registry_reads=1\nregistry_delay_seconds=0\n")
+        self.assertEqual(session_records.retry_policy(), session_records.SessionRetryPolicy(1, 0))
+
+    def test_retry_policy_refuses_values_outside_the_limits(self) -> None:
+        for key, value in (("registry_reads", "0"), ("registry_reads", "2.5"),
+                           ("registry_delay_seconds", "-0.1"), ("registry_delay_seconds", "inf")):
+            with self.subTest(key=key, value=value):
+                _ = write_config_fixture(self.retry_config, "registry_reads=4\nregistry_delay_seconds=0.1\n")
+                _ = write_config_fixture(self.retry_config, f"{key}={value}\n")
+                with self.assertRaisesRegex(conf.Unusable, key):
+                    _ = session_records.retry_policy()
+
     def test_missing_registry_preserves_unknown_evidence(self) -> None:
         directory = Path(self.enterContext(TemporaryDirectory())) / "sessions"
         with patch.object(session_records, "sessions_dir", return_value=directory):

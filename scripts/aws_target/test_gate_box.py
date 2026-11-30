@@ -1059,6 +1059,22 @@ elif name == 'runuser':
         self.assertIn(f'"$(awk {shlex.quote(gate_box.MEMORY_USED_AWK)} /proc/meminfo)"', loop)
         self.assertIn("output.write(f'gate_pid={os.getpid()}\\n')", gate_box.CANDIDATE_GUEST)
 
+    def test_a_production_box_writes_the_spot_notice_once(self) -> None:
+        self.assertNotIn('read_spot_notice', gate_box.log_push_loop({}, 5))
+        box = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tools = box / 'bin'
+        tools.mkdir()
+        curl = tools / 'curl'
+        _ = curl.write_text('#!/bin/sh\necho call >> "$box_dir/calls"\nprintf \'{"action": "terminate"}\'\n')
+        curl.chmod(0o700)
+        script = (f'set -eu\nbox_dir={shlex.quote(str(box))}\nexport box_dir\n' + gate_box.spot_notice_read()
+                  + 'read_spot_notice\nread_spot_notice\n')
+        _ = subprocess.run(['bash', '-c', script], check=True, timeout=TEST_HANG_GUARD_SECS,
+                           env={**os.environ, 'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}'})
+        self.assertEqual((box / 'timeline.log').read_text(), gate_box.SPOT_NOTICE_PREFIX + '{"action": "terminate"}\n')
+        self.assertEqual((box / 'calls').read_text().split(), ['call', 'call'])
+        self.assertIn('        read_spot_notice\n', gate_box.log_push_loop({'production': 'true'}, 5))
+
     def test_boot_failure_waits_for_the_log_upload_that_runs(self) -> None:
         # Before this wait, the log upload that ran at the failure lived on after the boot script ended.
         # It wrote into the box folder later, and a late log PUT could replace the final log.
