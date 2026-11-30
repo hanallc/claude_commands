@@ -137,8 +137,12 @@ def handle(payload: Mapping[str, object], environment: Mapping[str, str]) -> Cle
     if payload.get("hook_event_name") != "SessionEnd":
         owner = record.by_current_session(proof.old_id)
         if owner is not None and proof.old_id != proof.new_id:
-            _ = review_hold.import_legacy_review(review_hold.BatchRecipientKey(str(owner.id)),
-                str(proof.old_id), release_now=owner.kind != "producer")
+            try:
+                _ = review_hold.import_legacy_review(review_hold.BatchRecipientKey(str(owner.id)),
+                    str(proof.old_id), release_now=owner.kind != "producer")
+            except (OSError, ValueError) as error:
+                # The old hold stays on disk for the global sweep; the identity update must still run.
+                print(f"staff identity: legacy review import: {error}", file=sys.stderr)
         try:
             _ = staff.update_current_session(proof.old_id, proof.new_id)
         except staff.StaffNotFound:

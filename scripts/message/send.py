@@ -2085,6 +2085,12 @@ def mark_batch_submitting(key: str) -> None:
         start_batch_submission(states[key], pid, owner.start)
 
 
+def batch_submission_started(key: str) -> bool:
+    """Tell whether the batch reached its final transport write."""
+    attempt = read_key_states().get(key, {"last": {}}).get("batch_submission")
+    return attempt is not None and attempt["stage"] == "submitting"
+
+
 def retry_batch_submission(key: str) -> None:
     """Allow retry after a definite refusal."""
     with key_states(require_readable=True) as states:
@@ -6569,7 +6575,8 @@ def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: Recipi
             record_released_acceptances(batch.messages, staff_queue_key(staff.StaffId(key.value)), now().timestamp())
         if confirmed:
             settlement = review_hold.BatchSettlement.ACCEPTED
-        elif isinstance(result, UncertainBatchDelivery):
+        elif isinstance(result, UncertainBatchDelivery) or (
+                result.outcome == "pending" and batch_submission_started(batch.receipt)):
             settlement = review_hold.BatchSettlement.UNCERTAIN
         return result
     finally:

@@ -121,6 +121,22 @@ class StaffSessionIdentityTests(StaffTestCase):
             finally:
                 case.doCleanups()
 
+        with self.subTest(first_event="clear with an unreadable old review hold"):
+            case = StaffSessionIdentityTests()
+            case.setUp()
+            try:
+                row = case.fixture.worker
+                hold = Path.home() / ".local/state/adhoc_review/.holds" / f"{row.current_session}.json"
+                hold.parent.mkdir(parents=True, exist_ok=True)
+                _ = hold.write_text("{not json", encoding="utf-8")
+                case.record_start()
+                current = staff.by_id(row.id)
+                assert current is not None
+                self.assertEqual(current.current_session, case.fixture.new_id)
+                self.assertEqual(hold.read_text(encoding="utf-8"), "{not json")
+            finally:
+                case.doCleanups()
+
         with self.subTest(pane_key="another process"):
             case = StaffSessionIdentityTests()
             case.setUp()

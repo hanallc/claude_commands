@@ -186,7 +186,6 @@ class RecipientBatchState:
     paused: tuple[SavedBatchPauseTransfer, ...] = ()
     legacy_sources: tuple[str, ...] = ()
     release_legacy: bool = False
-    uncertain: tuple[ReservedMessageBatch, ...] = ()
 
     @property
     def committed(self) -> tuple[ReviewMessage, ...]:
@@ -285,10 +284,6 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
                        _read_messages(cast(list[dict[str, str | float | bool]], item["messages"])),
                        str(item.get("urgent_id", "")))
                    for item in cast(list[dict[str, object]], value.get("paused", [])))
-    uncertain = tuple(ReservedMessageBatch(str(item["id"]),
-                       _read_messages(cast(list[dict[str, str | float | bool]], item["messages"])),
-                       str(item.get("urgent_id", "")))
-                      for item in cast(list[dict[str, object]], value.get("uncertain", [])))
     saved = (*legacy, *messages)
     if _is_legacy_review(value):
         saved = tuple(item if item.message_id else replace(item, message_id=hashlib.sha256(
@@ -297,7 +292,7 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
     return RecipientBatchState(typed_at, saved, releasing,
                               value.get("ready") is True or value.get("release_pending") is True, timer, paused,
                               tuple(cast(list[str], value.get("legacy_sources", []))),
-                              value.get("release_legacy") is True, uncertain)
+                              value.get("release_legacy") is True)
 
 
 def _read_messages(messages: list[dict[str, str | float | bool]]) -> tuple[ReviewMessage, ...]:
@@ -321,8 +316,7 @@ def _write_state(path: Path, state: RecipientBatchState) -> None:
               if isinstance(timer, ScheduledProducerTimer) else None,
               "paused": [asdict(transfer) for transfer in state.paused],
               "legacy_sources": state.legacy_sources,
-              "release_legacy": state.release_legacy,
-              "uncertain": [asdict(batch) for batch in state.uncertain]}
+              "release_legacy": state.release_legacy}
     write_text_atomic(path, json.dumps(record), new_file_mode=0o600)
 
 
@@ -984,6 +978,16 @@ class BatchSettlement(Enum):
     UNCERTAIN = "the batch may have reached the recipient"
 
 
+def uncertain_batch_log(path: Path) -> Path:
+    """Name the audit file of batches that may have reached the recipient."""
+    return path.with_name(path.stem + ".uncertain.jsonl")
+
+
+def _record_uncertain_batch(path: Path, batch: ReservedMessageBatch, at: float) -> None:
+    with uncertain_batch_log(path).open("a", encoding="utf-8") as log:
+        _ = log.write(json.dumps({"at": at, **asdict(batch)}) + "\n")
+
+
 def settle_producer_batch(key: BatchRecipientKey, batch: ReservedMessageBatch, at: float,
                           settlement: BatchSettlement) -> None:
     path = key.state_path
@@ -995,7 +999,8 @@ def settle_producer_batch(key: BatchRecipientKey, batch: ReservedMessageBatch, a
         if state.releasing != batch:
             raise ValueError("the producer batch reservation changed")
         if settlement is BatchSettlement.UNCERTAIN:
-            state = replace(state, releasing=NoReservedMessageBatch.EMPTY, uncertain=(*state.uncertain, batch))
+            _record_uncertain_batch(path, batch, at)
+            state = replace(state, releasing=NoReservedMessageBatch.EMPTY)
             _write_state(path, state)
         elif settlement is BatchSettlement.ACCEPTED:
             state = replace(state, releasing=NoReservedMessageBatch.EMPTY)

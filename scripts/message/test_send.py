@@ -2714,6 +2714,24 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(send.send(local_options(args)).outcome, "kept")
         self.assertEqual(len(self.relayed), 1)
 
+    def test_an_uncertain_live_submission_settles_at_once_and_frees_the_next_batch(self) -> None:
+        at = self.producer_batch()
+        self.assertEqual(self.send_producer("Report before the lost reply.").outcome, "kept")
+        key = review_hold.BatchRecipientKey(str(self.staff_rows["recipient"].id))
+        due = at + timedelta(seconds=60)
+        with (mock.patch.object(send, "now", return_value=due),
+              mock.patch.object(send, "send", return_value=send.Result("pending", send.POSTMASTER_UNCONFIRMED)),
+              mock.patch.object(send, "batch_submission_started", return_value=True)):
+            self.assertEqual(send.release_producer_batch(key).outcome, "pending")
+        self.assertIn("Report before the lost reply.", review_hold.uncertain_batch_log(key.state_path).read_text())
+        with mock.patch.object(send, "now", return_value=due + timedelta(seconds=1)):
+            self.assertEqual(self.send_producer("Report after the lost reply.").outcome, "kept")
+        self.release_producer_batch(due + timedelta(seconds=61))
+        delivered, = self.relayed
+        batch = self.batch_text(delivered)
+        self.assertEqual(batch.count("Report after the lost reply."), 1)
+        self.assertNotIn("Report before the lost reply.", batch)
+
     def test_producer_batch_skips_a_saved_key_without_a_repeat_window(self) -> None:
         at = self.producer_batch()
         key = ["--key", "producer-update"]
@@ -3073,8 +3091,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(urgent_thread, thread)
             self.assertEqual(urgent.count(later), 1)
             self.assertNotIn("held message in", urgent)
-            state = cast(dict[str, object], json.loads(key.state_path.read_text()))
-            self.assertIn(report, json.dumps(state["uncertain"]))
+            self.assertIn(report, review_hold.uncertain_batch_log(key.state_path).read_text())
         else:
             (first_thread, _, first), = accepted
         self.assertEqual(first_thread, thread)
@@ -4713,8 +4730,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                             if delayed_receipt:
                                 unconfirmed = send.release_producer_batch(batch_key)
                                 self.assertIsInstance(unconfirmed, send.UncertainBatchDelivery)
-                                audited = cast(dict[str, object], json.loads(batch_key.state_path.read_text()))
-                                self.assertIn(f"Notice for {fault}", json.dumps(audited["uncertain"]))
+                                self.assertIn(f"Notice for {fault}",
+                                              review_hold.uncertain_batch_log(batch_key.state_path).read_text())
                                 record, = inbox.read_text(encoding="utf-8").splitlines()
                                 self.assertIn(f"Notice for {fault}", record)
                                 _ = transcript.write_text(record + "\n", encoding="utf-8")
@@ -9584,8 +9601,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 stop_in_child(release, world, "run", argument=1, matches=lambda verb: verb == "prompt")
                 result = release()
                 self.assertIsInstance(result, send.UncertainBatchDelivery)
-                state = cast(dict[str, object], json.loads(key.state_path.read_text()))
-                self.assertIn(reports[0], json.dumps(state["uncertain"]))
+                self.assertIn(reports[0], review_hold.uncertain_batch_log(key.state_path).read_text())
                 _ = write_legacy_hold(Path.home(), thread, at + 1)
                 self.assertTrue(review_hold.import_legacy_review(key, thread, release_now=True))
                 world.locations["w2:p1"]["agent_status"] = "idle"
@@ -9950,8 +9966,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 self.assertIsInstance(release(), send.UncertainBatchDelivery)
                 (first,) = inbox.read_text().splitlines()
                 key = review_hold.BatchRecipientKey(str(worker.id))
-                state = cast(dict[str, object], json.loads(key.state_path.read_text()))
-                self.assertIn(reports[0], json.dumps(state["uncertain"]))
+                self.assertIn(reports[0], review_hold.uncertain_batch_log(key.state_path).read_text())
                 _ = write_legacy_hold(Path.home(), str(worker.current_session), at + 1, report_for="the later batch")
                 self.assertEqual(release().outcome, "sent")
                 self.assertEqual(release().detail, "no old review messages are due")
