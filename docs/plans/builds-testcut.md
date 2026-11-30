@@ -389,7 +389,7 @@ A statusline counts child of `assignment.py` loads 335 modules (128 repo modules
 
 **Ruled out:** deferring `console_text.check`, `message.sessions`, `models_registry` and `unit_config`: other loaded modules import them, and `pane_launch`, `herdr` and `session_staff` use two of them at module level.
 
-### Phase 13 — Round 12: a config fixture merge runs each layer key search once  · status: todo
+### Phase 13 — Round 12: a config fixture merge runs each layer key search once  · status: done
 
 #### Work Order
 
