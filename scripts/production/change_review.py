@@ -1083,9 +1083,7 @@ def _join_list_changes(source: Path, destination: Path, root: Path, *, backup: b
     prefix = joined.names.destination_key
     original_keys = {prefix + current: prefix + previous for previous, current in incoming.items() if previous != current}
     original_keys.update({prefix + current: f"{_owner(source)}/{previous}" for previous, current in retained.items()})
-    primary = {prefix + row["#"]: row[ITEM] for row in _changes(joined.text)
-               if prefix + row["#"] in original_keys and row.get(ITEM)}
-    updates.update(_list_items_api().remap_change_item_keys(joined.names, primary, original_keys, locks))
+    updates.update(_list_items_api().remap_change_item_keys(joined.names, original_keys, locks))
     updates[destination] = joined.text.encode()
     if backup or new is not None:
         stamp = datetime.now().strftime("%Y%m%dT%H%M%S%f")
@@ -2183,7 +2181,7 @@ class _ListItemsAPI(Protocol):
                                    ) -> investigation.ListDestination | investigation.NoListDestination: ...
 
     def remap_change_item_keys(self, names: change_routing.ListRowRemap,
-                               primary: Mapping[str, str], original_keys: Mapping[str, str],
+                               original_keys: Mapping[str, str],
                                locks: ExitStack | None) -> dict[Path, bytes]: ...
 
 

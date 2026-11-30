@@ -4026,22 +4026,30 @@ def _with_change_verdict(item: ListItem, key: str, words: str) -> ListItem:
                    updated=moment)
 
 
+def _change_key_holder(rows: Iterable[ScannedListRow], key: str) -> ScannedListRow | None:
+    """Prefer an existing report for this key, then an open item without a report."""
+    def priority(row: ScannedListRow) -> tuple[bool, bool, bool, int]:
+        report = row.item.report
+        return (not (isinstance(report, ListReport) and report.evidence_key == key),
+                row.item.state is ItemState.CLOSED, report is not NoListReport.ABSENT, row.item.number)
+
+    return min(rows, key=priority, default=None)
+
+
 def file_change_verdict_report(saved_identity: str, key: str, words: str, *, title: str
                                ) -> investigation.ListDestination | investigation.NoListDestination:
     """File a failed verdict on the item that holds the review key, or use the saved item."""
     report = ListReport(ReportKind.CHANGE, key, words if words.strip() else title)
     with record_store.list_destination_lock():
         rows = scan_list_records()
-        matches = [row for row in rows if key in row.item.reviews]
-        if len(matches) > 1:
-            raise ListError(f"{key}: more than one List item holds this change review key")
-        if not matches:
+        row = _change_key_holder((row for row in rows if key in row.item.reviews), key)
+        if row is None:
             if not saved_identity:
                 return investigation.NoListDestination.ABSENT
             matches = [row for row in rows if row.item.id == saved_identity]
             if len(matches) != 1:
                 raise ListError(f"{saved_identity}: expected one item for the change review row")
-        row, = matches
+            row, = matches
         identity = row.item.id
         report_elsewhere = any(record.item.id != identity and isinstance(saved := record.item.report, ListReport)
                                and saved.evidence_key == report.evidence_key for record in rows)
@@ -5371,32 +5379,29 @@ def _replace_list_fields(text: str, note: issues.LocatedNumberedNote, values: di
 
 
 def remap_change_item_keys(names: change_routing.ListRowRemap,
-                           primary: Mapping[str, str], original_keys: Mapping[str, str],
+                           original_keys: Mapping[str, str],
                            locks: ExitStack | None) -> dict[Path, bytes]:
     """Prepare List updates for the same write that moves the change rows."""
     if locks is not None:
         _ = locks.enter_context(record_store.list_destination_lock())
 
     records = scan_list_records()
-    primary_keys: dict[str, list[str]] = {}
-    for key, identity in primary.items():
-        primary_keys.setdefault(identity, []).append(key)
-    linked: dict[str, list[str]] = {original: [] for key, original in original_keys.items() if key not in primary}
+    linked: dict[str, list[ScannedListRow]] = {original: [] for original in original_keys.values()}
     for row in records:
         for key in linked.keys() & row.item.reviews:
-            linked[key].append(row.item.id)
-    kept_item_by_key: dict[str, str | None] = dict(primary)
+            linked[key].append(row)
+    kept_item_by_key: dict[str, str | None] = {}
     for key, original in original_keys.items():
-        candidates = linked.get(original, [])
-        kept_item_by_key[key] = primary.get(key) or (candidates[0] if len(candidates) == 1 else None)
+        holder = _change_key_holder(linked[original], original)
+        kept_item_by_key[key] = holder.item.id if holder is not None else None
 
     def review_keys(item: ListItem) -> tuple[str, ...]:
-        keys = (*map(names.key, item.reviews), *sorted(primary_keys.get(item.id, ())))
-        return _assigned_review_keys(keys, item.id, kept_item_by_key)
+        return _assigned_review_keys(map(names.key, item.reviews), item.id, kept_item_by_key)
 
     def moves(item: ListItem) -> bool:
-        return (item.id in primary_keys or review_keys(item) != item.reviews
-                or isinstance(item.report, ListReport) and names.key(item.report.evidence_key) != item.report.evidence_key)
+        return (review_keys(item) != item.reviews
+                or isinstance(item.report, ListReport) and names.key(item.report.evidence_key) != item.report.evidence_key
+                or any(_remap_change_log(entry, names.key) != entry for entry in item.log))
 
     reports: dict[str, tuple[str, str]] = {}
     for row in records:
@@ -5409,8 +5414,6 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
             raise ListError(f"{key}: the join would give reports on {identity} and {row.item.id} the same evidence key")
 
     rows = [row for row in records if moves(row.item)]
-    for identity in primary_keys.keys() - {row.item.id for row in rows}:
-        raise ListError(f"{identity}: the change review Item does not exist")
     if locks is not None:
         for keeper in sorted({row.keeper for row in rows}):
             _ = locks.enter_context(_store(keeper).locked())

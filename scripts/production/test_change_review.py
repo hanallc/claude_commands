@@ -3271,6 +3271,32 @@ class ActionTest(unittest.TestCase):
         reviewed = change_review.review_snapshot(self.path).reviewed[0]
         self.assertEqual((reviewed[change_review.ITEM], reviewed["Verdict"]), (current.id, f"not works: {words}"))
 
+    def test_cli_failed_verdict_uses_the_open_item_with_a_legacy_duplicate_link(self) -> None:
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                        "--change", "Manual change", "--check", "Read", "--see", "Result"),
+                         (0, "C81\n", ""))
+        key = "change-review/C81"
+        old = change_review.pending(self.path)[-1][change_review.ITEM]
+        _ = the_list.close(KEEPER_ID, old, "Finished", source="test")
+        old_path = the_list.folder(KEEPER_ID) / f"{old}.md"
+        old_bytes = old_path.read_bytes()
+        current = the_list.add(KEEPER_ID, "Current work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, current.id, (key,), source="test")
+        _ = old_path.write_bytes(old_bytes)
+        closed = the_list.load(KEEPER_ID, old)
+        self.assertEqual(closed.reviews, (key,))
+
+        words = "The shield is missing."
+        code, _, error = run("verdict", "--production", DOC, "--list", str(self.path),
+                             "--row", "C81", "--verdict", f"not works: {words}")
+
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(the_list.load(KEEPER_ID, old), replace(closed, reviews=()))
+        self.assertEqual(the_list.load(KEEPER_ID, current.id).report,
+                         the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
+        reviewed = change_review.review_snapshot(self.path).reviewed[0]
+        self.assertEqual((reviewed[change_review.ITEM], reviewed["Verdict"]), (current.id, f"not works: {words}"))
+
     def test_add_and_backfill_ignore_a_list_number_in_a_change_trailer(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         repo, _, head = origin_commits(self.path.parent)
@@ -3397,6 +3423,23 @@ class ActionTest(unittest.TestCase):
             _ = change_review.join_lists("natedev", "linus")
         self.assertEqual(change_review.pending(target)[0][change_review.ITEM], item.id)
         self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, ("linus/C1",))
+
+    def test_join_preserves_a_manual_link_move_with_a_stale_item_cell(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(source),
+                                        "--change", "Manual change", "--check", "Read", "--see", "Result"),
+                         (0, "C1\n", ""))
+        old = change_review.pending(source)[0][change_review.ITEM]
+        _ = the_list.close(KEEPER_ID, old, "Finished", source="test")
+        current = the_list.add(KEEPER_ID, "Current work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        current = the_list.link(KEEPER_ID, current.id, ("natedev/C1", "another/C2"), source="test")
+        closed = the_list.load(KEEPER_ID, old)
+
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus")
+
+        self.assertEqual(the_list.load(KEEPER_ID, current.id), replace(current, reviews=("linus/C1", "another/C2")))
+        self.assertEqual(the_list.load(KEEPER_ID, old), closed)
 
     def test_join_keeps_only_the_item_named_in_the_retained_row(self) -> None:
         source = self.path.parent / "change-review - natedev.md"
