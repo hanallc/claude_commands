@@ -1,14 +1,14 @@
 """Read AWS availability and check AWS spending in child processes of the admission service.
 
-One availability reading or one spending check costs most of a second of Python CPU time. On a thread of the service,
-that time holds the Python lock, and the loop thread then answers status reads late. A child process has its own
-Python lock.
+The child processes keep AWS reads outside the admission service's Python lock.
+The spending child retains the inputs and results it can reuse.
 """
 from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from functools import partial
 from importlib import import_module
 import os
 from pathlib import Path
@@ -23,6 +23,7 @@ from scripts.production.gate_routes import SuiteMode
 
 if TYPE_CHECKING:
     from scripts.aws_target.gate_dispatch import GateDispatchBinding
+    from scripts.aws_target.ledger import GateSpendingReader
 
 PROVIDER_MODULE = "scripts.aws_target.cloud_gate"
 UNAVAILABLE_PROVIDER = "AWS availability is unavailable"
@@ -57,7 +58,8 @@ class ScalerReadingFailed(Exception):
     """The child process gave no answer."""
 
 
-def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int) -> Eligibility:
+def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int, *,
+                      spending_reader: GateSpendingReader | None = None) -> Eligibility:
     """Check one more AWS gate against the open bookings and the granted gates that their workers have yet to book."""
     from scripts.aws_target import gate_dispatch, ledger as aws_ledger
     from scripts.aws_target.config import account_settings_path
@@ -65,8 +67,14 @@ def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int) -> El
     from scripts.lib import conf
 
     try:
-        book = aws_ledger.CostLedger(target_config.ssh_target_state_directory("aws").resolve())
-        evidence = book.read_snapshot()
+        if spending_reader is None:
+            book = aws_ledger.CostLedger(target_config.ssh_target_state_directory("aws").resolve())
+            evidence = book.read_snapshot()
+            decide = partial(book.gate_booking_refusal, evidence)
+        else:
+            snapshot = spending_reader.read_snapshot()
+            evidence = snapshot.evidence
+            decide = partial(spending_reader.gate_booking_refusal, snapshot)
         booked = {row.attempt for row in evidence.gate_reservations if aws_ledger.gate_is_open(row)}
         values = conf.read_or_repository("cloud_gate")
         offered = aws_ledger.gate_booking(values, "placement-preview", now, now + values.whole("lifetime_minutes") * 60)
@@ -81,7 +89,7 @@ def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int) -> El
                 if record.state != "prelaunch" or any(folder.name in booked for folder in record.folders):
                     continue
             evidence.gate_reservations.append(replace(offered, attempt=binding.claim.claim_id))
-        reason = book.gate_booking_refusal(evidence, account_settings_path(), offered)
+        reason = decide(account_settings_path(), offered)
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
         return placement.TemporaryExclusion(f"{SPENDING_UNAVAILABLE} {error}")
     return placement.TemporaryExclusion(reason) if reason else placement.AllowedHost()
@@ -173,10 +181,11 @@ def _end(process: subprocess.Popen[bytes]) -> None:
     _ = process.wait()
 
 
-def _answer(provider: _Provider, request: _AvailabilityRequest | _SpendingRequest) -> Eligibility | _Failure:
+def _answer(provider: _Provider, request: _AvailabilityRequest | _SpendingRequest,
+            spending_reader: GateSpendingReader | None) -> Eligibility | _Failure:
     try:
         if isinstance(request, _SpendingRequest):
-            return aws_gate_spending(request.bindings, request.now)
+            return aws_gate_spending(request.bindings, request.now, spending_reader=spending_reader)
         try:
             result = provider.availability(mode=request.mode)
         except AttributeError:
@@ -194,13 +203,19 @@ def main() -> int:
     _ = os.dup2(2, 1)
     requests = sys.stdin.buffer
     provider = cast(_Provider, cast(object, import_module(sys.argv[1])))
+    spending_reader: GateSpendingReader | None = None
     while True:
         try:
             request = cast(_AvailabilityRequest | _SpendingRequest, pickle.load(requests))
         except EOFError:
             # The service closed the pipe: it stops or reloads.
             return 0
-        pickle.dump(_answer(provider, request), answers)
+        if isinstance(request, _SpendingRequest) and spending_reader is None:
+            from scripts.aws_target.ledger import GateSpendingReader
+            from scripts.build_targets import target_config
+
+            spending_reader = GateSpendingReader(target_config.ssh_target_state_directory("aws"))
+        pickle.dump(_answer(provider, request, spending_reader), answers)
         answers.flush()
 
 

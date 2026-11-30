@@ -139,7 +139,8 @@ class VerifyChecksFailClosedTests(unittest.TestCase):
         })
         self.admission = caller_admission(self, self.fixture.root, self.fixture.environment)
         _ = (self.fixture.root / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         controls = caller_provider_controls(self, self.admission)
         controls.set_host("natedev", placement.AllowedHost())
         self.admission.server.line_filter = self.failure_line

@@ -266,6 +266,9 @@ A whole-Mac scope overlaps every repository scope on the same target.
 Placement, status, and replay use the same assignment state.
 An eligible request can take over a kept Mac claim for cleanup while the abandoned start stays current.
 A normal step can take the place of a live speculative copy that can give way.
+An older Mac waiter's busy reading expires after its own `probe_timeout_s` plus `waiting_pass_seconds`.
+When both waiters want the same destination, an earlier or equal free reading from another key cannot grant the younger waiter during the hold.
+A strictly newer free reading for the same destination can advance the older waiter.
 
 A missing or stale `mac-linux` reading returns `EvidenceNeeded`.
 Placement waits before it considers any later candidate.
@@ -332,7 +335,10 @@ The Machine cell shows one bright Apple icon with a 🐧 badge.
 The Apple icon has a white fill and a black outline in light and dark modes.
 The cell shows the unconfirmed state next to the icon. A confirmed row shows the icon alone.
 The tooltip shows `Runs on` and `Named targets`.
-The tooltip wraps long fields and fits the visible viewport when it opens, its content changes, or the window changes size.
+The tooltip keeps label and title words intact. Long values wrap or clip in the value column.
+On a viewport 900 px or wider, a step tooltip with a Folder can grow to 36rem, so each label and the title use one line.
+A step tooltip with program memory charts is 36rem wide on such a viewport, and the charts fill that width.
+The tooltip fits the visible viewport when it opens, its content changes, or the window changes size.
 The tooltip clips content that exceeds the available height and lets clicks reach the rows beneath it.
 The memory column shows `on mac-linux`. The vCPU column shows `—`.
 The admission service reads the module counter from the current guest's placement request sidecar.
