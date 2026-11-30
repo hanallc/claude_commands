@@ -155,7 +155,8 @@ class AccountsConfigurationTests(unittest.TestCase):
             with patch.dict(os.environ, {"CONF_DIR": temporary}):
                 account_config = conf.read("accounts")
                 configured = account_config.values()
-                readers: dict[str, set[str]] = {}
+                typed_parsers = {agent_accounts.CLAUDE_CREDIT_USE_KEY: agent_accounts.parse_claude_credit_accounts}
+                readers: dict[str, set[str]] = {key: {"value"} for key in typed_parsers}
                 sources = [*(root / "scripts/accounts").glob("*.py"), *(root / "scripts/whoami").glob("*.py")]
                 for source in sources:
                     if source.name.startswith("test_"):
@@ -169,11 +170,14 @@ class AccountsConfigurationTests(unittest.TestCase):
                     with self.subTest(key=key):
                         self.assertEqual(len(kinds), 1)
                         kind = next(iter(kinds))
-                        self.assertIn(kind, ("whole", "number", "text"))
+                        self.assertIn(kind, ("whole", "number", "text", "value"))
                         if kind == "whole":
                             self.assertEqual(account_config.whole(key), int(configured[key]))
                         elif kind == "number":
                             self.assertEqual(account_config.number(key), float(configured[key]))
+                        elif kind == "value":
+                            parse = typed_parsers[key]
+                            self.assertEqual(account_config.value(key, parse, recover_invalid=False), parse(configured[key]))
                         else:
                             self.assertEqual(account_config.text(key), configured[key])
 

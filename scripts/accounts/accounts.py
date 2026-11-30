@@ -4440,7 +4440,7 @@ def claude_status_labels_on_both_machines() -> frozenset[str]:
                 raise ValueError("Invalid Accounts row.")
             fields = cast(dict[str, object], row)
             label, tool = fields.get("label"), fields.get("tool")
-            if not isinstance(label, str) or tool not in ("claude", "codex"):
+            if not isinstance(label, str) or not isinstance(tool, str) or tool not in {"claude", "codex"}:
                 raise ValueError("Invalid Accounts label or tool.")
             if tool != "claude":
                 continue
