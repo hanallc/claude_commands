@@ -20,6 +20,7 @@ from scripts.direct import progress_history
 from scripts.herdr import herdr, herdr_types, turn_end, worker_panes
 from scripts.lib import atomic_file, unit_runs
 from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import broadcast, codex_hard_stop, session_staff, showrunners, staff, worker, worker_capacity
 from scripts.production import test_worker as worker_fixture
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop
@@ -58,6 +59,7 @@ class WorkerCapacityTests(StaffTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf", "worker.stop_attempts=2\n")
         runner = fixture_member("showrunner", name="capacity-runner")
         self.parent = fixture_member(
             "unit", name="capacity-unit", parent=runner.id, worktree=staff.PresentWorktree(remote.local_machine(), self.root))
@@ -104,7 +106,7 @@ class WorkerCapacityTests(StaffTestCase):
         _ = self.enterContext(mock.patch.object(herdr, "shared_session", return_value="fixture-session"))
         _ = self.enterContext(mock.patch.object(herdr, "Herdr"))
         _ = self.enterContext(mock.patch.object(quota_state, "no_worker_mode", return_value=True))
-        _ = self.enterContext(mock.patch.object(showrunners, "load_settings_from", return_value=showrunners.ShowrunnerSettings(
+        _ = self.enterContext(mock.patch.object(showrunners, "load_settings", return_value=showrunners.ShowrunnerSettings(
             threshold_percent=1, stall_minutes=5, faults_to=FAULTS_TO, always=[])))
 
     def stop(self, first: Sequence[worker_panes.WorkerPane], *later: worker_panes.WorkerPane) -> int:

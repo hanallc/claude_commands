@@ -20,6 +20,7 @@ from scripts.direct import pass_record, progress_history
 from scripts.lib import file_lock, process_start, unit_runs
 from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.lib.transcript_test_support import compressed_copy
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
 from scripts.production import (
     behavior_check, behavior_review, record_store, session_staff, staff, the_list, update_registration, worker,
@@ -66,7 +67,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.environment["SHOWRUNNER_STATE_DIR"] = str(self.root / "showrunner")
         self.environment["ASTRA_ROLES_STATE"] = str(self.root / "astra-roles")
         config = self.root / "config"
-        _ = self.write(config / "console.conf", f"page.list.owner={self.keeper.id}\n")
+        _ = write_config_fixture(config / "console.conf", f"page.list.owner={self.keeper.id}\n")
         self.environment["CONF_DIR"] = str(config)
         self.environment["USER_ZONE"] = "UTC"
         self.environment["STAFF_FILE"] = str(self.write(self.root / "staff.json", self.identities.record.encode()))

@@ -13,8 +13,11 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast, override
+from unittest.mock import patch
 
 from scripts.agents import remote
+from scripts.copies import shell_syntax
+from scripts.hooks import showrunner_guard
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
@@ -622,11 +625,15 @@ class ShowrunnerGuardTests(GuardFixture):
                     front, "Bash", {"command": "git config --worktree core.fixture value"}, cwd=linked))
 
     def test_shell_limits_keep_completed_git_writes(self) -> None:
+        _ = (Path(self.environment["CONF_DIR"]) / "copies.conf").write_text(
+            "# whole: 1..\nmax_shell_work=1024\n\n"
+            + "# whole: 1..\nmax_syntax_depth=8\n")
         recursive = 'bash -c "$script"'
+        long_input = "x" * 1200
         for front in ("claude", self.codex_front):
             for tail, limit in (
-                ("# " + "x" * 140_000, "work limit"),
-                ("(" * 40 + "true" + ")" * 40, "nesting limit"),
+                ("# " + long_input, "work limit"),
+                ("( " * 12 + "true" + " )" * 12, "nesting limit"),
                 (f"script={shlex.quote(recursive)}; {recursive}", "nesting limit"),
             ):
                 with self.subTest(front=Path(front).name, suffix=tail[:55]):
@@ -638,9 +645,22 @@ class ShowrunnerGuardTests(GuardFixture):
                     self.assertIn(limit, result.stderr)
 
             with self.subTest(front=Path(front).name, suffix="later heredoc"):
-                script = "cat <<FIRST; cat <<LATE\n$(git add source.py)\nFIRST\n" + "x" * 140_000 + "\nLATE"
+                script = "cat <<FIRST; cat <<LATE\n$(git add source.py)\nFIRST\n" + long_input + "\nLATE"
                 result = self.run_front(front, "Bash", {"command": script})
                 self.assertIn("Git add changes a protected checkout", self.assert_deny(result))
+
+    def test_shell_target_scope_limit_merges_alternative_states(self) -> None:
+        directory = Path(self.environment["CONF_DIR"])
+        command = "if fixture; then value=a; else value=b; fi; git add source.py"
+        with patch.dict(os.environ, self.environment, clear=True):
+            for limit, operation_count in ((1, 1), (2, 2)):
+                with self.subTest(limit=limit):
+                    _ = (directory / "showrunner_write_guard.conf").write_text(
+                        f"# whole: 1..\nmax_shell_target_scopes={limit}\n")
+                    targets = showrunner_guard.ShellTargets(self.main, shell_syntax.ShellBudget())
+                    changes = tuple(operation for operation in targets.scan(command)
+                                    if isinstance(operation, showrunner_guard.GitChange))
+                    self.assertEqual(changes, (showrunner_guard.GitChange("add", (self.main,)),) * operation_count)
 
     def test_agent_refusal_names_the_review_route_and_permitted_paths(self) -> None:
         result = self.run_front("claude", "Agent", {"subagent_type": "Explore"}, cwd=self.outside)
