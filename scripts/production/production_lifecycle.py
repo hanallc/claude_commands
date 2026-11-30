@@ -23,7 +23,7 @@ from typing import NamedTuple, cast
 
 
 from scripts.production import ci_points, investigation, session_staff, staff, unit_config
-from scripts.agents import pane_record, stop_resume
+from scripts.agents import pane_record, shutdown, stop_resume
 from scripts.lib import git_files, land_main, main_publish, main_push_lock, main_sync, origin_deletion
 from scripts.herdr import herdr, worker_panes
 from scripts.agents.remote import local_machine
@@ -57,7 +57,7 @@ from scripts.production.update_registration import (
 
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.process_failure import failure_detail
-from scripts.lib import berth_board
+from scripts.lib import berth_board, conf
 from scripts.worktree import purge, worktrees
 from scripts.worktree.worktrees import main_checkout, release_worktree_pair
 
@@ -535,7 +535,7 @@ def branch_merge_state(production: Production, branch: str) -> BranchMergeState:
     return BranchMergeState.MERGED if landed else BranchMergeState.UNMERGED
 
 
-def units(runner: staff.StaffRow, record: staff.StaffSnapshot) -> tuple[UnitRow, ...]:
+def units(runner: staff.StaffRow, record: staff.StaffSnapshot, *, permit_pending: bool = False) -> tuple[UnitRow, ...]:
     """The runner's unit rows in staff order; a parked retirement names the branch, else git does."""
     resolver = session_staff.RowResolver(record)
     rows = record.find(kind="unit", parent=runner.id)
@@ -551,9 +551,9 @@ def units(runner: staff.StaffRow, record: staff.StaffSnapshot) -> tuple[UnitRow,
         if isinstance(row.worktree, staff.WorktreeUnfilled):
             raise LifecycleStop("retire", "held", f"{name}: worktree is unfilled")
         found = unit_branch(row, resolver)
-        if not isinstance(found, session_staff.Branch):
+        if not isinstance(found, session_staff.Branch) and not permit_pending:
             raise LifecycleStop("retire", "held", f"{name}: {found.reason}")
-        branch = found.name
+        branch = found.name if isinstance(found, session_staff.Branch) else ""
         parsed.append(UnitRow(name, row, row.worktree.path, branch))
     return tuple(parsed)
 
@@ -1102,6 +1102,43 @@ def tidy_state(production_name: str, document: Path, *, identities: QuestionStaf
     report("tidy", "ok", f"removed {names}" if removed else "no state files")
 
 
+def retire_wrap_legacy(production: Production, item: PreparedWrapUnit, record: staff.StaffSnapshot) -> bool:
+    unit = item.unit
+    require_retirable_worktrees(production, (unit,))
+    _ = stop_resume.stop_unit_workers(unit.member.id, record)
+    remaining = worker_panes.observe(unit.member.id, staff.snapshot()) if record.find(kind="worker", parent=unit.member.id) else []
+    if any(isinstance(state, (worker_panes.OpenWorker, worker_panes.UncertainWorker)) for state in remaining):
+        return False
+    _ = unit_config.park(unit.member.id, unit.worktree, item.retirement)
+    _ = purge.end_finished_worktrees(purge.Retirement(
+        production.checkout, purge.UnitRetirement(unit.member.id), unit.worktree), policy=purge.PurgeMode.REPORT)
+    _ = staff.set_worktree(unit.member.id, staff.RemovedWorktree(local_machine(), unit.worktree, staff.ParkedBranch(unit.branch)),
+                           expected=unit.member.worktree)
+    if unit.worktree.exists():
+        retire_reservations(unit.worktree)
+        _ = checked(production.checkout, "retire", "worktree", "remove", str(unit.worktree))
+        release_worktree_pair(unit.worktree)
+        report("retire", "ok", f"removed {unit.name} worktree")
+    if git(production.checkout, "show-ref", "--verify", "--quiet", f"refs/heads/{unit.branch}").returncode == 0:
+        if not branch_is_landed(production.checkout, unit.branch, production.merge_branch):
+            raise LifecycleStop("retire", "held", f"{unit.branch} has work absent from {production.merge_branch}")
+        # The preparation check also accepts equal patches after a cherry-pick.
+        _ = checked(production.checkout, "retire", "branch", "-D", unit.branch)
+        report("retire", "ok", f"deleted local {unit.branch}")
+    ref = f"refs/heads/{unit.branch}"
+    remote = git(production.checkout, "ls-remote", "--exit-code", "--heads", "origin", ref)
+    if remote.returncode == 0:
+        result = origin_deletion.delete(production.checkout, "origin", ref, remote.stdout.split()[0])
+        if isinstance(result, origin_deletion.Kept):
+            report("retire", "kept", f"{ref} on origin: {' '.join(result.reason.splitlines())}")
+        elif isinstance(result, origin_deletion.Deleted):
+            report("retire", "ok", f"deleted origin/{unit.branch}")
+    elif remote.returncode != 2:
+        raise LifecycleStop("retire", "failed", remote.stderr.strip() or f"ls-remote exited {remote.returncode}")
+    return True
+
+
+@purge.one_hold_sweep()
 def wrap(production: Production, lines: list[str], no_ci: bool,
          ci_green: CommitVerdict | VerdictMissing,
          smoke_passed: CommitVerdict | VerdictMissing, done: tuple[str, ...]) -> int:
@@ -1110,6 +1147,11 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     enrolled = staff.declares_merge_checkout(lines)
     if isinstance(status, ProductionPlanned):
         raise LifecycleStop("wrap", "held", "production must be running")
+    policy = purge.purge_policy()
+    if isinstance(policy, purge.PolicyUnavailable):
+        _ = purge.end_finished_worktrees(purge.Retirement(
+            production.checkout, purge.UnitRetirement(""), production.checkout), policy=policy)
+        return 1
     if enrolled:
         main = session_staff.production_session_directory(production.doc, production.checkout)
         for path in (production.doc, production.log):
@@ -1121,8 +1163,10 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     if isinstance(state, PlanPending):
         raise LifecycleStop("wrap", "held", "merge branch does not exist")
     runner = production.owner
-    rows = units(runner, record)
-    require_retirable_worktrees(production, rows)
+    rows = (units(runner, record) if policy is purge.PurgeMode.REPORT else
+            units(runner, record, permit_pending=True))
+    if policy is purge.PurgeMode.REPORT:
+        require_retirable_worktrees(production, rows)
     checkpoints = merged_checkpoints(production, record=record)
     if isinstance(status, ProductionRunning):
         for item in close_out_items(lines):
@@ -1130,12 +1174,13 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
                 raise LifecycleStop("close-out", "held", f'{item} is not recorded done; finish it or get the owner\'s OK, then pass --close-out-done "{item}"')
             report("close-out", "ok", f"{item} (recorded done)")
     require_document_receipt(runner.id)
-    prepared = prepare_wrap_units(production, rows)
+    prepared = ({item.unit.worktree: item for item in prepare_wrap_units(production, rows)}
+                if policy is purge.PurgeMode.REPORT else {})
     tip = checked(production.checkout, "wrap", "rev-parse", "HEAD")
     commit_count = "0"
     if isinstance(status, ProductionRunning):
         ci_steps(production, tip, no_ci, ci_green, smoke_passed)
-        for unit in rows:
+        for unit in rows if policy is purge.PurgeMode.REPORT else ():
             if unit.worktree.exists():
                 worktree_status = checked(unit.worktree, "worktree", "status", "--short")
                 if worktree_status:
@@ -1167,46 +1212,22 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
         _ = capture_release(production.name, record=record)
     record_wrap_merge_branch(production)
     kept: set[Path] = set()
-    for item in prepared:
-        unit = item.unit
-        require_retirable_worktrees(production, (unit,))
-        _ = stop_resume.stop_unit_workers(unit.member.id, record)
-        remaining = worker_panes.observe(unit.member.id, staff.snapshot()) if record.find(kind="worker", parent=unit.member.id) else []
-        if any(isinstance(state, (worker_panes.OpenWorker, worker_panes.UncertainWorker)) for state in remaining):
-            held = True
-            continue
-        _ = unit_config.park(unit.member.id, unit.worktree, item.retirement)
-        ended = purge.end_finished_worktrees(purge.Retirement(
-            production.checkout, purge.UnitRetirement(unit.member.id), unit.worktree))
-        if ended.mode is purge.PurgeMode.REMOVE and not purge.removed_checkout(
-                ended.results.get(unit.worktree), unit.worktree):
+    for unit in rows:
+        request = shutdown.RetiringUnit(production, unit.name, unit.worktree, unit.branch, unit.member)
+        try:
+            outcome = shutdown.retire_unit(request, settings=conf.read("production"), record=record, policy=policy,
+                                           legacy_wrap=lambda: retire_wrap_legacy(production, prepared[unit.worktree], record))
+            pending = (shutdown.report_retirement(request, outcome) if policy is purge.PurgeMode.REMOVE
+                       else int(isinstance(outcome, shutdown.RetirementPending)))
+        except (OSError, ValueError, staff.StaffRefused, shutdown.RetirementRefused,
+                worktrees.Refused, subprocess.SubprocessError) as error:
+            if policy is purge.PurgeMode.REPORT:
+                raise
+            report("retire", "held", f"{unit.worktree}: {error}")
+            pending = 1
+        if pending:
             kept.add(unit.worktree)
-            continue
-        _ = staff.set_worktree(unit.member.id, staff.RemovedWorktree(local_machine(), unit.worktree, staff.ParkedBranch(unit.branch)),
-                               expected=unit.member.worktree)
-        if ended.mode is purge.PurgeMode.REMOVE:
-            continue
-        if unit.worktree.exists():
-            retire_reservations(unit.worktree)
-            _ = checked(production.checkout, "retire", "worktree", "remove", str(unit.worktree))
-            release_worktree_pair(unit.worktree)
-            report("retire", "ok", f"removed {unit.name} worktree")
-        if git(production.checkout, "show-ref", "--verify", "--quiet", f"refs/heads/{unit.branch}").returncode == 0:
-            if not branch_is_landed(production.checkout, unit.branch, production.merge_branch):
-                raise LifecycleStop("retire", "held", f"{unit.branch} has work absent from {production.merge_branch}")
-            # The preparation check also accepts equal patches after a cherry-pick.
-            _ = checked(production.checkout, "retire", "branch", "-D", unit.branch)
-            report("retire", "ok", f"deleted local {unit.branch}")
-        ref = f"refs/heads/{unit.branch}"
-        remote = git(production.checkout, "ls-remote", "--exit-code", "--heads", "origin", ref)
-        if remote.returncode == 0:
-            result = origin_deletion.delete(production.checkout, "origin", ref, remote.stdout.split()[0])
-            if isinstance(result, origin_deletion.Kept):
-                report("retire", "kept", f"{ref} on origin: {' '.join(result.reason.splitlines())}")
-            elif isinstance(result, origin_deletion.Deleted):
-                report("retire", "ok", f"deleted origin/{unit.branch}")
-        elif remote.returncode != 2:
-            raise LifecycleStop("retire", "failed", remote.stderr.strip() or f"ls-remote exited {remote.returncode}")
+            held = True
     held = retire_wrap_rows(rows, record, runner, kept=frozenset(kept)) or held
     if isinstance(status, ProductionRunning):
         release_edges(production.name, record=record)

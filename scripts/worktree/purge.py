@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import ExitStack, suppress
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 import fcntl
@@ -21,7 +22,7 @@ from typing import cast
 
 from scripts.agents import remote
 from scripts.disks import cleanup_old_folders as cleanup
-from scripts.lib import build_folder_lock, build_folders, conf, git_files, main_sync, removal_guard, scratch
+from scripts.lib import build_folder_lock, build_folders, conf, git_files, main_sync, removal_guard, scratch, session_move
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, create_text_atomic, sync_folder, write_text_atomic
 from scripts.lib.process_failure import failure_detail
 from scripts.message import send_budget, session_records, session_send
@@ -53,6 +54,24 @@ class PurgeMode(Enum):
     REMOVE = "remove"
 
 
+@dataclass(frozen=True)
+class PolicyUnavailable:
+    reason: str
+
+
+def purge_policy() -> PurgeMode | PolicyUnavailable:
+    try:
+        settings = conf.read("build_folders")
+        if not isinstance(settings.settings, dict):
+            return PolicyUnavailable(f"{settings.source}: {settings.settings.reason}")
+        # A readable configuration without the key selects report mode.
+        enabled = settings.value("folders.purge_finished_worktrees", _parse_purge_switch,
+                                 default=False, recover_invalid=False)
+    except (OSError, ValueError) as error:
+        return PolicyUnavailable(str(error))
+    return PurgeMode.REMOVE if enabled else PurgeMode.REPORT
+
+
 @dataclass(frozen=True, kw_only=True)
 class _CommitStatus:
     outside_main: int | None = field(default=None, compare=False)
@@ -64,6 +83,7 @@ class PurgedWorktree(_CommitStatus):
     checkout: Path
     output: Path
     registration: Path
+    hold: Path | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -156,6 +176,14 @@ def _pending_file(path: Path) -> Path:
     return state_folder().parent / "purges" / worktrees.record_file(path).name
 
 
+def _saved_identity(path: Path, value: object) -> removal_guard.Identity:
+    match value:
+        case [int(device), int(inode)] if type(device) is int and type(inode) is int and min(device, inode) >= 0:
+            return device, inode
+        case _:
+            raise _Unsafe(f"{path}: invalid saved directory identity")
+
+
 def _read_pending(path: Path) -> _Pending | None:
     try:
         if path.is_symlink():
@@ -164,13 +192,6 @@ def _read_pending(path: Path) -> _Pending | None:
     except FileNotFoundError:
         return None
 
-    def identity(value: object) -> removal_guard.Identity:
-        match value:
-            case [int(device), int(inode)] if type(device) is int and type(inode) is int and min(device, inode) >= 0:
-                return device, inode
-            case _:
-                raise _Unsafe(f"{path}: invalid saved directory identity")
-
     def tree(value: object) -> _TreeState:
         if value == {}:
             return _AbsentTree()
@@ -178,7 +199,7 @@ def _read_pending(path: Path) -> _Pending | None:
             fields = cast(dict[str, object], value)
             fingerprint = fields.get("fingerprint")
             if isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint):
-                return _TreeProof(identity(fields.get("parent")), identity(fields.get("identity")), fingerprint)
+                return _TreeProof(_saved_identity(path, fields.get("parent")), _saved_identity(path, fields.get("identity")), fingerprint)
         raise _Unsafe(f"{path}: invalid saved tree proof")
 
     if isinstance(data, dict):
@@ -196,7 +217,7 @@ def _read_pending(path: Path) -> _Pending | None:
                                 sides[Path(name)] = device, inode, stamp
                             case _:
                                 raise _Unsafe(f"{path}: invalid saved sidecar identity")
-                    return _Pending(key, identity(common), Path(registration), tree(checkout), tree(output),
+                    return _Pending(key, _saved_identity(path, common), Path(registration), tree(checkout), tree(output),
                                     proof, sides, ticket, done)
             case _:
                 pass
@@ -398,22 +419,11 @@ def _saved_unit_config(path: Path, reason: EndReason, owner: staff.StaffRow | No
     if (not isinstance(reason, UnitRetirement) or owner is None
             or not isinstance(owner.worktree, staff.PresentWorktree) or owner.worktree.path != path):
         return False
-    parked = unit_config.parked_path(owner.id)
     try:
-        for file in (path / ".unit.toml", parked):
-            _canonical(file)
-            if not stat.S_ISREG(file.lstat().st_mode):
-                return False
-        if not _git(path, "check-ignore", "--", ".unit.toml", accepted=(0, 1)).strip():
-            return False
-        live, saved = unit_config.read(path, cleanup=False), unit_config.read_parked(owner.id, cleanup=False)
+        return bool(_git(path, "check-ignore", "--", ".unit.toml", accepted=(0, 1)).strip()
+                    and unit_config.has_saved_source(owner.id, path))
     except (OSError, ValueError):
         return False
-    return (isinstance(live, unit_config.UnitConfig) and isinstance(saved, unit_config.UnitConfig)
-            and isinstance(saved.retired, unit_config.RetiredSession)
-            and replace(live, retired=saved.retired, formatting=saved.formatting) == saved
-            and (isinstance(live.retired, unit_config.NoRetiredSession) or live.retired == saved.retired)
-            and (isinstance(live.formatting, unit_config.DefaultTaploConfig) or live.formatting == saved.formatting))
 
 
 def _git_changes(checkout: git_files.Checkout, repo: Path, branch: str, findings: _Findings, *,
@@ -531,9 +541,8 @@ def _git_landing(repo: Path, branch: str, base: str, reason: EndReason, findings
     revisions = "\n".join(sorted(reflog | {orig_head} if orig_head else reflog))
     commits = _git(repo, "rev-list", head, f"^{main}", "--stdin", input_text=revisions).splitlines()
     status.append(_CommitStatus(outside_main=len(commits)))
-    findings.review.extend(f"commit not on origin/main: {commit}" for commit in commits)
-    if orig_head in commits:
-        findings.review.append(f"ORIG_HEAD: {orig_head} is absent from origin/main")
+    findings.review.extend(f"commit not on origin/main: {commit}" +
+                           (" (ORIG_HEAD)" if commit == orig_head else "") for commit in commits)
     if isinstance(reason, PublishedCheckpoint):
         if not _oid(reason.tip) or not _oid(base):
             raise _Unsafe("the checkpoint or recorded base is not a commit ID")
@@ -692,13 +701,29 @@ def remove_orphan_claim_locks(root: Path) -> tuple[Path, ...]:
     _canonical(claims)
     _managed_mac_paths(Path.home().resolve(), (root, claims))
     _clear_mounts((claims,), removal_guard.platform_mount_points())
-    pending_folder = _pending_file(root).parent
+    with worktrees.move_lock():
+        protected: set[Path] = set()
+        for file in _pending_file(root).parent.glob("*.json"):
+            try:
+                pending = _read_pending(file)
+            except (OSError, ValueError) as error:
+                _end_report(file, "", None, f"Skipped orphan claim cleanup. {error}")
+                return ()
+            if pending is not None and not pending.done:
+                protected.update(pending.sidecars)
+        return _remove_free_orphan_claims(root, claims, protected)
+
+
+def _remove_free_orphan_claims(root: Path, claims: Path, protected: set[Path]) -> tuple[Path, ...]:
     removed: list[Path] = []
-    for folder, _children, names in os.walk(claims, followlinks=False):
+    for folder, children, names in os.walk(claims, followlinks=False):
+        children[:] = [child for child in children if not child.startswith(".removal-")]
         for name in sorted(names):
             if not name.endswith(".lock") or name.removesuffix(".lock") in ("", ".", "..", ".nested-claims"):
                 continue
             file = Path(folder) / name
+            if file in protected:
+                continue
             path = root / file.relative_to(claims).with_name(name.removesuffix(".lock"))
             with suppress(OSError, ValueError):
                 expected = _sidecar_stamp(file.lstat())
@@ -706,11 +731,7 @@ def remove_orphan_claim_locks(root: Path) -> tuple[Path, ...]:
                     continue
                 _canonical(path)
                 with build_folders.build_folder_claim_lock(path, root, exclusive=True, create=False) as held:
-                    if held is None or any(
-                            pending is not None and not pending.done and file in pending.sidecars
-                            for pending in map(_read_pending, pending_folder.glob("*.json"))):
-                        continue
-                    if _remove_claim(path, root, held, expected=expected):
+                    if held is not None and _remove_claim(path, root, held, expected=expected):
                         removed.append(file)
     return tuple(removed)
 
@@ -741,6 +762,208 @@ def _check_sidecars(names: tuple[Path, ...], observed: dict[Path, build_folders.
             continue
         if path not in observed or observed[path] != approved.get(path):
             raise _Unsafe(f"{path}: a lease or claim sidecar changed")
+
+
+@dataclass(frozen=True)
+class _HeldCheckout:
+    original: Path
+    branch: str
+    wrapper: removal_guard.Identity
+    tree: removal_guard.Identity
+    fingerprint: str
+    root_ctime_ns: int
+    renamed_ns: int
+
+    def folder(self, journal: Path) -> Path:
+        return self.original.with_name(f".removal-{journal.stem}") / self.original.name
+
+
+def _hold_file(pending: _Pending) -> Path:
+    return state_folder().parent / "holds" / f"{pending.ticket}.json"
+
+
+def _read_hold(path: Path) -> _HeldCheckout | None:
+    try:
+        _canonical(path)
+        data = cast(object, json.loads(path.read_text()))
+    except FileNotFoundError:
+        return None
+    if isinstance(data, dict) and re.fullmatch(r"[a-f0-9]{32}", path.stem):
+        match cast(dict[str, object], data):
+            case {"original": str(original), "branch": str(branch), "wrapper": wrapper, "tree": tree,
+                  "fingerprint": str(fingerprint), "root_ctime_ns": int(ctime), "renamed_ns": int(renamed)}:
+                checkout = Path(original)
+                if (checkout.is_absolute() and checkout != Path("/") and ".." not in checkout.parts and branch
+                        and re.fullmatch(r"[a-f0-9]{64}", fingerprint) and ctime > 0 and renamed >= 0):
+                    return _HeldCheckout(checkout, branch, _saved_identity(path, wrapper),
+                                         _saved_identity(path, tree), fingerprint, ctime, renamed)
+            case _:
+                pass
+    raise _Unsafe(f"{path}: invalid checkout hold record")
+
+
+def _write_hold(path: Path, hold: _HeldCheckout) -> None:
+    write_text_atomic(path, json.dumps({**asdict(hold), "original": str(hold.original)}) + "\n",
+                      new_file_mode=0o600)
+
+
+def _hold_checkout(target: removal_guard.CleanupTarget, pending: _Pending, branch: str) -> None:
+    checked = target.checked
+    previous = pending.checkout
+    assert isinstance(previous, _TreeProof)
+    journal = _hold_file(pending)
+    journal.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _canonical(journal.parent)
+    name = f".removal-{pending.ticket}"
+    saved = _read_hold(journal)
+    if saved is None:
+        os.mkdir(name, mode=0o700, dir_fd=checked.parent)
+    descriptor = os.open(name, removal_guard.DIRECTORY_FLAGS, dir_fd=checked.parent)
+    try:
+        identity = removal_guard.identity(os.fstat(descriptor))
+        if removal_guard.mount_id(descriptor) != checked.mount or os.listdir(descriptor):
+            raise _Unsafe(f"{checked.path}: the hold folder is not empty or crosses a mount")
+        planned = _HeldCheckout(checked.path, branch, identity, previous.identity, previous.fingerprint,
+                                checked.info.st_ctime_ns, 0)
+        if saved is None:
+            os.fsync(checked.parent)
+            _write_hold(journal, planned)
+        elif saved != planned:
+            raise _Unsafe(f"{checked.path}: the hold record changed")
+        removal_guard.check_cleanup(checked, target.approval)
+        removal_guard.require_identity(checked.parent, name, identity)
+        session_move.rename_exclusive(checked.parent, checked.name, descriptor, checked.name)
+        moved = os.stat(checked.name, dir_fd=descriptor, follow_symlinks=False)
+        if cleanup.entry_stamp(moved)[:-1] != cleanup.entry_stamp(checked.info)[:-1]:
+            raise _Unsafe(f"{planned.folder(journal)}: the checkout changed during the hold rename")
+        _write_hold(journal, replace(planned, renamed_ns=moved.st_ctime_ns))
+    finally:
+        os.close(descriptor)
+
+
+def _held_path(pending: _Pending, checkout: Path, branch: str) -> Path | None:
+    journal = _hold_file(pending)
+    saved = _read_hold(journal)
+    if saved is None:
+        return None
+    folder = saved.folder(journal)
+    if (saved.original != checkout or saved.branch != branch or not isinstance(pending.checkout, _TreeProof)
+            or saved.tree != pending.checkout.identity or saved.fingerprint != pending.checkout.fingerprint):
+        raise _Unsafe(f"{journal}: the hold does not match the pending purge")
+    if not _present(folder):
+        return None
+    _canonical(folder)
+    if (removal_guard.identity(folder.parent.lstat()) != saved.wrapper
+            or removal_guard.identity(folder.lstat()) != saved.tree):
+        raise _Unsafe(f"{folder}: the held checkout changed identity")
+    return folder
+
+
+def _checked_hold(stack: ExitStack, journal: Path, hold: _HeldCheckout) -> removal_guard.CleanupTarget:
+    folder = hold.folder(journal)
+    root = build_folders.build_root()
+    bounds = cleanup.CleanupBounds(Path.home().resolve(), root, frozenset())
+    points = removal_guard.platform_mount_points()
+    _clear_mounts((folder.parent,), points)
+    _managed_mac_paths(bounds.home, (folder,))
+    guard = cleanup.read_cleanup_guard(frozenset({folder}), bounds, mount_reader=lambda: points)
+    checked = stack.enter_context(guard.check(folder))
+    if removal_guard.identity(checked.info) != hold.tree or checked.parent_identity != hold.wrapper:
+        raise _Unsafe("the held checkout changed identity")
+    entries: dict[Path, cleanup.CleanupEntry] = {}
+    tree = cleanup.inspect_cleanup_tree(checked, entries)
+    fingerprint = hashlib.sha256()
+    cutoff = hold.renamed_ns or checked.info.st_ctime_ns
+    for path, entry in sorted(entries.items(), key=lambda item: item[0].parts):
+        if entry.stamp.changed_ns > cutoff:
+            raise _Unsafe(f"{path}: an entry changed after the hold rename")
+        stamp = entry.stamp._replace(changed_ns=hold.root_ctime_ns) if path == folder else entry.stamp
+        fingerprint.update(json.dumps((str(path.relative_to(folder)), stamp)).encode())
+    if tree.git is not cleanup.CleanupGit.CHECKOUT or fingerprint.hexdigest() != hold.fingerprint:
+        raise _Unsafe("entries changed around the checkout rename")
+    return removal_guard.CleanupTarget(
+        checked, removal_guard.ApprovedCleanup(entries, removal_guard.CleanupRemoval.SAVED_CHECKOUT))
+
+
+def _remove_hold(journal: Path, hold: _HeldCheckout) -> None:
+    folder = hold.folder(journal)
+    _canonical(folder)
+    if _present(folder.parent):
+        _clear_mounts((folder.parent,), removal_guard.platform_mount_points())
+        if _present(folder):
+            if not hold.renamed_ns:
+                raise _Unsafe("the checkout rename time is unavailable")
+            with ExitStack() as opened:
+                target = _checked_hold(opened, journal, hold)
+                cleanup.remove_reviewed_entries(target.checked, target.approval,
+                    before_delete=lambda: cleanup.require_no_process_use(
+                        folder.parent, (target.checked.parent,), check_links=True))
+        with build_folder_lock.folder_parent(folder.parent, Path("/"), create=False) as parent:
+            removal_guard.require_identity(parent, folder.parent.name, hold.wrapper)
+            os.rmdir(folder.parent.name, dir_fd=parent)
+            os.fsync(parent)
+    journal.unlink()
+    sync_folder(journal.parent)
+
+
+_HOLD_SWEEP_RAN: ContextVar[bool | None] = ContextVar("hold_sweep_ran", default=None)
+
+
+@contextmanager
+def one_hold_sweep() -> Generator[None]:
+    """Use one hold sweep across the events of a wrap."""
+    token = _HOLD_SWEEP_RAN.set(False)
+    try:
+        yield
+    finally:
+        _HOLD_SWEEP_RAN.reset(token)
+
+
+def _sweep_holds() -> None:
+    ran = _HOLD_SWEEP_RAN.get()
+    if ran:
+        return
+    if ran is False:
+        _ = _HOLD_SWEEP_RAN.set(True)
+    directory = state_folder().parent / "holds"
+    if not directory.is_dir():
+        return
+    _canonical(directory)
+    with worktrees.move_lock():
+        for journal in sorted(directory.glob("*.json")):
+            folder, branch = journal, ""
+            try:
+                hold = _read_hold(journal)
+                if hold is None:
+                    continue
+                folder, branch = hold.folder(journal), hold.branch
+                pending = _read_pending(_pending_file(hold.original))
+                if pending is not None and pending.ticket == journal.stem and not pending.done:
+                    if _present(folder) and not hold.renamed_ns:
+                        with ExitStack() as opened:
+                            target = _checked_hold(opened, journal, hold)
+                            _write_hold(journal, replace(hold, renamed_ns=target.checked.info.st_ctime_ns))
+                    continue
+                _remove_hold(journal, hold)
+            except (OSError, ValueError, RuntimeError, removal_guard.Refused) as error:
+                _end_report(folder, branch, 0, f"Kept the held checkout. {error}")
+                if branch:
+                    _notice_unsafe_hold(journal, folder, branch, str(error))
+            else:
+                _end_report(folder, branch, 0, "Removed the held checkout.")
+
+
+def _notice_unsafe_hold(journal: Path, folder: Path, branch: str, reason: str) -> None:
+    heading = _end_heading(folder, branch, 0)
+    message = f"{heading} needs review before worktree removal.\n{reason}"
+    try:
+        sent = subprocess.run(session_send.send_argv("--to", "bob", "--from", "worktree purge",
+                              "--text", message, "--key", f"worktree-hold:{journal.stem}", "--once-per-key"),
+                              capture_output=True, text=True, check=False, timeout=send_budget.seconds())
+        if sent.returncode not in (0, 1):
+            raise _Unsafe(failure_detail(sent))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        _end_report(folder, branch, 0, f"Could not send the unsafe-folder message. {error}")
 
 
 def _finish(record: WorktreeRecord, pending_path: Path, pending: _Pending, checkout: Path,
@@ -787,7 +1010,7 @@ def _finish(record: WorktreeRecord, pending_path: Path, pending: _Pending, check
     if not pending.done:
         _write_pending(pending_path, replace(pending, done=True))
     _progress_file(pending_path, pending).unlink(missing_ok=True)
-    return PurgedWorktree(*paths)
+    return PurgedWorktree(*paths, _held_path(pending, checkout, record.branch))
 
 
 def _progress_file(path: Path, pending: _Pending) -> Path:
@@ -850,6 +1073,9 @@ def _pending_result(paths: tuple[Path, ...], reasons: tuple[str, ...], pending_p
                     removed: tuple[Path, ...] = ()) -> WorktreePurgePending:
     kept = tuple(path for path in paths if _present(path))
     try:
+        hold = _read_hold(_hold_file(pending))
+        if hold is not None and _present(folder := hold.folder(_hold_file(pending))):
+            kept = (*kept, folder)
         recorded, captured = _recorded_removals(_progress_file(pending_path, pending), paths, pending.sidecars)
     except (OSError, ValueError) as error:
         return WorktreePurgePending(kept, (*reasons, str(error)), removed)
@@ -933,6 +1159,11 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
         status.append(_CommitStatus(outside_main=0))
         return PurgedWorktree(*paths)
 
+    if pending is not None and _held_path(pending, checkout, record.branch) is not None:
+        hold = _read_hold(_hold_file(pending))
+        if hold is None or not hold.renamed_ns or _present(checkout):
+            raise _Unsafe("the checkout hold is incomplete or the original path is occupied")
+
     initial = {path: removal_guard.identity(path.lstat()) for path in (checkout, output) if _present(path)}
     assigned = worktrees.assigned_output_identity(checkout, output) if pending is None else None
     if pending is None and assigned is None:
@@ -958,6 +1189,14 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
     guard = cleanup.read_cleanup_guard(frozenset(paths), bounds, mount_reader=lambda: points)
     cleanup.require_safe_git_config(common, entry if registration is not None else common,
                                     checkout if registration is not None else repo, bounds)
+
+    head = ""
+    commits: tuple[str, frozenset[str]] = "", frozenset()
+    try:
+        commits = _registration_commits(repo, registration, findings)
+        head = _git_landing(repo, record.branch, record.base, reason, findings, status, commits)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        findings.review.append(str(error))
 
     fds: list[int] = []
     leases: list[build_folders.FolderRemovalLease] = []
@@ -1065,13 +1304,6 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
             _git_changes(registration, repo, record.branch, findings, reason=reason, owner=owner)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             findings.review.append(str(error))
-    head = ""
-    commits: tuple[str, frozenset[str]] = "", frozenset()
-    try:
-        commits = _registration_commits(repo, registration, findings)
-        head = _git_landing(repo, record.branch, record.base, reason, findings, status, commits)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        findings.review.append(str(error))
     if findings.review or findings.busy:
         if mode is PurgeMode.REPORT:
             _probe_lease(output, findings)
@@ -1144,9 +1376,7 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
         if final.busy:
             raise _InUse("\n".join(final.busy))
         try:
-            # A writer can open a file after this check or rename a directory through an ancestor.
-            # Full protection needs exclusive access to the ancestors.
-            # The final Git and worker scans hold the staff lock and can delay other staff writes.
+            # Hold the checkout by rename. A later purge checks process use and ctime before deletion.
             cleanup.require_no_process_use(checkout, fds, other_folders=(output, entry))
         except removal_guard.ChangedEntry as error:
             raise _InUse(str(error)) from error
@@ -1191,8 +1421,17 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
             return WorktreeWouldPurge(*paths)
         if targets:
             progress = removal_guard.RemovalProgress(record_removal, record_removal)
-            first, *additional = (replace(target, approval=replace(target.approval, progress=progress))
-                                  for target in targets)
+
+            def approved(target: removal_guard.CleanupTarget) -> removal_guard.CleanupTarget:
+                def hold() -> None:
+                    assert pending is not None
+                    _hold_checkout(target, pending, record.branch)
+
+                approval = replace(target.approval, progress=progress,
+                                   hold=hold if target.checked.path == checkout else None)
+                return replace(target, approval=approval)
+
+            first, *additional = map(approved, targets)
             cleanup.remove_reviewed_entries(first.checked, first.approval, *additional, before_delete=arm)
         else:
             arm()
@@ -1259,6 +1498,7 @@ class Retirement:
     repo: Path
     reason: UnitRetirement
     primary: Path
+    primary_ready: bool = True
 
 
 @dataclass(frozen=True)
@@ -1271,7 +1511,7 @@ type EndEvent = CheckpointPublication | Retirement | Nightly
 
 @dataclass(frozen=True)
 class EndResults:
-    mode: PurgeMode
+    mode: PurgeMode | PolicyUnavailable
     results: dict[Path, PurgeResult]
 
 
@@ -1445,12 +1685,56 @@ def _notice(pending: _PendingEnd, result: WorktreeNeedsReview) -> None:
 def _result_detail(result: PurgeResult, defer: bool) -> str:
     if isinstance(result, PurgedWorktree):
         action = "Would remove" if isinstance(result, WorktreeWouldPurge) else "Removed"
-        detail = f"{action} the checkout, output {result.output}, and registration {result.registration}."
+        detail = (f"Held the checkout at {result.hold}. Removed output {result.output} and registration {result.registration}."
+                  if result.hold is not None else
+                  f"{action} the checkout, output {result.output}, and registration {result.registration}.")
     else:
         action = "Purge pending" if isinstance(result, WorktreePurgePending) else (
             "In use" if isinstance(result, WorktreeInUse) else "Needs review")
         detail = f"{action}. {'. '.join(result.reasons)}"
     return f"Pending publication on origin/main. {detail}" if defer else detail
+
+
+def retirement_journal(row: staff.StaffRow) -> Path:
+    return Path(os.environ.get("SHUTDOWN_STATE_DIR", str(Path.home() / ".local/state/shutdown"))) / "retire-worktrees" / f"{row.id}.json"
+
+
+def save_retirement(row: staff.StaffRow, record: WorktreeRecord, state: str) -> None:
+    path = retirement_journal(row)
+    _canonical(path)
+    try:
+        decoded = cast(object, json.loads(path.read_text()))
+    except FileNotFoundError:
+        decoded = {}
+    if not isinstance(decoded, dict):
+        raise ValueError(f"{path}: invalid retirement journal")
+    saved = cast(dict[str, object], decoded)
+    request = {"identity": str(row.id), "session": row.current_session, "worktree": record.path,
+               "branch": record.branch, "checkout": record.repo, "record": _record_key(record)}
+    if saved.get("record") and any(saved.get(key) != value for key, value in request.items()):
+        raise ValueError(f"{path}: retirement belongs to another worktree or session")
+    if saved.get("state") == "removed" and state == "pending":
+        return
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_text_atomic(path, json.dumps({**request, "state": state}) + "\n", new_file_mode=0o600)
+
+
+def _complete_retirement(row: staff.StaffRow, record: WorktreeRecord) -> None:
+    """Publish the retirement receipt and the staff change after the purge."""
+    with staff.row_operation(str(row.id)):
+        membership = staff.authority_snapshot()
+        current = membership.by_id(row.id)
+        if (current is None or current.current_session != row.current_session or current.worktree != row.worktree
+                or isinstance(location := current.worktree, staff.WorktreeUnfilled)
+                or location.path != Path(record.path) or os.path.lexists(location.path)):
+            raise ValueError(f"{record.path}: staff retirement evidence changed")
+        try:
+            _ = _prove_stopped(membership, current)
+        except _InUse as error:
+            raise ValueError(str(error)) from error
+        save_retirement(current, record, "removed")
+        _ = staff.set_worktree(row.id, staff.RemovedWorktree(location.machine, location.path,
+                                                            staff.ParkedBranch(record.branch)), expected=location)
 
 
 def _retry_retirement(record: WorktreeRecord, reason: UnitRetirement) -> staff.StaffRow | None:
@@ -1463,34 +1747,46 @@ def _retry_retirement(record: WorktreeRecord, reason: UnitRetirement) -> staff.S
     return None
 
 
+def _save_end(path: Path, candidate: _PendingEnd, *, report: bool) -> _PendingEnd:
+    try:
+        saved = _read_end(path)
+    except FileNotFoundError:
+        _write_end(path, candidate, create=report)
+        return candidate
+    reason = candidate.reason
+    if isinstance(saved.reason, UnitRetirement) and isinstance(reason, PublishedCheckpoint):
+        return saved
+    if saved.saved_at > candidate.saved_at:
+        return saved
+    if isinstance(saved.reason, PublishedCheckpoint) and isinstance(reason, PublishedCheckpoint):
+        if not reason.unit:
+            reason = replace(reason, unit=saved.reason.unit)
+        if reason.source == saved.reason.source:
+            candidate = replace(candidate, saved_at=saved.saved_at)
+    if reason == saved.reason:
+        return saved
+    updated = replace(candidate, reason=reason)
+    _write_end(path, updated)
+    return updated
+
+
 def _end_one(path: Path, candidate: _PendingEnd, event: EndEvent, mode: PurgeMode,
              unused_days: int, main_tips: dict[Path, str]) -> PurgeResult:
     record = candidate.record
     checkout = Path(record.path)
     defer = (isinstance(event, CheckpointPublication) and event.reason.destination != "main")
-    write = defer or mode is PurgeMode.REMOVE
+    effective_mode = PurgeMode.REPORT if defer else mode
     result: PurgeResult
     with ExitStack() as stack:
-        if write:
+        if effective_mode is PurgeMode.REMOVE:
             _canonical(path.parent)
             busy = BlockingIOError("another end check is in progress")
             _ = stack.enter_context(build_folder_lock.hold_named_lock(
-                path.with_suffix(".lock"), Path("/"), mode=fcntl.LOCK_EX, create=mode is PurgeMode.REMOVE and not defer,
-                busy=busy, changed=busy))
-        try:
-            saved = _read_end(path)
-        except FileNotFoundError:
-            saved = candidate
-        reason = candidate.reason
-        if (isinstance(event, Nightly) or
-                isinstance(saved.reason, UnitRetirement) and not isinstance(event, Retirement)):
-            reason = saved.reason
-        elif isinstance(reason, PublishedCheckpoint) and isinstance(saved.reason, PublishedCheckpoint) and not reason.unit:
-            reason = replace(reason, unit=saved.reason.unit)
-        pending = replace(saved, reason=reason)
-        if write and (pending != saved or not path.exists()):
-            _write_end(path, pending, create=defer)
-        effective_mode = PurgeMode.REPORT if defer else mode
+                path.with_suffix(".lock"), Path("/"), mode=fcntl.LOCK_EX, create=True, busy=busy, changed=busy))
+            pending = _read_end(path) if isinstance(event, Nightly) else _save_end(path, candidate, report=False)
+        else:
+            pending = candidate
+        reason = pending.reason
         retry = not isinstance(event, Retirement) and isinstance(reason, UnitRetirement)
         owner = (_retry_retirement(record, reason)
                  if isinstance(reason, UnitRetirement) and (retry or effective_mode is PurgeMode.REMOVE) else None)
@@ -1500,15 +1796,19 @@ def _end_one(path: Path, candidate: _PendingEnd, event: EndEvent, mode: PurgeMod
             result = purge_finished_worktree(record, reason, effective_mode)
         if result.outside_main is None:
             result = replace(result, outside_main=_outside_main(record, main_tips))
-        _end_report(checkout, record.branch, result.outside_main, _result_detail(result, defer))
+        if defer:
+            busy = BlockingIOError("another end check is in progress")
+            with build_folder_lock.hold_named_lock(path.with_suffix(".lock"), Path("/"), mode=fcntl.LOCK_EX,
+                                                   create=mode is PurgeMode.REMOVE, busy=busy, changed=busy):
+                _ = _save_end(path, candidate, report=mode is PurgeMode.REPORT)
         if effective_mode is PurgeMode.REMOVE and removed_checkout(result, checkout):
             if (owner is not None and isinstance(location := owner.worktree, staff.PresentWorktree)
                     and location.path == checkout):
-                _ = staff.set_worktree(owner.id, staff.RemovedWorktree(location.machine, checkout,
-                                                                     staff.ParkedBranch(record.branch)), expected=location)
+                _complete_retirement(owner, record)
             path.unlink()
             sync_folder(path.parent)
-        elif mode is PurgeMode.REMOVE and isinstance(result, WorktreeNeedsReview):
+        _end_report(checkout, record.branch, result.outside_main, _result_detail(result, defer))
+        if mode is PurgeMode.REMOVE and isinstance(result, WorktreeNeedsReview):
             overdue = isinstance(event, Nightly) and time.time() - pending.saved_at > unused_days * 86400
             commits_only = result.on_destination and all(item.startswith("commit not on origin/main: ")
                                                          for item in result.reasons)
@@ -1520,15 +1820,17 @@ def _end_one(path: Path, candidate: _PendingEnd, event: EndEvent, mode: PurgeMod
     return result
 
 
-def end_finished_worktrees(event: EndEvent) -> EndResults:
+def end_finished_worktrees(event: EndEvent, *, policy: PurgeMode | PolicyUnavailable | None = None) -> EndResults:
     """Record a lifecycle end, then check each worktree the event covers."""
-    mode = PurgeMode.REPORT
+    mode = purge_policy() if policy is None else policy
     results: dict[Path, PurgeResult] = {}
+    if isinstance(mode, PolicyUnavailable):
+        folder = _end_folder() if isinstance(event, Nightly) else event.primary if isinstance(event, Retirement) else event.repo
+        _end_report(folder, "", None, f"Worktree removal policy unavailable. {mode.reason}")
+        return EndResults(mode, results)
     try:
-        settings = conf.read_or_repository("build_folders")
-        if settings.value("folders.purge_finished_worktrees", _parse_purge_switch, default=False, recover_invalid=False):
-            mode = PurgeMode.REMOVE
-        unused_days = settings.whole("folders.unused_days") if isinstance(event, Nightly) and mode is PurgeMode.REMOVE else 0
+        unused_days = (conf.read_or_repository("build_folders").whole("folders.unused_days")
+                       if isinstance(event, Nightly) and mode is PurgeMode.REMOVE else 0)
         repo = None if isinstance(event, Nightly) else worktrees.main_checkout(event.repo)
         candidates = (_pending_ends(repo) if isinstance(event, Nightly) or
                       isinstance(event, CheckpointPublication) and event.reason.destination == "main" else {})
@@ -1538,10 +1840,17 @@ def end_finished_worktrees(event: EndEvent) -> EndResults:
         if not isinstance(event, Nightly):
             assert repo is not None
             candidates.update(_new_ends(repo, event))
+        if isinstance(event, Retirement) and not event.primary_ready:
+            candidates = {path: saved for path, saved in candidates.items() if Path(saved.record.path) != event.primary}
     except (OSError, ValueError, staff.StaffRefused, worktrees.Refused, subprocess.SubprocessError) as error:
         folder = _end_folder() if isinstance(event, Nightly) else event.repo
         _end_report(folder, "", None, f"Could not read worktree end records. {error}")
         return EndResults(mode, results)
+    if mode is PurgeMode.REMOVE:
+        try:
+            _sweep_holds()
+        except (OSError, ValueError, worktrees.Refused) as error:
+            _end_report(_end_folder().parent / "holds", "", None, f"Could not check held checkouts. {error}")
     main_tips: dict[Path, str] = {}
     for path, pending in candidates.items():
         record = pending.record
@@ -1559,7 +1868,7 @@ def end_finished_worktrees(event: EndEvent) -> EndResults:
             root = build_folders.build_root()
             for lock in remove_orphan_claim_locks(root):
                 _end_report(lock, "none", 0, "Removed the orphan claim lock.")
-        except (OSError, ValueError, removal_guard.Refused) as error:
+        except (OSError, ValueError, worktrees.Refused, removal_guard.Refused) as error:
             _end_report(root, "none", 0, f"Could not check orphan claim locks. {error}")
     return EndResults(mode, results)
 
@@ -1570,12 +1879,38 @@ def _parse_purge_switch(value: str) -> bool:
     return value == "true"
 
 
+def _record_legacy_main(repo: Path, tip: str) -> None:
+    mode = purge_policy()
+    if isinstance(mode, PolicyUnavailable):
+        _end_report(repo, "", None, f"Worktree removal policy unavailable. {mode.reason}")
+    if mode is not PurgeMode.REMOVE:
+        return
+    sources: list[CheckpointSource] = []
+    for item in cast(list[object], json.loads(os.environ["WORKTREE_PURGE_SOURCES"])):
+        match item:
+            case [str(checkout), str(branch), str(commit), str(unit)] if _oid(commit):
+                sources.append(CheckpointSource(Path(checkout), branch, commit, staff.StaffId(unit)))
+            case _:
+                raise _Unsafe("invalid checkpoint source for the published main commit")
+    repo = worktrees.main_checkout(repo)
+    event = CheckpointPublication(repo, PublishedCheckpoint("main", tip), tuple(sources),
+                                  os.environ["WORKTREE_PURGE_PREVIOUS"])
+    for path, candidate in _new_ends(repo, event).items():
+        busy = BlockingIOError("another end check is in progress")
+        with build_folder_lock.hold_named_lock(path.with_suffix(".lock"), Path("/"), mode=fcntl.LOCK_EX,
+                                               create=True, busy=busy, changed=busy):
+            _ = _save_end(path, candidate, report=False)
+
+
 def main() -> int:
     match sys.argv[1:]:
         case []:
             _ = end_finished_worktrees(Nightly())
         case ["--published-main", checkout, tip] if _oid(tip):
-            _ = end_finished_worktrees(CheckpointPublication(Path(checkout), PublishedCheckpoint("main", tip)))
+            if "WORKTREE_PURGE_SOURCES" in os.environ and "WORKTREE_PURGE_PREVIOUS" in os.environ:
+                _record_legacy_main(Path(checkout), tip)
+            else:
+                _ = end_finished_worktrees(CheckpointPublication(Path(checkout), PublishedCheckpoint("main", tip)))
         case _:
             print("usage: purge [--published-main CHECKOUT COMMIT]", file=sys.stderr)
             return 2

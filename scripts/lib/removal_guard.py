@@ -434,6 +434,7 @@ class ApprovedCleanup:
     entries: Mapping[Path, ApprovedCleanupEntry]
     kind: CleanupRemoval
     progress: RemovalProgress | None = None
+    hold: Callable[[], None] | None = None
 
 
 class _CopyEntry(Protocol):
@@ -632,6 +633,9 @@ def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanu
             account: Callable[[str, os.stat_result], None] | None, *, mode: RemovalPass = RemovalPass.DELETE) -> None:
     """Remove the checked entry below the held parent descriptor."""
     checked.recheck()
+    if mode is RemovalPass.DELETE and isinstance(approval, ApprovedCleanup) and approval.hold is not None:
+        approval.hold()
+        return
     cleanup = isinstance(approval, (ApprovedCleanup, ProvedCopyCleanup))
     copied = isinstance(approval, ProvedCopyCleanup)
     progress = approval.progress if isinstance(approval, ApprovedCleanup) else None

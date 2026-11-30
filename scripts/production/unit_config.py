@@ -5,6 +5,7 @@ import fcntl
 import json
 import re
 import os
+import stat
 import socket
 from subprocess import run as run_taplo
 import tomllib
@@ -278,6 +279,32 @@ def parked_path(unit: StaffId, *, home: Path | None = None) -> Path:
         raise ConfigRefused(f"invalid staff id for parked configuration: {unit!r}")
     directory = home / ".local/state/staff" if home is not None else staff.record_path().parent
     return directory / "units" / f"{unit}.toml"
+
+
+def _parked_source(unit: StaffId) -> Path:
+    return parked_path(unit).with_suffix(".source")
+
+
+def _config_bytes(path: Path) -> bytes:
+    if path.resolve() != path:
+        raise ConfigRefused(f"{path}: expected a configuration without links")
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "rb") as file:
+        before = os.fstat(file.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ConfigRefused(f"{path}: expected a regular configuration file")
+        data = file.read()
+        after = path.lstat()
+        if before != after or before.st_ctime_ns != after.st_ctime_ns or len(data) != before.st_size:
+            raise ConfigRefused(f"{path}: configuration changed during the read")
+        return data
+
+
+def has_saved_source(unit: StaffId, worktree: Path) -> bool:
+    live = worktree / ".unit.toml"
+    saved = parse(_config_bytes(parked_path(unit)).decode("utf-8"))
+    return (isinstance(saved.retired, RetiredSession)
+            and _config_bytes(live) == _config_bytes(_parked_source(unit)))
 
 
 def _string(fields: dict[str, object], key: str) -> str:
@@ -576,6 +603,22 @@ def park(unit: StaffId, worktree: Path, retired: RetiredSession) -> Published | 
         return write_parked(unit, desired)
 
 
+def park_retirement(unit: StaffId, worktree: Path, retired: RetiredSession) -> None:
+    """Save the original bytes beside the retirement metadata."""
+    with writer_lock():
+        source = worktree / ".unit.toml"
+        raw = _parked_source(unit)
+        data = _config_bytes(source)
+        config = parse(data.decode("utf-8"))
+        git_exclude.require_untracked_ignored(worktree, ".unit.toml")
+        if os.path.lexists(raw):
+            if _config_bytes(raw) != data:
+                raise ConfigRefused(f"{source}: configuration differs from the saved bytes")
+        else:
+            atomic_file.write_bytes_atomic(raw, data, mode=0o600)
+        _ = write_parked(unit, replace(config, retired=retired, formatting=repository_formatting(worktree)))
+
+
 def restore(unit: StaffId, worktree: Path) -> None:
     """Restore the live configuration and keep retirement facts until launch succeeds."""
     with writer_lock():
@@ -588,7 +631,17 @@ def restore(unit: StaffId, worktree: Path) -> None:
             raise ConfigRefused(saved.reason)
         if isinstance(live, UnitConfig):
             _check_pair(live_path, saved_path, live, saved)
-        _ = write(worktree, replace(saved, retired=NoRetiredSession()))
+        raw = _parked_source(unit)
+        if not os.path.lexists(raw):
+            _ = write(worktree, replace(saved, retired=NoRetiredSession()))
+            return
+        data = _config_bytes(raw)
+        _check_pair(raw, saved_path, parse(data.decode("utf-8")), saved)
+        if isinstance(live, UnitConfig) and _config_bytes(live_path) != data:
+            raise ConfigRefused(f"{live_path}: configuration differs from the saved bytes")
+        git_exclude.ensure_excluded(worktree, "/.unit.toml")
+        if isinstance(live, ConfigMissing):
+            atomic_file.write_bytes_atomic(live_path, data)
 
 
 def discard_parked(unit: StaffId) -> None:
@@ -596,5 +649,6 @@ def discard_parked(unit: StaffId) -> None:
     with writer_lock():
         path = parked_path(unit)
         if path.exists():
+            _parked_source(unit).unlink(missing_ok=True)
             path.unlink()
             atomic_file.sync_folder(path.parent)

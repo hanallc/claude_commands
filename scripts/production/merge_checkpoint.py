@@ -17,6 +17,7 @@ import argparse
 import bisect
 import fcntl
 import os
+import json
 import re
 import shlex
 import shutil
@@ -217,7 +218,7 @@ def end_pushed_worktrees(production: ProductionDocument, tip: str, previous: str
         _end_legacy_worktrees(production)
 
 
-def _purge_pushed_worktrees(production: ProductionDocument, tip: str, previous: str) -> purge.PurgeMode:
+def _purge_pushed_worktrees(production: ProductionDocument, tip: str, previous: str) -> purge.PurgeMode | purge.PolicyUnavailable:
     branch = production.merge_branch.removeprefix("refs/heads/")
     return purge.end_finished_worktrees(purge.CheckpointPublication(
         production.checkout, purge.PublishedCheckpoint(branch, tip), _CHECKPOINT_SOURCES.get(), previous)).mode
@@ -1468,6 +1469,10 @@ def push_validate(production: ProductionDocument, fix_commit: str, may_undo: boo
         else:
             action = f"checkpoint validation {uuid4().hex}"
             environment["GIT_REFLOG_ACTION"] = action
+            environment["WORKTREE_PURGE_IN_CALLER"] = "0"
+            environment["WORKTREE_PURGE_PREVIOUS"] = rollback.previous
+            environment["WORKTREE_PURGE_SOURCES"] = json.dumps(
+                [(str(item.checkout), item.branch, item.commit, item.unit) for item in _CHECKPOINT_SOURCES.get()])
             try:
                 _ = run_validation_push(command, production.checkout, log, environment)
             except ValidationPushFailed as error:

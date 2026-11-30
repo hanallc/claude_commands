@@ -379,6 +379,8 @@ def ensure_target_link(checkout: Path, output: Path, *, save_existing: bool = Tr
         assigned = _ensure_output_folder(output, record_assignment=record_assignment)
     else:
         assigned = _mkdir_output(output, output_parent, record_assignment=record_assignment)
+    if record_assignment and assigned is None:
+        _require_saved_output(checkout, output, output_parent)
     _set_target_link(checkout, target, output)
     if record_assignment and assigned is not None:
         record_output_identity(checkout, output, assigned)
@@ -493,6 +495,8 @@ def _link_with_previous_target(checkout: Path, output: Path, previous: Path, *, 
                         record_output_identity(checkout, output, _write_output_token(previous_fd))
                     return
         assigned = _mkdir_output(output, parent, record_assignment=record_assignment)
+        if record_assignment and assigned is None:
+            _require_saved_output(checkout, output, parent)
         if previous == target:
             _save_target_and_link(target, output)
         else:
@@ -525,23 +529,35 @@ def _save_target_and_link(target: Path, output: Path) -> None:
 
 
 def _mkdir_output(output: Path, parent: int, *, record_assignment: bool) -> OutputIdentity | None:
-    try:
-        if not record_assignment:
-            os.mkdir(output.name, dir_fd=parent)
-            return None
+    from scripts.lib.session_move import RenameCollision
+
+    if not record_assignment:
         try:
-            info = os.stat(output.name, dir_fd=parent, follow_symlinks=False)
+            os.mkdir(output.name, dir_fd=parent)
+        except FileExistsError:
+            pass
+    else:
+        try:
+            _ = os.stat(output.name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
-            return _allocate_output(output, parent)
-    except FileExistsError:
-        info = os.stat(output.name, dir_fd=parent, follow_symlinks=False)
+            try:
+                return _allocate_output(output, parent)
+            except RenameCollision:
+                pass
+    info = os.stat(output.name, dir_fd=parent, follow_symlinks=False)
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError(f"{output}: expected a real output folder")
     return None
 
 
+def _require_saved_output(checkout: Path, output: Path, parent: int | None) -> None:
+    saved = assigned_output_identity(checkout, output)
+    if saved is not None and not saved.matches(output, parent=parent):
+        raise ValueError(f"{output}: the saved output identity does not match")
+
+
 def _allocate_output(output: Path, parent: int) -> OutputIdentity:
-    from scripts.lib.session_move import rename_exclusive
+    from scripts.lib.session_move import RenameCollision, rename_exclusive
 
     name = f".output-{uuid4().hex}"
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -556,7 +572,11 @@ def _allocate_output(output: Path, parent: int) -> OutputIdentity:
             finally:
                 os.close(directory)
             # A sync failure can occur after the rename makes the output visible.
-            rename_exclusive(stage, output.name, parent, output.name)
+            try:
+                rename_exclusive(stage, output.name, parent, output.name)
+            except RenameCollision:
+                _discard_output_allocation(output, parent, name, stage, assigned)
+                raise
         finally:
             os.close(stage)
         os.rmdir(name, dir_fd=parent)
@@ -566,6 +586,29 @@ def _allocate_output(output: Path, parent: int) -> OutputIdentity:
             report_retained_folder(output.with_name(name), f"output allocation for {output} did not finish")
         raise
     return assigned
+
+
+def _discard_output_allocation(output: Path, parent: int, name: str, stage: int,
+                               assigned: OutputIdentity) -> None:
+    from scripts.lib import removal_guard
+
+    removal_guard.require_identity(parent, name, removal_guard.identity(os.fstat(stage)))
+    directory = os.open(output.name, removal_guard.DIRECTORY_FLAGS, dir_fd=stage)
+    try:
+        info = os.fstat(directory)
+        marker = os.stat(_OUTPUT_TOKEN, dir_fd=directory, follow_symlinks=False)
+        if (os.listdir(stage) != [output.name] or os.listdir(directory) != [_OUTPUT_TOKEN]
+                or assigned.folder != FolderIdentity(info.st_dev, info.st_ino)
+                or not assigned.matches(output, parent=stage)):
+            raise ValueError(f"{output}: the staged allocation changed")
+        removal_guard.remove_checked_entry(directory, output.parent / name / output.name / _OUTPUT_TOKEN, marker)
+        removal_guard.require_identity(stage, output.name, removal_guard.identity(info))
+        os.rmdir(output.name, dir_fd=stage)
+    finally:
+        os.close(directory)
+    removal_guard.require_identity(parent, name, removal_guard.identity(os.fstat(stage)))
+    os.rmdir(name, dir_fd=parent)
+    os.fsync(parent)
 
 
 def ensure_output_folder(output: Path) -> None:

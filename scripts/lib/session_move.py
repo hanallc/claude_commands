@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -412,6 +413,10 @@ def write_record_at(parent: int, name: str, value: object) -> None:
     os.fsync(parent)
 
 
+class RenameCollision(FileExistsError):
+    """The exclusive rename did not publish the entry."""
+
+
 def rename_exclusive(source_parent: int, source: str, target_parent: int, target: str) -> None:
     """Publish through the checked directories and refuse an existing name."""
     libc = ctypes.CDLL(None, use_errno=True)
@@ -428,6 +433,8 @@ def rename_exclusive(source_parent: int, source: str, target_parent: int, target
         raise MoveRefused("this platform does not support an exclusive rename") from error
     if result != 0:
         number = ctypes.get_errno()
+        if number == errno.EEXIST:
+            raise RenameCollision(number, os.strerror(number), source, None, target)
         raise OSError(number, os.strerror(number), source, None, target)
     os.fsync(target_parent)
     os.fsync(source_parent)
