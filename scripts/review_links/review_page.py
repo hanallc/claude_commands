@@ -2238,6 +2238,9 @@ function updateHandoffAges(root=document){
 }
 const reviewUrgency=entry=>({user:'Important',blocks:'Blocks work',soon:'Due soon',later:'Later'})[entry.urgency] || '';
 const newAnswerMarkup=''' + json.dumps(question_path.NEW_ANSWER_HTML) + r''';
+function reviewHoldKey({key,type,state,updated,unreadAnswer}){
+ return JSON.stringify([key,type,state,String(updated),String(unreadAnswer)]);
+}
 const reviewWaiting=entry=>entry.state==='Waiting' && entry.waitingWhy
  ? '<span class="review-waiting-why">'+escapeText(entry.waitingWhy)+'</span>' : '';
 function reviewCardSummary(entry,titleLimit,icon){
@@ -2651,6 +2654,7 @@ CARD_VIEW_SCRIPT = r'''(() => {
 const frame=window.frameElement;
 const card=document.querySelector('[data-review-card]'),updates=card.querySelector('[data-review-card-updates]');
 const notice=updates.querySelector('[data-review-card-notice]'),showUpdates=updates.querySelector('[data-show-record-updates]');
+const reviewVisibility=createHeldCardVisibility('review',row=>reviewHoldKey(row.dataset));
 function report(text){
  setReviewDraftMessage(card.firstElementChild?.dataset.key,text);
  showActionFailure(notice,text);
@@ -2691,7 +2695,9 @@ function mountCard(page,replaceCard=false){
  const {entry,titleText,zone,later:settings,requestTimeoutSeconds}=JSON.parse(page.querySelector('[data-card-settings]').textContent);
  const row=document.createElement('article');
  row.className='review-box';
- Object.assign(row.dataset,{listItem:'',key:entry.key,state:entry.state,type:entry.type});
+ Object.assign(row.dataset,{listItem:'',key:entry.key,state:entry.state,type:entry.type,
+  updated:entry.updated,unreadAnswer:entry.unreadAnswer});
+ reviewVisibility.draw([row]);
  const type=entry.type==='for-you' ? 'For you' : entry.type[0].toUpperCase()+entry.type.slice(1);
  const state=entry.actionStatus==='withdrawn' ? 'Withdrawn' : entry.state,urgency=reviewUrgency(entry);
  row.innerHTML='<header class="review-box-header"><h1>'+escapeText(entry.title)+'</h1><div class="review-box-meta">'
@@ -2719,6 +2725,11 @@ function mountCard(page,replaceCard=false){
   });
  }
  showCard(row);
+ reviewVisibility.recover(requestTimeoutSeconds,(_key,failure)=>{
+  if(card.firstElementChild!==row) return;
+  reviewVisibility.draw([row]);
+  if(failure){report('Not saved: '+failure);fitReviewBox();}
+ },reviewVisibility.keyOf(row));
  return bindCard(row,zone,settings,requestTimeoutSeconds);
 }
 function bindCard(row,zone,settings,requestTimeoutSeconds){
@@ -2812,7 +2823,7 @@ function bindCard(row,zone,settings,requestTimeoutSeconds){
   let saved=false;
   const hideForSend=()=>boxFrame?.dispatchEvent(new Event('review-card-sending'));
   const responseFollowup=row.dataset.type==='response' && outcome==='question';
-  const hold=holdCard(row,responseFollowup ? held=>{if(held) hideForSend();} : undefined);
+  const hold=holdCard(row,responseFollowup ? held=>{if(held) hideForSend();} : undefined,{visibility:reviewVisibility});
   const finishSave=(message='')=>{
    if(reviewDraftWords(key)){
     hold.restore();
@@ -2824,6 +2835,7 @@ function bindCard(row,zone,settings,requestTimeoutSeconds){
     return;
    }
    saved=true;
+   if(row.hasAttribute('data-send-held')) hold.saved();
    if(frame){
     frame.removeAttribute('data-saving');
     frame.dispatchEvent(new CustomEvent('review-card-saved',{detail:message}));
@@ -2914,6 +2926,9 @@ SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + record_tab
 let content=document.querySelector('[data-review]');
 const saved=new Map(),bodies=new Map(),bodyRequests=new Map();
 const pendingSaves=new Map(),recovering=new Map();
+const reviewVisibility=createHeldCardVisibility('review',row=>reviewHoldKey(row.dataset));
+const reconcileReviewHolds=()=>reviewVisibility.reconcile([...index.values()].map(reviewHoldKey));
+reconcileReviewHolds();
 const scrollDepartures=new Set();
 const savedVerdictsKey='review-saved-verdicts:'+location.pathname;
 let focusAfterLoad=null,firstRequest=firstReviewCard;
@@ -2975,7 +2990,8 @@ function isListed(entry,filters){
  const {owner,show,type,sourceOwner}=filters;
  const key=entry.key,departure=saved.get(key);
  const pending=pendingSaves.get(key);
- if(!index.has(key) || pending?.toast || pending?.departing || awaitsHandoff(key)) return false;
+ if(!index.has(key) || reviewVisibility.hides(reviewHoldKey(entry)) || pending?.toast || pending?.departing ||
+  awaitsHandoff(key)) return false;
  return (!departure || entry.type==='for-you' || departure.readAnswer && entry.state!=='Done' ||
   departure.handed && entry.state!=='Open') &&
   availableForFilters(entry,filters) && (!owner || rowOwners(entry).includes(owner)) &&
@@ -3085,7 +3101,9 @@ const view=createRecordTable({...reviewPlaceOptions,...reviewRecordLinks,content
  focusKey:()=>focusAfterLoad?.key,
  pinOpenRow:key=>{
   const pending=pendingSaves.get(key);
-  return (!pending || !pending.toast && pending.keepOpen) && !awaitsHandoff(key);
+  const entry=index.get(key);
+  return (!entry || !reviewVisibility.hides(reviewHoldKey(entry))) &&
+   (!pending || !pending.toast && pending.keepOpen) && !awaitsHandoff(key);
  },
  unmount:rememberItem,
  rememberItem,
@@ -3354,7 +3372,7 @@ function bindForm(row){
    const hold=holdCard(row,hidden=>{
     pending.toast=hidden;
     if(hidden){pending.held=true;view.applyAction();}
-   });
+   },{visibility:reviewVisibility});
    const reopened=()=>view.openItem?.dataset.key===key && view.opened.has(key) &&
     !view.currentItemRequest(request);
    const showResult=result=>{
@@ -3597,6 +3615,7 @@ function applyReviewIndex(payload){
  focusAfterLoad=rememberFocus();
  if(view.openItem) rememberItem(view.openItem);
  index=readIndex(payload.index);content.dataset.version=payload.version;
+ reconcileReviewHolds();
  if(payload.presentation){
   content.dataset.zone=payload.presentation.zone;
   content.dataset.later=JSON.stringify(payload.presentation.later);
@@ -3669,6 +3688,10 @@ function applyReviewIndex(payload){
 }
 bind();
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds);
+reviewVisibility.recover(reviewRequestSeconds(),(_key,failure)=>{
+ if(failure) view.apply(false);
+ void pageRefresh.refresh(true);
+});
 const draftArea=document.querySelector('.review-drafts');
 const draftList=draftArea.querySelector('ul'),draftToggle=draftArea.querySelector('button');
 const bugDialog=document.getElementById('review-bug-dialog'),bugFrame=bugDialog.querySelector('iframe');

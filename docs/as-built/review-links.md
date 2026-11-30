@@ -3614,6 +3614,9 @@ The toast uses the console colors.
 The toast moves to the top open modal dialog, or to the page, so no dialog covers it or makes it inert.
 The toast stays clear for the first half of the time and then fades out. The bar becomes shorter over the full time.
 Images, Review, and List usually hide the item while the Undo toast is available.
+The shared page frame keeps the submitted card revision hidden across refreshes and reloads while the send is pending.
+A stale snapshot cannot restore the same card after a successful send.
+A fresh snapshot can show a new answer for the image.
 A Studio row hides when the Tell Undo toast appears.
 Escape closes an open Studio row when focus is in the row. Menus and dialogs handle their own Escape keys.
 A Response follow-up in a List dialog stays open until the Undo toast appears.

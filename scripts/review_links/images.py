@@ -503,7 +503,7 @@ def render(status: change_page.DeliveryStatus) -> bytes:
                + '<div data-image-layout><nav data-image-groups aria-label="Image groups"></nav>'
                + f'<div><div data-images data-refresh-seconds="{refresh_seconds}"'
                + f' {card_motion.attributes()} data-request-timeout-seconds="{request_timeout}"'
-               + f' data-answer-refresh-seconds="{answer_refresh_seconds}" data-waiting-images="{" ".join(waiting)}">'
+               + f' data-answer-refresh-seconds="{answer_refresh_seconds}" data-waiting-images="{" ".join(waiting)}" hidden>'
                + f'{"".join(cards)}</div><p hidden data-empty></p></div></div>'
                + '<template data-image-draft-template><article><h2 class="image-title"></h2>'
                + _answer_form("", "", "", rows, question=False) + '</article></template>'
@@ -888,6 +888,12 @@ const forms = root => [...root.querySelectorAll('form[data-image-form]')];
 const imageId = form => form.elements.image.value;
 const attemptKey = form => form.elements.retry_key?.value;
 const formStatus = form => form.querySelector('[data-image-status]');
+const imageVisibility = createHeldCardVisibility('images', card => {
+  const form = card.querySelector('form[data-image-form]');
+  return card.dataset.draftCardKey ?? JSON.stringify([imageId(form), attemptKey(form) ?? null,
+    card.querySelector('.image-details time')?.dateTime, form.elements.feedback_round?.value]);
+});
+const imageCards = root => forms(root).map(form => form.closest('article'));
 function pictureState(image) {
   if (!pictureStates.has(image)) {
     pictureStates.set(image, {draft: null, revision: 0, active: null, draftError: '', attempts: new Map()});
@@ -954,6 +960,7 @@ function restoreForms(root, previous = []) {
       const original = previousEdits.get(image)?.closest('article') ?? template.firstElementChild;
       const card = original.cloneNode(true);
       card.id = 'image-' + image;
+      if (draft.sendKey) card.dataset.draftCardKey = draft.sendKey;
       if (original === template.firstElementChild) card.querySelector('h2').textContent = 'Picture ' + image;
       form = card.querySelector('form');
       form.elements.image.value = image;
@@ -1055,9 +1062,10 @@ async function submit(event) {
   const field = form.elements.feedback;
   if (field) field.readOnly = true;
   if (!key) showActionFailure(status);
-  saveDrafts();
   const card = form.closest('article');
-  const hold = holdCard(card, hidden => { if (hidden) apply(); });
+  if (draft && !key) draft.sendKey = imageVisibility.keyOf(card);
+  saveDrafts();
+  const hold = holdCard(card, hidden => { if (hidden) apply(); }, {visibility:imageVisibility});
   let postFailed = false, retryable = true;
   try {
     const response = await hold.post(location.pathname, {method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds()},
@@ -1078,6 +1086,8 @@ async function submit(event) {
       if (request.key) edit?.closest('article').remove();
     }
     if (question) {
+      // The question can save before its delivery fails.
+      hold.restore();
       card.remove();
       list.dataset.waitingImages += ' ' + card.dataset.image;
       list.dataset.refreshSeconds = list.dataset.answerRefreshSeconds;
@@ -1089,7 +1099,7 @@ async function submit(event) {
         notice.hidden = false;
       }
       if (request.key) state.attempts.delete(request.key);
-      if (hold.restore()) {
+      if (hold.saved()) {
         card.remove();
         apply();
       } else await motion.removeCard(card, apply);
@@ -1144,7 +1154,10 @@ async function refresh(_supersede=false,current=()=>true) {
     if (!fresh) throw new Error('The page has no image list.');
     const facts = pageRefreshFacts(page);
     showActionFailure(actionFailure);
+    imageVisibility.reconcile(imageCards(fresh).map(imageVisibility.keyOf));
     restoreForms(fresh, previous);
+    imageVisibility.draw(imageCards(fresh));
+    fresh.hidden = false;
     const top = scrollY;
     const wasWaiting = !waiting.hidden;
     const previousRate = refreshSeconds();
@@ -1177,11 +1190,32 @@ addEventListener('hashchange', () => {
   scrollToLinkedImage(true);
 });
 const pageRefresh = createPageRefresh(refresh, refreshSeconds);
+imageVisibility.reconcile(imageCards(list).map(imageVisibility.keyOf));
 restoreForms(list);
+imageVisibility.draw(imageCards(list));
 bind(list);
 // An image link opens its image at once.
 apply();
+list.hidden = false;
 scrollToLinkedImage();
+imageVisibility.recover(pageRequestSeconds(), (key, failure) => {
+  const [image, retry] = JSON.parse(key);
+  const state = pictureState(image);
+  const form = forms(list).find(form => imageVisibility.keyOf(form.closest('article')) === key);
+  const message = failure ? 'Not sent: ' + failure : '';
+  if (retry && failure) state.attempts.set(retry, message);
+  if (state.draft?.sendKey === key) {
+    if (failure) state.draftError = message;
+    else {
+      const edit = forms(list).find(form => imageId(form) === image && !attemptKey(form) &&
+        form.elements.feedback.value === state.draft.words);
+      clearDraft(state, edit);
+    }
+  }
+  if (failure && form) showActionFailure(formStatus(form), message);
+  imageVisibility.draw(imageCards(list));
+  apply();
+});
 })();"""
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)

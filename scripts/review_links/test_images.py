@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from collections.abc import Callable, Iterator
 from contextlib import redirect_stderr, redirect_stdout
@@ -23,7 +24,7 @@ from unittest.mock import call, patch
 from urllib.parse import parse_qs, urlencode
 
 from scripts.console_text.test_support import accepting_console_text
-from scripts.review_links.browser_test_support import assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results
+from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib import atomic_file, conf, file_lock, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -2613,6 +2614,92 @@ class ImagesServerTests(ImagesFixture):
             return response.status, response.getheader("Content-Type") or "", response.read()
         finally:
             connection.close()
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_approved_images_stay_hidden_through_stale_refreshes_and_reload(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        first, second = (self.register(title)["id"] for title in ("First picture", "Second picture"))
+        stale = images.render(self.status)
+        browser = Chrome(self.temporary)
+        self.addCleanup(browser.close)
+        url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
+
+        def run(expression: str) -> object:
+            result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                    "returnByValue": True}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            return cast(dict[str, object], result["result"]).get("value")
+
+        _ = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": r"""
+const imageCard = id => document.getElementById('image-' + id);
+const visibleImages = () => [...document.querySelectorAll('[data-images] article[data-image]')]
+ .filter(card => card.getClientRects().length).map(card => card.dataset.image);
+function whenImage(test) {
+ return new Promise(resolve => {
+  const check = () => { if (test()) { observer.disconnect(); resolve(); } };
+  const observer = new MutationObserver(check);
+  observer.observe(document.body, {subtree:true, childList:true, attributes:true});
+  check();
+ });
+}
+async function approveImage(id) {
+ const card = imageCard(id);
+ const originalFetch = window.fetch;
+ const held = Promise.withResolvers();
+ window.fetch = async (...args) => {
+  const response = await originalFetch(...args);
+  if (response.headers.get('X-Send-Hold') === 'held') held.resolve(await response.clone().json());
+  return response;
+ };
+ card.querySelector('[value=approved]').click();
+ const {hold} = await held.promise;
+ window.fetch = originalFetch;
+ await whenImage(() => !card.getClientRects().length);
+ return hold;
+}
+function refreshImages() {
+ return new Promise(resolve => {
+  const parse = DOMParser.prototype.parseFromString;
+  DOMParser.prototype.parseFromString = function (...args) {
+   const page = parse.apply(this, args);
+   if (page.querySelector('[data-images]')) {
+    DOMParser.prototype.parseFromString = parse;
+    queueMicrotask(() => resolve(visibleImages()));
+   }
+   return page;
+  };
+  document.dispatchEvent(new Event('visibilitychange'));
+ });
+}
+"""}, browser.session)
+        with patch.object(images, "render", return_value=stale):
+            browser.navigate(url)
+            first_hold = run(f"approveImage({json.dumps(first)})")
+            self.assertIsInstance(first_hold, str)
+            self.assertEqual(run("refreshImages()"), [second], "Refresh while the first Undo is available.")
+            second_hold = run(f"approveImage({json.dumps(second)})")
+            self.assertIsInstance(second_hold, str)
+            self.assertEqual(run("refreshImages()"), [], "Refresh while both sends wait.")
+
+            self.assertEqual(self.http("POST", f"{send_hold.HOLD_PATH}/{first_hold}/send")[0], 200)
+            _ = run("document.querySelector('[data-send-undo]').getAnimations()[0].finish()")
+            _ = run(f"whenImage(() => !imageCard({json.dumps(first)}))")
+            self.assertEqual(run("refreshImages()"), [], "Refresh after the first send ends.")
+            self.assertEqual(run("document.querySelectorAll('[data-send-undo] button').length"), 1)
+
+            browser.loaded.clear()
+            _ = browser.command("Page.reload", {}, browser.session)
+            deadline = time.monotonic() + 15
+            while not browser.loaded:
+                _ = browser.read(deadline)
+            with self.subTest(step="reload during the second Undo window"):
+                self.assertEqual(run("visibleImages()"), [])
+            self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{second_hold}")[0], 200)
+            with self.subTest(step="refresh before the saved state reaches the snapshot"):
+                self.assertEqual(run("refreshImages()"), [])
+
+        self.assertEqual(run("refreshImages()"), [])
+        self.assertEqual(len(self.sent), 2)
 
     def test_a_saved_question_stays_off_the_page_before_and_after_startup_recovery(self) -> None:
         record = self.register()

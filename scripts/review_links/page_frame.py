@@ -1575,7 +1575,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,.
    undoExpired=true;
    request.releaseDueAt=Math.min(request.releaseDueAt,releaseGraceEndsAt());
   }});
-  onHold?.();
+  onHold?.(hold);
   undo=await shown;
  }
  if(undo===true){request.finish();throw new SendUndone();}
@@ -1664,7 +1664,58 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function holdCard(card,changed,{hideDuringUndo=true}={}){
+function createHeldCardVisibility(name,keyOf){
+ const prefix='held-card:'+location.pathname+':'+name+':';
+ // A hold ID means the send is pending. Null means the send succeeded.
+ const hidden=new Map();
+ try{
+  for(const key of Object.keys(sessionStorage)){
+   if(key.startsWith(prefix)) hidden.set(key.slice(prefix.length),JSON.parse(sessionStorage.getItem(key)));
+  }
+ }catch{}
+ function remember(key,hold){
+  hidden.set(key,hold);
+  try{sessionStorage.setItem(prefix+key,JSON.stringify(hold));}catch{}
+ }
+ function forget(key){
+  hidden.delete(key);
+  try{sessionStorage.removeItem(prefix+key);}catch{}
+ }
+ return {
+  keyOf,
+  hides:key=>hidden.has(key),
+  hold:remember,
+  save:key=>remember(key,null),
+  restore:forget,
+  draw(cards){
+   for(const card of cards) card.toggleAttribute('data-send-held',hidden.has(keyOf(card)));
+  },
+  reconcile(snapshotKeys){
+   const keys=new Set(snapshotKeys);
+   for(const [key,hold] of hidden){
+    if(hold===null && !keys.has(key)) forget(key);
+   }
+  },
+  recover(seconds,settled,only){
+   for(const [key,hold] of hidden){
+    if(hold===null || (only!==undefined && key!==only)) continue;
+    void (async()=>{
+     let failure='';
+     try{
+      const response=await heldFetch.resume(hold,{requestTimeoutSeconds:seconds});
+      const result=await response.json().catch(()=>null);
+      failure=response.ok ? result?.send_failure || '' : result?.reason || 'HTTP '+response.status;
+     }catch(error){failure=error.message;}
+     if(hidden.get(key)!==hold) return;
+     if(failure) forget(key);else remember(key,null);
+     settled(key,failure);
+    })();
+   }
+  },
+ };
+}
+function holdCard(card,changed,{hideDuringUndo=true,visibility}={}){
+ const visibilityKey=visibility?.keyOf(card);
  let held=false,motion;
  function setHeld(value){
   if(held===value) return false;
@@ -1680,8 +1731,12 @@ function holdCard(card,changed,{hideDuringUndo=true}={}){
   return true;
  }
  return {
-  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id),
-  restore:()=>setHeld(false),
+  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? hold=>{
+   visibility?.hold(visibilityKey,hold);
+   setHeld(true);
+  } : undefined,id),
+  restore:()=>{if(held) visibility?.restore(visibilityKey);return setHeld(false);},
+  saved:()=>{visibility?.save(visibilityKey);return held;},
  };
 }
 ''' + HELD_SEND_SCRIPT
