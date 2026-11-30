@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from scripts.production import staff
 
 NO_READ_DEADLINE = 2**63 - 1
-REVIEW_COUNTS_VERSION = "review-counts=5"
+REVIEW_CACHE_FORMAT = "review-cache=2"
 
 
 class RenderSources:
@@ -194,14 +194,14 @@ def state_directory() -> Path:
 
 
 def cached_review_row(cache: Path, source: str, sources: RenderSources, *, allow_stale: bool = False) -> str | None:
-    """Read a Review row from the current count version."""
+    """Read a Review row with the current format tag."""
     try:
         with cache.open(encoding="utf-8") as stored:
             observed = os.fstat(stored.fileno())
             lines = stored.read().splitlines()
     except (OSError, UnicodeError):
         return None
-    if len(lines) < 3 or lines[-1] != REVIEW_COUNTS_VERSION:
+    if len(lines) < 3 or lines[-1] != REVIEW_CACHE_FORMAT:
         return None
     if allow_stale:
         return lines[0]

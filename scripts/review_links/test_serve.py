@@ -1446,7 +1446,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(len(the_list.records(morty.id)), 2)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_shared_dialog_opens_from_all_eleven_served_console_pages(self) -> None:
+    def test_shared_dialog_opens_from_all_served_console_pages(self) -> None:
         from scripts.disks import disks_page
         from scripts.review_links.test_new_item_dialog import DialogFixture, capture_dialogs
 
@@ -1475,6 +1475,7 @@ addEventListener('DOMContentLoaded', async () => {
             "placement_disk": placement_disk.PAGE_PATH,
             "rebuilds": f"/console/{change_page.REBUILDS_NAME}",
             "review": review_page.PAGE_PATH,
+            "settings": settings_page.PAGE_PATH,
             "studio": studio_page.PAGE_PATH,
         }
         probe = b"""<script>
@@ -1498,7 +1499,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(pages.keys(), page_frame.OWNER_PAGES)
         fixtures: dict[int, DialogFixture] = {}
         documents: dict[int, bytes] = {}
-        with (patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(document, 0, 0)),
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(document, 0, 0)),
               patch.object(change_browser, "render_rebuilds", return_value=document)):
             for index, (page, path) in enumerate(pages.items(), start=800):
                 with self.subTest(page=page):
@@ -1625,6 +1627,70 @@ addEventListener('DOMContentLoaded', async () => {
         body = urlencode({"seconds": seconds, "token": token}).encode()
         return self.held_http("POST", settings_page.PAGE_PATH, body,
                               headers={"Content-Type": "application/x-www-form-urlencoded"})
+
+    def test_settings_has_the_shared_owner_control(self) -> None:
+        morty = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.settings.owner={morty.id}\n")
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            response = self.request(settings_page.PAGE_PATH)
+            self.assertEqual(response.status, 200, response.body)
+            self.assertIn(b'<main><div class="page-top"><div class="page-heading-actions" data-page-actions>'
+                          + b'<div class="page-owner" data-page-owner="settings">', response.body,
+                          "Settings has the shared owner control in its heading.")
+            control = response.body.split(b'data-page-owner="settings">', 1)[1].split(b'</div>', 1)[0]
+            self.assertRegex(control, rb'<span class="page-owner-name">.*>morty</span>')
+            self.assertIn(b'data-owner-new aria-label="New item for morty"', control)
+            self.assertEqual(response.body.count(b'<dialog id="review-new-item"'), 1)
+            options = self.new_item_http(query="?page=settings")
+            self.assertEqual(options.status, 200, options.body)
+            fields = cast(dict[str, object], json.loads(options.body))
+            self.assertEqual(fields["page_owner"], morty.id)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
+    def test_browser_settings_opens_new_item_and_shows_the_page_capture(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        morty = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.settings.owner={morty.id}\n")
+        browser = Chrome(self.root.parent)
+        self.addCleanup(browser.close)
+        session = browser.session
+        _ = browser.command("Emulation.setDeviceMetricsOverride",
+                            {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(serve, "page_screenshot", return_value=base64.b64decode(PNG)) as screenshot):
+            browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
+            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
+(async()=>{
+ const check=(ok,message)=>{if(!ok) throw new Error(message);};
+ const button=document.querySelector('.page-top [data-page-owner=settings] [data-owner-new]');
+ check(button, 'The Settings heading has the New item button.');
+ button.click();
+ const dialog=document.querySelector('#review-new-item');
+ check(dialog?.matches(':modal'), 'New item opens the shared dialog.');
+ check(dialog.querySelector('[data-bug-page-state] dl').innerText.includes('Settings'),
+  'The page details name Settings.');
+ const shot=dialog.querySelector('[data-shot]');
+ await new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(checkPreview);
+  const timeout=setTimeout(()=>{observer.disconnect();reject(new Error('The preview did not load.'));},5000);
+  function checkPreview(){
+   if(shot.hidden) return;
+   clearTimeout(timeout);observer.disconnect();resolve();
+  }
+  observer.observe(shot,{attributes:true});checkPreview();
+ });
+ await shot.querySelector('img').decode();
+ dialog.querySelector('[data-cancel]').click();
+ check(!dialog.open && document.activeElement===button, 'Cancel closes the dialog and restores focus.');
+})();
+"""}, session)
+            self.assertNotIn("exceptionDetails", result, result)
+            screenshot.assert_called_once()
+            capture = cast(new_item_dialog.LivePageCapture, screenshot.call_args.args[2])
+            self.assertEqual(capture.request.place, settings_page.PAGE_PATH)
+            self.assertIn("<title>Settings</title>", capture.document)
 
     def test_settings_saves_at_once_and_changes_the_send_hold_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
@@ -7521,7 +7587,9 @@ addEventListener('DOMContentLoaded', async () => {
   banner(499).click();
   check(card.src===before,'A second notice link must keep the Review frame during Undo.');
   document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
-  check(frame()===card,'Escape must keep the Review frame during Undo.');
+  check(frame()===card && card.hidden && undo(),'Escape hides the List frame and keeps Review Undo.');
+  banner(504).click();
+  check(frame()===card && !card.hidden,'The notice reuses the frame during Undo.');
   undo().click();
   await until(()=>dialog.open && !reviewFrame.hasAttribute('data-saving'),'Undo did not reopen the Review card.');
   check(review()===reviewFrame && form().elements.feedback.value===words,'Undo restores the Review draft.');
@@ -7656,6 +7724,145 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertTrue(any(words.endswith("Tell from the row.") for words in tells))
         self.assertTrue(any(words.endswith("Tell from the notice.") for words in tells))
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
+    def test_browser_version_notice_closes_one_second_after_tell(self) -> None:
+        self.check_browser_close_during_tell(from_notice=True, seconds=1)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
+    def test_browser_studio_row_closes_one_second_after_tell(self) -> None:
+        self.check_browser_close_during_tell(from_notice=False, seconds=1)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
+    def test_browser_studio_row_escape_preserves_tell_undo(self) -> None:
+        self.check_browser_close_during_tell(from_notice=False, seconds=1, escape=True, undo=True)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
+    def test_browser_version_notice_escape_preserves_tell_undo(self) -> None:
+        self.check_browser_close_during_tell(from_notice=True, seconds=1, escape=True, undo=True)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
+    def test_browser_version_notice_escape_saves_tell_once(self) -> None:
+        self.check_browser_close_during_tell(from_notice=True, seconds=1, escape=True)
+
+    def check_browser_close_during_tell(self, *, from_notice: bool, seconds: int,
+                                       escape: bool = False, undo: bool = False) -> None:
+        words = "Save these words after Close."
+        options = json.dumps(dict(fromNotice=from_notice, seconds=seconds, escape=escape, undo=undo, words=words))
+        with capture_sender("send_to_staff") as send:
+            notice, _ = self.check_version_notice_browser(version_probe(br"""
+  const {fromNotice,seconds,escape,undo:undoSend,words}=PROBE_OPTIONS;
+  const noticeLink=()=>document.querySelector('a[data-version-item$="/L504"]');
+  const frame=()=>document.querySelector('iframe[data-version-card]');
+  const studio=document.querySelector('iframe[data-console-page="studio"]');
+  const row=page=>page?.querySelector('[data-number="504"]');
+  if(fromNotice){
+   await publish();await until(noticeLink,'The notice did not load.');
+   noticeLink().click();
+   await until(()=>row(frame()?.contentDocument),'The notice card did not open.');
+  }else await until(()=>row(studio?.contentDocument),'Studio did not open.');
+  const source=fromNotice ? frame() : studio;
+  const page=source.contentDocument,realm=source.contentWindow;
+  const toggle=()=>row(page).querySelector('.list-toggle');
+  if(!fromNotice) toggle().click();
+  const form=realm.recordDetails(row(page)).querySelector('[data-feedback-form]');
+  form.elements.words.value=words;
+  form.elements.words.dispatchEvent(new realm.Event('input',{bubbles:true}));
+  const start=performance.now();
+  form.querySelector('[value="tell"]:enabled').click();
+  const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
+  await until(undo,'Tell did not show Undo.');
+  if(!fromNotice) check(!row(page).getClientRects().length,'The Studio row leaves when the Undo toast appears.');
+  await new Promise(resolve=>setTimeout(resolve,Math.max(0,seconds*1000-(performance.now()-start))));
+  const noticeClosed=()=>!source.isConnected || source.hidden;
+  const pressEscape=control=>control.dispatchEvent(new realm.KeyboardEvent('keydown',{
+   key:'Escape',bubbles:true,cancelable:true}));
+  if(fromNotice){
+   const control=page.querySelector('[data-version-list-dialog] [data-close]');
+   check(control.getClientRects().length && !control.disabled,'The close control must be available.');
+   if(escape) pressEscape(control);
+   else control.click();
+   check(noticeClosed(),'The first Close or Escape must hide the notice item during Undo.');
+   check(document.activeElement===noticeLink(),'Close must restore focus to the notice link.');
+  }else check(!row(page).getClientRects().length,'The Studio row stays hidden during Undo.');
+  check(undo()?.getClientRects().length && undo().previousElementSibling.textContent==='Sent to morty.',
+   'The console must keep the recipient and Undo visible.');
+  if(undoSend) undo().click();
+  await until(()=>!undo() && (fromNotice ? !source.isConnected : !form.hasAttribute('data-sending')),
+   'The held action did not finish.');
+  if(fromNotice) check(noticeClosed(),'The result must leave the notice item closed.');
+  if(undoSend){
+   if(fromNotice){noticeLink().click();await until(()=>row(frame()?.contentDocument),'The notice card did not reopen.');}
+   const restored=fromNotice ? frame() : studio;
+   const details=restored.contentWindow.recordDetails(row(restored.contentDocument));
+   const draft=details.querySelector('[name="words"]');
+   check(draft.value===words,'Undo must keep the draft.');
+   if(!fromNotice && escape){
+    check(realm.recordIsOpen(row(page)),'Undo must reopen the Studio row.');
+    pressEscape(draft);
+    check(!realm.recordIsOpen(row(page)),'Escape must close the focused Studio row.');
+   }
+  }
+""".replace(b"PROBE_OPTIONS", options.encode())), undo_seconds=seconds + 3,
+                                                          console_page="accounts" if from_notice else "studio")
+        change = next(change for change in notice.changes if change.number == 504)
+        keeper, identity = change.key.split("/")
+        item = the_list.load(staff.StaffId(keeper), identity)
+        saved_words = [entry.words for entry in the_list.feedback_requests(item).values()]
+        if undo:
+            self.assertNotIn(words, saved_words)
+            send.assert_not_called()
+        else:
+            self.assertEqual(saved_words.count(words), 1)
+            send.assert_called_once()
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
+    def test_browser_version_notice_reload_keeps_the_server_hold(self) -> None:
+        with capture_sender("send_to_staff") as send:
+            notice, _ = self.check_version_notice_browser(version_probe(br"""
+  const key='version-reload-hold';
+  const words='Save these words after reload.';
+  if(sessionStorage.getItem(key)){
+   const {id,started,seconds}=JSON.parse(sessionStorage.getItem(key));
+   check(!document.querySelector('[data-version-card]'),'Reload must close the item.');
+   check(!document.querySelector('[data-send-undo]'),'Reload removes the old Undo toast.');
+   const result=await fetch('/send-hold/'+id,{cache:'no-store'});
+   check(result.ok && result.headers.get('X-Send-Hold')!=='pending','The server must finish the held Tell.');
+   check(Date.now()-started>=seconds*1000,'The server must wait for the hold time.');
+   return;
+  }
+  await publish();
+  const link=()=>document.querySelector('a[data-version-item$="/L504"]');
+  await until(link,'The notice did not load.');link().click();
+  const frame=()=>document.querySelector('[data-version-card]');
+  const item=()=>frame()?.contentDocument.querySelector('[data-version-list-dialog][open] [data-number="504"]');
+  await until(item,'The notice card did not open.');
+  const realm=frame().contentWindow,send=realm.fetch.bind(realm),hold=Promise.withResolvers();
+  realm.fetch=async (url,init)=>{
+   const path=new URL(url,location.href).pathname;
+   if(path.startsWith('/send-hold/')) return new Response(null,{status:503});
+   const response=await send(url,init);
+   if(response.headers.get('X-Send-Hold')==='held') hold.resolve(await response.clone().json());
+   return response;
+  };
+  const form=realm.recordDetails(item()).querySelector('[data-feedback-form]');
+  form.elements.words.value=words;
+  form.elements.words.dispatchEvent(new realm.Event('input',{bubbles:true}));
+  const started=Date.now();
+  form.querySelector('[value="tell"]:enabled').click();
+  const {hold:id,seconds}=await hold.promise;
+  await new Promise(resolve=>setTimeout(resolve,Math.max(0,2000-(Date.now()-started))));
+  check(document.querySelector('[data-send-undo]:not([hidden]) button'),'Tell must show Undo before reload.');
+  sessionStorage.setItem(key,JSON.stringify({id,started,seconds}));
+  location.reload();
+  await new Promise(()=>{});
+"""), undo_seconds=5, console_page="accounts")
+        change = next(change for change in notice.changes if change.number == 504)
+        keeper, identity = change.key.split("/")
+        item = the_list.load(staff.StaffId(keeper), identity)
+        saved_words = [entry.words for entry in the_list.feedback_requests(item).values()]
+        self.assertEqual(saved_words.count("Save these words after reload."), 1)
+        send.assert_called_once()
+
     def test_version_notice_probe_closes_firefox_when_watcher_start_fails(self) -> None:
         handler = self.server.RequestHandlerClass
         failure = RuntimeError("The watcher did not start.")
@@ -7682,7 +7889,7 @@ addEventListener('DOMContentLoaded', async () => {
     def check_version_notice_browser(self, probe: bytes, *, allow_proof: bool = False, hold_review: bool = False,
                                      linked_items: bool = False, item_tag: the_list.Tag | None = None,
                                      undo_seconds: int | None = None, setup: bytes = b"",
-                                     extra_items: int = 0) -> tuple[version_notice.Notice, Path]:
+                                     extra_items: int = 0, console_page: str = "studio") -> tuple[version_notice.Notice, Path]:
         self.server.verified_tailscale_address = "127.0.0.1"
         case = self.review_fixture(changes=1)
         keeper = fixture_member("producer", name="morty")
@@ -7691,6 +7898,9 @@ addEventListener('DOMContentLoaded', async () => {
         _ = self.enterContext(patch.object(self.server, "root", case.root))
         _ = self.enterContext(patch.object(self.server, "review_cache", cache))
         _ = self.enterContext(patch.object(self.server, "delivery_status", case.status))
+        if console_page == "accounts":
+            _ = self.enterContext(patch.object(accounts_page, "render_with_facts", return_value=
+                                              accounts_page.AccountsRender(b"<main>Accounts fixture</main>", 0, 0)))
         if undo_seconds is not None:
             _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={undo_seconds}\n")
         if hold_review:
@@ -7761,7 +7971,7 @@ addEventListener('DOMContentLoaded', async () => {
                 super().do_POST()
 
         proof = os.environ.get("VERSION_NOTICE_PROOF") if allow_proof else None
-        route = "/version-browser?page=studio"
+        route = "/version-browser?" + urlencode({"page": console_page})
 
         origin = f"http://127.0.0.1:{self.port}"
         with tempfile.TemporaryDirectory(prefix="version-notice-browser-") as folder:
@@ -12870,14 +13080,16 @@ addEventListener('DOMContentLoaded', async () => {
                     response = cast(dict[str, str], json.loads(body))
                     self.assertEqual(response["state"], "saved")
                     self.assertNotIn("Make top priority", response["detail_html"])
+                    link = html.escape(list_page.item_link(morty.id, item.number))
+                    top_link = (f'<a class="list-top-link" data-record-jump href="{link}">'
+                                + f'#{item.number} {item.title}</a>')
+                    self.assertIn(top_link, response.get("top_bands_html", ""))
                     state = self.request(f"{path}?{query}")
                     self.assertEqual(state.status, 200)
                     self.assertNotIn(top, cast(dict[str, str], json.loads(state.body))["detail_html"])
                     page = self.request(studio_page.PAGE_PATH).body.decode()
                     self.assertIn('<span class="list-top-mark" role="img" aria-label="Top priority"', page)
-                    link = html.escape(list_page.item_link(morty.id, item.number))
-                    self.assertIn(f'<a class="list-top-link" data-record-jump href="{link}">'
-                                  + f'#{item.number} {item.title}</a>', page)
+                    self.assertIn(top_link, page)
 
     def studio_clear_form(self, keeper: staff.StaffId, item: the_list.ListItem) -> dict[str, str]:
         query = urlencode({"item-state": item.id, "keeper": keeper})

@@ -2044,6 +2044,69 @@ window.fetch=()=>new Promise(resolve=>{
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_make_top_priority_saves_and_shows_its_band_at_once_while_a_send_of_the_card_is_held(self) -> None:
+        _ = self.studio_avatars(MORTY.id)
+        first = self.add("First item", number=1)
+        _ = self.add("Second item", number=2)
+        root = self.root / "reviews"
+        initial = list_page.render(root, include_counts=False).decode()
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(first.number))
+        fresh = list_page.render(root, include_counts=False).decode()
+        bands = fresh.split('<div class="list-top-bands">', 1)[1].split('<p data-missing-item', 1)[0]
+        bands = '<div class="list-top-bands">' + bands
+        steps = r'''
+ const shown=()=>[...document.querySelectorAll('[data-top-band]')].filter(band=>getComputedStyle(band).display!=='none');
+ document.querySelector('[data-filter-row="producer"] [data-filter-value="staff:'+MORTY+'"]').click();
+ check(shown().length===1 && shown()[0].textContent.includes('No top priority item'),'The producer starts with no top item.');
+ refreshMarkup=FRESH_PAGE;
+ form.elements.words.value='A held send';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ const tell=submit('tell'),finishTell=finishPost,studio=document.querySelector('[data-list]');
+ const top=form.querySelector('[value="top"]');
+ check(top && !top.disabled,'Make top priority stays usable while the send of its card is held.');
+ top.click();
+ const request=requests.at(-1);
+ check(requests.length===2 && request.get('action')==='top','The press posts the top action at once.');
+ check(request.get('request')!==tell.id && request.get('words')==='','The press uses a new request and does not send the held words.');
+ if(requests.length!==2) throw new Error('The priority request did not start.');
+ top.click();
+ check(requests.length===2,'A second click cannot post while the priority save is pending.');
+ finishPost({state:'saved',top_bands_html:BANDS});
+ for(let tries=0;tries<200 && !shown()[0]?.textContent.includes('#1 First item');tries++) await flush();
+ check(shown().length===1 && shown()[0].textContent.includes('#1 First item'),'The band shows the new top item at once.');
+ check(pageReads===0 && studio.isConnected,'The band changes with no page refresh.');
+ check(!form.querySelector('[value="top"]'),'The pressed button leaves the card.');
+ check(form.elements.words.value==='A held send','The priority save keeps the words for the held send.');
+ finishTell({state:'sent'});
+ for(let tries=0;tries<200 && studio.isConnected;tries++) await flush();
+ check(!studio.isConnected && pageReads===1,'Studio refreshes when the held send ends.');
+ check(document.querySelector('[data-number="1"] .list-top-mark'),'The refresh marks item 1 as top priority.');
+'''.replace('MORTY', json.dumps(MORTY.id)).replace('BANDS', json.dumps(bands).replace('</', '<\\/'))
+        steps = steps.replace('FRESH_PAGE', json.dumps(fresh).replace('</', '<\\/'))
+        self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_priority_refusal_keeps_remove_buttons_disabled(self) -> None:
+        self.browser_action_sequence(r'''
+ form.elements.words.value='Send these words.';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('tell');
+ const finishTell=finishPost,top=form.querySelector('[value=top]');
+ submit('top');
+ const finishTop=finishPost,remove=form.querySelector('[value=remove]');
+ finishTell({state:'sent'});
+ for(let tries=0;tries<200 && remove.disabled;tries++) await flush();
+ submit('remove');
+ check([...form.querySelectorAll('button')].every(button=>button.disabled),'Remove disables every button.');
+ finishTop({reason:'The priority save was refused.'});
+ await flush();
+ check(top.disabled,'The priority refusal keeps Make top priority disabled during Remove.');
+ finishPost({reason:'The Remove was refused.'});
+ for(let tries=0;tries<200 && top.disabled;tries++) await flush();
+ check(!top.disabled,'The Remove refusal restores Make top priority.');
+''', reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_studio_top_priority_link_opens_the_item(self) -> None:
         item = self.add("Check the top item", number=264)
         _ = self.add("Check the other item", owner=OTHER.id, number=265)
@@ -2888,7 +2951,8 @@ window.fetch=()=>new Promise(resolve=>{
         item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="nate")
         _ = staff.set_producer_top_item(DWIGHT.id, staff.TopItem(item.number))
         result = list_page.action_state(MORTY.id, item, status=change_page.DeliveryStatus(root),
-                                        include_detail=True, top_priority=list_page.TopPriority.SHOWN)
+                                        include_detail=True, top_priority=list_page.TopPriority.SHOWN,
+                                        include_top_bands=True)
         fresh = list_page.render(root, include_counts=False).decode()
         probe = r'''<script>
 (async()=>{
@@ -2914,7 +2978,8 @@ window.fetch=()=>new Promise(resolve=>{
   }
   if(url.searchParams.has('item-state')) return Promise.resolve(Response.json({}));
   if(lost && !confirmed) return Promise.resolve(new Response(OLD_PAGE));
-  if(band()) failures.push('Only the snapshot can show the new band.');
+  if(lost && band()) failures.push('Only the snapshot can show the new band after a lost reply.');
+  if(!lost && !band()) failures.push('The save reply shows the new band before Studio requests the snapshot.');
   return serverFetch('/snapshot',options);
  };
  try{
@@ -8675,6 +8740,7 @@ window.fetch=async(_path,options={})=>{
   await Promise.allSettled(restore.map(animation=>animation.finished));
   check(!refused.querySelector('[value="remove"]').disabled,'a refused Remove enables another attempt');
   refused.elements.until.value='2026-12-03';const parked=submit('105','park');
+  check(parked.querySelector('[value=top]:enabled'),'Park keeps Make top priority enabled');
   check(row('105').hidden,'Park hides the row before the response');
   check(document.querySelector('[data-record-motion]')?.getAnimations({subtree:true}).length,
    'Park animates the row when it leaves Working');
