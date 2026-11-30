@@ -2157,7 +2157,8 @@ Tell saves the user's words in the log and sends them to the item's producer.
 Console words use the urgent send route, so they pass a session's review hold.
 A kept message, a queued message, a send with no result header and a busy key leave delivery unconfirmed.
 A question send that stays unconfirmed retries later.
-Any other send that stays unconfirmed after the last try is a failure that alerts.
+A Change verdict send that stays unconfirmed after the last try is a failure that alerts.
+A List notice that stays unconfirmed waits for confirmation and recovers.
 A refusal before transport is a failure on every path.
 Tell keeps the parking time.
 Tell moves a Waiting for nate or Delivered item to Working in the same write that saves the feedback.
