@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -25,16 +26,23 @@ from scripts.build_queue import admission_protocol as wire, admission_service as
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.build_targets import build_targets, target_config, targets
 from scripts.direct.verify_lint_scope_test_support import VerifyLintScopeFixture
+from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.process_group import send_process_group
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 from scripts.mac_test import eligibility, mac_test, offload, claim_state
-from scripts.mac_test.offload_test_support import OffloadCommandFixture
+from scripts.mac_test.offload_cleanup_test_support import SeededCleanupFixture
 
 VERIFY = Path(__file__).resolve().parents[1] / "direct/verify.sh"
 
 
-class FailedProbeTests(OffloadCommandFixture):
+class FailedProbeTests(SeededCleanupFixture):
     box_settings: Path = Path()
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        with mock.patch.dict(os.environ, verify_test_environment(), clear=True):
+            super().setUpClass()
 
     @override
     def setUp(self) -> None:
@@ -300,10 +308,11 @@ class FailedProbeTests(OffloadCommandFixture):
         source = source.replace('exit "$probe_status"',
             'printf "end %s\\n" "$EPOCHREALTIME" >> "$root/probe-timing"\nexit "$probe_status"')
         _ = stub.write_text(source)
-        real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True,
-                                  text=True, check=True).stdout.strip()
-        self.write_executable(self.bin_directory / "git",
-            'import os, sys\nfrom pathlib import Path\nargs=sys.argv[1:]\n'
+        real_git = shutil.which("git")
+        if real_git is None:
+            self.fail("The probe fixture requires Git")
+        write_stdlib_tool(self.bin_directory / "git",
+            'import os, sys\nargs=sys.argv[1:]\n'
             + 'if "ls-files" in args and "scripts" in args and "config" in args:\n print("scripts/mac_test/linux_runner.py", end="\\0")\n'
             + 'elif "rev-parse" in args and args[-1] == "HEAD":\n print("fixture")\n'
             + 'elif "diff" in args:\n pass\n'
