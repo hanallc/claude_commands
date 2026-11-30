@@ -64,38 +64,21 @@
 
 **Gotchas:** a test that verifies a quote from a fixture session record must patch `pwd.getpwuid` to the fixture home; setting `HOME` is not enough.
 
-### Phase 2 — The holds line in each director prompt  · status: todo
+### Phase 2 — The holds line in each director prompt  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** Each prompt to a unit director or a showrunner carries one line with the holds in force.
-
-**Spec:**
-
-1. `scripts/hooks/user-prompt-submit-conversation-pause.py`: when `conversation_pause.is_showrunner_or_unit_director(session_id, record=record)` is true, add one context part through `emit()`.
-   - No hold: `Holds in force: none. A limit on workers in a message is not valid.`
-   - Holds: `Holds in force: <scope> until <end>: "<quote>"` for each hold, then `A limit on workers in a message is not valid.`
-   - Times in the user zone (the existing zone helper).
-2. Cost: one read of `holds.json`. A read error gives no line and one stderr warning; the hook never fails on it.
-3. The line text is new user-visible text: the director sends it to brain for nate's yes before main.
-4. **Tests:** the line for no hold, for two holds, and no line for a session that is not a director or a showrunner.
-5. **Docs:** `docs/as-built/worker-holds.md` names the line.
+- `holds.prompt_context(now)` formats one line: `Holds in force: none. A limit on workers in a message is not valid.`, or `Holds in force: <scope> until <end in the user zone>: "<quote>"` for each hold, then the reminder sentence. A registry read error gives no line and one stderr warning (`RegistryReadError.UNREADABLE` from `_read_in_force`).
+- `goal_card.holds_context(session_id, record=)` is the one shared path. It adds the line only when `conversation_pause.is_showrunner_or_unit_director` is true, with the full UTC time, so it agrees with the launch check at a hold boundary.
+- The Claude hook `user-prompt-submit-conversation-pause.py` adds the line through `emit()`. A notifier failure emits no context, the line included.
+- The Codex hook `goal_card.py` also runs for staff kinds `showrunner` and `unit`, and adds the line after the pause or goal context. Subagent prompts keep only the pause context. The registered Codex command discards stderr, so the Codex read warning is not shown.
+- `docs/as-built/worker-holds.md` names the line for both hooks.
 
 **Files:**
-- `scripts/hooks/user-prompt-submit-conversation-pause.py` — the holds line through `emit()`.
-- `scripts/production/holds.py` — a line formatter, if the hook needs one.
-- `docs/as-built/worker-holds.md` — names the line.
-- `scripts/hooks/test_user_prompt_submit_conversation_pause.py` — rows for the line.
+- `scripts/production/holds.py`, `scripts/hooks/goal_card.py`, `scripts/hooks/user-prompt-submit-conversation-pause.py`, `docs/as-built/worker-holds.md`.
+- Tests: `scripts/hooks/test_user_prompt_submit_conversation_pause.py`, `test_goal_card.py`, `test_conversation_pause.py`, `test_conversation_pause_processes.py`, `test_direct_turn_wait_hooks.py`.
 
-**Workers:** 1 writer + 1 tester.
-- `impl` — the hook, `holds.py` and the doc; hub: `scripts/production/holds.py`.
-- `test` — the rows in `scripts/hooks/test_user_prompt_submit_conversation_pause.py`.
-
-**State:** none.
-
-**Constraints from prior phases:** phase 1 built `holds.in_force(now)` and the frozen `Hold` dataclass.
-
-**Acceptance gate:** `bash ~/.claude/scripts/direct/verify.sh test` on the changed rows of `scripts/hooks/test_user_prompt_submit_conversation_pause.py`; basedpyright zero errors and zero warnings on each changed Python file.
+**Gotchas:** a hook test of a director or showrunner prompt must pin a private `XDG_STATE_HOME`, or the live registry decides its output.
 
 ### Phase 3 — The watch on self-made code edits  · status: todo
 
@@ -106,6 +89,7 @@
 **Spec:**
 
 1. New hook `scripts/hooks/post-tool-use-self-edit-watch.py`, added to `POST_TOOL_USE` in `scripts/hooks/hook_dispatch.py` with matcher `Edit|MultiEdit|Write`. The settings hook already sends every tool to `hook_dispatch.py`; no settings change.
+   - Codex showrunners and directors exist (phase 2 added their holds line in `goal_card.py`). Also register the hook as a Codex `PostToolUse` entry in `scripts/hooks/codex_hooks.py` with matcher `apply_patch`, and count each file the patch names.
 2. Only for director and showrunner sessions (`conversation_pause.is_showrunner_or_unit_director`).
 3. Count only code files. Do not count plan docs (`docs/plans/`), as-built docs (`docs/as-built/`), memory files, or files of an open fast-track record.
 4. State per session under `$XDG_STATE_HOME/holds-watch/<session>.json`: edit times in the last `watch_minutes`, the clock start, and whether this episode already sent a push.
@@ -118,14 +102,16 @@
 **Files:**
 - `scripts/hooks/post-tool-use-self-edit-watch.py` — new hook.
 - `scripts/hooks/hook_dispatch.py` — one `POST_TOOL_USE` entry.
+- `scripts/hooks/codex_hooks.py` — one Codex `PostToolUse` entry for `apply_patch`.
 - `scripts/notify/push_catalog.py`, `scripts/notify/push_texts.py` — the new push template, as the existing templates are added.
 - `docs/as-built/worker-holds.md` — names the watch.
 - `scripts/hooks/test_self_edit_watch.py` — new tests.
 - `scripts/hooks/test_hook_dispatch.py` — a row for the new entry.
+- `scripts/hooks/test_codex_hooks.py` — a row for the Codex entry.
 
 **Workers:** 1 writer + 1 tester.
-- `impl` — the hook, the dispatch entry, the push template and the doc; hub: `scripts/hooks/post-tool-use-self-edit-watch.py`.
-- `test` — `scripts/hooks/test_self_edit_watch.py` and the `test_hook_dispatch.py` row.
+- `impl` — the hook, the dispatch entry, the Codex entry, the push template and the doc; hub: `scripts/hooks/post-tool-use-self-edit-watch.py`.
+- `test` — `scripts/hooks/test_self_edit_watch.py`, the `test_hook_dispatch.py` row and the `test_codex_hooks.py` row.
 
 **State:** `$XDG_STATE_HOME/holds-watch/<session>.json` per session.
 
