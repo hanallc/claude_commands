@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 from functools import partial
@@ -12,6 +13,7 @@ import runpy
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 from typing import Literal, cast, final, override
 from unittest import mock
@@ -31,7 +33,7 @@ from scripts.lib import conf, process_group, scratch
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER
 from scripts.lib.build_steps import CLAIM_FAILURE_SUFFIX, MAC_LINUX_PRELAUNCH_REFUSED_STATUS, gate_job_for_command
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import claim_state, mac_gate
 from scripts.production import gate, mac_gate_process
@@ -39,7 +41,7 @@ from scripts.copies import copies
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import ModuleCoverage, SuiteMode, TreeSelection
 from scripts.production.gate_suites_test_support import GateSuitesFixture
-from scripts.production.gate_test_support import gate_suites
+from scripts.production.gate_test_support import TOOL_STUB, gate_suites
 
 
 MAC_MODULE = "scripts.production.mac_route_test_support"
@@ -108,6 +110,12 @@ def checked_target(mode: SuiteMode, gate_job: StepJob) -> gate.GateTarget:
     return gate.placement_target(gate.current_gate_placement(mode, gate_job))
 
 
+def mac_process_fixture(test: Callable[[MacGateSuitesTests], None]) -> Callable[[MacGateSuitesTests], None]:
+    """Select the fixture for tests that start only the fake Mac child."""
+    setattr(test, "mac_process_fixture", True)
+    return test
+
+
 @final
 class MacGateSuitesTests(GateSuitesFixture):
     def __init__(self, methodName: str = "runTest") -> None:
@@ -117,7 +125,16 @@ class MacGateSuitesTests(GateSuitesFixture):
         self.output = io.StringIO()
 
     @override
+    def build_fixture(self, root: Path) -> None:
+        super().build_fixture(root)
+        gate.compile_bytecode(self.checkout)
+
+    @override
     def setUp(self) -> None:
+        test = cast(object, getattr(type(self), self._testMethodName))
+        if getattr(test, "mac_process_fixture", False) is True:
+            self.set_up_mac_process_fixture()
+            return
         super().setUp()
         info_exclude = self.checkout / ".git/info/exclude"
         with info_exclude.open("a") as exclusions:
@@ -133,6 +150,27 @@ class MacGateSuitesTests(GateSuitesFixture):
         })))
         _ = os.environ.pop("BUILDLOG_PLACEMENT_FILE", None)
         _ = self.enterContext(redirect_stdout(self.output))
+
+    def set_up_mac_process_fixture(self) -> None:
+        _ = self.enterContext(LauncherHangGuard(self.id()).protect())
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(
+            prefix="mac-process-", dir=self.fixture_root.parent)))
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.checkout = self.root / "checkout"
+        self.checkout.mkdir()
+        self.bin = self.root / "bin"
+        ssh = self.bin / "ssh"
+        self.write(ssh, TOOL_STUB)
+        ssh.chmod(0o755)
+        home = self.root / "home"
+        home.mkdir()
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "GATE_TEST_STATE": str(self.state),
+            "HOME": str(home), "XDG_STATE_HOME": str(home / "state"), "TMPDIR": str(self.root),
+            "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
+            "CLAUDE_DATACLASS_CODE_ROOT": str(self.fixture_root.parent / "dataclass-code"),
+        })))
 
     def set_mac_result(self, result: gate.GateRun | str, *,
                        action: Literal["return", "await-result", "check-recovery", "cancel", "hold", "crash",
@@ -1047,7 +1085,7 @@ class MacGateSuitesTests(GateSuitesFixture):
         self.assert_targeted_cloud_selection(LIB_FIRST, LIB_SECOND, gate_job=StepJob("test-affected"))
         local.assert_not_called()
 
-    @gate_suites("lib")
+    @mac_process_fixture
     def test_mac_child_returns_large_output(self) -> None:
         mac_output = "fixture Mac output\n" * 65_536
         mac_job = gate.GateJobResult("lib", "test_first.py", 0, 1, mac_output)
@@ -1123,7 +1161,7 @@ class MacGateSuitesTests(GateSuitesFixture):
         self.assert_targeted_cloud_selection(LIB_FIRST, LIB_SECOND)
         local.assert_not_called()
 
-    @gate_suites("lib")
+    @mac_process_fixture
     def test_mac_process_context_kills_and_reaps_on_exception_and_sigint(self) -> None:
         for interrupt in (False, True):
             with self.subTest(interrupt=interrupt):
@@ -1141,7 +1179,7 @@ class MacGateSuitesTests(GateSuitesFixture):
                 with self.assertRaises(ChildProcessError):
                     _ = os.waitpid(pid, os.WNOHANG)
 
-    @gate_suites("lib")
+    @mac_process_fixture
     def test_context_exit_cancels_and_reaps_the_mac_child(self) -> None:
         self.set_mac_result("fixture cancelled", action="cancel")
         with self.start_fixture_mac() as mac:
@@ -1149,7 +1187,7 @@ class MacGateSuitesTests(GateSuitesFixture):
         self.assertTrue((self.state / "cancelled").exists())
         self.assertEqual(mac.process.returncode, 0)
 
-    @gate_suites("lib")
+    @mac_process_fixture
     def test_unusable_mac_child_results_give_a_miss(self) -> None:
         cases: tuple[tuple[Literal["crash", "empty", "invalid"], str], ...] = (
             ("crash", "exited with status 17"),
@@ -1185,11 +1223,11 @@ class MacGateSuitesTests(GateSuitesFixture):
                 if gate.poll() is None:
                     gate.kill()
 
-    @gate_suites("lib")
+    @mac_process_fixture
     def test_sigterm_closes_the_mac_cancellation_pipe_on_process_exit(self) -> None:
         self.assert_sigterm_closes_the_mac_pipe(protected=False)
 
-    @gate_suites("lib")
+    @mac_process_fixture
     def test_sigterm_leaves_no_mac_result_folder(self) -> None:
         temp_root = self.state / "mac-route-temp"
         temp_root.mkdir()
@@ -1199,7 +1237,7 @@ class MacGateSuitesTests(GateSuitesFixture):
         self.assert_process_stopped(pid)
         self.assertEqual(list(temp_root.glob("mac-gate-result-*")), [])
 
-    @gate_suites("lib")
+    @mac_process_fixture
     def test_sigterm_waits_for_linux_to_record_its_cpu_slot(self) -> None:
         self.assert_sigterm_closes_the_mac_pipe(protected=True)
         path = self.state / "recovery.json"
