@@ -2330,7 +2330,9 @@ class AccountsTests(unittest.TestCase):
             usage_store.write({"credit-check@example.invalid": usage_store.StoredUsage(
                 weekly=usage_store.StoredWindow(left=weekly, at=at, resets=reset.isoformat()),
                 five_hour=usage_store.StoredWindow(left=five_hour, at=at, resets=(now + timedelta(hours=2)).isoformat()),
-                credits=usage_store.StoredCredits(balance="10", at=at),
+                claude_credits=usage_store.StoredClaudeCredits(
+                    provider_use=agent_accounts.ClaudeProviderCreditUse.ENABLED,
+                    credits_can_pay=agent_accounts.ClaudeCreditsCanPay.YES, balance_usd=10, at=at),
             )})
         return now, reset
 
@@ -2345,11 +2347,31 @@ class AccountsTests(unittest.TestCase):
                 self.assertIsInstance(accounts.pick("claude", now), accounts.NoAccountWithRoom)
 
     def test_move_target_accepts_fresh_zero_with_credit_use_on_and_a_positive_balance(self) -> None:
+        login = "credit-check@example.invalid"
         for weekly, five_hour in ((0, 100), (100, 0)):
             with self.subTest(weekly=weekly, five_hour=five_hour):
                 now, _ = self.seed_claude_credit_check(setting="claude3", weekly=weekly, five_hour=five_hour)
                 self.assertEqual(accounts.check_move_target("claude3", now),
                     accounts.MoveTargetReady(accounts.NamedAccount("claude3", accounts.account_dir("claude3"))))
+                saved = usage_store.load()
+                del saved[login]["claude_credits"]
+                saved[login]["credits"] = usage_store.StoredCredits(balance="10", at=now.isoformat())
+                usage_store.write(saved)
+                self.assertIsInstance(accounts.check_move_target("claude3", now), accounts.MoveRefused)
+
+    def test_move_target_refuses_fresh_zero_with_an_unknown_reset(self) -> None:
+        login = "credit-check@example.invalid"
+        for weekly, five_hour, field, name in ((0, 100, "weekly", "weekly"), (100, 0, "five_hour", "5-hour")):
+            with self.subTest(window=name):
+                now, _ = self.seed_claude_credit_check(weekly=weekly, five_hour=five_hour)
+                saved = usage_store.load()
+                window = saved[login].get("weekly") if field == "weekly" else saved[login].get("five_hour")
+                assert window is not None
+                window["resets"] = ""
+                usage_store.write(saved)
+                result = accounts.check_move_target("claude3", now)
+                assert isinstance(result, accounts.MoveRefused)
+                self.assertIn(f"{name} 0% left, resets unknown", result.reason)
 
     def test_exec_refuses_fresh_weekly_zero_with_credit_use_off(self) -> None:
         _, reset = self.seed_claude_credit_check()
@@ -2388,6 +2410,19 @@ class AccountsTests(unittest.TestCase):
             with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(unnoted)}):
                 self.assertEqual(self.run_cli("exec", "--bare", "claude"), (0, "", ""))
             self.assertEqual(execute.call_count, 2)
+
+    def test_bare_exec_uses_override_presence_before_the_weekly_check(self) -> None:
+        _ = self.seed_claude_credit_check()
+        with (patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(accounts.account_dir("claude3"))}),
+              patch.object(accounts, "launch_shell_environment", return_value={}),
+              patch.object(accounts, "_launch_program", return_value="/fixture/claude"),
+              patch.object(accounts, "_exec_agent", return_value=0) as execute):
+            status, _, _ = self.run_cli("exec", "--bare", "claude")
+            self.assertEqual(status, 2)
+            execute.assert_not_called()
+            with patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": ""}):
+                self.assertEqual(self.run_cli("exec", "--bare", "claude"), (0, "", ""))
+            execute.assert_called_once()
 
     def test_move_target_accepts_zero_readings_after_their_windows_reset(self) -> None:
         login = "credit-check@example.invalid"

@@ -44,6 +44,8 @@ class FreshReading:
     five_hour: ReadingWindow | NoWindow
     credits: str
     weekly_fable: ReadingWindow | NoWindow = field(default_factory=NoWindow, kw_only=True)
+    claude_credits: agent_accounts.ClaudeCreditUsage | agent_accounts.NoClaudeCreditReading = field(
+        default_factory=agent_accounts.NoClaudeCreditReading, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -79,7 +81,7 @@ def claude_weekly_credit_block(
 class ClaudeMoveUsageBlock:
     window_name: Literal["weekly", "5-hour"]
     left: float
-    reset: KnownReset
+    reset: KnownReset | NoResetKnown
 
 
 class NoClaudeMoveUsageBlock:
@@ -90,21 +92,22 @@ def claude_move_usage_block(
     credits: agent_accounts.CreditUseSetting, reading: FreshReading, now: datetime,
 ) -> ClaudeMoveUsageBlock | NoClaudeMoveUsageBlock:
     """Check included usage when paid credits cannot cover the move."""
-    if isinstance(credits, agent_accounts.CreditsOn):
-        if reading.credits == "unlimited":
-            return NoClaudeMoveUsageBlock()
-        try:
-            balance = float(reading.credits)
-        except ValueError:
-            balance = 0.0
-        if math.isfinite(balance) and balance > 0:
-            return NoClaudeMoveUsageBlock()
+    paid = reading.claude_credits
+    if (isinstance(credits, agent_accounts.CreditsOn) and isinstance(paid, agent_accounts.ClaudeCreditUsage)
+            and paid.provider_use is not agent_accounts.ClaudeProviderCreditUse.DISABLED
+            and paid.credits_can_pay is not agent_accounts.ClaudeCreditsCanPay.NO
+            and not isinstance(paid.balance_usd, agent_accounts.ClaudeCreditAmountUnavailable)
+            and math.isfinite(paid.balance_usd) and paid.balance_usd > 0):
+        return NoClaudeMoveUsageBlock()
+    weekly = reading.weekly
+    if weekly.left <= 0 and isinstance(weekly.reset, NoResetKnown) and weekly.at <= now:
+        return ClaudeMoveUsageBlock("weekly", weekly.left, weekly.reset)
     weekly_reset = claude_weekly_credit_block(agent_accounts.CreditsOff(), reading, now)
     if isinstance(weekly_reset, KnownReset):
-        return ClaudeMoveUsageBlock("weekly", reading.weekly.left, weekly_reset)
+        return ClaudeMoveUsageBlock("weekly", weekly.left, weekly_reset)
     five = reading.five_hour
-    if (isinstance(five, ReadingWindow) and isinstance(five.reset, KnownReset)
-            and five.left <= 0 and five.at <= now < five.reset.at):
+    if (isinstance(five, ReadingWindow) and five.left <= 0 and five.at <= now
+            and (isinstance(five.reset, NoResetKnown) or now < five.reset.at)):
         return ClaudeMoveUsageBlock("5-hour", five.left, five.reset)
     return NoClaudeMoveUsageBlock()
 
@@ -151,7 +154,9 @@ def usage_reading_with_age(tool: Literal["claude", "codex"], held: usage_store.S
     if not timedelta(0) <= now - weekly.at <= stale_after:
         return StaleReading(weekly, five, weekly_fable=fable)
     credits = held["credits"]["balance"] if "credits" in held else ""
-    return FreshReading(weekly, five, credits, weekly_fable=fable)
+    claude_credits = (usage_store.stored_claude_credit_usage(held["claude_credits"])
+                      if tool == "claude" and "claude_credits" in held else agent_accounts.NoClaudeCreditReading())
+    return FreshReading(weekly, five, credits, weekly_fable=fable, claude_credits=claude_credits)
 
 
 RefusalWindowName = Literal["weekly", "five_hour", "weekly_fable", "unknown"]

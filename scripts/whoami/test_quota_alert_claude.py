@@ -154,6 +154,39 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         self.assertEqual(stopped, [51])
         self.assertEqual(self.broadcasts.stops, [])
 
+    def test_explicit_default_claude_folder_uses_its_own_sign_in_for_launch_and_stop(self) -> None:
+        note, owner, _ = self.claude_zero_fixture("claude2")
+        implicit_login = "implicit@example.invalid"
+        _ = self.note("claude2.md", "active", "100", login=implicit_login)
+        home = accounts.main_config_dir()
+        home.mkdir(exist_ok=True)
+        for config, login in ((home.parent / ".claude.json", implicit_login), (home / ".claude.json", owner.login)):
+            _ = config.write_text(json.dumps({"oauthAccount": {"emailAddress": login}}))
+        selection = ClaudeAccountsInUse(accounts.account_identity(home), True, (), frozenset())
+
+        with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(home)}),
+              mock.patch.object(accounts, "launch_shell_environment", return_value={}),
+              mock.patch.object(accounts, "_launch_program", return_value="/fixture/claude"),
+              mock.patch.object(accounts, "_exec_agent", return_value=0) as execute,
+              redirect_stderr(StringIO()) as errors):
+            self.assertEqual(accounts.main(["exec", "--bare", "claude"]), 2)
+            self.assertIn(f"{owner.label} has credit use off", errors.getvalue())
+            execute.assert_not_called()
+
+        @contextmanager
+        def pin(process: ProcessLifetime) -> Generator[int]:
+            yield process.pid
+
+        observer = mock.Mock(poll=mock.Mock(return_value=[(2001, select.POLLIN)]))
+        with (isolated_hard_stop() as proc,
+              mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
+              mock.patch.object(signal, "pidfd_send_signal", create=True) as send,
+              mock.patch.object(select, "poll", return_value=observer)):
+            _ = write_process(proc, 2001, 1, b"/opt/claude", b"CLAUDE_CONFIG_DIR=" + os.fsencode(home))
+            _ = write_process(proc, 2002, 1, b"/opt/claude", b"HOME=" + os.fsencode(home.parent))
+            _ = self.alert([note], self.now, selection=selection)
+        send.assert_called_once_with(2001, signal.SIGKILL)
+
     def test_busy_claude_group_defers_only_its_members_before_claims_are_published(self) -> None:
         note, owner, selection = self.claude_zero_fixture("none")
         create_claude_account("claude2", "target@example.invalid")

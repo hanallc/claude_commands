@@ -703,15 +703,42 @@ def claude_keychain_service(config_dir: Path | None = None) -> str:
     return f"Claude Code-credentials-{digest}"
 
 
-def claude_config_file(config_dir: Path | None = None) -> Path:
-    """Claude Code's `.claude.json`: inside CLAUDE_CONFIG_DIR when set, else in home."""
+class ClaudeConfigLayout(Enum):
+    IMPLICIT = "Claude uses the default config directory"
+    EXPLICIT = "CLAUDE_CONFIG_DIR selects the config directory"
+
+
+@dataclass(frozen=True)
+class ClaudeConfigHome:
+    directory: Path
+    layout: ClaudeConfigLayout
+
+    def settings_file(self) -> Path:
+        directory = self.directory.parent if self.layout is ClaudeConfigLayout.IMPLICIT else self.directory
+        return directory / ".claude.json"
+
+
+def claude_home_for_directory(directory: Path) -> ClaudeConfigHome:
+    """Resolve a directory from the account inventory."""
+    layout = ClaudeConfigLayout.IMPLICIT if directory == Path.home() / ".claude" else ClaudeConfigLayout.EXPLICIT
+    return ClaudeConfigHome(directory, layout)
+
+
+CLAUDE_ACCOUNT_OVERRIDE_NAMES = (
+    "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_BASE_URL",
+)
+
+
+def claude_config_file(config_dir: Path | ClaudeConfigHome | None = None) -> Path:
+    """Return the settings file for the selected Claude home."""
+    if isinstance(config_dir, ClaudeConfigHome):
+        return config_dir.settings_file()
     if config_dir is not None:
-        return (Path.home() / ".claude.json"
-                if config_dir == Path.home() / ".claude"
-                else config_dir / ".claude.json")
+        return claude_home_for_directory(config_dir).settings_file()
     if "CLAUDE_CONFIG_DIR" in os.environ:
-        return claude_config_dir() / ".claude.json"
-    return Path.home() / ".claude.json"
+        return ClaudeConfigHome(claude_config_dir(), ClaudeConfigLayout.EXPLICIT).settings_file()
+    return ClaudeConfigHome(Path.home() / ".claude", ClaudeConfigLayout.IMPLICIT).settings_file()
 
 
 def codex_home() -> Path:
@@ -1132,7 +1159,7 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
     return report
 
 
-def claude_on_disk(config_dir: Path | None = None) -> Report:
+def claude_on_disk(config_dir: Path | ClaudeConfigHome | None = None) -> Report:
     """The logged-in Claude account and the usage Claude Code last cached for it.
 
     The cache is trusted only when its accountUuid is the logged-in account's, so

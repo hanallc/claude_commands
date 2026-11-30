@@ -1515,9 +1515,9 @@ def prepared_account_preview(label: str, *, resume: bool) -> PreparedAccount | A
     return _prepared_account(label, datetime.now(timezone.utc), resume=resume, repair=False)
 
 
-def check_claude_launch_credit(home: Path, now: datetime, *, implicit_home: bool = False) -> None:
+def check_claude_launch_credit(home: Path | agent_accounts.ClaudeConfigHome, now: datetime) -> None:
     """Refuse a launch when the home maps to an exhausted numbered account."""
-    identity = account_identity(home, implicit_home=True) if implicit_home else account_identity(home)
+    identity = account_identity(home)
     if not isinstance(identity, agent_accounts.NumberedAccount):
         return
     credits = agent_accounts.claude_credits_setting(identity.label)
@@ -1781,9 +1781,10 @@ def _exec_bare(tool: Literal["claude", "codex"], arguments: list[str]) -> int:
             environment[name] = os.environ[name]
         else:
             _ = environment.pop(name, None)
-    if tool == "claude":
+    if tool == "claude" and not any(name in environment for name in agent_accounts.CLAUDE_ACCOUNT_OVERRIDE_NAMES):
         configured = environment.get("CLAUDE_CONFIG_DIR")
-        home = Path(configured).absolute() if configured else main_config_dir()
+        home = (agent_accounts.ClaudeConfigHome(Path(configured).absolute(), agent_accounts.ClaudeConfigLayout.EXPLICIT)
+                if configured else agent_accounts.claude_home_for_directory(main_config_dir()))
         check_claude_launch_credit(home, datetime.now(timezone.utc))
     return _exec_agent(tool, _launch_program(tool, environment), arguments, models_registry.agent_environment(environment))
 
@@ -1928,7 +1929,8 @@ def account_for_unscoped_launch(environment: Mapping[str, str], *, workers: bool
         if account.claude_account(main_config_dir()) is not None:
             return LegacyHomeLaunch()
         return account_for_group_launch("showrunner", resume=False)
-    identity = account_identity(Path(configured).expanduser())
+    identity = account_identity(agent_accounts.ClaudeConfigHome(
+        Path(configured).expanduser(), agent_accounts.ClaudeConfigLayout.EXPLICIT))
     if not isinstance(identity, agent_accounts.NumberedAccount):
         raise AccountsError("accounts: caller has no numbered Claude account")
     directory = claude_account_dir(identity.label)
@@ -1983,17 +1985,16 @@ def checked_named_accounts(*, allow_shared_repair: bool = True) -> list[NamedAcc
             ), AccountDirectoryReady)]
 
 
-def account_identity(config_dir: Path, *, implicit_home: bool = False) -> agent_accounts.AccountIdentity:
+def account_identity(config_dir: Path | agent_accounts.ClaudeConfigHome) -> agent_accounts.AccountIdentity:
     """Distinguish a numbered destination from an unnoted or unreadable login."""
-    # An alternate implicit home stores .claude.json next to its .claude directory.
-    settings_dir = config_dir.parent if implicit_home and config_dir != main_config_dir() else config_dir
-    identity = account.claude_account(settings_dir)
-    if identity is None:
-        return agent_accounts.UnreadableIdentity(config_dir, "the home's sign-in cannot be read")
-    parsed = note_file.parse_account_label(identity.label)
+    home = agent_accounts.claude_home_for_directory(config_dir) if isinstance(config_dir, Path) else config_dir
+    login = agent_accounts.claude_on_disk(home).email
+    if login is None:
+        return agent_accounts.UnreadableIdentity(home.directory, "the home's sign-in cannot be read")
+    parsed = note_file.parse_account_label(account.label_for("claude", login))
     if not isinstance(parsed, note_file.NumberedAccountLabel) or parsed.tool != "claude":
-        return agent_accounts.UnnotedLogin(config_dir, identity.login)
-    return agent_accounts.NumberedAccount(parsed.label, config_dir, identity.login)
+        return agent_accounts.UnnotedLogin(home.directory, login)
+    return agent_accounts.NumberedAccount(parsed.label, home.directory, login)
 
 
 def home_account_label(tool: Literal["claude", "codex"]) -> str:
@@ -3595,7 +3596,8 @@ def claude_move_usage_refusal(label: str, reading: FreshReading, now: datetime) 
     block = refusals.claude_move_usage_block(agent_accounts.claude_credits_setting(label), reading, now)
     if isinstance(block, refusals.NoClaudeMoveUsageBlock):
         return TargetCanWork()
-    reset = block.reset.at.astimezone(user_zone()).strftime("%a %-I:%M %p")
+    reset = (block.reset.at.astimezone(user_zone()).strftime("%a %-I:%M %p")
+             if isinstance(block.reset, KnownReset) else "unknown")
     return MoveRefused(f"accounts: {label} is out of usage ({block.window_name} {block.left:g}% left, resets {reset})")
 
 
