@@ -3880,11 +3880,56 @@ class ProductionRenameTests(support.ProductionRenameFixture):
 
     def test_bare_showrunner_name_renames_the_showrunner_and_keeps_its_id(self) -> None:
         row = self.production_row()
-        row = staff.rename(row.id, "tools")
-        self.assert_success(self.run_command("tools", NEW))
+        row = staff.rename(row.id, "old-pr")
+        _ = self.git("branch", "-m", "old-provision")
+        result = self.run_command("old-pr", NEW)
+        self.assert_success(result)
+        self.assertNotIn("Suggested", result.stdout)
         self.assertEqual(staff.by_id(row.id), replace(row, name=NEW))
         self.assertTrue(self.doc.is_file())
         self.assertFalse(self.new_doc.exists())
+        self.assertEqual(self.git("branch", "--show-current"), "old-provision")
+
+    def test_showrunner_rename_suggests_a_document_and_branch_before_writes(self) -> None:
+        row = self.production_row()
+        before = self.file_versions()
+        result = self.run_rename()
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        document, branch, command = result.stdout.splitlines()
+        self.assertEqual(document, f"Suggested document {self.new_doc}")
+        self.assertEqual(branch, f"Suggested branch {NEW}")
+        self.assertEqual(shlex.split(command), ["agents", "rename", OLD, NEW, "--to-doc", str(self.new_doc),
+                                                "--to-branch", NEW])
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertEqual(self.file_versions(), before)
+
+        self.assert_success(self.run_command(*shlex.split(command)[2:]))
+        self.assertEqual(staff.by_id(row.id), replace(row, name=NEW, doc=replace(row.doc, path=self.new_doc)))
+        self.assertFalse(self.doc.exists())
+        self.assertTrue(self.new_doc.is_file())
+        self.assertEqual(self.git("branch", "--show-current"), NEW)
+        self.assertEqual(self.git("branch", "--list", OLD), "")
+
+    def test_showrunner_rename_suggests_the_live_integration_branch(self) -> None:
+        _ = self.git("switch", "-c", "main")
+        integration = self.root / "integration"
+        branch = "merge-notes_notes.noteshare"
+        _ = self.git("worktree", "add", "-b", branch, str(integration))
+        source = self.doc.with_name("shared production-live.md")
+        self.write(source, self.production_doc().replace(f"`{OLD}`", f"`{branch}`")
+                   + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`\n")
+        row = fixture_member("showrunner", name="notes", doc=staff.LiveDoc(remote.local_machine(), source))
+        before = self.file_versions()
+
+        result = self.run_command(str(row.id), NEW)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        document, branch_line, command = result.stdout.splitlines()
+        self.assertEqual(document, f"Suggested document {source}")
+        self.assertEqual(branch_line, "Suggested branch merge-new_new.noteshare")
+        self.assertEqual(shlex.split(command), ["agents", "rename", row.id, NEW, "--to-doc", str(source),
+                                                "--to-branch", "merge-new_new.noteshare"])
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertEqual(self.file_versions(), before)
 
     def test_showrunner_rename_carries_the_list_and_its_next_number(self) -> None:
         self.check_review_list_rename("move")
@@ -3911,7 +3956,8 @@ class ProductionRenameTests(support.ProductionRenameFixture):
                 _ = target.write_text(change_review.skeleton(target, self.doc, change_review.today()).replace(
                     "\n\n## Reviewed", "\n| C1 | Joined change | 2026-11-01 | Read it |\n\n## Reviewed"))
             _ = self.doc.write_text(self.doc.read_text() + f"\n- **Change review:** `{source}`\n")
-            self.assert_success(self.run_command(OLD, NEW, **environment))
+            self.assert_success(self.run_command(OLD, NEW, "--to-doc", str(self.doc), "--to-branch", OLD,
+                                                 **environment))
             self.assertFalse(source.exists())
             if action == "absent":
                 self.assertEqual(list(folder.iterdir()), [])
@@ -4118,7 +4164,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         displays.pane = displays.tab = displays.workspace = OLD
         with (displays.installed(), mock.patch.object(sessions, "running_session", return_value=True),
               mock.patch.object(session_records, "running_session", return_value=True)):
-            self.assert_success(self.run_rename())
+            self.assert_success(self.run_command(OLD, NEW, "--to-doc", str(self.doc), "--to-branch", branch))
         self.assertEqual(staff.by_id(row.id), replace(row, name=NEW))
         self.assertEqual((displays.pane, displays.tab, displays.workspace), (NEW,) * 3)
         self.assertEqual(json.loads(path.read_text())["name"], NEW)
@@ -4174,7 +4220,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         displays = support.RenameDisplays(row)
         displays.pane = displays.tab = displays.workspace = OLD
         with displays.installed():
-            self.assert_success(self.run_rename())
+            self.assert_success(self.run_command(OLD, NEW, "--to-doc", str(self.doc), "--to-branch", OLD))
             before = self.file_versions()
             commands = list(displays.commands)
             result = self.run_rename()
@@ -4216,7 +4262,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
                  for path in (listed, pin, aggregate, watch, lock, job, run)}
         displays = support.RenameDisplays(row)
         with displays.installed():
-            self.assert_success(self.run_rename())
+            self.assert_success(self.run_command(OLD, NEW, "--to-doc", str(self.doc), "--to-branch", OLD))
         self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in fixed}, fixed)
         self.assertEqual(json.loads(pin.read_text()), question)
         self.assertEqual(json.loads(aggregate.read_text()), {"current": "C1", "source": "change-old"})
@@ -4306,7 +4352,13 @@ class ProductionRenameBranchTests(support.ProductionRenameFixture):
         _ = self.git("push", "origin", "merge-main")
         tip = self.git("rev-parse", "HEAD")
         document = self.doc.read_bytes(), self.doc.stat().st_mtime_ns
-        self.assert_success(self.run_rename())
+        suggestion = self.run_rename()
+        self.assertEqual(suggestion.returncode, 3, suggestion.stdout + suggestion.stderr)
+        self.assertIn(f"Suggested document {self.new_doc}\n", suggestion.stdout)
+        self.assertIn("Suggested branch merge-main\n", suggestion.stdout)
+        owner = next(row for row in staff.find(kind="showrunner") if row.name == OLD)
+        _ = staff.rename(owner.id, "legacy")
+        self.assert_success(self.run_command("legacy", NEW))
         self.assertEqual(self.git("branch", "--show-current"), "merge-main")
         self.assertEqual(self.git("for-each-ref", "--format=%(refname)", f"refs/heads/{NEW}"), "")
         self.assertEqual(self.git("ls-remote", "origin", f"refs/heads/{NEW}"), "")
@@ -4322,20 +4374,23 @@ class ProductionRenameBranchTests(support.ProductionRenameFixture):
 class ProductionRenameRerunTests(ProductionRenameFixture):
     def test_rename_rerun(self) -> None:
         self.env.update(GIT_AUTHOR_DATE="2026-10-29T12:00:00Z", GIT_COMMITTER_DATE="2026-10-29T12:00:00Z")
+        owner = next(row for row in staff.find(kind="showrunner") if row.name == OLD)
+        _ = staff.rename(owner.id, "legacy")
+        rename = ("legacy", NEW)
         with saved_fixture(self.root) as restore:
-            self.assert_success(self.run_rename())
+            self.assert_success(self.run_command(*rename))
             expected = self.outcome()
             for after in (False, True):
                 with self.subTest(after=after):
                     restore()
 
                     with stop_at_staff_write("rename", after=after):
-                        failed = self.run_rename()
+                        failed = self.run_command(*rename)
                     self.assertNotEqual(failed.returncode, 0)
                     self.assertIn("stopped at staff step", failed.stderr)
-                    self.assert_success(self.run_rename())
+                    self.assert_success(self.run_command(*rename))
                     self.assertEqual(self.outcome(), expected)
-                    finished = self.run_rename()
+                    finished = self.run_command(*rename)
                     self.assert_success(finished)
                     self.assertIn("unchanged", finished.stdout)
                     self.assertEqual(self.outcome(), expected)
