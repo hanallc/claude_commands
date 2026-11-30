@@ -907,7 +907,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         assert isinstance(opening, herdr.OpeningPrompt)
         self.assertEqual(opening.text, "/unit:direct docs/plans/given.md")
         self.assert_staff_folder("alpha", self.unit_tree("alpha"))
-        self.assertEqual(self.git("rev-parse", "alpha-worktree"),
+        self.assertEqual(self.git("rev-parse", "alpha"),
                          self.git("rev-parse", "build-followups"))
         self.assertEqual((self.unit_tree("alpha") / "docs/plans/given.md").read_bytes(), self.plan.read_bytes())
 
@@ -993,7 +993,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                   "~/.claude/scripts/production/showrunners.py address build-followups` prints (look it up "
                   "before each message: it changes when the showrunner restarts), on standby. "
                   f"Work only in your worktree {worktree}, "
-                  "branch alpha-worktree. Do nothing until the showrunner sends you work.")
+                  "branch alpha. Do nothing until the showrunner sends you work.")
         self.assertIn(prompt, command)
         self.assert_director_flags("opus", "xhigh")
         self.assertRegex(self.log.read_text(),
@@ -1055,10 +1055,10 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertEqual(self.git("--git-dir", str(self.origin), "for-each-ref", "--format=%(refname)", "refs/heads"),
                          "refs/heads/build-followups")
         self.assertEqual(self.git("for-each-ref", "--format=%(refname) upstream=%(upstream)",
-                                  "refs/heads/alpha-worktree"),
-                         "refs/heads/alpha-worktree upstream=")
+                                  "refs/heads/alpha"),
+                         "refs/heads/alpha upstream=")
         self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD", cwd=worktree),
-                         "alpha-worktree")
+                         "alpha")
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree),
                          self.git("rev-parse", "build-followups"))
         self.assertEqual(self.servers_started(), [["--user", "start", "herdr-agents.service"]])
@@ -1112,7 +1112,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         head = self.git("rev-parse", "HEAD")
         result = self.cli("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
-        self.assertIn("Branch is 'other-branch'; expected 'alpha-worktree'", result.stderr)
+        self.assertIn("Branch is 'other-branch'; expected 'alpha'", result.stderr)
         self.assertEqual((self.doc.read_text(), self.git("rev-parse", "HEAD"), self.servers_started()), (document, head, []))
 
     def test_an_existing_standby_config_uses_standby_mode(self) -> None:
@@ -1150,7 +1150,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         _ = berth.parent.mkdir(parents=True)
         _ = berth.write_text("", encoding="utf-8")
         _ = self.successful("alpha", "--plan", "docs/plans/given.md")
-        self.assertEqual(self.git("config", "branch.alpha-worktree.cargoBerthTarget"),
+        self.assertEqual(self.git("config", "branch.alpha.cargoBerthTarget"),
                          "build-followups")
 
     def test_brief_commits_stub_with_verbatim_words_and_approval_prompt(self) -> None:
@@ -1183,12 +1183,14 @@ class AddUnitLaunchTests(AddUnitTestCase):
         _ = self.git("commit", "-m", "production under another merge branch")
         self.production_name = "hana"
         _ = self.staff.record_production(self.production_name, self.doc)
-        _ = self.successful("lfo", "--brief", "Add the LFO tool")
-        worktree = self.unit_tree("lfo")
-        self.assert_staff_folder("lfo", worktree)
-        self.assert_unit_config(worktree, unit_config.PlanFile(Path("docs/hana/hana-lfo.md")))
-        self.assertEqual(self.git("branch", "--show-current", cwd=worktree), "lfo-worktree")
-        self.assertEqual(self.git("show", "--pretty=format:", "--name-only", "HEAD"), "docs/hana/hana-lfo.md")
+        for unit, plan in (("lfo", "docs/hana/hana-lfo.md"), ("pulse_shape", "docs/hana/hana-pulse-shape.md")):
+            with self.subTest(unit=unit):
+                _ = self.successful(unit, "--brief", "Add the tool")
+                worktree = self.unit_tree(unit)
+                self.assert_staff_folder(unit, worktree)
+                self.assert_unit_config(worktree, unit_config.PlanFile(Path(plan)))
+                self.assertEqual(self.git("branch", "--show-current", cwd=worktree), unit)
+                self.assertEqual(self.git("show", "--pretty=format:", "--name-only", "HEAD"), plan)
         self.assertFalse((self.checkout / "docs/plans/init").exists())
         self.assertEqual(self.git("branch", "--list", "init/catalyst-lfo"), "")
 
@@ -1444,7 +1446,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
     def test_existing_local_or_origin_branch_refuses_before_any_write(self) -> None:
         for location in ("local", "origin"):
             with self.subTest(location=location):
-                branch = "alpha-worktree"
+                branch = "alpha"
                 if location == "local":
                     _ = self.git("branch", branch)
                 else:
@@ -1474,7 +1476,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
     def test_unrelated_repository_on_expected_branch_refuses_before_commit(self) -> None:
         occupied = self.unit_tree("alpha")
         occupied.mkdir(parents=True)
-        _ = self.git("init", "-b", "alpha-worktree", cwd=occupied)
+        _ = self.git("init", "-b", "alpha", cwd=occupied)
         original = self.doc.read_text()
         head = self.git("rev-parse", "HEAD")
         result = self.cli("alpha", "--plan", "docs/plans/given.md")
