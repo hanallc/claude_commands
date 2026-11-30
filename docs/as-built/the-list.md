@@ -50,6 +50,7 @@ When a join moves a change row, it moves the review key and keeps the stored rep
 If a join drops a duplicate row, it uses the holder of the retained row's original key.
 If the retained row's original key has no holder, the joined row has no holder.
 The join skips unreadable List records with no known link to the joined rows.
+If an unreadable item names any joined row in its review links, the join stops before it saves any changes.
 The add request ID follows the row through a join.
 The `unlink` command can remove the review key from the item in the `Item` cell.
 The backfill reports proposed item links without writing files.

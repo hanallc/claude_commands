@@ -3550,6 +3550,31 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(the_list.load(KEEPER_ID, linked.id).reviews, ("linus/C76",))
         self.assertEqual(broken.read_bytes(), b"\xff")
 
+    def test_join_refuses_a_damaged_item_that_links_to_a_dropped_row(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        target = self.path.parent / "change-review - linus.md"
+        args = ("add", "--production", DOC, "--check", "Read", "--see", "Result")
+        self.assertEqual(run_with_image(*args, "--list", str(source), "--change", "Same change"), (0, "C1\n", ""))
+        kept = change_review.pending(source)[0][change_review.ITEM]
+        _ = target.write_text(source.read_text().replace("| C1 |", "| C2 |").replace(f"| {kept} |", "|  |"))
+        item = the_list.add(KEEPER_ID, "Old work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, item.id, ("linus/C2",), source="test")
+        path = the_list.folder(KEEPER_ID) / f"{item.id}.md"
+        original = path.read_bytes()
+        _ = path.write_bytes(original + b"\xff")
+        before = source.read_bytes(), target.read_bytes()
+
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            with self.assertRaisesRegex(the_list.IncompleteListScan, item.id):
+                _ = change_review.join_lists("natedev", "linus")
+            self.assertEqual((source.read_bytes(), target.read_bytes()), before)
+            _ = path.write_bytes(original)
+            _ = change_review.join_lists("natedev", "linus")
+
+        self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, ())
+        self.assertEqual(run_with_image(*args, "--list", str(target), "--change", "New change"), (0, "C2\n", ""))
+        self.assertNotEqual(change_review.pending(target)[-1][change_review.ITEM], item.id)
+
     def test_join_preserves_crlf_in_list_evidence(self) -> None:
         source = self.path.parent / "change-review - natedev.md"
         _ = source.write_text(LIST)

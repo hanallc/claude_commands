@@ -254,7 +254,7 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
     kind = the_list.ReportKind.VALIDATION if outcome == 'validate' else the_list.ReportKind.CHANGE
     title = ' '.join(row['Change'].split())
     try:
-        with record_store.list_destination_lock() if outcome == 'not works' else nullcontext():
+        with change_review.item_link_write(page.review_list) if outcome == 'not works' else nullcontext():
             if outcome == 'not works':
                 linked = the_list.file_change_verdict_report(identity, key, words, title=title)
                 if isinstance(linked, investigation.ListDestination):

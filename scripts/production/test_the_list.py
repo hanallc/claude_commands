@@ -325,8 +325,8 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(list(the_list.log_field_changes(saved, include_tags=True))[-1], {"tags": (build, flow)})
         self.assertEqual(list(the_list.log_field_changes(saved))[-1], {})
 
-    def previous_list_reader(self) -> PreviousListReader:
-        revision = "9f48ce4ef2:scripts/production/the_list.py"
+    def previous_list_reader(self, commit: str = "9f48ce4ef2") -> PreviousListReader:
+        revision = f"{commit}:scripts/production/the_list.py"
         old_source = subprocess.check_output(
             ["git", "show", revision], cwd=Path(__file__).resolve().parents[2], text=True)
         module = ModuleType("scripts.production.previous_the_list")
@@ -3096,6 +3096,45 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 filed = the_list.load(MORTY.id, item.id)
                 self.assertEqual(filed.report, report)
                 self.assertEqual(filed.state, the_list.ItemState.WORKING)
+
+    def test_previous_reader_loads_the_exact_change_verdict_words(self) -> None:
+        previous = self.previous_list_reader("89975e5e99")
+        item = self.add()
+        key = "runner/C11"
+        single = "Check the margin."
+        multiple = single + "\r\n\nKeep the second paragraph."
+        for words, note in ((single, f"Does not work for {key}: {single}"),
+                            (multiple, f"Does not work (multiline) for {key}: {json.dumps(multiple)}")):
+            with self.subTest(words=words):
+                _ = the_list.file_change_verdict_report(item.id, key, words, title=item.title)
+
+                old_item = previous.load(MORTY.id, item.id)
+                self.assertEqual(old_item.log[-1].what, note)
+                verdict = the_list.load(MORTY.id, item.id).log[-1].what
+                assert isinstance(verdict, the_list.ChangeVerdict)
+                self.assertEqual((verdict.evidence_key, verdict.words), (key, words))
+
+    def test_repeat_change_link_skips_only_unrelated_damaged_items(self) -> None:
+        item = self.add()
+        unrelated = self.add()
+        key = "runner/C11"
+        linked = the_list.link(MORTY.id, item.id, (key,), source="test")
+        folder = the_list.folder(MORTY.id)
+        target = folder / f"{item.id}.md"
+        damaged = folder / f"{unrelated.id}.md"
+        before = target.read_bytes(), target.stat().st_mtime_ns
+        original = damaged.read_bytes()
+        _ = damaged.write_bytes(original + b"\xff")
+
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(the_list.link(MORTY.id, item.id, (key,), source="test"), linked)
+        self.assertEqual((target.read_bytes(), target.stat().st_mtime_ns), before)
+
+        keys = json.dumps(json.dumps([key])).encode()
+        _ = damaged.write_bytes(original.replace(b'reviews: "[]"', b"reviews: " + keys) + b"\xff")
+        with self.assertRaisesRegex(the_list.IncompleteListScan, unrelated.id):
+            _ = the_list.link(MORTY.id, item.id, (key,), source="test")
+        self.assertEqual((target.read_bytes(), target.stat().st_mtime_ns), before)
 
     def test_change_verdict_keeps_the_legacy_pick_for_two_open_or_closed_holders(self) -> None:
         for number, state in enumerate((the_list.ItemState.NEW, the_list.ItemState.CLOSED), start=11):
