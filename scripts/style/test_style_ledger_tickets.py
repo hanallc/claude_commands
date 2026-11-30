@@ -2789,18 +2789,23 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         )
         for name, kept, freed, files, reason in cases:
             with self.subTest(name):
-                self.setUp()
-                # Load the ticket before checking the legacy rules for yields by path.
-                with (mock.patch.object(style_ledger.Ledger, "check_assignment_paths"),
-                      mock.patch.object(style_ledger.Ledger, "_save_reservation")):
-                    kept_id, freed_id, _ = self.yield_proposal(kept, freed, {**self.yield_files, **files})
-                ledger = self.ledger()
-                with self.assertRaises(style_ledger.LedgerError) as refused:
-                    _ = ledger.ticket_yield("7001", freed[0])
-                self.assertIn(f"7001: a kept finding can need a finding at {freed[0]}", str(refused.exception))
-                self.assertIn(reason.format(kept=kept_id, freed=freed_id), str(refused.exception))
-                ticket = ledger.ticket_open(ticket_owner_id("proposal"))[0]
-                self.assertEqual((ticket["finding_ids"], ticket["yielded"]), (sorted([kept_id, freed_id]), ()))
+                case = StyleLedgerTicketsTests()
+                try:
+                    case.setUp()
+                    # Load the ticket before checking the legacy rules for yields by path.
+                    with (mock.patch.object(style_ledger.Ledger, "check_assignment_paths"),
+                          mock.patch.object(style_ledger.Ledger, "_save_reservation")):
+                        kept_id, freed_id, _ = case.yield_proposal(kept, freed, {**case.yield_files, **files})
+                    ledger = case.ledger()
+                    with self.assertRaises(style_ledger.LedgerError) as refused:
+                        _ = ledger.ticket_yield("7001", freed[0])
+                    self.assertIn(f"7001: a kept finding can need a finding at {freed[0]}", str(refused.exception))
+                    self.assertIn(reason.format(kept=kept_id, freed=freed_id), str(refused.exception))
+                    ticket = ledger.ticket_open(ticket_owner_id("proposal"))[0]
+                    self.assertEqual((ticket["finding_ids"], ticket["yielded"]), (sorted([kept_id, freed_id]), ()))
+                finally:
+                    case.tearDown()
+                    case.doCleanups()
 
     def test_a_proposal_yield_reads_again_when_the_synced_tip_moves_before_its_lock(self) -> None:
         _ = self.yield_proposal(self.kept_rename, self.freed_rename, self.yield_files)
