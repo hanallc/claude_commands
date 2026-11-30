@@ -111,12 +111,14 @@ _BOUNDARY = re.compile(r"(?<!\\)\|")
 _BREAK_TAG = re.compile(r"<(\\*)br>")
 _CHECKPOINT = re.compile(r"^checkpoint\((?P<branch>[^)]+)\):")
 _HASH = re.compile(r"\b[0-9a-f]{7,40}\b")
-_LIST_DIGITS = r"[1-9][0-9]*\b(?![-./:]\d)"
+_LIST_DIGITS = r"[1-9][0-9]*\b(?![-.:]\d|,0\d{2}\b)"
+_LIST_SEPARATOR = r"[ \t]*(?:,[ \t]*(?:(?i:and|or)[ \t]+)?|(?i:\b(?:and|or))[ \t]+|[/+&][ \t]*)"
+_LIST_MEMBER = rf"{_LIST_SEPARATOR}#?L?{_LIST_DIGITS}"
+# The plural label needs a second number. The verb "lists" often precedes a count.
 _LIST_NUMBER = re.compile(
-    rf"\b(?:L|(?i:list(?:[ \t]+item(?P<list_plural>s)?)?(?=[ \t:#])|item(?P<plural>s)?)[ \t]*[:#]?[ \t]*L?)"
-    + rf"(?P<number>{_LIST_DIGITS})"
+    r"\b(?:L|(?i:(?:list\b|(?P<plural>lists))(?:[ \t]+items?)?(?=[ \t:#])|items?)[ \t]*[:#]?[ \t]*L?)"
+    + rf"(?P<numbers>{_LIST_DIGITS}(?(plural){_LIST_MEMBER})(?:{_LIST_MEMBER})*)"
 )
-_NEXT_LIST_NUMBER = re.compile(rf"[ \t]*(?:,[ \t]*(?:and[ \t]+)?|\band[ \t]+|\+[ \t]*)L?({_LIST_DIGITS})")
 # The columns an older row keeps its merge hash in, in the order they are read.
 HASH_COLUMNS = ("Merged", "On the Mac build")
 SCRATCH_NOT_REMOVED = "scratch not removed:"
@@ -1382,7 +1384,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                 source = ITEM_PUBLICATION_SOURCE + token + hashlib.sha256(identity).hexdigest()
                 choice = links.choose(path, row, (repo,), explicit=list_item, commit=sha, publication=source,
                                       request_id=request_id)
-                cells[ITEM] = links.save(path, row, choice, production=production, source=source)
+                cells[ITEM] = links.save(path, row, choice, production=production, source=source,
+                                        move_reservation=bool(request_id))
                 rows[offset] = _row(path, columns, cells)
         _insert(lines, end, rows)
         pending_rows.extend(rows)
@@ -2136,12 +2139,8 @@ class _ItemChoice:
 def _named_list_items(text: str) -> Iterable[str]:
     """Read explicit List references in the order in which they appear."""
     for match in _LIST_NUMBER.finditer(text):
-        yield f"L{match['number']}"
-        if match["plural"] or match["list_plural"]:
-            end = match.end()
-            while more := _NEXT_LIST_NUMBER.match(text, end):
-                yield f"L{more[1]}"
-                end = more.end()
+        for number in re.finditer(r"[0-9]+", match["numbers"]):
+            yield f"L{number[0]}"
 
 
 class ChangeItemLink(NamedTuple):
@@ -2155,7 +2154,8 @@ class _ListItemsAPI(Protocol):
 
     def add_change_item(self, title: str, *, owner: staff.StaffId | None, review_key: str, source: str) -> str: ...
 
-    def link_change_item(self, keeper: staff.StaffId, identity: str, key: str, *, source: str) -> object: ...
+    def link_change_item(self, keeper: staff.StaffId, identity: str, key: str, *, source: str,
+                         move_reservation: bool = False) -> object: ...
 
     def remap_change_item_keys(self, names: change_routing.ListRowRemap,
                                primary: Mapping[str, set[str]], locks: ExitStack | None) -> dict[Path, bytes]: ...
@@ -2313,11 +2313,12 @@ class _ChangeItems:
         return self.messages[key]
 
     def save(self, path: Path, row: dict[str, str], choice: _ItemChoice, *,
-             production: Path | None = None, source: str = "change review") -> str:
+             production: Path | None = None, source: str = "change review", move_reservation: bool = False) -> str:
         key = f"{_owner(path)}/{row['#']}"
         api = _list_items_api()
         if choice.identity:
-            _ = api.link_change_item(self.items[choice.identity].keeper, choice.identity, key, source=source)
+            _ = api.link_change_item(self.items[choice.identity].keeper, choice.identity, key, source=source,
+                                     move_reservation=move_reservation)
             return choice.identity
         router = change_routing.StaffRouting(self.record, {}, sources=[])
         routed = router.owner(row, path)
@@ -2360,9 +2361,10 @@ def _row_signature(row: dict[str, str]) -> tuple[str, str] | None:
 
 
 def _same_review_row(row: dict[str, str], other: dict[str, str]) -> bool:
+    if row["Change"] != other["Change"]:
+        return False
     image = row.get(IMAGE, "")
-    return (bool(set(_row_commits(row)).intersection(_row_commits(other)))
-            or bool(image and image == other.get(IMAGE) and row["Change"] == other["Change"]))
+    return bool(image and image == other.get(IMAGE)) or not set(_row_commits(row)).isdisjoint(_row_commits(other))
 
 
 def _item_repositories(repo: Path, snapshots: Mapping[Path, ReviewListSnapshot],

@@ -116,7 +116,7 @@ Without it, the command derives the item from the change or creates one.
 `list-ready` and `live` also derive or create a List item for each new row.
 If an add fails during the write, repeat the original command with the reported `--request-id`.
 Use the original image when you retry.
-The request ID identifies the reserved item if the row number changes before the retry.
+If the row number changes, the retry replaces the reservation's link with the published row's link.
 The row stores its request ID after publication.
 A join preserves the request ID.
 
@@ -130,7 +130,7 @@ Dry run is the default and writes no files.
 The command reports the row ID, title, verdict, and proposed item on one line.
 The join record lets backfill recover a saved link after a row number changes.
 Older joins require one matching title, commit, and row number.
-A direct reverse link needs an archived row with the same commit, or the same title and image.
+A direct reverse link needs an archived row with the same title and the same commit or image.
 The command can use one List number from commits that match the row title or image.
 Conflicting numbers or an unverified reverse link cause the command to propose a new item.
 It reads all configured Change Review lists unless you pass `--list`.

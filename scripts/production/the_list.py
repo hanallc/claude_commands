@@ -5278,11 +5278,43 @@ def _is_change_publication(source: str) -> bool:
     return source.startswith(change_page.change_review.ITEM_PUBLICATION_SOURCE)
 
 
-def link_change_item(keeper: staff.StaffId, identity: str, key: str, *, source: str = "change review") -> ListItem:
+def _move_change_reservation(item: ListItem, key: str, source: str) -> ListItem:
+    reserved: set[str] = set()
+    other_links: set[str] = set()
+    for entry in item.log:
+        if not isinstance(event := entry.what, ReviewLinksChanged):
+            continue
+        if event.action == "Unlinked reviews":
+            reserved.difference_update(event.keys)
+            other_links.difference_update(event.keys)
+        elif entry.source == source:
+            reserved.update(event.keys)
+        else:
+            other_links.update(event.keys)
+    moved = reserved.intersection(item.reviews) - {key}
+    if not moved:
+        return item
+    if isinstance(item.report, ListReport):
+        other_links.add(item.report.evidence_key)
+    retired = moved - other_links
+    reviews = tuple(dict.fromkeys((*[saved for saved in item.reviews if saved not in retired], key)))
+    log: list[ItemChange] = []
+    for entry in item.log:
+        event = entry.what
+        if entry.source == source and isinstance(event, ReviewLinksChanged) and event.action == "Linked reviews":
+            keys = tuple(dict.fromkeys(key if saved in moved else saved for saved in event.keys))
+            entry = replace(entry, what=replace(event, keys=keys))
+        log.append(entry)
+    return replace(item, reviews=reviews, updated=now(), log=tuple(log))
+
+
+def link_change_item(keeper: staff.StaffId, identity: str, key: str, *, source: str = "change review",
+                     move_reservation: bool = False) -> ListItem:
     """Save a change review link without changing the item's state or unread flag."""
     store = _store(keeper)
     with record_store.list_destination_lock(), store.locked():
-        item = load(keeper, identity)
+        before = load(keeper, identity)
+        item = _move_change_reservation(before, key, source) if move_reservation else before
         linked = key in item.reviews
         record_request = _is_change_publication(source) and not any(
             entry.source == source and isinstance(entry.what, ReviewLinksChanged) and key in entry.what.keys
@@ -5292,6 +5324,7 @@ def link_change_item(keeper: staff.StaffId, identity: str, key: str, *, source: 
             event = ItemChange(moment, ReviewLinksChanged("Linked reviews", (key,)), source)
             reviews = item.reviews if linked else (*item.reviews, key)
             item = replace(item, reviews=reviews, updated=moment, log=(*item.log, event))
+        if item != before:
             _save(store, item)
         return item
 

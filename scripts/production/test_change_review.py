@@ -3350,6 +3350,7 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(run(*request), (0, "C2\n", ""))
         self.assertEqual([(row["#"], row["Change"]) for row in change_review.pending(target)],
                          [("C1", "Unrelated change"), ("C2", "Original change")])
+        self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, ("linus/C1", "linus/C2"))
         _ = change_review.record_verdict(target, "C2", "works", ADD_TIME.date(), PRODUCTION)
         self.assertEqual(run(*request), (1, "", "linus/C2: the add request is already saved\n"))
 
@@ -3364,11 +3365,17 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(run(*common, "--list", str(source), "--change", "Unrelated change"), (0, "C1\n", ""))
         with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
             _ = change_review.join_lists("natedev", "linus")
+        with mock.patch.object(change_review, "write_text_atomic", side_effect=OSError("test write failed")):
+            self.assertEqual(run(*request)[0], 1)
+        self.assertEqual(the_list.load(KEEPER_ID, reserved.id).reviews, ("linus/C2",))
         self.assertEqual(run(*request), (0, "C2\n", ""))
         first, second = change_review.pending(target)
         self.assertNotEqual(first[change_review.ITEM], reserved.id)
         self.assertEqual(second[change_review.ITEM], reserved.id)
         self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 2)
+        self.assertEqual(the_list.load(KEEPER_ID, reserved.id).reviews, ("linus/C2",))
+        self.assertEqual(the_list.load(KEEPER_ID, first[change_review.ITEM]).reviews, ("linus/C1",))
+        self.assertEqual(set(the_list.change_item_links()[reserved.id].publications), {"linus/C2"})
         self.assertEqual(run(*request), (1, "", "linus/C2: the add request is already saved\n"))
 
     def test_add_retry_refuses_a_different_image(self) -> None:
@@ -3458,7 +3465,7 @@ class ActionTest(unittest.TestCase):
         _ = the_list.link(KEEPER_ID, item.id, ("linus/C76",), source="test")
         latest = self.path.parent / "change-review - linus.md"
         backup = self.path.parent / "change-review - linus.md.backup-20261129T194154562877"
-        content = LIST.replace("Panels keep shields | 2026-10-14", "Panels keep shields | 2026-10-14 · 4df0033a1a")
+        content = LIST.replace(" | 2026-10-14 |", " | 2026-10-14 · 4df0033a1a |")
         _ = backup.write_text(content)
         _ = latest.write_text(content.replace("C76 | Panels keep shields", "C31 | Panels keep shields")
                               .replace("C77 | Fonts redraw", "C76 | Fonts redraw"))
@@ -3535,7 +3542,8 @@ class ActionTest(unittest.TestCase):
         original = LIST.replace("| C77 | Fonts redraw | 2026-10-14 |", "| C77 | Fonts redraw | {sha} |")
         forms = (f"List {item.number}", f"(List {item.number})", item.id, f"item {item.number}",
                  f"Item #{item.number}", f"List item {item.number}", f"List {item.number} part 2",
-                 f"phase item{item.number}", f"LIST ITEM {item.id}", f"List items {item.number}, {item.number}")
+                 f"phase item{item.number}", f"LIST ITEM {item.id}", f"List items {item.number}, {item.number}",
+                 f"Lists {item.number}/{item.number}")
         for form in forms:
             with self.subTest(form=form):
                 sha = self.reference_commit(repo, "Fonts redraw", form, head)
@@ -3548,13 +3556,18 @@ class ActionTest(unittest.TestCase):
         item = the_list.add(KEEPER_ID, "Existing item", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         number = item.number
         repo, _, head = origin_commits(self.path.parent)
-        body = (f"PR #{number} passed {number} tests at {number}:30. "
-                f"An item {number}:30, item {number}.5, and item {number}a4cde are examples. List 999999.")
-        sha = self.reference_commit(repo, "Fonts redraw", body, head)
-        _ = self.path.write_text(LIST.replace("Fonts redraw | 2026-10-14", f"Fonts redraw | {sha}"))
-        status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
-        self.assertEqual((status, error), (0, ""))
-        self.assertIn("change-review/C77 | Fonts redraw | no verdict | new item: Fonts redraw", output)
+        bodies = (
+            f"PR #{number} passed {number} tests at {number}:30. "
+            + f"An item {number}:30, item {number}.5, and item {number}a4cde are examples. List 999999.",
+            f"The replay lists {number} watchdog copies. Paths outside the phases' Owns lists: {number} recordings.",
+        )
+        for body in bodies:
+            with self.subTest(body=body):
+                sha = self.reference_commit(repo, "Fonts redraw", body, head)
+                _ = self.path.write_text(LIST.replace("Fonts redraw | 2026-10-14", f"Fonts redraw | {sha}"))
+                status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
+                self.assertEqual((status, error), (0, ""))
+                self.assertIn("change-review/C77 | Fonts redraw | no verdict | new item: Fonts redraw", output)
 
     def test_backfill_refuses_conflicting_list_numbers_in_a_matching_commit(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing item", owner=staff.StaffId(DEMO_ID), source="test", changes={})
@@ -3563,6 +3576,21 @@ class ActionTest(unittest.TestCase):
             with self.subTest(other=other):
                 sha = self.reference_commit(repo, f"checkpoint(unit-item{item.number}): Fonts redraw",
                                             f"List {other}", head)
+                _ = self.path.write_text(LIST.replace("Fonts redraw | 2026-10-14", f"Fonts redraw | {sha}"))
+                status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
+                self.assertEqual((status, error), (0, ""))
+                self.assertIn("change-review/C77 | Fonts redraw | no verdict | new item: Fonts redraw", output)
+
+    def test_backfill_refuses_multiple_numbers_after_one_list_label(self) -> None:
+        first, second = [the_list.add(KEEPER_ID, title, owner=staff.StaffId(DEMO_ID), source="test", changes={})
+                         for title in ("First item", "Second item")]
+        repo, _, head = origin_commits(self.path.parent)
+        forms = (f"List {first.number}, {second.number}", f"List {first.number} and {second.number}",
+                 f"Lists {first.number}/{second.number}", f"List {first.number}+{second.number}",
+                 f"item {first.number} or {second.number}", f"List {first.number} & {second.number}")
+        for form in forms:
+            with self.subTest(form=form):
+                sha = self.reference_commit(repo, "Fonts redraw", form, head)
                 _ = self.path.write_text(LIST.replace("Fonts redraw | 2026-10-14", f"Fonts redraw | {sha}"))
                 status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
                 self.assertEqual((status, error), (0, ""))
