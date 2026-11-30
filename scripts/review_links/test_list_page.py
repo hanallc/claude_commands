@@ -9047,6 +9047,36 @@ document.body.append(result);
             "evidence": evidence,
             "eta": the_list.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2))})
 
+    def test_text_search_skips_pasted_file_paths(self) -> None:
+        request = ('Enhancement: "/Users/n/Library/Application Support/CleanShot/media/media_0H5d749vtV/Shot 23.59.png"'
+                   " and ~/scratch/run749/log.txt - show the region in the tooltip; use /new_item for each")
+        item = the_list.add(MORTY.id, "Region in the tooltip", owner=OWNER.id, number=7, source="nate",
+                            changes={"state": the_list.ItemState.WORKING, "latest_status": request})
+        root = self.root / "reviews"
+
+        def shown(words: str) -> bool:
+            markup = list_page.render(root, include_counts=False, query=urlencode({"q": words})).decode()
+            row = re.search(rf'<tbody data-list-item data-key="[^"]+/{item.id}"([^>]+)>', markup)
+            assert row is not None
+            return not row[1].endswith(" hidden")
+
+        self.assertEqual({words: shown(words) for words in ("749", "cleanshot", "scratch", "show the region", "/new_item")},
+                         {"749": False, "cleanshot": False, "scratch": False, "show the region": True, "/new_item": True})
+
+    def test_text_search_allows_a_typing_error(self) -> None:
+        # List 817: the Studio filter uses fuzzy search, with the same rule as the page script.
+        item = self.add("Bug: a new camera shows no cable", number=523)
+        root = self.root / "reviews"
+
+        def shown(words: str) -> bool:
+            markup = list_page.render(root, include_counts=False, query=urlencode({"q": words})).decode()
+            row = re.search(rf'<tbody data-list-item data-key="[^"]+/{item.id}"([^>]+)>', markup)
+            assert row is not None
+            return not row[1].endswith(" hidden")
+
+        self.assertEqual({words: shown(words) for words in ("camra", "cabel camera", "#523", "524", "zebra")},
+                         {"camra": True, "cabel camera": True, "#523": True, "524": False, "zebra": False})
+
     def fixture_items(self) -> list[the_list.ListItem]:
         paused = self.add("Shared documentation structure", the_list.ItemState.PAUSED, number=41)
         removed = self.add("Removed task", number=54)
