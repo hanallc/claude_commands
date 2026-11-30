@@ -1531,6 +1531,8 @@ If an earlier send is uncertain, it keeps the booking for reconciliation.
 Within each group, variants with a current price come first, ranked by the lowest Spot USD per hour.
 A full or refused region goes to its capacity group, so the next cheapest region with room comes first.
 The user, 2026-11-30: "we need to be choosing the cheapest boxes in the world to run on".
+This rule replaces the 2026-11-14 rule to rank by the lowest price per run.
+The user, 2026-11-30: "let's use per hour until this becomes an optimization problem in the future".
 If any variant has a current price, equal prices and unpriced variants follow the `instance_types` order, then input order.
 If every variant lacks a current price, the worker preserves input order within each capacity group.
 The AWS page shows the expected USD per run for each variant; the rank does not use it.
