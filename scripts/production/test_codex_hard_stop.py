@@ -137,12 +137,26 @@ class CodexHardStopTests(unittest.TestCase):
             (32, 1, b"/opt/codex", b"HOME=" + os.fsencode(remote)),
             (33, 1, b"/opt/codex", other + b"\0HOME=" + os.fsencode(root / "legacy")),
             (34, 25, b"/usr/bin/git", account),
+            (35, 10, b"", other),
+            (36, 35, b"/usr/bin/git", account),
+            (37, 1, b"/usr/lib/systemd/systemd", other),
+            (38, 37, b"/usr/bin/git", account),
+            (39, 10, b"/bin/bash", other),
+            (40, 39, b"/usr/bin/git", account),
+            (41, 1, b"/usr/bin/git", b""),
+            (42, 1, b"/usr/bin/git", account),
+            (43, 1, b"/opt/codex", other),
         ):
             environ = write_process(root, pid, parent, command, environment,
-                                     executable="/bin/bash" if pid == 27 else "")
+                                     executable="/bin/bash" if pid in (27, 35) else "")
             if pid == 19:
                 environ.unlink()
                 environ.mkdir()
+            if pid == 41:
+                environ.unlink()
+                environ.with_name("status").unlink()
+            if pid == 43:
+                environ.with_name("cmdline").unlink()
             if pid in (28, 30, 34):
                 process_root = environ.with_name("root")
                 process_root.unlink()
@@ -156,12 +170,21 @@ class CodexHardStopTests(unittest.TestCase):
             if process.pid == 20:
                 raise PermissionError("fixture refused the signal")
 
-        report = codex_hard_stop.stop(home, root=root, kill=kill)
+        old_readlink = os.readlink
 
-        self.assertCountEqual(attempted, [10, 11, 13, 20, 29, 31])
-        self.assertCountEqual(report.killed, [10, 11, 13, 29, 31])
+        def readlink(path: Path) -> str:
+            if path in (root / "37/exe", root / "39/exe", root / "42/exe"):
+                raise PermissionError("fixture cannot read the parent executable")
+            return old_readlink(path)
+
+        with mock.patch.object(os, "readlink", side_effect=readlink):
+            report = codex_hard_stop.stop(home, root=root, kill=kill)
+
+        self.assertCountEqual(attempted, [10, 11, 13, 20, 29, 31, 36, 40])
+        self.assertCountEqual(report.killed, [10, 11, 13, 29, 31, 36, 40])
         unverified = {failure.pid: failure.reason for failure in report.unverified}
-        self.assertEqual(set(unverified), {19, 24, 30})
+        self.assertEqual(set(unverified), {19, 24, 30, 42})
+        self.assertIn("fixture cannot read the parent executable", unverified[42])
         self.assertIn("cannot read process", unverified[19])
         self.assertIn("CODEX_HOME is relative", unverified[24])
         self.assertIn("cannot read process", unverified[30])
@@ -205,7 +228,7 @@ class CodexHardStopTests(unittest.TestCase):
         config = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = write_config_fixture(config / "shutdown.conf", "kill_grace_seconds=5\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)})))
-        for exit_order in ("one match", "all exit", "one still alive"):
+        for exit_order in ("one match", "all exit", "one still alive", "linked sessions"):
             with self.subTest(exit_order=exit_order), isolated_hard_stop() as root:
                 target, other, child, parent = 12001, 12002, 12003, 12004
                 home, other_home = root / "target", root / "other"
@@ -214,13 +237,23 @@ class CodexHardStopTests(unittest.TestCase):
                 session = "65729842-68a2-440e-bf69-4a665691de89"
                 command = b"/opt/codex\0resume\0" + session.encode()
                 environment = b"CODEX_HOME=" + os.fsencode(home)
-                pids = (target,) if exit_order == "one match" else (target, child, parent)
+                linked = exit_order == "linked sessions"
+                pids = (target,) if linked or exit_order == "one match" else (target, child, parent)
                 if len(pids) > 1:
                     _ = write_process(root, parent, 1, command, environment)
                     _ = write_process(root, child, target, b"/usr/bin/python3", environment)
                 _ = write_process(root, target, 1 if len(pids) == 1 else parent,
                                   command if len(pids) == 1 else b"/usr/bin/git", environment)
                 _ = write_process(root, other, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(other_home))
+                if linked:
+                    shared = other_home / "sessions"
+                    shared.mkdir()
+                    (home / "sessions").symlink_to(shared, target_is_directory=True)
+                    entry = root / str(target)
+                    (entry / "fd").mkdir()
+                    (entry / "fdinfo").mkdir()
+                    (entry / "fd/4").symlink_to(shared / f"rollout-2026-11-29T12-00-00-{session}.jsonl")
+                    _ = (entry / "fdinfo/4").write_text("flags:\t02102001\n")
                 descriptors = {ProcessLifetime(pid, str(pid)): fd for fd, pid in enumerate(pids, start=7)}
                 signals: list[tuple[int, signal.Signals]] = []
                 pinned: list[ProcessLifetime] = []
@@ -233,6 +266,9 @@ class CodexHardStopTests(unittest.TestCase):
                     selected = tuple(process.member.lifetime for process in processes)
                     self.assertCountEqual(selected, descriptors)
                     received.append(selected)
+                    if linked:
+                        self.assertEqual(codex_hard_stop.leader_session(home, ProcessLifetime(target, str(target))),
+                                         codex_hard_stop.RecordedCodexSession(session))
 
                 @contextmanager
                 def pin(process: ProcessLifetime) -> Generator[int]:
@@ -248,9 +284,9 @@ class CodexHardStopTests(unittest.TestCase):
                             (root / str(pid) / "environ").unlink()
                     signals.append((fd, sent))
 
-                def after_signals(processes: tuple[codex_hard_stop.CodexTreeProcess, ...]) -> None:
+                def after_signals(processes: tuple[ProcessLifetime, ...]) -> None:
                     nonlocal now
-                    self.assertEqual(tuple(process.member.lifetime for process in processes), received[0])
+                    self.assertEqual(processes, received[0])
                     self.assertCountEqual(signals, [(fd, signal.SIGKILL) for fd in descriptors.values()])
                     now += 2 * grace
 

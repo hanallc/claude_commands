@@ -412,7 +412,7 @@ class CopiesConfiguration:
 
 
 def config_settings() -> tuple[Path, dict[str, str]]:
-    source = "copies" if os.environ.get("CONF_DIR") else Path(__file__).resolve().parents[2] / "config/copies.conf"
+    source = "copies" if os.environ.get("CONF_DIR") else conf.repository_root() / "config/copies.conf"
     settings = conf.read(source)
     return settings.source, settings.values()
 
@@ -438,7 +438,7 @@ def guard_choice_limit() -> int:
     """Read the branch limit, using the repository setting for older configuration files."""
     path, values = config_settings()
     if "guard_choice_limit" not in values:
-        path = Path(__file__).resolve().parents[2] / "config/copies.conf"
+        path = conf.repository_root() / "config/copies.conf"
         values = conf.read(path).values()
     try:
         limit = int(values["guard_choice_limit"])

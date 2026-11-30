@@ -117,6 +117,7 @@ verify_cleanup() {
     wait "$placement_pid" 2>/dev/null || true
 }
 finish_verify_run() { :; }
+finish_verify_script_pin() { :; }
 stop_interrupted_run_log() { :; }
 
 before_placement_pid() {
@@ -332,6 +333,7 @@ verify_cleanup() {
     printf '%s\n' "$1"
 }
 finish_verify_run() { :; }
+finish_verify_script_pin() { :; }
 '''
         return ["bash", "-c", harness + action, "test", str(self.root / "run.log"), str(token), str(VERIFY.parent)]
 
