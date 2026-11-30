@@ -299,19 +299,16 @@ def showrunner_folder(document: Path, *, machine: str = "") -> Path:
         if route != current:
             target = route
 
-    parent = document.parent if target else document.parent.resolve()
-    command = ["git", "--no-optional-locks", "-C", str(parent), "rev-parse", "--show-toplevel"]
     if target:
-        command = ["ssh", "-o", "BatchMode=yes", target.alias, shlex.join(command)]
-    try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, check=False,
-            stdin=subprocess.DEVNULL if target else None,
-            timeout=remote.STANDARD_TIME_LIMIT["seconds"] if target else None,
-        )
-    except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
-        raise Refusal(f"{location}: cannot read the Git checkout: {error}") from error
-    if target:
+        command = ["git", "--no-optional-locks", "-C", str(document.parent), "rev-parse", "--show-toplevel"]
+        try:
+            result = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", target.alias, shlex.join(command)],
+                capture_output=True, text=True, check=False,
+                stdin=subprocess.DEVNULL, timeout=remote.STANDARD_TIME_LIMIT["seconds"],
+            )
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
+            raise Refusal(f"{location}: cannot read the Git checkout: {error}") from error
         if result.returncode:
             detail = result.stderr.strip() or f"SSH exited {result.returncode}"
             raise Refusal(f"{location}: cannot read the Git checkout: {detail}")
@@ -319,6 +316,15 @@ def showrunner_folder(document: Path, *, machine: str = "") -> Path:
         if len(lines) != 1 or not Path(lines[0]).is_absolute():
             raise Refusal(f"{location}: Git did not report exactly one absolute checkout path")
         return Path(lines[0])
+
+    parent = document.parent.resolve()
+    try:
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(parent), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, check=False,
+        )
+    except (OSError, UnicodeError) as error:
+        raise Refusal(f"{document}: cannot read the Git checkout: {error}") from error
     folder = result.stdout.rstrip("\n")
     if result.returncode or not folder:
         raise Refusal(f"{document}: the production document must be in a Git checkout")
