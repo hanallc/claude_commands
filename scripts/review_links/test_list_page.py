@@ -1415,6 +1415,8 @@ if(example.filterOn){
         anchors = parsed.findall('ul/li/a')
         self.assertTrue(all(anchor.attrib.get('aria-haspopup') == 'dialog' for anchor in anchors))
         numbers = (210, 406, 413, 414, 464, 467)
+        self.assertEqual([(button.attrib['aria-label'], button.text) for button in parsed.findall('ul/li/button')],
+                         [(f'Unlink #{number}', 'Unlink') for number in numbers])
         self.assertEqual([anchor.attrib['href'] for anchor in anchors], [
             list_page.item_link(MORTY.id, number) + ('&reveal=1' if number == 210 else '') for number in numbers
         ])
@@ -1552,6 +1554,40 @@ if(example.filterOn){
             with self.subTest(width=width):
                 self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial,
                                              open_number=494, window_size=(width, 900))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_unlinks_an_item_and_can_undo(self) -> None:
+        working = self.add("The phone message sends nate to the Go button on the List page", number=325)
+        closed = self.add("Go requests get their own place in the Studio", number=667)
+        other = self.add("The Studio shows a box Waiting for your Go on every filter", number=678)
+        source = self.add("Unlink a linked item", number=725, evidence="")
+        before = (working.number, closed.number, other.number)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": before}, source="morty")
+        _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
+
+        self.check_list_browser_actions(r'''
+ const links=()=>recordDetails(row()).querySelector('[data-linked-items]');
+ const lines=()=>[...links().querySelectorAll('li:not([hidden])')];
+ const heading=()=>links().querySelector('h3').textContent;
+ const center=element=>{const rect=element.getBoundingClientRect();return rect.top+rect.height/2;};
+ check(heading()==='Linked items · 1 of 3 closed','The heading counts all three links.');
+ for(const line of lines()){
+  const centers=[...line.children].map(center);
+  check(Math.max(...centers)-Math.min(...centers)<=1,'The link, state, and Unlink button share a vertical center.');
+ }
+ const button=links().querySelector('[data-unlink-item="667"]');
+ button.click();
+ check(lines().length===2 && heading()==='Linked items · 0 of 2 closed','Unlink hides the line at once.');
+ const notice=()=>document.querySelector('.list-unlink-notice');
+ await wait(notice);
+ check(!links().querySelector('[data-unlink-item="667"]'),'The saved removal removes the line.');
+ check(notice().querySelector('span').textContent==='Unlinked #667.' && notice().getAnimations().length===1,
+       'The notice names the item and fades.');
+ notice().querySelector('button').click();
+ await wait(()=>links().querySelector('[data-unlink-item="667"]') && !notice());
+ check(heading()==='Linked items · 1 of 3 closed','Undo restores the line and the heading.');
+''', open_number=source.number)
+        self.assertEqual(the_list.load(MORTY.id, source.id).related_to, before)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_snapshot_removes_the_last_link_after_an_action(self) -> None:
@@ -3007,6 +3043,17 @@ async function studioUntil(condition,message){
         self.assertEqual(the_list.load(MORTY.id, item.id).tags, (the_list.Tag("waiting tag"),))
 
     def check_list_tag_editor(self, steps: str) -> None:
+        self.check_list_browser_actions(r'''
+ const summary=()=>row().querySelector('.list-row');
+ const editor=()=>recordDetails(row()).querySelector('[data-tag-editor]');
+ const input=()=>editor().querySelector('[data-tag-input]');
+ const tags=()=>JSON.parse(row().dataset.tags ?? '[]');
+ const type=text=>{input().value=text;input().dispatchEvent(new Event('input',{bubbles:true}));};
+ const enter=text=>{type(text);input().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));};
+ input().focus();
+''' + steps, open_number=1)
+
+    def check_list_browser_actions(self, steps: str, *, open_number: int) -> None:
         root = self.root / "reviews"
         config = self.root / "config" / "review_links.conf"
         _ = config.write_text(config.read_text().replace("undo_seconds=0", "undo_seconds=10"))
@@ -3015,29 +3062,22 @@ async function studioUntil(condition,message){
         probe = r'''<script>
 (async()=>{
  const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
- const row=()=>document.querySelector('[data-list-item][data-number="1"]');
- const summary=()=>row().querySelector('.list-row');
- const editor=()=>recordDetails(row()).querySelector('[data-tag-editor]');
- const input=()=>editor().querySelector('[data-tag-input]');
- const tags=()=>JSON.parse(row().dataset.tags ?? '[]');
- const type=text=>{input().value=text;input().dispatchEvent(new Event('input',{bubbles:true}));};
- const enter=text=>{type(text);input().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));};
+ const row=()=>document.querySelector('[data-list-item][data-number="OPEN_NUMBER"]');
  const wait=ready=>new Promise((resolve,reject)=>{
   const observer=new MutationObserver(read);
-  const timer=setTimeout(()=>{observer.disconnect();reject(new Error('The tag edit did not finish. Tags: '+tags().join(', ')));},8000);
+  const timer=setTimeout(()=>{observer.disconnect();reject(new Error('The List edit did not finish.'));},8000);
   function read(){if(ready()){observer.disconnect();clearTimeout(timer);resolve();}}
   observer.observe(document.body,{attributes:true,childList:true,subtree:true,characterData:true});read();
  });
  try{
   row().querySelector('.list-toggle').click();
-  input().focus();
-''' + steps + '''
+'''.replace('OPEN_NUMBER', str(open_number)) + steps + '''
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>'''
 
-        class TagProbe(serve.ReviewLinksHandler):
+        class ListActionProbe(serve.ReviewLinksHandler):
             @override
             def send_head(self) -> BinaryIO | None:
                 if self.path == list_page.PAGE_PATH:
@@ -3055,7 +3095,7 @@ async function studioUntil(condition,message){
                 else:
                     super().do_POST()
 
-        with (patch.object(serve, "ReviewLinksHandler", TagProbe),
+        with (patch.object(serve, "ReviewLinksHandler", ListActionProbe),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               started_review_server(("127.0.0.1", 0), root) as server):
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)

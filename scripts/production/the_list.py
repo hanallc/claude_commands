@@ -285,6 +285,7 @@ class PageRequest:
 
     request: str
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "action-words",
+                    "unlink-item", "undo-unlink-item",
                     ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
@@ -4797,6 +4798,32 @@ def update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, source
     return _update(keeper, identity, changes, source=source, schedule_edits={}).item
 
 
+def save_related_item_action(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
+    """Remove a link at the shown revision or restore it from its removal receipt."""
+    def edit(item: ListItem, _: datetime) -> ListItem:
+        removal = request if request.action == "unlink-item" else _page_requests(item).get(request.words)
+        if not isinstance(removal, PageRequest) or removal.action != "unlink-item":
+            raise ListError("The Unlink request is unavailable.")
+        data = cast(object, json.loads(removal.words))
+        if not isinstance(data, list):
+            raise ListError("Use a linked item shown on this page.")
+        fields = cast(list[object], data)
+        if len(fields) != 2:
+            raise ListError("Use a linked item shown on this page.")
+        number, entries = fields
+        before = _related(entries)
+        if type(number) is not int or number not in before:
+            raise ListError("Use a linked item shown on this page.")
+        after = tuple(link for link in before if link != number)
+        expected, related = (before, after) if request.action == "unlink-item" else (after, before)
+        if item.related_to != expected:
+            raise ListError("The linked items changed. Open the item again.")
+        return replace(item, related_to=related)
+
+    return _change(keeper, identity, edit, lambda item: FieldChange("Updated", {"related_to": item.related_to}),
+                   PAGE_SOURCE, page_action=request).item
+
+
 _LAUNCHER = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py"
 _PRODUCER_UPDATE_FIELDS = ("title", "done_when", "unit", "latest_status", "next_step", "eta", "state", "next_check",
                            "owner", "related_to", "blocked_by", "evidence", "add_evidence")
@@ -5458,7 +5485,7 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     if "unpark_no_change" in fields and (not receipt or action != "unpark"):
         raise ListError("invalid Unpark receipt")
     if receipt:
-        if action not in ("read", "remove", "park", "unpark", "question", "works"):
+        if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item", "undo-unlink-item"):
             raise ListError("invalid List request receipt")
         if action not in ("read", ReportVerdict.WORKS) and not words.strip():
             raise ListError("invalid List request receipt")
