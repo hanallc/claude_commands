@@ -1577,11 +1577,18 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
         schedule=schedule, linked_items=linked_items)
 
 
-def original_request_words(item: the_list.ListItem) -> str:
+# A pasted file path: in quotes, or bare with backslash spaces. A bare path has two or more parts,
+# so a command such as /new_item stays searchable. A cut title can end inside an open quote.
+_PASTED_PATH = re.compile("|".join((r"""(["'`])(?:file://)?(?:~/|/[^/\s"'`]+/)[^\n]*?(?:\1|$)""",
+                                     r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)(?:\\ |\S)*")))
+
+
+def request_search_words(item: the_list.ListItem) -> str:
+    """Read the request words that the text search matches, without pasted file paths."""
     for change in item.log:
         event = change.what
         if isinstance(event, the_list.FieldChange) and event.action == "Added":
-            return event.fields.get("latest_status", "")
+            return _PASTED_PATH.sub(" ", event.fields.get("latest_status", ""))
     return ""
 
 
@@ -3094,7 +3101,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                          unread_delivery=the_list.unread_delivery(entry.item), unread_answer=bool(unread_answers))
         owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
         search_text = SearchText(owner_search, normalize_search_text(entry.item.title),
-                                 normalize_search_text(original_request_words(entry.item)))
+                                 normalize_search_text(request_search_words(entry.item)))
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selection.tags <= tags
         matches_other_filters = selection.eligible(entry, search_text, search, parked=parked) and record_table.count_filter_row(
