@@ -9,6 +9,7 @@ except FileNotFoundError:
 import argparse
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from enum import Enum
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import cast
 import uuid
 
 from scripts.lib import atomic_file, conf, file_lock
+from scripts.lib.user_zone import user_zone
 
 
 @dataclass(frozen=True)
@@ -86,14 +88,40 @@ def _read_registry(path: Path) -> list[Hold]:
     return [_record(entry) for entry in cast(list[object], entries)]
 
 
-def in_force(now: datetime) -> list[Hold]:
-    """Read the holds that apply at the given time."""
+class RegistryReadError(Enum):
+    UNREADABLE = "the hold registry is unreadable"
+
+
+def _read_in_force(now: datetime) -> list[Hold] | RegistryReadError:
     path = _registry_path()
     try:
         return [hold for hold in _read_registry(path) if hold.start <= now < hold.end]
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         print(f"warning: cannot read {path}: {error}", file=sys.stderr)
-        return []
+        return RegistryReadError.UNREADABLE
+
+
+def in_force(now: datetime) -> list[Hold]:
+    """Read the holds that apply at the given time."""
+    active = _read_in_force(now)
+    return [] if active is RegistryReadError.UNREADABLE else active
+
+
+def prompt_context(now: datetime) -> str:
+    """Show the active worker holds on one prompt line."""
+    active = _read_in_force(now)
+    if active is RegistryReadError.UNREADABLE:
+        return ""
+    reminder = "A limit on workers in a message is not valid."
+    if not active:
+        return f"Holds in force: none. {reminder}"
+    zone = user_zone()
+    parts: list[str] = []
+    for hold in active:
+        quote = " ".join(hold.quote.splitlines())
+        end = hold.end.astimezone(zone).isoformat()
+        parts.append(f'Holds in force: {hold.scope} until {end}: "{quote}"')
+    return " ".join([*parts, reminder])
 
 
 def blocking(kind: str, account: str, now: datetime) -> Hold | None:

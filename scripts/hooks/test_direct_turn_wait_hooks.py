@@ -28,6 +28,7 @@ from scripts.hooks.conversation_pause_test_support import ConversationPauseFixtu
 from scripts.message import send
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file, recorded_unit
+from scripts.production.test_holds import write_holds_config
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
@@ -36,6 +37,10 @@ SESSION = fixture_runtime_id("wait-director")
 SHOWRUNNER_SESSION = fixture_runtime_id("wait-showrunner")
 STOP = "stop-direct-continue.py"
 PROMPT = "user-prompt-submit-conversation-pause.py"
+HOLDS_ONLY_REPLY = {"hookSpecificOutput": {
+    "hookEventName": "UserPromptSubmit",
+    "additionalContext": "Holds in force: none. A limit on workers in a message is not valid.",
+}}
 # The hook deadline forks the test process for each in-process hook call, and the forked worker
 # keeps no import. Import the hook work's modules once, so that each worker gets them at no cost.
 HOOK_WORK_MODULES = (
@@ -71,6 +76,7 @@ class DirectorWaitFixture:
                 timeout=TEST_HANG_GUARD_SECS, env=environment, cwd=self.root,
             )
         else:
+            environment["CONVERSATION_PAUSE_HOOK_BUDGET"] = "0"
             entry = ConversationPauseFixture()
             entry.root = self.root
             children: list[subprocess.Popen[str] | subprocess.Popen[bytes]] = []
@@ -85,8 +91,13 @@ class DirectorWaitFixture:
                     _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
                 _ = signal.signal(signal.SIGALRM, handler)
                 _ = signal.setitimer(signal.ITIMER_REAL, *timer)
-        if result.stderr or result.stdout:
+        if result.stderr:
             raise AssertionError(f"unexpected hook output: {result.stdout} {result.stderr}")
+        if hook == PROMPT and "agent_id" not in fields:
+            if not result.stdout or cast(object, json.loads(result.stdout)) != HOLDS_ONLY_REPLY:
+                raise AssertionError(f"unexpected prompt output: {result.stdout!r}")
+        elif result.stdout:
+            raise AssertionError(f"unexpected hook output: {result.stdout}")
 
     def events(self) -> list[dict[str, object]]:
         return [cast(dict[str, object], json.loads(line)) for line in self.history.read_text().splitlines()]
@@ -102,6 +113,13 @@ class DirectorWaitFixture:
 def director_wait_fixture(*, execution: Literal["direct", "process"] = "direct") -> Generator[DirectorWaitFixture]:
     with short_socket_directory("turn-wait-") as temporary, ExitStack() as resources:
         root = Path(temporary)
+        state_home = root / "state"
+        state_home.mkdir()
+        _ = (state_home / "holds.json").write_text("[]", encoding="utf-8")
+        config = root / "config"
+        write_holds_config(config)
+        for name in ("idle_update.conf", "send.conf"):
+            _ = shutil.copyfile(HOOKS.parents[1] / "config" / name, config / name)
         _ = resources.enter_context(mock.patch.object(unit_runs, "RUN_ROOT", root / "unit"))
         run = root / "unit" / "run"
         run.mkdir(parents=True)
@@ -169,7 +187,8 @@ def director_wait_fixture(*, execution: Literal["direct", "process"] = "direct")
             "",
         )))
         environment = {
-            "PATH": os.environ.get("PATH", ""), "HOME": str(root), "XDG_STATE_HOME": str(root / "state"),
+            "PATH": os.environ.get("PATH", ""), "HOME": str(root), "XDG_STATE_HOME": str(state_home),
+            "CONF_DIR": str(config),
             "UNIT_HISTORY_DIR": str(root / "history"), "UNIT_SYNC_WRITES": "0",
             "SCRATCH_ROOT": str(root / "scratch"),
             "CLAUDE_PROBE_SESSION": "0", "CLAUDE_CODE_SESSION_ID": SESSION,

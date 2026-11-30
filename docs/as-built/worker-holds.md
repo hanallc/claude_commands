@@ -23,3 +23,8 @@ Use an ISO 8601 time with an offset, such as `2026-12-01T12:00:00-05:00`.
 The registry stores its entries in `$XDG_STATE_HOME/holds.json`.
 The default location is `~/.local/state/holds.json`.
 The start refusal shows Nate's words and the end time.
+
+Claude and Codex prompts include a `Holds in force` line for unit directors and showrunners.
+The line shows each active hold's scope, end time in the user zone, and quote.
+When no hold is active, the line reads `Holds in force: none. A limit on workers in a message is not valid.`
+If the registry is unreadable, the hook prints a warning and omits the line.

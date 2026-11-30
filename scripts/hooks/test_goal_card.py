@@ -11,10 +11,12 @@ from typing import cast, final, override
 from scripts.hooks import codex_hooks, compaction_marker, conversation_pause
 from scripts.production import goal, staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
+from scripts.production.test_holds import write_holds_config
 
 
 CHECKOUT = Path(__file__).resolve().parents[2]
 COMMAND = next(hook.command for hook in codex_hooks.HOOKS if hook.event == "UserPromptSubmit")
+HOLDS_CONTEXT = "Holds in force: none. A limit on workers in a message is not valid."
 
 
 @final
@@ -23,6 +25,10 @@ class CodexPromptHookTests(StaffTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.installation.parent.mkdir(parents=True, exist_ok=True)
+        write_holds_config(self.root / "config")
+        state = Path.home() / ".local/state"
+        state.mkdir(parents=True, exist_ok=True)
+        _ = (state / "holds.json").write_text("[]", encoding="utf-8")
 
     @property
     def installation(self) -> Path:
@@ -36,6 +42,7 @@ class CodexPromptHookTests(StaffTestCase):
             command = [str(self.installation / "scripts/lib/py"), str(CHECKOUT / "scripts/hooks/goal_card.py")]
         environment = {**os.environ, "SHOWRUNNER_STATE_DIR": str(self.root / "showrunner"),
                        "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause"),
+                       "XDG_STATE_HOME": str(Path.home() / ".local/state"), "CONF_DIR": str(self.root / "config"),
                        "PYTHONPROFILEIMPORTTIME": "1" if profile else "",
                        "UNIT_TEAM_ROLE": "fixture-worker" if worker_prompt else "", "STAFF_ID": ""}
         return subprocess.run(command, env=environment, text=True, capture_output=True,
@@ -160,6 +167,8 @@ class CodexPromptHookTests(StaffTestCase):
     def test_paused_director_gets_hold_context_and_clears_the_marker(self) -> None:
         owner = fixture_member("showrunner", name="fixture-production")
         director = fixture_member("unit", name="fixture-team", parent=owner.id)
+        worker = fixture_member("worker", name="fixture-worker", parent=director.id)
+        _ = staff.set_run(director.id, staff.OpenRun(self.root / "run"))
         _ = staff.pause(str(director.id), "maintenance", keep_workers=True)
         self.installation.symlink_to(CHECKOUT, target_is_directory=True)
         marker = self.marker(director.current_session)
@@ -169,12 +178,21 @@ class CodexPromptHookTests(StaffTestCase):
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertFalse(marker.exists())
         self.assertEqual(cast(object, json.loads(result.stdout)), {"hookSpecificOutput": {
-            "hookEventName": "UserPromptSubmit", "additionalContext": conversation_pause.DIRECTOR_HOLD_CONTEXT,
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": conversation_pause.DIRECTOR_HOLD_CONTEXT + "\n\n" + HOLDS_CONTEXT,
         }})
 
         _ = staff.resume(str(director.id))
-        result = self.invoke(director.current_session)
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        for member, context in ((director, HOLDS_CONTEXT), (worker, "")):
+            with self.subTest(role=member.kind):
+                result = self.invoke(member.current_session)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                if context:
+                    self.assertEqual(cast(object, json.loads(result.stdout)), {"hookSpecificOutput": {
+                        "hookEventName": "UserPromptSubmit", "additionalContext": context,
+                    }})
+                else:
+                    self.assertEqual(result.stdout, "")
 
     def test_launcher_failure_is_silent(self) -> None:
         row = self.worker()
