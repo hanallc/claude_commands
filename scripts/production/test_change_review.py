@@ -3317,7 +3317,11 @@ class ActionTest(unittest.TestCase):
         older = [the_list.add(KEEPER_ID, title, owner=staff.StaffId(DEMO_ID), source="test", changes={})
                  for title in ("Old work", "Other old work")]
         for item in older:
-            _ = the_list.link(KEEPER_ID, item.id, ("change-review/C81", f"another/C{item.number}"), source="test")
+            keys = ("change-review/C81", f"another/C{item.number}")
+            encoded = json.dumps(json.dumps(keys))
+            path = the_list.folder(KEEPER_ID) / f"{item.id}.md"
+            _ = path.write_text(path.read_text().replace('reviews: "[]"', f"reviews: {encoded}"))
+            self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, keys)
         self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path),
                                         "--change", "New work", "--check", "Read", "--see", "Result"), (0, "C81\n", ""))
         row = change_review.pending(self.path)[-1]

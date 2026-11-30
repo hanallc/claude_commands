@@ -3067,25 +3067,13 @@ def add_change_item(title: str, *, owner: staff.StaffId, review_key: str, source
     """Create the item and its change review link in one List write."""
     route = report_route(owner, staff.authority_snapshot())
     store = _store(route.keeper)
-    with _list_allocation(store), ExitStack() as changes:
+    with _list_allocation(store):
         item = _new_item(store.next_number(), title, owner, route.keeper, source,
                          {"producer": route.producer, "unit": route.unit}, reviews=(review_key,))
         _require_active_producers((item.producer,), staff.authority_snapshot())
-        displaced = [row for row in scan_list_records() if review_key in row.item.reviews]
-        for keeper in sorted({row.keeper for row in displaced} - {route.keeper}):
-            _ = changes.enter_context(_store(keeper).locked())
-        _ = changes.enter_context(record_store.keep_file_on_error(store.path(item.id)))
-        store.reserve_number(item.number)
-        assigned = {review_key: item.id}
-        for row in displaced:
-            path = _store(row.keeper).path(row.item.id)
-            _ = changes.enter_context(record_store.keep_file_on_error(path))
-            before = path.read_bytes().decode()
-            review_keys = _assigned_review_keys(row.item.reviews, row.item.id, assigned)
-            updated = _replace_list_fields(before, issues.located_numbered_note(before),
-                                           {"reviews": json.dumps(review_keys, ensure_ascii=False)})
-            write_bytes_atomic(path, updated.encode())
-        _save(store, item)
+        with _assign_review_keys(store, item.id, item.reviews):
+            store.reserve_number(item.number)
+            _save(store, item)
         return item.id
 
 
@@ -3241,7 +3229,8 @@ def file_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId,
             if isinstance(reserved, NextNumber):
                 store.reserve_number(destination.number)
             destination = _save_review_reservation(reservation, destination)
-            _save(store, item)
+            with _assign_review_keys(store, item.id, item.reviews, rows):
+                _save(store, item)
             return destination
 
 
@@ -4057,10 +4046,11 @@ def file_change_verdict_report(identity: str, key: str, words: str, *, title: st
                 saved = report
             reviews = tuple(dict.fromkeys((*item.reviews, report.evidence_key)))
             updated = _with_change_verdict(replace(item, report=saved, reviews=reviews), report.evidence_key, words)
-            if updated != item:
-                _save(store, updated)
-            else:
-                sync_folder(store.folder())
+            with _assign_review_keys(store, item.id, (report.evidence_key,), rows):
+                if updated != item:
+                    _save(store, updated)
+                else:
+                    sync_folder(store.folder())
         return row.destination
 
 
@@ -4070,7 +4060,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                              investigation.PendingListMove | NewReportItem = NextNumber.AVAILABLE,
                 state: ItemState = ItemState.NEW,
                 retry: ReportRetry = ReportRetry.KEEP,
-                before_write: Callable[[investigation.ListDestination], None] | None = None) -> investigation.ListDestination:
+                before_write: Callable[[investigation.ListDestination], None] | None = None,
+                on_review_key_move: Callable[[], None] | None = None) -> investigation.ListDestination:
     """File a report once, or add its evidence to an existing linked List item."""
     with record_store.list_destination_lock(), ExitStack() as locks:
         rows = scan_list_records()
@@ -4161,7 +4152,11 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             destination = _save_review_reservation(reservation, destination)
         if before_write is not None:
             before_write(destination)
-        _save(store, item)
+        keys = (report.evidence_key,) if report.evidence_key in item.reviews else ()
+        with _assign_review_keys(store, item.id, keys, rows) as moved:
+            _save(store, item)
+        if moved and on_review_key_move is not None:
+            on_review_key_move()
         return destination
 
 
@@ -4172,7 +4167,8 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED,
             question_move: QuestionMove = QuestionMove.OTHER,
             action_words: str = "",
-            follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None = None) -> ListEdit:
+            follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None = None,
+            review_keys: tuple[str, ...] = ()) -> ListEdit:
     """Save one edit and its log entry under the write lock.
 
     `follow` gives the entries that come after the edit's own entry, from the item before and after the edit.
@@ -4266,17 +4262,18 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             if action_words:
                 entries.append(ItemChange(moment, _producer_words(item, request.request, item.producer, action_words),
                                           PAGE_SOURCE))
-        if not entries:
-            return UnchangedEdit(item)
-        changed = replace(changed, log=(*changed.log, *entries))
-        _validate(changed)
-        if changed.producer != item.producer or item.state == ItemState.CLOSED and changed.state != ItemState.CLOSED:
-            _require_active_producers((changed.producer,), staff.authority_snapshot())
-        if isinstance(request, PageRequest):
-            changed = _save_page_request(store, keeper, changed, request)
-        else:
-            _save_ask_changes(store, item, changed)
-        return SavedEdit(item, changed)
+        with (_assign_review_keys(store, identity, review_keys) if review_keys else nullcontext()):
+            if not entries:
+                return UnchangedEdit(item)
+            changed = replace(changed, log=(*changed.log, *entries))
+            _validate(changed)
+            if changed.producer != item.producer or item.state == ItemState.CLOSED and changed.state != ItemState.CLOSED:
+                _require_active_producers((changed.producer,), staff.authority_snapshot())
+            if isinstance(request, PageRequest):
+                changed = _save_page_request(store, keeper, changed, request)
+            else:
+                _save_ask_changes(store, item, changed)
+            return SavedEdit(item, changed)
 
 
 def _open(item: ListItem) -> None:
@@ -5290,14 +5287,15 @@ def require_no_open_producer_items(keeper: staff.StaffId, producer: staff.StaffI
 
 
 def link(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source: str) -> ListItem:
-    """Add unique review keys after the command resolves the requested reviews."""
+    """Assign the review keys to this item."""
     chosen = tuple(dict.fromkeys(reviews))
     _validate_review_keys(chosen)
     def edit(item: ListItem, _: datetime) -> ListItem:
         _open(item)
         return replace(item, reviews=tuple(dict.fromkeys((*item.reviews, *chosen))))
     with record_store.list_destination_lock():
-        return _change(keeper, identity, edit, ReviewLinksChanged("Linked reviews", chosen), source).item
+        return _change(keeper, identity, edit, ReviewLinksChanged("Linked reviews", chosen), source,
+                       review_keys=chosen).item
 
 
 def change_item_links() -> dict[str, tuple[str, ...]]:
@@ -5320,6 +5318,35 @@ def _remap_change_log(entry: ItemChange, remap: Callable[[str], str]) -> ItemCha
 
 def _assigned_review_keys(keys: Iterable[str], identity: str, assigned: Mapping[str, str | None]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(key for key in keys if assigned.get(key, identity) == identity))
+
+
+@contextmanager
+def _assign_review_keys(store: record_store.NumberedRecords, identity: str, keys: tuple[str, ...],
+                        rows: tuple[ScannedListRow, ...] | None = None) -> Generator[bool]:
+    """Move change review keys while the caller holds the destination and item locks."""
+    assigned = dict.fromkeys(key for key in keys if change_page.change_review.split_row_key(key) is not None)
+    if not assigned:
+        yield False
+        return
+    if rows is None:
+        rows = scan_list_records()
+    displaced = [row for row in rows if assigned.keys() & row.item.reviews
+                 and not _same_list_item(row.keeper, row.item.id, store.owner, identity)]
+    target_folder = store.folder().resolve()
+    with ExitStack() as changes:
+        for keeper in sorted({row.keeper for row in displaced}):
+            if list_folder_identity(keeper) != target_folder:
+                _ = changes.enter_context(_store(keeper).locked())
+        _ = changes.enter_context(record_store.keep_file_on_error(store.path(identity)))
+        for row in displaced:
+            path = _store(row.keeper).path(row.item.id)
+            _ = changes.enter_context(record_store.keep_file_on_error(path))
+            before = path.read_bytes().decode()
+            remaining = _assigned_review_keys(row.item.reviews, row.item.id, assigned)
+            updated = _replace_list_fields(before, issues.located_numbered_note(before),
+                                           {"reviews": json.dumps(remaining, ensure_ascii=False)})
+            write_bytes_atomic(path, updated.encode())
+        yield bool(displaced)
 
 
 def _replace_list_fields(text: str, note: issues.LocatedNumberedNote, values: dict[str, str]) -> str:
@@ -5350,7 +5377,7 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
     for row in records:
         for key in linked.keys() & row.item.reviews:
             linked[key].append(row.item.id)
-    kept_item_by_key: dict[str, str | None] = {}
+    kept_item_by_key: dict[str, str | None] = dict(primary)
     for key, original in original_keys.items():
         candidates = linked.get(original, [])
         kept_item_by_key[key] = primary.get(key) or (candidates[0] if len(candidates) == 1 else None)

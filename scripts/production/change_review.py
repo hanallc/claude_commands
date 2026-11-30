@@ -1080,13 +1080,11 @@ def _join_list_changes(source: Path, destination: Path, root: Path, *, backup: b
     updates.update(_joined_row_files(joined.names, report))
     retained = joined.names.rows[source]
     incoming = joined.names.rows[destination]
-    duplicate_rows = set(retained.values()).intersection(incoming.values())
-    moved_rows = set(retained.values()) | {current for previous, current in incoming.items() if current != previous}
     prefix = joined.names.destination_key
+    original_keys = {prefix + current: prefix + previous for previous, current in incoming.items() if previous != current}
+    original_keys.update({prefix + current: f"{_owner(source)}/{previous}" for previous, current in retained.items()})
     primary = {prefix + row["#"]: row[ITEM] for row in _changes(joined.text)
-               if row["#"] in moved_rows and row.get(ITEM)}
-    original_keys = {prefix + current: f"{_owner(source)}/{previous}" for previous, current in retained.items()
-                     if current in duplicate_rows}
+               if prefix + row["#"] in original_keys and row.get(ITEM)}
     updates.update(_list_items_api().remap_change_item_keys(joined.names, primary, original_keys, locks))
     updates[destination] = joined.text.encode()
     if backup or new is not None:
@@ -2350,11 +2348,20 @@ def backfill_items(paths: Sequence[Path], repo: Path) -> list[str]:
     return report
 
 
+def split_row_key(key: str) -> tuple[str, str] | None:
+    """Read the owner and row from a change review key."""
+    owner, separator, row = key.rpartition("/")
+    if not separator or not owner or "/" in owner or not _NUMBER.fullmatch(f"| {row} |"):
+        return None
+    return owner, row
+
+
 def linked_item(key: str) -> str:
     """Read the primary List item saved with a change review key."""
-    owner, separator, row = key.rpartition("/")
-    if not separator or not owner or "/" in owner or not _NUMBER.match(f"| {row} |"):
+    parts = split_row_key(key)
+    if parts is None:
         return ""
+    owner, row = parts
     folder = change_routing.lists_directory_if_configured()
     if folder is None:
         return ""
@@ -2907,6 +2914,18 @@ def record_review_log(path: Path, row: str, words: str, production: Path, who: s
     event = review_events.ReviewLog(now if event_time == "write-time" else event_time, who, words, feedback_request_id)
     _edit(path, production, now.date(), lambda lines: _append_review_log(path, lines, row, event),
           lambda _: f"review {row}")
+
+
+def save_item_link(path: Path, row: str, identity: str, production: Path) -> None:
+    """Save the item that holds the pending row's review key."""
+    def write(lines: list[str]) -> None:
+        _add_column(path, lines, SECTION, ITEM)
+        columns, index = _to_review(path, lines, row)
+        cells = dict(zip(columns, _cells(lines[index])))
+        cells[ITEM] = _cell(identity)
+        lines[index] = _row(path, columns, cells) + "\n"
+
+    _edit(path, production, today(), write, lambda _: f"link {row} to {identity}")
 
 
 def set_row_kind(path: Path, row: str, kind: str, production: Path) -> str:
