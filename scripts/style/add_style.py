@@ -270,7 +270,7 @@ def _request(name: str) -> StyleProduction:
             suffix = f"integration-{name}"
             checkout = build_folders.worktree_path(build_folders.repo_word(repository), merge_unit.name, suffix)
             doc = standing.doc
-            branch = f"{merge_unit.name}-{suffix}"
+            branch = worktrees.extra_unit_branch(merge_unit.name, suffix)
     return StyleProduction(
         parent, repository, name, branch_point, branch_tip, branch, checkout, doc, proposals,
         tuple(line for line in lines if line.startswith("- **Merge tests:** ")),
