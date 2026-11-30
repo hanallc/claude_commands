@@ -1620,9 +1620,12 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
         schedule=schedule, linked_items=linked_items)
 
 
-# A pasted file path: in quotes, or bare with backslash spaces. A bare path has two or more parts,
-# so a command such as /new_item stays searchable. A cut title can end inside an open quote.
+# A pasted file path: in quotes, bare with plain spaces up to a file name, or bare with backslash spaces.
+# A bare path has two or more parts, so a command such as /new_item stays searchable.
+# A cut title can end inside an open quote.
 _PASTED_PATH = re.compile("|".join((r"""(["'`])(?:file://)?(?:~/|/[^/\s"'`]+/)[^\n]*?(?:\1|$)""",
+                                     r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)[^\n]*?"
+                                     + r"\.(?:png|jpe?g|gif|webp|heic|pdf|mov|mp4|txt|log|md|json)(?![\w.])",
                                      r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)(?:\\ |\S)*")))
 
 

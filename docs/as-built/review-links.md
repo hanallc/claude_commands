@@ -2005,7 +2005,7 @@ An older address with `show=closed`, `show=done`, or `state=Closed` opens All.
 A link to a Closed item shows “Item #N is closed.”
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
 The search field matches the item number, owner name, title, state words, or original request text.
-The search skips a file path pasted into the request text (List 754): a path in quotes, a path with `\ ` spaces, or a bare path of two or more parts.
+The search skips a file path pasted into the request text (List 754): a path in quotes, a path with `\ ` spaces, or a bare path of two or more parts. A bare path with plain spaces, such as a macOS `Application Support` screenshot path, ends at its file name (List 908).
 A single part such as `/new_item` stays searchable.
 Numbers can include `L` or `#`.
 One match function ignores case for every field.

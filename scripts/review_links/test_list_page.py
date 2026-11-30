@@ -7268,7 +7268,9 @@ document.body.append(result);
 
     def test_text_search_skips_pasted_file_paths(self) -> None:
         request = ('Enhancement: "/Users/n/Library/Application Support/CleanShot/media/media_0H5d749vtV/Shot 23.59.png"'
-                   " and ~/scratch/run749/log.txt - show the region in the tooltip; use /new_item for each")
+                   " and ~/scratch/run749/log.txt - show the region in the tooltip; use /new_item for each\n"
+                   "/Users/n/Library/Application Support/CleanShot/media/media_AcLB/CleanShot 2026-11-24 at 10.34.06@2x.png"
+                   " the list page loads slowly")
         item = the_list.add(MORTY.id, "Region in the tooltip", owner=OWNER.id, number=7, source="nate",
                             changes={"state": the_list.ItemState.WORKING, "latest_status": request})
         root = self.root / "reviews"
@@ -7279,8 +7281,10 @@ document.body.append(result);
             assert row is not None
             return not row[1].endswith(" hidden")
 
-        self.assertEqual({words: shown(words) for words in ("749", "cleanshot", "scratch", "show the region", "/new_item")},
-                         {"749": False, "cleanshot": False, "scratch": False, "show the region": True, "/new_item": True})
+        searches = ("749", "cleanshot", "scratch", "2026", "10.34", "support", "show the region", "/new_item", "loads slowly")
+        self.assertEqual({words: shown(words) for words in searches},
+                         {"749": False, "cleanshot": False, "scratch": False, "2026": False, "10.34": False, "support": False,
+                          "show the region": True, "/new_item": True, "loads slowly": True})
 
     def fixture_items(self) -> list[the_list.ListItem]:
         paused = self.add("Shared documentation structure", the_list.ItemState.PAUSED, number=41)
