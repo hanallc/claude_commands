@@ -122,6 +122,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         _ = self.enterContext(patch.object(showrunners, "NOTIFIER_STATE_DIR", self.root / "notifier"))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(self.root / "config"),
+            "HOME": str(self.root),
             "XDG_CONFIG_HOME": str(self.root / "config"),
             "XDG_STATE_HOME": str(self.root / "key-state"),
             "SHOWRUNNER_STATE_DIR": str(self.root / "state"),
@@ -143,6 +144,10 @@ class ReviewSubmissionTests(unittest.TestCase):
     def proposals(self) -> list[Issue]:
         return [Issue(path, frontmatter(path)) for path in self.issues.glob("*.md")
                 if not path.name.startswith("question-")]
+
+    def test_home_environment_uses_the_fixture_root(self) -> None:
+        self.assertEqual(os.environ["HOME"], str(self.root))
+        self.assertEqual(Path.home(), self.root)
 
     def test_scheduled_alert_asks_the_showrunner_to_relay_the_notice_after_retry(self) -> None:
         _ = write_config_fixture(conf.path("review_links"),

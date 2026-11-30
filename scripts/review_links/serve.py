@@ -3646,6 +3646,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         clear_fields = {"group", "clear"}
         move_fields = {"group", "move_now"}
         credit_fields = {"credit_account", "credit_use"}
+        login_fields = {"read_logins"}
         try:
             if query or self.headers.get_content_type() != "application/x-www-form-urlencoded":
                 raise ValueError("Use the Accounts form without a query.")
@@ -3657,16 +3658,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.accounts_post_failure(400, str(error), {"reason": str(error)})
             return
         action = set(fields)
-        if (action not in (color_fields, quota_fields, retry_fields, save_fields, clear_fields, move_fields, credit_fields)
+        if (action not in (color_fields, quota_fields, retry_fields, save_fields, clear_fields, move_fields, credit_fields,
+                          login_fields)
                 or any(len(values) != 1 for values in fields.values())
-                or (action == clear_fields and fields["clear"] != ["first"])):
+                or (action == clear_fields and fields["clear"] != ["first"])
+                or (action == login_fields and fields["read_logins"] != ["now"])):
             reason = "Send one Accounts action with its required fields."
             if retry_fields & action:
                 self.json_response(400, {"reason": _retry_failure_text(reason)})
             else:
                 self.accounts_post_failure(400, reason, {"reason": reason})
             return
-        if not self.same_origin(required=action in (retry_fields, move_fields)):
+        if not self.same_origin(required=action in (retry_fields, move_fields, login_fields)):
             if action == retry_fields:
                 self.json_response(403, {"reason": _retry_failure_text("Open the retry button on this console.")})
             else:
@@ -3682,6 +3685,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             result = accounts_page.save_color(fields["key"][0], fields["value"][0])
         elif action == credit_fields:
             result = accounts_page.save_credit_use(fields["credit_account"][0], fields["credit_use"][0])
+        elif action == login_fields:
+            result = accounts_page.read_logins_now()
         elif action == move_fields:
             result = accounts_page.move_group_now(fields["group"][0], fields["move_now"][0])
         elif action == clear_fields:

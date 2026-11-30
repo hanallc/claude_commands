@@ -641,19 +641,18 @@ notice to the unit director before any merge command runs:
    in a detached clone in the background; red goes to the unit and the
    showrunner, green to the showrunner. It refuses `--shrink`, `--as-built`
    and `--from-child`. The script checks ancestry, origin, scope, conflicts, and overlaps before it merges.
-   A single checkpoint reruns red packages. The first hold or failure stops a batch.
+   A single checkpoint reruns red packages. A fresh batch can drop one row after module probes prove its failure.
+   If a survivor rebuild stops before publication, resend the same full batch.
    Return every stopped row to its requester. Proceed with the next queued item.
-   Send each final `send <unit>:` message to its unit director.
+   Read the `send <unit>:` lines on every exit, including exit 0. Send each line to its unit director.
    A `merge director:` line names red tests or modules that are red on the
    base without the checkpoint. It goes to the merge director, who repairs
    the base red and then runs the held checkpoints again.
 
 <ChangeReviewFeatureLog>
-Run only for a project that closes out by change review, after
-`merge_checkpoint.py` accepts the merge: Hana (`~/rust/hana` or
-`~/rust/hana_catalyst`, project `hana`) and ~/.claude (project `claude`).
-Every other project closes out through `/validate_and_push`, so its merges
-add rows and no proposals.
+Run after `merge_checkpoint.py` accepts a merge for the `hana` or `claude` project.
+Find the production folder through the showrunner's staff document.
+Other projects close work through `/validate_and_push`. Their merges add change review rows.
 
 For each distinct user-visible result:
 

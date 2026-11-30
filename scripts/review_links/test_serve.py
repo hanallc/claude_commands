@@ -55,6 +55,7 @@ from xml.etree import ElementTree
 
 
 from scripts.aws_target import aws_page, machines_page
+from scripts.accounts import login_sittings
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
@@ -85,6 +86,7 @@ from scripts.lib.process_group import run_process_group, stop_process_group, wat
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.maintenance.schedule import IntervalHistory, locked_history
 from scripts.statusline import assignment, rebuild_row
 from scripts.whoami import agent_accounts, usage_store
 
@@ -15776,6 +15778,45 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
                     save.assert_called_once_with(label, "off")
                     save.reset_mock()
+
+    def test_accounts_post_reads_login_dates_once_and_refuses_a_busy_lock(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "login_sitting_machine=natedev\n")
+        state_path = self.root / "login_sittings.json"
+        local_end = login_sittings.LoginEnd("natedev", "claude1", datetime(2026, 12, 28, tzinfo=timezone.utc))
+        local = Mock(return_value=(local_end,))
+        peer = Mock(return_value=login_sittings.PeerLoginDates((), login_sittings.ReminderCopyStatus.SAVED))
+        read_now = partial(login_sittings.read_now, state_path=state_path, machine=lambda: "natedev",
+                           peer_machine=lambda: "mac", read_local=local, read_peer=peer)
+
+        def run_reader(argv: tuple[str, ...], *, capture_output: bool, timeout: float,
+                       check: bool) -> subprocess.CompletedProcess[bytes]:
+            self.assertEqual(argv[-2:], ("scripts.accounts.login_sittings", "read-now"))
+            self.assertTrue(capture_output)
+            self.assertFalse(check)
+            self.assertEqual(timeout, conf.read("accounts").whole("login_peer_read_timeout_seconds")
+                             + conf.read("review_links").number("accounts_page_seconds"))
+            status = login_sittings.main(["read-now"], StringIO(), StringIO(), StringIO())
+            return subprocess.CompletedProcess(argv, status, b"", b"")
+
+        origin = f"http://127.0.0.1:{self.port}"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(remote, "this_machine", return_value="natedev"),
+              patch.object(login_sittings, "read_now", new=read_now),
+              patch.object(subprocess, "run", side_effect=run_reader)):
+            with locked_history(state_path.with_suffix("")) as lock:
+                self.assertIsInstance(lock, IntervalHistory)
+                status, content = self.post(accounts_page.PAGE_PATH, "read_logins=now", origin=origin)
+                self.assertEqual((status, json.loads(content)), (400, {"reason": "A login date read is in progress."}))
+                self.assertFalse(state_path.exists())
+                local.assert_not_called()
+                peer.assert_not_called()
+            cache = self.server.accounts_cache
+            status, content = self.post(accounts_page.PAGE_PATH, "read_logins=now", origin=origin)
+        self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
+        self.assertIsNot(self.server.accounts_cache, cache)
+        self.assertEqual(login_sittings.load_state(state_path).local, (local_end,))
+        local.assert_called_once_with("natedev")
+        peer.assert_called_once()
 
     def test_accounts_post_returns_live_credit_use_after_a_tune_failure(self) -> None:
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):

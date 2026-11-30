@@ -50,7 +50,8 @@ from scripts.review_links import (console, go_ledger, list_page, page_frame, ser
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions, search_fold, send_hold
 from scripts.review_links.browser_test_support import (UNDO_ACTION_SCRIPT, Browser, MarionetteFirefox,
-                                                       assert_status_states, firefox_probe_results, shared_firefox)
+                                                       assert_status_states, firefox_probe_results, shared_firefox,
+                                                       start_pipe_chrome)
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_change_page import BrowserForms
 from scripts.review_links.browser_test_support import newer_script_reload_results
@@ -213,14 +214,12 @@ class _Chrome(Browser):
         self.blank: bool = True
         self.session_storage_written: bool = False
         with (root / "chrome.log").open("wb") as log:
-            process = subprocess.Popen(
+            process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
-                 "google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-background-networking",
+                 "google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking",
                  "--no-first-run", "--allow-file-access-from-files", "--remote-debugging-pipe",
-                 f"--user-data-dir={root / 'chrome'}", "about:blank"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
-                start_new_session=True)
-        super().__init__(process)
+                 f"--user-data-dir={root / 'chrome'}", "about:blank"], log, os.environ)
+        super().__init__(process, sockets)
         with self.stop_on_error():
             writer = process.stdin
             assert writer is not None
@@ -13971,7 +13970,7 @@ window.fetch=async(_url,options)=>{
         items = {state: self.add(f"Check {state.value}", state)
                  for state in (states.WORKING, states.WAITING_FOR_NATE, states.DELIVERED, states.BLOCKED)}
         items[states.REPAIRED] = repaired
-        after_read = {states.WORKING: "working", states.WAITING_FOR_NATE: "working",
+        after_read = {states.WORKING: "working", states.WAITING_FOR_NATE: "needs-me",
                       states.REPAIRED: "needs-me", states.DELIVERED: "needs-me", states.BLOCKED: "blocked"}
         with (patch.object(change_page, "send_question", return_value=question_outcome()) as send,
               patch.object(change_page, "send_to_staff", return_value=None),
@@ -13991,6 +13990,8 @@ window.fetch=async(_url,options)=>{
                     self.studio_click(waiting)
                     self.assertIs(self.studio_evaluate(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}'), True)
 
+                    if state is states.WAITING_FOR_NATE:
+                        _ = the_list.update(MORTY.id, item.id, {"latest_status": "Review the new result."}, source="morty")
                     self.answer_studio_question(item)
                     _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
                     answers = 'document.querySelector("#filter-show-answers")'
@@ -14006,8 +14007,10 @@ window.fetch=async(_url,options)=>{
                     self.studio_click(f'document.querySelector("#filter-show-{after_read[state]}")')
                     self.assertIs(self.studio_evaluate(f'!{row}.hidden'), True)
                     saved = the_list.load(MORTY.id, item.id)
-                    self.assertIs(saved.state, states.WORKING if state is states.WAITING_FOR_NATE else state)
+                    self.assertIs(saved.state, state)
                     self.assertFalse(the_list.unread_answer_ids(saved))
+                    if state is states.WAITING_FOR_NATE:
+                        self.assertIs(self.studio_evaluate(f'{row}.dataset.unread==="false"'), True)
         self.assertEqual(send.call_count, len(items))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
