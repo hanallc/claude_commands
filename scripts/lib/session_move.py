@@ -189,11 +189,15 @@ class DestinationNames:
                 except OSError as error:
                     raise MoveRefused(f"{index_path / session_id}: expected a session index symlink") from error
                 indexed = self.root / name
-                if not FOLDER_NAME.fullmatch(name) or name.startswith(".") or not is_directory(indexed):
+                if not FOLDER_NAME.fullmatch(name) or name.startswith("."):
                     raise MoveRefused(f"{index_path / session_id}: unsafe session index target {indexed}")
-                owner = read_folder_owner(root_fd, indexed, indexed)
-                if owner is None or owner["session_id"] in ("", session_id):
-                    return SessionDestination(indexed, NamingRule.INDEX, session_id)
+                # A link to a removed folder is stale: choose the name again and replace the link.
+                if stat_at(root_fd, name) is not None:
+                    if not is_directory(indexed):
+                        raise MoveRefused(f"{index_path / session_id}: unsafe session index target {indexed}")
+                    owner = read_folder_owner(root_fd, indexed, indexed)
+                    if owner is None or owner["session_id"] in ("", session_id):
+                        return SessionDestination(indexed, NamingRule.INDEX, session_id)
                 index_update = StaleSessionIndex(indexed)
         row = self.staff.by_current_session(session_id) or self.staff.by_member_reference(session_id)
         if row is not None:
@@ -1789,8 +1793,9 @@ def validate_copy(leaf: ScratchpadLeaf, roots: MoveRoots, root_fd: int, names: D
     return ValidatedCopy(move, name, identity, manifest, destination)
 
 
-def start_copy(validated: ValidatedCopy, names: DestinationNames,
-               roots: MoveRoots, root_fd: int, session_pids: frozenset[int]) -> int:
+def start_copy(validated: ValidatedCopy, names: DestinationNames, roots: MoveRoots, root_fd: int,
+               session_pids: frozenset[int], selection: ExitStack) -> int:
+    """Write the reservation, then release the root lock in selection before the copy."""
     mount = mount_identity(root_fd)
     move = validated.move
     job = MoveJournal(move, validated.source_identity, CopyFromValidatedSource(validated.source_manifest),
@@ -1798,6 +1803,7 @@ def start_copy(validated: ValidatedCopy, names: DestinationNames,
     writes = CopyWriteState()
     try:
         names.remember(validated.destination, root_fd, mount, writes)
+        selection.close()
         check_copy_idle(move.source, session_pids)
         with child_directory(root_fd, JOURNAL, create=True, mount=mount, on_write=writes.begin) as journal:
             writes.begin()
@@ -1816,6 +1822,7 @@ def start_copy(validated: ValidatedCopy, names: DestinationNames,
 
 def move_candidates(roots: MoveRoots, root_fd: int, names: DestinationNames, holds: tuple[OpenScratchHold, ...],
                     mounts: Sequence[measure.Mount], summary: MoveSummary, *, dry_run: bool) -> None:
+    """Hold the root lock from each folder choice to its reservation, never during a copy."""
     session_pids = frozenset(row["pid"] for row in names.live.values())
     entries = tuple(scratchpad_leaves(roots))
     sources = {entry.source for entry in entries if isinstance(entry, ScratchpadLeaf)}
@@ -1882,11 +1889,14 @@ def move_candidates(roots: MoveRoots, root_fd: int, names: DestinationNames, hol
     uses = process_uses(tuple(leaf.source for leaf in leaves), session_pids)
     for leaf in leaves:
         try:
-            validated = validate_copy(leaf, roots, root_fd, names, mounts, uses)
-            size = validated.size_bytes
-            show_copy(validated.move, size)
-            if not dry_run:
-                size = start_copy(validated, names, roots, root_fd, session_pids)
+            with ExitStack() as selection:
+                if not dry_run:
+                    selection.enter_context(session_folder.selection_lock(roots.sessions))
+                validated = validate_copy(leaf, roots, root_fd, names, mounts, uses)
+                size = validated.size_bytes
+                show_copy(validated.move, size)
+                if not dry_run:
+                    size = start_copy(validated, names, roots, root_fd, session_pids, selection)
             summary.record_move(size)
         except (MoveRefused, OSError, CopyWriteFailed) as error:
             if isinstance(error, LiveSource):
@@ -1907,7 +1917,6 @@ def moves(roots: MoveRoots, summary: MoveSummary, *, dry_run: bool) -> None:
     scratch_settings = conf.read("scratch")
     holds_path = scratch.holds_file(scratch_settings=scratch_settings)
     with (open_directory(roots.sessions) as root,
-          nullcontext() if dry_run else session_folder.selection_lock(roots.sessions),
           nullcontext() if dry_run else scratch.locked_holds(scratch_settings=scratch_settings)):
         move_candidates(
             roots, root, DestinationNames(roots.sessions), open_scratch_holds(holds_path),

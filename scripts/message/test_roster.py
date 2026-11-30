@@ -45,6 +45,7 @@ from scripts.astra import design_roles
 from scripts.astra.design_role_test_support import designer_fixture
 from scripts.astra.design_role_test_support import write_empty_binding_record
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import unit_labels
@@ -90,6 +91,12 @@ def setUpModule() -> None:
     _ = unittest.enterModuleContext(mock.patch("scripts.message.failed_lookup.send_notice"))
     root = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
     _ = unittest.enterModuleContext(mock.patch.object(unit_runs, "ASTRA_RUN_ROOT", root / "astra-runs"))
+
+
+def write_roster_configuration(directory: Path) -> None:
+    write_text_atomic(directory / "direct.conf", "# Worker settings.\n")
+    write_machine_config(directory)
+    write_session_retries_fixture(directory)
 
 
 class RosterTests(unittest.TestCase):
@@ -170,8 +177,7 @@ class RosterTests(unittest.TestCase):
 
         transport_config = self.root / "config"
         _ = config_environment(transport_config)
-        write_text_atomic(transport_config / "direct.conf", "# Worker settings.\n")
-        write_machine_config(transport_config)
+        write_roster_configuration(transport_config)
         _ = write_config_fixture(transport_config / "showrunners.conf",
                                  "threshold_percent=2\nstall_minutes=5\nfaults_to=runner\nalways=\n")
         self.environment = {
@@ -2807,7 +2813,7 @@ class RosterTests(unittest.TestCase):
         self.assertTrue(all(row.machine != "mac" for row in result.entries[:-1]))
         commands = self.ssh_calls()
         self.assertEqual(len(commands), 1)
-        self.assertEqual(commands[0][:2], ["-o", "BatchMode=yes"])
+        self.assertEqual(commands[0][:4], ["-o", "BatchMode=yes", "-o", "Compression=yes"])
         self.assertIn("--here --snapshot", commands[0][-1])
         authority = roster.PeerAuthority.decode(Path(str(self.ssh_log) + ".stdin").read_text())
         self.assertEqual(authority.membership, staff.initial_snapshot())
@@ -3005,8 +3011,7 @@ class PaneRosterTests(StaffTestCase):
         world.add(fixture.unit, "w1:p0")
         config = self.root / "config"
         config.mkdir()
-        write_text_atomic(config / "direct.conf", "# Worker settings.\n")
-        write_machine_config(config)
+        write_roster_configuration(config)
         with (mock.patch.dict(os.environ, {"CONF_DIR": str(config)}),
               mock.patch.object(worker_panes, "_client", return_value=world),
               mock.patch.object(worker_panes, "observe_parents", return_value={
@@ -3030,8 +3035,7 @@ class PaneRosterTests(StaffTestCase):
         _ = self.session_record(fixture.unit.current_session, "director")
         config = self.root / "config"
         config.mkdir()
-        write_text_atomic(config / "direct.conf", "# Worker settings.\n")
-        write_machine_config(config)
+        write_roster_configuration(config)
         with mock.patch.dict(os.environ, {"CONF_DIR": str(config)}), \
              mock.patch.object(herdr, "herdr_binary", side_effect=herdr_types.HerdrMissing("herdr is not installed")), \
              mock.patch.object(codex_daemon, "read_daemons", return_value=[]):
@@ -3058,8 +3062,7 @@ class PaneRosterTests(StaffTestCase):
         _ = self.session_record(rows[3].current_session, "unproved-registry-copy")
         config = self.root / "config"
         config.mkdir()
-        write_text_atomic(config / "direct.conf", "# Worker settings.\n")
-        write_machine_config(config)
+        write_roster_configuration(config)
         before = self.staff_file.read_bytes()
         with (mock.patch.dict(os.environ, {"CONF_DIR": str(config), "ROSTER_RUN_ROOT": str(self.root / "runs")}),
               mock.patch.object(worker_panes, "_client", return_value=world),

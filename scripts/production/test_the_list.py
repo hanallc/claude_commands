@@ -4160,6 +4160,22 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIn('data-open-question="false"', returned)
         self.assertEqual(answered.unread_since, START)
 
+    def test_studio_lines_name_the_studio_and_old_list_lines_still_read(self) -> None:
+        # nate, List 503: the log says Studio, not List, for what nate does on the Studio. Old lines keep their name.
+        item = self.add()
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        parked = the_list.park(MORTY.id, item.id, START + timedelta(days=1), source=the_list.PAGE_SOURCE)
+        self.assertEqual(parked.log[-1].source, "nate via Studio")
+        self.assertIn('"source": "nate via Studio"', path.read_text())
+        feedback = {"request": "old", "action": "tell", "words": "Read this.", "state": "pending"}
+        row = {"time": (START + timedelta(minutes=1)).isoformat(), "source": "nate via List", "feedback": feedback}
+        _ = path.write_text(path.read_text().removesuffix("\n") + "\n- " + json.dumps(row) + "\n")
+        old = the_list.load(MORTY.id, item.id)
+        self.assertEqual(old.log[-1].source, "nate via List")
+        self.assertEqual(set(the_list.feedback_requests(old)), {"old"})
+        self.assertTrue(the_list.is_page_source(old.log[-1].source))
+        self.assertFalse(the_list.is_page_source("nate via Review"))
+
     def test_typed_log_refuses_invalid_fields(self) -> None:
         item = self.add()
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
