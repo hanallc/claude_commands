@@ -27,8 +27,9 @@ The native record keeps the reply and the source log.
 Standalone change review links file the same reports.
 Review files a **Does not work** report before it saves the verdict.
 If the `Item` cell has an item number, Review files the user's words on that item.
-If the `Item` cell is empty, Review creates a List item for the report.
-A retry with an empty `Item` cell updates the report with the same source key.
+If the `Item` cell is empty, Review looks for a report with the same source key or an open item with the review key.
+If neither exists, Review creates a List item for the report.
+A retry with an empty `Item` cell updates the Change report with the same source key.
 If List filing fails, the user can submit the verdict again.
 The source key identifies one List report across retries.
 A change review row stores its primary List item number in its Item cell.

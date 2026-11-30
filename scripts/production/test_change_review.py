@@ -3407,6 +3407,16 @@ class ActionTest(unittest.TestCase):
             self.assertEqual(run_with_image(*args), (1, "", "natedev/C1: the add request is already saved\n"))
         self.assertEqual(source.read_bytes(), before)
 
+    def test_add_skips_an_unreadable_sibling_list(self) -> None:
+        broken = self.path.parent / "change-review - unrelated.md"
+        _ = broken.write_bytes(b"\xff")
+        args = ("add", "--production", DOC, "--list", str(self.path), "--change", "New change",
+                "--check", "Read", "--see", "Result", "--request-id", "a" * 32)
+        self.assertEqual(run_with_image(*args), (0, "C81\n", ""))
+        self.assertEqual(change_review.pending(self.path)[-1][change_review.ADD_REQUEST], "a" * 32)
+        self.assertEqual(run_with_image(*args), (1, "", "change-review/C81: the add request is already saved\n"))
+        self.assertEqual(broken.read_bytes(), b"\xff")
+
     def test_add_retry_id_follows_the_row_through_a_join(self) -> None:
         source = self.path.parent / "change-review - natedev.md"
         target = self.path.parent / "change-review - linus.md"

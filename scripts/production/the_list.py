@@ -3975,11 +3975,11 @@ class NewReportItem(Enum):
 
 
 def _report_destination(rows: tuple[ScannedListRow, ...], evidence_key: str,
-                        scope: str | NoReportScope = NoReportScope.NATIVE_RECORD, *, follow_review_links: bool = True
+                        scope: str | NoReportScope = NoReportScope.NATIVE_RECORD
                         ) -> ScannedListRow | investigation.NoListDestination:
     candidates = [row for row in rows if isinstance(report := row.item.report, ListReport)
                   and (report.evidence_key == evidence_key or scope and report.submission_scope == scope)]
-    if not candidates and follow_review_links:
+    if not candidates:
         candidates = [row for row in rows if row.item.report is NoListReport.ABSENT
                       and row.item.state != ItemState.CLOSED and evidence_key in row.item.reviews]
     if len(candidates) > 1:
@@ -4057,13 +4057,11 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                              investigation.PendingListMove | NewReportItem = NextNumber.AVAILABLE,
                 state: ItemState = ItemState.NEW,
                 retry: ReportRetry = ReportRetry.KEEP,
-                follow_review_links: bool = True,
                 before_write: Callable[[investigation.ListDestination], None] | None = None) -> investigation.ListDestination:
     """File a report once, or add its evidence to an existing linked List item."""
     with record_store.list_destination_lock(), ExitStack() as locks:
         rows = scan_list_records()
-        existing = _report_destination(rows, report.evidence_key, report.submission_scope,
-                                       follow_review_links=follow_review_links)
+        existing = _report_destination(rows, report.evidence_key, report.submission_scope)
         if isinstance(reservation, Path):
             links = tuple(row.destination for row in rows if report.evidence_key in row.item.reviews)
             verified = ((existing.destination,) if isinstance(existing, ScannedListRow)
@@ -4098,7 +4096,7 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
         else:
             _ = locks.enter_context(store.locked())
             candidates = tuple(load(keeper, candidate.id) for candidate in candidates)
-        linked = next((item for item in candidates if follow_review_links and isinstance(item.report, NoListReport)
+        linked = next((item for item in candidates if isinstance(item.report, NoListReport)
                        and item.state != ItemState.CLOSED and report.evidence_key in item.reviews), None)
         for item in candidates:
             if isinstance(item.report, ListReport) and (

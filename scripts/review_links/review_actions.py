@@ -272,7 +272,7 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
         retry = (the_list.ReportRetry.UPDATE if outcome in ('not works', 'validate')
                  else the_list.ReportRetry.KEEP)
         return the_list.file_report(route.keeper, report, title, owner=owner, producer=route.producer, unit=route.unit,
-                                    source='nate via Review', retry=retry, follow_review_links=outcome != 'not works')
+                                    source='nate via Review', retry=retry)
     except (the_list.ListError, staff.StaffRefused) as error:
         raise OSError(f'Cannot file {key} on the List: {error}') from error
 

@@ -1306,7 +1306,10 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
     def write(lines: list[str]) -> list[str]:
         if request_id:
             for candidate in (path, *(other for other in path.parent.glob(f"{PREFIX}*.md") if other != path)):
-                contents = "".join(lines) if candidate == path else read(candidate)
+                try:
+                    contents = "".join(lines) if candidate == path else read(candidate)
+                except (OSError, UnicodeError):
+                    continue
                 if request_id in contents:
                     for row in _changes(contents):
                         if request_id in row.get(ADD_REQUEST, "").split(", "):

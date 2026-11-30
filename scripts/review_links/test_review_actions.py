@@ -24,26 +24,24 @@ class WaitingActionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.fixture = set_up_fixture(self.addCleanup, fixtures.WaitingWhyTests('runTest'))
 
-    def test_does_not_work_with_a_blank_item_files_a_report_without_following_a_reverse_link(self) -> None:
+    def test_does_not_work_with_a_blank_item_files_a_report_on_the_linked_item(self) -> None:
         fixture = self.fixture.fixture
         owner = fixture.unit.id
         keeper = the_list.report_route(owner, staff.snapshot()).keeper
         row = change_review.pending(fixture.review_list)[0] | {change_review.ITEM: ''}
         key = f"page-owner/{row['#']}"
-        item = the_list.add(keeper, 'Other change', owner=owner, source='test', changes={})
+        item = the_list.add(keeper, 'Existing change', owner=owner, source='test',
+                            changes={'state': the_list.ItemState.WAITING_FOR_NATE})
         item = the_list.link(keeper, item.id, (key,), source='test')
         assignment = change_routing.ChangeAssignment(
             change_routing.StaffRoutedChange(owner, fixture.showrunner_id, 'page-owner'), fixture.production)
         destination = review_actions.file_change_work(fixture.page, row, assignment, 'not works', 'Check the margin.')
-        self.assertEqual(destination, investigation.ListDestination(keeper, item.number + 1))
+        self.assertEqual(destination, investigation.ListDestination(keeper, item.number))
         words = 'Check the other margin.'
         self.assertEqual(review_actions.file_change_work(fixture.page, row, assignment, 'not works', words), destination)
-        saved = the_list.records(keeper, include_closed=True)
-        self.assertEqual(len(saved), 2)
-        self.assertIn(item, saved)
-        report = next(record for record in saved if record.id != item.id)
-        self.assertEqual(report.state, the_list.ItemState.NEW)
-        self.assertEqual(report.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
+        saved, = the_list.records(keeper, include_closed=True)
+        self.assertEqual((saved.id, saved.state), (item.id, item.state))
+        self.assertEqual(saved.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
 
     def test_does_not_work_files_on_the_closed_item_saved_in_the_row(self) -> None:
         fixture = self.fixture.fixture
