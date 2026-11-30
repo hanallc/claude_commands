@@ -115,8 +115,9 @@ Pass `--item L<n>` when you know the List item.
 Without it, the command derives the item from the change or creates one.
 `list-ready` and `live` also derive or create a List item for each new row.
 If an add fails during the write, repeat the original command with the reported `--request-id`.
-The request ID lets the retry use the List item that the add saved.
-A join preserves the request ID for each published row.
+Use the original image when you retry.
+The row stores its request ID after publication.
+A join preserves the request ID.
 
 ## backfill-items
 
@@ -127,6 +128,7 @@ A join preserves the request ID for each published row.
 Dry run is the default and writes no files.
 The command reports the row ID, title, verdict, and proposed item on one line.
 The join record lets backfill recover a saved link after a row number changes.
+Older joins require one matching title, commit, and row number.
 The command selects the first existing List item named in a commit that matches the row title or image.
 If no commit matches, the command proposes a new item for each row without a saved link.
 The report also names the other existing List items it finds in that text.

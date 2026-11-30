@@ -61,7 +61,31 @@ class WaitingActionTests(unittest.TestCase):
             self.assertEqual(review_actions.file_change_work(fixture.page, row, assignment, 'not works', words), destination)
         saved, = the_list.records(route.keeper, include_closed=True)
         self.assertEqual(saved.report, original)
-        self.assertEqual(sum(isinstance(entry.what, str) and words in entry.what for entry in saved.log), 1)
+        verdict, = [entry.what for entry in saved.log if isinstance(entry.what, the_list.ChangeVerdict)]
+        self.assertEqual((verdict.evidence_key, verdict.words), ('page-owner/C1', words))
+
+    def test_does_not_work_does_not_duplicate_a_legacy_report_on_another_item(self) -> None:
+        fixture = self.fixture.fixture
+        owner = fixture.unit.id
+        route = the_list.report_route(owner, staff.snapshot())
+        row = change_review.pending(fixture.review_list)[0]
+        key = f"page-owner/{row['#']}"
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, key, 'Original words.')
+        original = the_list.file_report(route.keeper, report, 'Original work', owner=owner, producer=route.producer,
+                                        unit=route.unit, source='test')
+        record = the_list.folder(route.keeper) / f'L{original.number}.md'
+        _ = record.write_text(''.join(line for line in record.read_text().splitlines(keepends=True)
+                                      if not line.startswith('reviews: ')))
+        item = the_list.add(route.keeper, 'Selected work', owner=owner, source='test', changes={})
+        assignment = change_routing.ChangeAssignment(
+            change_routing.StaffRoutedChange(owner, fixture.showrunner_id, 'page-owner'), fixture.production)
+        destination = review_actions.file_change_work(fixture.page, row | {change_review.ITEM: item.id},
+                                                      assignment, 'not works', 'Check the margin.')
+        self.assertEqual(destination, investigation.ListDestination(route.keeper, item.number))
+        self.assertEqual(the_list.load(route.keeper, f'L{original.number}').report, report)
+        saved = the_list.load(route.keeper, item.id)
+        self.assertIs(saved.report, the_list.NoListReport.ABSENT)
+        self.assertIn('Check the margin.', str(saved.log[-1].what))
 
     def test_interrupted_mark_read_recovers_words_from_the_native_log(self) -> None:
         owner = self.fixture.fixture.unit.id

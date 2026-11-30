@@ -32,6 +32,7 @@ import shlex
 import stat
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -84,6 +85,7 @@ PRODUCER = change_routing.PRODUCER
 IMAGE = "Image"
 KIND = "Kind"
 ITEM = "Item"
+ADD_REQUEST = "Add request"
 ITEM_PUBLICATION_SOURCE = "change review publication "
 REVIEW_KINDS = ("See in action", "Read only")
 NOT_YET = "not yet"
@@ -889,6 +891,8 @@ def _joined_lists(source: Path, destination: Path, old: str, new: str | None, re
             if not kept.get(column):
                 kept[column] = value
                 report.append(f"carry {column.lower()} {destination_name}/{row['#']} -> {source_name}/{kept['#']}")
+            elif column == ADD_REQUEST:
+                kept[column] = ", ".join(dict.fromkeys((*kept[column].split(", "), *value.split(", "))))
             elif column == "Review log":
                 before = review_events.decode(_plain(kept[column]))
                 events = dict.fromkeys((*before, *review_events.decode(_plain(value))))
@@ -1281,7 +1285,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                 merge_changes: Sequence[PublicationChange] = (), added_at: datetime | None = None,
                 on_image_problem: Callable[[PublicationChange, str], None] = _refuse_image_problem,
                 readiness: _ReadinessCommits | None = None, bind_items: bool = False, list_item: str = "",
-                request_id: str = "") -> list[str]:
+                request_id: str = "", image_fingerprint: str = "") -> list[str]:
     """Add changes to To review with fixed staff IDs from record.
 
     owners supplies production documents; producers supplies fixed staff IDs for plain Visible changes.
@@ -1306,8 +1310,14 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
     pending_rows: list[str] = []
 
     def write(lines: list[str]) -> list[str]:
-        existing = (_changes("".join(lines))
-                    if request_id or any(isinstance(change, PublicationChange) for change in changes) else [])
+        if request_id:
+            for candidate in (path, *(other for other in path.parent.glob(f"{PREFIX}*.md") if other != path)):
+                contents = "".join(lines) if candidate == path else read(candidate)
+                if request_id in contents:
+                    for row in _changes(contents):
+                        if request_id in row.get(ADD_REQUEST, "").split(", "):
+                            raise ChangeReviewError(f"{_owner(candidate)}/{row['#']}: the add request is already saved")
+        existing = _changes("".join(lines)) if any(isinstance(change, PublicationChange) for change in changes) else []
         covered = _merge_covered(existing, merge_changes, repo, merged)
         selected: list[int] = []
         for index, change in enumerate(changes):
@@ -1346,6 +1356,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             raise ChangeReviewError(f"{held} already holds that change from merge {merged}; no row added")
         if bind_items:
             _add_column(path, lines, SECTION, ITEM)
+            if request_id:
+                _add_column(path, lines, SECTION, ADD_REQUEST)
             columns, _, end = _table(path, lines, SECTION)
         added = f"{day.isoformat()} {added_at:%H:%M}" if added_at is not None else day.isoformat()
         when = f"{added} · {_cell(merged)}" if merged else added
@@ -1354,20 +1366,17 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                                      "On the Mac build": NOT_YET, CHECK: _cell(items[index].how()), URGENCY: _cell(rank),
                                      KIND: "", PRODUCER: str(row_producers[index]) if isinstance(row_producers[index], str) else "",
                                      PRODUCTION: _cell(identities[index]),
-                                     IMAGE: row_images[index]})
+                                     IMAGE: row_images[index], ADD_REQUEST: request_id})
                 for offset, index in enumerate(selected)]
         if bind_items:
             links = _ChangeItems(record)
-            if request_id:
-                links.require_new_request(path, existing, request_id)
             for offset, (index, line) in enumerate(zip(selected, rows)):
                 cells = dict(zip(columns, _cells(line)))
                 row = {column: _plain(value) for column, value in cells.items()}
                 change = changes[index]
                 sha = change.checkpoint if isinstance(change, PublicationChange) else merged
                 item = items[index]
-                identity = json.dumps((sha, item.change, item.check, item.see, rank, list_item,
-                                       item.image if isinstance(change, PublicationChange) else ""),
+                identity = json.dumps((sha, item.change, item.check, item.see, rank, list_item, image_fingerprint or item.image),
                                       ensure_ascii=False).encode()
                 token = f"{request_id} " if request_id else ""
                 source = ITEM_PUBLICATION_SOURCE + token + hashlib.sha256(identity).hexdigest()
@@ -2183,7 +2192,7 @@ class _ChangeItems:
             live = {path: snapshots[path].text if path in snapshots else read(path)
                     for path in sorted(folder.glob(f"{PREFIX}*.md"))}
             owners = {_owner(path) for path in live}
-            matches: dict[tuple[str, str, str], list[str]] = {}
+            matches: dict[tuple[str, str], list[str]] = {}
             recorded: dict[str, set[str]] = {}
             for path, contents in live.items():
                 owner = _owner(path)
@@ -2209,24 +2218,16 @@ class _ChangeItems:
                 if owner in owners or owner in visited or owner not in prefixes:
                     continue
                 visited.add(owner)
-                for row in _changes(read(backup)):
-                    old_key = f"{owner}/{row['#']}"
-                    signature = _row_signature(row)
+                archived = [(_row_signature(row), row["#"]) for row in _changes(read(backup))]
+                repeated = Counter(signature for signature, _ in archived)
+                for signature, number in archived:
+                    old_key = f"{owner}/{number}"
                     destinations = matches.get(signature, []) if signature else []
-                    if (old_key not in recorded and len(destinations) == 1 and destinations[0] not in direct
-                            and destinations[0] not in recovered and (linked := self.links.get(old_key))):
+                    if (old_key not in recorded and repeated[signature] == 1 and len(destinations) == 1
+                            and destinations[0].endswith(f"/{number}")
+                            and destinations[0] not in direct and destinations[0] not in recovered
+                            and (linked := self.links.get(old_key))):
                         self.links.setdefault(destinations[0], []).extend(linked)
-
-    def require_new_request(self, path: Path, current: list[dict[str, str]], request_id: str) -> None:
-        prefix = f"{ITEM_PUBLICATION_SOURCE}{request_id} "
-        for item in self.items.values():
-            for key, sources in item.publications.items():
-                if not any(source.startswith(prefix) for source in sources):
-                    continue
-                owner, _, number = key.partition("/")
-                rows = current if owner == _owner(path) else _changes(read(path.with_name(f"{PREFIX}{owner}.md")))
-                if any(row["#"] == number and row.get(ITEM) for row in rows):
-                    raise ChangeReviewError(f"{key}: the add request is already saved")
 
     def choose(self, path: Path, row: dict[str, str], repos: tuple[Path, ...], *,
                explicit: str = "", commit: str | None = None, publication: str = "") -> _ItemChoice:
@@ -2329,9 +2330,9 @@ def _row_commits(row: dict[str, str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(match[0] for column in HASH_COLUMNS for match in _HASH.finditer(row.get(column, ""))))
 
 
-def _row_signature(row: dict[str, str]) -> tuple[str, str, str] | None:
+def _row_signature(row: dict[str, str]) -> tuple[str, str] | None:
     commit = next(iter(_row_commits(row)), "")
-    return (row["#"], row.get("Change", ""), commit) if commit else None
+    return (row.get("Change", ""), commit) if commit else None
 
 
 def _item_repositories(repo: Path, snapshots: Mapping[Path, ReviewListSnapshot],
@@ -2631,15 +2632,13 @@ def _move_to_reviewed(path: Path, lines: list[str], cells: dict[str, str], verdi
         reviewed_rows = list[str](("\n" + BODY[BODY.index(REVIEWED):]).splitlines(keepends=True))
         _insert(lines, len(lines), reviewed_rows)
     _add_column(path, lines, REVIEWED, "Merged")
-    for column in ("Review log", IMAGE):
+    for column in ("Review log", IMAGE, ITEM, ADD_REQUEST):
         if cells.get(column):
             _add_column(path, lines, REVIEWED, column)
     if member is not None:
         _add_column(path, lines, REVIEWED, PRODUCTION)
     if PRODUCER in cells:
         _add_column(path, lines, REVIEWED, PRODUCER)
-    if cells.get(ITEM):
-        _add_column(path, lines, REVIEWED, ITEM)
     if cells.get(KIND):
         for column in (KIND, CHECK, PRODUCTION):
             _add_column(path, lines, REVIEWED, column)
@@ -3980,13 +3979,18 @@ def _run(options: CommandLine) -> int:
                 _require_main(repo, merged)
             path = _list(options)
             item, rank = _visible(options, f'{path.resolve()}/add'), _rank_option(options, path)
-            if options.image or options.output:
+            image_fingerprint = ""
+            if image_source := options.image or options.output:
                 item = replace(item, image=_register_image(options.image, options.output))
+                if not image_store.IDENTITY.fullmatch(options.image):
+                    kind = "output" if options.output else "image"
+                    image_fingerprint = kind + ":" + hashlib.sha256(Path(image_source).expanduser().read_bytes()).hexdigest()
             record = staff.snapshot()
             stamp = now()
             rows = append_rows(path, [item], stamp.date(), merged, production_doc(options.production), rank,
                                producers=[producer_at(repo, record)], record=record, repo=repo, added_at=stamp,
-                               bind_items=True, list_item=options.item, request_id=request_id)
+                               bind_items=True, list_item=options.item, request_id=request_id,
+                               image_fingerprint=image_fingerprint)
             row = row_id(rows[0])
             print(row)
             for line in hold_for_row(path, row, options.hold or []):

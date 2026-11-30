@@ -45,7 +45,7 @@ from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import user_zone, zone_label
 from scripts.message import send_result, session_send
 from scripts.notify import push_texts
-from scripts.production import list_exchange
+from scripts.production import issues, list_exchange
 from scripts.production import delivery_state, goal, investigation, producer_map, record_store, repeat_rule, session_pane, staff
 from scripts.review_links import change_page, list_draft, new_item_dialog, page_frame, page_question, question_path, question_record
 from scripts.review_links.review_items import LegacyValidationLog, ValidationLogStart
@@ -1196,6 +1196,19 @@ class ReturnedAnswer:
     words: str
 
 
+class ChangeVerdict(str):
+    """Store the exact words and supply a one-line note for the List log."""
+
+    evidence_key: str
+    words: str
+
+    def __new__(cls, evidence_key: str, words: str) -> ChangeVerdict:
+        event = super().__new__(cls, f"{_CHANGE_VERDICT_NOTE}{evidence_key}: " + " ".join(words.splitlines()))
+        event.evidence_key = evidence_key
+        event.words = words
+        return event
+
+
 type UnreadAnswerId = str | ReturnedAnswerId
 
 
@@ -2062,8 +2075,7 @@ def _validate(item: ListItem) -> None:
         if isinstance(change, _ImageAnswerChange):
             if not change.what.strip() or change.source != _IMAGE_ANSWER_SOURCE:
                 raise ListError("invalid image answer log")
-        elif isinstance(change.what, str) and not (
-                change.source == _CHANGE_VERDICT_SOURCE and change.what.startswith(_CHANGE_VERDICT_NOTE)):
+        elif isinstance(change.what, str):
             _log_line(change.what, "log text")
         if isinstance(change.what, PageActivity):
             _validate_page_source(change.source)
@@ -2244,6 +2256,10 @@ def _legacy_log_field(field: str, text: str) -> object:
 
 
 def _read_legacy_note(note: str, source: str, number: int, read_schedule: Callable[[object], Schedule]) -> LogContent:
+    if source == _CHANGE_VERDICT_SOURCE and note.startswith(_CHANGE_VERDICT_NOTE):
+        key, separator, words = note.removeprefix(_CHANGE_VERDICT_NOTE).partition(": ")
+        if separator:
+            return ChangeVerdict(key, words)
     action, _, fields = note.partition(" ")
     try:
         if source == PAGE_SOURCE and note.startswith((_LEGACY_FEEDBACK, _LEGACY_RECEIPT)):
@@ -2305,6 +2321,8 @@ def _request_fields(request: PageRequest) -> dict[str, str]:
 
 
 def _log_content(content: LogContent) -> dict[str, object]:
+    if isinstance(content, ChangeVerdict):
+        return {"action": "Does not work", "evidence_key": content.evidence_key, "words": content.words}
     if isinstance(content, str):
         return {"note": content}
     if isinstance(content, LegacyFieldChange):
@@ -2426,6 +2444,8 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
                 content = _read_field_change(action, values, number, read_schedule)
             case {"action": "Answered", "question_id": question_id} if len(fields) == 2:
                 content = QuestionAnswered(_question_id(question_id))
+            case {"action": "Does not work", "evidence_key": str(key), "words": str(words)} if len(fields) == 3:
+                content = ChangeVerdict(key, words)
             case {"action": "Returned answer", "source_key": str(key), "exchange_id": str(exchange_id),
                   "words": str(words)} if len(fields) == 4:
                 _log_line(key, "exchange source key")
@@ -3997,30 +4017,31 @@ def moved_report_candidate(keeper: staff.StaffId, evidence_key: str) -> investig
 def _with_change_verdict(item: ListItem, key: str, words: str | None) -> ListItem:
     if words is None:
         return item
-    prefix = f"{_CHANGE_VERDICT_NOTE}{key}: "
-    note = prefix + words
-    for entry in reversed(item.log):
-        if entry.source == _CHANGE_VERDICT_SOURCE and isinstance(entry.what, str) and entry.what.startswith(prefix):
-            if entry.what == note:
-                return item
-            break
+    previous = next((saved for entry in reversed(item.log) if isinstance(saved := entry.what, ChangeVerdict)
+                     and saved.evidence_key == key), None)
+    if previous is not None and previous.words == words:
+        return item
     moment = now()
-    return replace(item, log=(*item.log, ItemChange(moment, note, _CHANGE_VERDICT_SOURCE)), updated=moment)
+    return replace(item, log=(*item.log, ItemChange(moment, ChangeVerdict(key, words), _CHANGE_VERDICT_SOURCE)),
+                   updated=moment)
 
 
 def file_change_verdict_report(identity: str, report: ListReport, words: str) -> investigation.ListDestination:
     """File a failed verdict on the item selected by the change review row."""
     with record_store.list_destination_lock():
-        matches = [row for row in scan_list_records() if row.item.id == identity]
+        rows = scan_list_records()
+        matches = [row for row in rows if row.item.id == identity]
         if len(matches) != 1:
             raise ListError(f"{identity}: expected one item for the change review row")
         row = matches[0]
+        report_elsewhere = any(record.item.id != identity and isinstance(saved := record.item.report, ListReport)
+                               and saved.evidence_key == report.evidence_key for record in rows)
         store = _store(row.keeper)
         with store.locked():
             item = load(row.keeper, identity)
             saved = item.report
-            if (isinstance(saved, NoListReport)
-                    or saved.kind is report.kind and saved.evidence_key == report.evidence_key):
+            if not report_elsewhere and (isinstance(saved, NoListReport)
+                                         or saved.kind is report.kind and saved.evidence_key == report.evidence_key):
                 saved = report
             reviews = tuple(dict.fromkeys((*item.reviews, report.evidence_key)))
             updated = _with_change_verdict(replace(item, report=saved, reviews=reviews), report.evidence_key, words)
@@ -5280,9 +5301,8 @@ def _remap_change_log(entry: ItemChange, remap: Callable[[str], str]) -> ItemCha
     event = entry.what
     if isinstance(event, ReviewLinksChanged) and _is_change_publication(entry.source):
         return replace(entry, what=replace(event, keys=tuple(dict.fromkeys(map(remap, event.keys)))))
-    if isinstance(event, str) and entry.source == _CHANGE_VERDICT_SOURCE and event.startswith(_CHANGE_VERDICT_NOTE):
-        key, separator, words = event.removeprefix(_CHANGE_VERDICT_NOTE).partition(": ")
-        return replace(entry, what=f"{_CHANGE_VERDICT_NOTE}{remap(key)}{separator}{words}")
+    if isinstance(event, ChangeVerdict):
+        return replace(entry, what=ChangeVerdict(remap(event.evidence_key), event.words))
     return entry
 
 
@@ -5306,9 +5326,11 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
         identity = row.item.id
         store = _store(row.keeper)
         path = store.path(identity)
-        before = path.read_text(encoding="utf-8")
-        fields, body = store.parse_text(identity, before)
-        item = _read_item(store, identity, fields, body)
+        with path.open(encoding="utf-8", newline="") as stream:
+            before = stream.read()
+        note = issues.located_numbered_note(before)
+        fields = note.decoded_fields()
+        item = _read_item(store, identity, fields, note.body)
         keys = (*item.reviews, *sorted(primary.get(identity, ())))
         chosen = tuple(dict.fromkeys(map(names.key, keys)))
         changed: dict[str, str] = {}
@@ -5319,20 +5341,26 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
             if key != report.evidence_key:
                 changed["report"] = _stored_report(replace(report, evidence_key=key))
         remapped = tuple(_remap_change_log(entry, names.key) for entry in item.log)
+        updated = before
         if remapped != item.log:
-            _, log = _item_sections(fields, body)
+            _, log = _item_sections(fields, note.body)
             log_lines = log.split("\n")
             for index, (previous, entry) in enumerate(zip(item.log, remapped)):
                 if entry != previous:
-                    log_lines[index] = _stored_log_line(entry)
-            before = before.removesuffix(log) + "\n".join(log_lines)
-        if changed or remapped != item.log:
-            lines = before.splitlines(keepends=True)
-            for field, value in changed.items():
-                end = lines.index("---\n", 1)
-                index = next((index for index in range(1, end) if lines[index].startswith(field + ": ")), end)
-                lines[index:index + int(index < end)] = [f"{field}: {json.dumps(value, ensure_ascii=False)}\n"]
-            updates[path] = "".join(lines).encode()
+                    ending = "\r" if log_lines[index].endswith("\r") else ""
+                    log_lines[index] = _stored_log_line(entry) + ending
+            updated = before.removesuffix(log) + "\n".join(log_lines)
+        if "reviews" not in note.fields and (reviews := changed.pop("reviews", "")):
+            last = tuple(note.fields.values())[-1]
+            at = before.index("\n", last.start + len(last.encoded)) + 1
+            newline = "\r\n" if before[at - 2:at] == "\r\n" else "\n"
+            updated = updated[:at] + f"reviews: {json.dumps(reviews, ensure_ascii=False)}{newline}" + updated[at:]
+        for field, location in reversed(tuple(note.fields.items())):
+            if field in changed:
+                end = location.start + len(location.encoded)
+                updated = updated[:location.start] + json.dumps(changed[field], ensure_ascii=False) + updated[end:]
+        if updated != before:
+            updates[path] = updated.encode()
     return updates
 
 
