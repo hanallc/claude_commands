@@ -11,7 +11,6 @@ html { overflow-anchor: none; }
   --used: var(--accent); --cap: var(--error); --block: var(--warning);
   --res-a: #427caf; --res-b: #6b91b7;
   --building: #007e78; --testing: #b00079;
-  --bump: #9c381d; --bump-bg: rgba(156, 56, 29, .09); --bump-ring: rgba(156, 56, 29, .30);
   --remote-memory: var(--remote-memory-light); --machine-natedev: var(--machine-natedev-light);
   --machine-mac: var(--machine-mac-light); --machine-aws: var(--machine-aws-light);
   --machine-icon-width: 28px; --machine-badge-outset: 7px;
@@ -23,7 +22,6 @@ html { overflow-anchor: none; }
   :root:not([data-theme="light"]) {
     --res-a: #719fd8; --res-b: #567ca8;
     --building: #27c6b8; --testing: #ca458f;
-    --bump: #f08a6b; --bump-bg: rgba(240, 138, 107, .12); --bump-ring: rgba(240, 138, 107, .35);
     --remote-memory: var(--remote-memory-dark); --machine-natedev: var(--machine-natedev-dark);
     --machine-mac: var(--machine-mac-dark); --machine-aws: var(--machine-aws-dark);
     --other: #5c5b57; --free: #2a2a28; --floor: #c98500;
@@ -34,7 +32,6 @@ html { overflow-anchor: none; }
 :root[data-theme="dark"] {
   --res-a: #719fd8; --res-b: #567ca8;
   --building: #27c6b8; --testing: #ca458f;
-  --bump: #f08a6b; --bump-bg: rgba(240, 138, 107, .12); --bump-ring: rgba(240, 138, 107, .35);
   --remote-memory: var(--remote-memory-dark); --machine-natedev: var(--machine-natedev-dark);
   --machine-mac: var(--machine-mac-dark); --machine-aws: var(--machine-aws-dark);
   --other: #5c5b57; --free: #2a2a28; --floor: #c98500;
@@ -415,13 +412,6 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .walk-table td.machine > * + * { margin-left: var(--machine-icon-gap); }
 .walk-table :is(.duration, .done, .pid, .vcpus, .tokens) { font-variant-numeric: tabular-nums; }
 .walk-table :is(.duration, .done, .pid, .vcpus, .tokens, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
-.move-mark { display: inline-flex; align-items: center; gap: 5px; border-radius: 6px;
-  padding: 0 7px 0 5px; font-size: 12px; line-height: 18px; white-space: nowrap;
-  color: var(--bump); background: var(--bump-bg); box-shadow: 0 0 0 1px var(--bump-ring); }
-.move-mark svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor;
-  stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-.move-mark[data-tip] { cursor: help; }
-.walk-table .move-mark { vertical-align: middle; }
 .kill-run { position: relative; display: inline-flex; vertical-align: middle; align-items: center; justify-content: center;
   width: 26px; height: 26px; margin-left: 4px; padding: 0; border: 0; border-radius: 6px;
   color: var(--ink-3); background: transparent; cursor: pointer; }
@@ -492,8 +482,7 @@ body:not(:has(#review-new-item)) .walk-table .row-action { display: none; }
 /* The last machine badge extends 7 px past its icon. */
 .walk.tight .walk-table td.machine:has(> .machine-icon[data-badge]:last-child,
   > .machine-icon:last-child > .machine-badge) { padding-right: var(--machine-badge-outset); }
-.walk.has-cap.tight .walk-table :is(th, td):not(:last-child, .machine, .moved) { padding-right: 3px; }
-.walk.has-cap.tight .walk-table .moved { padding-right: 0; }
+.walk.has-cap.tight .walk-table :is(th, td):not(:last-child, .machine) { padding-right: 3px; }
 .walk.tight .walk-table .row-action { padding-left: 4px; }
 .queue-error { display: none; min-height: 60vh; align-items: center; justify-content: center; text-align: center; font-size: 1.1rem; }
 body.queue-unavailable .queue-error { display: flex; }
@@ -790,7 +779,6 @@ small .aws-point { cursor: help; }
     <div class="walk-key">
       <span class="key" data-tip="waiting"><span class="sw waiting"></span>Waiting step, memory it needs</span>
       <span class="key" data-tip="progress">Progress: <span class="sw progress building"></span>building, <span class="sw progress testing"></span>testing</span>
-      <span class="key"><span id="bump-key"></span>someone moved the run to the top of the line</span>
     </div>
     <div class="machine-key" id="machine-key" aria-hidden="true"></div>
   </section>
@@ -2020,6 +2008,11 @@ function stageText(row) {
   return row.progress?.kind === "RowProgress" ? row.progress.phase ?? (placedRow(row) ? "testing" : "—")
     : row.progress?.kind === "TokenWaitProgress" ? "waiting" : "—";
 }
+// bob, 11-30 (List 913): a Mac, guest or AWS row with no memory sample shows its Stage word, or nothing.
+function unsampledState(row) {
+  const stage = stageText(row);
+  return stage === "—" ? "" : stage;
+}
 function doneText(row) {
   const progress = row.progress;
   if (!progress || progress.kind !== "RowProgress") return "—";
@@ -2178,16 +2171,6 @@ function tooltipRows(key, rawData) {
   const [kind, index] = key.split(':');
   if (kind === 'aws-cost') return awsCostTip(index);
   if (kind === 'row' || kind === 'wait') return stepTooltip(key, data);
-  if (kind === 'moved') {
-    const row = stepRow(key.slice("moved:".length), data);
-    const move = row?.last_move;
-    if (move?.kind !== "bump") return [];
-    const place = row.place ?? move.to_place;
-    const actor = {kind:"staff", text:move.who, reference:move.who_id};
-    return [field("Bump", `place ${place}`, "title"), {...field("Moved by", move.who), valueParts:[actor]},
-      field("From", move.from_place > 0 ? `place ${move.from_place}` : "place not recorded"),
-      field("To", "the top"), field("At", move.at)];
-  }
   if (kind === 'held') {
     const row = data.held_places?.find(place => place.key === index);
     if (!row) return [];
@@ -2215,11 +2198,6 @@ function tooltipRows(key, rawData) {
 function tooltipHtml(key, data) {
   const rows = tooltipRows(key, data);
   return rows.length ? tipRowsHtml(rows, key === 'tools' && data.ram?.ci_services?.length > 0) : '';
-}
-function bumpMark(who, tip = "", whoId = who) {
-  return `<span class="move-mark"${tip ? ` data-tip="${esc(tip)}" tabindex="0"` : ""}>` +
-    '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h14M18 13l-6-6-6 6M12 7v14"/></svg>' +
-    `<span>${tip ? staffName(who, whoId) : esc(who)}</span></span>`;
 }
 function tipRowsHtml(rows, withCIServices = false) {
   return `<dl class="tip"${withCIServices ? ' data-build-tools-tip=""' : ''}>${tipCellsHtml(rows)}</dl>`;
@@ -2563,20 +2541,13 @@ const tips = hoverTips(tip, key => {
   const host = document.querySelector("dialog[open]") ?? document.body;
   if (tip.parentElement !== host) host.append(tip);
   return currentBuildsTooltip(key);
-}, undefined, trigger => trigger?.classList.contains("move-mark") ? trigger : undefined);
+});
 const showTip = tips.show, hideTip = tips.hide;
 document.getElementById("pill").addEventListener("click", hideTip);
 function placeTip(x, y) { placeTipAt(tip, x, y); }
 const SECONDS = __MEMORY_FEED_INTERVAL_SECONDS__;
 __PAGE_REFRESH_SCRIPT__
 const $ = (id) => document.getElementById(id);
-$("bump-key").innerHTML = bumpMark("bump");
-document.addEventListener("focusin", ({target}) => {
-  if (target.classList.contains("move-mark") && target.dataset.tip) showTip(target.dataset.tip, 0, 0, target);
-});
-document.addEventListener("focusout", ({target}) => {
-  if (target.dataset.tip?.startsWith("moved:") && tips.key() === target.dataset.tip) hideTip();
-});
 $("machine-key").innerHTML = "<span>Legend:</span>" + [...MACHINE_ICONS.keys()]
   .map(name => `<span class="key">${machineIcon(name)}${name}</span>`).join("");
 // The widest supported gate wait has one icon for each machine family.
@@ -2636,9 +2607,6 @@ function restoreReportView(view) {
     if ((tipKey.startsWith('row:') || tipKey.startsWith('wait:')) && !stepRow(tipKey, latest)) {
       hideTip();
       tip.replaceChildren();
-    } else if (tipKey.startsWith("moved:")) {
-      const mark = $("walk").querySelector(`.move-mark[data-tip="${CSS.escape(tipKey)}"]`);
-      if (mark) tips.refresh(currentBuildsTooltip(tipKey), mark); else hideTip();
     } else tips.refresh(currentBuildsTooltip(tipKey));
   }
 }
@@ -3795,7 +3763,7 @@ function renderWalk(d) {
   };
   const columns = (place, duration, running = false) => `<th scope="col" class="place">${place}</th><th scope="col" class="done">Done</th><th scope="col" class="duration">${duration}</th>` +
     `<th scope="col" class="verify">Verify</th><th scope="col" class="step">Step</th><th scope="col" class="pid">Pid</th><th scope="col" class="machine">${STEP_TABLE_HEADERS.machine}</th><th scope="col" class="vcpus"${running ? "" : ' colspan="2"'}>vCPU</th>` +
-    (running ? '<th scope="col" class="tokens">Tokens</th>' : "") + '<th scope="col" class="moved">Moved</th><th scope="col" class="row-action"></th>';
+    (running ? '<th scope="col" class="tokens">Tokens</th>' : "") + '<th scope="col" class="row-action"></th>';
   // A step that runs shows the bright icon of its machine; the row tooltip names the other targets.
   // A step that waits shows a dim icon for each machine that can take it.
   const targetCell = (machine, named, state) => {
@@ -3805,9 +3773,8 @@ function renderWalk(d) {
   const stepText = (step, waiting) => waiting
     ? step.split(" ").map(word => word.includes("-") ? `<span class="word">${esc(word)}</span>` : esc(word)).join(" ")
     : esc(step);
-  const cells = (place, labels, duration, pid, target, vcpus, tip, className = "", done = "—", tokens = "—", move = null, actionName = "", killRef = "") => {
+  const cells = (place, labels, duration, pid, target, vcpus, tip, className = "", done = "—", tokens = "—", actionName = "", killRef = "") => {
     const kept = className.startsWith("held"), waiting = kept || className.startsWith("wait");
-    const moved = move?.kind === "bump" ? bumpMark(move.who, `moved:${tip}`, move.who_id) : "—";
     const hint = tip ? ` data-tip="${esc(tip)}" tabindex="0"` : "";
     const kill = (killRef ? ` data-kill-ref="${esc(killRef)}"` : "") +
       (!waiting && typeof pid === "number" ? ' title="Kill is not available for this run yet"' : "");
@@ -3815,7 +3782,7 @@ function renderWalk(d) {
       `<td class="duration">${esc(duration || "—")}</td><td class="verify">${esc(labels.verify)}</td><th scope="row" class="step"><span class="cell-text">${stepText(labels.step, waiting)}</span></th><td class="pid"${kill}>${kept ? "" : typeof pid === "number" ? pid : "—"}</td>` +
       target + `<td class="vcpus"${waiting ? ' colspan="2"' : ""}>${typeof vcpus === "number" ? vcpus : waiting ? "" : "—"}</td>` +
       (waiting ? "" : `<td class="tokens">${Number.isInteger(tokens) ? tokens : "—"}</td>`) +
-      `<td class="moved">${moved}</td><td class="row-action">${actionName ? rowAdd(actionName) : ""}</td></tr>`);
+      `<td class="row-action">${actionName ? rowAdd(actionName) : ""}</td></tr>`);
   };
   const ordered = d.walk.filter(row => row.kind === "cloud" || macRow(row) || placedRow(row) || row.queued && !row.ci);
   const runningCount = ordered.filter(row => row.kind !== "mac-unavailable").length;
@@ -3824,12 +3791,12 @@ function renderWalk(d) {
     const labels = queueRowLabels(r);
     const target = targetCell(r.machine, undefined, r.guest_unconfirmed === true ? "not confirmed" : r.guest_unconfirmed);
     cells(stageText(r), labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
-      r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.last_move, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref);
+      r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref);
     return `<div class="wrow${r.kind === "cloud" ? " cloud-work" : ""}" data-tip="row:${r.key}" data-run="${r.key}">${rowLabel(labels)}` +
       (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`)) + `</div>`;
   });
   // The table row only holds the place of the chart room row beside it; its value shows in the chart.
-  const columnClasses = ["place", "done", "duration", "verify", "step", "pid", "machine", "vcpus", "tokens", "moved", "row-action"];
+  const columnClasses = ["place", "done", "duration", "verify", "step", "pid", "machine", "vcpus", "tokens", "row-action"];
   tableRows.push(`<tr class="room" data-tip="room">${columnClasses.map(column => `<td class="${column}"></td>`).join("")}</tr>`);
   rows.push(`<div class="wrow room">${rowLabel({name: "Free"})}` + rowMemory("room") + `</div>`);
   const notices = $("bump-notices");
@@ -3871,7 +3838,7 @@ function renderWalk(d) {
     const rowClass = `wait${i === 0 ? " wait-first" : ""}${state}`;
     const target = targetCell("", w.targets?.length ? w.targets : w.machine ? [w.machine] : []);
     const labels = queueRowLabels(w);
-    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", "—", w.last_move, w.name);
+    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", "—", w.name);
     const reason = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, reason)}` +
@@ -4255,7 +4222,7 @@ function placeMemoryBars(d) {
       placeAmounts(row, amounts);
       if (run.kind === "mac-unavailable") row.querySelector(".amounts").textContent = run.status;
       else if (!recorded(run.used)) row.querySelector(".amounts").textContent =
-        macRow(run) || placedRow(run) ? "Used unavailable" : `Use unavailable: ${run.used.reason}`;
+        macRow(run) || placedRow(run) ? unsampledState(run) : `Use unavailable: ${run.used.reason}`;
     }
   }
   const roomTrack = document.querySelector(".wrow.room .track");

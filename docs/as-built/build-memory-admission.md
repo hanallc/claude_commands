@@ -349,7 +349,7 @@ The feed also checks the sample age on natedev before it writes a new or retaine
 The page displays the memory reading from the feed.
 The Builds page shows the guest's measured memory in the same bar as a Mac run.
 The guest tooltip shows Uses, Reading age, and In queue cap.
-The memory column shows `Used unavailable` when the guest has no fresh sample.
+When the guest has no fresh sample, the memory column shows the row's Stage word, such as `testing`, or nothing when the stage is unknown (List 913).
 The guest uses the same progress bar as other runs when it has a counter.
 The gate caller saves the CPU count from the guest request with the placement attempt.
 The vCPU column shows the count after the service confirms the attempt.
@@ -372,7 +372,7 @@ The Machine cell shows the cloud icon with a 🐧 badge.
 One run has one box, so the box memory is the memory of the run (List 864).
 The AWS gate writes the newest box `memory_used_bytes` from each pushed log into the run's remote use record.
 The feed puts that value in `used` and its time in `read_at`.
-The memory column shows the used bar in the same form as a Mac or guest row, or `Used unavailable` before the first log push.
+The memory column shows the used bar in the same form as a Mac or guest row. Before the first log push, it shows the row's Stage word, or nothing when the stage is unknown.
 The tooltip shows `Runs on`, `Named targets`, and Uses, Reading age and In queue cap `no`.
 The admission service reads the module counter of a consumed scaler assignment from its placement request sidecar.
 The AWS gate worker writes that counter. Stage and Done show it. Without a counter, they show `—`.
@@ -724,9 +724,7 @@ An applied record leaves the list of pending records.
 The priority tooltip shows the units in order and one `Bump` line for each entry.
 Each entry shows the unit, the actor's name, and the user's words.
 The service saves an applied move with the admission episode and the journal offset.
-Moved is the last column.
-It shows the actor in an orange mark for a moved row and a dash for other rows.
-The mark's tooltip shows the actor, source place, destination, and request time in the user's zone.
+The Builds page tables have no Moved column, and the feed rows carry no move (nate, 11-30, List 919).
 
 Mutation requests have replay ids. The service persists each terminal reply before delivery.
 A replay returns the same reply. Live grants remain in the ledger until their reservation ends.

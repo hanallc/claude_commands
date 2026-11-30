@@ -20,6 +20,7 @@
 // Use the fourth argument to select the older page.
 // Use --guest-tip after the output folder for the guest row tooltip screenshot.
 // Use --guest-memory after the output folder for the dark chart with a guest and an AWS wait.
+// It also saves unsampled-dark.png: the same card when the rows have no memory sample.
 // Use --standing-orders to check the current page with real-shape rows. A fourth argument adds a rendered baseline.
 
 // Use --rowask to capture the rows and the New item dialog.
@@ -102,8 +103,9 @@ const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || qu
   || guestMemoryProof || runningTipProof || standingProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
-const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens','Moved'];
-const queuedHeaders = ['#','Done','Waiting','Verify','Step','Pid','Machine','vCPU','Moved'];
+// nate, 11-30 (List 919): the Moved column is removed from both tables.
+const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens'];
+const queuedHeaders = ['#','Done','Waiting','Verify','Step','Pid','Machine','vCPU'];
 
 function waitForMoveHandle(evaluate, rowId) {
   return evaluate(`new Promise((resolve, reject) => {
@@ -1003,8 +1005,9 @@ try {
             fitLabels();
             return ${memoryCells};
           })()`);
+          // List 913: a row with no memory sample shows its Stage word, never "Used unavailable".
           assert.deepEqual(unavailable.slice(1).map(({text,memory}) => [text,memory]),
-            [['Used unavailable',null],['Used unavailable',null]]);
+            [['testing',null],['building',null]]);
           const unavailableGuest = await evaluate(`(() => {
             const key = proofTip('row',1);
             const trigger = document.querySelector('tr[data-tip="' + key + '"] .machine-icon');
@@ -1016,7 +1019,7 @@ try {
             const {text,memory} = (${rowCells})('row',1);
             return {text,memory,fields};
           })()`);
-          assert.equal(unavailableGuest.text, 'Used unavailable');
+          assert.equal(unavailableGuest.text, 'testing');
           assert.equal(unavailableGuest.memory, null);
           assert.equal(unavailableGuest.fields['In queue cap'], 'no');
           assert.equal(unavailableGuest.fields.Uses, undefined);
@@ -1026,7 +1029,20 @@ try {
             fitLabels();
             return (${rowCells})('row',3);
           })()`);
-          assert.deepEqual([unavailableAws.text, unavailableAws.memory], ['Used unavailable', null]);
+          assert.deepEqual([unavailableAws.text, unavailableAws.memory], ['testing', null]);
+          assert.notEqual(unavailableAws.text, 'Used unavailable');
+          if (guestMemoryProof) {
+            // List 913: the same card with no memory samples shows the Stage words.
+            const unsampled = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip});
+            await writeFile(join(folder, 'unsampled-dark.png'), Buffer.from(unsampled.data,'base64'));
+          }
+          // With no known state, the memory column is empty.
+          const unknownAws = await evaluate(`(() => {
+            delete latest.walk[3].progress;
+            fitLabels();
+            return (${rowCells})('row',3);
+          })()`);
+          assert.deepEqual([unknownAws.text, unknownAws.memory], ['', null]);
           await call('Emulation.setDeviceMetricsOverride', {width:800,height:1100,deviceScaleFactor:1,mobile:false});
           const compactBadges = await evaluate(`(() => {
             fitLabels();
@@ -2015,20 +2031,14 @@ try {
               const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:rows.clip});
               await writeFile(output, Buffer.from(shot.data,'base64'));
               if (!shootBefore && width === 1440) {
+                // A row with a saved move shows no Moved cell, no bump mark and no bump key.
                 const bump = await evaluate(`(() => {
                   const card = document.querySelector('#walk').closest('.card');
-                  card.scrollIntoView({block:'center'});
-                  const mark = card.querySelector('td.moved .move-mark');
-                  showTip(mark.dataset.tip, 0, 0, mark);
-                  const tip = document.querySelector('#tip');
-                  const box = card.getBoundingClientRect();
-                  return {text:tip.innerText,
-                    clip:{x:box.left+scrollX,y:box.top+scrollY,width:box.width,height:box.height,scale:1}};
+                  return {moved:card.querySelectorAll('.moved, .move-mark, [data-tip^="moved:"]').length,
+                    key:document.querySelector('#bump-key') !== null, text:card.innerText};
                 })()`);
-                assert.match(bump.text, /Moved by\s+nate/);
-                assert.ok(bump.text.includes(bumpTime), 'The bump tooltip shows the wrong time.');
-                const withBump = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:bump.clip});
-                await writeFile(join(folder, 'moved-dark-5.png'), Buffer.from(withBump.data,'base64'));
+                assert.deepEqual([bump.moved, bump.key], [0, false], 'The Moved column or the bump mark is back.');
+                assert.ok(!bump.text.includes(bumpTime), 'The page shows the saved move time.');
               }
             }
           }
@@ -2121,33 +2131,16 @@ try {
               await call('Input.dispatchKeyEvent', {type:'keyUp', key:'Escape', code:'Escape', windowsVirtualKeyCode:27});
               assert.equal(await evaluate('Boolean(tips.key())'), false, 'Escape did not close the tooltip.');
 
-              await call('Emulation.setDeviceMetricsOverride', {width:800,height:1100,deviceScaleFactor:1,mobile:false});
-              const bumpBefore = await evaluate(`(async () => {
-                setPaused(true);
-                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-                const mark = document.querySelector('#walk td.moved .move-mark');
-                mark.scrollIntoView({block:'center', inline:'nearest'});
-                mark.focus({preventScroll:true});
-                return {left:mark.getBoundingClientRect().left, key:mark.dataset.tip,
-                  open:tips.key(), tight:document.querySelector('#walk').classList.contains('tight')};
-              })()`);
-              assert.equal(bumpBefore.open, bumpBefore.key, 'Focus did not open the bump tooltip.');
-              assert.ok(bumpBefore.tight, 'The bump resize proof needs compact gaps at 800 px.');
-
-              await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
-              const bumpAfter = await evaluate(`(async () => {
-                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-                const mark = document.querySelector('#walk td.moved .move-mark').getBoundingClientRect();
-                const tip = document.querySelector('#tip.on > .tip').getBoundingClientRect();
-                return {left:mark.left, gap:Math.max(mark.left - tip.right, tip.left - mark.right),
-                  topDifference:tip.top - mark.top, open:tips.key(),
-                  tight:document.querySelector('#walk').classList.contains('tight')};
-              })()`);
-              assert.equal(bumpAfter.open, bumpBefore.key, 'Resize closed the bump tooltip.');
-              assert.ok(!bumpAfter.tight && Math.abs(bumpAfter.left - bumpBefore.left) > 8,
-                'Resize did not move the bump mark out of the compact layout.');
-              assert.ok(Math.abs(bumpAfter.gap - 8) <= 1 && Math.abs(bumpAfter.topDifference + 4) <= 1,
-                'The tooltip is outside the expected position beside the resized bump mark.');
+              // nate, 11-30 (List 919): no bump mark exists at the compact or the wide width.
+              for (const width of [800, 1440]) {
+                await call('Emulation.setDeviceMetricsOverride', {width,height:1100,deviceScaleFactor:1,mobile:false});
+                const marks = await evaluate(`(async () => {
+                  setPaused(true);
+                  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                  return document.querySelectorAll('#walk td.moved, #walk .move-mark').length;
+                })()`);
+                assert.equal(marks, 0, `The bump mark shows at ${width} px.`);
+              }
             }
           } finally {
             queueFixture = null;
@@ -3483,7 +3476,8 @@ try {
                   width:Math.ceil(box.width)+8,height:Math.ceil(bottom-box.top)+8,scale:1} : undefined};
             })()`);
             assert.deepEqual(tokenColumn.tokens,['6','—']);
-            assert.deepEqual(tokenColumn.lastColumns, [['tokens','moved','row-action'],['tokens','moved','row-action']]);
+            // List 919: no Moved cell sits between Tokens and the row action.
+            assert.deepEqual(tokenColumn.lastColumns, [['vcpus','tokens','row-action'],['vcpus','tokens','row-action']]);
             assert.deepEqual(tokenColumn.pool,[['Total','31'],['Available','4']]);
             assert.deepEqual(tokenColumn.poolAlignment,['right','right']);
             if(comparisonImages&&theme==='dark'&&width===1400) {

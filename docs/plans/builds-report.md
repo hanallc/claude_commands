@@ -2059,3 +2059,24 @@ As built:
 - A tooltip that scrolls as a whole keeps its full card height, so its lower charts are not clipped.
 - Tests: `memory_page_proof.mjs --running-tip` checks no split words, values inside their columns, one line per label at 1440 px, the charts at the right edge, and a 1440 x 720 window where the tooltip scrolls with no clipped card. `write_page_proof_fixture` also writes `program_memory.json` for the proof.
 - This phase moves the two List 599 commits (44afcc70ee, 355087649f) off the joint tip, without the Build limits table (List 603).
+
+### L913 — A row with no memory sample shows its Stage word · status: in progress
+
+From bob (11-30, List 913): a Mac, guest or AWS row with no memory sample showed `Used unavailable`.
+
+As built:
+
+- `unsampledState(row)` in `memory_live.html` gives the memory column text. It is the row's Stage word, such as `testing` or `building`, or nothing when the Stage is `—`.
+- A local row with no sample keeps `Use unavailable: <reason>`. Only Mac, guest and AWS rows change.
+- Tests: `memory_page_proof.mjs` checks the Mac `testing` and `building` rows, the guest `testing` row, the AWS `testing` row, and an AWS row with no progress, which shows nothing.
+
+### L919 — The Moved column is removed · status: in progress
+
+From nate (11-30, I239): "you can remove the moved column - i don't find it useful or necessary at this point".
+
+As built:
+
+- The Running and Waiting tables on the Builds page have no Moved column. The bump mark, its tooltip, its key line and the `--bump` colors are removed.
+- The feed rows carry no `last_move`. `LastMove`, `MoveFields` and `move_fields` are removed from `memory_feed.py`.
+- The service still saves applied moves. The queue order and the bump notices use them.
+- Tests: the Moved asserts in `test_memory_hover.py`, `test_memory_feed.py` and `memory_page_proof.mjs` are absence asserts. A row with a saved move shows no Moved cell, no bump mark and no move time.

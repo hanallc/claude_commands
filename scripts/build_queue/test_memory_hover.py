@@ -441,8 +441,8 @@ class MemoryHoverTests(unittest.TestCase):
             + "return [$('walk').innerHTML, ...data.walk.map(row => tooltipHtml('row:'+row.key, data))];})()", data, walk=True))
         root = ElementTree.fromstring(f"<root>{rendered[0]}</root>")
         for selector, labels in (
-            (".//thead/tr/th", ["Stage", "Done", "Dur", "Verify", "Step", "Pid", "Machine", "vCPU", "Tokens", "Moved"]),
-            (".//tr[@class='queue-head']/th", ["#", "Done", "Waiting", "Verify", "Step", "Pid", "Machine", "vCPU", "Moved"]),
+            (".//thead/tr/th", ["Stage", "Done", "Dur", "Verify", "Step", "Pid", "Machine", "vCPU", "Tokens"]),
+            (".//tr[@class='queue-head']/th", ["#", "Done", "Waiting", "Verify", "Step", "Pid", "Machine", "vCPU"]),
         ):
             headers = root.findall(selector)
             self.assertEqual([cell.text for cell in headers[:-1]], labels)
@@ -598,7 +598,8 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertEqual(notices[0][0].get("data-color-text"), "role.unit-director")
         self.assertEqual("".join(notices[1].itertext()), "Bumps not applied: <reason>")
 
-    def test_bump_mark_is_before_the_action_and_shows_the_saved_move(self) -> None:
+    def test_the_tables_have_no_moved_column_even_for_a_row_with_a_saved_move(self) -> None:
+        # nate, 11-30 (List 919): the Moved column is removed; a saved move shows nothing.
         move = {"kind": "bump", "who": "nate <test>", "from_place": 31, "to_place": 1, "at": "12:22 PST"}
         data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200,
                 "walk": [{"name": "phases", "queued": True, "last_move": move}],
@@ -606,28 +607,18 @@ class MemoryHoverTests(unittest.TestCase):
                             {"name": "fps", "since": 100, "need": 1, "place": 3}],
                 "held_places": [{"kind": "held", "position": 4, "unit": "queue", "verify": "", "step": "",
                                  "kept_until": "22:37 PST"}]}
-        rendered, running_tip, waiting_tip = cast(tuple[str, str, str], self.page_expression(
-            "(renderWalk(data), [$('walk').innerHTML, tooltipHtml('moved:row:fixture-run-0', data),"
-            + " tooltipHtml('moved:wait:fixture-wait-0', data)])", data, walk=True))
+        rendered = str(self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True))
         table = ElementTree.fromstring(f"<root>{rendered}</root>").find(".//table")
         assert table is not None
-        self.assertTrue(all([cell.get("class") for cell in row[-2:]] == ["moved", "row-action"]
-                            for row in table.findall(".//tr")))
-        self.assertEqual(table.findtext("./thead/tr/th[@class='moved']"), "Moved")
-        self.assertEqual(table.findtext(".//tr[@class='queue-head']/th[@class='moved']"), "Moved")
-        self.assertEqual(table.findtext(".//tr[@class='held']/td[@class='moved']"), "—")
-        self.assertEqual(table.findtext(".//tr[@data-tip='wait:fixture-wait-1']/td[@class='moved']"), "—")
-        for key, hover, place in (("row:fixture-run-0", running_tip, "place 1"),
-                                  ("wait:fixture-wait-0", waiting_tip, "place 2")):
-            with self.subTest(key=key):
-                mark = table.find(f".//td[@class='moved']/span[@data-tip='moved:{key}']")
-                assert mark is not None
-                self.assertEqual(mark.findtext("span"), "nate <test>")
-                fields = ElementTree.fromstring(hover)
-                self.assertEqual(fields.get("class"), "tip")
-                self.assertEqual([cell.text for cell in fields.findall("dt")], ["Bump", "Moved by", "From", "To", "At"])
-                self.assertEqual([cell.text for cell in fields.findall("dd")],
-                                 [place, "nate <test>", "place 31", "the top", "12:22 PST"])
+        self.assertTrue(all(row[-1].get("class") == "row-action" for row in table.findall(".//tr")))
+        self.assertEqual(table.findall(".//*[@class='moved']"), [])
+        self.assertNotIn("Moved", [cell.text for cell in table.iter("th")])
+        self.assertNotIn("move-mark", rendered)
+        self.assertNotIn("moved:", rendered)
+        self.assertNotIn("nate <test>", "".join(table.itertext()))
+        page = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
+        for removed in ("bump-key", "someone moved the run to the top of the line", "bumpMark", "kind === 'moved'"):
+            self.assertNotIn(removed, page)
 
     def test_tooltip_colors_only_fields_that_name_staff(self) -> None:
         data = {"waiters": [{"name": "Compile", "unit": "builder", "showrunner": "helper",
@@ -650,21 +641,20 @@ class MemoryHoverTests(unittest.TestCase):
             self.assertEqual(grid[index + 1].findtext("span"), name)
         self.assertEqual(grid[0].findtext("span"), "builder")
 
-    def test_bump_actor_uses_the_staff_color_in_the_mark_and_tooltip(self) -> None:
+    def test_a_bump_actor_shows_no_mark_in_the_running_table(self) -> None:
+        # nate, 11-30 (List 919): with the Moved column removed, a bump actor shows no mark and no tooltip.
         members = (staff.StaffRow(staff.StaffId("showrunner-id"), "showrunner", "builder", staff.StaffRoot(),
                                  current_session=staff.StaffId("showrunner-session")),
                    staff.StaffRow(staff.StaffId("unit-id"), "unit", "builder", staff.StaffRoot(),
                                   current_session=staff.StaffId("unit-session")))
         move = {"kind": "bump", "who": "builder", "who_id": "unit-id", "from_place": 2, "to_place": 1, "at": "12:22 PST"}
-        mark, tip = cast(list[str], self.page_expression("(()=>{" + self.role_setup(members)
-            + "renderWalk(data);return [$('walk').innerHTML, tooltipHtml('moved:row:fixture-run-0', data)];})()",
+        mark = str(self.page_expression("(()=>{" + self.role_setup(members)
+            + "renderWalk(data);return $('walk').innerHTML;})()",
             {"walk": [{"name": "Compile", "queued": True, "last_move": move}]}, walk=True))
-        mark_actor = ElementTree.fromstring(f"<root>{mark}</root>").find(".//span[@class='move-mark']/span/span")
-        tip_actor = ElementTree.fromstring(tip).findall("dd")[1].find("span")
-        for actor in (mark_actor, tip_actor):
-            assert actor is not None
-            self.assertEqual((actor.text, actor.get("data-color-text"), actor.get("style")),
-                             ("builder", "role.unit-director", "color:#ffaf02"))
+        root = ElementTree.fromstring(f"<root>{mark}</root>")
+        self.assertIsNone(root.find(".//span[@class='move-mark']"))
+        self.assertEqual([span for span in root.iter("span") if span.text == "builder"
+                          and span.get("data-color-text") == "role.unit-director"], [])
 
     def test_builds_page_has_no_navigation_or_framing_restriction(self) -> None:
         page = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
@@ -1509,16 +1499,16 @@ document.querySelector('#result').textContent = JSON.stringify({
                 assert table is not None
                 headers = [cell for cell in table.findall("./thead/tr/th") if cell.get("class") != "row-action"]
                 self.assertEqual([cell.text for cell in headers],
-                                 ["Stage", "Done", "Dur", "Verify", "Step", "Pid", "Machine", "vCPU", "Tokens", "Moved"])
+                                 ["Stage", "Done", "Dur", "Verify", "Step", "Pid", "Machine", "vCPU", "Tokens"])
                 self.assertEqual(table.findall(".//*[@class='stage']"), [])
                 for index, expected in enumerate(("building", "testing", "—", "testing", "—", "testing", "—", "building")):
                     row = table.find(f"./tbody/tr[@data-tip='row:fixture-run-{index}']")
                     assert row is not None
                     self.assertEqual(row[0].get("class"), "place")
                     self.assertEqual(row[0].text, expected)
-                    self.assertEqual([cell.get("class") for cell in row[-4:]],
-                                     ["vcpus", "tokens", "moved", "row-action"])
-                    self.assertEqual(row[-2].text, "—")
+                    self.assertEqual([cell.get("class") for cell in row[-3:]],
+                                     ["vcpus", "tokens", "row-action"])
+                    self.assertIsNone(row.find("td[@class='moved']"))
                 queue_headers = table.findall("./tbody/tr[@class='queue-head']")
                 spacers = root.findall("./div[@class='walk-chart']/div[@class='walk-chart-head queue-head']")
                 self.assertEqual(len(queue_headers), int(waiting))
@@ -1526,7 +1516,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                 if waiting:
                     columns = [cell for cell in queue_headers[0] if cell.tag == "th" and cell.get("class") != "row-action"]
                     self.assertEqual([cell.text for cell in columns],
-                                     ["#", "Done", "Waiting", "Verify", "Step", "Pid", "Machine", "vCPU", "Moved"])
+                                     ["#", "Done", "Waiting", "Verify", "Step", "Pid", "Machine", "vCPU"])
                     self.assertEqual(queue_headers[0][-1].get("class"), "row-action")
                     self.assertTrue(all(cell.get("scope") == "col" for cell in queue_headers[0]))
                     for index, expected in enumerate(("1", "cloud", "2")):
