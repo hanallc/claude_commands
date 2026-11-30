@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,7 +19,7 @@ from typing import cast
 
 from scripts.accounts import accounts
 from scripts.agents import worker_lifecycle
-from scripts.lib import conf, models_registry, nix_env
+from scripts.lib import agent_program, conf, models_registry, nix_env
 from scripts.lib.transcripts import open_transcript
 from scripts.message import send_result, session_send, sessions
 from scripts.production import staff, worker_admission
@@ -49,6 +48,7 @@ class PreparedClaudeLaunch:
     model: str
     environment: dict[str, str]
     loaded: nix_env.Loaded | nix_env.NoEnvrc
+    compact_window: tuple[str, ...]
 
 
 class ClaudeLaunchPreparation(Enum):
@@ -100,14 +100,18 @@ def _environment(turn: ClaudeTurn) -> Generator[dict[str, str]]:
 
 
 def _binary(environment: Mapping[str, str]) -> str:
-    binary = environment.get("CLAUDE_BIN", "")
-    if not binary:
-        preferred = Path.home() / ".local/bin/claude"
-        binary = str(preferred) if os.access(preferred, os.X_OK) else shutil.which("claude", path=environment.get("PATH")) or ""
-    if not binary:
+    override = environment.get("CLAUDE_BIN", "")
+    if not override:
+        path = os.pathsep.join((str(Path.home() / ".local/bin"), environment.get("PATH", os.defpath)))
+        environment = {**environment, "PATH": path}
+    try:
+        return agent_program.resolve_program("claude", environment=environment, override=override)
+    except PermissionError as error:
+        print(f"claude_worker: {error}", file=sys.stderr)
+        raise _LaunchFailed(127) from error
+    except FileNotFoundError as error:
         print("claude_worker: no claude binary found.", file=sys.stderr)
-        raise _LaunchFailed(127)
-    return binary
+        raise _LaunchFailed(127) from error
 
 
 def _validate(turn: ClaudeTurn, environment: Mapping[str, str]) -> str:
@@ -156,8 +160,12 @@ def _prepare_launch(turn: ClaudeTurn, environment: dict[str, str]) -> PreparedCl
     if isinstance(loaded, nix_env.Refused):
         print(loaded.reason, file=sys.stderr)
         raise _LaunchFailed(1)
-    model = models_registry.claude_model(turn.model, loaded.env) if turn.model else ""
-    return PreparedClaudeLaunch(model, environment, loaded)
+    configuration = models_registry.optional_launch_snapshot(loaded.env)
+    if isinstance(configuration, models_registry.UnreadableLaunchModelConfiguration):
+        return PreparedClaudeLaunch(turn.model, environment, loaded, ())
+    model = models_registry.claude_model(turn.model, configuration.environment(loaded.env)) if turn.model else ""
+    window = models_registry.compact_window_arguments("worker", configuration=configuration)
+    return PreparedClaudeLaunch(model, environment, loaded, tuple(window))
 
 
 def prepare_launch(turn: ClaudeTurn) -> PreparedClaudeLaunch | NotDelivered:
@@ -177,8 +185,9 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
     settings = {name: value for name, value in loaded.env.items()
                 if not name.startswith(("HERDR_", "CODEX_", "CLAUDE_CODE_MESSAGING_"))
                 and name not in {"CLAUDE_CODE_BRIDGE_SESSION_ID", "TMUX", "TMUX_PANE"}}
-    settings.update({name: "" for name in environment if name not in loaded.env})
-    settings.update({name: environment.get(name, "") for name in ("UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "MODELS_CONFIG_FILE")})
+    settings.update({name: "" for name in environment if name not in loaded.env and name != "CONF_DIR"})
+    settings.update({name: environment.get(name, "") for name in
+                     ("UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "MODELS_CONFIG_FILE")})
     settings.update({name: environment[name] for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR")
                      if name in environment})
     _ = settings.pop("CLAUDE_CODE_CHILD_SESSION", None)
@@ -188,6 +197,7 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
         arguments += ["--model", prepared.model]
     if turn.effort:
         arguments += ["--effort", turn.effort]
+    arguments += prepared.compact_window
     start_env = models_registry.agent_environment(loaded.env)
     for name in ("UNIT_RUN_DIR", "UNIT_TEAM_ROLE", "MODELS_CONFIG_FILE", "UNIT_RESOLVES_ROUND", "CLAUDE_CODE_CHILD_SESSION"):
         _ = start_env.pop(name, None)
