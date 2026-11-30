@@ -37,7 +37,6 @@ if __name__ == "__main__":
 from scripts.production.production_doc import (
     EnrolledPaths, Production, Refusal, read_production, resolve_production_paths,
 )
-from scripts.production.production_admission import require_admission
 
 from scripts.production import change_routing, delivery_state, showrunners, session_staff, showrunner_tree, staff, unit_lookup
 from scripts.production.proposals_folder import issues_folder
@@ -52,7 +51,6 @@ from scripts.lib.git_exclude import require_untracked_ignored
 from scripts.lib.user_zone import user_zone
 
 from scripts.review_links import new_item_dialog, question_path, reply_proofs, reply_tokens, review_events
-from scripts.usage import agents_log
 
 from scripts.lib import conf, names
 from scripts.lib.process_failure import failure_detail
@@ -883,6 +881,9 @@ def status_line(lines: list[str]) -> re.Match[str] | None:
 
 
 def register(production: Production) -> None:
+    from scripts.production.production_admission import require_admission
+    from scripts.usage import agents_log
+
     session_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     if not session_id:
         raise RegistrationFailure("register", "CLAUDE_CODE_SESSION_ID is required")

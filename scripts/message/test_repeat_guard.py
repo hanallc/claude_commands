@@ -60,8 +60,9 @@ from unittest.mock import patch
 from scripts.message import send, roster
 from scripts.message import send_result
 from scripts.production import staff
+# A worker owner takes direct delivery: a producer owner gets its notices in its next message group.
 staff.snapshot=lambda: staff.StaffSnapshot((staff.StaffRow(
-    staff.StaffId('owner'), 'producer', 'owner', staff.StaffRoot(), current_session=staff.StaffId('owner')),))
+    staff.StaffId('owner'), 'worker', 'owner', staff.StaffRoot(), current_session=staff.StaffId('owner')),))
 if role=='drain':
     real_run=send.run
     def attempt(command,stdin,timeout):

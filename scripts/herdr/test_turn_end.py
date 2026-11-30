@@ -2635,6 +2635,7 @@ class TurnEndTests(unittest.TestCase):
         self.assertEqual(shutdown_record.read(), [])
 
     def test_later_done_replaces_the_saved_reply_after_the_notice_was_sent(self) -> None:
+        self.write_result_retry_config()
         self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
         pane = self.case.agent.submitted[-1][0]
         row = self.case.agent.row(pane)
@@ -2644,9 +2645,10 @@ class TurnEndTests(unittest.TestCase):
         previous = self.case.reply.read_text()
         instance = str(worker_panes.worker_pass(row, self.case.run_dir)["instance_id"])
         path, record = self.case.detached_record(row, "after-notice")
-        record["delivery"] = f"sent: worker {row.name} at {pane}"
+        record.update(pane_dispatch_id=instance, exit_code=0,
+                      finished_at=datetime.fromtimestamp(record["started_at"], timezone.utc).isoformat())
         atomic_file.write_text_atomic(path, json.dumps(record))
-        self.case.agent.append(pane, "user", "Detached run: after-notice\nRun finished: private verification")
+        self.deliver_completion_result(row, pane, record)
         self.assertEqual(self.case.finish(kind=turn_end.EventKind.RUN_FINISHED), turn_end.TurnOutcome.WAITING_ON_REPLY)
         self.assertEqual(self.case.reply.read_text(), previous)
         self.assertIn(pane, self.case.fixture.world.locations)

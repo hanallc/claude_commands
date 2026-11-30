@@ -310,8 +310,8 @@ def copy_folder_repositories(seed: Path, root: Path, old_name: str) -> None:
 
     The origin URL keeps root as given; Git writes the worktree links with the resolved path.
     """
-    for copied, destination in zip(folder_repositories(seed, old_name), folder_repositories(root, old_name)):
-        _ = shutil.copytree(copied, destination, symlinks=True)
+    _ = subprocess.run(["cp", "-a", f"{seed}/.", str(root)], check=True,
+                       capture_output=True, timeout=TEST_HANG_GUARD_SECS)
     checkout, _, source = folder_repositories(root, old_name)
     for path, location in ((checkout / ".git/config", root),
                            (checkout / ".git/worktrees" / source.name / "gitdir", root.resolve()),
@@ -344,6 +344,7 @@ class FolderRenameFixture(StaffTestCase):
         cls.addClassCleanup(directory.cleanup)
         cls.git_seed = Path(directory.name).resolve()
         build_folder_repositories(cls.git_seed, cls.old_name)
+        _ = config_environment(cls.git_seed)
 
     @property
     def owner(self) -> staff.StaffRow:
@@ -364,6 +365,7 @@ class FolderRenameFixture(StaffTestCase):
         self.destination = self.source.with_name(f"cargo-liner-{self.new_name}")
         self.records = self.root / "launches"
         self.configuration = self.root / "production.conf"
+        copy_folder_repositories(self.git_seed, self.root, self.old_name)
         self.env = {
             **config_environment(self.root),
             "HOME": str(self.home), "HERDR_BIN": MISSING_HERDR_BIN,
@@ -375,11 +377,8 @@ class FolderRenameFixture(StaffTestCase):
         }
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, self.env)))
         _ = self.enterContext(fake_unit_host.private_process_registry())
-        self.home.mkdir(exist_ok=True)
         (self.root / "proc").mkdir()
-        self.source.parent.mkdir(parents=True)
         self.records.mkdir()
-        copy_folder_repositories(self.git_seed, self.root, self.old_name)
         document = self.checkout / "production.md"
         _ = document.write_text(
             "# Folder production\n"

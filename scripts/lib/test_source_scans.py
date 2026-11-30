@@ -11,6 +11,7 @@ import unicodedata
 import unittest
 
 from scripts.lib.py_floor_test_support import floor
+from scripts.lib.source_scan_test_support import module_nodes
 from scripts.lib.test_claude_launch_scan import UnguardedLaunch, file_launches, scans_launches
 from scripts.lib.test_one_hang_guard import file_violations, names_a_hang_guard
 from scripts.lib.test_process_failure import scans_stream_fallbacks, tree_stream_fallbacks
@@ -59,7 +60,7 @@ def may_name_a_lease(source: str) -> bool:
 def module_lease_uses(name: str, module: ast.Module) -> list[str]:
     """Name each Mac mirror lease or floor marker outside build_folders.mac_mirror_hold."""
     outside: list[str] = []
-    for node in ast.walk(module):
+    for node in module_nodes(module):
         if isinstance(node, ast.Attribute):
             used, line = node.attr, node.lineno
         elif isinstance(node, ast.Name):
@@ -76,7 +77,7 @@ def module_lease_uses(name: str, module: ast.Module) -> list[str]:
 def module_unheld_readers(name: str, module: ast.Module) -> list[str]:
     """Name each function that reads the mirror root without the mirror hold."""
     outside: list[str] = []
-    for function in ast.walk(module):
+    for function in module_nodes(module):
         if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef) or function.name == "local_path":
             continue
         calls = {node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
