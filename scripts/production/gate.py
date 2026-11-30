@@ -4331,11 +4331,15 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
 def _sweep_nightly_build_folders() -> None:
     """Sweep unused build folders after the nightly run."""
     from scripts.lint import sweep
-    from scripts.worktree import purge
     for machine in ("natedev", "Mac"):
         try:
             if machine == "natedev":
-                _ = purge.end_finished_worktrees(purge.Nightly())
+                try:
+                    from scripts.worktree import purge
+
+                    _ = purge.end_finished_worktrees(purge.Nightly())
+                except Exception as error:
+                    print("Nightly worktree report on natedev failed: " + " ".join(str(error).splitlines()), flush=True)
                 if sweep.main(["--unused-folders"]):
                     raise RuntimeError("the build folder sweep failed")
             else:
@@ -4347,8 +4351,8 @@ def _sweep_nightly_build_folders() -> None:
                                         "--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
                                         # The queue requires a repository. Nightly runs from the home directory.
                                         "--worktree", str(scripts.parent), "--caller-fd", str(caller), "--", "/bin/zsh", "-c",
-                                        'cd "$HOME/.claude" && scripts/lib/py -m scripts.worktree.purge && '
-                                        + 'scripts/lib/py scripts/lint/sweep.py --unused-folders'],
+                                        '(cd "$HOME/.claude" && scripts/lib/py -m scripts.worktree.purge) || true\n'
+                                        + '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/sweep.py" --unused-folders'],
                                        check=True, capture_output=True, text=True,
                                        pass_fds=(caller,), start_new_session=True)
                     for line in report.stdout.splitlines():

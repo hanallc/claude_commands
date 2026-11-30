@@ -1232,7 +1232,11 @@ def prepare_checkpoint(production: ProductionDocument, merge_head: str, *, publi
 
 
 def push_git(production: ProductionDocument, tested_tip: str | bool) -> str:
-    policy = purge.purge_policy()
+    return _push_git_for_policy(production, tested_tip, purge.purge_policy())
+
+
+def _push_git_for_policy(production: ProductionDocument, tested_tip: str | bool,
+                         policy: purge.PurgeMode | purge.PolicyUnavailable) -> str:
     if isinstance(policy, purge.PolicyUnavailable):
         raise checkpoint_gate.Stop("worktrees", "held", policy.reason, "repair the worktree removal policy")
     if policy is purge.PurgeMode.REMOVE:
@@ -2330,11 +2334,13 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                             tip = pushed.tip
                             with checkpoint_sources((request, *batch_rows)):
                                 if tested_tip != tip:
-                                    tip = push_git(request.production, tested_tip)
+                                    policy = purge.purge_policy()
+                                    tip = _push_git_for_policy(request.production, tested_tip, policy)
                                 else:
-                                    if _purge_pushed_worktrees(request.production, tip, "") is purge.PurgeMode.REPORT:
-                                        end_pushed_worktrees(request.production)
+                                    policy = _purge_pushed_worktrees(request.production, tip, "")
                             checkpoint_gate.report("push", "ok", f"{request.production.merge_branch} already pushed at {tip}")
+                            if policy is purge.PurgeMode.REPORT:
+                                end_pushed_worktrees(request.production)
                         else:
                             push_base = before_merge_tip if not already else ""
                             if isinstance(push_scope, ResumedBatchPush):

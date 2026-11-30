@@ -1566,8 +1566,9 @@ def retirement_remove(unit: RetiringUnit, *, settings: conf.ConfigRead) -> list[
         if observed.returncode not in (0, 2):
             return [retirement_failure(observed)]
         if observed.returncode == 0:
-            if not isinstance(checked_origin, CheckedOriginTip) or observed.stdout.split()[0] != checked_origin.sha:
-                return [f"{ref} on origin changed after the retirement check; retirement is pending"]
+            pending = f"{ref} on origin changed after the retirement check; retirement is pending"
+            if not isinstance(checked_origin, CheckedOriginTip) or observed.stdout.split() != [checked_origin.sha, ref]:
+                return [pending]
             limit = min(settings.number("retire_command_timeout_seconds"),
                         worker_lifecycle.effective_deadline() - time.monotonic())
             result = origin_deletion.delete(unit.production.checkout, "origin", ref,
@@ -1575,6 +1576,11 @@ def retirement_remove(unit: RetiringUnit, *, settings: conf.ConfigRead) -> list[
             if isinstance(result, origin_deletion.Kept):
                 print(f"Kept origin ref {ref}: {result.reason}")
                 if result.cause is origin_deletion.RetentionCause.GIT_FAILURE:
+                    current = retirement_git(unit, "ls-remote", "--exit-code", "--heads", "origin", ref, settings=settings)
+                    current_tip = current.stdout.split()
+                    if (current.returncode == 0 and len(current_tip) == 2
+                            and current_tip[1] == ref and current_tip[0] != checked_origin.sha):
+                        return [pending]
                     failed.append(result.reason)
     return failed
 
