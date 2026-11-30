@@ -1202,7 +1202,7 @@ class QuestionClosed:
 
 @dataclass(frozen=True)
 class MarkedRead:
-    pass
+    answers_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -2319,7 +2319,7 @@ def _log_content(content: LogContent) -> dict[str, object]:
     if isinstance(content, QuestionClosed):
         return {"action": "Question closed with item", "question": question_record.stored(content.question)}
     if isinstance(content, MarkedRead):
-        return {"action": "Marked read"}
+        return {"action": "Marked answers read" if content.answers_only else "Marked read"}
     if isinstance(content, Reopened):
         return {"action": "Reopened"}
     if isinstance(content, UnparkedForDelivery):
@@ -2433,6 +2433,8 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
                 content = QuestionClosed(question)
             case {"action": "Marked read"} if len(fields) == 1:
                 content = MarkedRead()
+            case {"action": "Marked answers read"} if len(fields) == 1:
+                content = MarkedRead(answers_only=True)
             case {"action": "Reopened"} if len(fields) == 1:
                 content = Reopened()
             case {"action": "Unparked", "delivered_change": str(key)} if len(fields) == 2:
@@ -4102,7 +4104,10 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
         entries: list[ItemChange] = []
         schedule_changed = _schedule_fields(item.schedule) != _schedule_fields(changed.schedule)
         reads_question = question_move is QuestionMove.READ and isinstance(item.native_question, NativeQuestionItem)
-        if changed != item or schedule_changed or reads_question:
+        # An answer read can keep the same unread time.
+        reads_answers = (question_move is QuestionMove.READ and not reads_question
+                         and changed is not item and isinstance(changed.unread_since, datetime))
+        if changed != item or schedule_changed or reads_question or reads_answers:
             tags_changed = changed.tags != item.tags
             tags_only = tags_changed and not schedule_changed and not reads_question and replace(changed, tags=item.tags) == item
             event = TagsChanged(changed.tags) if tags_only else what(changed) if callable(what) else what
@@ -4123,6 +4128,8 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
                                  and bool(unread_answer_ids(item)))
             unread_since = (item.unread_since if tags_only or keep_reply_update and not stays_unread
                             else moment if stays_unread else NoTimestamp.UNSET)
+            if reads_answers:
+                unread_since = changed.unread_since
             changed = replace(changed, updated=moment, unread_since=unread_since)
             if (isinstance(event, FieldChange) and event.action == "Updated"
                     and event.fields.get("state") == ItemState.DELIVERED
@@ -5276,7 +5283,7 @@ def unread_delivery(item: ListItem) -> bool:
         return False
     for change in reversed(item.log):
         event = change.what
-        if isinstance(event, (MarkedRead, Reopened)) or event in ("Marked read", "Reopened"):
+        if event == MarkedRead() or isinstance(event, Reopened) or event in ("Marked read", "Reopened"):
             break
         if isinstance(event, UnparkedForDelivery):
             return True
@@ -5395,23 +5402,30 @@ def _own_page_entry(entry: ItemChange) -> bool:
     """Find nate's own page entries. They do not change the unread update."""
     if entry.source == _IMAGE_ANSWER_SOURCE:
         return True
-    return entry.source == PAGE_SOURCE and (isinstance(entry.what, MarkedRead) or entry.what == "Marked read"
+    return entry.source == PAGE_SOURCE and (entry.what == MarkedRead() or entry.what == "Marked read"
                                             or _is_feedback(entry) or is_page_request_receipt(entry))
 
 
 def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Generator[ItemChange]:
     """Give unread changes in reverse order. Exclude page feedback and its Tell state change.
 
-    A read or a close ends the walk. A reopen is the last change that the walk gives.
+    A full read or a close ends the walk. A reopen is the last change that the walk gives.
     """
     if not isinstance(item.unread_since, datetime):
         return
+    answers_read = False
     for index in range(len(item.log) - 1, -1, -1):
         change = item.log[index]
         content = change.what
-        if (isinstance(content, MarkedRead) or content == "Marked read"
-                or isinstance(content, FieldChange) and content.action == "Closed"):
+        if isinstance(content, MarkedRead):
+            if not content.answers_only:
+                return
+            answers_read = True
+            continue
+        if content == "Marked read" or isinstance(content, FieldChange) and content.action == "Closed":
             return
+        if answers_read and isinstance(content, (QuestionAnswered, ReturnedAnswer)):
+            continue
         park_receipt = include_park_receipts and isinstance(content, PageRequest) and content.action == "park"
         if park_receipt or not (isinstance(content, TagsChanged) or _own_page_entry(change)
                                 or _is_tell_move(item.log, index)):
@@ -5490,12 +5504,20 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
             return _move_question(item, QuestionMove.READ, state, moment, source, closing_words="Read by nate")
         if update is not ReadCurrentUpdate.CURRENT and unread_update(item) != update:
             return item
-        unread_answers = unread_answer_ids(item)
+        if unread_answer_ids(item):
+            remaining = next((change.time for change in _unread_changes(item)
+                              if not isinstance(change.what, (QuestionAnswered, ReturnedAnswer))), NoTimestamp.UNSET)
+            return replace(item, unread_since=remaining)
         read = _clear_unread(item)
-        if unread_answers or not isinstance(page_request, PageRequest) or not _waits_for_nate(item, moment):
+        if not isinstance(page_request, PageRequest) or not _waits_for_nate(item, moment):
             return read
         return _start_working(read, moment, source)
-    return _change(keeper, identity, edit, MarkedRead(), source, unread=False, page_action=page_request,
+
+    def event(item: ListItem) -> MarkedRead:
+        return MarkedRead(answers_only=item.question_kind is NoQuestionItem.ORDINARY
+                          and isinstance(item.unread_since, datetime))
+
+    return _change(keeper, identity, edit, event, source, unread=False, page_action=page_request,
                    question_move=QuestionMove.READ,
                    action_words=page_request.words if isinstance(page_request, PageRequest) else "")
 
