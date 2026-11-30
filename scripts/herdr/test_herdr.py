@@ -43,6 +43,7 @@ from scripts.herdr.fake_herdr import CommandResponse
 from scripts.lib.agent_scope import agents_slice
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import installed_tools, operation_deadline, session_folder
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff, fake_unit_host
@@ -3600,6 +3601,20 @@ class LaunchDestinationTests(StaffTestCase):
         self.assertIsInstance(result.outcome, herdr.PromptSubmissionNotRequired)
         start.assert_called_once()
         publish.assert_not_called()
+
+    def test_codex_environment_drops_only_a_claude_session_folder(self) -> None:
+        folder = str(self.root / "running-claude")
+        marker = session_folder.FOLDER_ENV
+        removed = frozenset({"TMPDIR", marker})
+        none: frozenset[str] = frozenset()
+        for environment, inherited, expected, removals in (
+                ({"TMPDIR": folder, marker: "running-claude", "KEEP": "1"}, {}, {"KEEP": "1"}, removed),
+                ({"TMPDIR": folder}, {"TMPDIR": folder, marker: "running-claude"}, {}, removed),
+                ({"TMPDIR": "/chosen"}, {"TMPDIR": folder, marker: "running-claude"}, {"TMPDIR": "/chosen"}, none)):
+            with self.subTest(environment=environment), patch.dict(os.environ, inherited):
+                prepared = herdr.codex_environment(herdr.PreparedAgentEnvironment(self.root, environment))
+                self.assertEqual(prepared.env, expected)
+                self.assertEqual(prepared.unset_environment & removed, removals)
 
     def test_every_launch_keeps_the_shell_after_the_agent_returns(self) -> None:
         for kind in ("claude", "codex"):
@@ -9283,6 +9298,7 @@ class SavedLayoutTests(unittest.TestCase):
         configuration = self.root / "configuration"
         configuration.mkdir()
         _ = (configuration / "staff.conf").write_text("producer_workspace=producers\n")
+        write_session_retries_fixture(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         for kind, name, workspace in cases:
             with self.subTest(kind=kind, name=name):

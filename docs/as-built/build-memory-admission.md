@@ -2212,12 +2212,16 @@ The selector moves legacy `.session.json` records into `.holds` under the root l
 An existing record in `.holds` keeps precedence.
 The selector syncs the replacement record and its parent folders before it removes the legacy record.
 An unreadable legacy record keeps its folder reserved and the cutover pending.
+Before the cutover ends, the selector reserves the indexed name of each running session whose folder is gone.
 Foreground launchers pass the lock descriptor to Claude across exec.
 The kernel releases the lock when the last process with that descriptor exits.
 A detached child that keeps the descriptor makes the folder look held after Claude exits.
 A busy lock makes the launcher select another folder.
+A launch also selects another folder when the recorded session runs or its state is unknown.
+A background worker runs without the lock, so the session registry decides.
 The launcher uses a member name or a working folder name as the base name.
 A folder without a lock file keeps its recorded session.
+That name is free again when the folder is gone and the session has ended.
 A folder with a staff owner is available only to a launch for that member.
 
 Launchers give new conversations a UUID with `--session-id`.
@@ -2232,9 +2236,12 @@ Herdr passes the resolved override to the helper when the caller sets `CLAUDE_BI
 If the override fails, Herdr reports the error and closes the new empty pane.
 Numbered Codex starts resolve `CODEX_BIN` with the caller's `PATH` before they load the launch shell.
 Staff admission allows one live launch for each member.
-This protects background workers because `--bg` starts them without the folder descriptor.
+A direct resume skips staff admission; the registry check keeps a running worker's folder.
 A new worker uses its launch ID to reserve the folder until staff publishes the worker's ID.
-Herdr removes the Claude folder marker and its `TMPDIR` before it starts Codex.
+`herdr.codex_environment` removes the Claude folder marker and its `TMPDIR` before a Codex start.
+Herdr launches and first producer starts both use it.
+The session mover holds the root lock from its folder choice to its reservation write, not during the copy.
+The mover treats an index link to a removed folder as stale and chooses the name again.
 
 `session.lock_wait_seconds` in `build_folders.conf` sets the root lock wait.
 The default is two seconds.
