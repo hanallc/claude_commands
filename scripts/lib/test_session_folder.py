@@ -292,6 +292,35 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
         reserved.rmdir()
         self.assertEqual(session_folder.read_record(reserved), owner)
 
+    def test_failed_legacy_unlink_preserves_the_record_and_allows_other_launches(self) -> None:
+        read_only = self.root / "verify"
+        writable = self.root / "other"
+        owner = session_folder.staff_folder_record("m1", "prior")
+        for folder in (read_only, writable):
+            folder.mkdir(parents=True)
+            _ = (folder / session_folder.LEGACY_RECORD).write_text(json.dumps(owner), encoding="utf-8")
+        legacy = read_only / session_folder.LEGACY_RECORD
+        unlink = Path.unlink
+
+        def refuse_legacy_unlink(path: Path, missing_ok: bool = False) -> None:
+            if path == legacy:
+                raise PermissionError("the legacy folder is read-only")
+            unlink(path, missing_ok=missing_ok)
+
+        launch = session_folder.claude_launch(["--session-id", "next"])
+        checkout = self.root / "checkout"
+        with (patch.object(Path, "unlink", refuse_legacy_unlink),
+              session_folder.prepare_launch(launch, {}, checkout) as launched):
+            self.assertEqual(launched["TMPDIR"], str(checkout))
+        self.assertEqual(session_folder.read_record_at(session_folder.record_path(read_only)), owner)
+        self.assertEqual(json.loads(legacy.read_text(encoding="utf-8")), owner)
+        writable.rmdir()
+        self.assertEqual(session_folder.read_record(writable), owner)
+
+        self.assertEqual(session_folder.session_folder("later", "/later"), self.root / "later")
+        read_only.rmdir()
+        self.assertEqual(session_folder.read_record(read_only), owner)
+
     def test_a_session_without_staff_takes_its_working_folder_name(self) -> None:
         self.root.mkdir()
         self.assertEqual(session_folder.session_folder("abcdef123", "/home/x/worktrees/hana-fix"),

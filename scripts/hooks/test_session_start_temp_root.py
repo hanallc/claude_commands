@@ -36,7 +36,7 @@ class SessionStartTempRootTests(unittest.TestCase):
         prepared_root = root / "session"
         prepared_root.mkdir()
         config = root / "config"
-        _ = write_config_fixture(config / "build_folders.conf", "session.lock_wait_seconds=0\n")
+        _ = write_config_fixture(config / "build_folders.conf", "session.lock_wait_seconds=0.001\n")
         exports = root / "exports"
         environment = {**os.environ, "SESSION_TEMP_ROOT": str(prepared_root),
                        "CLAUDE_ENV_FILE": str(exports), "CONF_DIR": str(config)}

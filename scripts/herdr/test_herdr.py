@@ -2273,7 +2273,8 @@ class PromptSubmissionTests(unittest.TestCase):
     def test_agent_not_ready_screen_read_uses_remaining_deadline(self) -> None:
         from scripts.lib import operation_deadline
 
-        def start(*_args: object) -> None:
+        def start(*_args: object, program: str) -> None:
+            del program
             self.elapsed = 0.99
             raise herdr_types.HerdrFailure("dialog", "agent_not_ready")
 

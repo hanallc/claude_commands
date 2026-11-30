@@ -251,7 +251,7 @@ def folder_for(root: Path, session_id: str) -> Path | None:
 
 
 def _indexed_folder(root: Path, session_id: str) -> Path | None:
-    """Use an index link only when the folder names this session. Hold the root lock."""
+    """Use an index link only when the folder names this session."""
     folder = folder_for(root, session_id)
     record = read_record(folder) if folder is not None else None
     return folder if record is not None and record["session_id"] == session_id else None
@@ -314,7 +314,10 @@ def _move_legacy_records(root: Path) -> None:
             if current is FolderRecordRead.ABSENT:
                 write_record(folder, record)
             _sync_moved_record(folder)
-            legacy.unlink(missing_ok=True)
+            try:
+                legacy.unlink(missing_ok=True)
+            except OSError:
+                complete = False
     if not complete:
         return
     holds = _open_holds(root, create=True)
@@ -415,10 +418,14 @@ def _save_folder(root: Path, folder: Path, record: FolderRecord) -> None:
 
 def _unheld_folder(root: Path, member: Member | None, session_id: str, cwd: str = "") -> Path:
     """Find or create a folder for a caller without a Claude launch."""
-    with selection_lock(root):
+    indexed = _indexed_folder(root, session_id)
+    if indexed is not None:
+        return indexed
+    with root_lock(root):
         indexed = _indexed_folder(root, session_id)
         if indexed is not None:
             return indexed
+        _move_legacy_records(root)
         claimant = (staff_folder_record(member.id, session_id) if member is not None
                     else FolderRecord(owner=session_id, session_id=session_id))
         folder = select_folder(root, folder_name(member, session_id, cwd), claimant)
