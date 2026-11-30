@@ -347,3 +347,29 @@ The stub `codex app-server` and the interrupted installer child start with less 
 
 **Gotchas:**
 - The gate sets `PYTHONDONTWRITEBYTECODE=1` and compiles each non-test module once. `runpy.run_path` compiles the source again in each child; `runpy.run_module` reads the compiled file.
+
+### Phase 11 — Round 10: the Chrome tests of the review server share one fixture Chrome  · status: todo
+
+#### Work Order
+
+**Goal:** `review_links/test_serve.py` (151 AWS CPU s, 483 tests) uses less AWS CPU, with each test and each assertion kept (round flow step 9 after round 9). Ten tests start their own headless Chrome with `Chrome(self.root.parent)` and close it at the test end. A Chrome start costs about 1 CPU s (`PageChrome` docstring). `Chrome` already keeps one fixture tab and has `close_test_pages`, which closes extra tabs and clears cookies, cache, storage, device metrics and emulated media after a test.
+
+**Spec:**
+1. In `scripts/review_links/browser_test_support.py`, add `shared_chrome(case: unittest.TestCase) -> Chrome`. It returns the module's fixture Chrome. It starts the Chrome on first use, and again after the Chrome closed or its group leader exited. It registers `close_test_pages` as a cleanup of `case`. A module cleanup closes the Chrome and removes its folder.
+2. `Chrome` starts with `shared_browser_environment()`, as `PageChrome` does, because a shared browser outlives the test that starts it.
+3. In `scripts/review_links/test_serve.py`, the ten Chrome tests call `shared_chrome(self)` in place of `Chrome(self.root.parent)` and `self.addCleanup(browser.close)`. Remove the `Chrome` import when nothing else uses it.
+4. Run three of the ten tests as named single tests.
+
+**Files:**
+- `scripts/review_links/browser_test_support.py` — `Chrome`, the new `shared_chrome`. Only `test_serve.py` uses `Chrome`.
+- `scripts/review_links/test_serve.py` — the ten Chrome tests.
+
+**Workers:** none. The Codex workers have no capacity, so the director does the work as director activities.
+
+**State:** none.
+
+**Constraints from prior phases:**
+- The version notice tests start one `Firefox` each, but three tests patch `Firefox` and check its close and exit watch. Those tests stay; this round does not share Firefox.
+- The pair runs `test_serve.py` and 26 controls (the Phase 10 controls without `aws_target/test_control.py` and `review_links/test_setting_controls.py`, which import the changed support file).
+
+**Acceptance gate:** the named single tests pass, and `basedpyright` on the changed files prints `0 errors, 0 warnings, 0 notes`. An AWS pair with a control ratio near 1.0 shows a gain of 3 CPU s or more. The Round flow `--affected` run on the tip is green.
