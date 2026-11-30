@@ -48,6 +48,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.git_test_support import fixture_git_environment as shared_fixture_git_environment
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.unit_runs_test_support import bind_private_run_roots
 from scripts.lint.memory_test_support import write_config_fixture
@@ -520,6 +521,7 @@ review_links_directory=RENAME_FIXTURE/review-links
 def shutdown_fixture_configuration(root: Path) -> dict[str, str]:
     """Supply fixed settings to the shared repository fixtures."""
     root.mkdir(parents=True, exist_ok=True)
+    write_session_retries_fixture(root)
     for stem, content in SHUTDOWN_FIXTURE_SETTINGS.items():
         destination = root / f"{stem}.conf"
         if not destination.exists():

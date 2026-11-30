@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping
 from decimal import Decimal, DecimalException
 from functools import lru_cache
 import math
+from pathlib import Path
 import re
 from typing import Protocol
 
@@ -24,6 +25,22 @@ class FixtureSetting(Protocol):
 
 type SettingsReader = Callable[[str], Mapping[str, FixtureSetting]]
 type NumberReader = Callable[[str], Decimal]
+
+
+_SESSION_RETRIES_FIXTURE = """# whole: 1..
+registry_reads=4
+
+# range: 0..
+registry_delay_seconds=0.1
+"""
+
+
+def write_session_retries_fixture(directory: Path) -> None:
+    """Supply the session registry retry policy to a private config folder."""
+    path = directory / "session_retries.conf"
+    if not path.exists():
+        directory.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(_SESSION_RETRIES_FIXTURE, encoding="utf-8")
 
 
 # Give fixtures short deadlines and the word values their tests expect.
@@ -49,6 +66,7 @@ TEST_CONFIG_DEFAULTS = {
         "login_probe_directory=/tmp\n"
         "nixos_repository_root=/etc/nixos\n"
         "home_nixos_repository_root=~/nixos\n"
+        "trust.folders=~/worktrees\n"
         "login_sitting_machine=natedev\n"
         "login_sitting_first=2026-11-17T10:00:00-05:00\n"
     ),
@@ -719,6 +737,7 @@ TEST_CONFIG_DEFAULTS = {
     "settings.conf": (
         "local_key_notice_to=natedev\n"
     ),
+    "session_retries.conf": _SESSION_RETRIES_FIXTURE,
     "showrunners.conf": (
         "faults_to=96b016bf-87cf-4a19-af7a-77425852c2e2\n"
         "token_expiry.lead_days=30 7\n"
