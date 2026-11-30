@@ -16,7 +16,6 @@ from collections.abc import Callable
 from typing import TypedDict, cast, override
 from unittest import mock
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.lib.python_startup.sitecustomize import DATACLASS_CODE_ROOT_ENV, startup_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -36,18 +35,12 @@ class HookResponse(TypedDict):
 
 
 class ScratchGuardTests(unittest.TestCase):
-    python_cache: Path = Path()
     home: Path = Path()
     temp: Path = Path()
     session_root: Path = Path()
     new_root: Path = Path()
     name: str = ""
     build: Path = Path()
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        cls.python_cache = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="scratch-guard-cache-")))
 
     @override
     def setUp(self) -> None:
@@ -72,24 +65,13 @@ class ScratchGuardTests(unittest.TestCase):
         # A name no real folder in /tmp holds, so the real /tmp root judges it as new.
         self.name = f"scratch-guard-{secrets.token_hex(6)}"
 
-    def hook_environment(self, temp: Path) -> dict[str, str]:
-        environment = startup_environment()
-        # Allow hook processes to write bytecode only to the private cache.
-        _ = environment.pop("PYTHONDONTWRITEBYTECODE", None)
-        environment.update({
-            "HOME": str(self.home),
-            "TMPDIR": str(temp),
-            "PYTHONPYCACHEPREFIX": str(self.python_cache / "bytecode"),
-            DATACLASS_CODE_ROOT_ENV: str(self.python_cache / "dataclass-code"),
-        })
-        return environment
-
     def run_hook(self, command: str | list[str], cwd: Path | None = None, tool: str = "Bash",
                  temp: Path | None = None) -> str:
         payload = json.dumps({"session_id": "scratch-session", "tool_name": tool, "tool_input": {"command": command},
                               "cwd": str(cwd or self.home)})
+        environment = {**os.environ, "HOME": str(self.home), "TMPDIR": str(temp or self.temp)}
         result = subprocess.run([str(HOOK)], input=payload, capture_output=True, text=True, check=False,
-                                timeout=TEST_HANG_GUARD_SECS, env=self.hook_environment(temp or self.temp))
+                                timeout=TEST_HANG_GUARD_SECS, env=environment)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
@@ -107,8 +89,9 @@ class ScratchGuardTests(unittest.TestCase):
     def write_hook(self, tool: str, key: str, path: Path) -> str:
         payload = json.dumps({"session_id": "scratch-session", "tool_name": tool,
                               "tool_input": {key: str(path)}, "cwd": str(self.home)})
+        environment = {**os.environ, "HOME": str(self.home), "TMPDIR": str(self.temp)}
         return subprocess.run([str(HOOK)], input=payload, capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS,
-                              env=self.hook_environment(self.temp)).stdout
+                              env=environment).stdout
 
     def test_a_write_into_a_new_folder_of_a_root_is_refused_and_rust_scratch_is_a_root(self) -> None:
         rust = self.home / "rust"

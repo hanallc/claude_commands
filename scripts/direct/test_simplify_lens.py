@@ -19,7 +19,7 @@ from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.git_test_support import commit_repository
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib import build_folders
-from scripts.lib.checkout_test_support import copy_runtime, write_stdlib_tool
+from scripts.lib.checkout_test_support import copy_runtime
 from scripts.lib.nix_env_test_support import NixFixture, ROOT
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
@@ -124,7 +124,7 @@ if sys.argv[0].endswith(("assign.py", "simplify_daily.py")):
     sys.setprofile(enter)
 ''')
         self.env["PYTHONPATH"] = os.pathsep.join((str(ROOT / "scripts/lib/python_startup"), str(startup)))
-        write_stdlib_tool(self.bin / "claude", '''import json, os, subprocess, sys, uuid
+        self.script(self.bin / "claude", '''import json, os, subprocess, sys, uuid
 from pathlib import Path
 session = sys.argv[sys.argv.index("--session-id") + 1] if "--session-id" in sys.argv else str(uuid.uuid4())
 lock = os.stat(os.getcwd() + ".lock")

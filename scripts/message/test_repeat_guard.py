@@ -21,7 +21,6 @@ from unittest.mock import patch
 
 from scripts.message.process_test_support import OwnedTestProcesses
 from scripts.lib import conf_reads
-from scripts.lib.checkout_test_support import write_python_tool
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -55,7 +54,7 @@ role,mode,root,sink=sys.argv[1:]
 if role=='supervise':
     # The supervisor runs only the guard's job; it skips the send and staff imports.
     limits=g.configuration()
-    g.notice_job([sys.executable,'-S',__file__,'drain',mode,root,sink],limits.drain_timeout_seconds)
+    g.notice_job([sys.executable,__file__,'drain',mode,root,sink],limits.drain_timeout_seconds)
     raise SystemExit
 from unittest.mock import patch
 from scripts.message import send, roster
@@ -66,7 +65,7 @@ staff.snapshot=lambda: staff.StaffSnapshot((staff.StaffRow(
 if role=='drain':
     real_run=send.run
     def attempt(command,stdin,timeout):
-        return real_run([sys.executable,'-S',__file__,'attempt',mode,root,sink],stdin,timeout)
+        return real_run([sys.executable,__file__,'attempt',mode,root,sink],stdin,timeout)
     with patch.object(send,'run',attempt):
         g.drain(Path(root),send.attempt_repeat_notice,3)
 else:
@@ -912,16 +911,12 @@ assert not g.check(Path(sys.argv[1]), g.Attempt('watchdog','session:a','same','f
         self.assertEqual([n.kind for n in self.state.notices], ["owner", "owner"])
 
 
-    def notice_fixture_command(self, role: Literal["supervise", "attempt"], mode: str) -> list[str]:
+    def run_notice_fixture(self, mode: str) -> None:
         path = self.home / "notice_fixture.py"
         if not path.exists():
-            write_python_tool(path, NOTICE_FIXTURE)
-            _ = write_config_fixture(self.home / ".claude/config/user_zone.conf")
-        return [sys.executable, "-S", str(path), role, mode, str(self.root), str(self.home / "accepted")]
-
-    def run_notice_fixture(self, mode: str) -> None:
-        child = subprocess.Popen(self.notice_fixture_command("supervise", mode),
-            env=self.owned.environment(),
+            _ = path.write_text(NOTICE_FIXTURE)
+        child = subprocess.Popen([sys.executable, str(path), "supervise", mode, str(self.root), str(self.home / "accepted")],
+            env=self.owned.environment({**os.environ, "CONF_DIR": str(self.limits_file(self.limits).parent)}),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         self.owned.track(child, group=True)
         try:
@@ -1044,16 +1039,17 @@ assert not g.check(Path(sys.argv[1]), g.Attempt('watchdog','session:a','same','f
         self.assertEqual(next(notice.status for notice in b_after.notices if notice.text == "second flood"), "delivered")
 
     def run_blocked_notice_fixture(self, mode: str) -> list[NoticeAttemptTrace]:
-        fixture_command = self.notice_fixture_command("attempt", mode)
+        path = self.home / "notice_fixture.py"
+        _ = path.write_text(NOTICE_FIXTURE)
         limits = replace(self.limits, notice_timeout_seconds=1, drain_timeout_seconds=1)
         clock = NoticeDrainClock()
         attempts: list[NoticeAttemptTrace] = []
         real_run = send.run
 
         def run(command: list[str], request: str, timeout: float) -> tuple[int | None, str, str]:
-            arguments = [command[0], *fixture_command[1:]]
-            return run_ready_notice_attempt(real_run, arguments, request, timeout,
-                                            mode if attempts[-1].sender == "watchdog" else "")
+            return run_ready_notice_attempt(real_run,
+                [command[0], str(path), "attempt", mode, str(self.root), str(self.home / "accepted")],
+                request, timeout, mode if attempts[-1].sender == "watchdog" else "")
 
         def deliver(state: guard.SenderState, notice: guard.Notice, limits: guard.Limits) -> guard.NoticeOutcome:
             attempt = NoticeAttemptTrace(state.sender, notice.id, mode if state.sender == "watchdog" else "")

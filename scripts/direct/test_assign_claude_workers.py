@@ -2,34 +2,21 @@
 
 from __future__ import annotations
 
+import unittest
 import json
 import os
 import re
-import unittest
 from dataclasses import replace
-from pathlib import Path
-from typing import cast, override
+from typing import cast
 from unittest.mock import patch
 from scripts.direct.assign_claude_native_test_support import ClaudeLauncherFixture
 from scripts.direct.assign_claude_test_support import InProcessAssignClaudeLauncherFixture
-from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.production.cli_fixture import process_boundary
 from scripts.production import staff, worker_admission
 from scripts.production.staff_test_support import CHECKOUT, fixture_worker, isolated_staff_file, transcript_fixture, stopped_worker_module
 
 
 class AssignClaudeLauncherWorkerTests(InProcessAssignClaudeLauncherFixture, ClaudeLauncherFixture):
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        with fsync_skipped():
-            super().setUpClass()
-
-    @override
-    def start_phase(self, name: str) -> Path:
-        with fsync_skipped():
-            return super().start_phase(name)
-
     @process_boundary
     def test_codex_slot_uses_claude_start_and_receives_the_extract_after_publication(self) -> None:
         run = self.start_phase("codex-to-claude")

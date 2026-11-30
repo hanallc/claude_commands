@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import ClassVar, cast, override
+from typing import cast, override
 from unittest.mock import patch
 
 from scripts.copies import copies
@@ -34,19 +34,34 @@ REMOVE_RUN_SCRATCH = Path(__file__).with_name("remove_run_scratch.py")
 class EndSessionTests(unittest.TestCase):
     """Run cleanup keeps other directors' files."""
 
-    script: ClassVar[Path]
     root: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     session_dir: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+    script: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     calls: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     runs: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     session_id: str  # pyright: ignore[reportUninitializedInstanceVariable]
 
-    @classmethod
     @override
-    def setUpClass(cls) -> None:
-        super().setUpClass()
-        launcher = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
-        scripts = launcher / "scripts"
+    def setUp(self) -> None:
+        _ = self.enterContext(fake_cargo_output_roots(children=True))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        environment = fixture_git_environment(self.root)
+        _ = environment.pop("BASH_ENV", None)
+        _ = cast(object, self.enterContext(patch.dict(os.environ, environment, clear=True)))
+        self.session_dir = self.root / "run"
+        self.session_dir.mkdir()
+        session_id = fixture_runtime_id(f"end-session:{self.root.name}")
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        owner = fixture_member("showrunner", name="end-owner")
+        member = fixture_member("unit", name="end-unit", parent=owner.id, runtime_id=session_id)
+        with (self.session_dir / "progress_history_state.json").open("w") as handle:
+            json.dump({"owner_staff_id": member.id}, handle)
+        _ = staff.set_run(member.id, staff.OpenRun(self.session_dir))
+        self.calls = self.root / "calls"
+        self.runs = self.root / "runs"
+        self.runs.mkdir()
+
+        scripts = self.root / "scripts"
         direct_dir = scripts / "direct"
         direct_dir.mkdir(parents=True)
         (scripts / "lib").mkdir()
@@ -55,8 +70,8 @@ class EndSessionTests(unittest.TestCase):
         (scripts / "astra").mkdir()
         (scripts / "astra/design_roles.py").symlink_to(END_SESSION.parent.parent / "astra/design_roles.py")
         _ = shutil.copy2(UNIT_RUNS, scripts / "lib" / "unit_runs.py")
-        cls.script = direct_dir / "end_session.sh"
-        _ = shutil.copy2(END_SESSION, cls.script)
+        self.script = direct_dir / "end_session.sh"
+        _ = shutil.copy2(END_SESSION, self.script)
         # Import the real package, so the script's current imports resolve.
         (direct_dir / "remove_run_scratch.py").symlink_to(REMOVE_RUN_SCRATCH)
         _ = (direct_dir / "remove_workers.py").write_text("", encoding="utf-8")
@@ -74,27 +89,8 @@ class EndSessionTests(unittest.TestCase):
             encoding="utf-8",
         )
         python_shim.chmod(0o755)
-        copy_runtime(launcher)
-
-    @override
-    def setUp(self) -> None:
-        _ = self.enterContext(fake_cargo_output_roots(children=True))
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        environment = fixture_git_environment(self.root)
-        _ = environment.pop("BASH_ENV", None)
-        _ = cast(object, self.enterContext(patch.dict(os.environ, environment, clear=True)))
-        self.session_dir = self.root / "run"
-        self.session_dir.mkdir()
-        self.session_id = fixture_runtime_id(f"end-session:{self.root.name}")
-        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
-        owner = fixture_member("showrunner", name="end-owner")
-        member = fixture_member("unit", name="end-unit", parent=owner.id, runtime_id=self.session_id)
-        with (self.session_dir / "progress_history_state.json").open("w") as handle:
-            json.dump({"owner_staff_id": member.id}, handle)
-        _ = staff.set_run(member.id, staff.OpenRun(self.session_dir))
-        self.calls = self.root / "calls"
-        self.runs = self.root / "runs"
-        self.runs.mkdir()
+        copy_runtime(self.root)
+        self.session_id = session_id
 
     def run_pointer(self) -> Path | None:
         return unit_runs.open_run(self.session_id)

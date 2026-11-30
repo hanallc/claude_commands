@@ -2,22 +2,14 @@
 
 from __future__ import annotations
 
-import subprocess
-from typing import override
-import unittest
-
-from scripts.direct import review_launcher_test_support as support
-from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+
+import unittest
+from scripts.direct import review_launcher_test_support as support
+import subprocess
 
 
 class ReviewLauncherPassTests(support.ReviewLauncherFixture):
-
-    @override
-    def recorder(self, *arguments: str) -> None:
-        # The recorder writes setup records to a temporary directory.
-        with fsync_skipped():
-            super().recorder(*arguments)
 
     def test_plain_review_does_not_require_the_tree_guard(self) -> None:
         result, phase_dir = self.side_by_side_review("parallel-writer", "other.txt")

@@ -21,7 +21,10 @@ from unittest import mock
 from scripts.aws_target import cloud_gate
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_client, admission_wire as wire, execution_identity, first_step, placement, queue_place
+from scripts.build_queue import admission_service as service
 from scripts.build_queue.admission_client import OuterReservation
+from scripts.build_queue.admission_test_support import AdmissionFixture
+from scripts.build_queue.queue_fixture import write_memory_config
 from scripts.build_targets import mac_linux
 from scripts.build_targets import target_config
 from scripts.build_targets.gate_targets import TARGET_NOT_CONFIGURED, caller_gate_targets
@@ -115,35 +118,28 @@ def run_held_direct_gate(ready: Path, arguments: list[str]) -> int:
 
 class GateDefaultPlacementTests(unittest.TestCase):
     def test_sigterm_releases_each_direct_placement_after_owner_exit(self) -> None:
-        from scripts.build_queue import admission_service as service
-        from scripts.build_queue.admission_test_support import AdmissionFixture
-
-        fixture = self.enterContext(AdmissionFixture())
-
-        def available(key: placement.HostEvidenceKey) -> placement.FreshHostEvidence:
-            return placement.FreshHostEvidence(key, fixture.clock.now(),
-                key.configuration_generation, placement.AllowedHost())
-
-        fixture.server.host_probe = available
-        git_environment = fixture_git_environment(fixture.root)
+        repository = Path(__file__).resolve().parents[2]
         # Allow eight minimum pass gaps. The idle pass interval is five seconds.
         release_limit = 2.0
         cases = [(arguments, 'natedev') for arguments in DIRECT_GATE_ARGUMENTS]
         cases.append((('--tests-only',), 'mac-linux'))
-        for number, (arguments, target) in enumerate(cases):
-            with self.subTest(arguments=arguments, target=target):
-                # Move past the delay from the previous case before measuring this case.
-                fixture.allow_next_start()
-                case = fixture.root / f'case-{number}'
-                ready = case / 'gate-ready'
-                source = case / 'checkout'
-                source.mkdir(parents=True)
-                environment = {**git_environment, 'BUILDLOG_GATE_TARGETS': target}
+        for arguments, target in cases:
+            with self.subTest(arguments=arguments, target=target), AdmissionFixture() as fixture:
+                def available(key: placement.HostEvidenceKey) -> placement.FreshHostEvidence:
+                    return placement.FreshHostEvidence(key, fixture.clock.now(),
+                        key.configuration_generation, placement.AllowedHost())
+
+                fixture.server.host_probe = available
+                ready = fixture.root / 'gate-ready'
+                source = fixture.root / 'checkout'
+                source.mkdir()
+                environment = fixture_git_environment(fixture.root)
+                environment['BUILDLOG_GATE_TARGETS'] = target
                 for name in ('BUILDLOG_PLACEMENT_FILE', 'BUILDLOG_PLACEMENT_EPISODE', 'BUILDLOG_PREPARED_COPY'):
                     _ = environment.pop(name, None)
                 _ = subprocess.run(['git', 'init', '-q'], cwd=source, env=environment, check=True,
                                    capture_output=True, timeout=TEST_HANG_GUARD_SECS)
-                _ = subprocess.run(['git', 'remote', 'add', 'origin', str(case / 'claude_commands.git')],
+                _ = subprocess.run(['git', 'remote', 'add', 'origin', str(fixture.root / 'claude_commands.git')],
                                    cwd=source, env=environment, check=True, capture_output=True,
                                    timeout=TEST_HANG_GUARD_SECS)
                 _ = commit_repository(source, 'Fixture checkout', allow_empty=True, env=environment)
@@ -157,15 +153,15 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 command = [sys.executable, '-B', '-c', program, str(ready), *arguments, '--repo', str(source)]
                 with (mock.patch.object(fixture.server, '_prune_places',
                                         wraps=getattr(fixture.server, '_prune_places')) as prune,
-                      fixture.serving(), subprocess.Popen(command, cwd=REPOSITORY, env=environment,
+                      fixture.serving(), subprocess.Popen(command, cwd=repository, env=environment,
                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child):
                     try:
-                        wait_until(lambda: ready.exists() or child.poll() is not None, case,
+                        wait_until(lambda: ready.exists() or child.poll() is not None, fixture.root,
                                    processes=(child,))
                         if not ready.exists():
                             output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
                             self.fail(output + errors)
-                        assignment = wire.read_assignment(case / 'assignment.json').assignment
+                        assignment = wire.read_assignment(fixture.root / 'assignment.json').assignment
                         episode = assignment.episode
                         attempt = execution_identity.attempt_key(episode, assignment.attempt)
                         owner = wire.Owner(child.pid, assignment.owner.start_time)
@@ -456,8 +452,6 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 self.assertEqual(calls, ['run'] if prepared else ['admit', 'run', 'release'])
 
     def test_default_gate_uses_the_real_placement_request_builder(self) -> None:
-        from scripts.build_queue.queue_fixture import write_memory_config
-
         with TemporaryDirectory() as directory:
             repo = Path(directory)
             write_memory_config(repo / "build_admission.conf", **{"program_first_peak_gib.gate": "4"})
@@ -856,8 +850,6 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 targets.assert_not_called()
 
     def test_direct_named_gate_reports_its_targets_while_using_the_parent(self) -> None:
-        from scripts.build_queue.admission_test_support import AdmissionFixture
-
         with AdmissionFixture() as fixture:
             parent = OuterReservation("parent", 4101)
             marker = f"{parent.reservation}\t{parent.pid}\t{fixture.state_dir}\t{fixture.socket_path}"
@@ -894,8 +886,6 @@ class GateDefaultPlacementTests(unittest.TestCase):
             close.assert_called_once()
 
     def test_standalone_named_gate_keeps_exit_80_when_cancel_fails(self) -> None:
-        from scripts.build_queue.queue_fixture import write_memory_config
-
         with TemporaryDirectory() as directory:
             repo = Path(directory)
             write_memory_config(repo / 'build_admission.conf', **{'program_first_peak_gib.gate': '4'})
