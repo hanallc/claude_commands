@@ -1534,7 +1534,8 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
 
 
 def owner_name(item: ReviewItem, members: staff.StaffSnapshot) -> str:
-    return 'Owner unavailable' if isinstance(item.source, review_items.UnownedQuestionSource) else review_items.name(item.owner, members)
+    return (review_items.OWNER_UNAVAILABLE if isinstance(item.source, review_items.UnownedQuestionSource)
+            else review_items.owner_name(item.owner, members))
 
 
 def render(root: Path, *, show: str = 'open') -> bytes:

@@ -3158,5 +3158,18 @@ class StaffTests(StaffCommandTestCase):
 
 
 
+
+class PageNameTests(unittest.TestCase):
+    def test_a_staff_id_without_a_row_shows_a_name_and_never_the_id(self) -> None:
+        known = staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22")
+        missing = "2a76ffd9-a266-5aa4-a017-1c375582ec0e"
+        members = staff.StaffSnapshot((staff.StaffRow(known, "producer", "morty", staff.StaffRoot(), current_session=known),))
+        self.assertEqual(members.page_name(known), "morty")
+        self.assertEqual(members.page_name(missing), staff.NAME_UNAVAILABLE)
+        self.assertEqual(members.page_name(missing, "Owner unavailable"), "Owner unavailable")
+        # A name that is not a staff id, such as a service or nate, shows as it is.
+        self.assertEqual(members.page_name("nate"), "nate")
+
+
 if __name__ == "__main__":
     _ = unittest.main()

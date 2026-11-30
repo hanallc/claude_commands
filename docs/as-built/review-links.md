@@ -814,6 +814,9 @@ Proposal filing reports the reason before it saves a record or reserves its ID.
 Review checks that the selected Question still matches the saved record before it replaces a pending follow-up.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.
 Questions without an owner remain visible under Owner unavailable.
+An owner id with no staff row also shows as Owner unavailable in the Owner menu and on each card.
+Other staff ids with no row, on the Review, Studio and Images pages, show as Name unavailable.
+A page never shows a staff id code.
 These questions have the state Open and retain their previous count totals.
 They have no answer control until an owner becomes available.
 

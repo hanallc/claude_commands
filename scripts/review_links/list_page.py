@@ -339,8 +339,7 @@ def waiting_updates(_request: console.NewsRequest) -> frozenset[str]:
 
 
 def owner_name(members: staff.StaffSnapshot, owner: the_list.ItemOwner) -> str:
-    member = members.by_id(owner) if not isinstance(owner, the_list.UnassignedOwner) else None
-    return member.name if member is not None else str(owner)
+    return str(owner) if isinstance(owner, the_list.UnassignedOwner) else members.page_name(owner)
 
 
 def eta_text(eta: the_list.Eta, today: datetime) -> str:
