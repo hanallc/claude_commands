@@ -205,7 +205,10 @@ Approve sends only to the selected assignee when you select a name.
 Images colors card owners and their roles. The group links use the colored names.
 Legacy Changes and Questions color the Showrunner filter label. Changes also colors the feedback prefix.
 Legacy question pages color each source and its parent separately.
-Branch pages color the Unit prefix and unit names. Rebuilds colors recorded requesters.
+Branch pages color the Unit prefix and unit names.
+The branch list uses parked branches from staff and run history with a recorded unit owner.
+It checks the worktree's repository or the parent production's repository for a missing parked worktree.
+Rebuilds colors recorded requesters.
 Each Builds data reading shares the name spans and role colors with the page.
 Its tables, charts, target owners, queue priorities, and marked staff fields in tooltips use those spans.
 The tooltip renderer escapes other fields as plain text.
@@ -1638,9 +1641,13 @@ The render value's hover text shows the median of at most 10 successful renders.
 
 The Studio shows the numbered List records.
 
-Select a List row to expand its detail below the summary.
-A refresh applies the new data immediately.
-The open row keeps its element through a refresh and takes the new summary, data and detail.
+Select a List row to load and expand its detail below the summary.
+The Studio sends only summaries in the table HTML.
+The row expands with a loading line while the browser requests the detail.
+The row and the linked item overlay use the same single-item read.
+Close and open the row to retry a failed request.
+The open row keeps its element and detail when a refresh has the same detail revision.
+A refresh requests detail for an open item when its card revision changes.
 Its focus, draft and text selection stay.
 The List measures the open row before and after an update or a save result, then scrolls by the difference.
 If the frozen top grows during refresh, a visible row moves below it after the picture tabs or the status line change.
@@ -2180,7 +2187,7 @@ A full snapshot replaces the links that an action response kept, even when the l
 A missing record shows `#N not found`.
 The titled link opens the item.
 A Closed item opens outside the results with its linked items and no actions.
-The snapshot keeps the Closed row summary. The page requests its full details when the row opens.
+The snapshot keeps the Closed row summary. The page requests its detail when the row opens.
 A Closed item does not affect filter counts.
 Mark read sends words from the box to the item's producer.
 If Mark read requests the next step, it adds the words to that request.
@@ -3193,6 +3200,21 @@ An unregistered unit writes an empty cell and one named note.
 `change_review.py add --repo <directory>` stores the unit id of that worktree.
 A showrunner directory or an unowned directory stores an empty cell.
 A verdict retains the Producer cell in Reviewed.
+Publication saves the row with an empty `Item` cell.
+Publication uses a direct `ListItem.reviews` key when it identifies one item.
+If `joined_rows` shows that the key moved, publication requires proof that the join moved the List links.
+If no link qualifies, publication creates an item and removes the key from the other items in the same List write.
+A second edit saves the item number. If filing or the edit fails, publication keeps the row and prints a warning.
+A withdrawal keeps the `Item` cell in Reviewed.
+A failed verdict uses a Closed item only while that item holds the review key.
+A list join moves the review key on its holder and records the current key for each report.
+Each report keeps its original evidence key in storage.
+`change_review.py backfill-items` reports the verdict and proposed List item from both tables without writing files.
+Backfill can use an exact alias from `joined_rows`.
+It can also propose one explicit `List <n>` reference from the subject or body of a commit that matches the row title.
+It skips List references in trailers.
+It proposes a new item when it finds conflicting references or no link.
+The `Does not work` verdict uses the normal List report state rules.
 Delivery records store fixed staff ids.
 Each send reads `staff.snapshot()` and sends to `session:<current_session>` from the saved staff row.
 An account move changes the next recipient address without changing the stored staff id.
@@ -3229,6 +3251,20 @@ Does not work with text saves `not works: <text>`.
 Send feedback sends the words and transfers the change to the showrunner.
 Each verdict saves the text from **Your words** as its comment.
 The existing `change_review.lands` function decides whether the verdict lands or returns the row.
+
+An open Studio item shows the changes that name the item and have a saved link on it.
+The Changes heading counts Works verdicts as closed.
+The thumbs set or change a verdict without expanding the change.
+A thumb sends the text in **Your words** with the verdict.
+The Studio loads a Review card when the user opens its change row.
+The card shows the change age and an amber **Open** badge.
+The Studio uses a muted title for a change with a **Works** verdict.
+The blue check icon stays visible until the showrunner saves a verdict.
+**Send feedback** saves and sends the words without changing the state of the change or the List item.
+**Ask question** keeps the question and answer with the change.
+The question and answer appear between the Review log and **Your words**.
+A new question keeps the previous answer unread.
+**Mark read** on the List item clears the linked answers that the page showed.
 
 **Ask showrunner to check** sends the showrunner the row ID and **the user asks you to validate this**.
 The message includes any feedback from the form.

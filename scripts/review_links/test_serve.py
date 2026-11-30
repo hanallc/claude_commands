@@ -31,6 +31,8 @@ import textwrap
 import threading
 import time
 import unittest
+
+from scripts.production.staff_test_support import legacy_producer_fixture
 import zlib
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -802,7 +804,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         morty = fixture_member("producer", name="morty")
         dwight = fixture_member("producer", name="dwight")
         retired = fixture_member("producer", name="retired")
-        _ = staff.set_producer_retirement(retired.id, staff.RetiredProducer("test-profile"))
+        _ = legacy_producer_fixture(retired.id, "test-profile")
         _ = write_config_fixture(conf.path("console"), f"page.review.owner={owner.id}\n"
                                  + f"page.builds.owner={unit.id}\npage.list.owner={morty.id}\nowner.default={owner.id}\n")
         _ = conf.path("producer_map").write_text(f"{owner.id} = {dwight.id}\n", encoding="utf-8")
@@ -3134,9 +3136,8 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = fixture_member("producer", name="recovering-keeper")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
         owner = fixture_member("producer", name="layout-owner")
-        retired = staff.RetiredProducer("claude:sonnet:high")
         if route_state != "valid":
-            _ = staff.set_producer_retirement(keeper.id, retired)
+            _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
         saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
@@ -3156,7 +3157,7 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertIsInstance(review_submissions.list_filing_route(saved), review_submissions.NoListFiling)
 
         # Hide the route to reproduce a move from before the Studio filing guard.
-        _ = staff.set_producer_retirement(keeper.id, staff.Active())
+        _ = legacy_producer_fixture(keeper.id, "")
         backup = route.rename(route.with_suffix(".bak"))
         destination, = the_list.move_review_waits(case.root, staff.snapshot())
         _ = backup.rename(route)
@@ -3165,7 +3166,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIsInstance(row.report, the_list.ListReport)
         self.assertIs(row.native_question, the_list.NoQuestionItem.ORDINARY)
 
-        _ = staff.set_producer_retirement(keeper.id, retired)
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         self.assertIsNone(record_store.list_keeper(conf.read_or_repository("console"), staff.snapshot()))
         before = route.read_bytes()
         pending, = review_submissions.pending_initial_deliveries(case.root)
@@ -3213,7 +3214,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(the_list.original_question_link(row), review_key)
         self.assertEqual(row.native_question, native)
 
-        _ = staff.set_producer_retirement(keeper.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         before = route.read_bytes()
         pending, = review_submissions.pending_initial_deliveries(case.root)
         restarted = change_page.DeliveryStatus(case.root)
@@ -3316,7 +3317,7 @@ addEventListener('DOMContentLoaded', async () => {
         folder.parent.mkdir(parents=True, exist_ok=True)
         target = self.root / "missing-list-folder"
         folder.symlink_to(target, target_is_directory=True)
-        _ = staff.set_producer_retirement(keeper.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         restarted = change_page.DeliveryStatus(case.root)
         with (new_item_notice_log(self.root, keeper.id) as log, redirect_stderr(StringIO()) as errors,
               patch.object(restarted, "write_slots", wraps=restarted.write_slots) as claim):
@@ -3554,7 +3555,7 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = fixture_member("producer", name="recovering-keeper")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
         owner = fixture_member("producer", name="layout-owner")
-        _ = staff.set_producer_retirement(keeper.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
         saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
@@ -3572,7 +3573,7 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(the_list.records(keeper.id, include_closed=True), [])
                 self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [pending])
                 claim.reset_mock()
-            _ = staff.set_producer_retirement(keeper.id, staff.Active())
+            _ = legacy_producer_fixture(keeper.id, "")
             members = staff.snapshot()
             self.assertTrue(review_items.can_move_wait(review_items.submission_item(saved, members)))
             self.assertEqual(the_list.move_review_waits(case.root, members), [])
@@ -3602,7 +3603,7 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = fixture_member("producer", name="recovering-keeper")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
         owner = fixture_member("producer", name="layout-owner")
-        _ = staff.set_producer_retirement(keeper.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
         saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
@@ -3613,7 +3614,7 @@ addEventListener('DOMContentLoaded', async () => {
             review_actions.recover_submission_deliveries(case.status, review_page.PAGE_PATH)
             self.assertFalse(marker.exists())
             self.assertIsInstance(review_submissions.list_filing_route(saved), review_submissions.NoListFiling)
-            _ = staff.set_producer_retirement(keeper.id, staff.Active())
+            _ = legacy_producer_fixture(keeper.id, "")
             # A retry can restore the marker after the first claim.
             _ = marker.write_bytes(pending)
             review_actions.recover_submission_deliveries(case.status, review_page.PAGE_PATH)
@@ -3686,7 +3687,7 @@ addEventListener('DOMContentLoaded', async () => {
             assert isinstance(original.submission, new_item_dialog.ReviewSubmission)
             pending_request_id = original.submission.request_id
             if retire_producer:
-                _ = staff.set_producer_retirement(owner.id, staff.RetiredProducer("claude:sonnet:high"))
+                _ = legacy_producer_fixture(owner.id, "claude:sonnet:high")
 
             restarted = change_page.DeliveryStatus(case.root)
             change_page.recover_pending(restarted)
@@ -3730,7 +3731,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIn(request.words, notice["words"])
 
             if retire_producer:
-                _ = staff.set_producer_retirement(owner.id, staff.Active())
+                _ = legacy_producer_fixture(owner.id, "")
             retry = self.new_item_http(body, finished=True)
             self.assertEqual(retry.status, 200, retry.body)
         self.assertEqual(the_list.records(morty.id, include_closed=True), rows)
@@ -7432,7 +7433,7 @@ addEventListener('DOMContentLoaded', async () => {
         directory = self.root.parent / "former-producer"
         directory.mkdir()
         producer = fixture_member("producer", name="former-list-owner", doc=staff.LiveDoc(local_machine(), directory))
-        _ = staff.set_producer_retirement(producer.id, staff.RetiredProducer("test-profile"))
+        _ = legacy_producer_fixture(producer.id, "test-profile")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={producer.id}\nowner.default={owner.id}\n")
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         for page in ("", "list", "review"):
@@ -7686,6 +7687,13 @@ addEventListener('DOMContentLoaded', async () => {
         finally:
             connection.close()
 
+    def studio_detail(self, keeper: staff.StaffId, item: the_list.ListItem) -> HttpReply:
+        query = urlencode({"item": f"{keeper}/{item.id}", "version-card": "1", "detail": "1"})
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            detail = self.request(f"{studio_page.PAGE_PATH}?{query}")
+        self.assertEqual(detail.status, 200, detail.body)
+        return detail
+
     def test_version_notice_publishes_after_bind_and_before_serving(self) -> None:
         root = self.root / "startup"
         revision = "a" * 40
@@ -7909,14 +7917,16 @@ addEventListener('DOMContentLoaded', async () => {
   const producer=CSS.escape('staff:'+openRow().dataset.producer);
   page.querySelector('[data-filter-row="producer"] [data-filter-value="'+producer+'"]').click();
   check(visibleRows().length===51,'The producer filter must show 51 items.');
-  const tell=(realm,item,words)=>{
-   const form=realm.recordDetails(item).querySelector('[data-feedback-form]');
+  const tell=async(realm,item,words)=>{
+   const feedbackForm=()=>realm.recordDetails(item)?.querySelector('[data-feedback-form]');
+   await until(feedbackForm,'The Tell form did not load.');
+   const form=feedbackForm();
    form.elements.words.value=words;
    form.elements.words.dispatchEvent(new realm.Event('input',{bubbles:true}));
    form.querySelector('[value="tell"]:enabled').click();
   };
   openRow().querySelector('.list-toggle').click();
-  tell(win,openRow(),'Tell from the row.');
+  await tell(win,openRow(),'Tell from the row.');
   await until(toast,'Tell from the row did not show Undo.');
   check(toast().previousElementSibling.textContent==='Sent to morty.','Tell from the row names the recipient.');
   await until(()=>win.recordIsOpen(openRow()) &&
@@ -7929,7 +7939,7 @@ addEventListener('DOMContentLoaded', async () => {
   const item=()=>dialog()?.querySelector('[data-number="504"]');
   await until(item,'The notice item did not open.');
   const list=item().closest('[data-list]');
-  tell(card().contentWindow,item(),'Tell from the notice.');
+  await tell(card().contentWindow,item(),'Tell from the notice.');
   await until(toast,'Tell from the notice did not show Undo.');
   const empty=()=>dialog()?.querySelector('[data-empty]:not([hidden])');
   check(!empty() && item().getClientRects().length,'The notice must show its item during Undo.');
@@ -7984,7 +7994,9 @@ addEventListener('DOMContentLoaded', async () => {
   const page=source.contentDocument,realm=source.contentWindow;
   const toggle=()=>row(page).querySelector('.list-toggle');
   if(!fromNotice) toggle().click();
-  const form=realm.recordDetails(row(page)).querySelector('[data-feedback-form]');
+  const feedbackForm=()=>realm.recordDetails(row(page))?.querySelector('[data-feedback-form]');
+  await until(feedbackForm,'The Tell form did not load.');
+  const form=feedbackForm();
   form.elements.words.value=words;
   form.elements.words.dispatchEvent(new realm.Event('input',{bubbles:true}));
   const start=performance.now();
@@ -10853,8 +10865,10 @@ addEventListener('DOMContentLoaded', async () => {
         case, key, row = self.filed_studio_team_question()
         self.assertEqual(self.list_filter_markup("?show=questions")[0], [str(row.item.number)])
         studio = self.request(studio_page.PAGE_PATH)
-        self.assertIn(b'data-studio-question-card=', studio.body)
         self.assertNotIn(b'>Answer question</a>', studio.body)
+        detail = self.studio_detail(row.keeper, row.item)
+        self.assertIn(b'data-studio-question-card=', detail.body)
+        self.assertNotIn(b'>Answer question</a>', detail.body)
         fragment = review_page.PAGE_PATH + "?" + urlencode({"body": key, "view": "studio-inline", "item": row.key})
         response = self.request(fragment)
         self.assertEqual(response.status, 200, response.body)
@@ -11705,7 +11719,8 @@ addEventListener('DOMContentLoaded', async () => {
         assert summary is not None
         self.assertNotIn(b" hidden", summary[0])
         self.assertIn(b'<small data-new-answer>New answer</small>', page.body)
-        self.assertIn(b'value="read">Mark read</button>', page.body)
+        detail = self.studio_detail(keeper.id, current)
+        self.assertIn(b'value="read">Mark read</button>', detail.body)
         prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, current),
                                                      list_page.form_secret(self.server.root))
         body = urlencode({"keeper": keeper.id, "id": item.id, "request": prefix, "token": token,
@@ -11728,8 +11743,9 @@ addEventListener('DOMContentLoaded', async () => {
         prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item), list_page.form_secret(self.root))
         body = urlencode({"keeper": keeper.id, "id": item.id, "request": prefix, "token": token,
                           "action": "remove", "words": "", "until": ""})
-        page = list_page.render(self.root, include_counts=False)
-        self.assertNotIn(b'<button name="action" value="remove">Remove</button>', page)
+        detail = list_page.render_item_detail(self.root, list_page.ListRecord(keeper.id, item),
+                                             status=change_page.DeliveryStatus(self.root), review_records={})
+        self.assertNotIn(b'<button name="action" value="remove">Remove</button>', detail)
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             code, response = self.post(studio_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
         self.assertEqual(code, 400, response)
@@ -11744,15 +11760,15 @@ addEventListener('DOMContentLoaded', async () => {
         item = the_list.update(keeper.id, item.id, {"producer": producer.id}, source="fixture")
         status = change_page.DeliveryStatus(self.root)
         with patch.object(the_list.ListQuestionRouting, "_available", return_value=True):
-            page = list_page.render(self.root, include_counts=False)
             entry = list_page.ListRecord(keeper.id, item)
+            detail = list_page.render_item_detail(self.root, entry, status=status, review_records={})
             secret = list_page.form_secret(self.root)
             route = the_list.ListQuestionRouting(staff.snapshot()).receiver(keeper.id, producer.id)
             ask, ask_token = list_page.signed_item_request(entry, secret, ask_signature=route.signature)
             tell, tell_token = list_page.signed_item_request(entry, secret)
-        self.assertIn(b'value="question" disabled>Ask layout-producer</button>', page)
-        self.assertIn(b'value="tell" disabled>Tell layout-owner</button>', page)
-        self.assertIn(b'aria-label="Your words"', page)
+        self.assertIn(b'value="question" disabled>Ask layout-producer</button>', detail)
+        self.assertIn(b'value="tell" disabled>Tell layout-owner</button>', detail)
+        self.assertIn(b'aria-label="Your words"', detail)
         common = {"keeper": keeper.id, "id": item.id, "until": ""}
         ask_body = urlencode({**common, "request": ask, "token": ask_token,
                               "action": "question", "words": "Which size fits?"})
@@ -11813,8 +11829,9 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(handoff, review_items.FiledReviewExchange)
         self.assertEqual(handoff.exchange_ids, {"followup:1"})
         self.assertEqual(len(handoff.answer_events), 1)
-        page = list_page.render(case.root, include_counts=False)
-        log_html = page.partition(b'class="list-log-scroll"')[2].partition(b'</ol>')[0]
+        detail = list_page.render_item_detail(case.root, list_page.ListRecord(keeper.id, the_list.load(keeper.id, item.id)),
+                                             status=case.status, review_records={})
+        log_html = detail.partition(b'class="list-log-scroll"')[2].partition(b'</ol>')[0]
         self.assertEqual(log_html.count(words.encode()), 1)
         card = snapshot.body(key, view=review_page.ReviewBodyView.CARD)
         self.assertIn(older.encode(), card)
@@ -11921,12 +11938,14 @@ addEventListener('DOMContentLoaded', async () => {
         page = list_page.render(case.root, include_counts=False, query="show=needs-me")
         self.assertRegex(page, rb'<tbody data-list-item[^>]*data-unread-answer="true"[^>]*><tr')
         self.assertIn(b'<small data-new-answer>New answer</small>', page)
-        log = page.partition(b'class="list-log-scroll"')[2].partition(b'</ol>')[0]
+        detail = list_page.render_item_detail(case.root, list_page.ListRecord(keeper.id, first),
+                                             status=case.status, review_records={})
+        log = detail.partition(b'class="list-log-scroll"')[2].partition(b'</ol>')[0]
         self.assertRegex(log, rb'<strong>Answer</strong>[^<]*<small>[^<]*<span[^>]*>layout-owner</span>')
         self.assertEqual(log.count(words.encode()), 1)
-        questions = page.partition(b'<h3>Answer from ')[2].partition(b'</section>')[0]
+        questions = detail.partition(b'<h3>Answer from ')[2].partition(b'</section>')[0]
         self.assertEqual(questions.count(words.encode()), 1)
-        self.assertEqual(page.count(words.encode()), 2)
+        self.assertEqual(detail.count(words.encode()), 2)
 
         self.assertFalse(change_page.answer_item(reply, words, origin.reply_token, case.status))
         self.assertEqual(the_list.load(keeper.id, item.id), first)
@@ -13337,7 +13356,8 @@ addEventListener('DOMContentLoaded', async () => {
         keeper, leaf = self.list_keeper_item("Check the last result")
         _, middle = self.list_keeper_item("Check the middle result")
         _, source = self.list_keeper_item("Check the first result")
-        with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,))):
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,))),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
             _ = the_list.update(keeper.id, middle.id, {"related_to": (leaf.number,)}, source="morty")
             _ = the_list.update(keeper.id, source.id, {"related_to": (middle.number,)}, source="morty")
             _ = the_list.close(keeper.id, leaf.id, "The leaf log is complete.", source="morty")
@@ -13345,12 +13365,20 @@ addEventListener('DOMContentLoaded', async () => {
             with patch.object(list_page, "item_log", wraps=list_page.item_log) as render_log:
                 page = self.request(studio_page.PAGE_PATH)
                 self.assertEqual(page.status, 200)
-                rendered = [cast(list_page.ListRecord, call.args[0]).item.id for call in render_log.call_args_list]
-                self.assertEqual(rendered, [source.id])
-                self.assertIn(b'data-list-closed-loading role="status"', page.body)
+                render_log.assert_not_called()
+                self.assertNotIn(b'<div class="list-panel">', page.body)
                 self.assertIn(leaf.title.encode(), page.body)
                 self.assertNotIn(b"The middle log is complete.", page.body)
                 self.assertNotIn(b"The leaf log is complete.", page.body)
+                query = urlencode({"item": f"{keeper.id}/{source.id}", "version-card": "1", "detail": "1"})
+                source_detail = self.request(f"{studio_page.PAGE_PATH}?{query}")
+                self.assertEqual(source_detail.status, 200, source_detail.body)
+                rendered = [cast(list_page.ListRecord, call.args[0]).item.id for call in render_log.call_args_list]
+                self.assertEqual(rendered, [source.id])
+                self.assertIn(b'data-list-card-detail', source_detail.body)
+                self.assertIn(middle.title.encode(), source_detail.body)
+                self.assertNotIn(b"The middle log is complete.", source_detail.body)
+                self.assertNotIn(b"The leaf log is complete.", source_detail.body)
                 render_log.reset_mock()
                 query = urlencode({"item-state": middle.id, "keeper": keeper.id})
                 response = self.request(f"{studio_page.PAGE_PATH}?{query}")
@@ -13441,8 +13469,14 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertEqual(refreshed.status, 303)
                         refreshed = self.request(refreshed.headers["location"])
                     self.assertEqual(refreshed.status, 200)
+                    detail_query = urlencode({"item": f"{morty.id}/{item.id}", "version-card": "1", "detail": "1"})
+                    detail = self.request(f"{path}?{detail_query}")
+                    if redirected:
+                        self.assertEqual(detail.status, 303)
+                        detail = self.request(detail.headers["location"])
+                    self.assertEqual(detail.status, 200, detail.body)
                     panel = re.search(r'<form method="post" data-feedback-form\b[^>]*>(.*?)</form>',
-                                      refreshed.body.decode(), re.S)
+                                      detail.body.decode(), re.S)
                     assert panel is not None
                     self.assertIn(top, panel[1])
                     form = dict(re.findall(
@@ -15557,17 +15591,18 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(change_page, "send_question", side_effect=send),
               patch.object(list_page, "deliver", side_effect=deliver)):
             try:
-                with (self.subTest("List GET during the send claim"),
-                      ThreadPoolExecutor(max_workers=1) as pool,
+                with (ThreadPoolExecutor(max_workers=1) as pool,
                       patch.object(change_page, "claim_question", side_effect=claim)):
                     ask = pool.submit(self.post, list_page.PAGE_PATH, urlencode(fields))
                     try:
-                        self.assertTrue(claiming.wait(TEST_HANG_GUARD_SECS))
-                        with patch.object(change_page, "_question_lock_state") as probe:
-                            reply = self.request(studio_page.PAGE_PATH)
-                            self.assertEqual(reply.status, 200)
-                            self.assertIn(words.encode(), reply.body)
-                            probe.assert_not_called()
+                        with self.subTest("List and detail GET during the send claim"):
+                            self.assertTrue(claiming.wait(TEST_HANG_GUARD_SECS))
+                            with patch.object(change_page, "_question_lock_state") as probe:
+                                reply = self.request(studio_page.PAGE_PATH)
+                                self.assertEqual(reply.status, 200)
+                                detail = self.studio_detail(morty.id, item)
+                                self.assertIn(words.encode(), detail.body)
+                                probe.assert_not_called()
                     finally:
                         resume_claim.set()
                     code, body = ask.result(timeout=TEST_HANG_GUARD_SECS)

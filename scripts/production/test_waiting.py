@@ -339,7 +339,7 @@ class WaitingTests(unittest.TestCase):
             "# Production — example", "", "> **Status: PRODUCTION — running.** Example.",
             "", "## Production Context", "", "- **Merge branch:** `production`",
             "- **Showrunner session:** showrunner-example",
-            "- **Log:** `production.log`", "- **User zone:** America/Los_Angeles",
+            "- **User zone:** America/Los_Angeles",
             "- **Updates:** every 15 minutes", "",
             "", "## Production rules", "", "- Merge each phase and push the merge branch.", "",
         )))

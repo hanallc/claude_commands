@@ -3582,6 +3582,7 @@ def claimed_run(
     evidence.unresolved_count = UnresolvedLeftoverCount()
     evidence.evidence_at = 0.0
     try:
+        copies.precheck_copy_owner(request.owner)
         probe = probe_mac(controller, config, repository, request.target, request.slot)
         if isinstance(probe, (UnavailableProbe, UnresolvedSlotStartup)):
             write_backoff(time.time() + config.unreachable_backoff_s, request.target)
@@ -3596,6 +3597,7 @@ def claimed_run(
         if isinstance(copied, TreeCopyFailed):
             return DeclinedMacRun("copy", elapsed_seconds(started), copied.detail)
         copy_seconds = elapsed_seconds(copy_started)
+        copies.register_remote(request_mirror(config, request, repository))
         identity = controller.claim_identity
         native_verdict = (NativeMacVerdictChannel(
             start_fence_relative(identity, request.target, scope_key=controller.claim_scope_key),
@@ -3616,7 +3618,6 @@ def claimed_run(
             else f"running on the Mac (macOS, host {probe.hostname})"
         )
         print(f"mac_test: {running}; tree copied in {copy_seconds:.1f} s", flush=True)
-        copies.register_remote(request_mirror(config, request, repository))
         routed_mac_command = isinstance(request.placement, AssignedOffloadRequest)
         if isinstance(request.placement, AssignedOffloadRequest):
             from scripts.build_queue import admission_client, admission_protocol as wire
