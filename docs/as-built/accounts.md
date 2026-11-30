@@ -206,8 +206,10 @@ It refuses an unknown conflicting file rather than deleting private data.
 `PreparedAccount` carries the launch environment and variables to remove.
 `AccountRefused` carries the reason a launch cannot proceed.
 Launch preparation and preview refuse current weekly zero with credit use off.
+The Claude exec paths, native staff restart, and producer admission apply the same check to the launch home.
 The refusal shows the reset in the user zone, and login renewal reports the probe refusal.
 Explicit Claude move checks require credit use on before a saved balance can cover an exhausted window.
+An expired weekly or 5-hour reading at zero no longer blocks a move on that evidence.
 Directory checks distinguish logged-out, wrong-account, absent, unreadable, and broken-link states.
 An unreadable identity is never an absent identity.
 
@@ -508,6 +510,7 @@ Without a known reset, it resolves 7 days after the refusal.
 Queued moves use group-local positions and stable internal identities.
 Only the head of each group can run.
 An unavailable target remains queued and blocks later entries.
+The watcher checks for current weekly or 5-hour zero again before it records the destination.
 An automatic target for a group that launches Fable also needs room in the saved Fable window.
 If a required weekly reset has passed, the watcher claims a usage read for the checked target account.
 Fable groups check both the all-model weekly reset and the Fable weekly reset.

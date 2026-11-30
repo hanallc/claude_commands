@@ -1252,6 +1252,9 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         if isinstance(current, herdr.UnknownConversation) and not isinstance(live, herdr.UnknownConversation):
             herdr.conversation_note(current)
         operation_deadline.check()
+        if kind == "claude":
+            accounts.check_claude_launch_credit(selected_home, datetime.now(timezone.utc),
+                                                implicit_home=isinstance(implicit, pane_launch.ImplicitClaudeHome))
         check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT
         if isinstance(opening, herdr.OpeningPrompt):
             transcript = herdr.SessionTranscript(selected_home, str(row.current_session))

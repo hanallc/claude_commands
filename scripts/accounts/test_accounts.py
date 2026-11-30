@@ -2361,6 +2361,49 @@ class AccountsTests(unittest.TestCase):
                     self.assertEqual(self.run_cli("exec", *arguments), (2, "", reason + "\n"))
         shell.assert_not_called()
 
+    def test_exec_checks_the_resolved_numbered_claude_home(self) -> None:
+        _ = self.seed_claude_credit_check()
+        preview = accounts.prepared_account_preview("claude3", resume=False)
+        assert isinstance(preview, accounts.AccountRefused)
+        default_settings = self.home / ".claude.json"
+        named_home = accounts.account_dir("claude3")
+        _ = default_settings.write_text(json.dumps({"oauthAccount": {"emailAddress": "credit-check@example.invalid"}}))
+        def shell(_directory: Path) -> dict[str, str]:
+            return {}
+
+        with (patch.object(accounts, "launch_shell_environment", side_effect=shell),
+              patch.object(accounts, "_launch_program", return_value="/fixture/claude"),
+              patch.object(accounts, "_exec_agent", return_value=0) as execute):
+            with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(named_home)}):
+                self.assertEqual(self.run_cli("exec", "--bare", "claude"), (2, "", preview.reason + "\n"))
+            self.assertEqual(self.run_cli("exec", "claude"), (2, "", preview.reason + "\n"))
+            execute.assert_not_called()
+
+            _ = default_settings.write_text(json.dumps({"oauthAccount": {"emailAddress": "unnoted@example.invalid"}}))
+            with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(named_home)}):
+                self.assertEqual(self.run_cli("exec", "claude"), (0, "", ""))
+            unnoted = self.root / "custom-home"
+            unnoted.mkdir()
+            _ = (unnoted / ".claude.json").write_text(default_settings.read_text())
+            with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(unnoted)}):
+                self.assertEqual(self.run_cli("exec", "--bare", "claude"), (0, "", ""))
+            self.assertEqual(execute.call_count, 2)
+
+    def test_move_target_accepts_zero_readings_after_their_windows_reset(self) -> None:
+        login = "credit-check@example.invalid"
+        for weekly, five in ((0, 100), (100, 0)):
+            with self.subTest(weekly=weekly, five_hour=five):
+                now, _ = self.seed_claude_credit_check(weekly=weekly, five_hour=five, age_minutes=2)
+                saved = usage_store.load()
+                window = saved[login].get("weekly") if weekly == 0 else saved[login].get("five_hour")
+                assert window is not None
+                reset = now + timedelta(minutes=1)
+                window["resets"] = reset.isoformat()
+                usage_store.write(saved)
+                self.assertIsInstance(accounts.check_move_target("claude3", now), accounts.MoveRefused)
+                self.assertEqual(accounts.check_move_target("claude3", reset),
+                    accounts.MoveTargetReady(accounts.NamedAccount("claude3", accounts.account_dir("claude3"))))
+
     def test_group_launch_and_preview_return_the_weekly_credit_refusal(self) -> None:
         _ = self.seed_claude_credit_check()
         selected = accounts.NamedAccount("claude3", accounts.account_dir("claude3"))
@@ -3989,6 +4032,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.login_directory("claude3", "repair@example.invalid")
         destination = accounts.account_dir("claude3")
         folder = destination / "shell-snapshots"
+        now = datetime.now(timezone.utc)
         for operation in ("move", "selection"):
             with self.subTest(operation=operation):
                 if folder.is_symlink():
@@ -3996,7 +4040,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 folder.mkdir(exist_ok=True)
                 self.assertTrue(accounts.check("claude3"))
                 if operation == "move":
-                    selected = accounts._move_target("claude3")  # pyright: ignore[reportPrivateUsage]
+                    selected = accounts._move_target("claude3", now)  # pyright: ignore[reportPrivateUsage]
                     self.assertIsInstance(selected, accounts.NamedAccount)
                     self.assertTrue(folder.is_symlink())
                 else:
@@ -4007,7 +4051,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 _ = (folder / "collision").write_text("local")
                 _ = (self.main_dir / "shell-snapshots/collision").write_text("shared")
                 with redirect_stderr(io.StringIO()) as errors:
-                    selected = accounts._move_target("claude3")  # pyright: ignore[reportPrivateUsage]
+                    selected = accounts._move_target("claude3", now)  # pyright: ignore[reportPrivateUsage]
                 self.assertIsInstance(selected, accounts.NamedAccount)
                 self.assertIn("anomaly:", errors.getvalue())
                 self.assertIn("resolve clashing entries collision", errors.getvalue())

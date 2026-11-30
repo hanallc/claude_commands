@@ -52,10 +52,13 @@ Claude sends no weekly session alert, 30-minute repeat, showrunner relay, `Quota
 
 When `claude_credit_accounts` excludes an account, the quota pass checks its current weekly reading.
 Numbered account launch preparation uses the same weekly check as the stop.
+Native staff restart, producer admission, and both Claude exec paths also use that check.
 The launch and its preview report a refusal with the reset in the user zone.
 A stale or missing reading permits launch preparation. Credit use on also permits launch preparation.
 A zero reading for a known future reset triggers the prepared move check for its groups on natedev.
 The move keeps the configured order, hold, and target checks.
+A current weekly or 5-hour zero blocks a destination when paid credits cannot cover the move.
+The queued move stays in place if this check refuses the destination before the selection changes.
 The stop runs on natedev only.
 It stops verified Claude processes on the exhausted account unless an active group move covers them.
 It skips processes with `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY`.

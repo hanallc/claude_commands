@@ -31,6 +31,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import Enum
+from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast
 
@@ -2026,6 +2027,10 @@ def _stop_exhausted_codex_accounts(state: State, readings: CodexAlertPassReading
         lookup()
 
 
+class PreparedClaudeMoveRunner(Protocol):
+    def __call__(self, now: datetime, *, moved_groups: frozenset[role_map.ClaudeGroup]) -> list[str]: ...
+
+
 def _stop_exhausted_claude_accounts(notes: list[AgentNote], selection: ClaudeAccountsInUse,
                                     clock: Callable[[], datetime]) -> list[str]:
     if not role_map.is_role_map_host():
@@ -2049,7 +2054,7 @@ def _stop_exhausted_claude_accounts(notes: list[AgentNote], selection: ClaudeAcc
     if not exhausted:
         return []
 
-    from scripts.accounts import accounts, refusal_watch
+    from scripts.accounts import accounts
 
     identities = {identity.home: identity for identity in
                   (selection.home_directory_account, *(account.identity for account in selection.named_accounts))
@@ -2066,8 +2071,10 @@ def _stop_exhausted_claude_accounts(notes: list[AgentNote], selection: ClaudeAcc
     labels = {identity.label for identity in targets}
     due = frozenset(group for group in accounts.CLAUDE_GROUPS
                     if isinstance(label := accounts.group_label(groups, group), str) and label in labels)
-    log = (refusal_watch.run_auto_moves(now, moved_groups=frozenset(accounts.CLAUDE_GROUPS) - due)
-           if due else [])
+    log: list[str] = []
+    if due:
+        run_moves = cast(PreparedClaudeMoveRunner, import_module("scripts.accounts.refusal_watch").run_auto_moves)
+        log.extend(run_moves(now, moved_groups=frozenset(accounts.CLAUDE_GROUPS) - due))
     with ExitStack() as claims:
         busy_groups: set[role_map.ClaudeGroup] = set()
         for group in accounts.CLAUDE_GROUPS:

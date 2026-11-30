@@ -75,6 +75,40 @@ def claude_weekly_credit_block(
     return NoClaudeWeeklyCreditBlock()
 
 
+@dataclass(frozen=True)
+class ClaudeMoveUsageBlock:
+    window_name: Literal["weekly", "5-hour"]
+    left: float
+    reset: KnownReset
+
+
+class NoClaudeMoveUsageBlock:
+    """The saved usage does not block a move to this account."""
+
+
+def claude_move_usage_block(
+    credits: agent_accounts.CreditUseSetting, reading: FreshReading, now: datetime,
+) -> ClaudeMoveUsageBlock | NoClaudeMoveUsageBlock:
+    """Check included usage when paid credits cannot cover the move."""
+    if isinstance(credits, agent_accounts.CreditsOn):
+        if reading.credits == "unlimited":
+            return NoClaudeMoveUsageBlock()
+        try:
+            balance = float(reading.credits)
+        except ValueError:
+            balance = 0.0
+        if math.isfinite(balance) and balance > 0:
+            return NoClaudeMoveUsageBlock()
+    weekly_reset = claude_weekly_credit_block(agent_accounts.CreditsOff(), reading, now)
+    if isinstance(weekly_reset, KnownReset):
+        return ClaudeMoveUsageBlock("weekly", reading.weekly.left, weekly_reset)
+    five = reading.five_hour
+    if (isinstance(five, ReadingWindow) and isinstance(five.reset, KnownReset)
+            and five.left <= 0 and five.at <= now < five.reset.at):
+        return ClaudeMoveUsageBlock("5-hour", five.left, five.reset)
+    return NoClaudeMoveUsageBlock()
+
+
 def _reading_window(window: usage_store.StoredWindow) -> ReadingWindow:
     at = datetime.fromisoformat(window["at"])
     if at.tzinfo is None or not math.isfinite(window["left"]):

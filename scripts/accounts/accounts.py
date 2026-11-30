@@ -1507,15 +1507,29 @@ _CLAUDE_WEEKLY_CREDIT_LINE = re.compile(
 
 def prepared_account(label: str, *, resume: bool) -> PreparedAccount | AccountRefused:
     """Repair and prepare a numbered account for an actual launch."""
-    return _prepared_account(label, resume=resume, repair=True)
+    return _prepared_account(label, datetime.now(timezone.utc), resume=resume, repair=True)
 
 
 def prepared_account_preview(label: str, *, resume: bool) -> PreparedAccount | AccountRefused:
     """Judge a launch after possible repairs without changing the account."""
-    return _prepared_account(label, resume=resume, repair=False)
+    return _prepared_account(label, datetime.now(timezone.utc), resume=resume, repair=False)
 
 
-def _prepared_account(label: str, *, resume: bool, repair: bool) -> PreparedAccount | AccountRefused:
+def check_claude_launch_credit(home: Path, now: datetime, *, implicit_home: bool = False) -> None:
+    """Refuse a launch when the home maps to an exhausted numbered account."""
+    identity = account_identity(home, implicit_home=True) if implicit_home else account_identity(home)
+    if not isinstance(identity, agent_accounts.NumberedAccount):
+        return
+    credits = agent_accounts.claude_credits_setting(identity.label)
+    if isinstance(credits, agent_accounts.CreditsOff):
+        reading = refusals.stored_reading("claude", identity.login, now)
+        reset = refusals.claude_weekly_credit_block(credits, reading, now)
+        if isinstance(reset, KnownReset):
+            reset_at = reset.at.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M %z")
+            raise AccountsError(f"accounts: {identity.label}{_CLAUDE_WEEKLY_CREDIT_REASON}{reset_at}.")
+
+
+def _prepared_account(label: str, now: datetime, *, resume: bool, repair: bool) -> PreparedAccount | AccountRefused:
     del resume
     label = note_file.canonical_label(label)
     try:
@@ -1525,18 +1539,9 @@ def _prepared_account(label: str, *, resume: bool, repair: bool) -> PreparedAcco
         else:
             parsed = numbered_account_label(label, "claude")
             selected = NamedAccount(parsed.label, account_dir(parsed.label))
+        check_claude_launch_credit(selected.dir, now)
     except AccountsError as error:
         return AccountRefused(str(error))
-    identity = account_identity(selected.dir)
-    if isinstance(identity, agent_accounts.NumberedAccount):
-        credits = agent_accounts.claude_credits_setting(identity.label)
-        if isinstance(credits, agent_accounts.CreditsOff):
-            now = datetime.now(timezone.utc)
-            reading = refusals.stored_reading("claude", identity.login, now)
-            reset = refusals.claude_weekly_credit_block(credits, reading, now)
-            if isinstance(reset, KnownReset):
-                reset_at = reset.at.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M %z")
-                return AccountRefused(f"accounts: {identity.label}{_CLAUDE_WEEKLY_CREDIT_REASON}{reset_at}.")
     if repair:
         for problem in _repair_shared_links(selected.dir, main_config_dir().absolute(), SHARED, ALWAYS_LINKED):
             account_anomaly(problem)
@@ -1740,6 +1745,7 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
             raise AccountsError("accounts: --probe is only supported for Claude accounts")
         return _exec_codex_account(label, arguments, account_config=account_config)
     if label == "claude":
+        check_claude_launch_credit(main_config_dir(), datetime.now(timezone.utc))
         prepared = PreparedAccount({}, frozenset({
             "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
         }))
@@ -1775,6 +1781,10 @@ def _exec_bare(tool: Literal["claude", "codex"], arguments: list[str]) -> int:
             environment[name] = os.environ[name]
         else:
             _ = environment.pop(name, None)
+    if tool == "claude":
+        configured = environment.get("CLAUDE_CONFIG_DIR")
+        home = Path(configured).absolute() if configured else main_config_dir()
+        check_claude_launch_credit(home, datetime.now(timezone.utc))
     return _exec_agent(tool, _launch_program(tool, environment), arguments, models_registry.agent_environment(environment))
 
 
@@ -1973,9 +1983,11 @@ def checked_named_accounts(*, allow_shared_repair: bool = True) -> list[NamedAcc
             ), AccountDirectoryReady)]
 
 
-def account_identity(config_dir: Path) -> agent_accounts.AccountIdentity:
+def account_identity(config_dir: Path, *, implicit_home: bool = False) -> agent_accounts.AccountIdentity:
     """Distinguish a numbered destination from an unnoted or unreadable login."""
-    identity = account.claude_account(config_dir)
+    # An alternate implicit home stores .claude.json next to its .claude directory.
+    settings_dir = config_dir.parent if implicit_home and config_dir != main_config_dir() else config_dir
+    identity = account.claude_account(settings_dir)
     if identity is None:
         return agent_accounts.UnreadableIdentity(config_dir, "the home's sign-in cannot be read")
     parsed = note_file.parse_account_label(identity.label)
@@ -3504,12 +3516,11 @@ def _check_move_target_directory(destination: NamedAccount) -> NamedAccount | Mo
     return destination
 
 
-def _move_target(target: str, *, repair: bool = True) -> NamedAccount | MoveRefused:
+def _move_target(target: str, now: datetime, *, repair: bool = True) -> NamedAccount | MoveRefused:
     target = note_file.canonical_label(target)
     try:
         refuse_default(target)
-        prepared = (prepared_account(target, resume=True) if repair
-                    else prepared_account_preview(target, resume=True))
+        prepared = _prepared_account(target, now, resume=True, repair=repair)
         if isinstance(prepared, AccountRefused):
             return MoveRefused(prepared.reason.partition("\n")[0])
         destination = NamedAccount(target, claude_account_dir(target))
@@ -3579,10 +3590,19 @@ def move_target_sign_in(destination: NamedAccount, now: datetime) -> agent_accou
     return identity if login_end.at > now else refusal
 
 
+def claude_move_usage_refusal(label: str, reading: FreshReading, now: datetime) -> MoveRefused | TargetCanWork:
+    """Give the same usage refusal to manual and queued moves."""
+    block = refusals.claude_move_usage_block(agent_accounts.claude_credits_setting(label), reading, now)
+    if isinstance(block, refusals.NoClaudeMoveUsageBlock):
+        return TargetCanWork()
+    reset = block.reset.at.astimezone(user_zone()).strftime("%a %-I:%M %p")
+    return MoveRefused(f"accounts: {label} is out of usage ({block.window_name} {block.left:g}% left, resets {reset})")
+
+
 def check_move_target(target: str, now: datetime, *, repair: bool = True, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> MoveTargetReady | MoveRefused:
     """Check the destination without changing a group or starting a shutdown."""
     account_config = read_account_settings(account_config)
-    destination = _move_target(target, repair=repair)
+    destination = _move_target(target, now, repair=repair)
     if isinstance(destination, MoveRefused):
         return destination
     identity = move_target_sign_in(destination, now)
@@ -3590,21 +3610,11 @@ def check_move_target(target: str, now: datetime, *, repair: bool = True, accoun
         return identity
     reading = refusals.stored_reading("claude", identity.login, now)
     if isinstance(reading, FreshReading):
-        setting = agent_accounts.claude_credits_setting(destination.label)
-        try:
-            credits = float(reading.credits or "0")
-        except ValueError:
-            credits = 0.0
-        if isinstance(setting, agent_accounts.CreditsOff) or (
-            reading.credits != "unlimited" and (not math.isfinite(credits) or credits <= 0)
-        ):
-            for name, window in (("weekly", reading.weekly), ("5-hour", reading.five_hour)):
-                if isinstance(window, ReadingWindow) and window.left <= 0:
-                    reset = (window.reset.at.astimezone(user_zone()).strftime("%a %-I:%M %p")
-                             if isinstance(window.reset, KnownReset) else "unknown")
-                    chosen = pick("claude", now, exclude=frozenset({destination.label}), keep=NoKeep(), account_config=account_config)
-                    room = f"{chosen.label} has room" if isinstance(chosen, PickedAccount) else no_room_line("claude", chosen)
-                    return MoveRefused(f"accounts: {destination.label} is out of usage ({name} {window.left:g}% left, resets {reset}); {room}")
+        usage = claude_move_usage_refusal(destination.label, reading, now)
+        if isinstance(usage, MoveRefused):
+            chosen = pick("claude", now, exclude=frozenset({destination.label}), keep=NoKeep(), account_config=account_config)
+            room = f"{chosen.label} has room" if isinstance(chosen, PickedAccount) else no_room_line("claude", chosen)
+            return MoveRefused(f"{usage.reason}; {room}")
         return MoveTargetReady(destination, ())
     windows = ((reading.weekly, reading.five_hour) if isinstance(reading, StaleReading) else ())
     times = [window.at for window in windows if isinstance(window, ReadingWindow)]
