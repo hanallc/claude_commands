@@ -20,7 +20,7 @@ from typing import TextIO, cast, override
 from unittest import mock
 
 from scripts.mac_test import eligibility, offload
-from scripts.lib import conf
+from scripts.lib import conf, free_space
 from scripts.lint import sweep
 from scripts.mac_test.offload_test_commands import COMMAND_STUB, write_shell
 from scripts.mac_test.offload_test_support import OffloadCommandFixture
@@ -79,7 +79,7 @@ class FloorSweepTests(unittest.TestCase):
         _ = write_config_fixture(self.settings, "host=fixture-mac\nmirror_root=~/fixture-mirrors\n")
         scans = self.root / "scans"
         commands = (
-            "df() { printf 'header\\nfs a b 164\\n'; }\n"
+            "osascript() { printf '176093659136\\n'; }\n"
             + "hostname() { printf 'fixture-mac\\n'; }\n"
             + "pgrep() { return 1; }\n"
             + f"lsof() {{ printf 'scan\\n' >> {shlex.quote(str(scans))}; "
@@ -111,7 +111,7 @@ class FloorSweepTests(unittest.TestCase):
         mirror = home / "mirrors/hana"
         _ = write_config_fixture(self.settings, "mirror_root=~/mirrors\n")
         _ = write_config_fixture(conf.path("build_admission"), "waiting_pass_seconds=12\n")
-        commands = ("df() { printf 'header\\nfs a b 164\\n'; }\n"
+        commands = ("osascript() { printf '176093659136\\n'; }\n"
                     + "hostname() { printf 'fixture-mac\\n'; }\n")
 
         def capture(arguments: list[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
@@ -151,7 +151,7 @@ class FloorSweepTests(unittest.TestCase):
         _ = write_config_fixture(self.settings, "mirror_root=~/mirrors\nfloor_sweep_timeout_s=2\nprobe_timeout_s=20\n")
         mirrors = (eligibility.LegacyMirrorName("first"), eligibility.LegacyMirrorName("second"))
         ready = eligibility.LegacyMirrorName("ready")
-        commands = ("df() { printf 'header\\nfs a b 164\\n'; }\n"
+        commands = ("osascript() { printf '176093659136\\n'; }\n"
                     + "hostname() { printf 'fixture-mac\\n'; }\n")
 
         def capture(arguments: list[str], deadline: offload.CommandDeadline) -> offload.CommandOutput:
@@ -183,7 +183,7 @@ class FloorSweepTests(unittest.TestCase):
         write_shell(shim, FIXTURE_PY)
         _ = write_config_fixture(self.settings, "mirror_root=~/mirrors\nfloor_sweep_timeout_s=180\nprobe_timeout_s=12\n")
         mirror = self.repository.legacy_mirror_name
-        commands = "df() { printf 'header\\nfs a b 164\\n'; }\n" + "hostname() { printf 'fixture-mac\\n'; }\n"
+        commands = "osascript() { printf '176093659136\\n'; }\n" + "hostname() { printf 'fixture-mac\\n'; }\n"
 
         def capture(arguments: list[str], deadline: offload.CommandDeadline) -> offload.CommandOutput:
             # The floor wait stays inside the probe time limit that admission keeps a reading for.
@@ -309,7 +309,7 @@ class FloorSweepTests(unittest.TestCase):
         shim = home / ".claude/scripts/lib/py"
         shim.parent.mkdir(parents=True)
         write_shell(shim, FIXTURE_PY)
-        script = "df() { printf 'Available\\n120\\n' | awk '{print \"0 0 0 \" $1}'; }\n"
+        script = "osascript() { printf '128849018880\\n'; }\n"
         script += "hostname() { printf 'fake-mac\\n'; }\n"
         script += offload.probe_script(self.repository)
         mirror = home / offload.remote_mirror(self.repository)
@@ -503,7 +503,7 @@ class FloorSweepCommandTests(OffloadCommandFixture):
         self.assertEqual(answer.returncode, 75, answer.stdout)
         self.assert_wire("declined", "disk")
         self.assertIn("floor sweep exited with status 7: cannot remove old mirrors", answer.stdout)
-        self.assertEqual(sum('df -g "$HOME"' in event["args"][-1] for event in self.events_for("ssh")), 2)
+        self.assertEqual(sum(free_space.IMPORTANT_USAGE_KEY in event["args"][-1] for event in self.events_for("ssh")), 2)
         self.assertEqual(self.events_for("rsync"), [])
         self.assertFalse(self.claim_file.exists())
 

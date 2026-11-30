@@ -3144,7 +3144,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
             runner.parent.mkdir(parents=True)
             _ = runner.write_text("#!/bin/sh\nexit 1\n")
             runner.chmod(0o700)
-            commands = "df() { printf 'header\\nfs a b 60\\n'; }\nhostname() { printf 'fixture-mac\\n'; }\n"
+            commands = "osascript() { printf '64424509440\\n'; }\nhostname() { printf 'fixture-mac\\n'; }\n"
 
             def capture(arguments: Sequence[str]) -> offload.CommandOutput:
                 result = subprocess.run(["/bin/sh", "-c", commands + arguments[-1]], capture_output=True,
