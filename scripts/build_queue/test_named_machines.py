@@ -172,8 +172,9 @@ class NamedMachineServiceTests(unittest.TestCase):
         case = self.service()
         case.role_for(named_machines.NotShowrunner("the unit verify"))
         self.assertEqual(case.replies(case.request(caller_supplied=True)), [wire.Refused(
-            "named machines (natedev, mac-linux) need a showrunner; the caller is the unit verify. "
-            + "Ask your showrunner for this run.")])
+            "List 845: a named machine needs a showrunner. This run names natedev, mac-linux, "
+            + "and the caller is the unit verify. Drop the machine names to use the configured machines, "
+            + "or ask your showrunner for this run.")])
         self.assertEqual(case.peers, [os.getpid()])
 
     def test_a_verify_target_pin_is_a_named_machine(self) -> None:
@@ -181,8 +182,9 @@ class NamedMachineServiceTests(unittest.TestCase):
         case.role_for(named_machines.NotShowrunner("a Codex worker"))
         request = case.request(names=None, route=target_config.PinnedTarget("mac-linux"))
         self.assertEqual(case.replies(request), [wire.Refused(
-            "named machines (mac-linux) need a showrunner; the caller is a Codex worker. "
-            + "Ask your showrunner for this run.")])
+            "List 845: a named machine needs a showrunner. This run names mac-linux, "
+            + "and the caller is a Codex worker. Drop the machine names to use the configured machines, "
+            + "or ask your showrunner for this run.")])
 
     def test_the_configured_default_and_a_showrunner_pass(self) -> None:
         cases = {
