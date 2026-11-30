@@ -33,12 +33,11 @@ from typing import Literal, TextIO, TypedDict, cast
 from scripts.lib import build_folders, conf
 from scripts.lib.descendants import adopt_descendants
 from scripts.lib.terminal_cells import print_table, seconds
-from scripts.production.gate import compile_bytecode, test_module_environment
+from scripts.production.gate import CHECKOUT_TEST_RUNS, compile_bytecode, gate_suite_parent, test_module_environment
 from scripts.test_times import task_cpu
 
 
 STAGE_START = Struct("d")
-OUTPUT_REPLAY_LIMIT_BYTES = 1024 * 1024
 # A test process outside a gate asks systemd for the deadline of its own direct test scope (sitecustomize).
 SCOPE_CHECK_START = ["busctl", "--user", "--timeout=5s", "get-property", "org.freedesktop.systemd1"]
 SCOPE_CHECK_UNIT = re.compile(r"/org/freedesktop/systemd1/unit/claude_2ddirect_2dtest_2d[0-9a-f]{32}_2escope")
@@ -124,8 +123,8 @@ def wait_for_stage(pid: int, deadline: float, timeout_s: float) -> tuple[int, fl
 def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, *,
             command_rows: bool) -> ModuleCost | StageTimeout:
     command = runner_command(tree, module)
-    # Each module gets its folder under the gate root, as in a gate. A session caller's TMPDIR is a protected root.
-    with build_folders.tool_folder("module-cost", build_folders.tmpfs_temporary_parent()) as temporary:
+    # Each module gets its folder under the gate's test-runs parent, as in a gate. A session caller's TMPDIR is a protected root.
+    with build_folders.tool_folder("module-cost", gate_suite_parent(tree, CHECKOUT_TEST_RUNS)) as temporary:
         root = Path(temporary)
         environment = test_module_environment(root, dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
         report = root / "times.json"
@@ -376,11 +375,12 @@ def main(argv: list[str] | None = None) -> int:
     request = parser.parse_args(argv, namespace=CostArguments())
     try:
         timeout_s = task_cpu.measurement_timeout_s()
+        replay_limit = conf.read("test_times").whole("module_cost.max_output_replay_bytes")
     except conf.Unusable as error:
         print(f"module_cost: {error}", file=sys.stderr, flush=True)
         return 1
     timeout_message = ""
-    with child_output(sys.stdout) as stdout, child_output(sys.stderr) as stderr:
+    with child_output(sys.stdout, replay_limit) as stdout, child_output(sys.stderr, replay_limit) as stderr:
         try:
             status = start_supervisor(request, timeout_s, stdout, stderr)
         except task_cpu.MeasurementTimeout as error:
@@ -392,14 +392,14 @@ def main(argv: list[str] | None = None) -> int:
 
 
 @contextmanager
-def child_output(stream: TextIO) -> Generator[TextIO]:
+def child_output(stream: TextIO, replay_limit: int) -> Generator[TextIO]:
     """Copy a limited snapshot and preserve the child's write offset."""
     stream.flush()
     with TemporaryFile(mode="w+", encoding="utf-8", errors="backslashreplace") as output:
         yield output
         descriptor = output.fileno()
         size = os.fstat(descriptor).st_size
-        limit = min(size, OUTPUT_REPLAY_LIMIT_BYTES)
+        limit = min(size, replay_limit)
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         offset = 0
         ends_with_newline = True

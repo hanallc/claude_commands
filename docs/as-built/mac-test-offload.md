@@ -78,7 +78,10 @@ The Mac gives the inner SSH client a private log and deletes it when the shell e
 When SSH exits 255 and the log contains only the connect error, the shell reports the error with a reserved status.
 The route checks the reserved status, the Mac marker, and empty standard output before it retries.
 The gate stream also retries status 0 with the exact connect diagnostic and no reply data.
-The probe, arm, and gate stream allow three attempts within the unreachable wait, with one second between attempts.
+The `ssh.connect_attempts` key in `config/mac_linux.conf` sets the attempt limit.
+It ships with a value of 3.
+The probe, arm, and gate stream apply the limit within the unreachable wait.
+They wait one second between attempts.
 The arm covers the gate stream's connect window and allows time for the arm reply and guest lock setup.
 The gate stream sends the remaining connect time to the Mac after the outer SSH hop starts the Mac shell.
 The Mac applies that time to the inner SSH hop. The sender declines the inner hop when less than one second remains.
@@ -86,7 +89,9 @@ The local stream enforces the deadline until the guest accepts the command.
 The guest acceptance line starts the transfer timeout and the bundle upload.
 If the deadline expires before acceptance, the queue uses the retry rule for an unconfirmed start.
 Cleanup continues until it gets end proof or the proof deadline expires.
-It waits one second between the first three connect attempts, then uses the normal proof interval before a new group.
+Cleanup applies the same attempt limit to each group.
+It waits one second between attempts in a group.
+It uses the normal proof interval before the next group.
 An interrupt preserves the proof deadline and the count of attempts in the current group.
 The hand-made command stream combines output and diagnostics and uses one stream attempt.
 
@@ -204,8 +209,9 @@ The runner starts the sandbox, and `dbus-run-session` if the guest has it, for t
 Only the JSON reply line goes to the reply descriptor, so other output cannot come before it.
 It makes a per-run tool folder under the copy's `target` directory.
 Bubblewrap binds the tool folder's `tmp` directory to `/tmp` and mounts a private tmpfs at `/dev/shm`.
-The gate in the guest uses the configured gate root (`roots.gate`, `/dev/shm`), as natedev does.
-So test folders are outside the copy and outside the guest user's home.
+The guest gate puts suite folders in `<build root>/test-runs/<repo>/<unit>/<copy>`.
+The guest reads its account build root before it changes `HOME` for the tests.
+It resolves the build root from the guest account's home.
 The guest removes the tool folder when the suite returns.
 A forced stop can leave the tool folder in the numbered copy.
 On a later allocation, the shared build folder allocator removes the folder if its lease owner has ended and the locks permit removal.
@@ -621,8 +627,14 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   It returns `LeftoversEnded`, `LeftoversRemain`, or `LeftoverCheckFailed`.
   A failed check or a remaining process keeps the remote claim.
 
-- `ssh_options(config)` sets `BatchMode=yes`, `ConnectTimeout`, and `ServerAliveInterval=15`.
+- `eligibility.ssh_options(config)` sets `BatchMode=yes`, `ConnectTimeout`, and `ServerAliveInterval=15`.
   It sets `ServerAliveCountMax` from `unreachable_wait_seconds` divided by 15, rounded up.
+  `offload.ssh_options` is the same function. `eligibility.mac_ssh_options()` reads the Mac settings for it.
+  The SSH and scp calls to the Mac in `mac_gate.py`, `mac_queue_run.py`, `mac_transport.py` and `mac_run.sh` use these options.
+  A long call (a clone, a removal, a copy) has no time limit; the keepalive ends it when the Mac stops answering.
+  A short call (a probe, a folder create, a commit check, a stop) also has the probe time limit.
+- Each offload `rsync` call gets `--timeout=<stall_timeout_seconds>` from `config/build_targets.conf` (120 s).
+  A copy that moves no data for that time fails. A slow copy that still moves data goes on.
   The native route uses one outage budget, `unreachable_wait_seconds` (600 s in `config/build_targets.conf`), from the first missed answer.
   Time spent on unanswered keepalives counts toward that budget.
   Reconnect checks use the same deadline and read the verdict for the original attempt.
@@ -958,10 +970,13 @@ A later publication removes temporary files from writers that have exited.
 Both scans report a temporary file removal error and continue with publication, including when the list path stays the same.
 If the rename succeeds and the directory sync fails, a later publication by the same list keeps that path. A new SSH attempt starts a new list with a new path.
 Floor rows require manual review. The removal command refuses those rows.
+If another process holds the floor lock, the service skips the sweep.
+Each key stays excluded until a new probe reads enough space for its disk floor.
 The evidence worker reads disk space and saved mirror processes in one SSH command per Mac probe cycle.
 The same command reports setup for each required mirror.
 Each step requires a successful setup result for its mirror.
-The worker reads local claims again after SSH.
+The worker reads local claims before and after SSH.
+If another process holds the claim lock, the worker skips the reading and retries on the next cycle.
 It attaches process evidence only to claims that match the records from before SSH.
 The keys that share the reading have the same observation time.
 The worker checks repository policy, session, and claim scope for each key.
@@ -983,6 +998,23 @@ The sweep checks free space after each group or whole folder and succeeds when i
 After the sweep, the offload checks free space against its admission minimum.
 The SSH attempt record confirms cleanup only after a successful receiver check.
 `--dry-run` lists the candidates. The Natedev floor still publishes a manual review list.
+
+Before reload, the service stops its active probe and sweep SSH groups.
+This includes the Mac Linux guest probe and the SSH probe for a saved provider claim.
+The service closes the shared launch gate before it stops any process group.
+The gate prevents new SSH and rsync launches during shutdown.
+Short local reads, including Git, can finish under their own time limits.
+Short `systemd-run` launchers can submit recovery units that systemd owns.
+The detached `recover-probe` helper keeps its own time limits.
+Ordinary SSH and Hana evidence can wait for the claim lock.
+The claim lock protects a small local record update.
+The service stops the evidence controller without joining a thread that can wait on an outside lock.
+The stopped controller refuses new remote commands after the lock releases.
+The service joins the Mac, guest, local evidence, recovery, and priority roster threads.
+The service waits for active alert senders under the sender time limit.
+It can leave the later ledger update for the next service start to recover.
+The replacement process ends the old threads at `os.execv`.
+An interrupted sweep releases the natedev floor lock and leaves the interruption message.
 
 `floor_claims.serve()` reads claims and mirror leases under `state.lock`.
 It builds the reply under the lock and prints after the lock closes.

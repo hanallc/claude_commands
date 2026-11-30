@@ -192,19 +192,16 @@ def _record_fields(record: WorktreeRecord) -> dict[str, object]:
 
 def cargo_liner_main(repository: Path) -> Path:
     """Require the main checkout of the local cargo-liner production."""
-    from scripts.production import production_doc, staff
+    from scripts.production import production_doc, session_staff, staff
 
     owners = [row for row in production_doc.local_production_documents() if row.name == CARGO_LINER_PRODUCTION]
     if len(owners) != 1 or not isinstance(owners[0].doc, staff.LiveDoc):
         raise Refused(1, "cargo-liner must have one local live production document")
     document = owners[0].doc.path
-    lines = document.read_text(encoding="utf-8").splitlines()
-    declared = Path(production_doc.production_field(lines, "Repository")).expanduser().resolve(strict=True)
-    main = git_files.at(declared)
-    if (main.git_dir != main.common_dir or git_files.locate(document.parent).common_dir != main.common_dir
-            or main_checkout(repository) != main.toplevel):
+    route = session_staff.showrunner_git(document)
+    if main_checkout(repository) != route.repository:
         raise Refused(1, f"{repository}: expected the cargo-liner production repository")
-    return main.toplevel
+    return route.repository
 
 
 def retarget_cargo_liner_records(repository: Path, integration_branch: str, receipt: Path,
@@ -1234,7 +1231,7 @@ class UnitFolderRename:
         """Move the remaining source folders and repair the new output paths."""
         if self.source.is_symlink() or self.destination.is_symlink():
             raise ValueError(f"{self.source}: expected real unit folders")
-        with move_lock(), ExitStack() as locks:
+        with move_lock(), ExitStack() as locks, ExitStack() as transcript_changes:
             sources = tuple(sorted(self.source.iterdir())) if self.source.is_dir() else ()
             checkouts = {item.name for item in sources if not item.is_symlink() and (item / ".git").is_file()}
             if self.destination.is_dir():
@@ -1244,6 +1241,10 @@ class UnitFolderRename:
                     if (journal is not None and journal.move.new == item and not os.path.lexists(old)
                             and journal.destination.matches(item)):
                         checkouts.add(item.name)
+            transcripts = [worktree_links.transcript_moves(self.source / name, self.destination / name)
+                           for name in sorted(checkouts)]
+            for change in transcripts:
+                change.require_idle()
             leases: dict[str, tuple[build_folders.HeldFolderRemovalLease, dict[str, build_folders.SidecarIdentity]]] = {}
             for name in sorted(checkouts):
                 old = self.source / name
@@ -1272,6 +1273,8 @@ class UnitFolderRename:
                                 str(item), str(target))
                     else:
                         _ = item.rename(target)
+            for change in transcripts:
+                _ = transcript_changes.enter_context(change.renaming())
             if self.destination.is_dir():
                 for item in sorted(self.destination.iterdir()):
                     if not item.is_symlink() and (item / ".git").is_file():
@@ -1340,7 +1343,6 @@ class UnitFolderRename:
             ensure_target_link(new, checked_output(layout))
         else:
             layout = UnassignedOutput()
-        worktree_links.link_transcripts(old, new)
         _ = _update_worktree_staff(old, new)
         if record is not None:
             head = git_files.head(git_files.at(new))
@@ -1551,6 +1553,7 @@ def _open_move(move: WorktreeMove, *, clone_members: tuple[Path, ...] = (), requ
         raise ValueError(f"{move.old}: invalid move destination {move.new}")
     if os.path.lexists(move.new):
         raise FileExistsError(f"{move.new}: worktree destination already exists")
+    _ = worktree_links.transcript_moves(move.old, move.new)
     before = FolderIdentity.read(move.old)
     entry = git_files.at(move.old)
     _ = _git_move_options(entry)
@@ -1733,7 +1736,7 @@ def _check_former_worktree_path(old: Path, new: Path) -> None:
 
 
 def _publish_move_source(journal: MoveJournal, protect: RenameGuard, source_lease: MoveNameLease,
-                         cleanup_names: RelocatedNames) -> tuple[MoveJournal, WorktreeRecord]:
+                          cleanup_names: RelocatedNames) -> MoveJournal:
     old, new = journal.move.old, journal.move.new
     new.parent.mkdir(parents=True, exist_ok=True)
     destination_exists = os.path.lexists(new)
@@ -1779,12 +1782,7 @@ def _publish_move_source(journal: MoveJournal, protect: RenameGuard, source_leas
                 raise ValueError(f"{member}: Git still points to the old clone store")
         _check_former_worktree_path(old, new)
         cleanup_names(journal)
-    worktree_links.link_transcripts(old, new)
-    _ = _update_worktree_staff(old, new)
-    record = _relocate_worktree_records(journal)
-    journal = replace(journal, stage=MoveStage.RELOCATED)
-    write_move(journal)
-    return journal, record
+    return journal
 
 
 def _update_worktree_staff(old: Path, new: Path) -> str:
@@ -1843,14 +1841,27 @@ def _finish_worktree_move(journal: MoveJournal, *, protect: RenameGuard,
         _check_former_worktree_path(move.old, move.new)
     if journal.stage is MoveStage.FINISHED:
         return journal
+    transcripts = worktree_links.transcript_moves(move.old, move.new)
+    transcripts.require_idle()
     if journal.stage is MoveStage.PLANNED:
-        journal, record = _publish_move_source(journal, protect, source_lease, cleanup_names)
+        journal = _publish_move_source(journal, protect, source_lease, cleanup_names)
     elif journal.destination.matches(move.new):
         cleanup_names(journal)
-        # An older journal can record the relocation before it moves the checkout record.
-        record = _relocate_worktree_records(journal)
     else:
         raise ValueError(f"{move.new}: destination identity changed during the move")
+    with transcripts.renaming():
+        if journal.stage is MoveStage.PLANNED:
+            _ = _update_worktree_staff(move.old, move.new)
+        # An older journal can record the relocation before it moves the checkout record.
+        record = _relocate_worktree_records(journal)
+        if journal.stage is MoveStage.PLANNED:
+            journal = replace(journal, stage=MoveStage.RELOCATED)
+            write_move(journal)
+        return _finish_move_output(journal, record)
+
+
+def _finish_move_output(journal: MoveJournal, record: WorktreeRecord) -> MoveJournal:
+    move = journal.move
     retained_copy = bool(journal.copy_tag) and journal.source.matches(journal.backup)
     if retained_copy:
         report_retained_folder(journal.backup, "the worktree moved to a new filesystem")
@@ -2284,10 +2295,6 @@ class ArchivedShowrunnerCheckout:
     name: str
 
 
-class ShowrunnerWithoutStaff(Enum):
-    HANA_MERGE_CHECKOUT = "the Hana merge checkout has no local showrunner row"
-
-
 class NoFlatOwner(Enum):
     NONE = "none"
 
@@ -2312,32 +2319,10 @@ class ShowrunnerAlreadyPlaced(Enum):
     CHECKOUT = "showrunner checkout at its model path"
 
 
-def _production_checkout(lines: list[str]) -> Path:
-    from scripts.production import production_doc
-
-    path = Path(production_doc.production_field(lines, "Showrunner checkout")).expanduser()
-    if not path.is_absolute():
-        raise production_doc.Refusal("Showrunner checkout must be an absolute path")
-    return path.resolve()
-
-
-def _archived_showrunner_checkouts(archive: Path) -> dict[Path, staff.StaffRow | ArchivedShowrunnerCheckout]:
-    from scripts.production import production_doc
-
-    checkouts: dict[Path, staff.StaffRow | ArchivedShowrunnerCheckout] = {}
-    for doc in sorted(archive.rglob("*-production.md")):
-        try:
-            path = _production_checkout(doc.read_text(encoding="utf-8").splitlines())
-        except (OSError, UnicodeError, production_doc.Refusal):
-            continue
-        checkouts[path] = ArchivedShowrunnerCheckout(doc.name.removesuffix("-production.md"))
-    return checkouts
-
-
 def _migration_names(trees: list[RegisteredTree], repos: dict[Path, RepositoryNames], mains: tuple[Path, ...],
                      snapshot: staff.StaffSnapshot, machine: str
                      ) -> tuple[MigrationShortNames, dict[Path, staff.StaffRow | ArchivedShowrunnerCheckout]]:
-    from scripts.production import production_doc, staff
+    from scripts.production import production_doc, session_staff, staff
 
     machines = conf.read_or_repository("machines")
     aliases = machines.words("aliases")
@@ -2349,7 +2334,7 @@ def _migration_names(trees: list[RegisteredTree], repos: dict[Path, RepositoryNa
         if (repo := repos.get(root)) is not None:
             checkout_words.setdefault(repo.word, set()).add(root.name)
     by_path = {tree.path: tree for tree in trees}
-    showrunners = _archived_showrunner_checkouts(Path.home() / "rust/hanadocs/archive")
+    showrunners: dict[Path, staff.StaffRow | ArchivedShowrunnerCheckout] = {}
     for row in snapshot.rows:
         if row.kind != "showrunner":
             continue
@@ -2369,10 +2354,8 @@ def _migration_names(trees: list[RegisteredTree], repos: dict[Path, RepositoryNa
             if name:
                 production_words.add(name)
         try:
-            checkout = _production_checkout(lines)
+            checkout = session_staff.showrunner_folder(doc)
         except production_doc.Refusal:
-            checkout = next((path for path in doc.resolve().parents if path in by_path), None)
-        if checkout is None:
             continue
         showrunners[checkout] = row if isinstance(row.doc, staff.LiveDoc) else ArchivedShowrunnerCheckout(row.name)
         if (tree := by_path.get(checkout)) is not None:
@@ -2736,8 +2719,7 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
             skipped[path] = _UNVERIFIED_SCRATCH
 
     short_names, showrunners = _migration_names(trees, repos, mains, snapshot, machine)
-    hana_merge = Path.home() / "rust/hana_catalyst"
-    protected_showrunners = frozenset(showrunners) | {hana_merge}
+    protected_showrunners = frozenset(showrunners)
     showrunner_moves: dict[Path, ShowrunnerMoveAdvice] = {}
     archived_sessions: worktree_links.SessionStarts | None = None
     missing: list[RegisteredTree] = []
@@ -2756,9 +2738,6 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
                 showrunner_moves[path] = advice
                 skipped[path] = (f"Nate's go required; {advice.fix.command}" if isinstance(advice.fix, FlatFixCommand)
                                  else advice.fix.reason)
-            continue
-        if path == hana_merge:
-            skipped[path] = ShowrunnerWithoutStaff.HANA_MERGE_CHECKOUT.value
             continue
         try:
             physical = locations.current(path)

@@ -18,8 +18,8 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -49,6 +49,16 @@ COST_INDEXES = (
     "CREATE INDEX IF NOT EXISTS calls_copy ON calls (copy, id)",
     "CREATE INDEX IF NOT EXISTS steps_build_group_history ON steps"
     + " (host, build_history_group, build_base, started_at_us) WHERE finished_s IS NOT NULL",
+)
+# Install these indexes on the current file without changing its schema hash.
+GATE_HISTORY_INDEXES = (
+    # Include the filter columns so SQLite can use a covering search.
+    "CREATE INDEX IF NOT EXISTS gate_modules_passing_history ON gate_modules"
+    + " (suite, module, started_at DESC, run_id DESC, attempt DESC, wall_s, status, restart)"
+    + " WHERE status = 0 AND restart = '' AND wall_s > 0",
+    "CREATE INDEX IF NOT EXISTS gate_runs_passing_history ON gate_runs"
+    + " (vcpus, max_jobs, started_at DESC, id DESC, wall_s)"
+    + " WHERE status = 0 AND aborted = 0 AND selection = 'full' AND step = 'gate' AND wall_s > 0 AND modules_run > 0",
 )
 # Step and call fields under a former name, read as the current name.
 FORMER_FIELDS = (("seat", "worker"), ("delegate_session", "unit_session"))
@@ -703,7 +713,7 @@ def update_lock_in(root: Path) -> Generator[None]:
 
 
 def schema_statements() -> list[str]:
-    """Return the SQL that defines every table, column, index, and view."""
+    """Return the schema SQL that determines the index file name."""
     statements = list(BOOKKEEPING_TABLES.values())
     for table, (columns, key, _) in TABLES.items():
         body = [f"{name} {kind}" for name, kind, _ in columns]
@@ -746,6 +756,15 @@ def remove_index(path: Path) -> None:
     path.unlink(missing_ok=True)
 
 
+def _restore_indexes(connection: sqlite3.Connection, statements: Sequence[str]) -> None:
+    indexes = {row[0] for row in cast(list[tuple[str]], connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'index'"
+    ).fetchall())}
+    for statement in statements:
+        if statement.startswith("CREATE INDEX") and statement.split(" ON ", 1)[0].split()[-1] not in indexes:
+            connection.execute(statement).close()
+
+
 def open_for_update(path: Path) -> sqlite3.Connection:
     """Open the schema, rebuild invalid tables, and restore missing indexes."""
     connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)
@@ -767,12 +786,7 @@ def open_for_update(path: Path) -> sqlite3.Connection:
         _ = connection.execute("BEGIN IMMEDIATE")
         create_schema(connection)
         _ = connection.execute("COMMIT")
-    indexes = {row[0] for row in cast(list[tuple[str]], connection.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'index'"
-    ).fetchall())}
-    for statement in schema_statements():
-        if statement.startswith("CREATE INDEX") and statement.split(" ON ", 1)[0].split()[-1] not in indexes:
-            _ = connection.execute(statement)
+    _restore_indexes(connection, (*schema_statements(), *GATE_HISTORY_INDEXES))
     spill_pages = conf.read("buildlog").whole("index_spill_pages")
     connection.execute(f"PRAGMA cache_spill = {spill_pages}").close()
     # SQLite reads the flag through 8 bits; ON enables spill and keeps the threshold.
@@ -1352,6 +1366,9 @@ def update_in(root: Path) -> int:
         current = index_path_in(root)
         counts = read_counts_in(root)
         if current.exists() and counts.name == current.name and counts.done > requested:
+            # An older updater can complete the refresh without installing the gate history indexes.
+            with closing(sqlite3.connect(current, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)) as connection:
+                _restore_indexes(connection, GATE_HISTORY_INDEXES)
             return 0
         started = counts.started + 1
         # This count is written before the first file read. A request that read a lower count can skip after it completes.

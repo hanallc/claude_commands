@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 
@@ -29,6 +29,7 @@ HOLD_PATH = "/send-hold"
 HOLD_HEADER = "X-Undo-Hold"
 REQUEST_HEADER = "X-Undo-Request"
 REPLAY_HEADER = "X-Undo-Replay"
+LIST_COMMIT_HEADER = "X-Undo-List-Commit"
 HOLD_FOLDER = ".review-link-holds"
 # The request headers that a replay needs. The handlers read the body, its type, and the origin checks.
 REPLAY_HEADERS = frozenset(("content-type", "origin", "host", "accept"))
@@ -47,6 +48,7 @@ class PendingFile(TypedDict):
     headers: dict[str, str]
     body: str
     due: float
+    accepted_list: NotRequired[Literal[True]]
 
 
 class ReleasedFile(TypedDict):
@@ -96,6 +98,13 @@ class HeldResponse:
     status: int
     content_type: str
     body: bytes
+
+
+@dataclass(frozen=True)
+class ListCommit:
+    path: str
+    body: bytes
+    proof: str
 
 
 @dataclass(frozen=True)
@@ -171,6 +180,7 @@ class Holds:
         self._lock: threading.Condition = threading.Condition()
         self._timers: dict[str, threading.Timer] = {}
         self._releasing: set[str] = set()
+        self._list_commits: dict[str, ListCommit] = {}
         # Results that the server could not write; the page reads them from memory.
         self._failed: dict[str, HeldResponse] = {}
         self._answering: int = 0
@@ -228,7 +238,7 @@ class Holds:
         return self._saved(path) if path.exists() else BadFile.UNREADABLE
 
     def hold(self, path: str, headers: Mapping[str, str], body: bytes, seconds: float, *,
-             request_id: str = "") -> HeldFields:
+             request_id: str = "", validate_list: Callable[[], None] | None = None) -> HeldFields:
         """Save a send or return its existing hold with the remaining Undo time."""
         hold_id = request_id or new_hold_id()
         if not valid_hold_id(hold_id):
@@ -252,9 +262,21 @@ class Holds:
                     return {"hold": hold_id, "seconds": 0}
                 saved["due"] = time.time()
                 seconds = 0
+            if validate_list is not None:
+                validate_list()
+                saved["accepted_list"] = True
             self._write(hold_id, saved)
             self._schedule(hold_id, saved["due"])
         return {"hold": hold_id, "seconds": seconds}
+
+    def take_list_commit(self, hold_id: str, path: str, proof: str) -> bytes | None:
+        """Return the accepted body to its release request once."""
+        with self._lock:
+            commit = self._list_commits.get(hold_id)
+            if commit is None or path != commit.path or not secrets.compare_digest(proof.encode(), commit.proof.encode()):
+                return None
+            del self._list_commits[hold_id]
+            return commit.body
 
     def _schedule(self, hold_id: str, due: float) -> None:
         timer = threading.Timer(max(0.0, due - time.time()), self._release, (hold_id,))
@@ -336,7 +358,10 @@ class Holds:
                 guarded = True
                 outcome = HoldReplayUnconfirmed()
                 try:
-                    outcome = self._replay(path, headers, body)
+                    if saved.get("accepted_list") is True:
+                        outcome = self._commit_list(hold_id, path, headers, body)
+                    else:
+                        outcome = self._replay(path, headers, body)
                 except TimeoutError:
                     # The handler can still finish after the replay stops waiting.
                     pass
@@ -344,6 +369,16 @@ class Holds:
                     outcome = HoldReplayUnconfirmed(f"The held send failed: {error}")
         finally:
             self._record_replay(hold_id, outcome, guarded=guarded)
+
+    def _commit_list(self, hold_id: str, path: str, headers: Mapping[str, str], body: bytes) -> HoldReplayOutcome:
+        proof = secrets.token_hex(32)
+        with self._lock:
+            self._list_commits[hold_id] = ListCommit(path, body, proof)
+        try:
+            return self._replay(path, {**headers, LIST_COMMIT_HEADER: proof}, hold_id.encode("ascii"))
+        finally:
+            with self._lock:
+                _ = self._list_commits.pop(hold_id, None)
 
     def _record_replay(self, hold_id: str, outcome: HoldReplayOutcome, *, guarded: bool) -> None:
         response = self._record_outcome(hold_id, outcome)

@@ -56,7 +56,6 @@ from scripts.production.production_doc import (
     EnrolledPaths, LegacyProduction, ProductionDocument, ProductionPathsError, Refusal, production_field,
     resolve_production_paths,
 )
-from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.review_links import image_store, review_events, review_later
 from scripts.agents import remote
 from scripts.worktree import worktrees
@@ -296,13 +295,13 @@ def _reviewed_merge_refs_by_doc(repo: Path, productions: Callable[[], Iterable[P
     refs: dict[Path, str] = {}
     for doc in docs:
         try:
-            lines = doc.read_text(encoding="utf-8").splitlines()
             if list_path(doc, record=record) is None:
                 continue
-            where = Path(production_field(lines, "Repository")).expanduser()
-            if common_git_directory(where) != common:
+            lines = doc.read_text(encoding="utf-8").splitlines()
+            location = session_staff.production_merge_git(doc, lines)
+            if common_git_directory(location.repository) != common:
                 continue
-            branch = production_field(lines, "Merge branch")
+            branch = location.branch
             if f"refs/remotes/origin/{branch}" in available:
                 refs[doc] = f"origin/{branch}"
         except (OSError, UnicodeError, ValueError, Refusal, ChangeReviewError):
@@ -1870,23 +1869,23 @@ def _found_repo(repos: Iterable[Path], sha: str) -> Path | None:
 @dataclass(frozen=True)
 class EnrolledReviewCheckouts:
     main: Path
-    integration: Path
+    repositories: tuple[Path, ...]
 
 
 def enrolled_review_checkouts(doc: Path, lines: list[str], *, record: staff.StaffSnapshot | None = None
                               ) -> EnrolledReviewCheckouts | LegacyProduction:
-    """Read historical checkout paths from the exact wrapped document."""
+    """Read the checkouts available for an enrolled production review."""
     if not staff.declares_merge_checkout(lines):
         return LegacyProduction()
     record = staff.snapshot() if record is None else record
     machine = remote.local_machine()
     if any(isinstance(row.doc, staff.WrappedDoc) and row.doc.machine == machine and row.doc.path == doc.absolute()
            for row in record.find(kind="showrunner")):
-        return EnrolledReviewCheckouts(Path(production_field(lines, MERGE_CHECKOUT_FIELD)).expanduser(),
-                                       Path(production_field(lines, "Showrunner checkout")).expanduser())
+        main = session_staff.showrunner_folder(doc)
+        return EnrolledReviewCheckouts(main, (main,))
     paths = resolve_production_paths(doc)
     if isinstance(paths, EnrolledPaths):
-        return EnrolledReviewCheckouts(paths.main, paths.integration)
+        return EnrolledReviewCheckouts(paths.main, (paths.main, paths.integration))
     raise ProductionPathsError(f"{doc}: enrollment changed during review")
 
 
@@ -1910,22 +1909,21 @@ class Tree:
             except Refusal as error:
                 raise ChangeReviewError(str(error)) from error
             if isinstance(paths, EnrolledReviewCheckouts):
-                repositories = (paths.main, paths.integration)
+                repositories = paths.repositories
             else:
-                legacy: list[Path] = []
-                for field in ("Repository", "Showrunner checkout"):
-                    try:
-                        legacy.append(Path(production_field(lines, field)).expanduser())
-                    except Refusal:
-                        continue
-                repositories = tuple(legacy)
+                try:
+                    location = session_staff.showrunner_git(doc)
+                except Refusal:
+                    continue
+                repositories = tuple(dict.fromkeys((location.repository, location.folder)))
+            try:
+                branch = session_staff.production_merge_git(doc, lines).branch
+            except Refusal:
+                continue
             for repo in repositories:
                 if repo not in self.repos:
                     self.repos.append(repo)
-                try:
-                    _ = self.targets.setdefault((repo, production_field(lines, "Merge branch")), doc)
-                except Refusal:
-                    pass
+                _ = self.targets.setdefault((repo, branch), doc)
 
     def landed_on(self, repo: Path, sha: str) -> Path | None:
         """The production whose merge branch has the commit on its first-parent line: where it merged.
@@ -3688,7 +3686,8 @@ def _run(options: CommandLine) -> int:
             selection = (CompletedStep(_words("merged", options.merged), _words("step", options.step))
                          if options.action == "live" else ReadinessScan())
             production = production_doc(options.production)
-            branch = options.merge_branch or production_field(production.read_text(encoding="utf-8").splitlines(), "Merge branch")
+            branch = options.merge_branch or session_staff.production_merge_git(
+                production, production.read_text(encoding="utf-8").splitlines()).branch
             rows = list_ready(Path(options.repo), production, branch,
                               review_list=Path(options.list).expanduser() if options.list else None,
                               selection=selection)
@@ -3721,7 +3720,7 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("--hold", action="append")
     try:
         return _run(cast(CommandLine, parser.parse_args(argv)))
-    except (ChangeReviewError, OSError, ValueError) as error:
+    except (ChangeReviewError, OSError, Refusal, ValueError) as error:
         print(error, file=sys.stderr)
         return 1
 

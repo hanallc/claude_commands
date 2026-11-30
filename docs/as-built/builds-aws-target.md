@@ -783,8 +783,8 @@ The trial folder's UUID supplies the id; `trial_branch_prefix` configures the pr
 At trial end, cleanup lists the trial's remote branch namespace and deletes each branch, including after errors and Ctrl-C.
 The trial installs no signal handler.
 Ctrl-C and terminal command exceptions stop the paired service.
-SIGTERM or SIGHUP to the terminal can skip branch cleanup.
-The separate trial service then runs to its normal end and cleans its boxes.
+SIGTERM or SIGHUP to a standalone terminal can skip branch cleanup.
+The trial controller can then run to its normal end and clean its boxes.
 The paired unit uses `ExecStopPost` with `aws_trial --paired-cleanup <folder>`.
 After a service stop, systemd runs this cleanup after killing the coordinator and its children.
 Cleanup requests termination for all recorded boxes before searching uncertain launches.
@@ -812,6 +812,30 @@ Guest expiry and the AWS expiry function remain independent termination controls
 AWS failures can delay termination beyond the configured expiry and confirmation timeout.
 Gate units also use `ExecStopPost` with `cloud_gate --cleanup`.
 Trials and gate runs use the same attempt cleanup code in `cloud_gate.py`.
+The caller records the exact unit name before it submits a worker or a cleanup command.
+A plain file in the attempt folder stores the registration.
+A detached run keeps a link to the registration in its runtime directory.
+A detached run stop and the queue action that calls it use this record after the local slice ends.
+Ctrl-C in the gate caller uses the same stop check.
+The worker and the cleanup command save their systemd invocation ID before they can use AWS.
+The stop reads the current invocation ID before it calls `systemctl --user stop` for the exact unit.
+The stop skips the unit when it reads a different invocation.
+The submission, cleanup submission, and stop use one lock in the attempt folder.
+Successful cleanup saves the invocation ID in its receipt.
+An invocation that started needs a matching receipt even after systemd collects its unit.
+An ended invocation without a receipt reports unconfirmed AWS cleanup and preserves the record.
+The stop saves the invocation ID in the `.ended` record when it confirms the end without a receipt.
+The detached run can then finish.
+Queue Kill shows `Stop unconfirmed` and logs the unit name.
+The dispatch journal keeps the queue claim while a registered controller has neither a matching receipt nor an end record.
+Reconciliation checks an ended caller's registered units before it checks for bookings.
+The paired trial sweep checks prior controller records even when they have no booking.
+The submission lock protects a trial whose caller is still active.
+The exact stop check records the end when systemd no longer knows the registered unit after a reboot.
+A unit that stays active reports a stop failure with the unit name.
+After any client exit without a matching receipt, the caller checks and stops the exact unit.
+A paired trial reports its recorded costs and unconfirmed cleanup after a stop failure.
+The worker checks for a stop before it starts work.
 The worker installs no signal handler.
 The ledger records each worker's PID, process start identity, and attempt folder.
 Reconciliation preserves live workers and workers whose identity cannot be read.
@@ -905,6 +929,16 @@ The queue offers AWS only when both the registry and the scaler settings enable 
 The live registry has no AWS scaler entry.
 
 The queue checks slot availability and daily spending room before it grants AWS.
+The availability and spending checks use `GateSpendingReader`.
+The reader reuses the decoded ledger, bills, and launch records while their file stamps match.
+After a ledger rewrite, it reuses unchanged observations and gate reservations.
+It validates changed rows and checks all rules that use more than one row.
+It decodes the full launch history when its file stamp changes.
+It checks the ledger stamp from the snapshot used for the decision.
+It refuses a booking if the cost files change during the check.
+It reuses closed gate prices and compute intervals for the retired builder when their inputs match.
+It recalculates the current booking, open charges, and bill eligibility for each request.
+The worker reads launch history again before it checks a start or saves costs.
 The budget check counts each current grant until the worker records its booking.
 The queue reads the registry again when it returns an unused grant or consumes launch permission.
 Prepared copies can run nightly suites and named modules on AWS.
@@ -958,6 +992,12 @@ It exits 80 if a launch remains possible and no test verdict is available.
 A complete gate failure keeps its failed result and gets no retry.
 An uncertain launch or termination keeps its cost reservation until reconciliation confirms the end.
 The route reports pending settlement to the queue while the launch remains uncertain.
+A SIGTERM or SIGINT during permission or execution triggers settlement for the exact claim and holder.
+The route keeps a validated verdict for that claim before it imports the record or prints the log.
+If import or log output fails, the route prints the error and keeps the verdict.
+The route omits the fallback launch row when it has a validated verdict.
+The gate defers stop signals from the start of settlement through the report.
+The original interrupt continues after the report.
 A completed AWS run with open settlement keeps its verdict and prints one warning on standard error.
 The stop cleanup looks up an unknown instance by client token.
 Cleanup accepts a saved termination for the same booking, region, and set of instances.
@@ -1459,6 +1499,12 @@ A G or VT type uses the G and VT quota. Other types use the Standard quota.
 The check uses quotas from the hourly snapshot within `price_max_age_seconds`.
 The worker prints `Cloud gate skips <type> in <region>` for a type above the median time limit.
 If that limit removes every variant, the gate refuses before launch.
+The median check uses past box times. The worker also checks the time left on this request.
+Before each launch send, it reserves the expected test time, measured startup time, AWS call timeout, and `result_margin_s`.
+The expected test time is the history stop limit divided by `gate_time_limit_factor`.
+The worker omits startup time when startup history is missing. It skips this check when the test history has no limit.
+A variant that passes the median check can still need more time than the request has left.
+The worker skips that variant and checks the next one. If an earlier send is uncertain, it keeps the booking for reconciliation.
 Within each group, variants with a current price come first, ranked by the expected USD per run.
 The user, 2026-11-14: "base our spot Requests on lowest price per run".
 If any variant has a current price, equal costs and unpriced variants follow the `instance_types` order, then input order.
@@ -1499,7 +1545,16 @@ Without applicable fresh prices, the gate preserves configured order except for 
 Placement reports AWS unavailable while every deployed variant with current Spot quota room has a zone refusal in its cooldown window.
 The window includes the recorded refusal time through that time plus `capacity_cooldown_seconds`.
 Placement reads this evidence from `cloud-gate-launches.jsonl`.
-`MaxSpotInstanceCountExceeded` and `VcpuLimitExceeded` affect every variant of the region.
+`MaxSpotInstanceCountExceeded` and `VcpuLimitExceeded` affect all variants in one region and Spot quota class.
+The launch walk skips the remaining variants in that pool after a quota refusal.
+A resumed walk reads the full launch history because workers can append older rows late.
+It rebuilds its skipped pools from quota refusals for the same attempt.
+A zone refusal advances to the next variant.
+The ledger keeps the latest refusal time for each pool when writes arrive out of order.
+The ledger clears the refusal early only when a valid launch reply confirms a request sent in a later second.
+The request must use the same pool. The ledger stores refusal times in whole seconds.
+The existing cooldown still applies after token recovery, a retry after an uncertain send, or box termination.
+The worker logs launch evidence before it reads the instance ID.
 Ranking reads the end of `cloud-gate-launches.jsonl` in 64 KiB blocks.
 It stops at the first row before the longer of the price-age and cooldown windows.
 The current two-hour window reads 65,536 bytes from a 750,584-byte local history file.

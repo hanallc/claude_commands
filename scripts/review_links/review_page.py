@@ -24,14 +24,15 @@ from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
 from scripts.for_you.action import ActionStore, ActionStoreError, REVIEW_PATH
-from scripts.lib.user_zone import CONF as USER_ZONE_CONF, user_zone
+from scripts.lib.user_zone import user_zone
 from scripts.production import change_review, change_routing, investigation, proposal_issue
 from scripts.production import record_store, staff, the_list, update_registration
 from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
 from scripts.rebuild import need
 from scripts.lib import urgency
-from scripts.review_links import change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_link
+from scripts.review_links import change_browser, change_page, console, for_you, page_frame, page_version, record_table
+from scripts.review_links import review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, send_hold, settings_page, staff_names
 from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, ReviewState, ReviewType, guard_source
@@ -434,8 +435,6 @@ def retain_record_assets(item: ReviewItem, status: change_page.DeliveryStatus,
 SUBMISSION_EVIDENCE_STYLE = """
 .review-attachments img{max-width:min(240px,100%);max-height:160px;object-fit:contain;margin-inline-end:8px}
 .page-state-box[data-submission-page-state]{margin:12px 0 0;padding:12px 14px}
-[data-submission-page-state]>details>summary{min-height:24px}
-[data-submission-page-state] .page-state{margin-top:8px}
 [data-submission-page-state] img{max-width:min(420px,100%);max-height:270px;object-fit:contain}
 """
 
@@ -462,17 +461,12 @@ def submission_assets(key: str, origin: new_item_dialog.ReviewSubmission) -> str
                 +'</p><dl>'+cells+'</dl><p>'+reading+'</p><p>'+html.escape(segments)
                 +'</p><strong>'+html.escape(evidence.tip_title)+'</strong><p>'+html.escape(evidence.tip_status)
                 +'</p><dl>'+tip+'</dl></section>')
-    page_data = origin.bug_page_data
-    if origin.page_state is not None:
-        screenshot = review_submissions.PAGE_SCREENSHOT
+    screenshot = review_submissions.PAGE_SCREENSHOT
+    if isinstance(origin.page_state, new_item_dialog.BugPageState) and screenshot in images:
+        page_data = origin.bug_page_data
         title = origin.page_state.title or (page_data.title if page_data else origin.page)
-        body += bug_page_state_box(key, origin.page_state, title, screenshot in images)
+        body += submission_screenshot(key, title)
         images = tuple(image for image in images if image != screenshot)
-    elif isinstance(evidence, new_item_dialog.PageDataEvidence):
-        page_data = evidence
-    if page_data is not None:
-        data = json.dumps(page_data.page_data(), ensure_ascii=False, indent=2)
-        body += '<section data-submission-evidence><h3>Page data</h3><pre>'+html.escape(data)+'</pre></section>'
     if images:
         links: list[str] = []
         for at, image in enumerate(images, 1):
@@ -487,26 +481,12 @@ def attachment_url(key: str, image: new_item_dialog.ImageReference) -> str:
     return html.escape(ATTACHMENT_PATH+'?'+urlencode({'key': key, 'id': image.id}), quote=True)
 
 
-def bug_page_state_box(key: str, state: new_item_dialog.BugPageState, title: str, captured: bool) -> str:
-    """Show the Bug screenshot and keep the page details in a disclosure."""
-    errors: list[str] = []
-    for count, label in ((len(state.notices), 'error line'), (len(state.script_errors), 'script error')):
-        if count:
-            errors.append(f'{count} {label}'+('' if count == 1 else 's'))
-    rows = (
-        ('Page', title), ('Filters', state.filters or 'None'),
-        ('Render time', 'Unavailable' if state.render_seconds is None else f'{state.render_seconds:.2f} s'),
-        ('Errors', ' · '.join(errors) or 'None'),
-    )
-    fields = ''.join(f'<dt>{label}</dt><dd>{html.escape(value)}</dd>' for label, value in rows)
-    figure = ''
-    if captured:
-        url = attachment_url(key, review_submissions.PAGE_SCREENSHOT)
-        caption = html.escape('Screenshot of '+title, quote=True)
-        figure = (f'<figure><a data-image-zoom href="{url}" target="_blank" rel="noopener">'
-                  f'<img src="{url}" loading="lazy" alt="{caption}"></a><figcaption>{caption}</figcaption></figure>')
-    return ('<section class="page-state-box" data-submission-page-state><details><summary>Page details</summary>'
-            f'<dl class="page-state">{fields}</dl></details>{figure}</section>')
+def submission_screenshot(key: str, title: str) -> str:
+    url = attachment_url(key, review_submissions.PAGE_SCREENSHOT)
+    caption = html.escape('Screenshot of '+title, quote=True)
+    return ('<section class="page-state-box" data-submission-page-state>'
+            f'<figure><a data-image-zoom href="{url}" target="_blank" rel="noopener">'
+            f'<img src="{url}" loading="lazy" alt="{caption}"></a><figcaption>{caption}</figcaption></figure></section>')
 
 
 def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_names.StaffNames,
@@ -599,7 +579,7 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
     sources = ReviewSourceStamps()
     sources.extend((folder/change_browser.MANIFEST, staff.record_path(), state_root(),
                     change_review.lists_directory(), urgency.state_dir(), conf.path('review_links'), conf.path('production'), conf.path('statusline'),
-                    Path(USER_ZONE_CONF), root / settings_page.SETTINGS_FILE))
+                    conf.path('user_zone'), root / settings_page.SETTINGS_FILE))
     zone = user_zone()
     token,initial = change_browser.browser_manifest(folder)
     members = staff.snapshot()
@@ -902,6 +882,7 @@ class ReviewSnapshotCache:
         self, request: (new_item_dialog.NewItemRequest | new_item_dialog.UnverifiedDraftRetry
                         | review_submissions.ListDraftSend), *,
         screenshot: new_item_dialog.SubmissionScreenshot = new_item_dialog.NO_PAGE_SCREENSHOT,
+        limits: new_item_dialog.NewItemLimits | None = None,
         capture_requested: bool = False,
         refusal: record_store.SubmissionError | None = None,
         capture_intent: new_item_dialog.SubmissionCaptureIntent = new_item_dialog.NoDeferredCapture.ABSENT,
@@ -929,15 +910,16 @@ class ReviewSnapshotCache:
                 if isinstance(request, review_submissions.ListDraftSend):
                     prepare = request.prepare
 
-                    def prepare_typed_draft() -> review_submissions.ListDraftFiling:
-                        draft = prepare()
+                    def prepare_typed_draft(submission_limits: new_item_dialog.NewItemLimits
+                                            ) -> review_submissions.ListDraftFiling:
+                        draft = prepare(submission_limits)
                         select_type(draft.request)
                         return draft
 
                     request = replace(request, prepare=prepare_typed_draft)
                 elif isinstance(request, new_item_dialog.NewItemRequest):
                     select_type(request)
-                saved = review_submissions.submit(request, members=members, screenshot=screenshot,
+                saved = review_submissions.submit(request, members=members, limits=limits, screenshot=screenshot,
                                                   capture_requested=capture_requested, refusal=refusal,
                                                   capture_intent=capture_intent, capture_target=capture_target,
                                                   initial_delivery=initial_delivery)
@@ -1577,27 +1559,19 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
                + '<template data-card-body>' + body + '</template>'
                + '<div data-card-settings hidden>' + html.escape(settings) + '</div>'
                + '<script>' + page_frame.ACTION_STATUS_SCRIPT + record_table.DATE_TIME_SCRIPT + page_frame.MOTION_SCRIPT
-               + page_frame.CARD_SUBMIT_SCRIPT + record_table.DETAIL_SCRIPT + REVIEW_CARD_SCRIPT + CARD_VIEW_SCRIPT + '</script>')
+               + page_frame.CARD_SUBMIT_SCRIPT + page_frame.SAVE_TIMEOUT_SCRIPT + record_table.DETAIL_SCRIPT + REVIEW_CARD_SCRIPT + CARD_VIEW_SCRIPT + '</script>')
     return change_page.document(content, 'Review card')
 
 
 def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: float) -> bytes:
     """Build the controls and compact index without any card body."""
-    show = 'open'
+    show = SHELL_SHOW
     entries = snapshot.entries
     owners = {entry['owner']:(entry['ownerName'], entry['ownerHtml']) for entry in entries}
     owners.update({entry['sourceOwner']:(entry['sourceName'], entry['sourceHtml'])
                    for entry in entries if entry['type'] in review_items.INVESTIGATION_TYPES})
     owner_chips = [record_table.Chip(f'staff:{owner}', markup or html.escape(name), owner_name=name)
                    for owner, (name, markup) in sorted(owners.items(), key=lambda pair: pair[1][0].casefold())]
-    type_chips = [*(record_table.Chip(kind, icon(kind) + LABELS[kind]) for kind in TYPE_CHIPS),
-                  *(record_table.Chip(kind, icon(kind) + LABELS[kind], hidden=True)
-                    for kind in review_items.QUESTION_TYPES),
-                  record_table.Chip('investigations', 'Investigations and Bugs', hidden=True)]
-    headers = ''.join(f'<th scope="col" aria-sort="none"><button type="button" data-sort="{index}">{label}'
-                      +'<span data-sort-mark aria-hidden="true"></span></button></th>' for index, label in enumerate(HEADERS))
-    search = ('<div class="record-filter-words"><label class="list-search-label" for="list-search">Search</label>'
-              '<input type="search" id="list-search" placeholder="Filter by id or words"></div>')
     content = (record_table.STYLE+record_table.DATE_TIME_STYLE+STYLE
         +f'<div data-review data-version="{snapshot.version}" data-show="{show}" data-refresh-seconds="{snapshot.refresh_seconds}" '
         +f'data-request-timeout-seconds="{snapshot.request_timeout_seconds}" '
@@ -1607,31 +1581,16 @@ def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: 
         +f'data-title-limit="{snapshot.title_limit}" data-zone="{html.escape(snapshot.zone.key, quote=True)}" '
         +f'data-later="{html.escape(json.dumps(dict(snapshot.later)), quote=True)}" '
         +f'style="--list-log-max-height:{snapshot.log_max_height_rem}rem">'
-        +page_frame.title('Review', 'review', status_companion=search)
-        +'<div class="review-queue">'
-        +record_table.chip_row('Type', type_chips, 'all')
-        +'<template data-review-bug-icon>'+icon(ReviewType.BUG)+'</template>'
-        +record_table.chip_row('Show', SHOW_CHIPS, show)
+        +page_frame.title('Review', 'review', SCRIPT_VERSION, status_companion=SHELL_SEARCH)
+        +SHELL_FILTERS
         +record_table.chip_row('Owner', owner_chips, 'all', encode_values=True)
-        +'<div class="list-filters">'
-        +'<button type="button" data-clear-linked-reviews aria-label="Clear linked reviews filter"'
-        +' aria-pressed="true" hidden>Linked reviews <span aria-hidden="true">×</span></button>'
-        +'</div><p data-missing-item role="status" hidden></p><p data-hidden-action-status role="status" hidden></p>'
-        +'<p data-review-notice role="status" hidden></p><ul data-review-source-notices'+('' if snapshot.notices else ' hidden')+'>'
+        +SHELL_NOTICES
+        +'<ul data-review-source-notices'+('' if snapshot.notices else ' hidden')+'>'
         +''.join('<li>'+html.escape(notice)+'</li>' for notice in snapshot.notices)+'</ul>'
         +'<ul data-for-you-notices hidden>'
         +''.join('<li>'+html.escape(notice)+'</li>' for notice in snapshot.action_notices)+'</ul>'
         +'<script type="application/json" data-review-index>'+index+'</script><script>'+CARD_REQUEST_SCRIPT+'</script>'
-        +'<div class="list-table"><table aria-label="Review">'
-        +CARD_COLUMNS+'<thead><tr>'+headers+'</tr></thead>'
-        +'<tbody data-window-before></tbody><tbody data-window-after></tbody>'
-        +'</table><p data-empty hidden>No items in this view.</p></div></div></div>'
-        +record_table.render_inline_detail()
-        +'<div class="review-drafts" hidden><ul id="review-draft-list" aria-label="Unsaved Review words" tabindex="0" hidden></ul>'
-        +'<button type="button" data-review-draft-toggle aria-controls="review-draft-list" aria-expanded="false"></button></div>'
-        +page_frame.console_dialog('review-bug-dialog', 'review-bug-title', 'List item',
-                                   '<iframe title="List item"></iframe>', body_class='review-bug-content')
-        +'<script>'+SCRIPT+'</script>')
+        +SHELL_TABLE+record_table.render_inline_detail()+DRAFT_CONTROLS+'<script>'+SCRIPT+'</script>')
     return page_frame.rendered(change_page.document(content, 'Review'), started, read_at)
 
 
@@ -1835,12 +1794,13 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                 question = change_browser.WaitingQuestion(key, review_items.name(item.owner, members), source.record,
                     update_registration.question_source(route.production), item.owner, review_items.name(source.record.asker, members))
 
-                def validate_question() -> None:
+                def verify_legacy_question_revision() -> None:
                     current = review_items.read_current(root, retained, members)
                     _ = validate_revision(current, members, question_route=route)
 
                 delivery, answer = change_browser.submit_question(
-                    question, action, words, status, save=change_browser.ExactQuestionSave(validate_question), route=route)
+                    question, action, words, status, save=change_browser.ExactQuestionSave(verify_legacy_question_revision),
+                    route=route)
             if outcome == 'question':
                 if studio_target is NoStudioQuestion.ABSENT:
                     with review_items.after_store_write(item.key):
@@ -2561,13 +2521,13 @@ const reviewSaveAttemptHeader=''' + json.dumps(SAVE_ATTEMPT_HEADER) + r''';
 const reviewSaveUnconfirmed=''' + json.dumps(send_hold.MAY_HAVE_LEFT) + r''';
 const reviewHeldUndone=''' + json.dumps(send_hold.HoldState.UNDONE.value) + r''';
 const reviewHeldMissing=''' + json.dumps(send_hold.HoldState.MISSING.value) + r''';
-function reviewRequestSignal(){
+function reviewRequestSeconds(){
  const page=document.querySelector('[data-review], [data-list]');
  const cardSettings=document.querySelector('[data-card-settings]');
- const seconds=cardSettings ? JSON.parse(cardSettings.textContent).requestTimeoutSeconds :
+ return cardSettings ? JSON.parse(cardSettings.textContent).requestTimeoutSeconds :
   Number(page?.dataset.requestTimeoutSeconds) || 10;
- return AbortSignal.timeout(seconds*1000);
 }
+const reviewRequestSignal=()=>AbortSignal.timeout(reviewRequestSeconds()*1000);
 function reviewSaveOutcomeChanged(key,draft,result){
  presentReviewSaveOutcome(key,draft,result);
  const row=document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
@@ -2602,6 +2562,7 @@ async function saveReviewAction(data,{
   form.showFeedbackRetry(data);
  };
  const attempt=newSaveAttempt();
+ const seconds=reviewRequestSeconds();
  let conflict=false,confirmed=false,response,result;
  const noteFailure=(reason,outcomeUnknown,failedAttempt=attempt,retryDelivery=false)=>{
   const body=new URLSearchParams({row:key,token:data.get('token'),feedback:data.get('feedback'),
@@ -2620,9 +2581,9 @@ async function saveReviewAction(data,{
   if(shownReceiver!==undefined) data.set('receiver',shownReceiver ?? '');
   const saveAction=saveOnly || action==='validate' || (later && !data.get('feedback').trim());
   sending?.();
-   const options={method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt}};
-   response=retrying ? await fetch(url,options) :
-    await hold.post(url,options,saveAction ? null : shownReceiver ?? receiver);
+  const options={method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt}};
+  response=retrying ? await fetch(url,{...options,signal:reviewRequestSignal()}) :
+   await hold.post(url,{...options,requestTimeoutSeconds:seconds},saveAction ? null : shownReceiver ?? receiver);
   void flushReviewSaveReports();
   conflict=response.status===409;
   result=await response.json().catch(()=>null);
@@ -2672,7 +2633,7 @@ async function saveReviewAction(data,{
    const refusedAttempt=typeof result?.failure_attempt==='string' ? result.failure_attempt : undefined;
    if(lostReply && !refusedAttempt){
     if(carriesOptionalWords && !draft?.deliveryRetry) offerFeedbackRetry();
-    unconfirmed(reviewSaveUnknown);
+    unconfirmed(saveTimeoutWords(error,seconds) || reviewSaveUnknown);
     noteFailure(error.message,true);
     return;
    }
@@ -3172,9 +3133,13 @@ const view=createRecordTable({...reviewPlaceOptions,...reviewRecordLinks,content
   updateReviewChips(rows,filters,matches,count);
  }
 });
-async function afterRowAnimations(run,current=()=>true){
- while(current() && view.hasActiveRowAnimations) await view.settled();
- if(current()) return run();
+async function afterRowAnimations(run,current=()=>true,pauseForTyping=()=>{}){
+ while(current()){
+  if(view.hasActiveRowAnimations){await view.settled();continue;}
+  const pause=pauseForTyping();
+  if(!pause) return run();
+  await pause;
+ }
 }
 // Wait for the table update and its row fades before a draft copy changes the layout.
 presentReviewDraftCopy=update=>queueMicrotask(()=>{void afterRowAnimations(update);});
@@ -3403,7 +3368,7 @@ function bindForm(row){
     else view.showActionResult(row,submission,key,result);
    };
    const settle=async()=>{
-    pendingSaves.delete(key);setCardSubmitting(form,false);drawSaveState(key);
+    pendingSaves.delete(key);setCardSubmitting(form,false);drawSaveState(key);pageRefresh.changed();
     reviewDraftsChanged();
     if(isDeferredLink(key)){
      const link=deferredLink;
@@ -3589,26 +3554,29 @@ function revealNewItem(){
  notice.textContent='The current filters hide '+id+'.';notice.hidden=false;
  return false;
 }
-async function refresh(_supersede=false,current=()=>true){
+async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  try{
-  return await refreshReview(current);
+  return await refreshReview(current,pauseForTyping);
  }catch(error){
   if(current() && view.openItem) view.itemError('Review could not refresh: '+error.message);
   throw error;
  }
 }
-async function refreshReview(current){
+async function refreshReview(current,pauseForTyping){
  const hasOpenDraft=()=>Boolean(recordDetails(view.openItem)?.querySelector(
   '[data-review-feedback-retry],[data-review-saved-draft]'));
  const canApply=()=>!pendingSaves.size && !dateTimePickerOpen(document) && !hasOpenDraft() && current();
- if(!canApply()) return;
  const options={cache:'no-store',signal:reviewRequestSignal()};
  const delivery=view.deliveryRequest(),query=new URLSearchParams({version:'1'});
  if(delivery) query.set('delivery',delivery.delivery);
  const response=await reviewFetch(location.pathname+'?'+query,options);
  if(!response.ok) throw new Error('HTTP '+response.status);
  const version=await response.json();
- if(!canApply()) return;
+ const pause=pauseForTyping();
+ if(pause) await pause;
+ if(!current()) return;
+ const newer=reloadForNewScript(version.script,()=>pendingSaves.size>0);
+ if(newer || !canApply()) return newer;
  view.itemError('');
  const finishDelivery=async()=>{
   if(!delivery || version.delivery_pending!==false) return;
@@ -3622,7 +3590,7 @@ async function refreshReview(current){
    if(view.openItem?.dataset.bodyLoaded==='failed') delete view.openItem.dataset.bodyLoaded;
    view.preserveRecordRowTop(()=>view.apply(false));revealNewItem();await finishDelivery();
    content.dispatchEvent(new Event('review-refreshed'));return version.facts;
-  },canApply);
+  },canApply,pauseForTyping);
  }
  const fresh=await reviewFetch(location.pathname+'?'+new URLSearchParams({index:'1',version:version.version,'for-you':'1'}),options);
  if(!fresh.ok) throw new Error('HTTP '+fresh.status);
@@ -3631,7 +3599,7 @@ async function refreshReview(current){
   view.preserveRecordRowTop(()=>applyReviewIndex(payload));
   await finishDelivery();
   return {...payload.facts,answeredAt:version.facts.answeredAt};
- },canApply);
+ },canApply,pauseForTyping);
 }
 function applyReviewIndex(payload){
  focusAfterLoad=rememberFocus();
@@ -3928,3 +3896,37 @@ window.consoleNavigate=place=>{
  location.hash=recordPlaceParams(reviewPlaceOptions,target).toString();
 };
 })(legacyReviewPlace);''')
+# The fixed shell markup. A refresh reads only the index and card bodies, so a change here needs a reload.
+SHELL_SHOW = 'open'
+SHELL_SEARCH = (
+    '<div class="record-filter-words"><label class="list-search-label" for="list-search">Search</label>'
+    + '<input type="search" id="list-search" placeholder="Filter by id or words" data-reload-safe></div>')
+SHELL_TYPE_CHIPS = (*(record_table.Chip(kind, icon(kind) + LABELS[kind]) for kind in TYPE_CHIPS),
+                    *(record_table.Chip(kind, icon(kind) + LABELS[kind], hidden=True)
+                      for kind in review_items.QUESTION_TYPES),
+                    record_table.Chip('investigations', 'Investigations and Bugs', hidden=True))
+SHELL_FILTERS = ('<div class="review-queue">'
+                 + record_table.chip_row('Type', SHELL_TYPE_CHIPS, 'all')
+                 + '<template data-review-bug-icon>'+icon(ReviewType.BUG)+'</template>'
+                 + record_table.chip_row('Show', SHOW_CHIPS, SHELL_SHOW))
+SHELL_NOTICES = (
+    '<div class="list-filters">'
+    + '<button type="button" data-clear-linked-reviews aria-label="Clear linked reviews filter"'
+    + ' aria-pressed="true" hidden>Linked reviews <span aria-hidden="true">×</span></button>'
+    + '</div><p data-missing-item role="status" hidden></p><p data-hidden-action-status role="status" hidden></p>'
+    + '<p data-review-notice role="status" hidden></p>')
+SHELL_TABLE = (
+    '<div class="list-table"><table aria-label="Review">' + CARD_COLUMNS + '<thead><tr>'
+    + ''.join(f'<th scope="col" aria-sort="none"><button type="button" data-sort="{index}">{label}'
+              + '<span data-sort-mark aria-hidden="true"></span></button></th>' for index, label in enumerate(HEADERS))
+    + '</tr></thead><tbody data-window-before></tbody><tbody data-window-after></tbody>'
+    + '</table><p data-empty hidden>No items in this view.</p></div></div></div>')
+DRAFT_CONTROLS = (
+    '<div class="review-drafts" hidden><ul id="review-draft-list" aria-label="Unsaved Review words" tabindex="0" hidden></ul>'
+    + '<button type="button" data-review-draft-toggle aria-controls="review-draft-list" aria-expanded="false"></button></div>'
+    + page_frame.console_dialog('review-bug-dialog', 'review-bug-title', 'List item',
+                                '<iframe title="List item"></iframe>', body_class='review-bug-content'))
+SHELL_PARTS = (SHELL_SEARCH, SHELL_FILTERS, SHELL_NOTICES, SHELL_TABLE, record_table.render_inline_detail(), DRAFT_CONTROLS)
+VERSION_PARTS = (change_page.DOCUMENT_ASSETS, record_table.STYLE, record_table.DATE_TIME_STYLE,
+                 STYLE, CARD_REQUEST_SCRIPT, *SHELL_PARTS, SCRIPT)
+SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)

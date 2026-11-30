@@ -76,41 +76,66 @@ JSON status lists the names under `kept_workers`.
 `agents resume --production SHOWRUNNER` resumes its units.
 It reports each held row and its holder when known.
 It resumes the available rows and returns exit 2 if a row lock blocks a resume.
-Resume sends a running director one continuation per pause.
+The receiving machine uses one pause lock per unit, showrunner, or producer for hold changes.
+Director deliveries, queue drains, and review releases use the same lock.
+1. Resume takes the staff row operation lock. Each hold change then takes the pause lock before the staff record lock.
+2. A keyed send takes its delivery lock before the pause lock. It takes the message state lock to save delivery evidence.
+3. An ordinary send takes the pause lock before it reads or writes message and review state.
+4. A review release takes the pause lock before the review state lock. It tries the review delivery lock when it reserves the messages.
+
+If the Mac is the remote receiving machine, the staff CLI forwards the hold change to it.
+The Mac takes the pause lock, then asks the owner to write the staff record.
+The hold commands use the staff record lock and bypass the staff operation lock.
+The hold saves normal messages, urgent messages, and worker results in one open file per director.
+Queue drains and review releases transfer waiting reports to the same file.
+Both queue drains use the message's saved ID to prevent a second copy in the hold after an interrupted drain.
+A printed queue drain delivers at least once. A stop after output and before row removal can print a row twice. Only older senders queue continuations for this path.
+If the native queue drain cannot read the staff record, it raises the read error and leaves its rows in place.
+The sender releases the pause lock before it sends a failed lookup notice.
+Resume omits socket replies with a delivery receipt and leaves unconfirmed replies for the socket drain to archive.
+The sender reports the file path with `KEPT`.
+The pause notice can reach a paused director.
+The keyed continuation and follow-up require an active director. The sender delivers both directly.
 Resume saves the pending message and clears the pause in one staff write before calling the sender.
+The sender moves queued reports and ready review releases into the hold under the pause lock.
+It seals the batch before delivery and names the sealed file in the continuation.
+The director stays held until the continuation has an acceptance receipt, including after a crash before transport.
+After acceptance, the sender uses a second key to send one notice for reports that arrived after the seal.
+A retry checks each receipt and sends only the notice that still needs delivery.
 A retry recovers the pending continuation even when the director is active.
-A durable send, queue entry, or review entry completes the pending resume.
+When the required messages have acceptance receipts, resume clears its pending record.
 A remote send saves its destination before delivery.
 A retry checks the remote receipt before it looks for a live director.
 A lost reply keeps the resume pending until the sender can confirm acceptance.
-A retry can reclaim a relay if its owner died before the socket write.
-An unconfirmed socket write keeps the resume pending.
-Review release publishes the continuation once and can retry the notice.
+A retry can reclaim a relay if its owner exits before the relay records `relay-unconfirmed`.
 Resume skips worker restoration for a director paused with `--keep-workers`.
-A worker message to a paused director waits in the director's transcript until resume.
 A paused director on the other machine gets the continuation message without a local liveness read.
 The machine comes from its worktree or its showrunner document.
 A stopped paused director starts through the shared resume path, including its requested `--to` account.
+Start a stopped paused director from another pane so the command can send its continuation after the start.
 With `--keep-workers`, resume requires a live staff recipient for its continuation.
-If its socket is unavailable, the send fails and leaves no queued continuation.
-Definite delivery failure restores the same pause record.
+If the socket is unavailable, the send fails.
+Definite continuation failure restores the same pause record.
+The next continuation includes the held messages and any messages saved after the pause returns.
 Uncertain delivery keeps the pending resume for a retry.
-A failed start or a start exception also restores the pause record.
+A new pause keeps the key and file for a sealed continuation that still needs a receipt or a follow-up.
+The next resume uses the same key.
+A manual pause clear or an exit saves a pending continuation when the director has held messages.
+The command starts the exited director before it sends that continuation.
+Start an exited director with held messages from another pane.
+A failed start leaves the hold record in place.
+The prompt hook records review activity even when the pause lock is busy.
 
 #### Continuation crash limits
 
-The rule is visible pending over double send.
-Claude Code has no atomic keyed input write, so a sender cannot prove whether a killed attempt was accepted.
-Three crash windows remain.
+If Claude Code cannot confirm a keyed input write, the sender keeps the continuation or follow-up pending.
 
-1. A `send.py pending` drain killed after it flushes a queued continuation and before it rewrites the queue sends it again on the next drain. Every queued message has this window.
-2. The resume stays pending if the sender dies after it saves `relay-unconfirmed` and before `record_once` saves acceptance.
-3. A sender stopped after it saves the Mac destination and before SSH, followed by a director move, leaves the resume pending. A retry does not send.
+1. A retry after `relay-unconfirmed` keeps the notice pending. This also applies if the socket received zero bytes.
+2. A director can move after the sender saves a remote destination and before it runs SSH. The resume stays pending at the saved destination.
 
 A pending resume exits non-zero and keeps its record.
 Resume starts an exited director through the shared role-account path and removes its exit record after success.
-The Claude prompt hook reads the director hold for every prompt source.
-It adds the hold instruction and preserves the message in the transcript.
+The Claude prompt hook adds the hold instruction to prompts that reach a paused director, including the pause notice.
 An own-pane resume resolves the agent executable before it removes the exit record.
 It executes that path directly. A missing executable retains the exit record.
 The stop hook skips the automatic continuation for that director.
@@ -280,14 +305,10 @@ A user command takes a row that another operation holds:
 
 1. The command moves the free rows at once, and keeps no lock on a held row.
 2. A row is held when another process holds its row lock, or when it is in the restart record while a restart is active.
-3. At its first try on a held row, the command writes its own request without the row lock.
-   The request records the pid and process start of the command.
-4. A move that holds the row reads the request before its stop and drops the row as `not moved: a newer move ran`.
-5. If that move is already past its check, it finishes first.
-6. The command tries the held rows again after each poll and moves each row when it is free.
-7. If its claim is missing or has another request ID, a newer move ran.
-   The command then stops its wait for that row as `not moved: a newer move ran`.
-   This is the placeholder (x) default: a newer move by hand wins over an older one.
+3. The command joins the row's queue at its first try. The queue records its PID and process start.
+4. The first hand move in the queue can claim a held row. A later hand move waits for it.
+5. An automatic move checks its claim before the stop. If a hand move replaced it, the automatic move skips the row.
+6. The command tries the held rows after each poll and moves a row when it becomes free.
 
 A user claim is live while the process that wrote it lives, or while that process cannot be read.
 A command that cannot read its own process start after two reads records no start.
@@ -297,32 +318,41 @@ It drops that row as `not moved: a newer move ran` at once and does not wait.
 The claim of a killed command does not stop an automatic move.
 Each check and write of a request file holds the `latest-requests.lock` file beside the request folder.
 Plain reads, such as the ownership check of the detached child and the list of pending moves, do not take the lock.
-So an automatic move cannot write over a live user claim, and only a newer move removes or replaces it.
-`accounts.py move <session> <account>` on a session already on that account removes the claim, so an older waiting command stops its wait.
+The `latest-requests.lock` file also protects changes to the hand move queue.
+An automatic move cannot replace a live hand move claim or pass a live hand move in the queue.
 
 The restart record check keeps the move out of the gap between the stop and the start of a restart.
 The restart record is the shared list of rows to restart, and it can keep rows that an earlier stop saved.
 While any restart is active, a user command waits for each row in the record, and an automatic move reports it as busy.
-A limit stops the wait for a holder that is hung.
-The limit counts from the start of the command, so the move of the free rows uses part of it.
-The detached child counts the limit from the start of its parent, from the `--waited-seconds` handoff value.
-The limit is the sum of these settings in `config/shutdown.conf`.
-
-- `stop_grace_seconds`
-- `kill_grace_seconds`
-- `move_stop_margin_seconds`
-- `upkeep_row_wait_seconds`
-- `restart_record_lock_seconds`
-- `holder_exit_seconds`
-- `own_pane_shell_seconds`
-- `start_seconds`
-- `opening_prompt_seconds`
-- `stay_seconds`
-
-At the limit, the command tries the held rows one last time.
-For each row that is still held, it removes its request and gives the batch command with `--user-command`.
-The result names the holder pid and command when the row lock names them.
-Otherwise it gives the reason of the last try, for example `a restart holds this row`.
+A hand move starts its `move.stuck_seconds` timer when it first records a held row. The default is 60 seconds.
+A detached hand move requires the parent's monotonic deadline from `--move-deadline`.
+If the parent finds no held row, it sets the deadline at handoff.
+A detached automatic move takes no deadline.
+The child takes every claim before it confirms readiness. The parent cleans up untaken claims if the handoff fails.
+On the Mac, the child waits for the parent to acknowledge readiness before it starts a move.
+If a hand move includes a held row and the caller, the parent transfers the batch before it reads source accounts.
+The child starts the watch when it records a held row and keeps the parent's deadline.
+A separate deadline check can prove and signal holders while the move prepares or starts a free row.
+The watch drops a row as soon as the move takes it.
+Before each signal, the watch checks that the move still waits for the row.
+The row lock record and the restart holder record include the PID, command, and process start.
+The move can signal a restart only if it has a valid holder record and still holds the selected row.
+Between stop and start, the restart holds a separate lock for each row it stopped. It releases that lock when it takes or refuses the row for start.
+A holder record error reports one anomaly. The restart continues.
+On Linux, the move checks the lock file's device and inode, write access, and the `flock` entry in `/proc`.
+Linux sends each signal through a pidfd.
+On the Mac, the move checks the descriptor with `lsof`. It needs a matching live record when `lsof` gives no lock state.
+On the Mac, a short gap remains between the process start check and the signal.
+The move excludes its own process and descendants. Readers and processes that only wait for the lock do not qualify.
+The move sends `SIGTERM` to all proved holders before one wait of `kill_grace_seconds`.
+After the wait, the move sends `SIGKILL` only to a process that still holds a proved lock.
+If it sends no `SIGKILL`, the move checks the same process for exit again.
+Each confirmed holder exit lets the move retry that row for up to `upkeep_row_wait_seconds`.
+The move retries recovered rows one at a time. The holder check can continue while a recovered row starts.
+Once the move confirms the target account, it removes the recovered restart entry under the row lock it holds.
+This includes a row that was already on the target account.
+If removal fails, the move reports the row and the restart record path.
+If the move cannot end a proved holder or take the row, it reports the holder when known and gives a retry command.
 A retry keeps the pending request and gives the retry command.
 When the command ends, it ends each of its claims, also after an interrupt in the first pass:
 
@@ -397,6 +427,14 @@ Retirement, checkout moves, running-session attach and nix-shell healing use thi
 Retirement reads process facts with the reader for the host that owns the worktree.
 Retirement keeps the recorded pane address and its terminal identity before cleanup.
 The remote retirement journal keeps both identities for completion retries.
+
+Use `agents retire NAME --remove-record` to remove the staff records of a retired unit and its workers.
+The command requires an absent checkout and a recorded branch.
+Each known branch tip must be merged or absent.
+The command keeps Git refs and files.
+The staff authority checks the checkout and the origin tip again before the record write.
+It uses half the staff operation lock wait limit for these checks.
+If the result is uncertain, retry the command with the printed staff ID.
 Cleanup excludes only that pane's proved idle shell from the remaining processes.
 After successful retirement, it closes that pane as its last step on the pane's machine.
 It sends no signal to that shell.
@@ -431,7 +469,14 @@ Each producer uses its own tab in the `producers` workspace of the shared herdr 
 `restart.producer_launch(row)` resumes `row.current_session` with the producer's configured settings.
 `restart.producer_resume(row, entry)` preserves saved launch options through `pane_record.configured_resume_arguments`.
 It takes the family, model, and effort from the current producer settings.
-`pane_launch` reads `--effort` as an option with a value.
+`pane_launch` reads `--effort` and `--autocompact` as options with a value.
+
+Claude launches use the auto-compact window for producer, showrunner, unit, or worker from `[compact_windows]` in `config/models.conf`.
+The role window applies on start, restart, account move, relaunch, transfer, and resume.
+The unit session's recorded window takes precedence over its role setting.
+An absent key or the value `auto` leaves the window to Claude.
+The context hook reads the nearest Claude ancestor's window first.
+It then checks `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and `autoCompactWindow` in `settings.json`, in that order.
 
 When the configured family matches the current session, a named resume uses that session.
 When the family changes, `stop_resume._resume_once` uses the first-start path.
@@ -1148,8 +1193,6 @@ The direct resume API also holds the lock for starts in an existing pane.
 The `agents restart` and `agents move` commands hold the lock while they save restart or move records.
 The `agents add-producer` and `agents transfer` commands hold the lock while they change producer state.
 Dry runs can read state during a reboot.
-The Nix healer takes the shared lock before it saves a launch reservation.
-If reboot holds the lock, the healer keeps the stop record and resumes the session on its next available sweep.
 A failed stop, server stop, or restart leaves the next step in `agents/reboot/reboot.json` under the user state folder.
 Run `agents reboot` again to continue at that step.
 A retry at the server stop checks for resumed sessions. Step 1 saves and stops those sessions and keeps the earlier restart entries.

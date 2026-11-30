@@ -202,7 +202,6 @@ class _FolderHistory:
 
 _history_cache: OrderedDict[tuple[Path, HistoryScope], _FolderHistory] = OrderedDict()
 _history_lock = Lock()
-_HISTORY_LIMIT = 128
 _INCLUDE_SECTION = re.compile(r"^\[\s*include(?:if)?(?=[.\s\]])", re.IGNORECASE)
 _INCLUDE_PATH = re.compile(r"^path\s*=\s*(.*)$", re.IGNORECASE)
 _HISTORY_OVERRIDES = ("GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_SHALLOW_FILE",
@@ -385,23 +384,30 @@ def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
             raise OSError(f"Cannot track a Git directory override for {doc}.")
         yield from _read_folder_history(doc, review_scan=review_scan, history_scope=history_scope) or ()
         return
+    try:
+        history_limit = conf.read("production").whole("record_store.history_cache_entries")
+    except conf.Unusable:
+        history_limit = None
     with review_scan_input(doc, enabled=review_scan):
         resolved = doc.parent.resolve() / doc.name
     query = doc.absolute()
     key = (resolved, history_scope)
     environment = tuple(sorted((key, value) for key, value in os.environ.items()
                                if key.startswith("GIT_") or key in ("HOME", "PATH", "XDG_CONFIG_HOME")))
-    with _history_lock:
-        cached = _history_cache.get(key)
-        if cached is not None:
-            _history_cache.move_to_end(key)
-    if (cached is not None and cached.query == query and cached.environment == environment
-            and _stamps_match(cached.stamps)):
-        if sources is not None:
-            sources.extend(cached.stamps)
-        if sources is None or _stamps_match(cached.stamps):
-            yield from cached.folders
-            return
+    if history_limit is not None:
+        with _history_lock:
+            cached = _history_cache.get(key)
+            if cached is not None:
+                _history_cache.move_to_end(key)
+            while len(_history_cache) > history_limit:
+                _ = _history_cache.popitem(last=False)
+        if (cached is not None and cached.query == query and cached.environment == environment
+                and _stamps_match(cached.stamps)):
+            if sources is not None:
+                sources.extend(cached.stamps)
+            if sources is None or _stamps_match(cached.stamps):
+                yield from cached.folders
+                return
 
     with review_scan_input(resolved.parent, enabled=review_scan):
         root = None
@@ -431,11 +437,11 @@ def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
     folders = _read_folder_history(doc, review_scan=review_scan, history_scope=history_scope)
     if folders is None:
         return
-    if stamps and _stamps_match(stamps):
+    if history_limit is not None and stamps and _stamps_match(stamps):
         with _history_lock:
             _history_cache[key] = _FolderHistory(query, environment, stamps, folders)
             _history_cache.move_to_end(key)
-            if len(_history_cache) > _HISTORY_LIMIT:
+            if len(_history_cache) > history_limit:
                 _ = _history_cache.popitem(last=False)
     yield from folders
 

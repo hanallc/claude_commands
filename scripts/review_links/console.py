@@ -1,7 +1,7 @@
 """Render one navigation shell for the administrative pages."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import html
 import importlib
@@ -9,6 +9,8 @@ import json
 from pathlib import Path
 import re
 import sys
+from threading import Lock
+from time import monotonic
 from typing import Literal, TypedDict, cast
 from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
 
@@ -50,14 +52,14 @@ ITEM_ERRORS = (*review_link.SNAPSHOT_ERRORS, ChangeReviewError, Refusal)
 
 
 class NewsRequest:
-    """One news request: the review root, and work that the items functions share within the request."""
+    """Supply the review root and share reads during one collection of item sets."""
 
     def __init__(self, root: Path) -> None:
         self.root: Path = root
         self.results: dict[Callable[[Path], object], object] = {}
 
     def shared[T](self, function: Callable[[Path], T]) -> T:
-        """Run a function of the root once per request; later calls take its first result."""
+        """Run a function of the root once per collection."""
         if function not in self.results:
             self.results[function] = function(self.root)
         return cast(T, self.results[function])
@@ -156,8 +158,67 @@ def resolve_items(key: str, reference: str) -> ItemsFunction:
     return cast(ItemsFunction, function)
 
 
+type NewsItemSets = Mapping[str, frozenset[str]]
+
+
+def read_news_items(root: Path, pages: tuple[ConsolePage, ...]) -> NewsItemSets:
+    """Collect the waiting item keys for each available page."""
+    request = NewsRequest(root)
+    item_sets: dict[str, frozenset[str]] = {}
+    for page in pages:
+        if page.items is None or not isinstance(page.destination, AvailablePage):
+            continue
+        try:
+            item_sets[page.identity] = page.items(request)
+        except ITEM_ERRORS as error:
+            print(f"review-links news: {page.identity}: {error}", file=sys.stderr)
+    return item_sets
+
+
+@dataclass(frozen=True)
+class NewsItemInterval:
+    """Retain one collection of item sets for the current refresh interval."""
+
+    pages: tuple[ConsolePage, ...]
+    finished_at: float
+    item_sets: NewsItemSets
+
+
+@dataclass(frozen=True)
+class NewsItemsUnread:
+    """No news request has collected item sets yet."""
+
+
+class NewsItemCache:
+    """Share item sets across the news requests of one server."""
+
+    def __init__(self, root: Path) -> None:
+        self._root: Path = root
+        self._lock: Lock = Lock()
+        self._interval: NewsItemInterval | NewsItemsUnread = NewsItemsUnread()
+
+    def report(self, pages: tuple[ConsolePage, ...], opened: str, *,
+               read_items: Callable[[], NewsItemSets]) -> tuple[str, ...]:
+        """Refresh the item sets when due and record what this tab has seen."""
+        seconds = conf.read("review_links").number("page_refresh_seconds")
+        with self._lock:
+            interval = self._interval
+            if (isinstance(interval, NewsItemsUnread) or interval.pages != pages
+                    or monotonic() - interval.finished_at >= seconds):
+                item_sets = read_items()
+                interval = self._interval = NewsItemInterval(pages, monotonic(), item_sets)
+            # Finish marking seen before a later collection can supply newer item sets.
+            return _record_news(self._root, pages, opened, interval.item_sets)
+
+
 def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, ...]:
-    """Record the open page's items as seen, and name each page with an item added after its last open."""
+    """Collect the current item sets and record what the open page has seen."""
+    return _record_news(root, pages, opened, read_news_items(root, pages))
+
+
+def _record_news(root: Path, pages: tuple[ConsolePage, ...], opened: str,
+                 item_sets: NewsItemSets) -> tuple[str, ...]:
+    """Record the open page's items and report new items on other pages."""
     folder = change_page.console_folder(root)
     with file_lock.exclusive(folder / SEEN_LOCK):
         try:
@@ -173,20 +234,12 @@ def news(root: Path, pages: tuple[ConsolePage, ...], opened: str) -> tuple[str, 
         identities = {page.identity for page in pages}
         if "list" in seen and "list" not in identities and "studio" in identities:
             _ = updated.setdefault("studio", updated.pop("list"))
-        request = NewsRequest(root)
-        for page in pages:
-            if page.items is None or not isinstance(page.destination, AvailablePage):
-                continue
-            try:
-                items = page.items(request)
-            except ITEM_ERRORS as error:
-                print(f"review-links news: {page.identity}: {error}", file=sys.stderr)
-                continue
-            # A page with no record starts from its present items, so a first visit marks nothing as new.
-            if page.identity == opened or page.identity not in updated:
-                updated[page.identity] = items
-            elif items - updated[page.identity]:
-                fresh.append(page.identity)
+        for identity, items in item_sets.items():
+            # A page with no record starts from its current item keys.
+            if identity == opened or identity not in updated:
+                updated[identity] = items
+            elif items - updated[identity]:
+                fresh.append(identity)
         if updated != seen:
             atomic_file.write_text_atomic(folder / SEEN_NAME, json.dumps(
                 {page: sorted(keys) for page, keys in updated.items()}, indent=1) + "\n")
@@ -318,7 +371,11 @@ def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
         show_dialog |= owner.recipient is not page_frame.OwnerNewItem.UNAVAILABLE
     if not controls:
         return ""
-    dialog = new_item_dialog.render() if show_dialog else ""
+    try:
+        dialog = new_item_dialog.render() if show_dialog else ""
+    except conf.Unusable as error:
+        print(f"review-links New item limits: {error}", file=sys.stderr)
+        return ""
     return '<div class="unavailable-owners">' + "".join(controls) + "</div>" + dialog
 
 

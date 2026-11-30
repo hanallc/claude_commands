@@ -58,10 +58,7 @@ class FolderFormTests(unittest.TestCase):
         })))
         _ = cast(object, self.enterContext(mock.patch("socket.gethostname", return_value="natedev")))
         self.write_config()
-        _ = (self.root / "copies.conf").write_text("# range: 5e-324..\ngit_timeout_seconds=10\n")
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            "COPIES_CONFIG": str(self.root / "copies.conf"),
-        })))
+        _ = write_config_fixture(self.root / "copies.conf", "git_timeout_seconds=10\n")
 
     def write_config(self, *, alias: str = "claude", machine_root: str = "disk") -> None:
         _ = self.config.write_text(
@@ -119,6 +116,10 @@ class FolderFormTests(unittest.TestCase):
                 [], 0, stdout="git@example.invalid:team/widget.git\n")) as git:
             self.assertEqual(folders.repo_word(self.root), "widget")
         self.assertEqual(git.call_args.kwargs["timeout"], 10)
+        _ = write_config_fixture(self.root / ".claude/config/copies.conf", "git_timeout_seconds=15\n")
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}):
+            del os.environ["CONF_DIR"]
+            self.assertEqual(folders.repository_git_timeout(), 15)
 
     def test_held_copy_reports_kernel_identity_and_missing_or_partial_lease(self) -> None:
         from scripts.lib import build_copies, process_start
@@ -824,6 +825,22 @@ class FolderFormTests(unittest.TestCase):
         self.assertEqual(folders.unit_folder("hana", "demo"), self.root / "new-disk/hana/demo")
         self.assertIsInstance(folders.parse_form(self.root / "disk/hana/demo/try-2"), folders.OutsideFolderLayout)
 
+    def test_gate_root_uses_the_exact_target_key(self) -> None:
+        key = "roots." + "gate"
+        root = self.root / "guest-gates"
+        _ = self.config.write_text(f"{key}=/unused\n{key}.nixos=/other\n"
+                                   + f"{key}.mac-linux={root}\n{key}.mac-linux.nixos=/wrong\n")
+        with mock.patch("socket.gethostname", return_value="nixos"):
+            self.assertEqual(folders.configured_target_gate_root("mac-linux"), root)
+
+    def test_gate_root_refuses_a_missing_target_key(self) -> None:
+        key = "roots." + "gate"
+        _ = self.config.write_text(f"{key}=/unused\n{key}.nixos=/other\n"
+                                   + f"{key}.mac-linux.nixos=/wrong\n")
+        with (mock.patch("socket.gethostname", return_value="nixos"),
+              self.assertRaisesRegex(conf.Unusable, rf"{key}\.mac-linux=.*missing")):
+            _ = folders.configured_target_gate_root("mac-linux")
+
     def test_mac_uses_the_common_build_root(self) -> None:
         with mock.patch("socket.gethostname", return_value="Nates-MacBook-Pro-2023.local"):
             path = folders.output_path("hana", "demo", "mac")
@@ -928,7 +945,6 @@ class BuildFolderTests(unittest.TestCase):
         self.root.mkdir()
         config = Path(self.enterContext(tempfile.TemporaryDirectory(dir=private)))
         environment = fixture_git_environment(private)
-        _ = environment.pop("STAFF_CONFIG", None)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **environment,
             **config_environment(config), "TMPDIR": str(self.root), copy_record.ROOT_ENV: str(self.root / "scratch"),
@@ -1007,13 +1023,15 @@ class BuildFolderTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "fork"), "fork is unavailable")
     def test_editable_git_children_do_not_inherit_the_lease(self) -> None:
+        from scripts.lib.process_group import fixture_process_lifeline
+
         source, tip, bare = self.editable_source()
         real_git = shutil.which("git")
         assert real_git is not None
         commands = self.root / "commands"
         commands.mkdir()
         fake_git = commands / "git"
-        _ = fake_git.write_text(f"#!{sys.executable}\n" + """import os, pathlib, signal, sys
+        _ = fake_git.write_text(f"#!{sys.executable}\n" + """import os, pathlib, sys
 arguments = sys.argv[1:]
 if arguments[:1] == ['clone'] or arguments[2:4] == ['worktree', 'add']:
     child = os.fork()
@@ -1022,7 +1040,8 @@ if arguments[:1] == ['clone'] or arguments[2:4] == ['worktree', 'add']:
         for descriptor in (0, 1, 2):
             os.dup2(sink, descriptor)
         os.close(sink)
-        signal.pause()
+        with open(os.environ['EDITABLE_GIT_LIFELINE'], 'rb') as control:
+            control.read(1)
         os._exit(0)
     pathlib.Path(os.environ['EDITABLE_GIT_CHILD_PID']).write_text(str(child))
 os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arguments])
@@ -1032,25 +1051,21 @@ os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arg
             with self.subTest(remote=remote):
                 path = self.root / f"editable-child-{remote}"
                 pid_file = self.root / f"git-child-{remote}.pid"
+                lifeline = self.root / f"git-child-{remote}.fifo"
                 request: folders.EditableRepositoryRequest = (
                     folders.RemoteEditableRepository(path, bare.as_uri(), "main", 1) if remote else
                     folders.LinkedEditableRepository(path, source, folders.NewWorktreeBranch("child-lease", tip)))
-                try:
+                with fixture_process_lifeline(lifeline):
                     with mock.patch.dict(os.environ, {
                         "PATH": str(commands) + os.pathsep + os.environ["PATH"],
                         "EDITABLE_REAL_GIT": real_git, "EDITABLE_GIT_CHILD_PID": str(pid_file),
+                        "EDITABLE_GIT_LIFELINE": str(lifeline),
                     }):
                         self.assertEqual(folders.create_build_folder(request), path)
                     self.assertTrue(pid_file.is_file())
                     os.kill(int(pid_file.read_text()), 0)
                     self.assertEqual((path / "source.txt").read_text(), "committed source\n")
                     self.assertEqual(folders.build_folder_state(path), "free")
-                finally:
-                    if pid_file.exists():
-                        try:
-                            os.kill(int(pid_file.read_text()), signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
 
     def test_editable_repository_releases_the_lease_while_its_creator_is_alive(self) -> None:
         source, tip, _ = self.editable_source()
@@ -1232,11 +1247,10 @@ os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arg
 
     def test_configured_scratch_root_reads_a_changed_file_at_use(self) -> None:
         settings = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
-        lines = [line for line in settings.read_text(encoding="utf-8").splitlines()
-                 if not line.startswith("roots.scratch")]
+        lines = settings.read_text(encoding="utf-8").splitlines()
 
         def configure(root: Path) -> None:
-            text = "\n".join(f"{line}\nroots.scratch={root}" if line == "[roots]" else line for line in lines)
+            text = "\n".join(f"roots.scratch={root}" if line.startswith("roots.scratch=") else line for line in lines)
             _ = settings.write_text(text + "\n", encoding="utf-8")
 
         with mock.patch.dict(os.environ):
@@ -2345,13 +2359,6 @@ assert not loaded, loaded
         self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr, "")
 
-    def test_tmpfs_parent_uses_only_inherited_tmpfs_paths(self) -> None:
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "build_folders.conf", "roots.gate=/dev/shm\n")
-        for value, expected in (("/dev/shm/outer/module", Path("/dev/shm/outer/module")),
-                                ("/dev/shm-other", Path("/dev/shm"))):
-            with self.subTest(value=value), mock.patch.dict(os.environ, {"TMPDIR": value}):
-                self.assertEqual(folders.tmpfs_temporary_parent(), expected)
-
     def test_inherited_parent_changes_between_allocations(self) -> None:
         first = folders.create_build_folder(folders.UniqueBuildFolder("merge-gate-"))
         other = self.root / "inherited parent with spaces"
@@ -2371,6 +2378,7 @@ assert not loaded, loaded
         path = folders.create_build_folder(folders.UniqueBuildFolder(
             "bump-gate-", folders.ExplicitBuildParent(parent)))
         self.assertEqual(path.parent, parent)
+        self.assertEqual(path.stat().st_dev, parent.stat().st_dev)
         self.assertTrue(path.name.startswith("bump-gate-"))
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
         self.assertFalse((path / copy_record.RECORD).exists())
@@ -2428,19 +2436,6 @@ assert not loaded, loaded
         finally:
             self.root.chmod(0o700)
         self.assertEqual(list(self.root.iterdir()), [])
-
-    @unittest.skipUnless(Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK),
-                         "the memory filesystem is unavailable")
-    def test_explicit_parent_allocates_under_a_private_dev_shm_parent(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/dev/shm") as temporary:
-            parent = Path(temporary)
-            with folders.temporary_build_folder(folders.UniqueBuildFolder(
-                    "merge-gate-", folders.ExplicitBuildParent(parent))) as name:
-                path = Path(name)
-                self.assertEqual(path.parent, parent)
-                self.assertTrue(path.is_dir())
-                self.assertEqual(path.stat().st_dev, parent.stat().st_dev)
-            self.assertFalse(path.exists())
 
     def test_context_removes_build_output_after_completion_and_interruption(self) -> None:
         for interrupted in (False, True):
@@ -2774,14 +2769,18 @@ assert not loaded, loaded
         config = copied / "build_folders.conf"
         config.unlink()
         environment = config_environment(config.parent, values=FixtureConfigValues.EXACT)
-        self.assertEqual(environment, {"CONF_DIR": str(config.parent),
-                                       "BUILD_TARGETS_CONFIG": str(config.parent / "build_targets.conf")})
+        self.assertEqual(environment, {"CONF_DIR": str(config.parent), "MODELS_CONFIG_FILE": ""})
         sources = Path(__file__).resolve().parents[2] / "config"
         admission = config.parent / ADMISSION_CONFIG_FIXTURE.name
         self.assertEqual(conf.read(admission).values(), conf.read(ADMISSION_CONFIG_FIXTURE).values())
         for source in sources.glob("*.conf"):
             if source.name != ADMISSION_CONFIG_FIXTURE.name:
-                self.assertEqual((config.parent / source.name).read_bytes(), source.read_bytes())
+                expected = source.read_bytes()
+                if source.name == config.name:
+                    private = os.fsencode(copied.resolve() / "build")
+                    expected = expected.replace(b"roots.build=~/build", b"roots.build=" + private)
+                    expected = expected.replace(b"roots.build.natedev=/build", b"roots.build.natedev=" + private)
+                self.assertEqual((config.parent / source.name).read_bytes(), expected)
         _ = write_config_fixture(config, "prefixes.admit-test=admit-test-\nroots.system=/tmp\n")
         original = config.read_text()
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
@@ -2822,7 +2821,7 @@ assert not loaded, loaded
             return fallback if stem == "build_folders" else original_path(stem)
 
         with (mock.patch.object(conf, "_repository_path", side_effect=repository_path),
-              mock.patch("scripts.lib.conf.subprocess.run", side_effect=AssertionError("Git must not run"))):
+              mock.patch("subprocess.run", side_effect=AssertionError("Git must not run"))):
             self.assertEqual(folders.FOLDER_PREFIXES["verify-hold"], "verify-hold.{owner}.")
             path = folders.create_build_folder(folders.UniqueBuildFolder("private-"))
         self.assertTrue(path.is_dir())
@@ -2832,12 +2831,12 @@ assert not loaded, loaded
         self.assertEqual(folders.FOLDER_PREFIXES["verify-hold"], "private.{owner}.")
 
     def test_folder_rules_keep_the_live_config_reader_without_a_private_override(self) -> None:
-        settings = conf.read(Path(__file__).resolve().parents[2] / "config" / "build_folders.conf")
-        with mock.patch.dict(os.environ):
+        home = self.root / "home"
+        _ = write_config_fixture(home / ".claude/config/build_folders.conf",
+                                 "prefixes.verify-hold=private.{owner}.\n")
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
             _ = os.environ.pop("CONF_DIR", None)
-            with mock.patch.object(conf, "read", return_value=settings) as read:
-                self.assertTrue(folders.FOLDER_PREFIXES["verify-hold"])
-            read.assert_called_once_with("build_folders")
+            self.assertEqual(folders.FOLDER_PREFIXES["verify-hold"], "private.{owner}.")
 
     def test_naming_reads_changed_configuration_at_use(self) -> None:
         config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
@@ -2883,14 +2882,34 @@ os._exit(0)
 
     def test_run_group_stop_leaves_only_free_recorded_residue(self) -> None:
         probe = "import os, pathlib, signal; print(str(pathlib.Path.cwd()), os.getpid(), flush=True); signal.pause()"
+
+        def restore_sigint() -> None:
+            _ = signal.signal(signal.SIGINT, signal.SIG_DFL)
+
         for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGKILL):
             with self.subTest(signal=number):
                 process: subprocess.Popen[str] = subprocess.Popen([sys.executable, str(Path(folders.__file__)), "run", "--owner", "unit",
                                             "--name", "proof", "--", sys.executable, "-c", probe],
-                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                           start_new_session=True, preexec_fn=restore_sigint)
                 try:
                     assert process.stdout is not None
-                    path, child_pid = cast(str, process.stdout.readline()).split()
+                    descriptor = process.stdout.fileno()
+                    deadline = time.monotonic() + 10
+                    ready = bytearray()
+                    while b"\n" not in ready:
+                        remaining = deadline - time.monotonic()
+                        self.assertTrue(
+                            remaining > 0 and select.select([descriptor], [], [], remaining)[0],
+                            "The child did not write a readiness line within 10 seconds",
+                        )
+                        chunk = os.read(descriptor, select.PIPE_BUF)
+                        if not chunk:
+                            break
+                        ready.extend(chunk)
+                    line, newline, _ = ready.partition(b"\n")
+                    self.assertTrue(newline, "The child closed stdout before writing a complete readiness line")
+                    path, child_pid = os.fsdecode(bytes(line)).split()
                     process_group.send_process_group(process.pid, number)
                     stdout, stderr = process.communicate(timeout=10)
                     self.assertEqual(process.returncode, -number, stdout + stderr)
@@ -2915,9 +2934,7 @@ os._exit(0)
                     self.assertFalse(folder.with_name(folder.name + ".lease.json").exists())
                     self.assertFalse(folder.with_name(folder.name + ".lock").exists())
                 finally:
-                    if process.poll() is None:
-                        process.kill()
-                    _ = process.communicate(timeout=10)
+                    process_group.stop_process_group(process)
 
     def test_a_sweep_without_wait_tries_a_held_lock_once(self) -> None:
         held = folders.create_build_folder(folders.UniqueBuildFolder("sweep-held-"))

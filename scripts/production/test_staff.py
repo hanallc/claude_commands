@@ -13,8 +13,8 @@ import stat
 import subprocess
 import sys
 import unittest
-from collections.abc import Callable
-from contextlib import AbstractContextManager, chdir, redirect_stderr, redirect_stdout
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, chdir, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError, replace
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
@@ -32,7 +32,7 @@ from scripts.agents.inventory import Inventory
 from scripts.production.cli_fixture import invoke_cli
 from scripts.herdr import worker_panes
 from scripts.lib import atomic_file, models_registry, transcripts, unit_runs
-from scripts.message import sessions, session_records
+from scripts.message import review_hold, sessions, session_records
 from scripts.production.staff_test_support import CHECKOUT, STAFF_SCRIPT, StaffTestCase, isolated_staff_file
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -821,6 +821,68 @@ class DocumentLookupTests(StaffCommandTestCase):
 
 
 class StaffTests(StaffCommandTestCase):
+    def test_local_producer_pause_writes_under_the_receiving_pause_lock(self) -> None:
+        producer = fixture_member("producer", name="planner", worktree=staff.PresentWorktree("natedev", self.root))
+        pause = staff.Paused("2026-11-24T08:31:00-08:00", "operator", "maintenance")
+        paused = replace(producer, paused=pause)
+        pause_lock = review_hold.pause_lock
+
+        @contextmanager
+        def observe_write(identity: staff.StaffId) -> Generator[None]:
+            with pause_lock(identity):
+                self.assertEqual(staff.by_id(producer.id), producer)
+                yield
+                self.assertEqual(staff.by_id(producer.id), paused)
+
+        with mock.patch.object(review_hold, "pause_lock", side_effect=observe_write) as lock:
+            self.assertEqual(staff.set_hold(producer.id, pause), paused)
+        lock.assert_called_once_with(producer.id)
+
+    def test_remote_producer_pause_forwards_to_the_receiving_machine(self) -> None:
+        producer = fixture_member("producer", name="planner", worktree=staff.PresentWorktree("mac", self.root))
+        pause = staff.Paused("2026-11-24T08:31:00-08:00", "operator", "maintenance")
+        paused = replace(producer, paused=pause)
+        with (mock.patch.object(staff, "_file_override", return_value=""),
+              mock.patch.object(staff, "_file", return_value=self.staff_file),
+              mock.patch.object(remote, "machine_alias", return_value=remote.MachineAlias("mac")),
+              mock.patch.object(remote, "this_machine", return_value="natedev"),
+              mock.patch.object(staff, "_remote", return_value=paused.to_json()) as forward):
+            self.assertEqual(staff.set_hold(producer.id, pause), paused)
+        forward.assert_called_once_with(
+            ["set-hold", producer.id, "--state", "paused", "--record", json.dumps(pause.to_json())], machine="mac")
+        self.assertEqual(staff.by_id(producer.id), producer)
+
+    def test_manual_hold_clear_on_mac_forwards_without_the_owner_operation_lock(self) -> None:
+        _, unit, _ = self.tree()
+        _ = staff.set_worktree(unit.id, staff.PresentWorktree("mac", self.root), expected=unit.worktree)
+        paused = staff.pause(unit.id, "maintenance")
+        assert isinstance(paused.paused, staff.Paused)
+        hold = review_hold.director_pause(paused, directory=review_hold.message_state_directory())
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        hold.keep_review((review_hold.ReviewMessage("impl", 100, "Report before manual clear."),), 100)
+        operation_lock = self.staff_file.with_name("operation.lock")
+
+        def forward(arguments: list[str], *, machine: str) -> object:
+            self.assertEqual(machine, "mac")
+            with operation_lock.open("a", encoding="utf-8") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with review_hold.pause_lock(unit.id):
+                result = self.cli(*arguments, "--hold-write=preserve-messages", "--json")
+            return cast(object, json.loads(result.stdout))
+
+        with (mock.patch.object(staff, "_file_override", return_value=""),
+              mock.patch.object(staff, "_file", return_value=self.staff_file),
+              mock.patch.object(remote, "machine_alias", return_value=remote.MachineAlias("mac")),
+              mock.patch.object(remote, "this_machine", return_value="natedev"),
+              mock.patch.object(staff, "_remote", side_effect=forward) as ssh):
+            result = self.cli("set-hold", unit.id, "--state", "active", "--json")
+        ssh.assert_called_once()
+        cleared = staff.StaffRow.from_json(cast(object, json.loads(result.stdout)))
+        self.assertEqual(cleared.paused, staff.Active())
+        self.assertEqual(cleared.resume_pending, staff.ResumePending(hold.continuation_key, paused.paused))
+        self.assertEqual(staff.by_id(unit.id), cleared)
+        self.assertIn("Report before manual clear.", hold.path.read_text())
+
     def test_staff_row_without_pending_resume_uses_the_named_state(self) -> None:
         _, unit, _ = self.tree()
         encoded = unit.to_json()
@@ -1247,7 +1309,7 @@ class StaffTests(StaffCommandTestCase):
         primary_file.parent.mkdir(parents=True)
         _ = primary_file.write_bytes(before)
         for field in ("doc", "worktree"):
-            path = Path("/dev/shm/merge-gate-fixture") / field
+            path = Path("/build/claude/verify/1/target/test-runs/g-abcdefgh") / field
             with (self.subTest(field=field),
                   mock.patch.dict(os.environ, {"STAFF_FILE": "", "HOME": str(primary_home)}),
                   mock.patch.object(staff, "_file", return_value=primary_file)):
@@ -1326,7 +1388,7 @@ class StaffTests(StaffCommandTestCase):
 
     def test_primary_staff_update_keeps_unchanged_test_root_rows(self) -> None:
         runner = fixture_member("showrunner", name="stray",
-            doc=staff.LiveDoc("natedev", Path("/dev/shm/merge-gate-existing/production.md")))
+            doc=staff.LiveDoc("natedev", Path("/build/claude/verify/2/target/test-runs/g-abcdefgh/production.md")))
         unrelated = fixture_member("showrunner", name="other", runtime_id="019b3a40-4250-7000-8000-000000000102")
         primary_home = self.root / "primary-home"
         primary_file = primary_home / ".local/state/staff/staff.json"
@@ -1337,7 +1399,7 @@ class StaffTests(StaffCommandTestCase):
             changed = staff.rename(unrelated.id, "renamed")
             self.assertEqual(changed.name, "renamed")
             self.assertEqual(staff.snapshot().by_id(runner.id), runner)
-        self.assertIn("/dev/shm/merge-gate-existing/production.md", primary_file.read_text())
+        self.assertIn("/build/claude/verify/2/target/test-runs/g-abcdefgh/production.md", primary_file.read_text())
 
     def test_worktree_guard_changes_only_the_recorded_expected_location(self) -> None:
         _, unit, _ = self.tree()
@@ -1946,11 +2008,11 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(staff.by_id(morty.id), moved)
 
         with self.subTest(operation="producer creation"):
-            registry = self.root / "models.conf"
+            registry = Path(os.environ["CONF_DIR"]) / "models.conf"
             _ = registry.write_text("[producers]\n")
             marker = f"mac:{'1' * 32}"
             with (self.machine("mac"),
-                  mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"})):
+                  mock.patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"})):
                 _ = staff.producer_creation_registry("claim", "dwight", marker, "claude:sonnet:high")
                 self.assertEqual(staff.producer_creation_registry("read", "Dwight"),
                                  staff.RecordedProducerCreation("dwight", marker))
@@ -1969,11 +2031,11 @@ class StaffTests(StaffCommandTestCase):
                               ("claim", "read-named", "claim", "finish", "read-named", "finish", "read-named")])
 
     def test_old_caller_reads_a_marker_from_the_new_owner(self) -> None:
-        registry = self.root / "models.conf"
+        registry = Path(os.environ["CONF_DIR"]) / "models.conf"
         marker = f"mac:{'1' * 32}"
         _ = registry.write_text(f"[producer_creations]\ndwight={marker}\n")
         with (self.machine("mac"),
-              mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"})):
+              mock.patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"})):
             result = subprocess.run(["ssh", "-o", "BatchMode=yes", "natedev",
                 "~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py "
                 + "producer-creation read --name=Dwight --marker= --profile= --json"],
@@ -3020,6 +3082,80 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(self.staff_file.read_bytes(), before)
         self.assertEqual(staff.by_id(unit.id), unit)
         self.assertEqual(staff.by_id(runner.id), runner)
+
+    def test_ensure_worker_commits_the_design_claim_with_the_row(self) -> None:
+        runner = fixture_member("showrunner", name="designs")
+        claim = staff.DesignWorkerClaim("9a01e67d-6c33-4637-8fa8-2e760dfd9445", "designer")
+        worker_id = staff.native_id(fixture_runtime_id("published-design-worker"))
+        original = self.staff_file.read_bytes()
+        with mock.patch.object(os, "replace", side_effect=OSError("staff publish interrupted")):
+            with self.assertRaisesRegex(staff.StaffUnreadable, "staff publish interrupted"):
+                _ = staff.ensure_worker(worker_id, "design-worker", runner.id, design_claim=claim)
+        self.assertEqual(self.staff_file.read_bytes(), original)
+        self.assertIsNone(staff.by_id(worker_id))
+        result = self.cli("ensure-worker", worker_id, "--name", "design-worker", "--parent", runner.id,
+                          "--design-role", str(claim), "--json", "--row-write")
+        worker = staff.StaffRow.from_json(cast(object, json.loads(result.stdout)))
+        self.assertEqual((worker.id, worker.design_claim), (worker_id, claim))
+        self.assertEqual(staff.by_id(worker_id), worker)
+        self.assertEqual(staff.authority_snapshot().design_workers, {claim: worker_id})
+        fields = cast(dict[str, object], json.loads(self.staff_file.read_text()))
+        self.assertEqual(fields["design_workers"], {str(claim): worker_id})
+        self.assertEqual(staff.ensure_worker(worker_id, worker.name, runner.id, design_claim=claim), worker)
+        with (mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(staff, "_remote_row", return_value=worker) as remote_row):
+            self.assertEqual(staff.ensure_worker(worker_id, worker.name, runner.id, design_claim=claim), worker)
+        remote_row.assert_called_once_with(["ensure-worker", worker_id, "--name", worker.name,
+                                            "--parent", runner.id, "--design-role", str(claim)])
+        with self.assertRaisesRegex(staff.StaffRefused, "the design role already has a worker"):
+            another = staff.native_id(fixture_runtime_id("another-worker"))
+            _ = staff.ensure_worker(another, "other-worker", runner.id, design_claim=claim)
+
+    def test_seal_design_start_preserves_an_admission_and_blocks_late_publication(self) -> None:
+        owner = fixture_member("showrunner", name="designs")
+        design_id = "9a01e67d-6c33-4637-8fa8-2e760dfd9445"
+        opened = staff.DesignWorkerClaim(design_id, "designer")
+        stopped = staff.DesignWorkerClaim(design_id, "reviewer")
+        identity = staff.native_id(fixture_runtime_id("design-worker"))
+        worker = staff.ensure_worker(identity, "designer", owner.id, design_claim=opened)
+        staff.seal_design_worker_start(opened)
+        _ = self.cli("seal-design-start", str(stopped))
+        saved = staff.StaffSnapshot.decode(staff.authority_snapshot().encode())
+        self.assertEqual(saved.design_workers, {opened: worker.id})
+        self.assertEqual(saved.sealed_design_starts, frozenset({stopped}))
+        with (mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(staff, "_remote", return_value=None) as transport):
+            staff.seal_design_worker_start(stopped)
+        transport.assert_called_once_with(["seal-design-start", str(stopped)])
+        late_id = staff.native_id(fixture_runtime_id("late-design-worker"))
+        with self.assertRaisesRegex(staff.StaffRefused, "the design startup has ended"):
+            _ = staff.ensure_worker(late_id, "reviewer", owner.id, design_claim=stopped)
+        self.assertIsNone(staff.by_id(late_id))
+
+    def test_mac_seals_a_design_start_with_the_remote_argument_list(self) -> None:
+        claim = staff.DesignWorkerClaim("9a01e67d-6c33-4637-8fa8-2e760dfd9445", "reviewer")
+        with self.machine("mac"):
+            staff.seal_design_worker_start(claim)
+        self.assertEqual(self.ssh_commands(), [["seal-design-start", str(claim), "--json"]])
+        self.assertEqual(staff.authority_snapshot().sealed_design_starts, frozenset({claim}))
+
+    def test_staff_row_writes_preserve_live_and_retired_design_records(self) -> None:
+        owner = fixture_member("showrunner", name="designs")
+        design_id = "9a01e67d-6c33-4637-8fa8-2e760dfd9445"
+        designer = staff.DesignWorkerClaim(design_id, "designer")
+        reviewer = staff.DesignWorkerClaim(design_id, "reviewer")
+        worker = staff.ensure_worker(staff.native_id(fixture_runtime_id("design-worker")), "designer", owner.id,
+                                     design_claim=designer)
+        staff.seal_design_worker_start(reviewer)
+        _ = staff.rename(owner.id, "renamed-designs")
+        self.assertEqual(staff.authority_snapshot().design_workers, {designer: worker.id})
+        _ = staff.retire(worker.id)
+        _ = staff.rename(owner.id, "retired-designs")
+        saved = staff.authority_snapshot()
+        self.assertIsNone(saved.by_id(worker.id))
+        self.assertEqual(saved.design_workers, {designer: worker.id})
+        self.assertEqual(saved.sealed_design_starts, frozenset({reviewer}))
+
 
 
 if __name__ == "__main__":

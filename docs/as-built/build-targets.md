@@ -56,6 +56,10 @@ Copy wrappers apply this rule before target overrides.
 Promotion without tests uses natedev.
 Explicit targets take precedence over `BUILDLOG_GATE_TARGETS`, which takes precedence over the default.
 A gate that does not request placement uses natedev.
+The gate uses `ANY_ELIGIBLE_TARGET` with the candidates in its requested list.
+`GateTargets` records candidate names in registry order and reasons for excluded machines.
+The Builds page shows these reasons in the Because field.
+The AWS gate scaler uses its scaler registry entry.
 
 The registry holds the AWS scaler `claude-aws`. It supplies `claude-aws`, mac-linux and natedev to Claude gates, in that order.
 The admission service requires a synced [Mac Linux state root](mac-test-offload.md#mac-linux-guest-folders) before guest placement.
@@ -70,7 +74,6 @@ A scaler assignment uses a cloud slot until the queue confirms settlement.
 
 - `target_state(target) -> TargetState` writes nothing and opens no connection. `TargetState = Free(kept_claims) | Running(jobs: tuple[RunningJob, ...], kept_claims) | Held(holder, reason, since, end: HoldEnd, holder_session, kept_claims) | Unreachable(reason) | StateUnreadable(reason)`, with `RunningJob(what, since, idle: IdleSince(when) | NotSeenIdle, holder_session)`, `KeptClaim(what, repository, since, holder_session)` (`kept_claims: tuple[KeptClaim, ...]`, default empty), `holder_session: HolderSession(session_id) | NoHolderSession` (default `NO_HOLDER_SESSION`) and `HoldEnd = ExpiresAt(when) | ReleaseEstimated(when) | UntilReleased | AwaitingBlockRemoval`. All are frozen dataclasses.
 - A `RunningJob`'s or `KeptClaim`'s `holder_session` is the claim record's `holder_session`. A `KeptClaim`'s `repository` is the claim's repository scope name, else the name of its worktree folder. natedev's `Held` carries the local hold key (the holder's Claude session id, or its given name when it is no live session); the Mac block's `Held` carries its `RecordedSession` name, else `NO_HOLDER_SESSION`.
-- `nix_env/heal.py` `hold_reason` reads the state of each target with the local platform. On natedev that includes `mac-linux`, whose state reads the Mac claim folder first, so an unreadable Mac claim file gives `build hold state unavailable`.
 - natedev is `Held` while `build_hold.natedev_holds` finds a hold in force: `ReleaseEstimated` with an ETA, else `UntilReleased`. The last release removes its file at once and natedev becomes free. Old cycle records still identify files left by a completed hold.
 - The Mac is `Held` whenever a block record exists (`read_claim_block`, the same reader `claim` uses): `ExpiresAt` before its expiry, `AwaitingBlockRemoval` after it. It is `Running` when `mac_test.read_claims` finds a claim that holds work (`mac_test.run_holds_work`), with one `RunningJob` per such claim, oldest first, otherwise `Free`. Each kept claim (`mac_test.run_is_kept`) gives one `KeptClaim` in the `Held`, `Running` or `Free` state. `Unreachable` and `StateUnreadable` carry no kept claims. The state does not change or remove a kept claim. `status_claims` splits the Mac claim folder by `mac_test.claim_kind`: a `GUEST` claim belongs to `mac-linux`, and the `mac` state reads only the other claims. `TargetSnapshot.claims` keeps every claim, because the guest run shares the Mac repository limit. A claim file it cannot read, `claims/<repo>.json` or `run.json`, is `StateUnreadable`.
 - `StateUnreadable` carries the `OSError`, `UnicodeError` or `mac_test.StateReadError` text. A failed-probe record also makes a target `Unreachable`, before any AWS state lookup.
@@ -187,6 +190,7 @@ The default order is Mac, then natedev.
 A pin keeps admission, spending, and version checks.
 Remote steps take no natedev grant or cargo token.
 A remote refusal never sends a pinned movable step to natedev.
+A `busy` decline after a Mac assignment does not end a pinned step: the step waits in its queue episode for its next assignment.
 Lint repairs run on natedev, including under `lint --mac`. The one exception is the Mac fix pass after a held Mac `mend-check` finding.
 
 | Step | Remote verb | Kind |
@@ -303,7 +307,7 @@ Each command shows its script's output unchanged; each script answers in about a
 - `power_profile_section(connection, day)` emits `### Power profile` directly after the Test builds section. It reads natedev's power profile from the 60 s samples (`samples.power_profile` and `power_profile_since`, [buildlog-memory-stalls.md](buildlog-memory-stalls.md)):
   - `profile_changes(connection) -> list[ProfileChange]` walks natedev's samples with a non-NULL profile in time order and keeps the first sample of each run of one profile as `ProfileChange(at, profile)`, `at` being its `power_profile_since`, else the sample's own `at`. A later sample of the same profile with a newer `power_profile_since` is the daemon rewriting its file, not a change.
   - The section counts only changes before the end of the report day. It opens with `Profile now: <profile>, since <YYYY-MM-DD HH:MM:SS zone>.` for the latest of them. Then, for each change in the 7 days ending at the end of the report day, newest first: `Before <local time> (<previous profile>) vs after (<profile>):`, the earlier side reading `profile not recorded` when no change precedes it.
-  - The before window is the 7 days before the change, cut at the previous change; the after window runs to the next change or the end of the report day. `profile_step_durations(connection, start, end)` groups passing natedev steps (`natedev_step_predicate`, `status = 0`, `step <> 'sweep'`, known `duration_s`) by step kind, caller and rebuild class (`rebuild_bin(crates_compiled, warm)`, `—` when NULL).
+  - The before window starts up to 7 days before the change. A more recent prior change sets its start. The after window ends at the next change or the end of the report day. `moments_section(connection, day, classes)` takes the caller's `RebuildClasses`. The instance reads `report.max_edited_crates` at first use. `profile_step_durations(connection, start, end, classes, *, hana_only=False)` groups passing natedev steps (`natedev_step_predicate`, `status = 0`) by kind, caller, and rebuild class. It excludes sweep steps (`step <> 'sweep'`) and steps with unknown `duration_s`. It uses `classes.label(crates_compiled, warm)` for known crate counts and `—` for unknown counts.
   - The table is `Kind | Caller | Rebuild | Before runs | Before p50 | After runs | After p50 | Change`: one row per group with runs on both sides, the busiest after side first; Caller is `caller_label`, p50 is `nearest_rank`. Change is `(after − before) / before` as a signed whole percent, shown only with at least `MIN_PROFILE_RUNS` (10) runs on each side, else `—`. Its `Source:` line says load and time of day are not matched.
   - With no shared group the table is replaced by `No step ran with the same kind, caller and rebuild class on both sides.` A latest change older than the 7 days gives only the `Profile now:` line; with no profiled natedev sample the section is omitted.
 - Report layouts, the share lists, interval rules and the same-tree comparison are in [mac-test-offload.md](mac-test-offload.md) ("Build log and report", "Hold events and tree evidence").
@@ -628,6 +632,13 @@ Before deleting a linked worktree, the folder audit saves its source repositorie
 
 ## Verify commands and metadata
 
+On natedev, Verify copies the clean `scripts/` tree at one commit before it enters the queue.
+Local steps use that copy through cleanup and detached result delivery.
+This prevents an install from changing local helper arguments during a wait.
+Configuration stays live.
+Remote routes use their current scripts. The pin does not cover them yet.
+Help and saved-pass queries use the current scripts.
+
 Every command uses `verify.sh <command> [<package>] [flags]`.
 No package selects the whole workspace.
 
@@ -681,17 +692,20 @@ Call records use the package name or `workspace`.
 
 After help and saved-pass query exits, verify reads the Git top level.
 If the root has no `Cargo.toml`, Verify prints `verify.sh: <root> has no Cargo.toml; verify.sh checks Cargo repositories only` on stderr and exits 2.
-If the root has `scripts/copies/copies.py`, Verify also prints the command below on stderr.
+If the root has `scripts/copies/copies.py`, Verify also prints the `copies.py run` command on stderr.
 This refusal precedes environment setup and Cargo calls.
 
-Run affected tests from a `claude_commands` checkout through `copies.py run`.
-A direct `gate.py --affected` call prints the command with the Git worktree root and its current `HEAD` commit.
+A direct `gate.py --affected` call prints the `copies.py run` command with the Git worktree root and its current `HEAD`.
 The gate exits with status 1 before it requests placement.
 
+In a Claude session, use a detached run for the `claude_commands` affected gate.
+Set `RUN_FOLDER` as shown in [Targeted tests](merge-gate-and-test-speed.md#targeted-tests).
 Run this command from the worktree root.
 
 ```sh
-~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
+  --session-dir "${RUN_FOLDER}" --kind python-tests --label "Affected gate" -- \
+  ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
   --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected
 ```
 
@@ -699,7 +713,7 @@ Add `--module <module>` after `--affected` to select a module.
 Merge-line gates use `--tests-only`.
 
 The final run contract chooses the repository's unit gate when the root has no Cargo manifest.
-For `~/.claude`, run the affected gate with the prepared checkout from `copies.py run`.
+For `~/.claude` in a Claude session, use the detached affected gate above.
 No configuration maps repositories to unit gates.
 [Checkpoint documentation and final targets](rustdoc-once-and-final-targets.md) defines the Cargo doc and final behavior.
 
@@ -798,7 +812,7 @@ The existing `run()` tee captures `MEND_LOG`; an outer pipeline must not hide th
 This preserves the last cleanup output and avoids SIGPIPE status 141.
 The local stop path waits for the step leader.
 It does not prove that every stopped descendant has exited before verify releases its resources.
-[Pending verify work](../plans/natedev-verify-next.md) records that remaining limit.
+[Pending verify work](../plans/verify.md) records that remaining limit.
 Remote launch signals use `find_mac_runner_pid` and the rules in [Mac step offload](mac-test-offload.md).
 
 ## Cargo token ownership and wait holders

@@ -23,16 +23,36 @@ from urllib.parse import urlsplit
 from unittest.mock import patch
 
 from scripts.lib import conf
-from scripts.lib.process_group import stop_process_group
+from scripts.lib.process_group import group_leader_has_exited, stop_process_group
+from scripts.lib.socket_test_support import (BROWSER_PREFIX, ShortSocketDirectory, browser_socket_variables,
+                                             short_socket_directory)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import console
 
 
+def start_pipe_chrome(command: list[str], log: BinaryIO, environment: Mapping[str, str]
+                      ) -> tuple[subprocess.Popen[bytes], ShortSocketDirectory]:
+    """Start Chrome on its debugging pipe with its sockets in a short private folder."""
+    sockets = short_socket_directory(BROWSER_PREFIX)
+    try:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
+                                   env={**environment, **browser_socket_variables(sockets.name)},
+                                   start_new_session=True)
+    except BaseException:
+        sockets.cleanup()
+        raise
+    return process, sockets
+
+
 class _Browser:
-    def __init__(self, process: subprocess.Popen[bytes]) -> None:
+    def __init__(self, process: subprocess.Popen[bytes], sockets: ShortSocketDirectory | None = None) -> None:
         self.process: subprocess.Popen[bytes] = process
         self.closed: bool = False
         self.resources: ExitStack = ExitStack()
+        # The process stops before its socket folder goes.
+        if sockets is not None:
+            _ = self.resources.callback(sockets.cleanup)
         _ = self.resources.callback(stop_process_group, process)
 
     def close(self) -> None:
@@ -70,14 +90,12 @@ class Chrome(_Browser):
         self.blank: bool = True
         self.session_storage_written: bool = False
         with (root / "chrome.log").open("wb") as log:
-            process = subprocess.Popen(
+            process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
                  "google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-background-networking",
                  "--no-first-run", "--allow-file-access-from-files", "--remote-debugging-pipe",
-                 f"--user-data-dir={root / 'chrome'}", "about:blank"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
-                start_new_session=True)
-        super().__init__(process)
+                 f"--user-data-dir={root / 'chrome'}", "about:blank"], log, os.environ)
+        super().__init__(process, sockets)
         with self.stop_on_error():
             writer = process.stdin
             assert writer is not None
@@ -272,7 +290,7 @@ class Firefox(_Browser):
             port_file = profile / "MarionetteActivePort"
             deadline = time.monotonic() + (30 if timeout is None else timeout)
             while not port_file.exists():
-                if process.poll() is not None or time.monotonic() >= deadline:
+                if group_leader_has_exited(process) or time.monotonic() >= deadline:
                     raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
                 time.sleep(0.02)
             address = ("127.0.0.1", int(port_file.read_text()))
@@ -379,10 +397,13 @@ def private_firefox_command(profile: Path, width: int, height: int, *, dark: boo
 
 
 class Browser:
-    def __init__(self, process: subprocess.Popen[bytes]) -> None:
+    def __init__(self, process: subprocess.Popen[bytes], sockets: ShortSocketDirectory | None = None) -> None:
         self.process: subprocess.Popen[bytes] = process
         self.closed: bool = False
         self.resources: ExitStack = ExitStack()
+        # The process stops before its socket folder goes.
+        if sockets is not None:
+            _ = self.resources.callback(sockets.cleanup)
         _ = self.resources.callback(stop_process_group, process)
 
     def close(self) -> None:
@@ -426,7 +447,7 @@ class MarionetteFirefox(Browser):
             port_file = profile / "MarionetteActivePort"
             deadline = time.monotonic() + 30
             while not port_file.exists():
-                if process.poll() is not None or time.monotonic() >= deadline:
+                if group_leader_has_exited(process) or time.monotonic() >= deadline:
                     raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
                 time.sleep(0.02)
             address = ("127.0.0.1", int(port_file.read_text()))
@@ -532,7 +553,7 @@ def _close_shared_firefox(browser: MarionetteFirefox, root: Path) -> None:
 def shared_firefox() -> MarionetteFirefox:
     """Return the shared Firefox; start it on first use and again after a failure closed it."""
     browser = _SharedFirefox.browser
-    if browser is not None and not browser.closed and browser.process.poll() is None:
+    if browser is not None and not browser.closed and not group_leader_has_exited(browser.process):
         return browser
     if browser is not None:
         browser.close()
@@ -555,13 +576,11 @@ class PageChrome(Browser):
         self.log: Path = self.root / "chrome.log"
         with self.log.open("wb") as log:
             # Chrome reads commands on fd 3 and writes replies on fd 4.
-            process = subprocess.Popen(
+            process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "page-chrome", chrome, "--headless", "--no-sandbox",
                  "--disable-gpu", "--disable-background-networking", *arguments, "--remote-debugging-pipe",
-                 f"--user-data-dir={self.root / 'profile'}", "about:blank"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0, env=shared_browser_environment(),
-                start_new_session=True)
-        super().__init__(process)
+                 f"--user-data-dir={self.root / 'profile'}", "about:blank"], log, shared_browser_environment())
+        super().__init__(process, sockets)
         self.pending: bytearray = bytearray()
         self.sequence: int = 0
         self.loaded: set[tuple[str, str]] = set()
@@ -645,7 +664,7 @@ def chrome_page_dom(chrome: str, destination: str, window_size: tuple[int, int] 
     """Load one page in the module's Chrome for these arguments; start it on first use and again after it stopped."""
     key = (chrome, *arguments)
     browser = _SharedPageChrome.browsers.get(key)
-    if browser is not None and (browser.closed or browser.process.poll() is not None):
+    if browser is not None and (browser.closed or group_leader_has_exited(browser.process)):
         browser.close()
         browser = None
     if browser is None:
@@ -729,15 +748,17 @@ def status_configuration() -> Generator[None]:
             + "# range: 0.001..86400\nstatus.render_limit_seconds=1\n"
             + "# range: 0.001..86400\nstatus.reading_delay_seconds=1\n"
             + pages)
-        _ = (root / "review_links.conf").write_text(
+        _ = write_config_fixture(root / "review_links.conf",
             "# range: 5..300\npage_refresh_seconds=15\n"
-            + "# range: 0.5..60\nframe_retry_seconds=2\n")
+            + "# range: 0.5..60\nframe_retry_seconds=2\n"
+            + "# whole: 1..300\npage_request_timeout_seconds=15\n")
         with patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "America/New_York"}):
             yield
 
 
 def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = None,
-                          dark: bool = False) -> list[list[str]]:
+                          dark: bool = False, screenshot: Path | None = None,
+                          post_page: Callable[[bytes], tuple[int, bytes]] | None = None) -> list[list[str]]:
     """Load the page in a headless Firefox frame and return the failure lists its probe posts."""
     results: list[list[str]] = []
     complete = threading.Event()
@@ -750,12 +771,21 @@ def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = 
             if self.path == "/complete":
                 _ = complete.wait(TEST_HANG_GUARD_SECS)
             elif self.path == "/":
-                _ = self.wfile.write(b'<iframe src="/accounts"></iframe><img hidden src="/complete">')
+                viewport = (b'<style>body{margin:0}iframe{display:block;border:0;width:100vw;height:100vh}</style>'
+                            if screenshot is not None else b"")
+                _ = self.wfile.write(viewport + b'<iframe src="/accounts"></iframe><img hidden src="/complete">')
             else:
                 _ = self.wfile.write(page)
 
         def do_POST(self) -> None:
             payload = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == "/accounts" and post_page is not None:
+                status, body = post_page(payload)
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                _ = self.wfile.write(body)
+                return
             results.append(cast(list[str], json.loads(payload)))
             complete.set()
             self.send_response(204)
@@ -769,9 +799,14 @@ def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = 
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
-            if not firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", complete,
-                                          window_size=window_size or FIREFOX_DEFAULT_SIZE, dark=dark):
-                raise AssertionError("Firefox did not post the probe result.")
+            destination = f"http://127.0.0.1:{server.server_port}/"
+            width, height = window_size or FIREFOX_DEFAULT_SIZE
+            browser = shared_firefox()
+            with browser.page(destination, width, height, dark=dark):
+                if not complete.wait(45):
+                    raise AssertionError("Firefox did not post the probe result.")
+                if screenshot is not None:
+                    browser.screenshot(screenshot)
         finally:
             complete.set()
             server.shutdown()
@@ -1090,3 +1125,99 @@ window.fetch=async(url,options={})=>{
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
     case.assertEqual(results, [[]], 'The real page loader must complete every status check.')
+
+
+NEWER_SCRIPT_PROBE = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const send=()=>navigator.sendBeacon('/results',JSON.stringify(failures));
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const pause=milliseconds=>new Promise(resolve=>setTimeout(resolve,milliseconds));
+ const until=async test=>{for(let wait=0;wait<60;wait++){try{if(await test()) return true;}catch(_){}await pause(50);}return false;};
+ const line=()=>document.querySelector('[data-page-status]');
+ const status=()=>line().dataset.state+': '+line().textContent.replace(/\s+/g,' ');
+ const refresh=async()=>{document.dispatchEvent(new Event('visibilitychange'));for(let wait=0;wait<10;wait++){await flush();await pause(50);}};
+ const placed=()=>PLACED;
+ const expected=JSON.parse(sessionStorage.getItem('reload-probe') || 'null');
+ if(expected){
+  sessionStorage.removeItem('reload-probe');
+  if(document.readyState!=='complete') await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
+  for(let wait=0;wait<10;wait++){await flush();await pause(50);}
+  check(expected.ready,'the page reloaded before the hold ended');
+  check(expected.top>0,'the end of the hold keeps a scrolled place');
+  check(Math.abs(scrollY-expected.top)<=1,'the reload keeps the scroll place: '+scrollY+' not '+expected.top);
+  check(placed(),'the reload keeps the open place');
+  if(expected.saves) check(sessionStorage.getItem('reload-probe-timeout'),'the save ends by its timeout');
+  sessionStorage.removeItem('reload-probe-timeout');
+  send();return;
+ }
+ try{
+  frameElement.style.width='1280px';frameElement.style.height='300px';await flush();
+  PLACE
+  await flush();
+  check(scrollY>0 && placed(),'the probe starts at a scrolled place');
+  // A reload before ready() is a failure. The reload must keep the scroll place that the page has when it unloads.
+  // The end of a hold can move that place, for example by scroll anchoring when a picker closes.
+  const ready=()=>sessionStorage.setItem('reload-probe',JSON.stringify({ready:true,top:scrollY,saves:SAVES}));
+  sessionStorage.setItem('reload-probe',JSON.stringify({ready:false,top:scrollY,saves:SAVES}));
+  addEventListener('pagehide',()=>{
+   const probe=JSON.parse(sessionStorage.getItem('reload-probe') || 'null');
+   if(probe) sessionStorage.setItem('reload-probe',JSON.stringify({...probe,top:scrollY}));
+  });
+  sessionStorage.removeItem('reload-probe-timeout');
+  const newer=NEWER,realFetch=window.fetch;
+  let posts=0,timedOut=false;
+  window.fetch=(url,options)=>{
+   // The save never answers, so only its timeout signal can end it. The reload after it checks the marker.
+   if(SAVES && options?.method==='POST'){
+    posts++;
+    return new Promise((_,reject)=>options.signal?.addEventListener('abort',()=>{
+     timedOut=true;sessionStorage.setItem('reload-probe-timeout','1');reject(options.signal.reason);
+    },{once:true}));
+   }
+   return newer(url,options,realFetch) ?? realFetch(url,options);
+  };
+  const type=(field,words)=>{field.value=words;field.dispatchEvent(new Event('input',{bubbles:true}));};
+  START
+  if(SAVES) check(await until(()=>posts>0),'the save starts');
+  if(HOLDS){
+   const shown=['Failed','Late'];
+   await refresh();
+   check(!shown.includes(line().dataset.state) && !/newer|reload/i.test(status()),'the hold defers the reload with no status text: '+status());
+   // A held reload answers now, so a hold that outlasts the age limit does not show Late.
+   const now=Date.now,options=JSON.parse(line().dataset.statusOptions);
+   Date.now=()=>now()+(options.ageLimit+5)*1000;
+   await refresh();
+   check(!shown.includes(line().dataset.state) && !/newer|reload/i.test(status()),'a long hold shows no status text: '+status());
+   Date.now=now;
+   // A save timeout ends the hold, so the checks above must run while the save still waits.
+   if(SAVES) check(!timedOut,'the hold checks run before the save timeout');
+   ready();
+   // The end of the hold reloads the page at once. No refresh call follows.
+   END
+  }else{
+   ready();
+   await refresh();
+  }
+  // A save waits for its timeout, then the page reloads.
+  for(let wait=0;wait<100;wait++) await pause(100);
+  sessionStorage.removeItem('reload-probe');
+  failures.push('the page did not reload; its status is '+status());
+ }catch(error){failures.push(String(error));}
+ send();
+})();</script>"""
+
+
+def newer_script_reload_results(page: str, *, newer: str, place: str, start: str, placed: str = "true",
+                                holds: bool = True, saves: bool = False, end: str = "") -> list[list[str]]:
+    """Check when Firefox reloads a page and whether it keeps the scroll position.
+
+    `newer` supplies the refresh response. `place` scrolls the page and `placed` checks the open content.
+    `start` sets the initial state. Use `type(field, words)` to set a draft.
+    With `holds`, verify the held reload shows no status text, then run `end` to release the hold.
+    With `saves`, wait for the save timeout to release the hold.
+    """
+    probe = (NEWER_SCRIPT_PROBE.replace("PLACED", placed).replace("PLACE", place).replace("START", start)
+             .replace("END", end).replace("HOLDS", "true" if holds else "false")
+             .replace("SAVES", "true" if saves else "false").replace("NEWER", newer))
+    return firefox_probe_results(page.replace("</body>", probe + "</body>").encode())

@@ -24,6 +24,7 @@ import unittest
 from unittest import mock
 import warnings
 
+from scripts.lib.process_group import open_descendant_pidfd
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_client as client, admission_protocol as wire
 from scripts.build_queue import admission_records, admission_service, first_step, placement, queue_place
@@ -509,7 +510,8 @@ class CopyOrderTests(unittest.TestCase):
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         _ = (Path(environment["CONF_DIR"]) / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         tip = copies.commit_at(self.source, "HEAD")
         manifest = self.source / "Cargo.toml"
         _ = manifest.write_text(manifest.read_text().replace('name = "sample"', 'name = "renamed"'))
@@ -914,7 +916,7 @@ placement_once
 
     def verify_run_environment(self, tools: VerifyMacOffloadFixture) -> dict[str, str]:
         environment = {**tools.environment, **{key: os.environ[key] for key in (
-            "CONF_DIR", "COPIES_CONFIG", "SESSION_TEMP_ROOT", "SESSION_FORMER_ROOT",
+            "CONF_DIR", "SESSION_TEMP_ROOT", "SESSION_FORMER_ROOT",
             "SCRATCH_ROOT", "SCRATCH_COPIES_ROOT", "SCRATCH_HOLDS", "STAFF_FILE")},
             "ADMISSION_SOCKET": str(self.queue.socket_path), "UNIT_RUN_DIR": "", "UNIT_SESSION_DIR": "",
             "LINT_SKIP_SWEEP": "1", "BUILD_TARGETS_POLL_S": "5"}
@@ -1286,7 +1288,7 @@ placement_once
                         pid, cargo = int(launcher), int(cargo_pid)
                         cargo_exit = os.pidfd_open(cargo)
                         self.addCleanup(os.close, cargo_exit)
-                        launcher_exit = os.pidfd_open(pid)
+                        launcher_exit = open_descendant_pidfd(pid)
                         self.addCleanup(os.close, launcher_exit)
                         checkout = Path(folder)
                         self.assertEqual(build_folders.build_folder_state(checkout), "held")
@@ -1302,7 +1304,7 @@ placement_once
                             ])
                             lease = cast(dict[str, object], json.loads(build_folders.lease_path(checkout).read_text()))
                             self.assertEqual(lease["pid"], pid)
-                            os.kill(pid, signal.SIGKILL)
+                            signal.pidfd_send_signal(launcher_exit, signal.SIGKILL)
                             self.assertTrue(select.select([launcher_exit], [], [], 30)[0])
                             self.assertEqual(build_folders.build_folder_state(checkout), "held")
                             connection.sendall(b"x")

@@ -141,7 +141,7 @@ def words_box(element_id: str, placeholder: str, *, value: str = '') -> str:
     identity = html.escape(element_id, quote=True)
     words = html.escape(placeholder, quote=True)
     initial = f' value="{html.escape(value, quote=True)}"' if value else ''
-    return (f'<div class="record-filter-words"><input type="search" id="{identity}" data-filter-words'
+    return (f'<div class="record-filter-words"><input type="search" id="{identity}" data-filter-words data-reload-safe'
             + f' autocomplete="off" aria-label="{words}" placeholder="{words}"{initial}>'
             + f'<button type="button" id="{identity}-clear" data-clear-filter-words aria-label="Clear filter">×</button></div>')
 
@@ -370,7 +370,7 @@ border:1px solid var(--ink-3);border-radius:8px;background:var(--card);color:var
 
 DATE_TIME_STYLE = '''<style>
 .later-menu{position:relative}
-[data-later-menu]{position:absolute;right:0;bottom:calc(100% + 6px);z-index:5;width:280px;max-width:calc(100vw - 32px);padding:5px;box-sizing:border-box;
+[data-later-menu]{position:absolute;right:0;bottom:calc(100% + 6px);z-index:5;width:max-content;max-width:calc(100vw - 32px);padding:5px;box-sizing:border-box;
 background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 28px rgba(0,0,0,.35)}
 [data-later-menu] [hidden]{display:none!important}
 [data-later-menu] button{margin:0;font:inherit;min-height:40px;padding:6px 14px;border:1px solid var(--ink-3);border-radius:8px;
@@ -1261,7 +1261,8 @@ function showHiddenActionResults(items){
  const status=content.querySelector('[data-hidden-action-status]');
  if(!status) return;
  const hidden=key=>{
-  const item=items.find(item=>item.dataset.key===key);
+  const item=items ? items.find(item=>item.dataset.key===key) :
+   content.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
   return !item || item.hidden || openItem!==item ||
    !recordDetails(item)?.querySelector('[data-send-status]');
  };
@@ -1352,6 +1353,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  if(!sharedWords()) words().value=query;
  for(const name of filterNames)
   filters[name]=filterSelection(name).set(filters[name]);
+ options.filtersSelected?.(filters);
  const active=currentSelection({now});
  const counts=options.filterFacets && Object.fromEntries(options.filterFacets.map(([name])=>[name,Object.create(null)]));
  const column=columns.indexOf(sort);
@@ -1669,13 +1671,14 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
    writePlace();
   };
  },
- startAction(item){
+ startAction(item,{redraw=true}={}){
   const submission=++latestSubmission;
   latestActionFailure=null;
   actionNotices.delete(item.dataset.key);
   const status=recordDetails(item)?.querySelector('[data-send-status]');
   if(status) showActionFailure(status);
-  apply(false,{animate:true});
+  if(redraw) apply(false,{animate:true});
+  else showHiddenActionResults();
   return submission;
  },
  showActionResult,

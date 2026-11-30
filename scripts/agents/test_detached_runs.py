@@ -30,7 +30,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from importlib import import_module
 from pathlib import Path
-from threading import Event, current_thread
+from threading import Barrier, Event, current_thread
 from types import SimpleNamespace
 from typing import IO, Literal, cast, final, override
 from unittest.mock import ANY, MagicMock, call, patch
@@ -44,7 +44,7 @@ from scripts.astra import astra_roles
 from scripts.buildlog import treekey
 from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
 from scripts.direct import progress_history, recorder_state
-from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, unit_runs
+from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, transcripts, unit_runs
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
@@ -56,6 +56,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lib.fsync_test_support import fsync_skipped
+from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.message.repeat_guard_test_support import install_guard_test_budget
 from scripts.production import staff, session_staff, test_worker, unit_lookup, worker, worker_admission
@@ -116,6 +117,34 @@ def deliver_in_fixture(path: Path) -> int:
     return detached_runs.main(["deliver", str(path)])
 
 
+@contextlib.contextmanager
+def stub_fixture_deferred_delivery() -> Generator[None]:
+    """Keep deferred delivery children from using the fixture files during cleanup."""
+    popen = cast(Callable[..., object], subprocess.Popen)
+    deferred_delivery = [str(Path(detached_runs.__file__).resolve()), "deliver-deferred"]
+
+    def spawn(args: object, *positional: object, **options: object) -> object:
+        if isinstance(args, list) and args[1:3] == deferred_delivery:
+            return SimpleNamespace(wait=lambda: 0)
+        return popen(args, *positional, **options)
+
+    with patch.object(subprocess, "Popen", new=spawn):
+        yield
+
+
+def append_transcript_message(path: Path, role: str, content: str, *, sidechain: bool = False) -> None:
+    entry: dict[str, object] = {"type": role, "message": {"role": role, "content": content}}
+    if sidechain:
+        entry["isSidechain"] = True
+    write_text_atomic(path, path.read_text() + json.dumps(entry) + "\n")
+
+
+def detached_result_input(path: Path) -> str:
+    record = detached_run_record.read_detached_record(path)
+    result = detached_runs.result_message(record, detached_runs.command_result(record))
+    return f"Detached run: {record['run_id']}\n{result}"
+
+
 class DetachedRunsTests(unittest.TestCase):
     root: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     session: Path  # pyright: ignore[reportUninitializedInstanceVariable]
@@ -170,13 +199,17 @@ class DetachedRunsTests(unittest.TestCase):
         _ = self.stack.enter_context(patch.object(send, "deliver_worker_text", side_effect=deliver_fixture))
         _ = self.stack.enter_context(patch.object(detached_runs, "deliver_in_fresh_process",
                                                  side_effect=deliver_in_fixture))
+        self.stack.enter_context(stub_fixture_deferred_delivery())
 
     def record_worker(self, name: str, thread_id: str) -> staff.StaffRow:
-        fixture_session(thread_id, staff.CodexBackend(self.root / "codex-home"))
+        codex_home = self.root / "codex-home"
+        fixture_session(thread_id, staff.CodexBackend(codex_home))
         rows = [row for row in staff.find(kind="worker", parent=self.unit.id) if row.name == name]
         if rows:
-            return staff.update_current_session(rows[0].current_session, staff.native_id(thread_id))
-        return staff.ensure_worker(staff.native_id(thread_id), name, self.unit.id)
+            row = staff.update_current_session(rows[0].current_session, staff.native_id(thread_id))
+        else:
+            row = staff.ensure_worker(staff.native_id(thread_id), name, self.unit.id)
+        return staff.set_home(row.id, staff.SessionHome(codex_home))
 
     def pending(self) -> dict[str, object]:
         path = session_staff.inbox_path(self.worker_id)
@@ -186,7 +219,7 @@ class DetachedRunsTests(unittest.TestCase):
     def record(self, command: list[str], *, run_id: str = "r1", **extra: str) -> Path:
         runs = self.session / detached_runs.DETACHED_RUNS_DIR
         runs.mkdir(exist_ok=True)
-        record: detached_run_record.RunRecord = {
+        record: detached_runs.RunRecord = {
             "run_id": run_id, "status": "running", "session_dir": str(self.session), "worker": WORKER,
             "staff_id": self.worker_id,
             "label": "verify.sh check", "command": command,
@@ -208,7 +241,7 @@ class DetachedRunsTests(unittest.TestCase):
 
     def test_damaged_record_does_not_hide_a_live_run(self) -> None:
         path = self.live_run(["fixture", "check"])
-        record = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+        record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
         damaged = path.with_name("000-damaged.json")
         _ = damaged.write_text("{", encoding="utf-8")
         evidence = detached_runs.live_run_evidence_for_staff(path.parent, frozenset({self.worker_id}))
@@ -304,7 +337,7 @@ class DetachedRunsTests(unittest.TestCase):
         paths = self.seat_runs(2)
         text = detached_runs.resume_context(paths[0].parent, WORKER)
         for index, path in enumerate(paths):
-            record = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+            record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
             log = record["log"]
             self.assertIn(f"Detached run live-{index} remains live.", text)
             self.assertIn(f"Result: {path}; log: {log}", text)
@@ -318,11 +351,11 @@ class DetachedRunsTests(unittest.TestCase):
     def supervisor_spawns(self) -> Generator[MagicMock]:
         """Fake supervisor starts and keep other subprocess calls real."""
         popen = MagicMock(return_value=SimpleNamespace(pid=4321))
-        real_popen = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
+        real_popen = cast("Callable[..., subprocess.Popen[bytes]]", subprocess.Popen)
 
         def spawn(arguments: list[str], **options: object) -> subprocess.Popen[bytes]:
             if "supervise" in arguments:
-                return cast(subprocess.Popen[bytes], popen(arguments, **options))
+                return cast("subprocess.Popen[bytes]", popen(arguments, **options))
             return real_popen(arguments, **options)
 
         with patch.object(subprocess, "Popen", side_effect=spawn):
@@ -335,9 +368,220 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(code, 0)
         return popen, output.getvalue()
 
-    def supervise(self, path: Path) -> detached_run_record.RunRecord:
+    def supervise(self, path: Path) -> detached_runs.RunRecord:
         self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
-        return cast(detached_run_record.RunRecord, json.loads(path.read_text(encoding="utf-8")))
+        return cast(detached_runs.RunRecord, json.loads(path.read_text(encoding="utf-8")))
+
+    @staticmethod
+    def stamp_pin(pin: Path, original: Path) -> None:
+        _ = (pin / ".verify-source").write_bytes(os.fsencode(original) + b"\0" + b"a" * 40 + b"\0")
+
+    @contextlib.contextmanager
+    def pin_handoff(self, pin: Path) -> Generator[int]:
+        _ = (pin / ".verify-owner").write_text(f"{os.getpid()}\n")
+        with ForkChildren() as children:
+            reader, writer = children.pipe()
+            with patch.dict(os.environ, {detached_runs.PIN_READY_FD: str(os.dup(writer))}):
+                yield reader
+
+    def test_detached_verify_uses_its_script_copy_through_delivery(self) -> None:
+        original = self.root / "installed"
+        pin = self.root / "verify-scripts.fixture"
+        entry = Path("scripts/direct/verify.sh")
+        pinned_verify = pin / entry
+        pinned_verify.parent.mkdir(parents=True)
+        _ = pinned_verify.write_text("printf 'pinned Verify\\n'\n", encoding="utf-8")
+        current_verify = original / entry
+        current_verify.parent.mkdir(parents=True)
+        _ = current_verify.write_text("exit 91\n", encoding="utf-8")
+        command = ["bash", str(current_verify), "check"]
+        self.stamp_pin(pin, original)
+
+        def deliver_pinned_result(path: Path) -> int:
+            self.assertTrue(pinned_verify.is_file())
+            self.assertTrue((pin / ".detached").is_file())
+            return deliver_in_fixture(path)
+
+        with (patch.dict(os.environ, {"VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(original),
+                                      "VERIFY_SCRIPT_COMMIT": "a" * 40}),
+              patch.object(detached_runs, "__file__", str(pin / "scripts/agents/detached_runs.py")),
+              patch.object(detached_runs, "_launch_pinned_supervisor", return_value=SimpleNamespace(pid=4321)),
+              patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_pinned_result)):
+            _, _ = self.start(command)
+            path, = (self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
+            with self.pin_handoff(pin) as ready:
+                record = self.supervise(path)
+                self.assertEqual(os.read(ready, 1), b"1")
+        self.assertEqual(record["command"], command)
+        self.assertEqual(record.get("exit_code"), 0)
+        self.assertIn("pinned Verify", Path(record["log"]).read_text(encoding="utf-8"))
+        self.assertFalse(pin.exists())
+
+    def test_verify_supervisor_removes_its_copy_if_the_record_cannot_be_read(self) -> None:
+        original = self.root / "installed"
+        pin = self.root / "verify-scripts.fixture"
+        pin.mkdir()
+        self.stamp_pin(pin, original)
+        command = ["bash", str(original / "scripts/direct/verify.sh"), "check"]
+        with (patch.dict(os.environ, {"VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(original),
+                                      "VERIFY_SCRIPT_COMMIT": "a" * 40}),
+              patch.object(detached_runs, "__file__", str(pin / "scripts/agents/detached_runs.py"))):
+            record = self.record(command)
+            record.unlink()
+            with self.pin_handoff(pin), self.assertRaisesRegex(SystemExit, "is not a run record"):
+                _ = detached_runs.main(["supervise", str(record)])
+        self.assertFalse(pin.exists())
+
+    def test_verify_supervisor_reports_the_copy_when_cleanup_cannot_lock(self) -> None:
+        original = self.root / "installed"
+        pin = self.root / "verify-scripts.fixture"
+        pin.mkdir()
+        self.stamp_pin(pin, original)
+        record = self.record(["bash", str(original / "scripts/direct/verify.sh"), "check"])
+        real_flock = fcntl.flock
+
+        for interrupted in (False, True):
+            def refuse_cleanup(lock: IO[str], operation: int) -> None:
+                if Path(lock.name).name != ".sweep-lock":
+                    real_flock(lock, operation)
+                elif interrupted:
+                    signal.raise_signal(signal.SIGTERM)
+                else:
+                    raise OSError("lock refused")
+
+            with (self.subTest(interrupted=interrupted),
+                  patch.dict(os.environ, {"VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(original),
+                                         "VERIFY_SCRIPT_COMMIT": "a" * 40}),
+                  patch.object(detached_runs, "__file__", str(pin / "scripts/agents/detached_runs.py")),
+                  patch.object(detached_runs, "_supervise", return_value=0),
+                  patch.object(fcntl, "flock", new=refuse_cleanup),
+                  contextlib.redirect_stderr(io.StringIO()) as errors,
+                  self.pin_handoff(pin)):
+                if interrupted:
+                    with self.assertRaises(detached_runs.SupervisorCancelled) as stopped:
+                        _ = detached_runs.main(["supervise", str(record)])
+                    self.assertEqual(stopped.exception.code, 143)
+                    cause = "cleanup interrupted by SIGTERM"
+                else:
+                    self.assertEqual(detached_runs.main(["supervise", str(record)]), 0)
+                    cause = "cleanup lock or removal failed: lock refused"
+                self.assertTrue((pin / ".detached").is_file())
+                self.assertEqual(errors.getvalue(), f"kept for a manual removal list: {pin} (verify, {cause})\n")
+
+    def test_verify_launcher_exit_before_supervise_leaves_cleanup_with_verify(self) -> None:
+        original = self.root / "installed"
+        pin = self.root / "verify-scripts.fixture"
+        launcher = pin / "scripts/lib/py"
+        launcher.parent.mkdir(parents=True)
+        _ = launcher.write_text("#!/bin/sh\nexit 91\n")
+        launcher.chmod(0o700)
+        self.stamp_pin(pin, original)
+        _ = (pin / ".verify-owner").write_text(f"{os.getpid()}\n")
+        command = ["bash", str(original / "scripts/direct/verify.sh"), "check"]
+        with (patch.dict(os.environ, {"VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(original),
+                                      "VERIFY_SCRIPT_COMMIT": "a" * 40}),
+              patch.object(detached_runs, "__file__", str(pin / "scripts/agents/detached_runs.py")),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            status = detached_runs.main(["start", "--session-dir", str(self.session), "--to", WORKER, "--", *command])
+        self.assertEqual(status, detached_runs.PINNED_SUPERVISOR_START_FAILED, errors.getvalue())
+        self.assertFalse((pin / ".detached").exists())
+        self.assertFalse(list((self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.json")))
+        verify = Path(__file__).resolve().parents[1] / "direct/verify.sh"
+        cleanup = shell_functions(verify, "finish_verify_script_pin") + 'VERIFY_OWNED_PIN=$1; finish_verify_script_pin\n'
+        _ = subprocess.run(["bash", "-c", cleanup, "verify", str(pin)], check=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertFalse(pin.exists())
+
+    def test_pinned_verify_starts_once_if_the_parent_cannot_write_the_pid(self) -> None:
+        original = self.root / "installed"
+        pin = self.root / "verify-scripts.fixture"
+        entry = Path("scripts/direct/verify.sh")
+        source = Path(__file__).resolve().parents[2]
+        _ = shutil.copytree(source / "scripts", pin / "scripts", symlinks=True,
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        self.stamp_pin(pin, original)
+        script = pin / entry
+        runs = self.root / "verify-invocations"
+        _ = script.write_text('printf "detached\n" >> "$1"\n')
+        _ = (pin / ".verify-owner").write_text(f"{os.getpid()}\n")
+        launcher = pin / "scripts/lib/py"
+        pinned_supervisor = pin / "scripts/agents/detached_runs.py"
+        _ = launcher.write_text(f"#!{sys.executable} -I\n"
+            + f"import sys; sys.path.insert(0, {str(pin)!r})\n"
+            + "from scripts.agents import detached_runs\n"
+            + "detached_runs.deliver = lambda _record, _result: 'fixture delivery'\n"
+            + "detached_runs.deliver_in_fresh_process = lambda path: detached_runs.main(['deliver', str(path)])\n"
+            + "raise SystemExit(detached_runs.main(sys.argv[2:]))\n")
+        launcher.chmod(0o700)
+        start_process = cast("Callable[..., subprocess.Popen[bytes]]", subprocess.Popen)
+        supervisors: list[subprocess.Popen[bytes]] = []
+
+        def launch(arguments: list[str], **options: object) -> subprocess.Popen[bytes]:
+            process = start_process(arguments, **options)
+            if arguments[0] == str(launcher):
+                supervisors.append(process)
+                self.addCleanup(process.wait, timeout=TEST_HANG_GUARD_SECS)
+                self.addCleanup(process.kill)
+            return process
+
+        def fail_pid_write(path: Path, contents: str) -> None:
+            row = cast(dict[str, object], json.loads(contents))
+            if row["status"] == "running" and row["pid"]:
+                raise OSError("fixture PID write failure")
+            write_text_atomic(path, contents)
+
+        with (patch.dict(os.environ, {"VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(original),
+                                      "VERIFY_SCRIPT_COMMIT": "a" * 40}),
+              patch.object(detached_runs, "__file__", str(pinned_supervisor)),
+              patch.object(subprocess, "Popen", side_effect=launch),
+              patch.object(detached_runs, "write_text_atomic", side_effect=fail_pid_write),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            status = detached_runs.main(["start", "--session-dir", str(self.session), "--to", WORKER,
+                                        "--", "bash", str(original / entry), str(runs)])
+            logs = (self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.log")
+            self.assertEqual(status, detached_runs.PINNED_SUPERVISOR_PID_WRITE_FAILED,
+                             errors.getvalue() + "".join(log.read_text() for log in logs))
+            self.assertIn("fixture PID write failure", errors.getvalue())
+            finish = shell_functions(source / entry, "finish_verify_detach")
+            attached = 'finish_verify_detach "$1"\nprintf "attached\n" >> "$2"\n'
+            result = subprocess.run(["bash", "-c", finish + attached, "verify", str(status), str(runs)],
+                                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, status, result.stderr)
+        supervisor, = supervisors
+        record, = (self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
+        log = record.with_suffix(".log")
+        self.assertEqual(supervisor.wait(timeout=TEST_HANG_GUARD_SECS), 0, log.read_text())
+        self.assertEqual(runs.read_text().splitlines(), ["detached"])
+        self.assertFalse(pin.exists())
+
+    def test_verify_supervisor_signals_remove_its_copy(self) -> None:
+        original = self.root / "installed"
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(number=number), ForkChildren() as children:
+                pin = self.root / "verify-scripts.fixture"
+                pin.mkdir()
+                self.stamp_pin(pin, original)
+                _ = (pin / ".verify-owner").write_text(f"{os.getpid()}\n")
+                record = self.record(["bash", str(original / "scripts/direct/verify.sh"), "check"])
+                reader, writer = children.pipe()
+
+                def supervise_pin() -> int:
+                    with (patch.dict(os.environ, {"VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(original),
+                                                  "VERIFY_SCRIPT_COMMIT": "a" * 40,
+                                                  detached_runs.PIN_READY_FD: str(writer)}),
+                          patch.object(detached_runs, "__file__", str(pin / "scripts/agents/detached_runs.py"))):
+                        return detached_runs.main(["supervise", str(record)])
+
+                with (record.parent / ".start.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    supervisor = children.start(supervise_pin, pass_fds=(writer,), close_fds=(lock.fileno(),))
+                    self.assertTrue(select.select([reader], [], [], TEST_HANG_GUARD_SECS)[0])
+                    self.assertEqual(os.read(reader, 1), b"1")
+                    self.assertTrue((pin / ".detached").exists())
+                    self.assertFalse((pin / ".verify-owner").exists())
+                    os.kill(supervisor.pid, number)
+                    result = supervisor.result()
+                    self.assertEqual(result.returncode, 128 + number, result.stderr)
+                self.assertFalse(pin.exists())
 
     def test_supervisor_keeps_completion_when_the_command_changes_its_module(self) -> None:
         module_name = "_fixture_detached_completion"
@@ -382,6 +626,36 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
         self.assertEqual(self.sent, [])
+
+    def test_start_refuses_read_only_reviewers_before_writing(self) -> None:
+        roles: tuple[staff.WorkerRole, ...] = ("review", "astra-reviewer")
+        for role in roles:
+            reviewer = staff.set_worker_role(self.worker_id, staff.KnownWorkerRole(role))
+            with (self.subTest(role=role),
+                  patch.dict(os.environ, {"CODEX_THREAD_ID": reviewer.current_session, "UNIT_TEAM_ROLE": "impl"}),
+                  patch.object(Path, "mkdir") as mkdir,
+                  patch.object(worker_panes, "worker_id_lock") as lock,
+                  self.supervisor_spawns() as spawn,
+                  contextlib.redirect_stdout(io.StringIO()) as output,
+                  contextlib.redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(detached_runs.main(["start", "--", "true"]), 2)
+                mkdir.assert_not_called()
+                lock.assert_not_called()
+                spawn.assert_not_called()
+                self.assertFalse((self.session / detached_runs.DETACHED_RUNS_DIR).exists())
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(errors.getvalue(), f"detached_runs: {reviewer.name} is a read-only worker. "
+                                 + "Send run work to a worker with write access.\n")
+
+    def test_start_records_a_run_for_a_worker_with_write_access(self) -> None:
+        writer = staff.set_worker_role(self.worker_id, staff.KnownWorkerRole("impl"))
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": writer.current_session, "UNIT_TEAM_ROLE": "review"}):
+            spawn, output = self.start(["true"])
+        spawn.assert_called_once()
+        path, = (self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
+        record = worker_lifecycle.read_json_object(path)
+        self.assertEqual((record["staff_id"], record["command"], record["status"]), (writer.id, ["true"], "running"))
+        self.assertIn(path.stem, output)
 
     def test_start_detaches_a_supervisor_and_records_the_run(self) -> None:
         popen = MagicMock(return_value=SimpleNamespace(pid=4321))
@@ -522,7 +796,7 @@ class DetachedRunsTests(unittest.TestCase):
         def fail_prune(runs: Path) -> list[str]:
             spawn.assert_called_once()
             record, = runs.glob("*.json")
-            saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
+            saved = cast(detached_runs.RunRecord, json.loads(record.read_text()))
             self.assertEqual((saved["status"], saved["pid"]), ("running", 4321))
             raise error
 
@@ -581,7 +855,7 @@ class DetachedRunsTests(unittest.TestCase):
                 popen.assert_called_once()
                 arguments = cast(list[str], popen.call_args.args[0])
                 path = Path(arguments[-1])
-                record = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+                record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
                 self.assertEqual(record["command"], command)
                 path.unlink()
 
@@ -642,6 +916,238 @@ class DetachedRunsTests(unittest.TestCase):
             _ = (path.parent / name).write_text("output", encoding="utf-8")
         return path
 
+    @contextlib.contextmanager
+    def prune_before_run_lock(self, path: Path, lock: Path) -> Generator[None]:
+        open_path = Path.open
+        pruned = False
+
+        def open_after_prune(target: Path, mode: str = "r", buffering: int = -1, encoding: str | None = None,
+                             errors: str | None = None, newline: str | None = None) -> IO[str] | IO[bytes]:
+            nonlocal pruned
+            if target == lock and not pruned:
+                pruned = True
+                self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+            return cast(IO[str] | IO[bytes], open_path(target, mode, buffering, encoding, errors, newline))
+
+        with patch.object(Path, "open", new=open_after_prune):
+            yield
+        self.assertTrue(pruned)
+
+    def test_deferred_delivery_removes_a_retry_lock_opened_after_prune(self) -> None:
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                path = self.finished_run("late-retry", pid=DEAD_PID)
+                lock = path.with_name(f".{path.stem}.retry.lock")
+
+                def read_pruned_record(record: Path) -> None:
+                    self.assertEqual(record, path)
+                    self.assertFalse(record.exists())
+                    if replaced:
+                        lock.unlink()
+                        _ = lock.write_text("replacement", encoding="utf-8")
+
+                with (self.prune_before_run_lock(path, lock),
+                      patch.object(detached_runs, "_read_record_if_present", new=read_pruned_record)):
+                    self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), 0)
+                if replaced:
+                    self.assertEqual(lock.read_text(encoding="utf-8"), "replacement")
+                else:
+                    self.assertEqual(self.run_files(path.stem), [])
+        missing = self.session / "absent" / "late-retry.json"
+        self.assertEqual(detached_runs.main(["deliver-deferred", str(missing)]), 0)
+
+    def test_deferred_delivery_reopens_a_lock_removed_during_cleanup(self) -> None:
+        for replace_after_unlink in (False, True):
+            with self.subTest(replace_after_unlink=replace_after_unlink):
+                path = self.finished_run("retry-during-cleanup", pid=DEAD_PID)
+                lock = path.with_name(f".{path.stem}.retry.lock")
+                unlink = Path.unlink
+                flock = fcntl.flock
+                cleanup_interrupted = False
+                replacement_unlinked = False
+                checked = False
+
+                def flock_after_unlink(descriptor: int | IO[str], operation: int) -> None:
+                    nonlocal replacement_unlinked
+                    if not replacement_unlinked:
+                        replacement_unlinked = True
+                        unlink(lock)
+                        if replace_after_unlink:
+                            lock.touch()
+                    flock(descriptor, operation)
+
+                def read_under_current_lock(record: Path) -> None:
+                    nonlocal checked
+                    checked = True
+                    self.assertEqual(record, path)
+                    self.assertFalse(record.exists())
+                    self.assertTrue(lock.exists(), "The opener used an unlinked lock.")
+                    with lock.open("r") as current, self.assertRaises(BlockingIOError):
+                        flock(current, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                def interrupt_cleanup(target: Path, missing_ok: bool = False) -> None:
+                    nonlocal cleanup_interrupted
+                    if target != lock or missing_ok or cleanup_interrupted:
+                        unlink(target, missing_ok=missing_ok)
+                        return
+                    cleanup_interrupted = True
+                    # Prune removes the checked file. A second opener creates its replacement.
+                    unlink(lock)
+                    with (patch.object(fcntl, "flock", new=flock_after_unlink),
+                          patch.object(detached_runs, "_read_record_if_present", new=read_under_current_lock)):
+                        self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), 0)
+
+                with self.prune_before_run_lock(path, lock), patch.object(Path, "unlink", new=interrupt_cleanup):
+                    self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), 0)
+                self.assertTrue(checked)
+                self.assertEqual(self.run_files(path.stem), [])
+
+    def test_delivery_removes_a_transport_lock_opened_after_prune(self) -> None:
+        path = self.finished_run("late-transport")
+        lock = path.with_name(f".{path.stem}.transport.lock")
+        with self.prune_before_run_lock(path, lock), self.assertRaisesRegex(SystemExit, "is not a run record"):
+            _ = deliver_in_fixture(path)
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_delivery_removes_a_delivery_lock_opened_after_prune(self) -> None:
+        path = self.finished_run("late-delivery")
+        lock = path.with_name(f".{path.stem}.delivery.lock")
+        with self.prune_before_run_lock(path, lock), self.assertRaisesRegex(SystemExit, "is not a run record"):
+            _ = deliver_in_fixture(path)
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_park_removes_claim_locks_opened_after_prune(self) -> None:
+        path = self.finished_run("late-park")
+        lock = path.with_name(f".{path.stem}.delivery.lock")
+        with self.prune_before_run_lock(path, lock), detached_runs.guard_worker_park(self.session, (path.stem,)) as guarded:
+            self.assertTrue(guarded)
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_blocked_notice_removes_its_lock_when_prune_wins(self) -> None:
+        path = self.finished_run("late-blocked-notice")
+        lock = path.with_name(f".{path.stem}.blocked-notice.lock")
+        send_notice = detached_runs._send_blocked_worker_notice  # pyright: ignore[reportPrivateUsage]
+        relay = send.BlockedWorkerResult("fixture blocked", lambda _text, _key: self.fail("The notice was sent."))
+        with self.prune_before_run_lock(path, lock), self.assertRaisesRegex(SystemExit, "is not a run record"):
+            send_notice(path, relay)
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_finish_removes_a_completion_lock_opened_after_prune(self) -> None:
+        path = self.finished_run("late-completion", stop_pass_requested=True)
+        lock = path.with_suffix(".completion.lock")
+        with self.prune_before_run_lock(path, lock), self.assertRaisesRegex(SystemExit, "is not a run record"):
+            _ = deliver_in_fixture(path)
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_delivery_removes_a_record_lock_opened_after_prune(self) -> None:
+        path = self.finished_run("late-record")
+        lock = path.with_suffix(".record.lock")
+        with self.prune_before_run_lock(path, lock), self.assertRaisesRegex(SystemExit, "is not a run record"):
+            _ = deliver_in_fixture(path)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_delivery_removes_a_scope_stop_lock_opened_after_prune(self) -> None:
+        path, _cgroups, _events = self.record_populated_slice()
+        self.update_record(path, status="finished")
+        lock = path.with_suffix(".scope-stop.lock")
+        with (patch.object(process_stop, "slice_has_ended", return_value=True),
+              self.prune_before_run_lock(path, lock), self.assertRaisesRegex(SystemExit, "is not a run record")):
+            _ = deliver_in_fixture(path)
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_prune_removes_the_record_before_its_retry_lock(self) -> None:
+        path = self.finished_run("retry-during-prune", pid=DEAD_PID)
+        lock = path.with_name(f".{path.stem}.retry.lock")
+        lock.touch()
+        unlink = Path.unlink
+        removed = False
+
+        def deliver_after_unlink(target: Path, missing_ok: bool = False) -> None:
+            nonlocal removed
+            unlink(target, missing_ok=missing_ok)
+            if target == lock and not removed:
+                removed = True
+                self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), 0)
+
+        with (patch.object(Path, "unlink", new=deliver_after_unlink),
+              patch.object(detached_runs, "_continue_orphan_result")):
+            self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+        self.assertTrue(removed)
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_prune_cannot_replace_a_lock_after_the_cleaner_checks_its_inode(self) -> None:
+        path = self.finished_run("prune-during-cleanup")
+        lock = path.with_name(f".{path.stem}.retry.lock")
+        record_removed, resume_prune = Event(), Event()
+        cleaner = current_thread()
+        unlink = Path.unlink
+        guard = LauncherHangGuard("prune during run lock cleanup")
+        interleaved = False
+
+        def interleave_prune(target: Path, missing_ok: bool = False) -> None:
+            nonlocal interleaved
+            if target == path:
+                unlink(target, missing_ok=missing_ok)
+                record_removed.set()
+                self.assertTrue(resume_prune.wait(timeout=guard.remaining()))
+                return
+            if target != lock or current_thread() is not cleaner or interleaved:
+                unlink(target, missing_ok=missing_ok)
+                return
+            interleaved = True
+            resume_prune.set()
+            self.assertEqual(pruned.result(timeout=guard.remaining()), [path.stem])
+            with process_stop.run_file_lock(path, lock, blocking=False) as replacement:
+                unlink(target, missing_ok=missing_ok)
+                if replacement:
+                    with process_stop.run_file_lock(path, lock, blocking=False) as third:
+                        self.assertFalse(third, "Two openers hold different inodes for the same lock.")
+
+        with ThreadPoolExecutor(max_workers=1) as executor, patch.object(Path, "unlink", new=interleave_prune):
+            try:
+                with process_stop.run_file_lock(path, lock):
+                    pruned = executor.submit(detached_runs.prune_finished, path.parent)
+                    self.assertTrue(record_removed.wait(timeout=guard.remaining()))
+            finally:
+                resume_prune.set()
+        self.assertEqual(pruned.result(), [path.stem])
+        self.assertTrue(interleaved)
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_prune_leaves_a_held_lock_for_its_holder_to_remove(self) -> None:
+        path = self.finished_run("prune-held-lock")
+        lock = path.with_name(f".{path.stem}.delivery.lock")
+        with process_stop.run_file_lock(path, lock, create=False) as held:
+            self.assertTrue(held)
+            identity = lock.stat()
+            self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+            self.assertEqual(self.run_files(path.stem), [lock.name])
+            self.assertTrue(os.path.samestat(identity, lock.stat()))
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_run_lock_cleans_up_when_prune_removes_the_record_during_release(self) -> None:
+        path = self.finished_run("prune-during-release")
+        lock = path.with_name(f".{path.stem}.delivery.lock")
+        exists = Path.exists
+        pruned = False
+
+        def prune_after_record_check(target: Path) -> bool:
+            nonlocal pruned
+            present = exists(target)
+            if target == path and not pruned:
+                pruned = True
+                self.assertTrue(present)
+                self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+                self.assertTrue(lock.is_file())
+            return present
+
+        with patch.object(Path, "exists", new=prune_after_record_check):
+            with process_stop.run_file_lock(path, lock):
+                self.assertTrue(path.is_file())
+        self.assertTrue(pruned)
+        self.assertEqual(self.run_files(path.stem), [])
+
     def set_pass(self, status: str, started_at: float) -> None:
         """Give the worker a pass in the run state."""
         write_text_atomic(self.session / unit_runs.STATE_FILE, json.dumps({
@@ -660,8 +1166,11 @@ class DetachedRunsTests(unittest.TestCase):
         assert isinstance(observed, staff.CodexBackend)
         path = worker_admission.transcript_source(row, observed)
         line = f"End your final reply with DONE {PASS_COMPLETION_ID}."
-        entries = [{"type": "user", "message": {"role": "user", "content": text}}
-                 for text in (line, *(f"Detached run: {run_id}" for run_id in run_ids))]
+        results: list[str] = []
+        for run_id in run_ids:
+            saved = self.session / detached_runs.DETACHED_RUNS_DIR / f"{run_id}.json"
+            results.append(detached_result_input(saved))
+        entries = [{"type": "user", "message": {"role": "user", "content": text}} for text in (line, *results)]
         write_text_atomic(path, "".join(json.dumps(entry) + "\n" for entry in entries))
         progress_history.save_dispatch_delivery(self.session, "pass-1",
             pass_recorder.DispatchDelivery(line, PASS_COMPLETION_ID, str(self.session / "reply.md")))
@@ -670,9 +1179,20 @@ class DetachedRunsTests(unittest.TestCase):
     def save_pass_receipt(self, *run_ids: str) -> None:
         path = self.save_pass_stage(*run_ids)
         reply = f"All checks are complete.\nDONE {PASS_COMPLETION_ID}"
-        entry = {"type": "assistant", "message": {"role": "assistant", "content": reply}}
-        write_text_atomic(path, path.read_text() + json.dumps(entry) + "\n")
+        append_transcript_message(path, "assistant", reply)
         write_text_atomic(self.session / "reply.md", reply + "\n")
+
+    def save_result_receipt(self, path: Path, transcript: Path, prompt: str) -> None:
+        row = staff.local_snapshot().by_id(self.worker_id)
+        assert row is not None
+        append_transcript_message(transcript, "user", prompt)
+        stream = worker_panes.transcript_stream(row, transcript)
+        _, cursor = list(worker_panes.transcript_record_cursors(worker_admission.transcript_records(transcript), stream))[-1]
+        receipt = detached_runs.WorkerResultReceipt(
+            path.stem, self.session, row.id, row.current_session, "w1:p1", "fixture",
+            detached_runs.ResultWithoutPass.OUTSIDE, cursor, worker_panes.worker_input_digest(prompt),
+            detached_runs.ParkedAssignmentAcceptance.UNRECORDED)
+        self.update_record(path, worker_result_receipt=receipt.to_json())
 
     def run_files(self, run_id: str) -> list[str]:
         folder = self.session / detached_runs.DETACHED_RUNS_DIR
@@ -682,7 +1202,8 @@ class DetachedRunsTests(unittest.TestCase):
     def completion_that_prunes(self, path: Path) -> Generator[list[str]]:
         completed: list[str] = []
 
-        def complete(record: detached_run_record.RunRecord) -> None:
+        def complete(record: detached_runs.RunRecord, pane_wait: detached_runs.CompletionPaneWait) -> None:
+            del pane_wait
             with worker_panes.worker_id_lock(self.worker_id), (path.parent / ".start.lock").open("a") as admission:
                 fcntl.flock(admission, fcntl.LOCK_EX | fcntl.LOCK_NB)
             saved = cast(dict[str, object], json.loads(path.read_text()))
@@ -857,12 +1378,12 @@ class DetachedRunsTests(unittest.TestCase):
             with patch.object(detached_runs, "_complete_worker_dispatch") as complete:
                 self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
                 complete.assert_not_called()
-            saved = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+            saved = cast(detached_runs.RunRecord, json.loads(path.read_text()))
             self.assertTrue(saved.get("completion_pending"))
         with patch.object(detached_runs, "_complete_worker_dispatch") as complete:
             self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
             complete.assert_called_once()
-        saved = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+        saved = cast(detached_runs.RunRecord, json.loads(path.read_text()))
         self.assertFalse(saved.get("completion_pending"))
 
     def test_hold_stop_lookup_uses_requests_from_both_confirmed_records(self) -> None:
@@ -993,6 +1514,174 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertTrue(path.exists())
         self.save_pass_receipt("later-result")
         self.assertEqual(detached_runs.prune_finished(path.parent), ["later-result"])
+
+    def assert_kept_until_result_reply(self, path: Path, transcript: Path) -> None:
+        append_transcript_message(transcript, "user", f"Detached run: {path.stem}-other\nResult: PASS (exit 0)")
+        append_transcript_message(transcript, "assistant", "I read the other result.")
+        self.save_result_receipt(path, transcript, script_prompt(detached_result_input(path)))
+        self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        self.assertTrue(path.is_file())
+        self.assertTrue(path.with_suffix(".log").is_file())
+        append_transcript_message(transcript, "assistant", "I read the result.")
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_prune_keeps_an_unread_result_from_before_the_current_pass(self) -> None:
+        opened = time.time()
+        self.set_pass("active", opened)
+        transcript = self.save_pass_stage()
+        path = self.finished_run("older-result", started_at=opened - 1, delivery=f"sent: worker {WORKER} at w1:p1")
+        self.assert_kept_until_result_reply(path, transcript)
+
+    def test_prune_keeps_an_unread_worker_result_without_a_pass(self) -> None:
+        row = staff.local_snapshot().by_id(self.worker_id)
+        assert row is not None
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        path = self.finished_run("outside-pass", delivery="already delivered: outside-pass", pane_dispatch_id="")
+        self.assert_kept_until_result_reply(path, worker_admission.transcript_source(row, backend))
+
+    def test_prune_keeps_a_pane_result_when_the_transcript_prefix_changes(self) -> None:
+        transcript = self.save_pass_stage()
+        path = self.finished_run("pane-result", started_at=0, delivery=f"sent: worker {WORKER} at w1:p1")
+        self.save_result_receipt(path, transcript, script_prompt(detached_result_input(path)))
+        append_transcript_message(transcript, "assistant", "I read the result.")
+        original = transcript.read_text()
+        write_text_atomic(transcript, original.replace("End your final reply", "Write your final reply", 1))
+        self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        self.assertTrue(path.is_file())
+        self.assertTrue(path.with_suffix(".log").is_file())
+        write_text_atomic(transcript, original)
+        with patch.object(transcripts, "open_transcript", side_effect=OSError("Fixture transcript is unreadable.")):
+            self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+
+    def test_prune_keeps_a_pane_result_after_only_a_claude_sidechain_reply(self) -> None:
+        row = staff.local_snapshot().by_id(self.worker_id)
+        assert row is not None
+        backend = staff.ClaudeBackend()
+        fixture_session(row.current_session, backend)
+        transcript = worker_admission.transcript_source(row, backend)
+        path = self.finished_run("sidechain-result", delivery=f"sent: worker {WORKER} at w1:p1")
+        self.save_result_receipt(path, transcript, script_prompt(detached_result_input(path)))
+
+        append_transcript_message(transcript, "assistant", "This is a helper reply.", sidechain=True)
+        self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        self.assertTrue(path.is_file())
+        self.assertTrue(path.with_suffix(".log").is_file())
+
+        append_transcript_message(transcript, "assistant", "I read the result.")
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_prune_uses_the_old_rule_for_a_receipt_without_a_pane_cursor(self) -> None:
+        for name, receipt in (("null-receipt", None), ("missing-cursor", {}), ("null-cursor", {"cursor": None})):
+            _ = self.finished_run(name, worker=self.unit.name, staff_id=self.unit.id, started_at=1,
+                                  worker_result_receipt=receipt)
+        newest = self.finished_run("newest", worker=self.unit.name, staff_id=self.unit.id, started_at=2)
+
+        with patch.object(transcripts, "open_transcript", wraps=transcripts.open_transcript) as open_transcript:
+            self.assertEqual(detached_runs.prune_finished(newest.parent),
+                             ["missing-cursor", "null-cursor", "null-receipt"])
+        open_transcript.assert_not_called()
+        self.assertTrue(newest.is_file())
+        self.assertTrue(newest.with_suffix(".log").is_file())
+
+    def test_prune_uses_the_old_rule_for_a_relay_without_a_cursor(self) -> None:
+        worker_transcript = self.save_pass_stage()
+        delivery = detached_runs.INTERRUPTED_PASS_DELIVERY + f"sent: codex:{self.unit.current_session} at w1:p2"
+        path = self.finished_run("relayed-result", started_at=0, exit_code=143, stop_reason="Private stop.",
+                                 delivery=delivery)
+        other = self.finished_run("relayed-copy", started_at=0, delivery=delivery)
+        append_transcript_message(worker_transcript, "user", script_prompt(detached_result_input(other)))
+        append_transcript_message(worker_transcript, "assistant", "I read the copy.")
+        with patch.object(transcripts, "open_transcript", wraps=transcripts.open_transcript) as open_transcript:
+            self.assertEqual(detached_runs.prune_finished(path.parent), [other.stem, path.stem])
+        open_transcript.assert_not_called()
+
+    def test_prune_uses_the_old_rule_for_a_pasted_result_without_a_receipt(self) -> None:
+        self.set_pass("active", 10)
+        transcript = self.save_pass_stage()
+        path = self.finished_run("pasted-result", started_at=0, delivery="already delivered: pasted-result")
+        other = self.finished_run("missing-result", started_at=0, delivery="already delivered: missing-result")
+        active = self.finished_run("active-result", started_at=11, delivery="already delivered: active-result")
+        for result in (path, active):
+            append_transcript_message(transcript, "user", script_prompt(detached_result_input(result)))
+            append_transcript_message(transcript, "assistant", "I read the paste.")
+        with patch.object(transcripts, "open_transcript", wraps=transcripts.open_transcript) as open_transcript:
+            self.assertEqual(detached_runs.prune_finished(path.parent), [other.stem, path.stem])
+        open_transcript.assert_not_called()
+        self.assertTrue(active.is_file())
+
+    def test_prune_ignores_log_changes_after_a_relay(self) -> None:
+        backend = staff.ClaudeBackend()
+        fixture_session(self.unit.current_session, backend)
+        transcript = worker_admission.transcript_source(self.unit, backend)
+        path = self.finished_run("relayed-log", worker=self.unit.name, staff_id=self.unit.id, started_at=1,
+                                 delivery=f"sent: postmaster; verbatim; session:{self.unit.current_session}")
+        _ = self.finished_run("newer-director-run", worker=self.unit.name, staff_id=self.unit.id, started_at=2)
+        append_transcript_message(transcript, "user", script_prompt(detached_result_input(path)))
+        append_transcript_message(transcript, "assistant", "I read the result.")
+        _ = path.with_suffix(".log").write_text("output\nDelivery diagnostic.\n", encoding="utf-8")
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+
+    def test_prune_reads_the_former_worker_session_in_the_receipt(self) -> None:
+        transcript = self.save_pass_stage()
+        path = self.finished_run("former-session", started_at=0, delivery=f"sent: worker {WORKER} at w1:p1")
+        result = detached_result_input(path)
+        prompt = script_prompt(result + f"\nEnd your final reply with this line alone: DONE {PASS_COMPLETION_ID}")
+        append_transcript_message(transcript, "user", prompt)
+        append_transcript_message(transcript, "assistant", "I read the earlier input.")
+        self.save_result_receipt(path, transcript, prompt)
+        moved = self.record_worker(WORKER, THREAD_TWO)
+        backend = staff.backend(moved)
+        assert isinstance(backend, staff.CodexBackend)
+        current = worker_admission.transcript_source(moved, backend)
+        append_transcript_message(current, "user", prompt)
+        append_transcript_message(current, "assistant", "I read the copy.")
+        self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        append_transcript_message(transcript, "assistant", f"I read the result.\nDONE {PASS_COMPLETION_ID}")
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+
+    def test_prune_skips_invalid_and_nested_transcript_lines(self) -> None:
+        transcript = self.save_pass_stage()
+        path = self.finished_run("damaged-transcript", started_at=0, delivery="already delivered: damaged-transcript")
+        self.save_result_receipt(path, transcript, script_prompt(detached_result_input(path)))
+        depth = 20_000
+        bad_lines = (b"[" * depth + b"]" * depth + b"\n", b'{"unfinished":\n', b'{"text":"\xff"}\n')
+        _ = transcript.write_bytes(transcript.read_bytes() + b"".join(bad_lines))
+        self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        with transcript.open("ab") as stream:
+            reply = {"type": "assistant", "message": {"role": "assistant", "content": "I read the result."}}
+            _ = stream.write((json.dumps(reply) + "\n").encode())
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+
+    def test_prune_reads_one_transcript_for_two_pane_receipts(self) -> None:
+        transcript = self.save_pass_stage()
+        older = self.finished_run("older", delivery=f"sent: worker {WORKER} at w1:p1")
+        newer = self.finished_run("newer", delivery=f"sent: worker {WORKER} at w1:p1")
+        self.save_result_receipt(older, transcript, script_prompt(detached_result_input(older)))
+        append_transcript_message(transcript, "assistant", "I read the older result.")
+        self.save_result_receipt(newer, transcript, script_prompt(detached_result_input(newer)))
+        with patch.object(transcripts, "open_transcript", wraps=transcripts.open_transcript) as open_transcript:
+            self.assertEqual(detached_runs.prune_finished(older.parent), [older.stem])
+        open_transcript.assert_called_once_with(transcript)
+        self.assertTrue(newer.is_file())
+        append_transcript_message(transcript, "assistant", "I read the newer result.")
+        self.assertEqual(detached_runs.prune_finished(newer.parent), [newer.stem])
+
+    def test_prune_keeps_a_result_delivered_after_the_completed_pass_reply(self) -> None:
+        opened = time.time()
+        self.set_pass("completed", opened)
+        self.save_pass_receipt()
+        progress_history.save_hook_completion(self.session, "pass-1", progress_history.HookCompletion(
+            "completed", str(self.session / "reply.md"), pane_closed=True, finished=True))
+        row = staff.local_snapshot().by_id(self.worker_id)
+        assert row is not None
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        path = self.finished_run("late-result", started_at=opened + 1, delivery=f"sent: worker {WORKER} at w1:p1")
+        self.assert_kept_until_result_reply(path, worker_admission.transcript_source(row, backend))
 
     def test_prune_keeps_a_pending_push_without_a_completion_event(self) -> None:
         path = self.finished_run("pending-push", staff_id="retired-worker", completion_pending=False,
@@ -1205,7 +1894,7 @@ sys.exit(1)
                 self.assertEqual(connection.recv(5), b"ready")
                 paths = list((self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.json"))
                 self.assertEqual(len(paths), 1)
-                record = cast(detached_run_record.RunRecord, json.loads(paths[0].read_text()))
+                record = cast(detached_runs.RunRecord, json.loads(paths[0].read_text()))
                 self.assertGreater(record["pid"], 0)
                 self.assertTrue(detached_run_process.supervises(record["pid"], paths[0]))
                 supervisor = os.pidfd_open(record["pid"])
@@ -1280,13 +1969,13 @@ sys.exit(1)
         with (patch.object(turn_end, "run_finished") as complete,
               contextlib.redirect_stderr(io.StringIO()) as errors):
             popen, _ = self.start(["bash", "verify.sh", "lint", "hana"])
-        complete.assert_called_once_with(self.worker_id)
+        complete.assert_called_once_with(self.worker_id, "", detached_runs.CompletionPaneWait.READY_NOW)
         lines = errors.getvalue().splitlines()
         self.assertEqual(len(lines), 1, lines)
         self.assertIn(str(legacy), lines[0])
         self.assertEqual(cast(object, json.loads(legacy.read_text())), legacy_record)
         popen.assert_called_once()
-        record = cast(detached_run_record.RunRecord, json.loads(path.read_text(encoding="utf-8")))
+        record = cast(detached_runs.RunRecord, json.loads(path.read_text(encoding="utf-8")))
         self.assertEqual((record["status"], record.get("ended"), record.get("exit_code")),
                          ("finished", "supervisor gone", None))
         messages = cast(list[str], self.pending()["messages"])
@@ -1315,7 +2004,7 @@ sys.exit(1)
                 saved_newer = newer.read_bytes()
                 detached_runs.reap_orphan(older)
                 self.assertEqual(newer.read_bytes(), saved_newer)
-                older_record = cast(detached_run_record.RunRecord, json.loads(older.read_text(encoding="utf-8")))
+                older_record = cast(detached_runs.RunRecord, json.loads(older.read_text(encoding="utf-8")))
                 self.assertIn("a newer run of the same command answers", older_record.get("delivery", ""))
                 self.assertEqual(detached_runs.reap_orphans(str(self.session), WORKER), ["r2"])
                 messages = cast(list[str], self.pending()["messages"])
@@ -1324,7 +2013,7 @@ sys.exit(1)
 
     def test_a_supervisor_for_a_different_record_is_not_trusted(self) -> None:
         path = self.live_run(["echo", "x"])
-        original = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+        original = cast(detached_runs.RunRecord, json.loads(path.read_text()))
         self.assertTrue(detached_run_process.supervises(original["pid"], path))
         another = path.with_name("another.json")
         _ = another.write_text(path.read_text())
@@ -1509,7 +2198,9 @@ sys.exit(1)
     @unittest.skipUnless(process_stop.supported(), "pidfd stop needs Linux")
     def test_slice_stop_waits_for_nested_step_scopes(self) -> None:
         for outcome in ("TERM", "KILL", "scan error", "resume", "EPERM", "still populated",
-                        "natural", "cleanup interrupted", "unreadable", "missing", "replaced"):
+                        "natural", "cleanup interrupted", "unreadable", "missing", "replaced",
+                        "Builds KILL", "gate at Builds freeze", "gate before Builds KILL",
+                        "gate joins after the KILL check", "gate during Builds recovery", "hold already owns stop"):
             with self.subTest(outcome=outcome), contextlib.ExitStack() as descriptors:
                 path = self.record(["fixture command"])
                 proc = self.root / f"proc-{outcome}"
@@ -1523,17 +2214,22 @@ sys.exit(1)
                 step.mkdir()
                 events = run_slice / "cgroup.events"
                 kill = run_slice / "cgroup.kill"
+                freezer = run_slice / "cgroup.freeze"
                 _ = (run_slice / "cgroup.procs").write_text("")
                 _ = (command_scope / "cgroup.procs").write_text("701\n")
                 _ = (step / "cgroup.procs").write_text("702\n")
                 _ = events.write_text("populated 1\n")
                 _ = kill.write_text("0\n")
+                _ = freezer.write_text("0\n")
                 for pid, start, name in ((701, "11", command_scope.name), (702, "22", step.name)):
                     directory = proc / str(pid)
                     directory.mkdir(parents=True)
                     fields = ["S", "1", str(pid), str(pid), *(["0"] * 15), start]
                     _ = (directory / "stat").write_text(f"{pid} (test process) " + " ".join(fields))
                     _ = (directory / "cgroup").write_text(f"0::{relative}/{name}\n")
+                    _ = (directory / "cmdline").write_bytes(b"python3\0-m\0unittest\0")
+                step_command = proc / "702/cmdline"
+                hold_request = "1" * 32
                 self.update_record(path, kind="python-tests", command_pid=701, command_group=701,
                                    command_started="11", pane_dispatch_id="")
                 root = Path(__file__).resolve().parents[2]
@@ -1559,6 +2255,13 @@ sys.exit(1)
                     _ = (step / "cgroup.procs").write_text("unreadable\n")
                 if outcome == "resume":
                     self.update_record(path, stop_reason="fixture stop", stop_pass_requested=True)
+                if outcome == "gate during Builds recovery":
+                    self.update_record(path, stop_reason=detached_runs.BUILDS_STOP_REASON_PREFIX + 'fixture"',
+                                       stop_pass_requested=True, pending_hold_stop_requests=[hold_request])
+                    _ = step_command.write_bytes(b"python3\0/fixture/gate.py\0--affected\0")
+                if outcome == "hold already owns stop":
+                    self.update_record(path, stop_reason="fixture hold", stop_pass_requested=True,
+                                       pending_hold_stop_requests=[hold_request])
                 now = 0.0
                 interrupted = False
 
@@ -1568,8 +2271,15 @@ sys.exit(1)
                     _ = descriptors.callback(os.close, write)
                     return read
 
-                def term(_descriptor: int, number: int) -> None:
+                def send(_descriptor: int, number: int) -> None:
                     nonlocal interrupted
+                    if number == signal.SIGKILL:
+                        self.assertIn(outcome, ("Builds KILL", "gate joins after the KILL check"))
+                        self.assertEqual(freezer.read_text(), "1\n")
+                        self.assertIn("frozen 1", events.read_text())
+                        if outcome == "Builds KILL":
+                            _ = events.write_text("populated 0\nfrozen 1\n")
+                        return
                     self.assertEqual(number, signal.SIGTERM)
                     saved = worker_lifecycle.read_json_object(path)
                     self.assertNotIn("finished_at", saved)
@@ -1585,6 +2295,9 @@ sys.exit(1)
                         interrupted = True
                         raise SystemExit("fixture supervisor died during cleanup")
                     self.assertEqual(kill.read_text(), "0\n")
+                    if outcome in ("Builds KILL", "gate before Builds KILL", "gate joins after the KILL check"):
+                        self.assertEqual(freezer.read_text(), "1\n")
+                        self.assertIn("frozen 1", events.read_text())
                     if outcome == "EPERM":
                         raise PermissionError("fixture denies TERM")
                     if outcome in ("natural", "TERM", "unreadable"):
@@ -1595,31 +2308,122 @@ sys.exit(1)
                     now += seconds
                     with path.with_suffix(".record.lock").open("a") as lock:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if outcome == "gate before Builds KILL":
+                        self.assertEqual(freezer.read_text(), "0\n")
+                        _ = step_command.write_bytes(b"python3\0/fixture/gate.py\0--affected\0")
                     if outcome in ("KILL", "scan error", "resume", "cleanup interrupted") and kill.read_text() == "1\n":
                         self.assertNotIn("finished_at", worker_lifecycle.read_json_object(path))
                         _ = events.write_text("populated 0\n")
 
                 write = os.write
                 kill_stat = kill.stat()
+                freezer_stat = freezer.stat()
 
                 def write_kill(descriptor: int, data: bytes) -> int:
-                    if os.path.samestat(os.fstat(descriptor), kill_stat):
+                    identity = os.fstat(descriptor)
+                    if os.path.samestat(identity, freezer_stat):
+                        populated = events.read_text().splitlines()[0]
+                        _ = events.write_text(f"{populated}\nfrozen {data.decode()}")
+                        if data == b"1\n" and outcome == "gate at Builds freeze":
+                            _ = step_command.write_bytes(b"python3\0/fixture/gate.py\0--affected\0")
+                    if os.path.samestat(identity, kill_stat):
                         self.assertGreaterEqual(now, 2.0)
                         if outcome == "EPERM":
                             raise PermissionError("fixture denies KILL")
                     return write(descriptor, data)
 
+                pread = os.pread
+                events_stat = events.stat()
+                kill_reads = 0
+
+                def read_events(descriptor: int, size: int, offset: int) -> bytes:
+                    nonlocal kill_reads
+                    data = pread(descriptor, size, offset)
+                    if (now >= 2.0 and b"frozen 1\n" in data
+                            and os.path.samestat(os.fstat(descriptor), events_stat)):
+                        kill_reads += 1
+                        # Let a gate join after the last check of the frozen slice.
+                        if kill_reads == 2:
+                            late_gate = proc / "703"
+                            late_gate.mkdir()
+                            _ = (late_gate / "cmdline").write_bytes(b"python3\0/fixture/gate.py\0--affected\0")
+                            _ = (step / "cgroup.procs").write_text("702\n703\n")
+                    return data
+
+                if outcome == "gate joins after the KILL check":
+                    _ = descriptors.enter_context(patch.object(os, "pread", side_effect=read_events))
                 with (patch.object(detached_run_process, "supervises", return_value=False),
                       patch.object(process_stop, "PROC", proc),
                       patch.object(process_stop, "CGROUP_ROOT", cgroups),
+                      patch.object(process_stop, "release_slice"),
                       patch.object(detached_runs, "_scope_stop_graces", return_value=(2.0, 3.0)),
                       patch.object(time, "monotonic", side_effect=lambda: now),
                       patch.object(process_stop, "_wait_slice_event", side_effect=advance),
                       patch.object(os, "pidfd_open", side_effect=open_pidfd),
-                      patch.object(signal, "pidfd_send_signal", side_effect=term) as send_term,
+                      patch.object(signal, "pidfd_send_signal", side_effect=send) as send_term,
                       patch.object(os, "write", side_effect=write_kill),
                       contextlib.redirect_stdout(io.StringIO()),
                       contextlib.redirect_stderr(io.StringIO()) as stderr):
+                    if outcome == "hold already owns stop":
+                        self.assertFalse(detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice"))
+                        saved = worker_lifecycle.read_json_object(path)
+                        self.assertEqual(saved["stop_reason"], "fixture hold")
+                        self.assertEqual(saved["pending_hold_stop_requests"], [hold_request])
+                        self.assertNotIn("stop_notice_id", saved)
+                        send_term.assert_not_called()
+                        continue
+                    if outcome == "gate joins after the KILL check":
+                        with self.assertRaisesRegex(detached_runs.BuildsSliceProcessSurvived, "Still running after Kill: pid 703"):
+                            _ = detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice")
+                        self.assertEqual(send_term.call_args_list,
+                                         [call(ANY, signal.SIGTERM), call(ANY, signal.SIGKILL)])
+                        self.assertEqual(kill.read_text(), "0\n")
+                        self.assertIn("703\n", (step / "cgroup.procs").read_text())
+                        self.assertEqual(freezer.read_text(), "0\n")
+                        self.assertNotIn("stop_pass_requested", worker_lifecycle.read_json_object(path))
+                        continue
+                    if outcome in ("Builds KILL", "gate at Builds freeze", "gate before Builds KILL",
+                                   "gate during Builds recovery"):
+                        if outcome == "Builds KILL":
+                            self.assertTrue(detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice"))
+                            self.assertEqual(send_term.call_args_list,
+                                             [call(ANY, signal.SIGTERM), call(ANY, signal.SIGKILL)])
+                            self.assertEqual(kill.read_text(), "0\n")
+                            self.assertTrue(process_stop.slice_has_ended(published))
+                        elif outcome == "gate at Builds freeze":
+                            self.assertEqual(step_command.read_bytes(), b"python3\0-m\0unittest\0")
+                            with self.assertRaises(detached_runs.BuildsSliceStopRefused):
+                                _ = detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice")
+                            send_term.assert_not_called()
+                        elif outcome == "gate before Builds KILL":
+                            with self.assertRaises(detached_runs.BuildsSliceStopRefused):
+                                _ = detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice")
+                            send_term.assert_called_once_with(ANY, signal.SIGTERM)
+                        else:
+                            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+                            send_term.assert_not_called()
+                        if outcome != "Builds KILL":
+                            self.assertEqual(kill.read_text(), "0\n")
+                            self.assertFalse(process_stop.slice_has_ended(published))
+                            saved = worker_lifecycle.read_json_object(path)
+                            self.assertEqual(saved["scope_error"], detached_runs.BUILDS_SLICE_STOP_REFUSAL)
+                            self.assertIn("frozen 0\n", events.read_text())
+                            if outcome == "gate during Builds recovery":
+                                self.assertIs(saved["stop_pass_requested"], True)
+                                self.assertEqual(saved["pending_hold_stop_requests"], [hold_request])
+                                self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+                                _ = events.write_text("populated 0\n")
+                                self.assertEqual(detached_runs.reap_orphans(str(self.session)), [path.stem])
+                                finished = worker_lifecycle.read_json_object(path)
+                                self.assertEqual(finished["status"], "finished")
+                                self.assertEqual(finished["hold_stop_requests"], [hold_request])
+                                self.assertNotIn("pending_hold_stop_requests", finished)
+                                self.assertNotIn("stop_pass_requested", finished)
+                                send_term.assert_not_called()
+                            else:
+                                self.assertNotIn("stop_pass_requested", saved)
+                        self.assertEqual(freezer.read_text(), "0\n")
+                        continue
                     if outcome in ("missing", "replaced"):
                         _ = events.write_text("populated 0\n")
                         _ = run_slice.rename(run_slice.with_name(slice_name + ".old"))
@@ -1751,6 +2555,103 @@ sys.exit(1)
                                 self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
                 self.assertEqual(released, [(saved_slice, "finished", "populated 0\n")])
                 self.sent.clear()
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_start_retries_a_failed_slice_stop_after_the_run_files_move(self) -> None:
+        record, cgroups, events = self.record_populated_slice()
+        identity = worker_lifecycle.read_json_object(record)["command_slice"]
+        assert process_stop.is_slice_identity(identity)
+        _ = events.write_text("populated 0\n")
+        index = self.root / "state/detached-runs/failed-slice-stops.json"
+        systemctl = MagicMock(side_effect=[
+            subprocess.CompletedProcess[str]([], 1, "", "fixture manager unavailable"),
+            subprocess.CompletedProcess[str]([], 0, "", ""),
+        ])
+        stop = ["systemctl", "--user", "--no-block", "stop", "--", identity["unit"]]
+        with (patch.object(process_stop, "CGROUP_ROOT", cgroups),
+              patch.object(process_stop, "SYSTEM_CGROUP_ROOT", cgroups),
+              patch.object(process_stop, "subprocess", SimpleNamespace(run=systemctl)),
+              patch.object(detached_runs, "_run", return_value=0),
+              patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker()),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(self.supervise(record)["status"], "finished")
+            systemctl.assert_called_once_with(stop, capture_output=True, text=True, check=False, env=ANY)
+            self.assertIn("fixture manager unavailable", errors.getvalue())
+            self.assertTrue(index.is_file(), "the failed stop must survive outside the run folder")
+            self.assertEqual(cast(object, json.loads(index.read_text())), [identity])
+
+            _ = record.parent.rename(self.root / "old-run-files")
+            supervisor, _ = self.start(["next command"])
+            supervisor.assert_called_once()
+            self.assertEqual(systemctl.call_args_list, [call(stop, capture_output=True, text=True, check=False, env=ANY)] * 2)
+            self.assertEqual(cast(object, json.loads(index.read_text())), [])
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_start_and_failed_stop_recover_from_an_invalid_slice_index(self) -> None:
+        index = self.root / "state/detached-runs/failed-slice-stops.json"
+        index.parent.mkdir(parents=True)
+        depth = 20_000
+        invalid = {"bad JSON": "[", "wrong shape": "{}", "deep nesting": "[" * depth + "]" * depth}
+        systemctl = MagicMock(return_value=subprocess.CompletedProcess[str]([], 1, "", "manager unavailable"))
+        for case, data in invalid.items():
+            with (patch.object(process_stop, "subprocess", SimpleNamespace(run=systemctl)),
+                  patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker()),
+                  contextlib.redirect_stderr(io.StringIO()) as errors):
+                _ = index.write_text(data, encoding="utf-8")
+                with self.subTest(case=case, operation="start"):
+                    supervisor, _ = self.start(["next command", case])
+                    supervisor.assert_called_once()
+                    self.assertEqual(sum(str(index) in line for line in errors.getvalue().splitlines()), 1)
+
+                _ = errors.seek(0)
+                _ = errors.truncate()
+                shutil.rmtree(self.root / "cgroups", ignore_errors=True)
+                record, cgroups, events = self.record_populated_slice()
+                identity = worker_lifecycle.read_json_object(record)["command_slice"]
+                assert process_stop.is_slice_identity(identity)
+                _ = events.write_text("populated 0\n")
+                with (self.subTest(case=case, operation="save"),
+                      patch.object(process_stop, "CGROUP_ROOT", cgroups),
+                      patch.object(process_stop, "SYSTEM_CGROUP_ROOT", cgroups),
+                      patch.object(detached_runs, "_run", return_value=0)):
+                    self.assertEqual(self.supervise(record)["status"], "finished")
+                    saved = index.read_text()
+                    self.assertTrue(saved != data, "the next failed stop must replace the invalid index")
+                    self.assertEqual(cast(object, json.loads(saved)), [identity])
+                    self.assertEqual(sum(str(index) in line for line in errors.getvalue().splitlines()), 1)
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_slice_retry_releases_the_index_lock_and_keeps_new_entries(self) -> None:
+        record, cgroups, events = self.record_populated_slice()
+        identity = worker_lifecycle.read_json_object(record)["command_slice"]
+        assert process_stop.is_slice_identity(identity)
+        self.update_record(record, status="finished")
+        _ = events.write_text("populated 0\n")
+        index = self.root / "state/detached-runs/failed-slice-stops.json"
+        index.parent.mkdir(parents=True)
+        _ = index.write_text(json.dumps([identity]), encoding="utf-8")
+        new_unit = "builds-detached-r2.slice"
+        new_entry: process_stop.RunSliceIdentity = {
+            **identity, "unit": new_unit, "path": str(Path(identity["path"]).with_name(new_unit)),
+        }
+
+        def stop(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(command[-1], identity["unit"])
+            with index.with_suffix(".record.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    self.fail("systemctl ran with the index lock held")
+                _ = index.write_text(json.dumps([identity, new_entry]), encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with (patch.object(process_stop, "CGROUP_ROOT", cgroups),
+              patch.object(process_stop, "SYSTEM_CGROUP_ROOT", cgroups),
+              patch.object(process_stop, "subprocess", SimpleNamespace(run=stop)),
+              patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker())):
+            supervisor, _ = self.start(["next command"])
+        supervisor.assert_called_once()
+        self.assertEqual(cast(object, json.loads(index.read_text())), [new_entry])
 
     def record_populated_slice(self) -> tuple[Path, Path, Path]:
         path = self.record(["fixture command"])
@@ -2104,7 +3005,7 @@ texts = []
 def deliver(record, result):
     texts.append(detached_runs.result_text(record, result))
     return 'fixture delivery'
-with patch.object(detached_runs, 'deliver', deliver), patch.object(detached_runs, '_complete_worker_dispatch', lambda record: None):
+with patch.object(detached_runs, 'deliver', deliver), patch.object(detached_runs, '_complete_worker_dispatch', lambda record, pane_wait: None):
     status = detached_runs.main(sys.argv[1:])
 with socket.socket(socket.AF_UNIX) as connection:
     connection.connect({str(address)!r})
@@ -2146,7 +3047,6 @@ sys.exit(status)
                                 stream = connections.enter_context(connection.makefile("rb"))
                                 return connection, cast(dict[str, object], json.loads(stream.readline()))
 
-                            command_pid = 0
                             try:
                                 observed: dict[str, dict[str, object]] = {}
                                 command_connection: socket.socket | None = None
@@ -2161,7 +3061,7 @@ sys.exit(status)
                                 # The command leads its own session, so a stop of its group spares the supervisor.
                                 self.assertEqual((observed["command"]["group"], observed["command"]["session"]),
                                                  (command_pid, command_pid))
-                                saved = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+                                saved = cast(detached_runs.RunRecord, json.loads(path.read_text()))
                                 self.assertEqual(saved.get("command_group"), command_pid)
                                 self.assertEqual(process_start.process_start(supervisor.pid),
                                                  process_start.Started(saved.get("supervisor_started", "")))
@@ -2177,12 +3077,12 @@ sys.exit(status)
                                 self.assertEqual(supervisor.wait(timeout=guard.remaining()),
                                                  1 if cancel is None else -cancel)
                             finally:
-                                for group in (supervisor.pid, command_pid):
-                                    with contextlib.suppress(ProcessLookupError, ValueError):
-                                        process_group.send_process_group(group, signal.SIGKILL)
+                                if supervisor.poll() is None:
+                                    supervisor.kill()
+                                # ExitStack closes the command's control socket.
                                 _ = supervisor.wait(timeout=guard.remaining())
                         address.unlink()
-                        record = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+                        record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
                         if cancel is None:
                             self.assertEqual(delivered["verb"], "deliver")
                             self.assertIn(f"Result: FAIL (cleanup; exit {stopped})", str(delivered["text"]))
@@ -2692,24 +3592,6 @@ sys.exit(status)
                 self.assertIn(f"{path} is not a run record", errors.getvalue())
                 self.assertEqual(path.read_bytes(), original)
 
-        with self.subTest(update="delivery after prune"):
-            path = self.finished_run("pruned-before-delivery-write")
-            record_lock = detached_runs.record_lock
-
-            @contextlib.contextmanager
-            def prune_then_lock(path: Path) -> Generator[None]:
-                with patch.object(detached_runs, "record_lock", record_lock):
-                    self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
-                with record_lock(path):
-                    yield
-
-            with (patch.object(detached_runs, "record_lock", side_effect=prune_then_lock),
-                  self.assertRaisesRegex(SystemExit, "is not a run record")):
-                _ = deliver_in_fixture(path)
-            self.assertEqual(self.sent, [])
-            self.assertFalse(path.exists())
-            self.assertFalse(path.with_suffix(".log").exists())
-
     def test_command_receives_the_recorded_staff_owner_without_a_session_environment(self) -> None:
         command = [sys.executable, "-c", "import os; print(os.environ['BUILDLOG_OWNER_STAFF_ID'])"]
         path = self.record(command)
@@ -2792,10 +3674,10 @@ sys.exit(status)
                            command_pid=owner, command_started=started.start)
         with patch.object(os, "getppid", return_value=DEAD_PID):
             self.assertEqual(detached_runs.main(["record-exit", str(path), "143"]), 0)
-        self.assertNotIn("exit_code", cast(detached_run_record.RunRecord, json.loads(path.read_text())))
+        self.assertNotIn("exit_code", cast(detached_runs.RunRecord, json.loads(path.read_text())))
         with patch.object(os, "getppid", return_value=owner):
             self.assertEqual(detached_runs.main(["record-exit", str(path), "143"]), 0)
-        record = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+        record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
         self.assertEqual((record["status"], record.get("exit_code"), record.get("stop_reason")),
                          ("running", 143, "fixture group stop"))
         self.assertEqual(self.pending(), {})
@@ -2835,7 +3717,7 @@ sys.exit(status)
         self.update_record(path, command_pid=owner, command_started=started.start + "-previous")
         with patch.object(os, "getppid", return_value=owner):
             self.assertEqual(detached_runs.main(["record-exit", str(path), "0"]), 0)
-            self.assertNotIn("exit_code", cast(detached_run_record.RunRecord, json.loads(path.read_text())))
+            self.assertNotIn("exit_code", cast(detached_runs.RunRecord, json.loads(path.read_text())))
             self.update_record(path, status="finished", command_started=started.start, exit_code=143)
             saved = path.read_bytes()
             self.assertEqual(detached_runs.main(["record-exit", str(path), "0"]), 0)
@@ -2861,7 +3743,7 @@ exit 143
                 "TEST_DETACHED_SCRIPT": str(checkout / "scripts/agents/detached_runs.py"),
                 "TEST_NESTED_RECORD": str(nested), "TEST_OWNER_RECORD": str(owner)}):
             record = self.supervise(self.record(["bash", str(script)]))
-        self.assertNotIn("exit_code", cast(detached_run_record.RunRecord, json.loads(nested.read_text())))
+        self.assertNotIn("exit_code", cast(detached_runs.RunRecord, json.loads(nested.read_text())))
         self.assertEqual(json.loads(owner.read_text())["exit_code"], 143)
         self.assertEqual(record.get("exit_code"), 143)
 
@@ -2957,7 +3839,7 @@ exit 143
         output, _ = child.communicate("finish\n", timeout=guard.remaining())
         self.assertEqual(child.returncode, 143, output)
         self.assertEqual(detached_runs.reap_orphans(str(self.session)), ["r1"])
-        finished = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+        finished = cast(detached_runs.RunRecord, json.loads(path.read_text()))
         self.assertEqual((finished["status"], finished.get("exit_code")), ("finished", 143))
         messages = cast(list[str], self.pending()["messages"])
         self.assertEqual(len(messages), 1)
@@ -3187,7 +4069,7 @@ send.deliver_worker_text = fake_sender
                             cancelled.set()
                         return read_start(pid, proc_root)
 
-                    def supervise_at_recheck() -> detached_run_record.RunRecord:
+                    def supervise_at_recheck() -> detached_runs.RunRecord:
                         self.assertTrue(rechecking.wait(timeout=guard.remaining()))
                         return self.supervise(path)
 
@@ -3247,7 +4129,7 @@ send.deliver_worker_text = fake_sender
         self.assertEqual(record.get("exit_code"), 76)
 
     def test_stopped_results_keep_the_exit_instructions(self) -> None:
-        record = cast(detached_run_record.RunRecord, json.loads(self.record(["true"]).read_text()))
+        record = cast(detached_runs.RunRecord, json.loads(self.record(["true"]).read_text()))
         record["stop_reason"] = "Build hold."
         cancellation = "verify.sh: cancelled — The worktree changed."
         _ = Path(record["log"]).write_text(cancellation + "\n" + "cleanup\n" * 30, encoding="utf-8")
@@ -3281,7 +4163,7 @@ send.deliver_worker_text = fake_sender
     def test_result_text_caps_the_total_size_including_the_header(self) -> None:
         config = self.root / "config/detached_runs.conf"
         _ = write_config_fixture(config, "result_line_chars=200\nresult_text_chars=1800\n")
-        record = cast(detached_run_record.RunRecord, json.loads(self.record(["true"]).read_text()))
+        record = cast(detached_runs.RunRecord, json.loads(self.record(["true"]).read_text()))
         record["label"] = "verification " * 1_000
         _ = Path(record["log"]).write_text("line " * 1_000 + "\n" + ("x" * 5_000 + "\n") * 20 + "last line\n")
 
@@ -3301,7 +4183,7 @@ send.deliver_worker_text = fake_sender
         self.assertTrue(text.endswith("\nlast line"))
 
     def test_result_text_collapses_consecutive_memory_wait_lines_before_taking_the_tail(self) -> None:
-        record = cast(detached_run_record.RunRecord, json.loads(self.record(["true"]).read_text()))
+        record = cast(detached_runs.RunRecord, json.loads(self.record(["true"]).read_text()))
         lines = ["first diagnostic", *(f"still waiting for memory: {n}" for n in range(30)),
                  "second diagnostic", "still waiting for memory: retry", "still waiting for memory: ready", "last line"]
         _ = Path(record["log"]).write_text("\n".join(lines))
@@ -3363,6 +4245,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.fixture = set_up_fixture(self.addCleanup, pane_support.WorkerPaneTests())
+        self.enterContext(stub_fixture_deferred_delivery())
         self.inputs = []
         self.notices = []
         self.defer_transcript = False
@@ -3415,6 +4298,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
             return server_run(*arguments, deadline=deadline)
 
         _ = self.enterContext(patch.object(self.fixture.world, "run", input_line))
+        _ = self.enterContext(patch.object(send, "STATE", self.fixture.root / "messages"))
         self.holder_sender = self.enterContext(contextlib.ExitStack())
         _ = self.holder_sender.enter_context(patch.object(send, "_send", self.holder_notice))
         _ = self.enterContext(patch.object(detached_runs, "deliver_in_fresh_process",
@@ -3430,12 +4314,12 @@ class PaneRunDeliveryTests(unittest.TestCase):
     def run_dir(self) -> Path:
         return self.fixture.root / "run"
 
-    def record(self, row: staff.StaffRow, run_id: str = "pane-result") -> detached_run_record.RunRecord:
+    def record(self, row: staff.StaffRow, run_id: str = "pane-result") -> detached_runs.RunRecord:
         runs = self.run_dir / detached_runs.DETACHED_RUNS_DIR
         runs.mkdir(exist_ok=True)
         log = runs / f"{run_id}.log"
         write_text_atomic(log, "private verification output\n")
-        record: detached_run_record.RunRecord = {"run_id": run_id, "status": "running", "session_dir": str(self.run_dir),
+        record: detached_runs.RunRecord = {"run_id": run_id, "status": "running", "session_dir": str(self.run_dir),
                 "worker": row.name, "staff_id": row.id, "label": "fixture gate", "command": ["true"],
                 "log": str(log), "started_at": time.time(), "pid": 0,
                 "director_dir": str(self.run_dir), "done_message_file": ""}
@@ -3455,7 +4339,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
             signal_group=lambda pid, number: signal_group(detached_runs.CommandGroup(pid, group.started), number),
             stop_pass=True, self_stop=self_stop)
 
-    def assert_holder_result(self, record: detached_run_record.RunRecord, reason: str) -> None:
+    def assert_holder_result(self, record: detached_runs.RunRecord, reason: str) -> None:
         result = detached_runs.deliver(record, detached_runs.CompletedCommand(1))
         self.assertIn("sent", result)
         self.assertEqual(self.inputs, [])
@@ -3502,7 +4386,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                                                         "--", "private-land"]), 0, output.getvalue())
                     spawn.assert_called_once()
                     path, = (session / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
-                    record = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+                    record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
                     self.assertEqual((record["session_dir"], record["worker"], record["staff_id"]),
                                      (str(session), director.name, director.id))
                     write_text_atomic(Path(record["log"]), "Private land completed.\n")
@@ -3554,10 +4438,11 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertIn("Result: PASS (exit 0)", self.notices[0][1])
         self.assertIn("Result: STOPPED (exit 143)", self.notices[1][1])
         _ = self.record(director, "later")
+        runs = self.run_dir / detached_runs.DETACHED_RUNS_DIR
         remaining = {path.stem for path in paths if path.exists()}
         self.assertTrue(remaining)
-        self.assertEqual(set(detached_runs.prune_finished(self.run_dir / detached_runs.DETACHED_RUNS_DIR)), remaining)
-        self.assertTrue(all(not path.exists() for path in paths))
+        self.assertEqual(set(detached_runs.prune_finished(runs)), remaining)
+        self.assertTrue(all(not path.exists() and not path.with_suffix(".log").exists() for path in paths))
 
     def test_a_showrunner_starts_a_new_session_and_hears_its_result_with_a_shared_name(self) -> None:
         showrunner, = staff.snapshot().find(kind="showrunner")
@@ -3574,7 +4459,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         spawn.assert_called_once()
         self.assertIs(cast(object, spawn.call_args.kwargs["start_new_session"]), True)
         path, = (run_dir / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
-        record = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+        record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
         self.assertEqual((record["session_dir"], record["worker"], record["staff_id"], record.get("pane_dispatch_id")),
                          (str(run_dir), showrunner.name, showrunner.id, ""))
         write_text_atomic(Path(record["log"]), "Private land completed.\n")
@@ -3609,7 +4494,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertEqual(code, 0, errors.getvalue())
                 spawn.assert_called_once()
                 path, = set(runs.glob("*.json")) - before
-                record = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+                record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
                 self.assertEqual((record["session_dir"], record["worker"], record["staff_id"]),
                                  (str(self.run_dir), row.name, row.id))
                 self.assertEqual(errors.getvalue().splitlines(),
@@ -3653,7 +4538,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                     code = detached_runs.main(["start", *route, "--", "true"])
                 self.assertEqual(code, 0, output.getvalue())
                 path, = set(runs.glob("*.json")) - before
-                record = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+                record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
                 self.assertEqual((record["worker"], record["staff_id"]), (row.name, row.id))
                 self.assertEqual(record.get("pane_dispatch_id"), dispatch_id)
                 record["pid"] = private_supervisor(self, path)
@@ -3785,7 +4670,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "completed")
         self.assertEqual(self.inputs, [])
 
-    def test_linked_result_defers_when_the_pass_read_fails(self) -> None:
+    def test_linked_result_defers_when_pass_evidence_reads_fail(self) -> None:
         row = self.fixture.worker("impl", family="codex")
         self.fixture.world.add(row, "w1:p1", family="codex")
         dispatch, _ = self.begin_pane_pass(row)
@@ -3801,6 +4686,12 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(delivery, "deferred: worker pass is unavailable: private pass read failure")
         self.assertEqual(saved.get("delivery"), delivery)
         self.assertNotIn("delivered_at", saved)
+        self.assertEqual(self.inputs, [])
+        self.assertEqual(self.notices, [])
+
+        with patch.object(worker, "result_done_coverage", side_effect=OSError("saved DONE read failed")):
+            delivery = detached_runs.deliver(record, detached_runs.CompletedCommand(0))
+        self.assertEqual(delivery, detached_runs.WORKER_READINESS_PENDING)
         self.assertEqual(self.inputs, [])
         self.assertEqual(self.notices, [])
 
@@ -4074,7 +4965,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         with patch.object(test_worker, "datetime", SimpleNamespace(now=done_time)):
             agent.append(pane, "assistant", f"DONE {instance}")
-        records: dict[str, tuple[Path, detached_run_record.RunRecord]] = {}
+        records: dict[str, tuple[Path, detached_runs.RunRecord]] = {}
         for kind in ("covered", "uncertain", "uncovered", "unknown", "other-pass"):
             record = self.record(row, f"{name}-{kind}")
             record.update(status="finished", pid=DEAD_PID, exit_code=0, completion_pending=True,
@@ -4232,6 +5123,30 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(self.inputs, inputs)
         alerts = [text for _, text in self.notices if f"Detached run {record['run_id']}. Result delivery is unconfirmed." in text]
         self.assertEqual(len(alerts), 1)
+
+    def test_fixture_does_not_start_a_deferred_delivery_child(self) -> None:
+        for fixture in (PaneRunDeliveryTests("runTest"), DetachedRunsTests("runTest")):
+            with self.subTest(fixture=type(fixture).__name__), contextlib.ExitStack() as contexts:
+                spawn = contexts.enter_context(patch.object(subprocess, "Popen", wraps=subprocess.Popen))
+                case = set_up_fixture(contexts.callback, fixture)
+                if isinstance(case, PaneRunDeliveryTests):
+                    worker = case.fixture.worker()
+                    run, identity = case.run_dir, worker.id
+                    record = case.record(worker, "late-delivery")
+                    path = Path(record["log"]).with_suffix(".json")
+                    record.update(status="finished", pid=DEAD_PID, exit_code=0,
+                                  delivery=detached_runs.WORKER_READINESS_PENDING)
+                    write_text_atomic(path, json.dumps(record))
+                else:
+                    run, identity = case.session, case.worker_id
+                    _ = case.finished_run("late-delivery", pid=DEAD_PID,
+                                          delivery=detached_runs.WORKER_READINESS_PENDING)
+
+                spawn.reset_mock()
+                # Record a launch without starting a child if the fixture does not block it.
+                spawn.return_value = SimpleNamespace(wait=lambda: 0)
+                detached_runs.resume_pending_worker_results(run, identity)
+                spawn.assert_not_called()
 
     def test_hook_recovers_done_after_a_result_from_an_earlier_pass(self) -> None:
         for delivery in ("confirmed", "running marker", "quoted in another dispatch", "later ordinary reply"):
@@ -4410,7 +5325,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                         _ = case.doCleanups()
 
     def prepare_holder_pass(self, state: str) -> tuple[staff.StaffRow, pass_recorder.DispatchDelivery,
-                                                       detached_run_record.RunRecord, Path]:
+                                                       detached_runs.RunRecord, Path]:
         agent = test_worker.DispatchAgent(self.fixture)
         row = self.fixture.worker("holder-stage", family="codex")
         pane = "w1:p1"
@@ -4460,13 +5375,14 @@ class PaneRunDeliveryTests(unittest.TestCase):
         progress_history.save_dispatch_delivery(self.run_dir, dispatch, stage)
         self.assert_holder_result(record, "worker is stopped" if state == "stopped" else "worker pane is closed")
 
-    def test_holder_delivery_keeps_the_worker_lock_through_the_state_write(self) -> None:
+    def test_holder_delivery_locks_the_state_write_and_sends_after_unlock(self) -> None:
         row, _stage, record, path = self.prepare_holder_pass("closed")
         checks: list[str] = []
 
         def check_lock(label: str) -> None:
-            with self.assertRaises(BlockingIOError), worker_panes.worker_id_lock(row.id):
-                pass
+            with (worker_panes.worker_id_lock(row.id),
+                  path.with_name(f".{path.stem}.delivery.lock").open("a") as lock):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             checks.append(label)
 
         def during_transport(options: send.Options, *, membership: staff.StaffSnapshot) -> send.Result:
@@ -4474,14 +5390,16 @@ class PaneRunDeliveryTests(unittest.TestCase):
             return self.holder_notice(options, membership=membership)
 
         def during_save(target: Path, text: str) -> None:
-            if target == path and "sent: holder received the result" in text:
-                check_lock("delivery save")
+            if target == path and detached_runs.UNCONFIRMED_RESULT_PUSH in text:
+                with self.assertRaises(BlockingIOError), worker_panes.worker_id_lock(row.id):
+                    pass
+                checks.append("checkpoint")
             write_text_atomic(target, text)
 
         with (patch.object(send, "_send", new=during_transport),
               patch.object(detached_runs, "write_text_atomic", new=during_save)):
             self.assert_holder_result(record, "worker pane is closed")
-        self.assertEqual(checks, ["transport", "delivery save"])
+        self.assertEqual(checks, ["checkpoint", "transport"])
         with worker_panes.worker_id_lock(row.id):
             pass
 
@@ -4686,16 +5604,17 @@ class PaneRunDeliveryTests(unittest.TestCase):
             self.assertEqual(len(attempts), 1)
 
     def test_supervisor_keeps_the_worker_lock_through_the_receipt_save(self) -> None:
-        for step in ("before check", "before boundary", "during transport", "during confirmation", "during save"):
-            with self.subTest(step=step):
-                case = PaneRunDeliveryTests("runTest")
-                case.setUp()
-                try:
-                    case.check_result_stage_lock(step)
-                finally:
-                    _ = case.doCleanups()
+        for from_hook in (False, True):
+            for step in ("before check", "before boundary", "during transport", "during confirmation", "during save"):
+                with self.subTest(step=step, from_hook=from_hook):
+                    case = PaneRunDeliveryTests("runTest")
+                    case.setUp()
+                    try:
+                        case.check_result_stage_lock(step, from_hook=from_hook)
+                    finally:
+                        _ = case.doCleanups()
 
-    def check_result_stage_lock(self, step: str) -> None:
+    def check_result_stage_lock(self, step: str, *, from_hook: bool) -> None:
         agent = test_worker.DispatchAgent(self.fixture)
         row = self.fixture.worker("stage-lock", family="codex")
         pane = "w1:p1"
@@ -4705,7 +5624,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
         agent.append(pane, "user", stage.line)
         record = self.record(row)
         record.update(status="finished", exit_code=0, pane_dispatch_id=dispatch,
-                      finished_at=datetime.now(timezone.utc).isoformat())
+                      finished_at=datetime.now(timezone.utc).isoformat(), completion_pending=True,
+                      delivery=detached_runs.BUSY_WORKER_RESULT)
         path = Path(record["log"]).with_suffix(".json")
         write_text_atomic(path, json.dumps(record))
         replacement = replace(stage, completion_id=f"{dispatch}-second-stage")
@@ -4725,7 +5645,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
         readiness = self.fixture.world.readiness
 
         def before_check(target: str) -> herdr.WorkerReadiness:
-            advance_stage()
+            if not changed:
+                advance_stage()
             return readiness(target)
 
         reads = 0
@@ -4743,6 +5664,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         def during_transport(*arguments: str, deadline: float = math.inf) -> str:
             if arguments[:3] == ("agent", "prompt", pane):
+                with path.with_name(f".{path.stem}.delivery.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 advance_stage()
             return transport(*arguments, deadline=deadline)
 
@@ -4760,15 +5683,13 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 _ = stack.enter_context(patch.object(self.fixture.world, "run", new=during_transport))
             else:
                 _ = stack.enter_context(patch.object(detached_runs, "write_text_atomic", new=during_save))
-            result = detached_runs.deliver(record, detached_runs.CompletedCommand(0))
+            if from_hook:
+                self.assertIs(turn_end.run_finished(row.id, dispatch), detached_runs.CompletionReplay.RETRY)
+            else:
+                self.assertEqual(detached_runs.deliver(record, detached_runs.CompletedCommand(0)),
+                                 f"sent: worker {row.name} at {pane}")
         saved = worker_lifecycle.read_json_object(path)
-        if step == "before check":
-            self.assertEqual(result, detached_runs.DEFERRED_WORKER_RESULT + "the worker stage changed")
-            self.assertEqual(changed, [True])
-            self.assertEqual(self.inputs, [])
-            self.assertNotIn("worker_result_receipt", saved)
-            return
-        self.assertEqual(result, f"sent: worker {row.name} at {pane}")
+        self.assertEqual(saved["delivery"], f"sent: worker {row.name} at {pane}")
         self.assertEqual(changed, [False])
         receipt = detached_runs.read_worker_result_receipt(saved)
         assert isinstance(receipt, detached_runs.WorkerResultReceipt)
@@ -5025,7 +5946,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertIsInstance(progress_history.active_dispatch(row.id, self.run_dir),
                                       progress_history.ActiveDispatch)
         self.assertEqual(signals, 2 if interrupted else 1)
-        saved = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+        saved = cast(detached_runs.RunRecord, json.loads(path.read_text()))
         self.assertEqual(saved.get("stop_reason"), reason)
         self.assertIs(saved.get("stop_pass_requested"), True)
         self.assertTrue(process_stop.slice_has_ended(identity))
@@ -5091,7 +6012,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                       patch.object(detached_runs, "_signal_stopped_command"),
                       contextlib.redirect_stdout(io.StringIO())):
                     self.assertTrue(self.record_confirmed_group_stop(path, "Private stop."))
-                saved = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+                saved = cast(detached_runs.RunRecord, json.loads(path.read_text()))
                 saved["exit_code"] = 143
                 write_text_atomic(path, json.dumps(saved))
                 with (patch.object(detached_runs, "_group_is_live", return_value=live),
@@ -5192,7 +6113,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                     self.assertIs(worker_lifecycle.read_json_object(path).get("completion_pending"), True)
                     with self.subTest(delivery="early DONE after holder fallback"):
                         self.fixture.world.locations[pane]["agent_status"] = "blocked"
-                        finished = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+                        finished = cast(detached_runs.RunRecord, json.loads(path.read_text()))
                         self.assertEqual(detached_runs.deliver(finished, detached_runs.CompletedCommand(143)),
                                          "sent: private director")
                         self.assertIn(f"Detached run: {finished['run_id']}", agent.notices[-1])
@@ -6136,7 +7057,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         def release_group(_seconds: float) -> None:
             nonlocal group_live
             self.assertTrue(group_live)
-            pending = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+            pending = cast(detached_runs.RunRecord, json.loads(path.read_text()))
             self.assertEqual((pending["status"], pending.get("exit_code")), ("running", 143))
             self.assertIsInstance(progress_history.active_dispatch(row.id, self.run_dir), progress_history.ActiveDispatch)
             self.assertEqual(agent.notices, [])
@@ -6167,7 +7088,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 actual_stop = turn_end.stop_pass
 
                 def stop_with_cleanup_retry(
-                    run: Path, record: detached_run_record.RunRecord,
+                    run: Path, record: detached_runs.RunRecord,
                     guard: Callable[[], contextlib.AbstractContextManager[worker_panes.CloseAllowed | worker_panes.Kept]],
                 ) -> worker_panes.StoppedRunPassCompletion | worker_panes.Kept | worker_panes.NoOwningPanePass:
                     completion = actual_stop(run, record, guard)
@@ -6188,11 +7109,11 @@ class PaneRunDeliveryTests(unittest.TestCase):
                     self.assertEqual(detached_runs.main(["supervise", str(path)]), int(retry_cleanup))
                     deliver.assert_called_once_with(path)
                 if retry_cleanup:
-                    pending = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+                    pending = cast(detached_runs.RunRecord, json.loads(path.read_text()))
                     self.assertTrue(pending.get("completion_pending"))
                     self.assertFalse(pending.get("delivery"))
                     self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
-                record = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+                record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
                 self.assertEqual((record["status"], record.get("completion_pending")), ("finished", False))
                 self.assertEqual(record.get("delivery"), "finished: the pane pass stopped")
                 self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
@@ -6226,7 +7147,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                   contextlib.redirect_stderr(io.StringIO()) as errors):
                 self.assertEqual(detached_runs.main(["deliver", str(path)]), 1)
                 self.assertIn("the command group has no confirmed end", errors.getvalue())
-                pending = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+                pending = cast(detached_runs.RunRecord, json.loads(path.read_text()))
                 self.assertEqual(pending["status"], "running")
                 self.assertNotIn("finished_at", pending)
                 identities = frozenset((row.id,))
@@ -6410,14 +7331,14 @@ class PaneRunDeliveryTests(unittest.TestCase):
             self.assertEqual(detached_runs.main(["start", "--", "true"]), 0)
         runs = self.run_dir / detached_runs.DETACHED_RUNS_DIR
         path, = runs.glob("*.json")
-        record = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+        record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
         self.assertEqual(record.get("pane_dispatch_id"), {"unavailable": reason})
         record.update(stop_pass_requested=True, stop_reason="Private stop.", exit_code=143, command_group=DEAD_PID)
         write_text_atomic(path, json.dumps(record))
         # Round 18 rule: unknown ownership stays pending until restore or the director acts.
         with contextlib.redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(detached_runs.main(["deliver", str(path)]), 1)
-        saved = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+        saved = cast(detached_runs.RunRecord, json.loads(path.read_text()))
         self.assertEqual(saved.get("delivery"), "deferred: the result's pass ownership is unknown")
         self.assertIn(reason, errors.getvalue())
         active = progress_history.active_dispatch(row.id, self.run_dir)
@@ -6449,7 +7370,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
             self.assertEqual(detached_runs.main(["deliver", str(path)]), 1)
             sender.assert_called_once()
         self.assertIn("Director unavailable.", errors.getvalue())
-        pending = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+        pending = cast(detached_runs.RunRecord, json.loads(path.read_text()))
         self.assertTrue(pending.get("completion_pending"))
         self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
         self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
@@ -6458,7 +7379,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         active = progress_history.active_dispatch(row.id, self.run_dir)
         assert isinstance(active, progress_history.ActiveDispatch)
         self.assertEqual(active.instance_id, replacement)
-        self.assertFalse(cast(detached_run_record.RunRecord, json.loads(path.read_text())).get("completion_pending"))
+        self.assertFalse(cast(detached_runs.RunRecord, json.loads(path.read_text())).get("completion_pending"))
 
     def test_stop_and_phase_finish_keep_the_pass_outcome_and_status_together(self) -> None:
         row = self.fixture.worker("impl", family="codex")
@@ -6633,7 +7554,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertIn("FAIL (exit 9)", text)
         self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], f"sent: worker {row.name} at w1:p1")
 
-    def test_exhausted_result_push_alerts_the_director_once(self) -> None:
+    def test_exhausted_result_push_retries_the_alert_until_the_director_accepts(self) -> None:
         row = self.fixture.worker()
         for outcome, response, retries, seconds in (
             ("sent", send.Result("sent", "fixture alert result"), 3, 5),
@@ -6648,31 +7569,37 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 record = self.record(row, f"alert-{outcome}")
                 path = Path(record["log"]).with_suffix(".json")
                 refusal = send.RefusedRelayRequest("failed", "fixture push error")
-                deferred = send.Result("retry", "worker is working")
-                with (patch.object(send, "deliver_worker_text", side_effect=[refusal, deferred, refusal, deferred]) as deliver,
-                      patch.object(send, "send", side_effect=[response]) as alert,
+                alerts = [response]
+                failed = outcome != "sent"
+                if failed:
+                    alerts.append(send.Result("sent", "director received the retry"))
+                with (patch.object(send, "deliver_worker_text", return_value=refusal) as deliver,
+                      patch.object(send, "send", side_effect=alerts) as alert,
                       patch.object(time, "sleep") as delay,
                       patch.object(detached_runs, "_run", return_value=7),
                       contextlib.redirect_stderr(io.StringIO()) as errors):
                     self.assertEqual(detached_runs.main(["supervise", str(path)]), 1)
                     self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
                 self.assertEqual(deliver.call_count, 1 + retries)
-                self.assertEqual(delay.call_args_list, [call(seconds)] * retries)
-                alert.assert_called_once()
+                self.assertEqual(delay.call_args_list, [call(seconds)] * (retries + int(failed)))
+                self.assertEqual(alert.call_count, len(alerts))
                 options = cast(send.Options, alert.call_args.args[0])
                 self.assertEqual(options.to, self.fixture.parent.id)
+                self.assertEqual(options.key, f"detached-result-alert:{path.stem}")
+                self.assertTrue(options.once_per_key)
                 self.assertIn("Result delivery failed.", options.text or "")
                 for detail in (path.stem, record["label"], row.name, "exit 7", refusal.detail):
                     self.assertIn(detail, options.text or "")
                 saved = worker_lifecycle.read_json_object(path)
                 self.assertIs(saved["push_alert_attempted"], True)
+                self.assertNotIn("push_alert_delivery", saved)
                 self.assertEqual(saved["push_retries"], retries)
                 self.assertEqual(saved["delivery"], detached_runs.FAILED_RESULT_PUSH + "failed: " + refusal.detail)
                 self.assertEqual(errors.getvalue().count("anomaly:"), int(outcome != "sent"))
                 if outcome == "sender-exit":
                     self.assertIn("could not alert the director: 2", errors.getvalue())
 
-    def test_alert_reports_one_anomaly_when_the_director_lookup_fails(self) -> None:
+    def test_alert_remains_staged_when_the_director_lookup_fails(self) -> None:
         row = self.fixture.worker()
         record = self.record(row, "alert-owner-unreadable")
         path = Path(record["log"]).with_suffix(".json")
@@ -6684,14 +7611,186 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         with (patch.object(send, "send") as alert, contextlib.redirect_stderr(io.StringIO()) as errors):
             detached_runs._alert_failed_push(path)  # pyright: ignore[reportPrivateUsage]
-            detached_runs._alert_failed_push(path)  # pyright: ignore[reportPrivateUsage]
         alert.assert_not_called()
         self.assertEqual(errors.getvalue().count("anomaly:"), 1)
         self.assertIn(str(state_path), errors.getvalue())
         saved = worker_lifecycle.read_json_object(path)
-        self.assertIs(saved["push_alert_attempted"], True)
+        self.assertNotIn("push_alert_attempted", saved)
+        self.assertEqual(saved["push_alert_delivery"], record.get("delivery"))
         self.assertEqual(saved["delivery"], record.get("delivery"))
         self.assertNotIn("delivered_at", saved)
+
+    def test_missing_staff_record_ends_the_director_alert(self) -> None:
+        record = self.record(self.fixture.parent, "missing-alert-staff")
+        path = Path(record["log"]).with_suffix(".json")
+        failure = detached_runs.FAILED_RESULT_PUSH + "fixture refusal"
+        record.update(status="finished", pid=DEAD_PID, exit_code=7, delivery=failure, push_alert_delivery=failure)
+        write_text_atomic(path, json.dumps(record))
+        absent = self.fixture.root / "absent-staff.json"
+
+        with (patch.dict(os.environ, {"STAFF_FILE": str(absent)}),
+              patch.object(send, "send") as alert,
+              patch.object(time, "sleep", side_effect=AssertionError("the alert retried")),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), 0)
+            self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), 0)
+
+        alert.assert_not_called()
+        self.assertEqual(errors.getvalue().count("anomaly:"), 1)
+        self.assertIn(f"'{absent}'", errors.getvalue())
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertIs(saved["push_alert_attempted"], True)
+        self.assertNotIn("push_alert_delivery", saved)
+        self.assertEqual((saved["delivery"], saved["exit_code"]), (failure, 7))
+
+    def test_retry_reports_a_missing_director_once_per_result(self) -> None:
+        row = self.fixture.worker()
+        record = self.record(row, "missing-alert-director")
+        path = Path(record["log"]).with_suffix(".json")
+        failure = detached_runs.FAILED_RESULT_PUSH + "fixture refusal"
+        record.update(status="finished", exit_code=7, delivery=failure, push_alert_delivery=failure)
+        write_text_atomic(path, json.dumps(record))
+        self.assertIsNotNone(staff.retire(row.id))
+        state_path = self.run_dir / unit_runs.STATE_FILE
+        director_state = state_path.read_text()
+        write_text_atomic(state_path, "{")
+        retries = 0
+
+        def restore_director(_seconds: float) -> None:
+            nonlocal retries
+            retries += 1
+            self.assertEqual(worker_lifecycle.read_json_object(path)["push_alert_delivery"], failure)
+            if retries == 3:
+                write_text_atomic(state_path, director_state)
+
+        with (patch.object(time, "sleep", new=restore_director),
+              patch.object(send, "send", return_value=send.Result("sent", "director received the alert")) as alert,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            _ = detached_runs._retry_result_delivery(path)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(retries, 3)
+        self.assertEqual(errors.getvalue().count("anomaly:"), 1)
+        alert.assert_called_once()
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertIs(saved["push_alert_attempted"], True)
+        self.assertNotIn("push_alert_delivery", saved)
+
+    def test_unusable_result_config_ends_delivery_retry(self) -> None:
+        row = self.fixture.worker()
+        self.fixture.world.add(row, "w1:p1")
+        self.fixture.world.locations["w1:p1"]["agent_status"] = "idle"
+        record = self.record(row)
+        path = Path(record["log"]).with_suffix(".json")
+        record.update(status="finished", pid=DEAD_PID, exit_code=0, pane_dispatch_id="",
+                      delivery="deferred: worker is working")
+        write_text_atomic(path, json.dumps(record))
+        settings = conf.path("detached_runs")
+        _ = write_config_fixture(settings, "result_line_chars=bad\n")
+
+        with (patch.object(time, "sleep", side_effect=[None, AssertionError("delivery retried")]) as delay,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), os.EX_CONFIG)
+
+        delay.assert_called_once_with(5)
+        diagnostics = [line for line in errors.getvalue().splitlines() if not line.startswith("warning: ")]
+        self.assertEqual(len(diagnostics), 1, errors.getvalue())
+        (diagnostic,) = diagnostics
+        self.assertTrue(diagnostic.startswith(f"detached_runs: {settings}: result_line_chars"), diagnostic)
+        self.assertIn("no usable committed value", diagnostic)
+        self.assertEqual(self.inputs, [])
+
+    def test_supervisor_keeps_the_result_after_unusable_delivery_config(self) -> None:
+        record = self.record(self.fixture.parent)
+        path = Path(record["log"]).with_suffix(".json")
+        settings = conf.path("detached_runs")
+        _ = write_config_fixture(settings, "result_line_chars=bad\n")
+
+        with (patch.object(detached_runs, "_run", return_value=7),
+              patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_in_fresh_process),
+              patch.object(time, "sleep", side_effect=AssertionError("delivery retried")),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), os.EX_CONFIG)
+
+        diagnostics = [line for line in errors.getvalue().splitlines() if not line.startswith("warning: ")]
+        self.assertEqual(len(diagnostics), 1, errors.getvalue())
+        self.assertIn(f"detached_runs: {settings}: result_line_chars", diagnostics[0])
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertEqual(saved["exit_code"], 7)
+        self.assertNotIn("delivery", saved)
+
+    def test_alert_retry_reports_each_lookup_failure_once(self) -> None:
+        row = self.fixture.worker()
+        record = self.record(row, "alert-lookup-failures")
+        path = Path(record["log"]).with_suffix(".json")
+        failure = detached_runs.FAILED_RESULT_PUSH + "fixture refusal"
+        record.update(status="finished", exit_code=7, delivery=failure, push_alert_delivery=failure)
+        write_text_atomic(path, json.dumps(record))
+        self.assertIsNotNone(staff.retire(row.id))
+        membership = staff.snapshot()
+        state_path = self.run_dir / unit_runs.STATE_FILE
+        director_state = state_path.read_text()
+        write_text_atomic(state_path, "{")
+        lookups = 0
+        retries = 0
+
+        def read_staff() -> staff.StaffSnapshot:
+            nonlocal lookups
+            lookups += 1
+            if lookups <= 2:
+                raise staff.StaffUnreadable(f"fixture staff read {lookups} failed")
+            return membership
+
+        def restore_lookup(_seconds: float) -> None:
+            nonlocal retries
+            retries += 1
+            self.assertLessEqual(retries, 4)
+            self.assertEqual(worker_lifecycle.read_json_object(path)["push_alert_delivery"], failure)
+            if retries == 4:
+                write_text_atomic(state_path, director_state)
+
+        with (patch.object(staff, "snapshot", new=read_staff), patch.object(time, "sleep", new=restore_lookup),
+              patch.object(send, "send", return_value=send.Result("sent", "director received the alert")) as alert,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            _ = detached_runs._retry_result_delivery(path)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(retries, 4)
+        self.assertEqual(errors.getvalue().count("anomaly:"), 2)
+        self.assertIn("fixture staff read 1 failed", errors.getvalue())
+        self.assertIn(str(state_path), errors.getvalue())
+        alert.assert_called_once()
+
+    def test_alert_retry_distinguishes_an_unreadable_snapshot_from_a_missing_recorded_director(self) -> None:
+        record = self.record(self.fixture.parent, "missing-recorded-director")
+        path = Path(record["log"]).with_suffix(".json")
+        failure = detached_runs.FAILED_RESULT_PUSH + "fixture refusal"
+        record.update(status="finished", exit_code=7, delivery=failure, push_alert_delivery=failure)
+        write_text_atomic(path, json.dumps(record))
+        membership = staff.snapshot()
+        state_path = self.run_dir / unit_runs.STATE_FILE
+        director_state = state_path.read_text()
+        missing_director = fixture_runtime_id("missing-director")
+        write_text_atomic(state_path, json.dumps({"owner_staff_id": missing_director}))
+        retries = 0
+
+        def read_staff() -> staff.StaffSnapshot:
+            if retries < 2:
+                raise staff.StaffUnreadable("fixture staff snapshot failed")
+            return membership
+
+        def restore_director(_seconds: float) -> None:
+            nonlocal retries
+            retries += 1
+            self.assertLessEqual(retries, 4)
+            if retries == 4:
+                write_text_atomic(state_path, director_state)
+
+        with (patch.object(staff, "snapshot", new=read_staff), patch.object(time, "sleep", new=restore_director),
+              patch.object(send, "send", return_value=send.Result("sent", "director received the alert")) as alert,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            _ = detached_runs._retry_result_delivery(path)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(retries, 4)
+        self.assertEqual(errors.getvalue().count("anomaly:"), 2)
+        self.assertIn("fixture staff snapshot failed", errors.getvalue())
+        self.assertIn(f"run owner {missing_director}: unit staff row is unavailable", errors.getvalue())
+        alert.assert_called_once()
 
     def test_result_delivery_matrix(self) -> None:
         all_owners = ("worker", "director", "retired", "self-stop")
@@ -6715,7 +7814,9 @@ class PaneRunDeliveryTests(unittest.TestCase):
         director = self.fixture.parent
         for name, owners, first, action in cases:
             for owner in owners:
-                for recovered in (True, False) if action == "retry" else (False,):
+                recovery_expected = (name == "pane-launch-failed" or name == "staff-lookup-failed" and owner != "director")
+                recoveries = (True,) if recovery_expected else (True, False) if action == "retry" else (False,)
+                for recovered in recoveries:
                     with self.subTest(outcome=name, owner=owner, recovered=recovered):
                         row = director if owner == "director" else self.fixture.worker()
                         retired_after_input = owner == "retired" and name == "pane-unconfirmed"
@@ -6782,6 +7883,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
                         accepted = action == "sent" or recovered
                         with (patch.object(staff, "authority_snapshot", side_effect=lookup_staff),
+                              patch.object(staff, "local_snapshot", new=read_staff),
                               patch.object(send, "_send", side_effect=send_result),
                               patch.object(send, "deliver_worker_text", side_effect=send_to_worker),
                               patch.object(detached_runs, "_result_received", side_effect=check_receipt),
@@ -6795,8 +7897,11 @@ class PaneRunDeliveryTests(unittest.TestCase):
                         attempts = 1 if action != "retry" else (2 if recovered else 4)
                         self.assertEqual(len(results) + lookup_failures, attempts)
                         self.assertEqual(sum(result.outcome == "sent" for result in results), int(accepted))
-                        self.assertEqual(delay.call_args_list, [call(5)] * (0 if action == "sent" else
-                                                                             1 if recovered else 3))
+                        delay_count = 0 if action == "sent" else 1 if recovered or (
+                            name == "pane-unconfirmed" and owner in ("worker", "self-stop", "retired")) else 3
+                        if name == "staff-lookup-failed" and owner == "retired":
+                            delay_count = 0
+                        self.assertEqual(delay.call_args_list, [call(5)] * delay_count)
                         saved = worker_lifecycle.read_json_object(path)
                         self.assertEqual((saved["status"], saved["exit_code"]), ("finished", 7))
                         self.assertEqual(len(alerts), int(not accepted))
@@ -6806,7 +7911,11 @@ class PaneRunDeliveryTests(unittest.TestCase):
                             targets = [director.id] if owner in remote_owners else [row.id]
                             if name == "local-relay-failed" and owner == "worker":
                                 targets.append(director.id)
-                            self.assertEqual(receipt_checks, targets * 3)
+                            if name == "pane-unconfirmed" and owner != "director":
+                                checked = [director.id] if retired_after_input else [row.id, row.id]
+                                self.assertEqual(receipt_checks, checked)
+                            else:
+                                self.assertEqual(receipt_checks, targets * 3)
                             self.assertIn("The result may have arrived.", alerts[0])
                             if "relay-failed" in name:
                                 self.assertIn(mismatch, alerts[0])
@@ -6872,7 +7981,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 refusal = send.RefusedRelayRequest("failed", "fixture refusal")
                 concurrent = send.Result("sent", "received") if accepted else TimeoutError("reply lost")
 
-                def publish_after_delivery(target: Path, stale: detached_run_record.RunRecord) -> detached_runs.CompletionReplay:
+                def publish_after_delivery(target: Path, stale: detached_runs.RunRecord) -> detached_runs.CompletionReplay:
                     self.assertEqual(stale.get("delivery"), detached_runs.FAILED_RESULT_PUSH + "failed: fixture refusal")
                     if accepted:
                         self.assertEqual(detached_runs.deliver(stale, detached_runs.CompletedCommand(7)), "sent: received")
@@ -6918,9 +8027,10 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         with (patch.object(detached_runs, "_run", return_value=0),
               patch.object(detached_runs, "scope_prefix", return_value=[]),
-              patch.object(time, "sleep") as retry_delay):
-            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
-        retry_delay.assert_not_called()
+              patch.object(time, "sleep", side_effect=SystemExit("supervisor exited during retry")) as retry_delay):
+            with self.assertRaisesRegex(SystemExit, "supervisor exited during retry"):
+                _ = detached_runs.main(["supervise", str(path)])
+        retry_delay.assert_called_once_with(5)
         saved = worker_lifecycle.read_json_object(path)
         self.assertEqual((saved["status"], saved["exit_code"]), ("finished", 0))
         self.assertTrue(str(saved["delivery"]).startswith(detached_runs.DEFERRED_WORKER_RESULT))
@@ -6929,7 +8039,14 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         self.fixture.world.locations[pane]["agent_status"] = "idle"
         self.defer_transcript = True
-        self.assertEqual(turn_end.run_finished(row.id, dispatch), detached_runs.CompletionReplay.RETRY)
+        with patch.object(subprocess, "Popen") as spawn:
+            self.assertEqual(turn_end.run_finished(row.id, dispatch), detached_runs.CompletionReplay.RETRY)
+        spawn.assert_called_once()
+        self.assertEqual(self.notices, [])
+        argv = cast(list[str], spawn.call_args.args[0])
+        with patch.object(detached_runs, "_retry_result_delivery", side_effect=worker_lifecycle.read_json_object) as retry:
+            self.assertEqual(detached_runs.main(argv[2:]), 0)
+        retry.assert_called_once_with(path)
         saved = worker_lifecycle.read_json_object(path)
         self.assertTrue(str(saved["delivery"]).startswith(detached_runs.UNCONFIRMED_WORKER_RESULT))
         self.assertEqual(len(self.inputs), 1)
@@ -6968,12 +8085,19 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 raise KeyboardInterrupt
             return server(*arguments, deadline=deadline)
 
-        with patch.object(self.fixture.world, "run", new=interrupt_prompt):
+        with (patch.object(self.fixture.world, "run", new=interrupt_prompt),
+              patch.object(subprocess, "Popen") as spawn):
             with self.assertRaises(KeyboardInterrupt):
                 _ = turn_end.run_finished(row.id, dispatch)
             saved = worker_lifecycle.read_json_object(path)
             self.assertEqual(saved["delivery"], detached_runs.WORKER_INPUT_CHECKPOINT)
-            self.assertIs(saved["push_alert_attempted"], True)
+            self.assertNotIn("push_alert_attempted", saved)
+            self.assertEqual(self.notices, [])
+            spawn.assert_called_once()
+            argv = cast(list[str], spawn.call_args.args[0])
+            with patch.object(detached_runs, "_retry_result_delivery", side_effect=worker_lifecycle.read_json_object) as retry:
+                self.assertEqual(detached_runs.main(argv[2:]), 0)
+            retry.assert_called_once_with(path)
             _ = turn_end.run_finished(row.id, dispatch)
             self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
         self.assertEqual(attempts, 1)
@@ -6981,7 +8105,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(recipient, self.fixture.parent.id)
         self.assertIn("Result delivery is unconfirmed.", alert)
 
-    def test_late_result_error_before_pane_input_alerts_once(self) -> None:
+    def test_late_result_read_error_before_input_keeps_the_result_pending(self) -> None:
         row = self.fixture.worker("late-read-error", family="codex")
         pane = "w1:p1"
         self.fixture.world.add(row, pane, family="codex")
@@ -7006,14 +8130,14 @@ class PaneRunDeliveryTests(unittest.TestCase):
         with self.assertRaises(UnicodeDecodeError):
             _ = turn_end.run_finished(row.id, dispatch)
         saved = worker_lifecycle.read_json_object(path)
-        self.assertTrue(str(saved["delivery"]).startswith(detached_runs.FAILED_WORKER_SUBMISSION))
-        self.assertIs(saved["push_alert_attempted"], True)
+        self.assertEqual(saved["delivery"], deferred)
+        self.assertNotIn("push_alert_attempted", saved)
         self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
         self.assertEqual(self.inputs, [])
-        (recipient, alert), = self.notices
-        self.assertEqual(recipient, self.fixture.parent.id)
-        self.assertIn("Result delivery failed.", alert)
-        self.assertIn("utf-8", alert)
+        self.assertEqual(self.notices, [])
+        write_text_atomic(message, "The fixture passed.")
+        _ = turn_end.run_finished(row.id, dispatch)
+        self.assertEqual(len(self.inputs), 1)
 
     def test_late_pane_refusal_leaves_the_live_supervisor_its_retry(self) -> None:
         row = self.fixture.worker("late-refusal", family="codex")
@@ -7048,6 +8172,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         def before_retry(_delay: float) -> None:
             saved = worker_lifecycle.read_json_object(path)
             self.assertTrue(str(saved["delivery"]).startswith(detached_runs.FAILED_WORKER_SUBMISSION))
+            self.assertNotIn("push_retries", saved)
             self.assertNotIn("push_alert_attempted", saved)
             self.assertEqual(self.inputs, [])
             self.assertEqual(self.notices, [])
@@ -7059,7 +8184,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
               patch.object(self.fixture.world, "run", side_effect=refuse_first_prompt),
               patch.object(time, "sleep", side_effect=before_retry) as delay):
             self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
-        live.assert_called_once_with(os.getpid(), path)
+        live.assert_not_called()
         delay.assert_called_once_with(5)
         self.assertEqual(attempts, 2)
         self.assertEqual(len(self.inputs), 1)
@@ -7115,8 +8240,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
             self.assertEqual(options.to, self.fixture.parent.id)
             self.assertNotIn("push_alert_attempted", worker_lifecycle.read_json_object(path))
             with path.with_name(f".{path.stem}.delivery.lock").open("r") as lock:
-                with self.assertRaises(BlockingIOError):
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             attempts += 1
             return send.Result("sent", "director received the alert")
 
@@ -7181,18 +8305,91 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         with (patch.object(staff, "snapshot", side_effect=lookup_staff) as lookup,
               patch.object(send, "send", return_value=send.Result("sent", "alert received")) as alert,
-              patch.object(detached_runs, "_retry_failed_push") as retry):
+              patch.object(detached_runs, "_retry_result_delivery") as retry):
             self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [path.stem])
             self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
         self.assertEqual(lookup.call_count, 2)
-        alert.assert_called_once()
+        alert.assert_not_called()
         retry.assert_not_called()
         saved = worker_lifecycle.read_json_object(path)
         self.assertEqual(saved["status"], "finished")
-        self.assertEqual(saved["delivery"], detached_runs.FAILED_RESULT_PUSH + "fixture staff lookup failed")
+        self.assertEqual(saved["delivery"], detached_runs.ORPHAN_RESULT_PENDING)
         self.fixture.world.add(row, "w1:p1", family="codex")
         self.assertIsInstance(detached_runs.submit_finished_worker_result(self.run_dir, row,
             worker_input=detached_runs.WorkerResultInput.TYPE), detached_runs.ConfirmedPaneResult)
+
+    def test_reap_retries_a_stopped_run_without_delivery_after_a_staff_read_failure(self) -> None:
+        record = self.record(self.fixture.parent, "orphan-stop-staff-read")
+        record.update(pid=DEAD_PID, exit_code=143, stop_pass_requested=True, stop_reason="fixture stop")
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        read_staff = staff.snapshot
+        failures = 0
+
+        def read_staff_after_failure() -> staff.StaffSnapshot:
+            nonlocal failures
+            if failures < 2:
+                failures += 1
+                raise staff.StaffUnreadable("fixture staff lookup failed")
+            return read_staff()
+
+        with (patch.object(staff, "snapshot", new=read_staff_after_failure),
+              patch.object(send, "send", return_value=send.Result("sent", "director received the result")) as push,
+              contextlib.redirect_stderr(io.StringIO()), patch.object(subprocess, "Popen") as spawn):
+            self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [path.stem])
+            saved = worker_lifecycle.read_json_object(path)
+            self.assertEqual(saved["status"], "finished")
+            self.assertIs(saved["completion_pending"], True)
+            self.assertNotIn("delivery", saved)
+            push.assert_not_called()
+            spawn.assert_called_once()
+            argv = cast(list[str], spawn.call_args.args[0])
+            self.assertEqual(argv[2:4], ["deliver-deferred", str(path)])
+            with patch.object(time, "sleep") as delay:
+                self.assertEqual(detached_runs.main(argv[2:]), 0)
+            self.assertEqual(delay.call_args_list, [call(5), call(5)])
+
+        self.assertEqual(failures, 2)
+        push.assert_called_once()
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertEqual(saved["delivery"], "sent: director received the result")
+        self.assertIs(saved["completion_pending"], False)
+
+    def test_reap_alerts_when_a_stopped_runs_worker_retires_before_delivery(self) -> None:
+        row = self.fixture.worker()
+        record = self.record(row, "orphan-stop-retired-before-delivery")
+        record.update(pid=DEAD_PID, exit_code=143, stop_pass_requested=True, stop_reason="fixture stop")
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+
+        def receive_alert(options: send.Options) -> send.Result:
+            saved = worker_lifecycle.read_json_object(path)
+            self.assertEqual(saved["push_alert_delivery"], saved["delivery"])
+            self.assertEqual(options.to, self.fixture.parent.id)
+            self.assertIn("Result delivery failed.", options.text or "")
+            self.assertIn("exit 143", options.text or "")
+            return send.Result("sent", "director received the alert")
+
+        with (patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("fixture staff lookup failed")),
+              patch.object(subprocess, "Popen") as spawn, contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [path.stem])
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertEqual(saved["status"], "finished")
+        self.assertIs(saved["completion_pending"], True)
+        self.assertNotIn("delivery", saved)
+        spawn.assert_called_once()
+        argv = cast(list[str], spawn.call_args.args[0])
+        self.assertIsNotNone(staff.retire(row.id))
+
+        with (patch.object(time, "sleep") as delay,
+              patch.object(send, "send", side_effect=receive_alert) as alert):
+            self.assertEqual(detached_runs.main(argv[2:]), 0)
+            self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
+        alert.assert_called_once()
+        delay.assert_called_once_with(5)
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertIs(saved["push_alert_attempted"], True)
+        self.assertNotIn("push_alert_delivery", saved)
 
     def test_reap_alerts_once_when_a_director_result_push_fails(self) -> None:
         for retired in (False, True):
@@ -7209,7 +8406,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 refusal = send.RefusedRelayRequest("failed", "fixture refusal")
                 with (patch.object(send, "send", side_effect=[
                           refusal, send.Result("sent", "alert received")]) as push,
-                      patch.object(detached_runs, "_retry_failed_push") as retry):
+                      patch.object(detached_runs, "_retry_result_delivery") as retry):
                     self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [path.stem])
                     self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
                 retry.assert_not_called()
@@ -7230,13 +8427,17 @@ class PaneRunDeliveryTests(unittest.TestCase):
     def test_remote_staff_lookup_failure_precedes_the_result_checkpoint(self) -> None:
         record = self.record(self.fixture.parent, "remote-staff-lookup")
         path = Path(record["log"]).with_suffix(".json")
+        membership = staff.snapshot()
         error = f"{staff.OWNER_MACHINE} not reached"
+
         def fail_lookup(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             self.assertIn("show --snapshot", command[-1])
             self.assertNotIn("delivery", worker_lifecycle.read_json_object(path))
             return subprocess.CompletedProcess(command, 255, stdout="", stderr="connection lost")
 
-        with (patch.object(staff, "is_owner", return_value=False),
+        # Keep the fixture's local read separate from the remote staff read.
+        with (patch.object(staff, "local_snapshot", return_value=membership),
+              patch.object(staff, "is_owner", return_value=False),
               patch.object(subprocess, "run", side_effect=fail_lookup) as remote,
               patch.object(send, "send") as push):
             self.assertEqual(detached_runs.deliver(record, detached_runs.CompletedCommand(7)),
@@ -7264,6 +8465,322 @@ class PaneRunDeliveryTests(unittest.TestCase):
         delay.assert_called_once_with(5)
         push.assert_called_once()
         self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], "sent: result received")
+
+    def test_supervisor_retries_successful_delivery_exit_without_an_outcome(self) -> None:
+        record = self.record(self.fixture.parent, "missing-outcome")
+        path = Path(record["log"]).with_suffix(".json")
+        with (patch.object(detached_runs, "deliver_in_fresh_process", return_value=0),
+              patch.object(detached_runs, "_run", return_value=0),
+              patch.object(time, "sleep") as delay,
+              patch.object(send, "send", return_value=send.Result("sent", "director received the result")) as push):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+        push.assert_called_once()
+        delay.assert_called_once_with(5)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], "sent: director received the result")
+
+    def test_supervisor_retries_a_worker_lock_held_at_first_delivery(self) -> None:
+        row = self.fixture.worker(family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        record = self.record(row)
+        record["pane_dispatch_id"] = ""
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+
+        def first_delivery(target: Path) -> int:
+            with worker_panes.worker_id_lock(row.id):
+                code = deliver_in_fixture(target)
+            saved = worker_lifecycle.read_json_object(target)
+            self.assertEqual(saved.get("delivery"), detached_runs.WORKER_INPUT_LOCK_HELD)
+            self.assertEqual(self.inputs, [])
+            return code
+
+        def before_retry(_seconds: float) -> None:
+            saved = worker_lifecycle.read_json_object(path)
+            self.assertIs(saved.get("completion_pending"), True)
+            self.assertNotIn("push_retries", saved)
+
+        with (patch.object(detached_runs, "deliver_in_fresh_process", new=first_delivery),
+              patch.object(detached_runs, "_run", return_value=0),
+              patch.object(turn_end, "run_finished", return_value=detached_runs.CompletionReplay.RETRY),
+              patch.object(time, "sleep", side_effect=before_retry) as delay):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+        delay.assert_called_once_with(5)
+        self.assertEqual(len(self.inputs), 1)
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertEqual(saved["delivery"], f"sent: worker {row.name} at {pane}")
+        self.assertNotIn("push_retries", saved)
+
+    def test_supervisor_completes_a_stopped_run_with_no_delivery_outcome(self) -> None:
+        record = self.record(self.fixture.parent, "stopped-without-outcome")
+        record.update(stop_pass_requested=True, stop_reason="fixture stop")
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+
+        def finish_without_delivery(target: Path) -> int:
+            saved = worker_lifecycle.read_json_object(target)
+            saved.update(status="finished", completion_pending=True)
+            write_text_atomic(target, json.dumps(saved))
+            return 0
+
+        with (patch.object(detached_runs, "deliver_in_fresh_process", new=finish_without_delivery),
+              patch.object(detached_runs, "_run", return_value=143),
+              patch.object(detached_runs, "_stopped_group_has_ended", return_value=True),
+              patch.object(send, "send", return_value=send.Result("sent", "director received the result")) as push):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+        push.assert_called_once()
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], "sent: director received the result")
+
+    def test_supervisor_waits_when_stop_arrives_during_delivery(self) -> None:
+        record = self.record(self.fixture.parent, "late-stop")
+        path = Path(record["log"]).with_suffix(".json")
+        group_ended = False
+
+        def stop_during_delivery(target: Path) -> int:
+            saved = worker_lifecycle.read_json_object(target)
+            saved.update(stop_pass_requested=True, stop_reason="fixture stop")
+            write_text_atomic(target, json.dumps(saved))
+            return 1
+
+        def end_group(_seconds: float) -> None:
+            nonlocal group_ended
+            self.assertEqual(worker_lifecycle.read_json_object(path).get("status"), "running")
+            push.assert_not_called()
+            group_ended = True
+
+        def stopped_group_ended(_record: detached_runs.RunRecord) -> bool:
+            return group_ended
+
+        with (patch.object(detached_runs, "deliver_in_fresh_process", new=stop_during_delivery),
+              patch.object(detached_runs, "_run", return_value=143),
+              patch.object(detached_runs, "_stopped_group_has_ended", new=stopped_group_ended),
+              patch.object(time, "sleep", side_effect=end_group) as delay,
+              patch.object(send, "send", return_value=send.Result("sent", "director received the result")) as push):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+        delay.assert_called_once_with(5)
+        push.assert_called_once()
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], "sent: director received the result")
+
+    def test_deliver_reports_contention_when_no_delivery_outcome_exists(self) -> None:
+        record = self.record(self.fixture.parent, "contended-first-delivery")
+        path = Path(record["log"]).with_suffix(".json")
+        with patch.object(send, "send", return_value=send.Result("sent", "director received the result")) as push:
+            with path.with_name(f".{path.stem}.transport.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(detached_runs.main(["deliver", str(path)]), 1)
+                push.assert_not_called()
+            self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
+        push.assert_called_once()
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], "sent: director received the result")
+
+    def test_a_held_worker_lock_does_not_spend_the_relay_retry_budget(self) -> None:
+        row = self.fixture.worker(family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        record = self.record(row)
+        record["pane_dispatch_id"] = ""
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+
+        def refuse_first_delivery(target: Path) -> int:
+            saved = worker_lifecycle.read_json_object(target)
+            saved["delivery"] = detached_runs.FAILED_RESULT_PUSH + "fixture first relay failed"
+            write_text_atomic(target, json.dumps(saved))
+            return 1
+
+        checks = 0
+        with contextlib.ExitStack() as worker_lock:
+            def wait_for_retry(_seconds: float) -> None:
+                nonlocal checks
+                checks += 1
+                self.assertLessEqual(checks, 2)
+                self.assertNotIn("push_retries", worker_lifecycle.read_json_object(path))
+                if checks == 1:
+                    _ = worker_lock.enter_context(worker_panes.worker_id_lock(row.id))
+                else:
+                    worker_lock.close()
+
+            with (patch.object(detached_runs, "deliver_in_fresh_process", new=refuse_first_delivery),
+                  patch.object(detached_runs, "_run", return_value=0),
+                  patch.object(time, "sleep", side_effect=wait_for_retry)):
+                self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+        self.assertEqual(checks, 2)
+        self.assertEqual(len(self.inputs), 1)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], f"sent: worker {row.name} at {pane}")
+
+    def test_reap_preserves_the_alert_when_the_supervisor_exits_after_worker_retirement(self) -> None:
+        row = self.fixture.worker()
+        record = self.record(row, "retirement-before-finished")
+        record["pid"] = DEAD_PID
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+
+        def deliver_then_exit(target: Path) -> int:
+            saved = worker_lifecycle.read_json_object(target)
+            self.assertEqual((saved["status"], saved["exit_code"]), ("running", 7))
+            self.assertIsNotNone(staff.retire(row.id))
+            _ = deliver_in_fixture(target)
+            raise SystemExit("supervisor exited after delivery")
+
+        with (patch.object(detached_runs, "_run", return_value=7),
+              patch.object(detached_runs, "scope_prefix", return_value=[]),
+              patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_then_exit),
+              contextlib.redirect_stderr(io.StringIO())):
+            with self.assertRaisesRegex(SystemExit, "supervisor exited after delivery"):
+                _ = detached_runs.main(["supervise", str(path)])
+
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertEqual(saved["status"], "running")
+        self.assertEqual(saved.get("push_alert_delivery"), saved["delivery"])
+
+        refusal = send.RefusedRelayRequest("failed", "director is unavailable")
+        accepted = send.Result("sent", "director received the alert")
+        with (patch.object(send, "send", side_effect=[refusal, accepted]) as alert,
+              patch.object(subprocess, "Popen") as spawn, contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [path.stem])
+            self.assertEqual(detached_runs.prune_finished(path.parent), [])
+            self.assertTrue(Path(record["log"]).is_file())
+            spawn.assert_called_once()
+            argv = cast(list[str], spawn.call_args.args[0])
+            self.assertEqual(detached_runs.main(argv[2:]), 0)
+        self.assertEqual(alert.call_count, 2)
+        options = cast(send.Options, alert.call_args.args[0])
+        self.assertEqual(options.to, self.fixture.parent.id)
+        self.assertIn("exit 7", options.text or "")
+        self.assertIs(worker_lifecycle.read_json_object(path)["push_alert_attempted"], True)
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+
+    def test_reap_delivers_the_confirmed_result_even_when_a_newer_run_exists(self) -> None:
+        row = self.fixture.worker()
+        older = self.record(row, "older-confirmed-result")
+        older.update(pid=DEAD_PID, exit_code=7)
+        newer = self.record(row, "newer-without-result")
+        newer.update(pid=DEAD_PID, started_at=older["started_at"] + 1)
+        path = Path(older["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(older))
+        write_text_atomic(Path(newer["log"]).with_suffix(".json"), json.dumps(newer))
+        self.assertIsNotNone(staff.retire(row.id))
+
+        def accept_alert(options: send.Options) -> send.Result:
+            self.assertEqual(options.to, self.fixture.parent.id)
+            self.assertIn(path.stem, options.text or "")
+            self.assertIn("exit 7", options.text or "")
+            self.assertNotIn(path.stem, detached_runs.prune_finished(path.parent))
+            self.assertTrue(path.is_file())
+            self.assertTrue(Path(older["log"]).is_file())
+            return send.Result("sent", "director received the alert")
+
+        with (patch.object(send, "send", side_effect=accept_alert) as alert,
+              patch.object(subprocess, "Popen") as spawn, contextlib.redirect_stderr(io.StringIO())):
+            self.assertCountEqual(detached_runs.reap_orphans(str(self.run_dir)), [path.stem, newer["run_id"]])
+            self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
+        alert.assert_called_once()
+        spawn.assert_not_called()
+        self.assertIn(path.stem, detached_runs.prune_finished(path.parent))
+
+    def test_reap_recovers_a_confirmed_result_previously_marked_superseded(self) -> None:
+        row = self.fixture.worker()
+        record = self.record(row, "confirmed-result-marked-superseded")
+        record.update(pid=DEAD_PID, status="finished", exit_code=0, completion_pending=False,
+                      ended="supervisor gone", delivery=detached_runs.SUPERSEDED_ORPHAN_DELIVERY)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        self.assertIsNotNone(staff.retire(row.id))
+
+        self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        self.assertTrue(path.is_file())
+        with patch.object(send, "send", return_value=send.Result("sent", "director received the alert")) as alert:
+            detached_runs.reap_orphan(path)
+            detached_runs.reap_orphan(path)
+        alert.assert_called_once()
+        options = cast(send.Options, alert.call_args.args[0])
+        self.assertEqual(options.to, self.fixture.parent.id)
+        self.assertIn("exit 0", options.text or "")
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+
+    def test_supervisor_alerts_the_director_when_a_busy_worker_retires(self) -> None:
+        row = self.fixture.worker(family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        self.fixture.world.locations[pane]["agent_status"] = "working"
+        record = self.record(row, "retired-before-retry")
+        record["pane_dispatch_id"] = ""
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+
+        def retire_worker(_seconds: float) -> None:
+            saved = worker_lifecycle.read_json_object(path)
+            self.assertEqual((saved["status"], saved["delivery"]), ("finished", detached_runs.BUSY_WORKER_RESULT))
+            self.fixture.world.remove_pane(pane)
+            self.assertIsNotNone(staff.retire(row.id))
+
+        def receive_alert(options: send.Options) -> send.Result:
+            saved = worker_lifecycle.read_json_object(path)
+            self.assertEqual(saved["push_alert_delivery"], saved["delivery"])
+            self.assertEqual(options.to, self.fixture.parent.id)
+            self.assertEqual(options.key, f"detached-result-alert:{path.stem}")
+            self.assertTrue(options.once_per_key)
+            self.assertIn("exit 7", options.text or "")
+            self.assertIn(row.name, options.text or "")
+            return send.Result("sent", "director received the alert")
+
+        with (patch.object(detached_runs, "_run", return_value=7),
+              patch.object(time, "sleep", side_effect=retire_worker) as delay,
+              patch.object(send, "send", side_effect=receive_alert) as alert):
+            _ = detached_runs.main(["supervise", str(path)])
+            self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
+        alert.assert_called_once()
+        delay.assert_called_once_with(5)
+        self.assertEqual(self.inputs, [])
+        self.assertEqual(self.notices, [])
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertIs(saved["push_alert_attempted"], True)
+        self.assertNotIn("push_alert_delivery", saved)
+        self.assertNotIn("push_retries", saved)
+
+    def test_prune_removes_the_run_after_the_director_accepts_a_retirement_alert(self) -> None:
+        row = self.fixture.worker()
+        record = self.record(row, "accepted-retirement-alert")
+        log = Path(record["log"])
+        path = log.with_suffix(".json")
+        failure = detached_runs.FAILED_RESULT_PUSH + f"{row.name}: detached run has no worker or director staff row"
+        record.update(status="finished", exit_code=7, completion_pending=True, pid=DEAD_PID,
+                      delivery=failure, push_alert_delivery=failure)
+        write_text_atomic(path, json.dumps(record))
+        self.assertIsNotNone(staff.retire(row.id))
+        self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        self.assertTrue(log.is_file())
+        with patch.object(send, "send", return_value=send.Result("sent", "director received the alert")) as alert:
+            self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
+        alert.assert_called_once()
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+        self.assertFalse(path.exists())
+        self.assertFalse(log.exists())
+
+    def test_supervisor_retries_a_self_stop_after_the_workers_pane_closes(self) -> None:
+        row = self.fixture.worker(family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        self.fixture.world.remove_pane(pane)
+        record = self.record(row)
+        record.update(self_stop=True, stop_pass_requested=True, stop_reason="fixture stop", pane_dispatch_id="")
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+
+        def reopen_pane(_seconds: float) -> None:
+            saved = worker_lifecycle.read_json_object(path)
+            self.assertEqual(saved.get("delivery"), detached_runs.WORKER_CLOSED_RESULT)
+            self.assertNotIn("push_retries", saved)
+            self.fixture.world.add(row, pane, family="codex")
+
+        with (patch.object(detached_runs, "_run", return_value=143),
+              patch.object(detached_runs, "_stopped_group_has_ended", return_value=True),
+              patch.object(turn_end, "run_finished", return_value=detached_runs.CompletionReplay.RETRY),
+              patch.object(time, "sleep", side_effect=reopen_pane) as delay):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+        delay.assert_called_once_with(5)
+        self.assertEqual(len(self.inputs), 1)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], f"sent: worker {row.name} at {pane}")
 
     def test_supervisor_retries_if_the_delivery_process_exits_before_the_send(self) -> None:
         for launched in (False, True):
@@ -7325,6 +8842,40 @@ class PaneRunDeliveryTests(unittest.TestCase):
         spawn.assert_called_once()
         self.assertEqual(spawn.call_args.args[0][2], "supervise")
         delay.assert_called_once_with(5)
+
+    def test_start_leaves_an_older_alert_for_a_detached_process(self) -> None:
+        director = self.fixture.parent
+        record = self.record(director, "older-alert")
+        path = Path(record["log"]).with_suffix(".json")
+        failure = detached_runs.FAILED_RESULT_PUSH + "fixture refusal"
+        record.update(status="finished", pid=DEAD_PID, exit_code=7, delivery=failure)
+        write_text_atomic(path, json.dumps(record))
+        relay = self.record(director, "older-relay")
+        relay.update(status="finished", pid=DEAD_PID, exit_code=7, completion_pending=True, pane_dispatch_id="",
+                     delivery=detached_runs.ORPHAN_RESULT_PENDING)
+        relay_path = Path(relay["log"]).with_suffix(".json")
+        write_text_atomic(relay_path, json.dumps(relay))
+
+        with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": director.current_session}),
+              patch.object(treekey, "tree_key", return_value="private-tree"),
+              patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0, wait=lambda: 0)) as spawn,
+              patch.object(send, "send", return_value=send.Result("sent", "director received the message")) as push):
+            self.assertEqual(detached_runs.main(["start", "--session-dir", str(self.run_dir), "--", "true"]), 0)
+            push.assert_not_called()
+            self.assertEqual(worker_lifecycle.read_json_object(path)["push_alert_delivery"], failure)
+            self.assertEqual(worker_lifecycle.read_json_object(relay_path)["delivery"], detached_runs.RESULT_RELAY_PENDING)
+            supervisor, alert_helper, relay_helper = spawn.call_args_list
+            self.assertEqual(supervisor.args[0][2], "supervise")
+            for helper, expected in ((alert_helper, [str(path)]), (relay_helper, [str(relay_path), "--complete"])):
+                self.assertTrue(helper.kwargs["start_new_session"])
+                argv = cast(list[str], helper.args[0])
+                self.assertEqual(argv[2:], ["deliver-deferred", *expected])
+                self.assertEqual(detached_runs.main(argv[2:]), 0)
+        self.assertEqual(push.call_count, 2)
+        self.assertNotIn("push_alert_delivery", worker_lifecycle.read_json_object(path))
+        saved_relay = worker_lifecycle.read_json_object(relay_path)
+        self.assertEqual(saved_relay["delivery"], "sent: director received the message")
+        self.assertIs(saved_relay["completion_pending"], False)
 
     def test_a_failed_completion_event_keeps_other_orphans_and_retries_next_pass(self) -> None:
         row = self.fixture.worker(family="codex")
@@ -7388,8 +8939,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
             futures = (pool.submit(detached_runs.deliver, record, detached_runs.CompletedCommand(0)), pool.submit(detached_runs.deliver, record, detached_runs.CompletedCommand(0)))
             results = [future.result() for future in futures]
         self.assertEqual(len(self.inputs), 1)
-        self.assertEqual(sum("already delivered" in result for result in results), 1)
         self.assertEqual(sum(result.startswith("unconfirmed: ") for result in results), 1)
+        self.assertIn("already delivered", detached_runs.deliver(record, detached_runs.CompletedCommand(0)))
 
     def test_a_prompt_launch_failure_allows_one_retry(self) -> None:
         row = self.fixture.worker(family="codex")
@@ -7496,26 +9047,837 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.fixture.world.locations[pane]["agent_status"] = "working"
         record = self.record(row)
         path = Path(record["log"]).with_suffix(".json")
-        self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
-        finished = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
-        self.assertEqual(finished["status"], "finished")
-        self.assertEqual(finished.get("delivery"), "deferred: worker is working")
-        self.assertTrue(finished.get("completion_pending"))
-        self.assertEqual(self.inputs, [])
-        self.assertEqual(self.pending_transcripts, [])
-
-        self.fixture.world.locations[pane]["agent_status"] = "idle"
         event = turn_end.WorkerEvent(str(row.current_session))
-        self.assertEqual(turn_end.handle(event), turn_end.TurnOutcome.SUBMITTED)
+        start = Barrier(2, timeout=TEST_HANG_GUARD_SECS)
+
+        def finish_turn() -> turn_end.TurnOutcome:
+            _ = start.wait()
+            return turn_end.handle(event)
+
+        def run_hooks(_seconds: float) -> None:
+            finished = worker_lifecycle.read_json_object(path)
+            self.assertEqual(finished.get("status"), "finished")
+            self.assertEqual(finished.get("delivery"), "deferred: worker is working")
+            self.assertIs(finished.get("completion_pending"), True)
+            self.assertEqual(self.inputs, [])
+            self.assertEqual(self.pending_transcripts, [])
+            self.fixture.world.locations[pane]["agent_status"] = "idle"
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                hooks = (pool.submit(finish_turn), pool.submit(finish_turn))
+                outcomes = [hook.result(timeout=TEST_HANG_GUARD_SECS) for hook in hooks]
+            self.assertEqual(outcomes.count(turn_end.TurnOutcome.SUBMITTED), 1)
+            self.assertIs(worker_lifecycle.read_json_object(path).get("completion_pending"), True)
+
+        with patch.object(time, "sleep", side_effect=run_hooks) as delay:
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+        delay.assert_called_once_with(5)
         self.assertEqual(len(self.inputs), 1)
         self.assertIn(f"Detached run: {record['run_id']}", self.inputs[0][1])
         self.assertEqual(self.pending_transcripts, [])
-        saved = cast(detached_run_record.RunRecord, json.loads(path.read_text()))
+        saved = cast(detached_runs.RunRecord, json.loads(path.read_text()))
         self.assertEqual(saved.get("delivery"), f"sent: worker {row.name} at {pane}")
-        self.assertTrue(saved.get("completion_pending"))
         self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
         self.assertIs(worker_lifecycle.read_json_object(path).get("completion_pending"), False)
         self.assertEqual(self.notices, [])
+
+    def test_a_done_pane_keeps_a_result_pending_until_it_accepts_input(self) -> None:
+        _ = write_config_fixture(self.fixture.root / "conf/send.conf", "delivery_timeout=40\n")
+        row = self.fixture.worker(family="claude")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane)
+        self.fixture.world.locations[pane]["agent_status"] = "done"
+        record = self.record(row)
+        path = Path(record["log"]).with_suffix(".json")
+        ready = False
+        attempts = conf.read("detached_runs").whole("result_push_retries") + 1
+        delays: list[float] = []
+
+        def readiness(target: str) -> herdr.WorkerReadiness:
+            self.assertEqual(target, pane)
+            return {"agent_status": herdr.AgentStatus.DONE, "interactive_ready": ready}
+
+        def advance_readiness(seconds: float) -> None:
+            nonlocal ready
+            delays.append(seconds)
+            self.assertLessEqual(len(delays), attempts)
+            saved = worker_lifecycle.read_json_object(path)
+            self.assertEqual(saved.get("delivery"), "deferred: worker is not ready for input")
+            self.assertIs(saved.get("completion_pending"), True)
+            self.assertNotIn("push_retries", saved)
+            self.assertEqual(self.inputs, [])
+            self.assertEqual(self.notices, [])
+            with worker_panes.worker_id_lock(row.id), path.with_suffix(".completion.lock").open("r") as claim:
+                fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            ready = len(delays) == attempts
+
+        with (patch.object(self.fixture.world, "readiness", side_effect=readiness),
+              patch.object(self.fixture.world, "wait_for_prompt_input", return_value=herdr.PromptInputTimedOut()) as wait,
+              patch.object(time, "sleep", side_effect=advance_readiness)):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+        wait.assert_called_once()
+        self.assertEqual(delays, [5] * attempts)
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertEqual(saved.get("delivery"), f"sent: worker {row.name} at {pane}")
+        self.assertIs(saved.get("completion_pending"), False)
+        self.assertEqual(len(self.inputs), 1)
+        self.assertIn(f"Detached run: {record['run_id']}", self.inputs[0][1])
+
+    def test_supervisor_retry_rechecks_readiness_after_lock_and_before_input(self) -> None:
+        row = self.fixture.worker(family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        location = self.fixture.world.locations[pane]
+        worker_lock = worker_panes.worker_id_lock
+
+        for transition in ("at lock", "at checkpoint"):
+            with self.subTest(transition=transition):
+                record = self.record(row, f"result-{transition.replace(' ', '-')}")
+                path = Path(record["log"]).with_suffix(".json")
+                location["agent_status"] = "working"
+                self.inputs.clear()
+                attempts = 0
+
+                @contextlib.contextmanager
+                def start_at_lock(identity: staff.StaffId) -> Generator[None]:
+                    with worker_lock(identity):
+                        if attempts == 1 and transition == "at lock":
+                            location["agent_status"] = "working"
+                        yield
+
+                def start_at_checkpoint(target: Path, content: str) -> None:
+                    if (target == path and detached_runs.WORKER_INPUT_CHECKPOINT in content
+                            and attempts == 1 and transition == "at checkpoint"):
+                        location["agent_status"] = "working"
+                    write_text_atomic(target, content)
+
+                def before_retry(_seconds: float) -> None:
+                    nonlocal attempts
+                    attempts += 1
+                    self.assertLessEqual(attempts, 2)
+                    self.assertEqual(self.inputs, [])
+                    if attempts == 2:
+                        self.assertEqual(location["agent_status"], "working")
+                        saved = worker_lifecycle.read_json_object(path)
+                        expected = (detached_runs.BUSY_WORKER_RESULT if transition == "at lock"
+                                    else detached_runs.WORKER_READINESS_PENDING)
+                        self.assertEqual(saved.get("delivery"), expected)
+                        self.assertNotIn("delivered_at", saved)
+                    location["agent_status"] = "idle"
+
+                with (patch.object(worker_panes, "worker_id_lock", new=start_at_lock),
+                      patch.object(turn_end, "run_finished", return_value=detached_runs.CompletionReplay.RETRY),
+                      patch.object(detached_runs, "write_text_atomic", new=start_at_checkpoint),
+                      patch.object(time, "sleep", side_effect=before_retry)):
+                    self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+                self.assertEqual(len(self.inputs), 1)
+                self.assertEqual(attempts, 2, "the first retry sent input to a busy pane")
+                self.assertIn(f"Detached run: {record['run_id']}", self.inputs[0][1])
+
+    def test_supervisor_retry_keeps_result_pending_when_a_pane_read_fails(self) -> None:
+        row = self.fixture.worker(family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        self.fixture.world.locations[pane]["agent_status"] = "working"
+        record = self.record(row)
+        path = Path(record["log"]).with_suffix(".json")
+        attempts = 0
+        read_readiness = self.fixture.world.readiness
+        read_pane_row = self.fixture.world.pane_row
+
+        def readiness(target: str) -> herdr.WorkerReadiness:
+            if attempts == 2:
+                raise OSError("fixture readiness is unavailable")
+            return read_readiness(target)
+
+        def pane_row(target: str) -> herdr.PaneIdentity | herdr.NoPane:
+            if attempts == 3:
+                raise OSError("fixture prompt target is unavailable")
+            return read_pane_row(target)
+
+        def before_retry(_seconds: float) -> None:
+            nonlocal attempts
+            attempts += 1
+            self.assertLessEqual(attempts, 4)
+            self.assertEqual(self.notices, [])
+            self.assertEqual(self.inputs, [])
+            saved = worker_lifecycle.read_json_object(path)
+            expected = detached_runs.BUSY_WORKER_RESULT if attempts == 1 else detached_runs.WORKER_READINESS_PENDING
+            self.assertEqual(saved.get("delivery"), expected)
+            self.assertIs(saved.get("completion_pending"), True)
+            self.assertNotIn("push_retries", saved)
+            self.assertNotIn("delivered_at", saved)
+            self.fixture.world.unreadable = attempts == 1
+            self.fixture.world.locations[pane]["agent_status"] = "idle"
+
+        with (patch.object(turn_end, "run_finished", return_value=detached_runs.CompletionReplay.RETRY),
+              patch.object(self.fixture.world, "readiness", new=readiness),
+              patch.object(self.fixture.world, "pane_row", new=pane_row),
+              patch.object(time, "sleep", side_effect=before_retry)):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+        self.assertEqual(self.notices, [])
+        self.assertEqual(attempts, 4)
+        self.assertEqual(len(self.inputs), 1)
+        self.assertIn(f"Detached run: {record['run_id']}", self.inputs[0][1])
+
+    def test_supervisor_retry_keeps_result_pending_when_a_transcript_read_fails(self) -> None:
+        row = self.fixture.worker(family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        self.fixture.world.locations[pane]["agent_status"] = "working"
+        record = self.record(row)
+        path = Path(record["log"]).with_suffix(".json")
+        attempts = 0
+        reads_failed: list[int] = []
+        read_transcript = worker_admission.transcript_records
+        boundaries = worker_admission.TranscriptRecordBoundary
+
+        def transcript_records(source: Path, *, offset: int = 0,
+                               boundary: worker_admission.TranscriptRecordBoundary = boundaries.ALL_RECORDS,
+                               ) -> Generator[dict[str, object] | worker_admission.TornTranscriptRecord]:
+            if attempts == 1 and boundary is boundaries.ALL_RECORDS:
+                reads_failed.append(attempts)
+                raise OSError("fixture receipt read failed")
+            if attempts == 2 and boundary is boundaries.COMPLETE_LINES_WITH_TAIL:
+                reads_failed.append(attempts)
+                raise subprocess.CalledProcessError(1, "fixture transcript decoder")
+            if attempts == 3 and boundary is boundaries.ALL_RECORDS:
+                reads_failed.append(attempts)
+                yield worker_admission.TornTranscriptRecord()
+                return
+            yield from read_transcript(source, offset=offset, boundary=boundary)
+
+        def before_retry(_seconds: float) -> None:
+            nonlocal attempts
+            attempts += 1
+            self.assertLessEqual(attempts, 4)
+            self.assertEqual(self.notices, [])
+            self.assertEqual(self.inputs, [])
+            saved = worker_lifecycle.read_json_object(path)
+            expected = detached_runs.BUSY_WORKER_RESULT if attempts == 1 else detached_runs.WORKER_READINESS_PENDING
+            self.assertEqual(saved.get("delivery"), expected)
+            self.assertIs(saved.get("completion_pending"), True)
+            self.assertNotIn("push_retries", saved)
+            self.assertNotIn("delivered_at", saved)
+            self.fixture.world.locations[pane]["agent_status"] = "idle"
+
+        with (patch.object(turn_end, "run_finished", return_value=detached_runs.CompletionReplay.RETRY),
+              patch.object(worker_admission, "transcript_records", new=transcript_records),
+              patch.object(time, "sleep", side_effect=before_retry)):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+        self.assertEqual(self.notices, [])
+        self.assertEqual(reads_failed, [1, 2, 3])
+        self.assertEqual(attempts, 4)
+        self.assertEqual(len(self.inputs), 1)
+        self.assertIn(f"Detached run: {record['run_id']}", self.inputs[0][1])
+
+    def test_supervisor_retries_after_a_pass_read_fails_during_completion(self) -> None:
+        row = self.fixture.worker(family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        dispatch, _ = self.begin_pane_pass(row)
+        stage = progress_history.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
+        test_worker.DispatchAgent(self.fixture).append(pane, "user", stage.line)
+        record = self.record(row)
+        record["pane_dispatch_id"] = dispatch
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        self.fixture.world.locations[pane]["agent_status"] = "working"
+        attempts = 0
+
+        def replay(_owner: staff.StaffId, _dispatch: str) -> detached_runs.CompletionReplay:
+            if attempts == 0:
+                self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], detached_runs.BUSY_WORKER_RESULT)
+                with patch.object(worker_panes, "worker_pass", side_effect=OSError("fixture pass read failed")):
+                    _ = detached_runs.deliver(record, detached_runs.CompletedCommand(0))
+                return detached_runs.CompletionReplay.RETRY
+            return detached_runs.CompletionReplay.HANDLED
+
+        def before_retry(_seconds: float) -> None:
+            nonlocal attempts
+            attempts += 1
+            self.assertEqual(attempts, 1)
+            self.assertNotIn("push_retries", worker_lifecycle.read_json_object(path))
+            self.fixture.world.locations[pane]["agent_status"] = "idle"
+
+        with (patch.object(turn_end, "run_finished", side_effect=replay),
+              patch.object(detached_runs, "_run", return_value=0),
+              patch.dict(os.environ, {"BUILDLOG_SCOPE": "0"}),
+              patch.object(time, "sleep", side_effect=before_retry)):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+        self.assertEqual(attempts, 1)
+        self.assertEqual(len(self.inputs), 1)
+        self.assertEqual(self.notices, [])
+
+    def test_worker_stop_waits_when_a_failed_submit_is_followed_by_a_busy_pane(self) -> None:
+        row = self.fixture.worker(family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        record = self.record(row)
+        record.update(status="finished", exit_code=0, completion_pending=True)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        server = self.fixture.world.run
+
+        def refuse_prompt(*arguments: str, deadline: float = math.inf) -> str:
+            if arguments[:3] == ("agent", "prompt", pane):
+                raise herdr.HerdrCommandNotStarted("fixture could not start the prompt")
+            return server(*arguments, deadline=deadline)
+
+        def wait_for_idle(target: str, _timeout_ms: int) -> herdr.ObservedAgentState:
+            self.assertEqual(target, pane)
+            with (worker_panes.worker_id_lock(row.id),
+                  path.with_name(f".{path.stem}.delivery.lock").open("a") as lock):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            saved = worker_lifecycle.read_json_object(path)
+            self.assertEqual(saved["delivery"], detached_runs.FAILED_WORKER_SUBMISSION + "fixture could not start the prompt")
+            self.assertNotIn("push_retries", saved)
+            self.fixture.world.locations[pane]["agent_status"] = "idle"
+            return herdr.ObservedAgentState(herdr.AgentStatus.IDLE)
+
+        with patch.object(self.fixture.world, "run", new=refuse_prompt):
+            _ = detached_runs.deliver(record, detached_runs.CompletedCommand(0))
+        self.assertEqual(self.inputs, [])
+        self.fixture.world.locations[pane]["agent_status"] = "working"
+        with patch.object(self.fixture.world, "wait_turn_end", side_effect=wait_for_idle) as wait:
+            self.assertIs(turn_end.handle(turn_end.WorkerEvent(str(row.current_session))), turn_end.TurnOutcome.SUBMITTED)
+        wait.assert_called_once()
+        self.assertEqual(len(self.inputs), 1)
+        self.assertEqual(self.notices, [])
+        self.assertEqual(worker_lifecycle.read_json_object(path)["push_retries"], 1)
+
+    def test_supervisor_delivers_once_after_read_failures_busy_checks_and_a_failed_submit(self) -> None:
+        _ = write_config_fixture(self.fixture.root / "conf/detached_runs.conf",
+                                 "result_push_retries=2\nresult_push_retry_seconds=5\n")
+        row = self.fixture.worker(family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        location = self.fixture.world.locations[pane]
+        location["agent_status"] = "working"
+        record = self.record(row)
+        path = Path(record["log"]).with_suffix(".json")
+        read_staff = staff.snapshot
+        read_transcript = worker_admission.transcript_source
+        read_record = worker_lifecycle.read_json_object
+        server = self.fixture.world.run
+        steps = ("run record read", "staff read", "pane read", "busy", "failed submit", "busy", "busy", "busy", "submit",
+                 "receipt read", "busy after submit", "empty receipt", "alert", "accept")
+        next_step = iter(steps)
+        step = ""
+        record_read_failed = False
+        prompts = 0
+
+        def read_run_record(target: Path) -> dict[str, object]:
+            nonlocal record_read_failed
+            if target == path and step == "run record read" and not record_read_failed:
+                record_read_failed = True
+                raise worker_lifecycle.WorkerStateUnreadable(target, "fixture run record read failed")
+            return read_record(target)
+
+        def read_membership() -> staff.StaffSnapshot:
+            if step == "staff read":
+                raise staff.StaffUnreadable("fixture staff read failed")
+            return read_staff()
+
+        def transcript_source(worker: staff.StaffRow, backend: staff.ClaudeBackend | staff.CodexBackend) -> Path:
+            if step == "receipt read":
+                raise OSError("fixture receipt read failed")
+            return read_transcript(worker, backend)
+
+        def submit(*arguments: str, deadline: float = math.inf) -> str:
+            nonlocal prompts
+            if arguments[:3] == ("agent", "prompt", pane):
+                prompts += 1
+                if step == "failed submit":
+                    raise herdr.HerdrCommandNotStarted("fixture could not start the prompt")
+            return server(*arguments, deadline=deadline)
+
+        def before_retry(_seconds: float) -> None:
+            nonlocal step
+            saved = worker_lifecycle.read_json_object(path)
+            self.assertIs(saved["completion_pending"], True)
+            if step in ("empty receipt", "alert"):
+                self.assertEqual(saved["push_retries"], 2)
+            elif step in ("submit", "receipt read", "busy after submit"):
+                self.assertEqual(saved["push_retries"], 1)
+            else:
+                self.assertNotIn("push_retries", saved)
+            self.assertNotIn("delivered_at", saved)
+            self.assertEqual(len(self.notices), int(step == "alert"))
+            self.assertEqual(len(self.inputs), int(prompts == 2))
+            step = next(next_step)
+            self.fixture.world.unreadable = step == "pane read"
+            location["agent_status"] = "working" if step in ("busy", "busy after submit") else "idle"
+            self.defer_transcript = step == "submit"
+            if step == "accept":
+                (source, receipt), = self.pending_transcripts
+                write_text_atomic(source, source.read_text() + receipt)
+                self.pending_transcripts.clear()
+
+        with (patch.object(turn_end, "run_finished", return_value=detached_runs.CompletionReplay.RETRY),
+              patch.object(detached_runs, "_run", return_value=0),
+              patch.dict(os.environ, {"BUILDLOG_SCOPE": "0"}),
+              patch.object(staff, "snapshot", new=read_membership),
+              patch.object(worker_lifecycle, "read_json_object", new=read_run_record),
+              patch.object(worker_admission, "transcript_source", new=transcript_source),
+              patch.object(self.fixture.world, "run", new=submit),
+              patch.object(time, "sleep", side_effect=before_retry)):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+        self.assertEqual(step, "accept")
+        self.assertTrue(record_read_failed)
+        self.assertEqual(prompts, 2)
+        self.assertEqual(len(self.inputs), 1)
+        (recipient, alert), = self.notices
+        self.assertEqual(recipient, self.fixture.parent.id)
+        self.assertIn("Result delivery is unconfirmed.", alert)
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertEqual(saved["delivery"], f"already delivered: {record['run_id']}")
+        self.assertEqual(saved["push_retries"], 2)
+
+    def test_supervisor_retries_a_failed_parked_worker_restore(self) -> None:
+        row = self.fixture.worker(family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        dispatch, _ = self.begin_pane_pass(row)
+        stage = progress_history.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
+        test_worker.DispatchAgent(self.fixture).append(pane, "user", stage.line)
+        launch = progress_history.ParkedWorkerLaunch(row.current_session, "codex", "fixture-model", "", "", "", "")
+        self.assertTrue(progress_history.record_worker_park(self.run_dir, row.id, dispatch, stage.completion_id,
+                                                            launch=launch))
+        self.fixture.world.remove_pane(pane)
+        record = self.record(row)
+        record["pane_dispatch_id"] = dispatch
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        attempts = 0
+        prompts = 0
+        server = self.fixture.world.run
+
+        def restore(member: staff.StaffRow, parent: staff.StaffId, hold: worker_panes.WorkerLockHold) -> bool:
+            nonlocal attempts
+            self.assertEqual(member.id, row.id)
+            self.assertEqual(parent, self.fixture.parent.id)
+            self.assertTrue(hold.owns(member))
+            with path.with_name(f".{path.stem}.delivery.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            attempts += 1
+            if attempts == 1:
+                return False
+            if attempts == 2:
+                self.fixture.world.add(row, pane, family="codex")
+            self.assertLessEqual(attempts, 3)
+            return True
+
+        def before_retry(_seconds: float) -> None:
+            self.assertLessEqual(attempts, 2)
+            saved = worker_lifecycle.read_json_object(path)
+            self.assertIs(saved.get("completion_pending"), True)
+            self.assertNotIn("push_retries", saved)
+            self.assertEqual(self.inputs, [])
+
+        def submit(*arguments: str, deadline: float = math.inf) -> str:
+            nonlocal prompts
+            if arguments[:3] == ("agent", "prompt", pane):
+                prompts += 1
+                if prompts == 1:
+                    raise herdr.HerdrCommandNotStarted("fixture could not start the prompt")
+            return server(*arguments, deadline=deadline)
+
+        with (patch.object(worker, "restore_parked_worker", new=restore),
+              patch.object(detached_runs, "_run", return_value=0),
+              patch.dict(os.environ, {"BUILDLOG_SCOPE": "0"}),
+              patch.object(self.fixture.world, "run", new=submit),
+              patch.object(time, "sleep", side_effect=before_retry) as delay):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+        self.assertEqual(attempts, 3)
+        self.assertEqual(prompts, 2)
+        self.assertEqual(delay.call_count, 2)
+        self.assertEqual(len(self.inputs), 1)
+        self.assertIn(f"Detached run: {record['run_id']}", self.inputs[0][1])
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertEqual(saved["delivery"], f"sent: worker {row.name} at {pane}")
+        self.assertEqual(saved["push_retries"], 1)
+        self.assertNotIn("push_alert_attempted", saved)
+        self.assertFalse(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
+
+    def test_supervisor_counts_a_stalled_prompt_with_no_receipt(self) -> None:
+        self.check_prompt_without_receipt(herdr_types.HerdrFailure(
+            "agent_prompt_stalled: no working or blocked state", code="agent_prompt_stalled"))
+
+    def test_unreadable_worker_without_launch_record_keeps_the_receipt_pending(self) -> None:
+        row = self.fixture.worker(family="codex")
+        pane = "w1:p2"
+        self.fixture.world.add(self.fixture.parent, "w1:p1")
+        self.fixture.world.add(row, pane, family="codex")
+        record = self.record(row)
+        record["pane_dispatch_id"] = ""
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        self.defer_transcript = True
+        checks = 0
+
+        def before_retry(_seconds: float) -> None:
+            nonlocal checks
+            checks += 1
+            saved = worker_lifecycle.read_json_object(path)
+            self.assertIs(saved["completion_pending"], True)
+            self.assertNotIn("push_retries", saved)
+            self.assertEqual(self.notices, [])
+            if checks == 1:
+                self.fixture.world.unknown[pane] = "fixture process read failed"
+                (pane_launch.record_directory() / f"{self.fixture.world.session}.json").unlink()
+                member = next(state for state in worker_panes.observe(self.fixture.parent.id, staff.snapshot())
+                              if state.row.id == row.id)
+                self.assertIsInstance(member, worker_panes.UncertainWorker)
+            else:
+                self.assertEqual(checks, 2)
+                (source, receipt), = self.pending_transcripts
+                write_text_atomic(source, source.read_text() + receipt)
+
+        with (patch.object(detached_runs, "_run", return_value=0),
+              patch.dict(os.environ, {"BUILDLOG_SCOPE": "0"}),
+              patch.object(time, "sleep", new=before_retry)):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+        self.assertEqual(checks, 2)
+        self.assertEqual(len(self.inputs), 1)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], f"already delivered: {record['run_id']}")
+
+    def test_stop_hook_delivery_cancels_the_alert_at_exhausted_budget(self) -> None:
+        row = self.fixture.worker(family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        dispatch, _ = self.begin_pane_pass(row)
+        stage = pass_recorder.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
+        test_worker.DispatchAgent(self.fixture).append(pane, "user", stage.line)
+        record = self.record(row)
+        record.update(status="finished", exit_code=0, pane_dispatch_id=dispatch, completion_pending=True,
+                      delivery=detached_runs.FAILED_WORKER_SUBMISSION + "fixture refusal", push_retries=3)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        server = self.fixture.world.run
+
+        def check_staged_alert(*arguments: str, deadline: float = math.inf) -> str:
+            if arguments[:3] == ("agent", "prompt", pane):
+                self.assertIn("fixture refusal", str(worker_lifecycle.read_json_object(path).get("push_alert_delivery")))
+            return server(*arguments, deadline=deadline)
+
+        with (patch.object(self.fixture.world, "run", new=check_staged_alert),
+              patch.object(send, "send", return_value=send.Result("sent", "director received the alert")) as alert,
+              patch.object(subprocess, "Popen") as spawn):
+            self.assertIs(turn_end.handle(turn_end.WorkerEvent(str(row.current_session))), turn_end.TurnOutcome.SUBMITTED)
+        alert.assert_not_called()
+        spawn.assert_not_called()
+        self.assertEqual(len(self.inputs), 1)
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertNotIn("push_alert_delivery", saved)
+        self.assertNotIn("push_alert_attempted", saved)
+
+    def test_stop_hook_leaves_an_unsent_alert_for_a_detached_process(self) -> None:
+        row = self.fixture.worker(family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        dispatch, _ = self.begin_pane_pass(row)
+        stage = pass_recorder.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
+        test_worker.DispatchAgent(self.fixture).append(pane, "user", stage.line)
+        record = self.record(row)
+        record.update(status="finished", exit_code=0, pane_dispatch_id=dispatch, completion_pending=True,
+                      delivery=detached_runs.FAILED_WORKER_SUBMISSION + "fixture refusal", push_retries=3, pid=DEAD_PID)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+
+        def alert_after_unlock(options: send.Options) -> send.Result:
+            self.assertIn("Result delivery failed.", options.text or "")
+            with (worker_panes.worker_id_lock(row.id),
+                  path.with_name(f".{path.stem}.delivery.lock").open("a") as delivery_lock):
+                fcntl.flock(delivery_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return send.Result("sent", "director received the alert")
+
+        refused = send.WorkerResultNotSubmitted("retry", "fixture refused the next prompt")
+        with (patch.object(send, "deliver_worker_text", return_value=refused),
+              patch.object(send, "send", side_effect=alert_after_unlock) as alert,
+              patch.object(subprocess, "Popen") as spawn):
+            _ = turn_end.handle(turn_end.WorkerEvent(str(row.current_session)))
+            alert.assert_not_called()
+            self.assertFalse(worker_lifecycle.read_json_object(path).get("push_alert_attempted"))
+            self.assertIn("fixture refusal", str(worker_lifecycle.read_json_object(path).get("push_alert_delivery")))
+            spawn.assert_called_once()
+            argv = cast(list[str], spawn.call_args.args[0])
+            self.assertTrue(spawn.call_args.kwargs["start_new_session"])
+            self.assertEqual(detached_runs.main(argv[2:]), 0)
+            self.assertIs(worker_lifecycle.read_json_object(path).get("push_alert_attempted"), True)
+        alert.assert_called_once()
+
+    def test_stop_hook_leaves_the_holder_relay_for_a_detached_process(self) -> None:
+        row, stage, record, path = self.prepare_holder_pass("closed")
+        record.update(pid=DEAD_PID, completion_pending=True, delivery=detached_runs.WORKER_READINESS_PENDING)
+        write_text_atomic(path, json.dumps(record))
+
+        with patch.object(subprocess, "Popen") as spawn:
+            _ = turn_end.run_finished(row.id, stage.completion_id)
+        self.assertEqual(self.notices, [])
+        self.assertEqual(worker_lifecycle.read_json_object(path).get("delivery"), detached_runs.RESULT_RELAY_PENDING)
+        spawn.assert_called_once()
+        argv = cast(list[str], spawn.call_args.args[0])
+        with contextlib.ExitStack() as worker_lock:
+            _ = worker_lock.enter_context(worker_panes.worker_id_lock(row.id))
+
+            def release_worker_lock(_seconds: float) -> None:
+                self.assertEqual(self.notices, [])
+                worker_lock.close()
+
+            with patch.object(time, "sleep", side_effect=release_worker_lock) as delay:
+                self.assertEqual(detached_runs.main(argv[2:]), 0)
+            delay.assert_called_once_with(5)
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("worker pane is closed", self.notices[0][1])
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], "sent: holder received the result")
+
+    def test_deferred_delivery_retries_when_the_reopened_pane_is_not_ready(self) -> None:
+        row, stage, record, path = self.prepare_holder_pass("closed")
+        record.update(pid=DEAD_PID, completion_pending=True, delivery=detached_runs.WORKER_READINESS_PENDING)
+        write_text_atomic(path, json.dumps(record))
+        with patch.object(subprocess, "Popen") as spawn:
+            _ = turn_end.run_finished(row.id, stage.completion_id)
+        spawn.assert_called_once()
+        argv = cast(list[str], spawn.call_args.args[0])
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], detached_runs.RESULT_RELAY_PENDING)
+
+        pane = "w1:p2"
+        self.fixture.world.add(row, pane, family="codex")
+        read_readiness = self.fixture.world.readiness
+        ready = False
+
+        def readiness(target: str) -> herdr.WorkerReadiness:
+            if target == pane and not ready:
+                return {"agent_status": herdr.AgentStatus.DONE, "interactive_ready": False}
+            return read_readiness(target)
+
+        def make_ready(_seconds: float) -> None:
+            nonlocal ready
+            self.assertFalse(ready)
+            self.assertEqual(self.inputs, [])
+            self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], detached_runs.WORKER_READINESS_PENDING)
+            ready = True
+
+        with (patch.object(self.fixture.world, "readiness", new=readiness),
+              patch.object(time, "sleep", side_effect=make_ready) as delay):
+            self.assertEqual(detached_runs.main(argv[2:]), 0)
+        delay.assert_called_once_with(5)
+        self.assertEqual(len(self.inputs), 1)
+        self.assertEqual(self.notices, [])
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], f"sent: worker {row.name} at {pane}")
+
+    def test_orphaned_pane_result_gets_a_retry_after_timeout_or_retirement(self) -> None:
+        _ = write_config_fixture(self.fixture.root / "conf/send.conf", "delivery_timeout=40\n")
+        for retired in (False, True):
+            with self.subTest(retired=retired):
+                row = self.fixture.worker(f"unowned-result-{retired}", family="codex")
+                pane = "w1:p1"
+                self.fixture.world.add(row, pane, family="codex")
+                self.fixture.world.locations[pane]["agent_status"] = "done"
+                record = self.record(row, row.name)
+                record.update(status="finished", exit_code=7, pane_dispatch_id="", pid=DEAD_PID,
+                              delivery=(detached_runs.WORKER_CLOSED_RESULT if retired
+                                        else detached_runs.WORKER_READINESS_PENDING),
+                              completion_pending=not retired)
+                path = Path(record["log"]).with_suffix(".json")
+                write_text_atomic(path, json.dumps(record))
+
+                with patch.object(subprocess, "Popen") as spawn:
+                    if retired:
+                        self.fixture.world.remove_pane(pane)
+                        self.assertIsNotNone(staff.retire(row.id))
+                        self.assertEqual(detached_runs.reap_orphans(str(self.run_dir), row.name), [])
+                    else:
+                        with (patch.object(self.fixture.world, "readiness", return_value={
+                                  "agent_status": herdr.AgentStatus.DONE, "interactive_ready": False}),
+                              patch.object(self.fixture.world, "wait_for_prompt_input",
+                                           return_value=herdr.PromptInputTimedOut()) as wait):
+                            self.assertIs(turn_end.handle(turn_end.WorkerEvent(str(row.current_session))),
+                                          turn_end.TurnOutcome.RETRY_EVIDENCE)
+                        wait.assert_called_once()
+                spawn.assert_called_once()
+                argv = cast(list[str], spawn.call_args.args[0])
+                self.assertEqual(argv[2:4], ["deliver-deferred", str(path)])
+                with (patch.object(time, "sleep") as delay,
+                      patch.object(send, "send", return_value=send.Result("sent", "director received the alert")) as alert):
+                    self.assertEqual(detached_runs.main(argv[2:]), 0)
+                delay.assert_called_once_with(5)
+                saved = worker_lifecycle.read_json_object(path)
+                if retired:
+                    alert.assert_called_once()
+                    self.assertIs(saved["push_alert_attempted"], True)
+                else:
+                    alert.assert_not_called()
+                    self.assertEqual(saved["delivery"], f"sent: worker {row.name} at {pane}")
+
+    def test_supervisor_counts_a_herdr_timeout_with_no_receipt(self) -> None:
+        self.check_prompt_without_receipt(subprocess.TimeoutExpired("herdr agent prompt", 10), through_herdr=True)
+
+    def test_supervisor_counts_transport_errors_with_no_receipt(self) -> None:
+        for error in (herdr_types.HerdrFailure("fixture transport failure"), OSError("fixture I/O failure"),
+                      ValueError("fixture invalid transport response"), subprocess.SubprocessError("fixture process failure"),
+                      SystemExit("fixture interrupted delivery after the input checkpoint")):
+            with self.subTest(error=type(error).__name__):
+                case = PaneRunDeliveryTests("runTest")
+                case.setUp()
+                try:
+                    case.check_prompt_without_receipt(error)
+                finally:
+                    _ = case.doCleanups()
+
+    def check_prompt_without_receipt(self, error: BaseException, *, through_herdr: bool = False) -> None:
+        _ = write_config_fixture(self.fixture.root / "conf/detached_runs.conf",
+                                 "result_push_retries=1\nresult_push_retry_seconds=5\n")
+        row = self.fixture.worker(family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        record = self.record(row)
+        record["pane_dispatch_id"] = ""
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        self.defer_transcript = True
+        server = self.fixture.world.run
+        herdr_run = super(pane_support.PaneWorld, self.fixture.world).run
+        checks = 0
+
+        def fail_after_input(*arguments: str, deadline: float = math.inf) -> str:
+            result = server(*arguments, deadline=deadline)
+            if arguments[:3] == ("agent", "prompt", pane):
+                if through_herdr:
+                    with patch.object(herdr, "run_program", side_effect=error):
+                        return herdr_run(*arguments, deadline=deadline)
+                raise error
+            return result
+
+        def finish_delivery_process(record_path: Path) -> int:
+            try:
+                return deliver_in_fixture(record_path)
+            except SystemExit as interrupted:
+                self.assertIs(interrupted, error)
+                return 1
+
+        def before_retry(_seconds: float) -> None:
+            nonlocal checks
+            checks += 1
+            self.assertLessEqual(checks, 3)
+            self.assertEqual(len(self.inputs), 1)
+            saved = worker_lifecycle.read_json_object(path)
+            self.assertIs(saved.get("completion_pending"), True)
+            self.assertEqual(saved.get("push_retries", 0), int(checks > 1))
+            self.assertEqual(len(self.notices), int(checks == 3))
+            if checks == 3:
+                (source, receipt), = self.pending_transcripts
+                write_text_atomic(source, source.read_text() + receipt)
+
+        with (patch.object(detached_runs, "_run", return_value=0),
+              patch.object(detached_runs, "deliver_in_fresh_process", new=finish_delivery_process),
+              patch.dict(os.environ, {"BUILDLOG_SCOPE": "0"}),
+              patch.object(self.fixture.world, "run", new=fail_after_input),
+              patch.object(time, "sleep", side_effect=before_retry)):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+        self.assertEqual(checks, 3)
+        self.assertEqual(len(self.inputs), 1)
+        (recipient, alert), = self.notices
+        self.assertEqual(recipient, self.fixture.parent.id)
+        self.assertIn("Result delivery is unconfirmed.", alert)
+        self.assertIn("no answer after 10 s" if through_herdr else str(error), alert)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], f"already delivered: {record['run_id']}")
+
+    def test_supervisor_counts_definite_submit_failures(self) -> None:
+        for failure in (herdr.HerdrCommandNotStarted, herdr.HerdrLaunchRefused, herdr.AgentBlocked):
+            with self.subTest(failure=failure.__name__):
+                case = PaneRunDeliveryTests("runTest")
+                case.setUp()
+                try:
+                    case.check_definite_submit_failure(failure)
+                finally:
+                    _ = case.doCleanups()
+
+    def test_any_outcome_after_the_input_checkpoint_without_a_receipt_is_unconfirmed(self) -> None:
+        row = self.fixture.worker(family="codex")
+        self.fixture.world.add(row, "w1:p1", family="codex")
+        record = self.record(row)
+        record["pane_dispatch_id"] = ""
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+
+        def unexpected_outcome(*_args: object, receipt: send.WorkerResultSubmission, **_options: object) -> send.Result:
+            _ = receipt.before_input()
+            return send.Result("retry", "fixture unexpected submit outcome")
+
+        with patch.object(send, "deliver_worker_text", new=unexpected_outcome):
+            self.assertEqual(detached_runs.deliver(record, detached_runs.CompletedCommand(0)),
+                             detached_runs.UNCONFIRMED_WORKER_RESULT + "fixture unexpected submit outcome")
+
+    def check_definite_submit_failure(self, failure: type[herdr_types.HerdrFailure]) -> None:
+        _ = write_config_fixture(self.fixture.root / "conf/detached_runs.conf",
+                                 "result_push_retries=1\nresult_push_retry_seconds=5\n")
+        row = self.fixture.worker(family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        record = self.record(row)
+        record["pane_dispatch_id"] = ""
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        server = self.fixture.world.run
+        prompts = 0
+
+        def refuse_input(*arguments: str, deadline: float = math.inf) -> str:
+            nonlocal prompts
+            if arguments[:3] == ("agent", "prompt", pane):
+                prompts += 1
+                if prompts <= 2:
+                    raise failure("fixture prompt did not send input")
+                self.assertEqual(self.notices, [])
+            return server(*arguments, deadline=deadline)
+
+        def before_retry(_seconds: float) -> None:
+            self.assertLessEqual(prompts, 2)
+            self.assertEqual(self.inputs, [])
+            saved = worker_lifecycle.read_json_object(path)
+            self.assertEqual(saved.get("push_retries", 0), prompts - 1)
+
+        with (patch.object(detached_runs, "_run", return_value=0),
+              patch.dict(os.environ, {"BUILDLOG_SCOPE": "0"}),
+              patch.object(self.fixture.world, "run", new=refuse_input),
+              patch.object(time, "sleep", side_effect=before_retry)):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+        self.assertEqual(prompts, 3)
+        self.assertEqual(len(self.inputs), 1)
+        self.assertEqual(self.notices, [])
+        self.assertNotIn("push_alert_delivery", worker_lifecycle.read_json_object(path))
+
+    def test_start_leaves_an_older_result_pending_when_the_pane_is_not_ready(self) -> None:
+        _ = write_config_fixture(self.fixture.root / "conf/send.conf", "delivery_timeout=40\n")
+        row = self.fixture.worker(family="codex")
+        pane = "w1:p1"
+        self.fixture.world.add(row, pane, family="codex")
+        self.fixture.world.locations[pane]["agent_status"] = "done"
+        older = self.record(row, "old-result")
+        older.update(pid=DEAD_PID, status="finished", exit_code=0, completion_pending=True,
+                     delivery="deferred: worker is not ready for input")
+        path = Path(older["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(older))
+
+        output = io.StringIO()
+        published: list[bool] = []
+
+        def readiness(target: str) -> herdr.WorkerReadiness:
+            self.assertEqual(target, pane)
+            published.append("started detached" in output.getvalue())
+            return {"agent_status": herdr.AgentStatus.DONE, "interactive_ready": False}
+
+        with (patch.dict(os.environ, {"CODEX_THREAD_ID": row.current_session}),
+              patch.object(treekey, "tree_key", return_value="private-tree"),
+              patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0, wait=lambda: 0)),
+              patch.object(self.fixture.world, "readiness", side_effect=readiness),
+              patch.object(self.fixture.world, "wait_for_prompt_input", return_value=herdr.PromptInputTimedOut()) as wait,
+              contextlib.redirect_stdout(output)):
+            self.assertEqual(detached_runs.main(["start", "--", "new-check"]), 0)
+        wait.assert_not_called()
+        self.assertEqual(published, [True])
+        self.assertEqual(self.inputs, [])
+        self.assertIs(worker_lifecycle.read_json_object(path).get("completion_pending"), True)
 
     def test_interrupted_result_record_waits_for_a_receipt_without_retyping(self) -> None:
         row = self.fixture.worker(family="claude")
@@ -7528,13 +9890,13 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         def interrupt_finish(target: Path, text: str) -> None:
             if target == path:
-                saved = cast(detached_run_record.RunRecord, json.loads(text))
+                saved = cast(detached_runs.RunRecord, json.loads(text))
                 if saved["status"] == "finished":
-                    raise SystemExit("interrupted before the finished record")
+                    raise KeyboardInterrupt("interrupted before the finished record")
             write_text_atomic(target, text)
 
         with patch("scripts.agents.detached_runs.write_text_atomic", interrupt_finish):
-            with self.assertRaisesRegex(SystemExit, "interrupted before the finished record"):
+            with self.assertRaisesRegex(KeyboardInterrupt, "interrupted before the finished record"):
                 _ = detached_runs.main(["supervise", str(path)])
 
         self.assertEqual(len(self.inputs), 1)
@@ -7573,7 +9935,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                                              sys.executable, "-c", "print('result after launcher exit')"]), 0)
         paths = list((self.run_dir / detached_runs.DETACHED_RUNS_DIR).glob("*.json"))
         self.assertEqual(len(paths), 1)
-        record = cast(detached_run_record.RunRecord, json.loads(paths[0].read_text()))
+        record = cast(detached_runs.RunRecord, json.loads(paths[0].read_text()))
         self.assertEqual(record["staff_id"], row.id)
         self.assertEqual(record["session_dir"], str(self.run_dir))
         self.assertIn("supervise", str(supervisors))
@@ -7694,7 +10056,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
             futures = [pool.submit(detached_runs.deliver, record, detached_runs.CompletedCommand(code)) for code in (0, 0)]
             results = [future.result() for future in futures]
         self.assertEqual(len(self.inputs), 1)
-        self.assertEqual(sum("already delivered" in result for result in results), 1)
+        self.assertTrue(any(result.startswith("sent: worker ") for result in results))
+        self.assertIn("already delivered", detached_runs.deliver(record, detached_runs.CompletedCommand(0)))
         self.assertEqual(self.notices, [])
 
     def test_distinct_run_ids_deliver_the_same_done_message_separately(self) -> None:
@@ -7721,19 +10084,25 @@ class PaneRunDeliveryTests(unittest.TestCase):
         row = self.fixture.worker()
         self.assert_holder_result(self.record(row), "worker pane is closed")
 
-    def test_unknown_process_result_reaches_its_holder_with_one_anomaly(self) -> None:
+    def test_unknown_process_keeps_the_result_pending_with_one_anomaly(self) -> None:
         row = self.fixture.worker()
         self.fixture.world.add(row, "w1:p1")
         self.fixture.world.unknown["w1:p1"] = "private process read failed"
         with contextlib.redirect_stderr(io.StringIO()) as errors:
-            self.assert_holder_result(self.record(row), "private process read failed")
+            self.assertEqual(detached_runs.deliver(self.record(row), detached_runs.CompletedCommand(1)),
+                             detached_runs.WORKER_READINESS_PENDING)
+        self.assertEqual(self.inputs, [])
+        self.assertEqual(self.notices, [])
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
 
-    def test_duplicate_native_identity_result_reaches_its_holder(self) -> None:
+    def test_duplicate_native_identity_keeps_the_result_pending(self) -> None:
         row = self.fixture.worker()
         self.fixture.world.add(row, "w1:p1")
         self.fixture.world.add(row, "w2:p2", tab="w2:t2", workspace="w2")
-        self.assert_holder_result(self.record(row), "duplicate native identities")
+        self.assertEqual(detached_runs.deliver(self.record(row), detached_runs.CompletedCommand(1)),
+                         detached_runs.WORKER_READINESS_PENDING)
+        self.assertEqual(self.inputs, [])
+        self.assertEqual(self.notices, [])
 
     def test_blocked_worker_result_reaches_its_holder(self) -> None:
         row = self.fixture.worker()
@@ -7743,7 +10112,16 @@ class PaneRunDeliveryTests(unittest.TestCase):
         record = self.record(row)
         path = Path(record["log"]).with_suffix(".json")
 
-        self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+        def notify(options: send.Options, *, membership: staff.StaffSnapshot) -> send.Result:
+            with (worker_panes.worker_id_lock(row.id),
+                  path.with_name(f".{path.stem}.delivery.lock").open("a") as lock):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return self.holder_notice(options, membership=membership)
+
+        with (patch.object(send, "_send", new=notify),
+              patch.object(detached_runs, "_run", return_value=0),
+              patch.object(time, "sleep", side_effect=SystemExit("fixture stopped the supervisor"))):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
         saved = worker_lifecycle.read_json_object(path)
         self.assertEqual(saved.get("status"), "finished")
         self.assertEqual(saved.get("delivery"), "deferred: worker is blocked")
@@ -7808,10 +10186,10 @@ class PaneRunDeliveryTests(unittest.TestCase):
         notice = send.Result("sent", "notice accepted") if accepted else send.Result("failed", "notice failed")
         inputs = list(self.inputs)
         with patch.object(send, "_send", return_value=notice) as notify:
-            self.assertEqual(detached_runs.main(["deliver", str(path)]), 1)
+            self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
         notify.assert_called_once()
         saved = worker_lifecycle.read_json_object(path)
-        self.assertEqual(saved["delivery"], failure)
+        self.assertEqual(saved["delivery"], "deferred: worker is blocked")
         self.assertIs(saved["completion_pending"], True)
         self.assertEqual(saved.get("blocked_notice_accepted", False), accepted)
         self.assertNotIn("delivered_at", saved)
@@ -7820,12 +10198,10 @@ class PaneRunDeliveryTests(unittest.TestCase):
         with patch.object(send, "send", return_value=send.Result("sent", "alert accepted")) as alert:
             self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
             self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
-        alert.assert_called_once()
-        options = cast(send.Options, alert.call_args.args[0])
-        self.assertIn(f"Delivery: {failure}", options.text or "")
+        alert.assert_not_called()
         saved = worker_lifecycle.read_json_object(path)
-        self.assertEqual(saved["delivery"], failure)
-        self.assertIs(saved["push_alert_attempted"], True)
+        self.assertEqual(saved["delivery"], "deferred: worker is blocked")
+        self.assertNotIn("push_alert_attempted", saved)
         self.assertNotIn("delivered_at", saved)
 
         self.fixture.world.locations[pane]["agent_status"] = "idle"
@@ -7839,12 +10215,21 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(saved["delivery"], f"sent: worker {row.name} at {pane}")
         self.assertIs(saved["completion_pending"], False)
 
-    def test_unreadable_transcript_result_reaches_its_holder_without_input(self) -> None:
+    def test_unreadable_transcript_keeps_the_result_pending_without_input(self) -> None:
         row = self.fixture.worker(family="codex")
         self.fixture.world.add(row, "w1:p1", family="codex")
         source = worker_admission.transcript_source(row, staff.CodexBackend(self.fixture.root / "codex"))
+        transcript = source.read_text()
         source.unlink()
-        self.assert_holder_result(self.record(row), "worker transcript is unavailable")
+        record = self.record(row)
+        self.assertEqual(detached_runs.deliver(record, detached_runs.CompletedCommand(1)),
+                         detached_runs.WORKER_READINESS_PENDING)
+        self.assertEqual(self.inputs, [])
+        self.assertEqual(self.notices, [])
+
+        write_text_atomic(source, transcript)
+        self.fixture.world.remove_pane("w1:p1")
+        self.assert_holder_result(record, "worker pane is closed")
 
     def test_self_stop_result_waits_for_the_worker_transcript(self) -> None:
         row = self.fixture.worker(family="codex")
@@ -7943,9 +10328,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 write_text_atomic(path, json.dumps(record))
                 result = detached_runs.CompletedCommand(143)
                 pending = detached_runs.deliver(record, result)
-                prefix = (detached_runs.UNCONFIRMED_RESULT_PUSH if earlier_refusal
-                          else detached_runs.UNCONFIRMED_WORKER_RESULT)
-                self.assertEqual(pending, prefix + "the worker transcript has no result receipt")
+                self.assertEqual(pending, detached_runs.UNCONFIRMED_WORKER_RESULT
+                                 + "the worker transcript has no result receipt")
                 self.fixture.world.remove_pane(pane)
                 self.assertIsNotNone(staff.retire(row.id))
 
@@ -7962,7 +10346,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(len(self.inputs), 2)
         self.assertEqual(self.notices, [])
 
-    def assert_offline_director_result(self, record: detached_run_record.RunRecord, path: Path) -> None:
+    def assert_offline_director_result(self, record: detached_runs.RunRecord, path: Path) -> None:
         self.holder_sender.close()
         self.fixture.world.remove_pane("w1:p0")
         tree_key = "private-tree"

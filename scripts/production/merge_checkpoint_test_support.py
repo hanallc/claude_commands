@@ -82,7 +82,7 @@ def invoke_checkpoint(arguments: list[str], environment: dict[str, str], cwd: Pa
         if isinstance(request.promotion, production_doc.PromoteTo):
             production = request.production
             policy = ("cargo-liner" if production.name == CARGO_LINER_PRODUCTION
-                      and isinstance(production.merge_checkout, Path) else "standard")
+                      and isinstance(production.enrolled_main, Path) else "standard")
             _ = save_promotion_verdict(Path(environment["SHOWRUNNER_STATE_DIR"]), production.doc, tip, policy)
         return promote_request(request, tip, local_only=local_only)
 
@@ -361,13 +361,12 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.unit = self.root / "alpha"
         self.other = self.root / "beta"
         self.promote = self.root / "installed"
-        self.doc = self.root / "tool-based-ui-production.md"
+        self.doc = self.checkout / "tool-based-ui-production.md"
         self.log = self.checkout / "production.log"
         self.bin = self.root / "bin"
         self.state = self.root / "stub-state"
         home = self.root / "home"
-        private = copies_environment(root, repository="origin")
-        _ = shutil.copyfile(Path(private["CONF_DIR"]) / "build_folders.conf", root / "build_folders.conf")
+        private = copies_environment(root, repository="origin", configuration=self.root)
         self.env = {**fixture_git_environment(root.parent), **private, **interpreter_cache_environment(root.parent / "interpreter-cache"), "CONF_DIR": str(self.root), "REVIEW_LINKS_ROOT": str(self.root / "links"), "HOME": str(home), "STAFF_FILE": str(home / ".local/state/staff/staff.json"),
                     "GIT_CONFIG_SYSTEM": os.devnull,
                     "MERGE_CHECKPOINT_STYLE_SYNC": str(self.bin / "style_sync.py"),
@@ -391,6 +390,8 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.checkout.mkdir()
         _ = self.git("init", "--bare", str(self.origin), cwd=self.root)
         _ = self.git("init", "-b", "main", cwd=self.checkout)
+        with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+            _ = stream.write(f"\n/{self.doc.name}\n/example-style-production.md\n")
         _ = self.git("config", "user.name", "Checkpoint Test", cwd=self.checkout)
         _ = self.git("config", "user.email", "checkpoint@example.invalid", cwd=self.checkout)
         _ = self.git("remote", "add", "origin", str(self.origin), cwd=self.checkout)
@@ -466,7 +467,6 @@ class MergeCheckpointFixture(unittest.TestCase):
             f"- **Repository:** `{self.checkout}`",
             "- **Merge branch:** `production`",
             *([f"- **Change review:** `{change_review}`"] if change_review else []),
-            f"- **Showrunner checkout:** `{self.checkout}`",
             "- **Showrunner session:** test-showrunner",
             "- **Log:** `production.log`",
             "- **User zone:** America/Los_Angeles",
@@ -811,10 +811,10 @@ class MergeCheckpointFixture(unittest.TestCase):
         return self.git("rev-parse", "HEAD", cwd=self.unit)
 
     def child_production(self, *, parent: str = "example") -> Path:
-        doc = self.root / "example-style-production.md"
+        doc = self.unit / "example-style-production.md"
         _ = doc.write_text("\n".join([
             "# Style production", "- **Kind:** style", "- **Branch point:** production",
-            "- **Merge branch:** alpha-branch", f"- **Showrunner checkout:** {self.unit}",
+            "- **Merge branch:** alpha-branch",
             "- **Log:** style.log", "",
         ]))
         _ = (self.state / "child-parent").write_text(parent)
