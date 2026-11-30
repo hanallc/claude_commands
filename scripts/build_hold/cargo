@@ -92,6 +92,51 @@ if [[ -r "$cgroup_file" ]]; then
 fi
 (( in_build_scope )) && exec "$real_cargo" "$@"
 
+# An agent runs its build commands through verify.sh, which places each step on an eligible target.
+# A direct call would become a queue job that only this host can take. An agent is a caller with a
+# Claude or Codex session. A script that must run cargo where it starts names its reason in
+# BUILD_QUEUE_LOCAL_REASON. run, bench, miri, install and mend have no verify step and keep the queue route.
+verify_command() {
+    local verb=$1 package= filter= skip=0 seen_run=0 arg previous=
+    shift
+    for arg in "${@:subcommand_index+1}"; do
+        if (( skip )); then
+            skip=0
+            [[ -z "$package" && "$previous" =~ ^(-p|--package)$ ]] && package=$arg
+            continue
+        fi
+        previous=$arg
+        case "$arg" in
+            --) break ;;
+            --package=*) [[ -n "$package" ]] || package=${arg#--package=} ;;
+            -p?*) [[ -n "$package" ]] || package=${arg#-p} ;;
+            -*) if cargo_word_in "$arg" "${value_options[@]}" --test --bench --example --bin -E --filterset; then skip=1; fi ;;
+            run) if [[ "$subcommand" == nextest ]] && (( ! seen_run )); then seen_run=1; else [[ -n "$filter" ]] || filter=$arg; fi ;;
+            *) [[ -n "$filter" ]] || filter=$arg ;;
+        esac
+    done
+    local command="~/.claude/scripts/direct/verify.sh $verb"
+    [[ -z "$package" ]] || command+=" $package"
+    [[ "$verb" != test || -z "$filter" ]] || command+=" --filter $filter"
+    printf '%s' "$command"
+}
+if [[ "$OSTYPE" == linux* && -n "${CLAUDE_CODE_SESSION_ID:-}${CODEX_THREAD_ID:-}" && -z "${BUILD_QUEUE_LOCAL_REASON:-}" ]]; then
+    case "$subcommand" in
+        build|b) verb=build ;;
+        check|c) verb=check ;;
+        clippy|fix) verb=lint ;;
+        test|t|nextest) verb=test ;;
+        doc|d|rustdoc) verb=doc ;;
+        rustc) verb=check ;;
+        *) verb= ;;
+    esac
+    if [[ -n "$verb" ]]; then
+        printf 'cargo: an agent runs cargo %s through verify.sh, which places it on an eligible build target.\n' "$subcommand" >&2
+        printf 'Run: %s\n' "$(verify_command "$verb" "$@")" >&2
+        exit 2
+    fi
+fi
+
 # Read the layout settings that the fast path can verify.
 cargo_output_roots() {
     local CONF_DIR=${CONF_DIR-}

@@ -1488,6 +1488,14 @@ Each step scope of `invoke.sh` and each reserved program scope of `queue_place` 
 A stale value from another scope does not start cargo at once and does not skip the folder step.
 `cargo_folder.folder_step_due` uses the same rule.
 Any other call under `builds-detached.slice` follows the same hold and queue path as a call from a shell.
+On Linux, the wrapper refuses a building call of an agent with status 2, before the hold check (List 847).
+An agent is a caller with `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID` set.
+A direct call would become a queue job that only natedev can take (`admission_records.DIRECT_CARGO`).
+The refusal prints the `verify.sh` command for the call: `check`, `lint` (clippy and fix), `test` (test and nextest, with `--filter` for a test name), `build` or `doc`, with the `-p` package.
+`run`, `bench`, `miri`, `install` and `mend` have no `verify.sh` step and keep the queue route.
+A script that must run cargo where it starts sets `BUILD_QUEUE_LOCAL_REASON`, and the wrapper keeps its queue route.
+`smoke_launch.sh`, `update_workspace_deps.sh`, `rust_generate.sh` and the self-mend build of `validate_ci.sh` set it.
+A call of nate's terminal has neither session variable and keeps the queue route.
 These building calls check `hold_applies.py` when the hold directory has an entry.
 An applicable hold refuses the command.
 Unreadable state prints a note and allows the command.

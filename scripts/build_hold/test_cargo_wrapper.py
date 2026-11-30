@@ -447,6 +447,69 @@ class CargoWrapperTest(unittest.TestCase):
                 self.assertFalse(self.queue_log.exists())
                 self.assertFalse(self.folder_log.exists())
 
+    def test_an_agent_build_command_is_refused_with_its_verify_command(self) -> None:
+        # Old code: cargo line 268 sent each of these calls to queue_place.py, a job only natedev could take.
+        _ = (self.hold / "holder").write_text("held")
+        base = dict(self.env)
+        verify = "~/.claude/scripts/direct/verify.sh"
+        for session in ({"CLAUDE_CODE_SESSION_ID": "claude-session"}, {"CODEX_THREAD_ID": "codex-thread"}):
+            for args, command in (
+                (["clippy", "-p", "hana", "--all-targets"], f"{verify} lint hana"),
+                (["check"], f"{verify} check"),
+                (["+nightly", "c", "--package=hana_core"], f"{verify} check hana_core"),
+                (["test", "-phana", "--features", "x", "saved_layout"], f"{verify} test hana --filter saved_layout"),
+                (["nextest", "run", "--package", "hana", "-E", "kind(lib)", "drag"], f"{verify} test hana --filter drag"),
+                (["t", "--", "--nocapture"], f"{verify} test"),
+                (["build", "-p", "hana", "--release"], f"{verify} build hana"),
+                (["doc", "-p", "hana"], f"{verify} doc hana"),
+                (["fix", "-p", "hana"], f"{verify} lint hana"),
+            ):
+                with self.subTest(session=session, args=args):
+                    self.env = {**base, **session}
+                    done = self.invoke(*args)
+                    self.assertEqual(done.returncode, 2, done.stderr)
+                    self.assertEqual(done.stderr.splitlines()[-1], f"Run: {command}")
+                    for log in (self.cargo_log, self.queue_log, self.python_log, self.hold_log, self.folder_log):
+                        self.assertFalse(log.exists(), log)
+
+    def test_an_agent_keeps_the_queue_route_for_non_verify_commands_and_named_reasons(self) -> None:
+        # Old code had no agent check. The new check must not refuse these calls.
+        base = {**self.env, "CLAUDE_CODE_SESSION_ID": "claude-session"}
+        for args, variables in (
+            (["run", "--example", "box"], {}),
+            (["install", "crate"], {}),
+            (["mend"], {}),
+            (["bench"], {}),
+            (["check", "-p", "hana"], {"BUILD_QUEUE_LOCAL_REASON": "the release dependency check waits on crates.io"}),
+        ):
+            with self.subTest(args=args):
+                self.env = {**base, **variables}
+                done = self.invoke(*args)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assert_cargo(args)
+                self.assert_queue(args)
+        self.env = base
+        done = self.invoke("metadata")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assert_cargo(["metadata"])
+        self.assertFalse(self.queue_log.exists())
+
+    def test_an_agent_build_command_in_a_build_scope_or_on_macos_starts_cargo(self) -> None:
+        # A verify step, a hand_made program or an editor runs cargo in a build scope; old code line 93 starts it.
+        base = {**self.env, "CODEX_THREAD_ID": "codex-thread"}
+        _ = self.cgroup.write_text("0::/user.slice/builds.slice/run-42.scope\n")
+        self.env = base
+        done = self.invoke("clippy", "-p", "hana")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assert_cargo(["clippy", "-p", "hana"])
+        self.assertFalse(self.queue_log.exists())
+        _ = self.cgroup.write_text("0::/user.slice/app-agents.slice/session.scope\n")
+        self.env = {**base, "OSTYPE": "darwin"}
+        done = self.invoke("build")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assert_cargo(["build"])
+        self.assertFalse(self.queue_log.exists())
+
     def test_layout_refusal_stops_before_queue_admission(self) -> None:
         self.env["FOLDER_EXIT"] = "1"
         result = self.invoke("test")
