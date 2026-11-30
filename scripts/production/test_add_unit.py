@@ -375,11 +375,11 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assert_staff_folder("alpha", self.unit_tree("alpha"))
         self.assertEqual(stub.read_bytes(), source)
 
-    def test_name_only_uses_the_recorded_plan(self) -> None:
-        write_text_atomic(self.doc, self.doc.read_text() +
-                          "\n## Units\n\n| Unit | Plan |\n| --- | --- |\n| alpha | docs/plans/given.md |\n")
-        _ = self.git("add", str(self.doc))
-        _ = self.git("commit", "-m", "record unit plan")
+    def test_name_only_uses_the_plan_in_unit_config(self) -> None:
+        worktree = self.unit_tree("alpha")
+        _ = self.git("worktree", "add", "-b", "alpha-worktree", str(worktree), "build-followups")
+        _ = unit_config.write(worktree, unit_config.UnitConfig(
+            unit_config.PlanFile(Path("docs/plans/given.md")), unit_config.NoAppPort(), ()))
         _ = self.successful("alpha")
         self.assertIn("/unit:direct docs/plans/given.md", self.opening_prompt())
 
@@ -422,7 +422,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(len(result.stderr.splitlines()), 1)
         self.assertIn("plan", result.stderr)
-        self.assertIn(str(self.doc), result.stderr)
+        self.assertIn(str(self.unit_tree("alpha") / ".unit.toml"), result.stderr)
         self.assertEqual(self.servers_started(), [])
 
     def test_adopting_an_existing_config_without_a_port_flag_keeps_its_recorded_port(self) -> None:
@@ -602,9 +602,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertNotIn("STAFF_ID", self.pane_environment())
         self.assert_observed_identity(row)
 
-    def test_explicit_paths_and_named_responsibilities_ignore_document_owns(self) -> None:
-        _ = self.doc.write_text(self.doc.read_text() +
-                               "## Units\n\n| Unit | Owns |\n| --- | --- |\n| alpha | ignored/path |\n")
+    def test_saves_explicit_paths_and_named_responsibilities_in_unit_config(self) -> None:
         _ = self.successful("alpha", "--standby", "--responsibility", "nightly-review",
                             "--responsibility", "scripts/production/add_unit.py",
                             "--responsibility", "scripts/production/unit_config.py",
@@ -627,7 +625,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 self.assertFalse((self.checkout / "docs/plans/build-followups-alpha.md").exists())
                 self.assertFalse(self.log.exists())
 
-    def test_missing_units_table_allows_admission_without_responsibilities(self) -> None:
+    def test_standby_admission_leaves_the_production_document_unchanged(self) -> None:
         before = self.doc.read_bytes()
         result = self.cli("alpha", "--standby")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
