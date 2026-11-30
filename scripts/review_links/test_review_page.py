@@ -10580,6 +10580,56 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
         self.assertEqual(firefox_probe_results(html.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_held_save_reads_after_the_grace_period_when_the_countdown_ends_early(self) -> None:
+        # A busy page can start the Undo countdown at an older frame time, so the countdown ends early.
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ // The Undo toast shows in the top window, so its countdown uses that window's animate.
+ const view=window.top,realFetch=window.fetch,realAnimate=view.Element.prototype.animate;
+ const hold='e'.repeat(24),undoSeconds=.4,earlyMs=300;
+ let releaseDueAt,readStarted,moved=0;
+ view.Element.prototype.animate=function(keyframes,options){
+  const animation=realAnimate.call(this,keyframes,options);
+  if(options?.duration===undoSeconds*1000){
+   animation.startTime=view.document.timeline.currentTime-earlyMs;
+   moved++;
+  }
+  return animation;
+ };
+ window.fetch=async(url,options)=>{
+  if(url==='/save'){
+   releaseDueAt=performance.now()+(undoSeconds+__RELEASE_GRACE_SECONDS__)*1000;
+   return Response.json({hold,seconds:undoSeconds},{status:202,headers:{'X-Send-Hold':'held'}});
+  }
+  readStarted=performance.now();
+  return new Promise((resolve,reject)=>{
+   const ready=setTimeout(()=>resolve(Response.json({saved:true})),Math.max(0,releaseDueAt-readStarted)+200);
+   options.signal?.addEventListener('abort',()=>{
+    clearTimeout(ready);
+    reject(options.signal.reason);
+   },{once:true});
+  });
+ };
+ let guard;
+ try{
+  const response=await Promise.race([
+   heldFetch('/save',{method:'POST',body:'Early countdown',requestTimeoutSeconds:1}),
+   new Promise((_,reject)=>{guard=setTimeout(()=>reject(new Error('The result wait did not end.')),3200);}),
+  ]);
+  check((await response.json()).saved,'The page reads the saved result.');
+  check(moved>0,'The probe starts the Undo countdown early.');
+  check(readStarted>=releaseDueAt,'The result read starts after the server grace period.');
+ }catch(error){failures.push(String(error));}
+ clearTimeout(guard);
+ window.fetch=realFetch;view.Element.prototype.animate=realAnimate;
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""".replace('__RELEASE_GRACE_SECONDS__', str(send_hold.RELEASE_GRACE_SECONDS))
+        html = '<!doctype html><html><body><script>' + page_frame.HELD_SEND_SCRIPT + '</script>' + probe + '</body></html>'
+        self.assertEqual(firefox_probe_results(html.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_held_save_reads_a_zero_second_hold_at_once(self) -> None:
         probe = r"""<script>
 (async()=>{

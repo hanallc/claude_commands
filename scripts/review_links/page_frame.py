@@ -1679,10 +1679,8 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  request.hold=hold;
  let undo=false;
  if(!request.closed && seconds>0){
-  const shown=showSendUndo(request,seconds,receiver,{resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
-   undoExpired=true;
-   request.releaseDueAt=Math.min(request.releaseDueAt,releaseGraceEndsAt());
-  }});
+  // The countdown end does not move the release time: a busy page can start the countdown at an older frame time.
+  const shown=showSendUndo(request,seconds,receiver,{resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{undoExpired=true;}});
   onHold?.();
   undo=await shown;
  }
