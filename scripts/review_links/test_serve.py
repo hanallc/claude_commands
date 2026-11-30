@@ -1446,7 +1446,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(len(the_list.records(morty.id)), 2)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_shared_dialog_opens_from_all_eleven_served_console_pages(self) -> None:
+    def test_shared_dialog_opens_from_all_served_console_pages(self) -> None:
         from scripts.disks import disks_page
         from scripts.review_links.test_new_item_dialog import DialogFixture, capture_dialogs
 
@@ -1475,6 +1475,7 @@ addEventListener('DOMContentLoaded', async () => {
             "placement_disk": placement_disk.PAGE_PATH,
             "rebuilds": f"/console/{change_page.REBUILDS_NAME}",
             "review": review_page.PAGE_PATH,
+            "settings": settings_page.PAGE_PATH,
             "studio": studio_page.PAGE_PATH,
         }
         probe = b"""<script>
@@ -1498,7 +1499,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(pages.keys(), page_frame.OWNER_PAGES)
         fixtures: dict[int, DialogFixture] = {}
         documents: dict[int, bytes] = {}
-        with (patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(document, 0, 0)),
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(document, 0, 0)),
               patch.object(change_browser, "render_rebuilds", return_value=document)):
             for index, (page, path) in enumerate(pages.items(), start=800):
                 with self.subTest(page=page):
@@ -1625,6 +1627,70 @@ addEventListener('DOMContentLoaded', async () => {
         body = urlencode({"seconds": seconds, "token": token}).encode()
         return self.held_http("POST", settings_page.PAGE_PATH, body,
                               headers={"Content-Type": "application/x-www-form-urlencoded"})
+
+    def test_settings_has_the_shared_owner_control(self) -> None:
+        morty = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.settings.owner={morty.id}\n")
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            response = self.request(settings_page.PAGE_PATH)
+            self.assertEqual(response.status, 200, response.body)
+            self.assertIn(b'<main><div class="page-top"><div class="page-heading-actions" data-page-actions>'
+                          + b'<div class="page-owner" data-page-owner="settings">', response.body,
+                          "Settings has the shared owner control in its heading.")
+            control = response.body.split(b'data-page-owner="settings">', 1)[1].split(b'</div>', 1)[0]
+            self.assertRegex(control, rb'<span class="page-owner-name">.*>morty</span>')
+            self.assertIn(b'data-owner-new aria-label="New item for morty"', control)
+            self.assertEqual(response.body.count(b'<dialog id="review-new-item"'), 1)
+            options = self.new_item_http(query="?page=settings")
+            self.assertEqual(options.status, 200, options.body)
+            fields = cast(dict[str, object], json.loads(options.body))
+            self.assertEqual(fields["page_owner"], morty.id)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
+    def test_browser_settings_opens_new_item_and_shows_the_page_capture(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        morty = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.settings.owner={morty.id}\n")
+        browser = Chrome(self.root.parent)
+        self.addCleanup(browser.close)
+        session = browser.session
+        _ = browser.command("Emulation.setDeviceMetricsOverride",
+                            {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(serve, "page_screenshot", return_value=base64.b64decode(PNG)) as screenshot):
+            browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
+            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
+(async()=>{
+ const check=(ok,message)=>{if(!ok) throw new Error(message);};
+ const button=document.querySelector('.page-top [data-page-owner=settings] [data-owner-new]');
+ check(button, 'The Settings heading has the New item button.');
+ button.click();
+ const dialog=document.querySelector('#review-new-item');
+ check(dialog?.matches(':modal'), 'New item opens the shared dialog.');
+ check(dialog.querySelector('[data-bug-page-state] dl').innerText.includes('Settings'),
+  'The page details name Settings.');
+ const shot=dialog.querySelector('[data-shot]');
+ await new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(checkPreview);
+  const timeout=setTimeout(()=>{observer.disconnect();reject(new Error('The preview did not load.'));},5000);
+  function checkPreview(){
+   if(shot.hidden) return;
+   clearTimeout(timeout);observer.disconnect();resolve();
+  }
+  observer.observe(shot,{attributes:true});checkPreview();
+ });
+ await shot.querySelector('img').decode();
+ dialog.querySelector('[data-cancel]').click();
+ check(!dialog.open && document.activeElement===button, 'Cancel closes the dialog and restores focus.');
+})();
+"""}, session)
+            self.assertNotIn("exceptionDetails", result, result)
+            screenshot.assert_called_once()
+            capture = cast(new_item_dialog.LivePageCapture, screenshot.call_args.args[2])
+            self.assertEqual(capture.request.place, settings_page.PAGE_PATH)
+            self.assertIn("<title>Settings</title>", capture.document)
 
     def test_settings_saves_at_once_and_changes_the_send_hold_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")

@@ -344,7 +344,7 @@ class ConsoleTests(unittest.TestCase):
         path = Path(__file__).resolve().parents[2] / "config" / "console.conf"
         settings = conf.read(path).values()
         pages = {key.split(".")[1] for key in settings if key.startswith("page.") and key.endswith(".url")}
-        self.assertEqual(pages | {"list", "rebuilds"}, page_frame.OWNER_PAGES)
+        self.assertEqual(pages | {"list", "rebuilds", "settings"}, page_frame.OWNER_PAGES)
         for page in page_frame.OWNER_PAGES:
             with self.subTest(page=page):
                 self.assertRegex(settings[f"page.{page}.owner"], r"^[a-f0-9-]{36}$")
