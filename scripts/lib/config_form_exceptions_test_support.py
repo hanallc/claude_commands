@@ -258,6 +258,18 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Set the fixed size of a lint copy allocation id.",
     ),
     InternalLiteral(
+        "scripts/copies/shell_syntax.py", "MAX_SHELL_WORK",
+        "Bound the total work of the shell parser.",
+    ),
+    InternalLiteral(
+        "scripts/copies/shell_syntax.py", "MAX_SYNTAX_DEPTH",
+        "Bound the nesting depth of the shell parser.",
+    ),
+    InternalLiteral(
+        "scripts/hooks/showrunner_guard.py", "MAX_SHELL_TARGET_SCOPES",
+        "Bound the target scopes tracked during shell analysis.",
+    ),
+    InternalLiteral(
         "scripts/lib/python_startup/sitecustomize.py", "_GATE_ANCESTOR_LIMIT",
         "Bound the gate ancestor scan during Python startup.",
     ),
