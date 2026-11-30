@@ -1482,8 +1482,10 @@ def render_item_changes(changes: ItemChangesSection, browser: change_page.Review
                     + '</summary><div data-change-card></div></details>'
                     + f'<form hidden data-change-quick="{fields}"></form><div class="change-verdicts">' + pending + buttons
                     + '</div><span class="change-notice" role="status" data-change-notice hidden></span></li>')
-    return (f'<section class="list-changes"><h3>Changes · {closed} of {len(rows)} closed</h3><ul>'
-            + ''.join(rows) + '</ul></section>')
+    body = ''.join(rows)
+    revision = hashlib.sha256(body.encode()).hexdigest()[:16]
+    return (f'<section class="list-changes" data-changes-revision="{revision}">'
+            + f'<h3>Changes · {closed} of {len(rows)} closed</h3><ul>' + body + '</ul></section>')
 
 
 CHANGE_ICONS = {
@@ -4504,6 +4506,12 @@ function installListDetail(item,view=tableView){
 
 const linkedChangeLoads=new WeakMap();
 const linkedChangeForms=new WeakSet();
+async function readLinkedChange(item,card){
+ const query=new URLSearchParams({'change-card':card.dataset.studioChange,item:item.dataset.key});
+ const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
+ if(!response.ok) throw new Error('The change could not load.');
+ return response.text();
+}
 function bindLinkedChange(card,view){
  const bound=linkedChangeLoads.get(card);
  if(bound){void bound();return;}
@@ -4524,12 +4532,9 @@ function bindLinkedChange(card,view){
   if(slot.dataset.session===String(session)) return;
   slot.dataset.session=String(session);
   const current=()=>active() && view.openSession===session;
-  const query=new URLSearchParams({'change-card':card.dataset.studioChange,item:item.dataset.key});
   slot.textContent='Loading the change…';
   try{
-   const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
-   if(!response.ok) throw new Error();
-   const body=await response.text();
+   const body=await readLinkedChange(item,card);
    if(!current() || !details.open) return;
    view.preserveRecordRowTop(()=>{slot.innerHTML=body;});
    if(view!==tableView) nameOverlayFields(item);
@@ -4593,10 +4598,34 @@ function bindLinkedChange(card,view){
  void load();
 }
 
-async function refreshListOverlay(item,view,{focusButton,changeKey,reason}={}){
+async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapshot,current}={}){
  if(view.openItem!==item) return;
- const [keeper,id]=item.dataset.key.split('/');
  const request=view.startItemRequest(item.dataset.key);
+ if(snapshot){
+  const previous=recordDetails(item).querySelector('.list-changes');
+  const next=recordDetails(snapshot).querySelector('.list-changes');
+  if(previous?.dataset.changesRevision===next?.dataset.changesRevision) return;
+  if(next){
+   const opened=openLinkedChanges(previous);
+   // Keep the current fields editable until the refreshed cards are ready.
+   await Promise.all([...next.querySelectorAll('[data-studio-change]')]
+    .filter(card=>opened.has(card.dataset.studioChange)).map(async card=>{
+     card.querySelector('[data-change-card]').innerHTML=await readLinkedChange(item,card);
+    }));
+  }
+  if(!current() || !view.currentItemRequest(request)) return;
+  const restoreFocus=previous?.contains(document.activeElement) ? restoreFocusAfterRefresh() : null;
+  view.installOwnItemResult(request,item.dataset.detailRevision,(_row,detail)=>{
+   if(!next){previous.remove();return;}
+   restoreLinkedChanges(next,openLinkedChanges(previous));
+   if(previous) previous.replaceWith(next);
+   else detail.querySelector('.list-item-fields')?.after(next);
+   for(const card of next.querySelectorAll('[data-studio-change]')) bindLinkedChange(card,view);
+  });
+  restoreFocus?.();
+  return;
+ }
+ const [keeper,id]=item.dataset.key.split('/');
  const query=new URLSearchParams({'item-state':id,keeper});
  const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
  if(!response.ok) throw new Error();
@@ -6494,9 +6523,15 @@ async function refresh(_supersede=false,current=()=>true){
  const titleEditor=document.querySelector('[data-title-editor]:not([hidden])');
  const newer=reloadForNewScript(page,()=>saving>0 || Boolean(titleEditor));
  if(fresh) decodeListKeys(fresh);
+ if(newer || saving) return newer;
+ if(listOverlayBlocksRefresh()){
+  const {item,view}=activeListCard;
+  const snapshot=fresh && item && rowIn(fresh,item.dataset.key);
+  if(snapshot) await refreshListOverlay(item,view,{snapshot,current});
+  return;
+ }
  const item=tableView.openItem;
- if(newer || saving || titleEditor || document.querySelector('.list-schedule-dialog[open]') ||
-  parkPickerBlocksRefresh() || listOverlayBlocksRefresh() ||
+ if(titleEditor || document.querySelector('.list-schedule-dialog[open]') || parkPickerBlocksRefresh() ||
   (!_supersede && document.activeElement?.closest('[data-studio-question-card]') &&
    !hasStudioQuestionUpdate(item,fresh && item && rowIn(fresh,item.dataset.key)))) return newer;
  if(!fresh) throw new Error('The page has no list.');

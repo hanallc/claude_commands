@@ -5157,6 +5157,64 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_item_dialog_refreshes_a_showrunner_verdict_and_keeps_the_draft(self) -> None:
+        target = self.add('Keep the New item window usable')
+        source = self.add('Check the linked item')
+        _ = the_list.update(MORTY.id, source.id, {'related_to': (target.number,)}, source='morty')
+        with self.studio_linked_changes_fixture(target) as (_, page, status, _deliveries):
+            self.check_studio_linked_changes(r"""
+ row(2).querySelector('.list-toggle').click();
+ recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ const card=()=>dialog.querySelector('[data-studio-change="sdlc/C1"]');
+ const form=()=>card().querySelector('[data-review-form]');
+ card().querySelector('summary').click();
+ await ready(()=>form(),'the change form');
+ form().querySelector('[value="validate"]').click();
+ await ready(()=>card().querySelector('.change-check-pending') && form(),'the pending check');
+ const words=form().elements.feedback;
+ words.focus();
+ words.value='Keep the window draft.';
+ words.setSelectionRange(5,15);
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+""")
+            validation = status.slots(page, 'C1').validation
+            assert isinstance(validation, change_page.ValidationRequested)
+            result = change_review.save_verdict(page.review_list, 'C1', 'works: The window stays open.', page.production,
+                                                validation_id=validation.attempt)
+            self.assertIsInstance(result, change_review.VerdictSaved)
+            _ = the_list.update(MORTY.id, target.id, {'title': 'The current item title'}, source='morty')
+            self.check_studio_linked_changes(r"""
+ const card=()=>dialog.querySelector('[data-studio-change="sdlc/C1"]');
+ const count=()=>dialog.querySelector('.list-changes>h3').textContent;
+ check(count()==='Changes · 0 of 5 closed','The dialog starts with no closed changes.');
+ const read=window.fetch.bind(window);
+ window.fetch=async (url,options)=>{
+  const response=await read(url,options);
+  if(new URL(url,location.href).searchParams.get('change-card')==='sdlc/C1'){
+   const words=card().querySelector('[data-review-form]').elements.feedback;
+   check(document.activeElement===words,'The draft stays editable during the read.');
+   words.setRangeText('current ',9,9,'preserve');
+   words.setSelectionRange(5,15);
+   words.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  return response;
+ };
+ turn();
+ await ready(()=>count()==='Changes · 1 of 5 closed' && card().querySelector('[data-review-form]'),
+             'the fresh verdict and closed count');
+ check(dialog.open && card().querySelector('details').open,'The item dialog and change stay open.');
+ check(!card().querySelector('.change-check-pending'),'Works removes the pending check icon.');
+ check(card().querySelector('[data-change-verdict="works"]').getAttribute('aria-pressed')==='true',
+       'The change shows the Works verdict.');
+ const words=card().querySelector('[data-review-form]').elements.feedback;
+ check(words.value==='Keep the current window draft.','The refresh keeps the latest draft.');
+ check(document.activeElement===words && words.selectionStart===5 && words.selectionEnd===15,
+       'The refresh keeps focus and the selection.');
+ check(dialog.querySelector('[data-label="Item"] strong').textContent==='Keep the New item window usable',
+       'The dialog keeps the item title during a Changes refresh.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_repeated_fault_words_save_a_new_verdict_once(self) -> None:
         with self.studio_linked_changes_fixture() as (item, _page, status, deliveries):
             key = 'sdlc/C1'

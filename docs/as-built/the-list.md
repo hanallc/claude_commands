@@ -45,6 +45,7 @@ A verdict preserves the linked change's image and other row fields.
 Each new **Does not work** verdict sends the user's words to the item owner and producer, even when the words repeat.
 Each verdict record sends the words once.
 The linked item dialog updates the selected thumb, the count of closed changes, and the item state after the save.
+While the dialog is open, List refreshes update its Changes section and keep the current draft.
 The change card keeps each question and shows its answer below it, including questions from older logs.
 A follow-up preserves the earlier exchange and its saved read state.
 An unread change answer marks the change and the List item with **New answer**.
