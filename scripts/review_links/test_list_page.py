@@ -47,7 +47,8 @@ from scripts.production.update_registration import QuestionStaff
 from scripts.review_links import (console, go_ledger, image_store, list_page, page_frame, serve, staff_names,
                                   studio_page)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
-from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions, search_fold, send_hold
+from scripts.review_links import (review_actions, review_events, review_items, review_link, review_page, review_submissions,
+                                  search_fold, send_hold)
 from scripts.review_links.browser_test_support import (UNDO_ACTION_SCRIPT, Browser, MarionetteFirefox,
                                                        assert_status_states, firefox_probe_results, shared_firefox)
 from scripts.review_links.server_test_support import started_review_server
@@ -5185,6 +5186,37 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             for delivery in deliveries:
                 self.assertEqual(delivery.recipients, (OTHER.id, MORTY.id))
                 self.assertIn('The window closes too soon.', delivery.message)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_change_repeated_feedback_sends_once_per_fresh_card(self) -> None:
+        with self.studio_linked_changes_fixture() as (item, page, status, deliveries):
+            key = 'sdlc/C1'
+            words = 'Make the window label clearer.'
+            browser = list_page.change_card_browser(status.root)
+            assert browser is not None
+
+            for _ in range(3):
+                change = review_page.read_linked_changes(status.root, {key}, staff.snapshot(), zone=user_zone())[key]
+                target = review_actions.read_linked_change_target(f'{MORTY.id}/{item.id}', change)
+                card = review_page.linked_change_fields(change, target, browser)
+                fields = {name: [value] for name, value in {**card, 'outcome': 'feedback', 'feedback': words}.items()}
+                result = review_page.submit_linked_change(status.root, browser, fields, status)
+                self.assertEqual(result.answer, 'feedback sent')
+                delivery = result.delivery
+                assert isinstance(delivery, (change_page.MessageDelivery, change_page.NoMessageDelivery))
+                _ = change_page.deliver_with_outcome(delivery, status)
+
+                retry = review_page.submit_linked_change(status.root, browser, fields, status)
+                self.assertEqual(retry.answer, 'feedback sent')
+                self.assertIsInstance(retry.delivery, change_page.NoMessageDelivery)
+
+            self.assertEqual(len(deliveries), 3)
+            self.assertEqual(len({delivery.attempt for delivery in deliveries}), 3)
+            self.assertTrue(all(delivery.recipients == (OWNER.id,) and words in delivery.message
+                                for delivery in deliveries))
+            row = change_page.answer_row(replace(page, rows=('C1',)), 'C1')
+            self.assertEqual([event.words for event in review_events.decode(row['Review log'])],
+                             ['feedback: ' + words] * 3)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_thumb_sends_your_words(self) -> None:

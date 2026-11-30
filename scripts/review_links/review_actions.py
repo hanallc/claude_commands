@@ -702,12 +702,17 @@ def linked_change_feedback(item: review_items.ReviewItem, words: str, status: ch
                            revision: str, check: Callable[[], object]) -> ActionFeedbackResult:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
+    production = source.assignment.production
+    assert isinstance(production, Path)
     recipients = source.assignment.owner.showrunner_recipients
     if not recipients or not words.strip():
         raise question_record.AnswerRefused('Enter feedback for the showrunner.')
 
-    def save(_delivery: ReviewActionWordsDelivery | NoReviewActionWordsDelivery) -> str:
-        record_action(item, 'feedback: ' + words, root=status.root, check=check)
+    def save(delivery: ReviewActionWordsDelivery | NoReviewActionWordsDelivery) -> str:
+        assert isinstance(delivery, ReviewActionWordsDelivery)
+        with change_review.checked_review_write(source.path, status.root, check):
+            change_review.record_review_log(source.path, source.row['#'], 'feedback: ' + words, production,
+                                            feedback_request_id=delivery.key)
         return 'feedback sent'
 
     return save_action_feedback(replace(item, owner=recipients[0]), 'feedback', 'Feedback', words,
