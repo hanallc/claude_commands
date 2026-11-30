@@ -1873,13 +1873,6 @@ def read_retirement(row: staff.StaffRow) -> RetirementReceipt | None:
         if isinstance(location, staff.RemovedWorktree) and (evidence is None or not evidence.removed):
             raise _Unsafe(f"{path}: the checkout generation has no completed retirement")
         return RetirementReceipt(path, state.generation, evidence, state.successor)
-    return read_legacy_retirement(row)
-
-
-def read_legacy_retirement(row: staff.StaffRow) -> RetirementReceipt | None:
-    location = row.worktree
-    if isinstance(location, staff.WorktreeUnfilled):
-        return None
     path = retirement_journal(row)
     saved = read_retirement_json(path)
     if saved is None:

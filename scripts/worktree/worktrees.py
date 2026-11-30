@@ -1053,20 +1053,25 @@ def end_landed(repo: Path, merge_branch: str) -> list[Ended | Kept]:
     return results
 
 
+LEGACY_RECOVERY_OUTPUT = "CLAUDE_LEGACY_RECOVERY_OUTPUT"
+
+
 def create_checkout(path: Path, source: Path,
                     branch: build_folders.NewWorktreeBranch | build_folders.ExistingWorktreeBranch,
                     layout: RecordedWorktreeOutput | UnassignedOutput, *,
                     owner: str = "", merge_branch: str = "", allow_empty: bool = False,
                     allow_existing: bool = False, fixed_base: bool = False,
                     use_recorded_branch: bool = False, record_adoption: bool = False,
-                    carry_envrc_permission: bool = False, create_move_lock: bool = True) -> Path:
+                    carry_envrc_permission: bool = False, record_assignment: bool = True) -> Path:
     """Finish a recorded checkout or make one through the shared allocator.
 
     Unit admission opts in to setting up and recording an existing checkout.
     """
     path = path.absolute()
+    # The resume child uses the same legacy allocation for this checkout.
+    record_assignment = record_assignment and os.environ.get(LEGACY_RECOVERY_OUTPUT) != str(path)
     repo = main_checkout(source)
-    with move_lock(create=create_move_lock):
+    with move_lock():
         record = checkout_record(path)
         exists = os.path.lexists(path)
         if record is not None:
@@ -1090,7 +1095,7 @@ def create_checkout(path: Path, source: Path,
                         raise ValueError(f"{path}: adoption requires a worktree output assignment")
                     output = checked_output(layout)
                     base = checkout_base(path, "HEAD")
-                    ensure_target_link(path, output, record_assignment=True)
+                    ensure_target_link(path, output, record_assignment=record_assignment)
                     record = new_record(path, branch.name, repo, base, owner, merge_branch)
                     write_record(replace(record, layout=layout))
                 return path
@@ -1102,7 +1107,7 @@ def create_checkout(path: Path, source: Path,
             updated = replace(record, repo=str(repo), owner=owner, merge_branch=merge_branch, layout=layout)
             if isinstance(layout, RecordedWorktreeOutput) and record.layout != layout:
                 output = checked_output(layout)
-                ensure_target_link(path, output, record_assignment=True)
+                ensure_target_link(path, output, record_assignment=record_assignment)
             if updated != record:
                 write_record(updated)
             return path
@@ -1124,7 +1129,7 @@ def create_checkout(path: Path, source: Path,
             record = replace(record, stage=MakeStage.MAKING)
             write_record(record)
         _finish_checkout(path, source, branch, replace(record, owner=owner, merge_branch=merge_branch),
-                         registered=registered)
+                         registered=registered, record_assignment=record_assignment)
     if carry_envrc_permission:
         _allow_copied_envrc(source, path)
     return path
@@ -1148,7 +1153,7 @@ def pending_checkout(path: Path, source: Path, branch: str) -> bool:
 
 def _finish_checkout(path: Path, source: Path,
                      branch: build_folders.NewWorktreeBranch | build_folders.ExistingWorktreeBranch,
-                     record: WorktreeRecord, *, registered: bool) -> None:
+                     record: WorktreeRecord, *, registered: bool, record_assignment: bool) -> None:
     """Finish a saved make without replacing its checkout."""
     repo = Path(record.repo)
     try:
@@ -1167,7 +1172,7 @@ def _finish_checkout(path: Path, source: Path,
                 build_folders.LinkedEditableRepository(path, source, branch, allow_empty=os.path.lexists(path)))
         layout = record.layout
         if isinstance(layout, RecordedWorktreeOutput):
-            ensure_target_link(path, layout.output, record_assignment=True)
+            ensure_target_link(path, layout.output, record_assignment=record_assignment)
         write_record(replace(record, stage=MakeStage.DONE))
     except (OSError, ValueError, Refused):
         if os.path.lexists(path):
