@@ -139,7 +139,9 @@ def _execute_request(path: Path) -> None:
         _ = environment.pop(key, None)
     environment.update(request["environment"])
     if "cwd" in request:
-        os.chdir(request["cwd"])
+        from scripts.worktree.worktree_records import resolve_saved_path
+
+        os.chdir(resolve_saved_path(Path(request["cwd"])))
     print(" ".join(request["note"].splitlines()), flush=True)
     script = str(Path(__file__).resolve())
     os.execvpe(sys.executable, [sys.executable, script, "run", "--", *request["argv"]], environment)
