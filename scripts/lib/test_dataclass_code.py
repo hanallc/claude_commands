@@ -1,4 +1,4 @@
-"""Check the dataclass code cache that the startup hook installs and tmp_sweep.py prunes."""
+"""Check the dataclass code cache and the tmp sweep list for vetted manual removal."""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -7,6 +7,7 @@ import os
 import hashlib
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 from types import CodeType
@@ -61,10 +62,29 @@ def cache(test: unittest.TestCase) -> tuple[str, str]:
 
 class DataclassCodeTests(unittest.TestCase):
     def test_the_startup_hook_gives_dataclasses_the_cached_exec_on_this_python(self) -> None:
-        result = subprocess.run([str(ROOT / "scripts/lib/py"), "-c", ACTIVE_CHECK], cwd=ROOT,
+        # A gate shell can turn the cache off; the child checks the hook with the cache on.
+        environment = {name: value for name, value in os.environ.items()
+                       if name != "CLAUDE_DISABLE_DATACLASS_CODE_CACHE"}
+        result = subprocess.run([str(ROOT / "scripts/lib/py"), "-c", ACTIVE_CHECK], cwd=ROOT, env=environment,
                                 capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.split(), [startup.dataclass_exec.__name__, "1", "1"])
+
+    def test_a_child_with_a_private_root_writes_its_entries_only_there(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name) / "cache"
+        environment = {name: value for name, value in os.environ.items()
+                       if name != "CLAUDE_DISABLE_DATACLASS_CODE_CACHE"}
+        environment[startup.DATACLASS_CODE_ROOT_ENV] = str(root)
+        check = ("import dataclasses, sitecustomize\n@dataclasses.dataclass(frozen=True)\nclass Probe:\n"
+                 " value: int\nprint(sitecustomize.dataclass_code_root(), Probe(1).value)")
+        result = subprocess.run([str(ROOT / "scripts/lib/py"), "-c", check], cwd=ROOT, env=environment,
+                                capture_output=True, text=True, check=False, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), [str(root), "1"])
+        self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+        self.assertTrue(any((root / sys.implementation.cache_tag).iterdir()))
 
     def test_a_cached_entry_equals_a_fresh_compile_without_the_hook_future_flags(self) -> None:
         _, folder = cache(self)

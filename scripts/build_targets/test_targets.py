@@ -9,14 +9,14 @@ import os
 import tempfile
 import unittest
 from dataclasses import FrozenInstanceError, is_dataclass
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, TypedDict, cast, override
 from unittest import mock
 
 from scripts.build_hold.owning_session import OwningSession
-from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, config_environment, write_config_fixture
 
 from scripts.build_targets import build_targets, target_config, targets
 from scripts.build_hold import build_hold
@@ -42,7 +42,7 @@ END = datetime(2026, 10, 11, 22, 5, tzinfo=timezone.utc)
 
 def fixture_mac_mirror(worktree: Path, repository: str, key: str) -> claim_state.ResolvedMacMirror:
     """Give routing tests a mirror identity without Git commands."""
-    fence = claim_state.mac_claim_stem(key, 0)
+    fence = claim_state.mac_claim_stem(key)
     return claim_state.ResolvedMacMirror(key, repository, f"{fence}.json", fence, str(worktree))
 
 
@@ -117,7 +117,6 @@ class IsolatedTargetTest(unittest.TestCase):
             "BUILDLOG_CALL_ID": "", "BUILDLOG_CALLER": "",
         })))
         _ = self.enterContext(mock.patch.object(build_hold, "record_hold_event"))
-        _ = os.environ.pop("BUILD_TARGETS_CONFIG", None)
         home_config = self.root / ".claude/config"
         home_config.mkdir(parents=True)
         _ = config_environment(home_config)
@@ -175,6 +174,17 @@ class IsolatedTargetTest(unittest.TestCase):
 
 
 class ConfigurationTests(IsolatedTargetTest):
+    def test_relative_state_roots_use_the_working_directory(self) -> None:
+        cwd = self.root.resolve()
+        with chdir(cwd), mock.patch.dict(os.environ, {
+            "BUILD_TARGETS_STATE_DIR": "target-state",
+            "MAC_TEST_STATE_DIR": "mac-state",
+        }):
+            self.assertEqual(target_config.build_targets_state_root(), cwd / "target-state")
+            self.assertEqual(target_config.ssh_target_state_directory("mac"), cwd / "mac-state")
+            self.assertEqual(target_config.mac_linux_end_proof_journal(),
+                             cwd / "target-state/mac-linux/end-proofs.jsonl")
+
     def test_removed_builder_cannot_register_by_name_or_settings(self) -> None:
         registry = self.root / 'removed-target.conf'
         for name, filename in (('aws', 'custom.conf'), ('builder', 'aws_target.conf')):
@@ -716,7 +726,7 @@ class TargetStateTests(IsolatedTargetTest):
 class ReservationTests(IsolatedTargetTest):
     def test_takeover_retry_publishes_its_session_after_an_interrupted_publication(self) -> None:
         _ = self.write_config(
-            "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n")
+            "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
         _ = write_config_fixture(self.settings, "offload=on\nhost=test-mac\nlinux_only.hana=\n", template="mac_test")
         args = build_targets.CliArguments()
         args.target, args.kind, args.package = "mac", "test", "sample"
@@ -769,10 +779,12 @@ class ReservationTests(IsolatedTargetTest):
                 self.assertNotIsInstance(saved, mac_test.NoRun)
                 assert not isinstance(saved, mac_test.NoRun)
                 self.assertEqual(saved["submitting_session"], "cleanup-session")
-                self.assertEqual({key: value for key, value in saved.items()
-                                  if key not in ("pid", "proc_start", "submitting_session", "cleanup_pending")},
-                                 {key: value for key, value in retained.items()
-                                  if key not in ("pid", "proc_start", "submitting_session", "cleanup_pending")})
+                owner_fields = ("pid", "proc_start", "submitting_session", "cleanup_pending",
+                                "cleanup_previous_pid", "cleanup_previous_proc_start")
+                self.assertEqual({key: value for key, value in saved.items() if key not in owner_fields},
+                                 {key: value for key, value in retained.items() if key not in owner_fields})
+                self.assertEqual((saved.get("cleanup_previous_pid"), saved.get("cleanup_previous_proc_start")),
+                                 (retained["pid"], retained["proc_start"]))
 
 
 class ValueTests(unittest.TestCase):

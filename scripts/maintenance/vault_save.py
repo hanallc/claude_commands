@@ -38,6 +38,8 @@ ORIGIN_MAIN = "refs/remotes/origin/main"
 FIRST_SAVE_REF = "refs/vault-save/first-save"
 SUBJECT = "vault: Save text files"
 SCAN_FINDINGS_EXIT = 10
+SCAN_REPORT_ERROR = "Cannot read the Gitleaks JSON report. Vault save stopped."
+SCAN_REPORT_TEMPLATE = Path(__file__).with_name("vault_save_report.tmpl").resolve()
 
 
 class SaveError(ValueError):
@@ -255,6 +257,7 @@ def source_hash(data: bytes | None) -> str:
 def copy_snapshot(vault: Path, folder: Path, blobs: dict[str, tuple[str, str]],
                   env: dict[str, str]) -> tuple[ReviewedPath, ...]:
     entries: list[ReviewedPath] = []
+    filtered: dict[str, str] = {}
     folder.mkdir()
     for name, (mode, blob) in sorted(blobs.items()):
         file = read_source(vault, name)
@@ -269,13 +272,39 @@ def copy_snapshot(vault: Path, folder: Path, blobs: dict[str, tuple[str, str]],
             raw_blob = f"blob {len(data)}\0".encode() + data
             algorithm = "sha256" if len(blob) == 64 else "sha1"
             if hashlib.new(algorithm, raw_blob).hexdigest() != blob:
-                staged = folder / "blobs" / name
-                staged.parent.mkdir(parents=True, exist_ok=True)
-                _ = staged.write_bytes(checked_bytes(vault, "cat-file", "blob", blob, env=env))
+                filtered[name] = blob
         else:
             raise SaveError(f"{name!r} changed type during the scan. Scan again.")
         entries.append(ReviewedPath(name, mode, blob, source_hash(data)))
+    for name, data in zip(filtered, read_blobs(vault, list(filtered.values()), env), strict=True):
+        staged = folder / "blobs" / name
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        _ = staged.write_bytes(data)
     return tuple(entries)
+
+
+def read_blobs(vault: Path, blobs: list[str], env: dict[str, str]) -> list[bytes]:
+    """Read the blobs in one Git process, in the given order."""
+    if not blobs:
+        return []
+    output = checked_bytes(vault, "cat-file", "--batch", input_data="".join(f"{blob}\n" for blob in blobs).encode(),
+                           env=env)
+    contents: list[bytes] = []
+    position = 0
+    for blob in blobs:
+        end = output.find(b"\n", position)
+        fields = output[position:end].decode("ascii").split() if end >= 0 else []
+        if len(fields) != 3 or fields[0] != blob or fields[1] != "blob":
+            raise SaveError(f"Git did not return the blob {blob}.")
+        start = end + 1
+        position = start + int(fields[2])
+        if output[position:position + 1] != b"\n":
+            raise SaveError(f"Git did not return the blob {blob}.")
+        contents.append(output[start:position])
+        position += 1
+    if position != len(output):
+        raise SaveError("Git returned more output than the requested blobs.")
+    return contents
 
 
 def ancestor(vault: Path, older: str, newer: str) -> bool:
@@ -290,16 +319,56 @@ def fetch_main(vault: Path) -> str:
     return checked(vault, "rev-parse", ORIGIN_MAIN).strip()
 
 
+@dataclass(frozen=True)
+class GitleaksFindingLocation:
+    file: str
+    line: int
+    rule_id: str
+
+    @classmethod
+    def from_report(cls, row: object) -> GitleaksFindingLocation:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid Gitleaks finding.")
+        fields = cast(dict[str, object], row)
+        file, line, rule = fields.get("File"), fields.get("StartLine"), fields.get("RuleID")
+        if (fields.keys() != {"File", "StartLine", "RuleID"}
+                or not isinstance(file, str) or not file or type(line) is not int or line < 1
+                or not isinstance(rule, str) or not rule):
+            raise ValueError("Invalid Gitleaks finding location.")
+        return cls(file, line, rule)
+
+
+def scan_findings(report: bytes) -> list[GitleaksFindingLocation]:
+    try:
+        return [GitleaksFindingLocation.from_report(cast(object, json.loads(line)))
+                for line in report.splitlines()]
+    except (ValueError, RecursionError):
+        raise SaveError(SCAN_REPORT_ERROR) from None
+
+
+def scan_refusal(findings: list[GitleaksFindingLocation]) -> str:
+    lines = ["Gitleaks found a potential secret. Tell sdlc the redacted finding."]
+    for finding in findings:
+        file = finding.file if finding.file.isprintable() else repr(finding.file)
+        rule = finding.rule_id if finding.rule_id.isprintable() else repr(finding.rule_id)
+        lines.append(f"{file}:{finding.line}: {rule}")
+    return "\n".join(lines)
+
+
 def scan(vault: Path, *args: str) -> None:
     result = subprocess.run(
         ["nix", "shell", "nixpkgs#gitleaks", "--command", "gitleaks", *args,
-         "--redact=100", "--exit-code", str(SCAN_FINDINGS_EXIT)],
-        cwd=vault, check=False,
+         "--redact=100", "--exit-code", str(SCAN_FINDINGS_EXIT),
+         "--report-format", "template", "--report-template", str(SCAN_REPORT_TEMPLATE), "--report-path", "-"],
+        cwd=vault, check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
-    if result.returncode == SCAN_FINDINGS_EXIT:
-        raise SaveError("Gitleaks found a potential secret. Tell sdlc the redacted finding.")
-    if result.returncode:
+    if result.returncode not in (0, SCAN_FINDINGS_EXIT):
         raise SaveError(f"Gitleaks failed with exit {result.returncode}.")
+    findings = scan_findings(result.stdout)
+    if result.returncode == SCAN_FINDINGS_EXIT and not findings:
+        raise SaveError(SCAN_REPORT_ERROR)
+    if result.returncode == SCAN_FINDINGS_EXIT or findings:
+        raise SaveError(scan_refusal(findings))
 
 
 def scan_first_save(vault: Path, manifest: Path) -> None:
@@ -345,17 +414,9 @@ def index_modes(vault: Path, env: dict[str, str]) -> dict[str, str]:
     return modes
 
 
-def check_blob(vault: Path, entry: ReviewedPath, data: bytes, env: dict[str, str], *, write: bool = False) -> None:
-    options = ("-w",) if write else ()
-    blob = checked_bytes(vault, "hash-object", *options, "--stdin", f"--path={entry.name}", input_data=data, env=env)
-    if blob.strip().decode("ascii") != entry.blob:
-        raise SaveError(f"The filtered blob for {entry.name!r} differs from the manifest. Scan again.")
-
-
-def verify_sources(vault: Path, review: Review, env: dict[str, str]) -> list[tuple[ReviewedPath, bytes]]:
+def verify_sources(vault: Path, review: Review, env: dict[str, str]) -> None:
     trust_mode = checked(vault, "config", "--type=bool", "--default=true", "--get", "core.filemode").strip() == "true"
     modes = {} if trust_mode else index_modes(vault, env)
-    sources: list[tuple[ReviewedPath, bytes]] = []
     for entry in review.files:
         file = read_source(vault, entry.name)
         if source_hash(file.data if file is not None else None) != entry.source_hash:
@@ -368,37 +429,35 @@ def verify_sources(vault: Path, review: Review, env: dict[str, str]) -> list[tup
                 mode = modes.get(entry.name, "100644")
         if mode != entry.mode or (file is None and entry.blob != "0" * len(review.head)):
             raise SaveError(f"The mode or deletion for {entry.name!r} differs from the manifest. Scan again.")
-        if file is not None:
-            check_blob(vault, entry, file.data, env)
-            sources.append((entry, file.data))
-    return sources
 
 
-def update_index(vault: Path, review: Review, *, env: dict[str, str] | None = None) -> None:
+def update_index(vault: Path, review: Review) -> None:
     entries = b"".join(
         f"{entry.mode} {entry.blob}\t".encode("ascii") + os.fsencode(entry.name) + b"\0"
         for entry in review.files
     )
-    _ = checked_bytes(vault, "update-index", "-z", "--index-info", input_data=entries, env=env)
+    _ = checked_bytes(vault, "update-index", "-z", "--index-info", input_data=entries)
 
 
 def create_reviewed_commit(vault: Path, review: Review) -> str:
     with first_save_folder(vault) as folder:
         env = temporary_git_environment(vault, folder)
         _ = checked(vault, "read-tree", review.head, env=env)
-        sources = verify_sources(vault, review, env)
-        for entry, data in sources:
-            check_blob(vault, entry, data, env, write=True)
-        if sources:
-            # Import only the verified blobs. Filters can change between the two passes.
-            hashes = "".join(f"{blob}\n" for blob in sorted({entry.blob for entry, _ in sources}))
+        verify_sources(vault, review, env)
+        # One add filters every path in one Git process. The blob check proves it staged the reviewed bytes.
+        with_paths(vault, [entry.name for entry in review.files], "add", "-A", env=env)
+        staged = diff_blobs(vault, "--cached", review.head, env=env)
+        reviewed = review.staged_blobs()
+        for name in sorted(staged.keys() | reviewed.keys()):
+            if staged.get(name) != reviewed.get(name):
+                raise SaveError(f"The staged entry for {name!r} differs from the manifest. Scan again.")
+        present = sorted({blob for mode, blob in reviewed.values() if mode != "000000"})
+        if present:
+            # Import only the checked blobs.
+            hashes = "".join(f"{blob}\n" for blob in present)
             pack = checked_bytes(vault, "pack-objects", "--stdout", input_data=hashes.encode("ascii"), env=env)
             _ = checked_bytes(vault, "unpack-objects", input_data=pack)
-        index_env = {"GIT_INDEX_FILE": env["GIT_INDEX_FILE"]}
-        update_index(vault, review, env=index_env)
-        if diff_blobs(vault, "--cached", review.head, env=index_env) != review.staged_blobs():
-            raise SaveError("The temporary index differs from the manifest. Scan again.")
-        tree = checked(vault, "write-tree", env=index_env).strip()
+        tree = checked(vault, "write-tree", env={"GIT_INDEX_FILE": env["GIT_INDEX_FILE"]}).strip()
     return checked(vault, "commit-tree", tree, "-p", review.head, "-m", SUBJECT).strip()
 
 

@@ -13,6 +13,8 @@ from typing import cast, final, override
 from unittest import mock
 
 from scripts.accounts import accounts, next_moves, role_map
+from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import push_texts, pushover, review, silence
 from scripts.notify.user_action import ActionRequired
 from scripts.review_links import accounts_page
@@ -36,7 +38,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "USER_ZONE": "America/New_York", "NOTIFY_STATE_DIR": str(self.root / "notify"),
         })))
-        with quota_alert.CONFIG.open("a", encoding="utf-8") as config:
+        with conf.path("showrunners").open("a", encoding="utf-8") as config:
             _ = config.write("# whole: 1..168\nclaude_expiry.alert_hours=12\n"
                              + "# whole: 1..168\nclaude_expiry.repeat_hours=2\n")
 
@@ -71,7 +73,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.assertEqual((self.noted[0].title, self.noted[0].body), ("claude2 runs out Sun 11-22 03:00 EST", ""))
         self.assertIsInstance(self.noted[0].action, ActionRequired)
         assert isinstance(self.noted[0].action, ActionRequired)
-        self.assertEqual(self.noted[0].action.text, "Type /agents move <role> <account>")
+        self.assertEqual(self.noted[0].action.text, "In the natedev session, type /agents move <role> <account>")
         self.assertEqual((self.sent, self.pushed), ([], []))
 
     def test_expiry_push_does_not_repeat_before_two_hours(self) -> None:
@@ -118,6 +120,16 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
 
         self.assertEqual(self.expiry_accounts(), ["claude2"])
 
+    def test_a_short_rise_after_refill_can_send_an_expiry_push(self) -> None:
+        lookback = conf.read("accounts").whole("rate.lookback_minutes")
+        readings = [run_out.Reading(self.now - timedelta(minutes=lookback), 100),
+                    run_out.Reading(self.now - timedelta(minutes=10), 98),
+                    run_out.Reading(self.now - timedelta(minutes=5), 19),
+                    run_out.Reading(self.now, 20)]
+        with mock.patch.object(run_out, "read_readings", return_value={"claude2": readings}):
+            _ = self.alert([self.recorded_note(self.now, 80)])
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
+
     def test_forecast_after_reset_or_outside_the_window_stays_silent(self) -> None:
         self.check(self.now)
         checks = ((30, 30, self.resets), (60, 20, (self.now + timedelta(hours=5)).isoformat()))
@@ -128,9 +140,12 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
                 self.check(self.now + timedelta(minutes=elapsed + 2))
                 self.assertEqual(len(self.expiry_accounts()), 1)
 
-    def test_reset_excludes_the_same_history_for_the_page_and_the_expiry_push(self) -> None:
-        reset = self.now + timedelta(weeks=1, minutes=-1)
-        self.save_rates(self.now - timedelta(minutes=2), {"claude2": 6}, left=1)
+    def test_page_and_expiry_push_use_the_same_rate_across_a_weekly_reset(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        reset = self.now - timedelta(minutes=2) + run_out.WEEK
+        history = ({"account": "claude2", "at": (self.now - timedelta(minutes=age)).isoformat(), "remaining": left}
+                   for age, left in ((60, 25), (48, 23), (36, 21), (24, 19), (12, 17), (2, 100)))
+        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in history), encoding="utf-8")
         note = self.recorded_note(self.now, 98, reset.isoformat())
         row = accounts.StatusRow(
             label="claude2", tool="claude", folder="~/.claude2", login="", roles=(),
@@ -139,10 +154,23 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         status = accounts.StatusReading((row,), (), (), timezone.utc, self.now)
 
         page = accounts_page.board(status)
-        self.assertEqual(page.count('title="No usage rate is available."'), 2)
-        self.assertNotIn("<time", page)
+        line = page.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
+        empty_at = self.now + timedelta(hours=8, minutes=10)
+        self.assertIn(">12.0%</td>", line)
+        self.assertIn(f'<time datetime="{empty_at.isoformat()}"', line)
         _ = self.alert([note])
-        self.assertEqual(self.expiry_accounts(), [])
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
+        self.assertEqual(self.noted[0].values["empty_at"], "Sun 11-22 01:10 EST")
+
+    def test_weekly_forecast_requires_a_current_weekly_window(self) -> None:
+        self.save_rates(self.now - timedelta(minutes=1), {"claude2": 6}, left=25)
+        readings = run_out.read_readings(run_out.READINGS_LOG)["claude2"]
+        current = readings[-1]
+        self.assertIsInstance(quota_alert.weekly_forecast(readings, self.now, self.now + timedelta(days=1),
+                                                        current=current), quota_alert.WeeklyForecast)
+        for reset in (current.at, self.now, self.now + run_out.WEEK):
+            with self.subTest(reset=reset):
+                self.assertIsNone(quota_alert.weekly_forecast(readings, self.now, reset, current=current))
 
     def test_sender_result_that_proves_no_post_retries_at_the_next_check(self) -> None:
         outcomes = (
@@ -163,7 +191,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
                 self.assertEqual(self.expiry_accounts(), ["claude2"])
 
     def test_lead_and_repeat_hours_come_from_config(self) -> None:
-        config = quota_alert.CONFIG
+        config = conf.path("showrunners")
         text = config.read_text(encoding="utf-8")
         _ = config.write_text(text.replace("alert_hours=12", "alert_hours=8").replace("repeat_hours=2", "repeat_hours=1"),
                               encoding="utf-8")
@@ -292,17 +320,26 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
             self.assertEqual(pushover.send(argv), 0)
             deliver.assert_called_once()
 
-    def test_forecast_uses_the_age_and_balance_of_the_latest_reading(self) -> None:
+    def test_forecast_uses_the_latest_balance_and_starts_at_now(self) -> None:
         observed = self.now - timedelta(minutes=10)
         left = 24 + 1 / 6
+        self.save_rates(self.now, {"claude2": 2}, left=left)
+        note = self.recorded_note(self.now, left)
+        _ = self.alert([note])
+        self.assertEqual(self.expiry_accounts(), [])
+
+        config = conf.path("showrunners")
+        settings = config.read_text(encoding="utf-8")
+        _ = config.write_text(settings.replace("claude_expiry.alert_hours=12", "claude_expiry.alert_hours=13"),
+                              encoding="utf-8")
         self.save_rates(observed, {"claude2": 2}, left=left)
         _ = self.alert([self.recorded_note(observed, left)])
 
         self.assertEqual(self.expiry_accounts(), ["claude2"])
-        self.assertEqual((self.noted[0].title, self.noted[0].body), ("claude2 runs out Sun 11-22 04:55 EST", ""))
+        self.assertEqual((self.noted[0].title, self.noted[0].body), ("claude2 runs out Sun 11-22 05:05 EST", ""))
 
     def test_each_host_override_needs_a_whole_number_limit(self) -> None:
-        config = quota_alert.CONFIG
+        config = conf.path("showrunners")
         valid = config.read_text(encoding="utf-8")
         for key in ("claude_expiry.alert_hours", "claude_expiry.repeat_hours"):
             with self.subTest(key=key), redirect_stderr(StringIO()):

@@ -16,12 +16,14 @@ from typing import BinaryIO
 
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.user_zone import user_zone
+from scripts.lib.agent_program import CLAUDE_OAUTH_TOKEN_ENV as ENV_NAME, CLAUDE_PROVIDER_OVERRIDES
 from scripts.whoami import note_file
 
-ENV_NAME = "CLAUDE_CODE_OAUTH_TOKEN"
 NOTE_NAME = "Mac fallback token.md"
-OBSERVATION_INTERVAL = timedelta(hours=1)
 OBSERVATION_MAX_AGE = timedelta(days=1)
+# Write the note at most once in each interval, so the vault sync commits it rarely.
+# A missed write still leaves half the stale limit.
+OBSERVATION_INTERVAL = OBSERVATION_MAX_AGE / 2
 
 
 class Unknown(Enum):
@@ -95,22 +97,7 @@ def prepare_child(environment: dict[str, str]) -> datetime | TokenUnavailable:
             raise ValueError("GPG returned no Mac fallback token")
     except UnicodeError:
         raise ValueError("GPG returned unreadable Mac token data") from None
-    # See https://code.claude.com/docs/en/authentication#authentication-precedence.
-    # See https://code.claude.com/docs/en/env-vars for endpoint overrides.
-    # See https://code.claude.com/docs/en/network-config for TLS overrides.
-    for name in (
-        "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
-        "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD", "CLAUDE_CODE_USE_MANTLE",
-        "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY",
-        "ANTHROPIC_BASE_URL", "ANTHROPIC_AWS_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL",
-        "ANTHROPIC_BEDROCK_MANTLE_BASE_URL", "ANTHROPIC_FOUNDRY_BASE_URL",
-        "ANTHROPIC_GOOGLE_CLOUD_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS",
-        "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
-        "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED", "SSL_CERT_FILE", "SSL_CERT_DIR",
-        "NODE_OPTIONS", "NODE_USE_SYSTEM_CA", "OPENSSL_CONF",
-        "CLAUDE_CODE_CERT_STORE", "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY",
-        "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE", "CLAUDE_CODE_DISABLE_MTLS_RELOAD_ON_STALE_CONNECTION",
-    ):
+    for name in CLAUDE_PROVIDER_OVERRIDES:
         _ = environment.pop(name, None)
     environment["CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"] = "1"
     environment[ENV_NAME] = value

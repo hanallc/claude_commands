@@ -6,7 +6,7 @@ from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers
 
 from scripts.lib.checkout_test_support import fixture_shim_source
 
-from scripts.lint.memory_test_support import write_pressure_reading
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_pressure_reading
 
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls, private_caller_provider
 from scripts.build_queue import placement
@@ -37,12 +37,12 @@ from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.direct.verify_mac_offload_test_support import (
     VerifyMacOffloadFixture, CallRecord, CARGO_STUB, hold_recorder_exits, install_fixed_cargo, wait_for_marker_exit,
 )
-from scripts.direct.local_release_wait import RELEASE_CHANGES, LocalReleaseEvents, episode_is_assigned, local_release_waiter
-from scripts.direct.wait_for_test_state import wait_for_file, wait_until
+from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import inotify
+from scripts.lib.release_waiter import RELEASE_CHANGES, LocalReleaseEvents, local_release_waiter
 from scripts.lib.build_folders_test_support import tool_folders
 from scripts.lib.fixture_test_support import clean_up_fixture, register_fixture_class_cleanup, set_up_fixture
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, write_process_tree
 from scripts.lib.shell_test_support import shell_functions
 
 
@@ -80,54 +80,12 @@ def read_cycle_file(path: Path) -> build_hold.HoldCycle:
     return cast(build_hold.HoldCycle, json.loads(path.read_text()))
 
 
-def wait_rows(session: Path) -> list[dict[str, object]]:
-    """Read the recorder's wait events from its private history."""
-    state = cast(dict[str, object], json.loads((session / "progress_history_state.json").read_text()))
-    return [row for line in Path(cast(str, state["history_file"])).read_text().splitlines(keepends=True)
-            if line.endswith("\n")
-            and str((row := cast(dict[str, object], json.loads(line)))["event_type"]).startswith("wait_")]
-
-
-def recorded_holders(rows: list[dict[str, object]]) -> list[object]:
-    return [row["holder"] for row in rows if row["event_type"] in ("wait_started", "wait_holder_seen")]
-
-
 def wait_for_verify_state(ready: Callable[[], bool], directory: Path, process: subprocess.Popen[str],
                           what: str) -> None:
     """Wait for the fixture state or the caller's exit."""
     wait_until(lambda: ready() or process.poll() is not None, directory, processes=(process,))
     if not ready():
         raise AssertionError(f"verify exited {process.returncode} before {what}")
-
-
-def wait_for_target_holder(episode: str) -> None:
-    """Pause when the recorder writes a new holder entry."""
-    root = Path(os.environ["PACKAGE_ROOT"])
-    session = Path(os.environ["UNIT_RUN_DIR"])
-    pauses = int(os.environ["TEST_TARGET_PAUSES"])
-    admission = Path(os.environ["TEST_TARGET_ADMISSION"])
-    snapshot = admission / "queue.json"
-    state = admission / "state.json"
-
-    def snapshot_version() -> tuple[int, int] | None:
-        try:
-            status = snapshot.stat()
-        except FileNotFoundError:
-            return None
-        return status.st_ino, status.st_mtime_ns
-
-    previous = snapshot_version()
-    for number in range(1, pauses + 1):
-        resume = root / f"target-resume-{number}"
-        if resume.exists():
-            continue
-        if len(recorded_holders(wait_rows(session))) >= number:
-            (root / f"target-holder-{number}").touch()
-            wait_for_file(resume)
-            return
-        break
-    # The next pass can publish new provider evidence.
-    wait_until(lambda: snapshot_version() != previous or episode_is_assigned(state, episode), admission)
 
 
 @contextmanager
@@ -285,6 +243,9 @@ class VerifyHoldTools(VerifyMacOffloadFixture):
         self.runner_state: Path = self.root / "runner-state"
         self.cargo_events_path: Path = self.root / "cargo-events.jsonl"
         self.environment: dict[str, str] = self.fixture_environment.copy()
+        # The class owns the bytecode cache. Each test restores source at the same path and mtime.
+        self.environment["PYTHONPYCACHEPREFIX"] = str(self.fixture_seed.parent / "bytecode")
+        _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.05)
         self.placement_policy: dict[str, str] = {}
@@ -440,6 +401,7 @@ exit "$status"
                 remaining = deadline - time.monotonic()
                 ready = events.select(max(0, remaining))
                 if remaining <= 0 or not ready:
+                    write_process_tree("verify hold wait announcement")
                     self.fail("Verification never announced its registered hold wait")
                 for key, _ in ready:
                     chunk = os.read(key.fd, 65536)
@@ -456,7 +418,11 @@ exit "$status"
                         self.wait_output[process.pid] = output
 
     def finish(self, process: subprocess.Popen[str]) -> tuple[int, str]:
-        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        try:
+            output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        except subprocess.TimeoutExpired:
+            write_process_tree("verify hold wait finish")
+            raise
         return process.returncode, self.wait_output.pop(process.pid, "") + output + self.wait_diagnostics.pop(process.pid, "") + errors
 
     def set_hold_routing(self, runs_on: Literal["natedev_only", "any_target"]) -> None:
@@ -464,7 +430,7 @@ exit "$status"
         settings = Path(self.fixture.environment["MAC_TEST_CONFIG"])
         _ = (self.fixture.root / "build_targets.conf").write_text(
             f"targets={targets}\nkind.natedev=local\nplatform.natedev=linux\n"
-            + f"kind.mac=ssh\nplatform.mac=macos\nsettings.mac={settings.name}\n")
+            + f"kind.mac=ssh\nplatform.mac=macos\nsettings.mac={settings.name}\n" + UNREACHABLE_WAIT_FIXTURE)
         self.fixture.environment["BUILD_TARGETS_SCRIPT"] = str(TARGETS)
 
     def record_phase(self) -> Path:

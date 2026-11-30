@@ -20,7 +20,11 @@ The fixed `id` identifies a member across session changes.
 `set_run` stores the open run path.
 `clear_run` clears pointers that match the supplied run path.
 
-`Kind` is `Literal["showrunner", "unit", "worker", "producer"]`.
+`Kind` is `Literal["showrunner", "unit", "worker", "producer", "session"]`.
+A session has `StaffRoot` as its parent.
+Its `launch_folder` field records where it starts.
+A unit can still own that folder as its worktree.
+`create_session` adds a session and its account in one staff transaction.
 A producer has `StaffRoot` as its parent.
 It can hold both a worktree and a document.
 It can start a staff path, such as `morty`.
@@ -51,7 +55,7 @@ Each producer loads the common command and reads its job and current work from i
 The commands live in `commands/producer/`.
 Morty's operations document is `docs/producer/morty-operations.md`.
 The Codex command sync names the common skill `producer-produce` and the List skill `producer-morty`.
-`PRODUCER_FOLDER_ROOT` in `config/staff.conf` selects the document root, with default `~/rust/hanadocs`.
+`producer_folder_root` in `config/staff.conf` selects the document root, with default `~/rust/hanadocs`.
 Each producer uses `<root>/<name>/README.md`.
 The [shared resume path](shutdown-and-restart.md#producer-launch-and-admission) admits a first conversation through `staff.ensure`.
 A producer's `worktree` is its launch folder and owns no path.
@@ -60,6 +64,12 @@ A producer's `worktree` is its launch folder and owns no path.
 `staff.transfer_producer(identity, session, home, folder)` sets `current_session`, `home`, and the launch folder in one transaction.
 It refuses a row that is not a producer and a session that another row holds.
 The hidden `transfer-producer` CLI verb sends the write to the owner machine.
+`StaffRow.top_item` is `TopItem(number)` or `NoTopItem()`: one List item number, the producer's top priority item.
+JSON stores it as the integer `top_item` on a producer row only.
+`staff.set_producer_top_item(identity, top_item)` takes a `TopItem` and writes it for an active producer.
+The hidden `set-producer-top-item` CLI verb requires `--number` and sends the write to the owner machine.
+`the_list.make_top_priority` is its one caller. It checks that the item is open and, for a producer, that the item is its own.
+No call clears the field: a reader treats a Closed or missing item as no top item.
 
 ## Backend and hold evidence
 
@@ -108,12 +118,14 @@ Its [admission boundary](long-lived-workers.md#staff-identity-and-admission) pub
 The comparison includes the machine and path when present.
 A row lock protects one member during a worker change.
 The process that takes the lock records its PID and command in the lock file.
+It records its start time when the process read succeeds.
 The process clears its record before it releases the lock.
 A joined child leaves that record intact.
 The busy-row error includes the PID and command when it can read the record.
+`reviewer_startup` serializes reviewer starts for one caller and limits the wait for the caller's row.
 `staff.child_environment` removes inherited row-lock proofs and the staff ID before an agent starts.
 It also removes the [operation configuration](agent-registry.md#agent-environment-boundary).
-Staff lock and remote waits read `OPERATION_LOCK_SECONDS` and `REMOTE_SECONDS` from `config/staff.conf` at use.
+Staff lock and remote waits read `operation_lock_seconds` and `remote_seconds` from `config/staff.conf` at use.
 Each wait uses the smaller configured limit or remaining operation deadline.
 
 ## Production document lookup
@@ -128,6 +140,37 @@ Unreadable metadata for another candidate causes the lookup to skip that candida
 Several repository matches raise `StaffRefused` with the matching staff ids.
 Question writers resolve relative folders from the selected owner's document.
 Each checkout therefore uses the same question store.
+
+### Showrunner folders
+
+`session_staff.showrunner_folder(document)` runs Git once in the resolved parent of the staff document.
+It returns the Git top level or raises `production_doc.Refusal`.
+The showrunner folder follows a staff document move.
+`production_session_directory(document)` uses that folder.
+Restart reads the session folder on the machine that holds the staff document.
+For an enrolled production, the staff document is in the main checkout.
+`showrunner_git(document)` reads the main checkout from the Git common directory.
+It reads the current branch from Git in the showrunner folder.
+The reader refuses a detached HEAD.
+`Merge checkout` gives the path of the separate integration worktree in the same Git repository.
+Git in that worktree supplies the branch that receives checkpoints.
+Resolve the relative `Log` from the document's Git top level.
+Worktree migration uses the staff document for live and wrapped showrunners.
+
+The folder change updates these files.
+
+- `commands/showrunner/style_report.md`, `commands/showrunner/units.md`
+- `docs/as-built/showrunner-automation.md`, `docs/as-built/staff-accessors.md`, `docs/plans/builds-production.md`, `docs/plans/natedev-production.md`, `docs/plans/sdlc-production.md`, `docs/production_format.md`
+- `scripts/agents/shutdown_record.py`, `scripts/agents/test_shutdown.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/agents/test_shutdown_record.py`, `scripts/agents/test_stop_resume.py`
+- `scripts/astra/test_design_roles.py`
+- `scripts/bevy_upgrade/cli_test_support.py`, `scripts/bevy_upgrade/test_pins.py`, `scripts/bevy_upgrade/test_upgrade_record.py`, `scripts/bevy_upgrade/test_upgrade_report.py`
+- `scripts/direct/phase_table.py`, `scripts/direct/test_phase_table.py`, `scripts/direct/test_progress_history.py`
+- `scripts/lint/test_origin_deletion_guard.py`
+- `scripts/message/test_notifier.py`, `scripts/message/test_roster.py`
+- `scripts/production/add_showrunner.py`, `scripts/production/add_showrunner_test_support.py`, `scripts/production/add_unit.py`, `scripts/production/add_unit_test_support.py`, `scripts/production/bind_staff_test_support.py`, `scripts/production/change_review.py`, `scripts/production/gate_test_support.py`, `scripts/production/merge_checkpoint_test_support.py`, `scripts/production/production_admission.py`, `scripts/production/production_doc.py`, `scripts/production/production_lifecycle.py`, `scripts/production/production_lifecycle_test_support.py`, `scripts/production/promote_showrunner.py`, `scripts/production/rename_test_support.py`, `scripts/production/session_staff.py`, `scripts/production/staff_test_support.py`, `scripts/production/test_add_showrunner.py`, `scripts/production/test_add_unit.py`, `scripts/production/test_change_review.py`, `scripts/production/test_ci_points.py`, `scripts/production/test_demote_showrunner.py`, `scripts/production/test_footer_counts.py`, `scripts/production/test_gate_promotion.py`, `scripts/production/test_log_backup.py`, `scripts/production/test_merge_checkpoint.py`, `scripts/production/test_merge_checkpoint_batch.py`, `scripts/production/test_merge_checkpoint_promotion.py`, `scripts/production/test_production_doc.py`, `scripts/production/test_production_lifecycle.py`, `scripts/production/test_promote_showrunner.py`, `scripts/production/test_prune_phase_notes.py`, `scripts/production/test_session_staff.py`, `scripts/production/test_style_units.py`, `scripts/production/test_tidy_wrapped.py`, `scripts/production/test_unit_phases.py`, `scripts/production/test_waiting.py`, `scripts/production/transfer_unit_test_support.py`, `scripts/production/update_registration_test_support.py`
+- `scripts/review_links/change_page.py`, `scripts/review_links/test_branch_page.py`, `scripts/review_links/test_change_page.py`, `scripts/review_links/test_list_page.py`, `scripts/review_links/test_review_submissions.py`, `scripts/review_links/test_serve.py`
+- `scripts/style/add_style.py`, `scripts/style/ledger_test_support.py`, `scripts/style/style_config.py`, `scripts/style/style_plan_test_support.py`, `scripts/style/test_add_style.py`, `scripts/style/test_coverage_report.py`, `scripts/style/test_standing_checkpoint.py`, `scripts/style/test_style_config.py`, `scripts/style/test_style_proposals.py`, `scripts/style/test_style_sync.py`
+- `scripts/worktree/test_worktrees.py`, `scripts/worktree/worktrees.py`
 
 ## Accessor table
 
@@ -154,17 +197,20 @@ The shared pane launch builder uses `set_home`.
 | `docs/production_format.md` | read | staff.py get (shell) |
 | `scripts/accounts/accounts.py` | read | local_snapshot |
 | `scripts/accounts/move_test_support.py` | read | StaffId (fixture type) |
+| `scripts/accounts/moves.py` | read | native_id checks a saved move member reference |
 | `scripts/accounts/pane_moves.py` | read | local_snapshot, WorkerName.parse |
 | `scripts/accounts/refusal_watch.py` | read | initial_snapshot |
 | `scripts/accounts/session_state.py` | read | StaffRow, Exited, Paused |
 | `scripts/accounts/unit_watchdog.py` | read | active, initial_snapshot, snapshot |
+| `scripts/adhoc_review/shared_review.py` | read | snapshot supplies the staff names and current sessions for join |
 | `scripts/agents/codex_test_support.py` | read | CodexBackend (fixture) |
-| `scripts/agents/detached_runs.py` | read | local_snapshot |
+| `scripts/agents/detached_runs.py` | read | local_snapshot, snapshot, supplied_snapshot |
+| `scripts/agents/restart_support.py` | read | Kind (type only); the continuation send names the recipient kind |
 | `scripts/agents/test_agent_exec.sh` | read | staff.json (shell) |
 | `scripts/astra/astra_review.py` | read | runtime_id |
 | `scripts/astra/astra_roles.py` | write | local_snapshot, set_worker_role |
 | `scripts/astra/design_role_test_support.py` | read | CodexBackend |
-| `scripts/astra/design_roles.py` | read | runtime_id, snapshot, by_id; resolves saved checkout owners through staff |
+| `scripts/astra/design_roles.py` | write | runtime_id, snapshot, by_id, seal_design_worker_start |
 | `scripts/bevy_upgrade/bevy_upgrade.py` | read | snapshot |
 | `scripts/bevy_upgrade/cli_test_support.py` | write | native_id, update_current_session |
 | `scripts/bevy_upgrade/upgrade_schedule.py` | read | snapshot |
@@ -177,9 +223,10 @@ The shared pane launch builder uses `set_home`.
 | `scripts/build_queue/admission_records.py` | read | caller_identity |
 | `scripts/build_queue/admission_client.py` | read | snapshot, by_id, StaffId; resolve BUILDLOG_OWNER_STAFF_ID only when the caller has no session identity |
 | `scripts/build_queue/admission_service.py` | read | local_snapshot, by_member_reference, unit_by_worktree, by_worktree |
+| `scripts/build_queue/kill_action.py` | read | snapshot, by_current_session, parent_of. Find the run owner and the recipient for the Kill notice. |
 | `scripts/build_queue/memory_feed.py` | read | supplied_snapshot, StaffId, by_member_reference, by_id, unit_by_worktree, by_worktree |
 | `scripts/build_queue/snapshot_codec.py` | read | StaffSnapshot, StaffId, by_id; resolves a stored caller staff id to its current name from the snapshot a reader supplies |
-| `scripts/direct/assign.py` | read | runtime_id |
+| `scripts/direct/assign.py` | read | runtime_id, reviewer_startup, snapshot |
 | `scripts/direct/assign_claude.py` | read | local_snapshot |
 | `scripts/direct/assign_claude_test_support.py` | read | staff.json path |
 | `scripts/direct/assign_launcher_test_support.py` | write | by_id, local_snapshot, rename, set_worktree |
@@ -201,7 +248,8 @@ The shared pane launch builder uses `set_home`.
 | `scripts/direct/verify_token_wait_test_support.py` | read | caller_identity; fixture child runs keep the runner's session |
 | `scripts/direct/worker_state.py` | read | StaffRow |
 | `scripts/direct/workers.py` | read | initial_snapshot, local_snapshot |
-| `scripts/disks/slots.py` | read | local_snapshot, by_id, StaffId, StaffUnreadable; `staff_names` names slot lease owners for the Disks page |
+| `scripts/disks/cleanup_old_folders.py` | read | snapshot, StaffSnapshot, StaffRefused, PresentWorktree |
+| `scripts/for_you/action.py` | read | snapshot, resolve_member_reference; resolve the requester and its aliases |
 | `scripts/hana_shot/hana_shot.py` | read | local_snapshot, runtime_id |
 | `scripts/herdr/herdr.py` | read | active, initial_snapshot, native_id, runtime_id |
 | `scripts/herdr/herdr_sessions.py` | read | initial_snapshot |
@@ -212,14 +260,21 @@ The shared pane launch builder uses `set_home`.
 | `scripts/herdr/worker_panes.py` | write | snapshot, runtime_id, row_operation, slot_operation; worker_admission.publish |
 | `scripts/hooks/conversation_pause.py` | read | local_by_current_session; StaffSnapshot, LiveDoc, WrappedDoc |
 | `scripts/hooks/conversation_pause_test_support.py` | write | LiveDoc; fixture_member calls ensure |
+| `scripts/hooks/goal_card.py` | read | Reads staff.json for the current session. StaffRow.from_json, StaffSnapshot, active |
 | `scripts/hooks/herdr_tab_title.py` | read | snapshot |
+| `scripts/hooks/idle_update.py` | read | StaffSnapshot and Kind (types); the prompt hook passes the row |
 | `scripts/hooks/post-tool-use-sendmessage-miss.py` | read | snapshot |
 | `scripts/hooks/session-start-pane-record.py` | read | runtime_id |
 | `scripts/hooks/session-start-direct-resume.py` | read | local_by_current_session, unit_command |
 | `scripts/hooks/showrunner_footer.py` | read | snapshot |
+| `scripts/hooks/showrunner_guard.py` | read | by_current_session, find, LiveDoc |
 | `scripts/hooks/staff_session_identity.py` | write | initial_snapshot, native_id, runtime_id, update_current_session |
 | `scripts/hooks/stop-direct-continue.py` | read | local_by_current_session, unit_command, local_snapshot; active_dispatch reads the worker's fixed staff ID |
 | `scripts/hooks/user-prompt-submit-conversation-pause.py` | read | StaffSnapshot (type); conversation_pause.session_staff reads the row |
+| `scripts/lib/build_copies.py` | read | local_snapshot, RemovedWorktree, StaffUnreadable |
+| `scripts/lib/conf_fixture.py` | read | None; the pinned `fast_track.conf` text names `staff.json` and `staff.py` in `refused_paths`. |
+| `scripts/lib/origin_deletion.py` | read | operation_fds; retains the operation locks during the Git command |
+| `scripts/lib/python_startup/sitecustomize.py` | read | `TEST_RUNNER_FILES` lists `staff.py` for the removal guard in test checkouts. |
 | `scripts/lib/relaunch.py` | read | snapshot, by_current_session |
 | `scripts/lib/removal_guard.py` | read | snapshot, all_rows, StaffRefused, PresentWorktree, RemovedWorktree; known_names reads unit and repository names |
 | `scripts/lib/resume_message.py` | read | StaffId |
@@ -232,37 +287,46 @@ The shared pane launch builder uses `set_home`.
 | `scripts/lint/tmp_sweep.py` | read | local_snapshot |
 | `scripts/maintenance/agent_notes_job.py` | read | snapshot |
 | `scripts/maintenance/folder_size.py` | read | snapshot and active select producers. LiveDoc supplies the recorded path. StaffId identifies the notice recipient. |
+| `scripts/maintenance/herdr_upkeep.py` | read | StaffRefused reports a staff read failure during the scheduled List check. |
 | `scripts/mac_test/mac_test.py` | read | initial_snapshot, by_id, StaffId; holder_name shows the current name of a fixed holder key, delivery_target sends to the staff id |
 | `scripts/message/escalate.py` | read | active, snapshot |
 | `scripts/message/failed_lookup.py` | read | snapshot |
+| `scripts/message/review_hold.py` | read | local_by_current_session; StaffSnapshot.by_current_session; review_key names a review by the row id |
 | `scripts/message/morty_identity.py` | read | snapshot; holder returns the current_session of the producer row named morty |
 | `scripts/message/postmaster.py` | read | snapshot, StaffSnapshot, by_id |
 | `scripts/message/rca.py` | read | active, snapshot |
 | `scripts/message/recipient_test_support.py` | read | staff.json path |
-| `scripts/message/roster.py` | read | initial_snapshot, runtime_id |
-| `scripts/message/send.py` | read | snapshot |
+| `scripts/message/roster.py` | read | initial_snapshot, runtime_id, supplied_snapshot |
+| `scripts/message/send.py` | read | `snapshot`, `local_snapshot`, `active`, and `native_id` resolve and check recipients. |
 | `scripts/message/sessions.py` | read | current_session_target |
 | `scripts/message/unit_labels.py` | read | active, snapshot, local_snapshot, OpenRun |
 | `scripts/nightly_review/candidates.py` | read | snapshot, caller_identity, by_current_session |
 | `scripts/nightly_review/nightly_review.py` | read | active, snapshot |
-| `scripts/nix_env/heal.py` | read | initial_snapshot |
 | `scripts/production/add_showrunner.py` | write | by_id, cli_result, initial_snapshot, native_id, operation, update_current_session, set_home |
 | `scripts/production/add_showrunner_test_support.py` | read | staff.json path |
 | `scripts/production/add_unit.py` | write | cli_result, ensure, initial_snapshot, native_id, operation, row_operation, set_worktree |
 | `scripts/production/add_unit_test_support.py` | write | find, native_id, record_production, set_worktree, update_current_session |
+| `scripts/production/behavior_request.py` | read | StaffId identifies the List keeper from the saved item path. |
+| `scripts/production/behavior_review.py` | read | caller_identity identifies the requester. StaffId identifies the owner of the saved question. StaffRefused reports a staff refusal. |
+| `scripts/production/bind_staff_test_support.py` | write | operation; LiveDoc and PresentWorktree; fixture_member calls ensure |
+| `scripts/production/broadcast.py` | read | initial_snapshot supplies producer membership. StaffUnreadable reports a failure to read it. |
 | `scripts/production/census.py` | read | StaffId |
 | `scripts/production/change_review.py` | read | snapshot |
 | `scripts/production/change_routing.py` | read | staff.json path |
-| `scripts/production/codex_winddown.py` | read | snapshot |
+| `scripts/production/codex_hard_stop.py` | read | runtime_id identifies a Mac Claude process's session to protect it during a move. |
 | `scripts/production/completion_receipt.py` | read | native_id |
 | `scripts/production/delivery_state.py` | read | staff.json path |
 | `scripts/production/demote_showrunner.py` | write | by_id, change_director, cli_result, move, operation, snapshot |
 | `scripts/production/fake_showrunner.py` | write | native_id, update_current_session |
+| `scripts/production/fake_ssh.py` | read | staff.py command path; the fake ssh checks that a remote call runs the staff script |
 | `scripts/production/fake_unit_host.py` | read | by_path |
 | `scripts/production/footer_counts.py` | read | snapshot |
 | `scripts/production/investigation.py` | read | snapshot, by_current_session and by_id find the caller and the owner of an investigation |
+| `scripts/production/list_exchange.py` | read | StaffId and StaffSnapshot identify the participants in a List exchange. |
 | `scripts/production/waiting_why.py` | read | snapshot supplies the filer name for missing Waiting reasons |
 | `scripts/production/live_units.py` | read | snapshot |
+| `scripts/production/producer_map.py` | read | snapshot, active, by_id, by_path and qualified_name resolve members, find the producer that each showrunner or unit reports to, and name the member to map |
+| `scripts/production/producer_map_rows.py` | read | snapshot, active and by_id check and name each producer_map row that /tune saves |
 | `scripts/production/log_backup.py` | read | none (StaffRefused, StaffUnreadable exceptions) |
 | `scripts/production/checkpoint_gate.py` | read | snapshot |
 | `scripts/production/merge_checkpoint.py` | read | snapshot |
@@ -272,13 +336,15 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/fast_track.py` | read | copies.source_owner |
 | `scripts/production/waiting.py` | read | Production.owner.id |
 | `scripts/production/gate.py` | read | snapshot, initial_snapshot, doc_owner |
-| `scripts/production/merge_gate.py` | read | snapshot, initial_snapshot, doc_owner |
 | `scripts/production/gate_test_support.py` | write | LiveDoc; fixture_member calls ensure |
+| `scripts/production/goal.py` | read | StaffId type for the producer and List owner |
 | `scripts/production/next_item.py` | read | snapshot |
+| `scripts/production/production_admission.py` | write | record_path, snapshot, authority_snapshot, set_doc; checks and records a change to the document binding |
 | `scripts/production/production_doc.py` | read | StaffRow, StaffSnapshot, LiveDoc, WrappedDoc |
 | `scripts/production/production_lifecycle.py` | write | defer_retire, operation, retire_pending, set_doc, set_worktree, snapshot |
 | `scripts/production/production_lifecycle_test_support.py` | read | find, pane, register_production, session_transcript |
 | `scripts/production/promote_showrunner.py` | read | cli_result, find, native_id, operation, promote_unit, runtime_id, snapshot |
+| `scripts/production/promotion.py` | read | snapshot, LiveDoc; identifies the owner of the live document |
 | `scripts/production/proposal_issue.py` | read | snapshot, StaffId |
 | `scripts/production/proposals_folder.py` | read | initial_snapshot |
 | `scripts/production/proposals_table.py` | read | none (StaffSnapshot type) |
@@ -286,7 +352,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/record_store.py` | read | none (StaffId type for the record owner folder) |
 | `scripts/production/rename_test_support.py` | write | find, native_id, operation, set_worktree, update_current_session |
 | `scripts/production/rename_unit_test_support.py` | read | snapshot |
-| `scripts/agents/shutdown.py` | write | by_id, cli_result, initial_snapshot, operation, operation_fds, rename, restore_unit, row_operation, set_doc, set_worktree, snapshot |
+| `scripts/agents/shutdown.py` | write | by_id, cli_result, initial_snapshot, operation, operation_fds, remove_retired_unit, rename, restore_unit, row_operation, set_doc, set_worktree, snapshot |
 | `scripts/agents/producer_lifecycle.py` | read | initial_snapshot, slot_operation, validate_name; StaffRow, StaffSnapshot, LiveDoc and PresentWorktree types; add-producer checks the name and the free row before first start |
 | `scripts/production/session_labels.py` | read | snapshot |
 | `scripts/production/session_staff.py` | read | active, snapshot |
@@ -294,20 +360,21 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/showrunner_tree.py` | read | active, snapshot |
 | `scripts/production/showrunners.py` | read | initial_snapshot, runtime_id, snapshot |
 | `scripts/production/staff.py` | owner | staff.json (owner) |
+| `scripts/production/staff_rows_test_support.py` | read | none (StaffRow, StaffId, StaffRoot, ReportsTo and UnitDetails fixture types) |
 | `scripts/production/staff_move.py` | write | cli_result, main, move, operation, snapshot |
 | `scripts/production/staff_sources.py` | write | active, apply_seed, cli_result, ensure, initial_snapshot, native_id, operation, set_doc, snapshot |
 | `scripts/production/staff_test_support.py` | write | ensure, ensure_worker, initial_snapshot, local_snapshot, move, native_id, operation, set_doc, set_run, set_worktree, snapshot, update_current_session |
 | `scripts/production/stall_watch.py` | read | snapshot |
 | `scripts/production/store_owner.py` | read | snapshot |
 | `scripts/production/style_units.py` | read | snapshot |
-| `scripts/production/the_list.py` | read | snapshot, by_current_session and by_id find the caller and check the owner of a list item |
+| `scripts/production/the_list.py` | write | `snapshot` and `by_current_session` identify the caller. `by_id` checks owners and Go teams and targets. `make_top_priority` writes `set_producer_top_item`. |
 | `scripts/production/tidy_wrapped.py` | read | initial_snapshot |
 | `scripts/production/transfer_unit.py` | write | cli_result, move, operation, snapshot |
 | `scripts/production/unit_command.py` | read | snapshot |
 | `scripts/production/unit_config.py` | read | snapshot |
 | `scripts/production/unit_config_test_support.py` | read | staff.json path |
 | `scripts/production/unit_lookup.py` | read | snapshot |
-| `scripts/production/unit_move.py` | write | native_id, row_operation, set_worktree, snapshot |
+| `scripts/production/unit_move.py` | write | native_id, row_operation, set_doc, set_worktree, snapshot |
 | `scripts/production/unit_phases.py` | read | snapshot |
 | `scripts/production/unit_queue.py` | read | local_snapshot, by_current_session, caller_identity, StaffId |
 | `scripts/production/unit_status.sh` | read | snapshot |
@@ -317,24 +384,35 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/waiting.py` | read | snapshot |
 | `scripts/production/waits_on.py` | read | active, StaffRow, OpenRun |
 | `scripts/production/worker.py` | write | backend, snapshot, runtime_id, row_operation, retire |
-| `scripts/production/worker_admission.py` | write | by_current_session, ensure_worker, native_id, runtime_id, snapshot, update_current_session |
+| `scripts/production/worker_admission.py` | write | by_current_session, ensure_worker with the design claim, native_id, runtime_id, snapshot, update_current_session |
 | `scripts/production/worker_capacity.py` | read | snapshot, local_snapshot, WorkerName.parse, CodexBackend; staff writes go through restart.stop_row and worker_panes.close |
+| `scripts/review_links/accounts_page.py` | read | local_snapshot, by_id, native_id and row_activity show the retry button only for a free failed move member |
+| `scripts/production/worker_compaction_fixture.py` | read | snapshot; StaffId, StaffRow, StaffSnapshot and WorkerName types |
 | `scripts/review_links/branch_page.py` | read | snapshot, worktree_machine, by_id, by_current_session, caller_identity; session_staff.RowResolver reads branches and production docs |
+| `scripts/review_links/answer_sources.py` | read | snapshot and StaffSnapshot identify the owners of Review and List records. |
 | `scripts/review_links/change_browser.py` | read | QuestionStaff.read resolves question answer recipients; the shared routing record supplies question owners |
 | `scripts/review_links/change_page.py` | read | snapshot resolves Review owners; QuestionStaff.read resolves saved questions during delivery recovery and owner answers; source_name names each source |
+| `scripts/review_links/console.py` | read | local_snapshot gives the staff rows for the page owner controls in the unavailable view; StaffRow (type) checks the shown owner |
 | `scripts/review_links/for_you.py` | read | snapshot names each For you action owner and finds the open run of a waiting worker's unit |
+| `scripts/review_links/go_check.py` | read | snapshot, by_current_session and caller_identity find the caller's staff id, which the Go check sends to the server |
+| `scripts/review_links/go_ledger.py` | read | StaffId (type) names the List keeper and each Go recipient in the ledger record |
 | `scripts/review_links/images.py` | read | snapshot().by_id checks each image owner at register and names the owner on the Images page |
 | `scripts/review_links/new_item_dialog.py` | read | StaffId (type) identifies the selected recipient and the recipient in the scoped reply key. |
 | `scripts/review_links/page_frame.py` | read | StaffRow and StaffSnapshot (types) carry the page owner and the staff rows that name it in the owner control. |
 | `scripts/review_links/page_question.py` | read | StaffId (type) identifies the question recipient. |
+| `scripts/review_links/question_record.py` | read | StaffId (type) identifies the saved recipient of a question. |
 | `scripts/review_links/review_items.py` | read | snapshot, by_id and parent_of resolve the Review owner and source unit |
 | `scripts/review_links/review_actions.py` | read | snapshot names the owner showrunner in a proposal or efficiency Approve outcome |
 | `scripts/review_links/review_page.py` | read | snapshot resolves the Review owner and source unit for the table and actions |
 | `scripts/review_links/review_submissions.py` | read | snapshot and by_id find the active recipient and locate the saved record for retries and replies. |
+| `scripts/review_links/new_item.py` | read | snapshot, active, by_current_session and caller_identity resolve the /new_item assignee and this session, name the active producers, and guess a name that is not known |
 | `scripts/review_links/serve.py` | read | snapshot supplies the recipients for the New item dialog. |
 | `scripts/review_links/staff_names.py` | read | snapshot gives the staff rows; StaffRow kind and name pick each staff name's role color for the console pages |
 | `scripts/review_links/investigations_page.py` | read | snapshot and by_id resolve legacy investigation submissions |
-| `scripts/review_links/list_page.py` | read | snapshot, by_id, and parent_of name List owners, validate morty, resolve the alert showrunner, and supply identities to the shared count readers |
+| `scripts/review_links/list_draft.py` | read | StaffId identifies the List keeper and the notice recipients. |
+| `scripts/review_links/list_page.py` | read | The staff snapshot supplies owners, the alert showrunner, and the identities for count queries. StaffRow top_item marks the top priority item. |
+| `scripts/review_links/studio_page.py` | read | Active producers get Studio tabs. The snapshot comes from `list_page.render`. |
+| `scripts/agents/clone_session.py` | write | create_session adds the clone with its distinct native ID. |
 | `scripts/agents/inventory.py` | read | local_snapshot |
 | `scripts/agents/launch_names.py` | read | initial_snapshot |
 | `scripts/agents/member_account.py` | write | StaffRow, SessionHome, set_home; repairs the home from live process evidence |
@@ -371,12 +449,12 @@ The shared pane launch builder uses `set_home`.
 | `scripts/usage/usage_report.py` | read | snapshot |
 | `scripts/usage/waste_watch.py` | read | snapshot |
 | `scripts/whoami/five_hour.py` | read | snapshot |
-| `scripts/whoami/quota_alert.py` | read | snapshot; send.staff_named |
+| `scripts/whoami/quota_alert.py` | read | snapshot, local_snapshot, CodexBackend; send.staff_named |
 | `scripts/worktree/finished_worktrees.py` | read | StaffSnapshot, PresentWorktree, StaffRefused; the snapshot comes from worktrees.staff_record |
 | `scripts/worktree/worktrees.py` | read | snapshot, StaffSnapshot, StaffAbsent, StaffRefused |
 | `~/rust/cargo-liner-handler/crates/cargo-handler/src/census/hierarchy.rs` | read | StaffFileReader reads staff.json (Rust, direct) |
 
-The table has 228 accessor rows (41 write, 186 read, and 1 owner).
+The table has 266 accessor rows (45 write, 220 read, and 1 owner).
 
 ## Approved copies
 

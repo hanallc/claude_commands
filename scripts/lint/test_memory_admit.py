@@ -150,7 +150,7 @@ HISTORY_APPEND_STOPS: tuple[HistoryAppendStop, ...] = ("before newline", "inside
 def sample_anon_once(sidecar: Path, maximum: Path) -> subprocess.CompletedProcess[str]:
     program = INVOKE.read_text().split("buildlog_sample_anon() {", 1)[1].split("\n}\n", 1)[0]
     return subprocess.run(["bash", "-c", "buildlog_sample_anon() {" + program +
-        '\n}\nsleep() { exit 0; }\nbuildlog_sample_anon "$1" "$2" "$$"',
+        '\n}\nbuildlog_wait_sample_tick() { return 1; }\nbuildlog_sample_anon "$1" "$2" "$$"',
         "sampler-test", str(sidecar), str(maximum)], env=verify_test_environment(), capture_output=True, text=True,
         timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
 
@@ -161,8 +161,11 @@ def buildlog_rows(root: Path) -> list[dict[str, object]]:
 
 
 def write_history_rows(root: Path, rows: Iterable[dict[str, object]], *,
-                       indexed: bool = False, crates: int | None = 1) -> None:
-    """Write anonymous samples and optional matching Cargo step evidence."""
+                       indexed: bool = False, crates: int | None = 1, arguments: tuple[str, ...] = ()) -> None:
+    """Write anonymous samples and optional matching Cargo step evidence.
+
+    The evidence argv is `arguments`, or `cargo <step>` when none is given.
+    """
     path = gate.admission_dir(root) / "anon_peaks.jsonl"
     with path.open("a") as output:
         for original in rows:
@@ -186,7 +189,7 @@ def write_history_rows(root: Path, rows: Iterable[dict[str, object]], *,
                                    + "call_id,crates_compiled) VALUES (?,?,?,?,?,?,?,?)",
                                    (row.get("host"), row.get("repo"), row.get("step"),
                                     store.utc_iso((datetime.fromisoformat(str(row["ended_at"])) - timedelta(seconds=1)).timestamp()),
-                                    0, json.dumps(["cargo", row.get("step")]), call_id, crates))
+                                    0, json.dumps(list(arguments) or ["cargo", row.get("step")]), call_id, crates))
             _ = output.write(json.dumps(row) + "\n")
 
 
@@ -254,7 +257,7 @@ def setUpModule() -> None:
         "BUILDLOG_LIVE_MEMORY_TRIPWIRE": os.environ.get(
             "BUILDLOG_LIVE_MEMORY_TRIPWIRE", str(root / "live-memory-reads.jsonl")
         ),
-        "LINT_CONFIG_FILE": str(root / "lint.conf"), "CONF_DIR": str(Path(root / "build_admission.conf").parent),
+        "CONF_DIR": str(root),
         "BUILDLOG_BUILDS_CGROUP": str(root / "builds.slice"),
         "USER_ZONE": "America/New_York",
     })))
@@ -282,7 +285,7 @@ class BuildBudgetTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.config = Path(self.enterContext(tempfile.TemporaryDirectory())) / "build_admission.conf"
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"LINT_CONFIG_FILE": str(self.config.with_name("lint.conf")), "CONF_DIR": str(Path(self.config).parent)})))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.config.parent)})))
         _ = write_config_fixture(self.config, "build_budget_gib=21")
         commit_config_fixture(self.config)
 
@@ -333,8 +336,8 @@ class BuildBudgetTests(unittest.TestCase):
 
 
 class CloudFinalizationTests(unittest.TestCase):
-    def test_release_removes_cloud_progress_and_module_counter_files(self) -> None:
-        from scripts.build_queue import cloud_progress
+    def test_release_removes_cloud_progress_module_counter_and_remote_use_files(self) -> None:
+        from scripts.build_queue import cloud_progress, remote_use
 
         with AdmissionFixture() as fixture:
             sidecar = fixture.root / "cloud.cgroup"
@@ -344,10 +347,11 @@ class CloudFinalizationTests(unittest.TestCase):
             grant = only_admitted(fixture.server.handle_request(request))
             cloud_progress.publish(sidecar, cloud_progress.CloudProgress("running", 16, 0, fixture.clock.now()))
             progress.publish_counter(sidecar, progress.ProgressCounter("modules", 4, 10))
+            remote_use.publish(sidecar, remote_use.RemoteUse(16, remote_use.UnknownUse(), remote_use.PidNotReported(), 1.0))
             cloud_file = Path(str(sidecar) + ".cloud.json")
             self.assertTrue(cloud_file.exists())
             fixture.release(grant)
-            for path in (sidecar, cloud_file, progress.progress_path(sidecar, "json")):
+            for path in (sidecar, cloud_file, progress.progress_path(sidecar, "json"), remote_use.use_path(sidecar)):
                 with self.subTest(path=path.name):
                     self.assertFalse(path.exists())
             self.assertFalse(fixture.server.reservations)
@@ -425,6 +429,36 @@ class MemoryRoomRulesTests(unittest.TestCase):
         self.assertEqual(reading.kept, 11 * GIB)
         self.assertEqual(reading.room, 6 * GIB)
         self.assertEqual(reading.used, 3 * GIB)
+
+    def test_build_reserve_share_applies_only_to_room_to_grow(self) -> None:
+        # User 2026-11-17: most build reserve is held and not used, so a share of growth is kept aside.
+        policy = admission_policy_fixture()
+        unread = admission_records.RunUseUnavailable("scope memory.stat is missing")
+        for case, run, share, kept in (
+            ("share 100 keeps all growth", admission_records.RunMemory("run", 12 * GIB, admission_records.AnonymousRunUse(2 * GIB)), 100, 10 * GIB),
+            ("share 80 keeps most growth", admission_records.RunMemory("run", 12 * GIB, admission_records.AnonymousRunUse(2 * GIB)), 80, 8 * GIB),
+            ("share 0 keeps no growth", admission_records.RunMemory("run", 12 * GIB, admission_records.AnonymousRunUse(2 * GIB)), 0, 0),
+            ("held between steps stays whole", admission_records.RunMemory("run", 8 * GIB, admission_records.AnonymousRunUse(3 * GIB), held=6 * GIB), 80, 10 * GIB),
+            ("no use reading keeps the whole need", admission_records.RunMemory("run", 12 * GIB, unread), 80, 12 * GIB),
+            ("a share rounds up to the byte", admission_records.RunMemory("run", 3, admission_records.AnonymousRunUse(0)), 50, 2),
+        ):
+            with self.subTest(case=case):
+                reading = gate.memory_room(admission_records.HostMemory(20 * GIB, 64 * GIB), [run],
+                                           replace(policy, build_reserve_share_percent=share))
+                assert isinstance(reading, admission_records.MemoryRoom)
+                self.assertEqual(reading.kept, kept)
+                self.assertEqual(reading.runs[0].bytes, kept)
+                parts = admission_records.keep_aside_parts(run, share)
+                self.assertEqual(parts.bytes, kept)
+                self.assertEqual(reading.signed_room, 17 * GIB - kept)
+
+    def test_room_records_the_swap_that_the_share_applies_to(self) -> None:
+        host = admission_records.HostMemory(20 * GIB, 64 * GIB, 32 * GIB, 22 * GIB, build_and_ci_swap=4 * GIB,
+                                            swap_in_window_bytes=9 * GIB, swap_in_window_seconds=600)
+        reading = gate.memory_room(host, [], replace(admission_policy_fixture(), agent_swap_share_percent=20))
+        assert isinstance(reading, admission_records.MemoryRoom)
+        self.assertEqual(reading.returning_swap, 6 * GIB)
+        self.assertEqual(reading.agent_swap_demand, (6 * GIB * 20 + 99) // 100)
 
     def test_unavailable_host_memory_cannot_publish_room(self) -> None:
         missing = admission_records.ReadingUnavailable("meminfo is missing")
@@ -829,6 +863,45 @@ class HistoryTests(unittest.TestCase):
         peak = step_estimator.expected_peak(HANA, "clippy", self.host, NOW, self.root,
                                   first_peak_bytes=config.program_first_peaks["cargo"])
         self.assertEqual(peak, admission_records.ExpectedPeak(int(4 * GIB * step_estimator.ANON_SHARE), "buildlog", 5))
+
+    def test_a_check_takes_its_need_only_from_checks_with_the_same_targets(self) -> None:
+        # verify.sh check moved to --all-targets (2026-11-23); test code raises the hana check peak.
+        for targets, start_gib in ((("--lib", "--bins"), 1), (("--all-targets",), 10)):
+            write_history_rows(self.root, [{
+                "host": self.host, "repo": "hana", "step": "check",
+                "ended_at": store.utc_iso(HISTORY_AT.timestamp()), "anon_peak_bytes": (start_gib + index) * GIB,
+            } for index in range(5)], indexed=True, arguments=("cargo", "check", "--workspace", *targets))
+        # A peak that the index has not joined yet has unknown targets; neither estimate uses it.
+        unjoined: dict[str, object] = {
+            "host": self.host, "repo": "hana", "step": "check",
+            "ended_at": store.utc_iso(HISTORY_AT.timestamp()), "anon_peak_bytes": 30 * GIB,
+        }
+        write_history_rows(self.root, [unjoined] * 5)
+        first_peak = admission_configuration_fixture().program_first_peaks["cargo"]
+        for argv, expected in ((["cargo", "check", "--workspace", "--lib", "--bins"], 5 * GIB),
+                               (["cargo", "check", "--workspace", "--all-targets"], 14 * GIB)):
+            with self.subTest(argv=argv):
+                peak = step_estimator.expected_peak(HANA, "check", self.host, NOW, self.root,
+                                                    targets=step_estimator.check_targets(argv),
+                                                    first_peak_bytes=first_peak)
+                self.assertEqual(peak, admission_records.ExpectedPeak(expected, "measured", 5))
+
+    def test_indexed_check_peaks_keep_the_same_targets(self) -> None:
+        with closing(sqlite3.connect(file_marks.index_path_in(self.root))) as db, db:
+            _ = db.execute("CREATE TABLE steps(host TEXT, repo TEXT, step TEXT, started_at TEXT, "
+                           + "peak_mem_bytes INTEGER, argv TEXT)")
+            _ = db.executemany("INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?)", [
+                (self.host, "hana", "check", HISTORY_AT.isoformat(), gib * GIB,
+                 json.dumps(["cargo", "check", "--workspace", *targets]))
+                for targets, gib in ((("--lib", "--bins"), 2), (("--all-targets",), 8)) for _ in range(5)])
+        first_peak = admission_configuration_fixture().program_first_peaks["cargo"]
+        cases: tuple[tuple[step_estimator.CheckTargets, int], ...] = (("named", 2), ("all-targets", 8))
+        for targets, gib in cases:
+            with self.subTest(targets=targets):
+                peak = step_estimator.expected_peak(HANA, "check", self.host, NOW, self.root, targets=targets,
+                                                    first_peak_bytes=first_peak)
+                self.assertEqual(peak, admission_records.ExpectedPeak(int(gib * GIB * step_estimator.ANON_SHARE),
+                                                                      "buildlog", 5))
 
     def test_measured_history_pools_every_width_unless_one_is_named(self) -> None:
         self.add_measured(5, test_threads=16)
@@ -2155,7 +2228,7 @@ class TestPhaseChargeTests(MemoryQueueFixture):
         super().setUp()
         self.enterContext(patch.dict(os.environ, {
             **fake_memory_readings(self.root),
-            "LINT_CONFIG_FILE": str(self.root / "lint.conf"), "CONF_DIR": str(Path(self.root / "build_admission.conf").parent),
+            "CONF_DIR": str(self.root),
         }))
         _ = write_config_fixture(self.root / "build_admission.conf", "")
         commit_config_fixture(self.root / "build_admission.conf")
@@ -2464,6 +2537,18 @@ class QueueLifetimeReaderTests(unittest.TestCase):
             self.assertFalse(left.intervals)
             self.assertEqual(len(fixture.history()), 1)
 
+    def test_an_admitted_row_without_passed_reads_as_not_recorded(self) -> None:
+        with AdmissionFixture() as fixture:
+            _ = only_admitted(fixture.server.handle_request(fixture.request()))
+            step, = gate.read_queue_lifetimes(fixture.state_dir)
+            self.assertEqual(step.intervals[0].passed, gate.PassedRows(0, 0, 0, 0, 0, 0))
+            path = fixture.state_dir / "queue_times.jsonl"
+            events = [{key: value for key, value in event.items() if key != "passed"}
+                      for event in step_estimator.anonymous_history_rows(path)]
+            _ = path.write_text("".join(json.dumps(event) + "\n" for event in events))
+            step, = gate.read_queue_lifetimes(fixture.state_dir)
+            self.assertEqual(step.intervals[0].passed, gate.PassedNotRecorded())
+
     def test_token_return_joins_intervals_without_completing_the_step(self) -> None:
         with AdmissionFixture() as fixture:
             request = fixture.request(since=fixture.clock.now() - 5)
@@ -2499,6 +2584,30 @@ class QueueLifetimeReaderTests(unittest.TestCase):
             assert isinstance(step.end, gate.ReservationEnded)
             self.assertIsInstance(step.end.end_kind, gate.StepEnd)
             self.assertEqual(step.end, step.intervals[-1].end)
+
+    def test_a_handoff_ends_the_grant_without_a_step_result_or_an_estimate_peak(self) -> None:
+        with AdmissionFixture() as fixture:
+            grants: dict[wire.ReleaseEnding, wire.Admitted] = {}
+            endings: tuple[wire.ReleaseEnding, ...] = ("result", "handed_off")
+            for ending in endings:
+                request = fixture.request(step="test-affected", since=fixture.clock.now() - 1)
+                request = replace(request, sidecar=str(fixture.scope(request.owner)))
+                fixture.allow_next_start()
+                grants[ending] = only_admitted(fixture.server.handle_request(request))
+                fixture.scoped_peak(grants[ending], GIB)
+            fixture.clock.advance(6)
+            for ending, grant in grants.items():
+                # copies.py gives the preparation grant back with status 0 before its command sends the step.
+                _ = fixture.server.handle_request(wire.ReleaseRequest(f"end-{ending}", grant.reservation, 0, ending))
+            ends = {step.intervals[0].reservation_id: step.end for step in gate.read_queue_lifetimes(fixture.state_dir)}
+            result, handoff = (ends[grants[ending].reservation] for ending in endings)
+            assert isinstance(result, gate.ReservationEnded) and isinstance(handoff, gate.ReservationEnded)
+            self.assertEqual((result.outcome, result.end_kind), ("completed", gate.StepEnd()))
+            self.assertEqual((handoff.outcome, handoff.end_kind, handoff.peak),
+                             ("handed_off", gate.HandOff(), gate.PeakSampled(GIB)))
+            self.assertEqual(gate.count_queue_sources(gate.read_queue_lifetimes(fixture.state_dir)).completed_steps, 1)
+            # The preparation peak is not a peak of the step, so the estimates never read it.
+            self.assertEqual([row["reservation_id"] for row in fixture.history()], [grants["result"].reservation])
 
     def test_source_counts_separate_admissions_logical_waits_and_missing_evidence(self) -> None:
         with AdmissionFixture() as fixture:
@@ -2627,7 +2736,7 @@ class QueuePriorityAndTokenWaitTests(MemoryQueueFixture):
             assert not isinstance(saved, admission_records.NoQueuePriority)
             self.assertNotIn("until", wire.encode_record(saved))
             self.assertEqual([entry["unit"] for entry in saved.entries], ["first", "second"])
-            self.assertEqual(admission.server.handle_request(wire.PriorityClearRequest("clear", "showrunner-id")), [wire.Ok()])
+            self.assertEqual(admission.server.handle_request(wire.PriorityClearRequest("clear", "showrunner-id", why="clear words")), [wire.Ok()])
             reading, = admission.server.handle_request(wire.ViewRequest())
             assert isinstance(reading, wire.ViewReply)
             self.assertEqual([step.pid for step in reading.reading.view.waiting], [300, 400])
@@ -3647,7 +3756,6 @@ class HistoryAdmissionTests(MemoryQueueFixture):
         write_memory_config(config)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             **fake_memory_readings(self.root, total_kib=60 * GIB // 1024),
-            "LINT_CONFIG_FILE": str(config),
         })))
 
 
@@ -4369,7 +4477,7 @@ class QueueApiTests(MemoryQueueFixture):
 
     def test_waiter_identity_reads_the_unit_override_without_changing_the_session(self) -> None:
         with patch.dict(os.environ, {admission_records.BUILDLOG_UNIT: "queue-unit", "CODEX_THREAD_ID": "showrunner"}):
-            identity = admission_records.waiter_identity("gate", "tree")
+            identity = admission_records.waiter_identity("gate", "tree", admission_records.request_owner("tree"))
             self.assertEqual(identity.get("unit"), "queue-unit")
             self.assertEqual(identity["session_id"], "showrunner")
             self.assertEqual(gate.waiter_unit_name(identity), "queue-unit")
@@ -4380,7 +4488,7 @@ class QueueApiTests(MemoryQueueFixture):
              patch("os.getcwd", return_value="/tmp/hana-tree"):
             for step in ("nextest", "clippy", "mend", "doc"):
                 with self.subTest(step=step):
-                    self.assertEqual(admission_records.waiter_identity(step, "hana-tree"), {
+                    self.assertEqual(admission_records.waiter_identity(step, "hana-tree", admission_records.request_owner("hana-tree")), {
                         "session_id": "worker-id", "session_name": "recorded-name",
                         "step": step, "folder": "/tmp/hana-tree",
                     })
@@ -5084,21 +5192,28 @@ class ProcessRunUseTests(unittest.TestCase):
 class ProcessMemoryTests(unittest.TestCase):
 
     def test_scope_membership_reads_a_deep_tree_without_recursion(self) -> None:
+        # The tree has two levels for each frame left under the recursion limit, so a recursive reader fails.
+        frames_left = 60
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             leaf = root
-            for _level in range(520):
+            for _level in range(2 * frames_left):
                 _ = (leaf / "cgroup.procs").write_text("")
                 leaf /= "d"
                 leaf.mkdir()
             _ = (leaf / "cgroup.procs").write_text("123\n")
-            membership = gate.ScopeMembershipPass()
-            self.assertEqual(membership.read(root), {123})
-            with (patch.object(Path, "read_text", side_effect=AssertionError("membership read twice")),
-                  patch.object(Path, "iterdir", side_effect=AssertionError("directory listed twice"))):
-                self.assertEqual(membership.read(root / "d"), {123})
-            _ = (leaf / "cgroup.procs").write_text("234\n")
-            self.assertEqual(gate.ScopeMembershipPass().read(leaf), {234})
+            limit = sys.getrecursionlimit()
+            sys.setrecursionlimit(len(inspect.stack(0)) + frames_left)
+            try:
+                membership = gate.ScopeMembershipPass()
+                self.assertEqual(membership.read(root), {123})
+                with (patch.object(Path, "read_text", side_effect=AssertionError("membership read twice")),
+                      patch.object(Path, "iterdir", side_effect=AssertionError("directory listed twice"))):
+                    self.assertEqual(membership.read(root / "d"), {123})
+                _ = (leaf / "cgroup.procs").write_text("234\n")
+                self.assertEqual(gate.ScopeMembershipPass().read(leaf), {234})
+            finally:
+                sys.setrecursionlimit(limit)
 
     def test_tree_counts_resident_bytes_and_records_swap_separately(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -5146,7 +5261,7 @@ class ProcessMemoryTests(unittest.TestCase):
             environment = fake_memory_readings(root, available_kib=2 * GIB // 1024, total_kib=60 * GIB // 1024)
             config = root / 'build_admission.conf'
             write_memory_config(config)
-            environment.update({'BUILDLOG_DIR': str(root), 'BUILDLOG_PROC': str(proc), 'LINT_CONFIG_FILE': str(config)})
+            environment.update({'BUILDLOG_DIR': str(root), 'BUILDLOG_PROC': str(proc)})
             with patch.dict(os.environ, environment), patch.object(time, 'time', return_value=NOW.timestamp()):
                 inputs = fixture_queue_inputs(directory, gate.process_table(proc), NOW_EPOCH, admission_policy_fixture())
                 inputs = replace(inputs, blockers_for=frozenset({"400-waiter"}))
@@ -6315,6 +6430,95 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertEqual(rows[1].reason, follower.reason)
         self.assertIsInstance(rows[2].admission, gate.ProposedAdmission)
 
+    def passed_by_started_owner(self, inputs: admission_records.QueueInputs, result: gate.PassResult
+                                ) -> dict[str, gate.PassedRows | gate.PassedNotRecorded]:
+        """Count the passed rows of each step that the pass admits, and check the memory rule."""
+        passed = {row.owner: gate.passed_rows(result.policy.walk, row.owner, inputs.pending_remote_starts)
+                  for row in result.rows if row.decision.state == "admit"}
+        for owner, counts in passed.items():
+            assert isinstance(counts, gate.PassedRows), owner
+            self.assertEqual(counts.memory, 0, owner)
+        return passed
+
+    def test_a_start_past_a_run_limit_head_counts_run_limit_rows(self) -> None:
+        repo = "claude_commands"
+        _ = self.running(100, 2, age=30, fields={"repo": repo, "step": "gate"})
+        _ = self.running(200, 2, age=30, fields={"repo": repo, "step": "test-affected"})
+        _ = self.waiting(300, 2 * GIB, 20, repository_name=repo, step="test-affected")
+        _ = self.waiting(400, 2 * GIB, 10, repository_name=repo, step="test-affected")
+        self.processes[500] = "other"
+        _ = self.waiting(500, 2 * GIB, 5, repository_name="other", step="test-affected")
+        inputs = replace(self.snapshot_inputs(), host=admission_records.HostMemory(60 * GIB, 60 * GIB))
+        policy = replace(admission_policy_fixture(),
+            repository_runs=admission_records.RepositoryRunLimits({f"natedev.{repo}": 2}))
+        result = gate.admission_pass(inputs, inputs.now, policy)
+        self.assertEqual([row.decision.state for row in result.rows], ["hold", "hold", "admit"])
+        first, second, _ = result.policy.walk
+        # The second row waits behind the first row, so the run limit holds it too (rule 8).
+        hold = second.decision.order_hold
+        assert isinstance(hold, admission_records.HeldBehindHead)
+        self.assertEqual(admission_records.waiter_owner(hold.waiter), admission_records.waiter_owner(first.waiter))
+        self.assertEqual([entry.run_limit_line for entry in result.policy.walk],
+                         [gate.HeldByRunLimit(), gate.HeldByRunLimit(), gate.NotHeldByRunLimit()])
+        started = result.rows[2].owner
+        self.assertEqual(self.passed_by_started_owner(inputs, result), {started: gate.PassedRows(2, 0, 0, 0, 0, 0)})
+        head = result.policy.queued_head
+        assert isinstance(head, gate.QueuedHead)
+        # is_head is false: the first queued row waits for its run limit.
+        self.assertNotEqual(admission_records.waiter_owner(head.waiter), started)
+
+    def test_a_start_past_a_token_waiting_row_counts_a_cargo_token_row(self) -> None:
+        _ = self.waiting(300, 2 * GIB, 20, token_left_at=NOW.timestamp() - 60)
+        _ = self.waiting(400, 2 * GIB, 5)
+        inputs = replace(self.snapshot_inputs(), host=admission_records.HostMemory(60 * GIB, 60 * GIB))
+        result = gate.admission_pass(inputs, inputs.now, admission_policy_fixture())
+        self.assertEqual([row.decision.state for row in result.rows], ["hold", "admit"])
+        self.assertIsInstance(result.policy.walk[0].state, admission_records.TokenWaitingWaiter)
+        self.assertEqual(self.passed_by_started_owner(inputs, result),
+                         {result.rows[1].owner: gate.PassedRows(0, 1, 0, 0, 0, 0)})
+
+    def test_no_start_passes_a_local_row_that_waits_for_memory(self) -> None:
+        _ = self.running(100, 2, age=30)
+        _ = self.waiting(300, 70 * GIB, 20)
+        _ = self.waiting(400, 2 * GIB, 10)
+        self.processes[500] = "zero"
+        _ = self.waiting(500, 0, 5)
+        inputs = replace(self.snapshot_inputs(), host=admission_records.HostMemory(60 * GIB, 60 * GIB))
+        result = gate.admission_pass(inputs, inputs.now, admission_policy_fixture())
+        self.assertEqual([row.decision.state for row in result.rows], ["hold", "hold", "hold"])
+        # The count sees a fault: with the zero-need switch on, a start passes the memory rows.
+        with patch.object(gate, "ZERO_NEED_MAY_PASS", True):
+            fault = gate.admission_pass(inputs, inputs.now, admission_policy_fixture())
+        self.assertEqual([row.decision.state for row in fault.rows], ["hold", "hold", "admit"])
+        self.assertEqual(gate.passed_rows(fault.policy.walk, fault.rows[2].owner, inputs.pending_remote_starts),
+                         gate.PassedRows(0, 0, 0, 0, 0, 2))
+
+    def test_rows_behind_a_pending_remote_start_use_the_room_left_after_its_need(self) -> None:
+        # The head starts on another machine. It keeps its place and its need on natedev (List 705).
+        _ = self.waiting(300, 20 * GIB, 20)
+        _ = self.waiting(400, 2 * GIB, 10)
+        snapshot = replace(self.snapshot_inputs(), host=admission_records.HostMemory(60 * GIB, 60 * GIB))
+        head_row = snapshot.ordered[0][1]
+        inputs = replace(snapshot, pending_remote_starts=frozenset({admission_records.waiter_owner(head_row)}))
+        policy = admission_policy_fixture()
+        result = gate.admission_pass(inputs, inputs.now, policy)
+        self.assertEqual([row.decision.state for row in result.rows], ["hold", "admit"])
+        self.assertEqual(cast(admission_records.HeadAdmissionStatus, result.rows[0].reason).cause,
+                         admission_records.BehindHead("remote startup", head_row["since"], ""))
+        self.assertEqual(self.passed_by_started_owner(inputs, result),
+                         {result.rows[1].owner: gate.PassedRows(0, 0, 1, 0, 0, 0)})
+
+        # A row that fits only without the head's need waits for room, not for the head's order.
+        path, waiter = inputs.ordered[1]
+        large = replace(inputs, ordered=[inputs.ordered[0], (path, {**waiter, "need": 50 * GIB})])
+        alone = replace(large, ordered=large.ordered[1:], pending_remote_starts=frozenset())
+        self.assertEqual([row.decision.state for row in gate.admission_pass(alone, inputs.now, policy).rows], ["admit"])
+        held = gate.admission_pass(large, inputs.now, policy)
+        self.assertEqual([row.decision.state for row in held.rows], ["hold", "hold"])
+        behind = held.policy.walk[1].decision
+        self.assertIsInstance(behind.order_hold, admission_records.NoOrderHold)
+        self.assertIsInstance(behind.room.basis, admission_records.DoesNotFit)
+
     def test_verify_waiting_only_for_its_run_limit_does_not_hold_another_repository(self) -> None:
         _ = self.waiting(300, 2 * GIB, 20, repository_name="hana", step="nextest")
         _ = self.waiting(400, 2 * GIB, 10, repository_name="claude_commands", step="nextest")
@@ -6594,7 +6798,7 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
         super().setUp()
         self.config = self.root / "build_admission.conf"
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
-            **fake_memory_readings(self.root), "LINT_CONFIG_FILE": str(self.config.with_name("lint.conf")),
+            **fake_memory_readings(self.root),
         })))
         self.write_config()
         commit_config_fixture(self.config)

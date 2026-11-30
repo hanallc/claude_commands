@@ -19,7 +19,7 @@ The hierarchy connects the user's product choices to work in separate repository
 
 Morty, brain, and dwight have staff kind `producer` and no parent.
 They remain individual operators; their shared kind defines management.
-Each producer's job is in `<PRODUCER_FOLDER_ROOT>/<name>/README.md`.
+Each producer's job is in `<producer_folder_root>/<name>/README.md`.
 `commands/producer/greenlight.md` and `commands/producer/to_production.md` define production preparation separately.
 The [staff contract](staff-accessors.md#producer-rows-and-commands) defines their commands and document folders.
 
@@ -74,7 +74,7 @@ The roster, unit board, staff display, and cleanup consumers use this evidence.
 
 Unknown evidence retains its reason. Unrelated process diagnostics do not refuse a staff write about another member.
 The target's own live identity still refuses retirement. Unavailable peer evidence also retains the target.
-`unit_runs.report_anomaly` prints each repeated run anomaly once per process.
+`unit_runs.report_anomaly` prints each repeated run anomaly once per command. A `ContextVar` holds the printed messages, and verify_helper.py runs each command in a new context copy.
 A shared read through `worker_lifecycle.locked_state` creates no missing state folder.
 
 ### Assignment and result flow
@@ -133,7 +133,7 @@ A run whose owner has no staff row goes at once.
 | --- | --- |
 | Session discovery | `scripts/message/roster.py` reads local and peer evidence. |
 | One recipient | `scripts/message/send.py` resolves staff identity before selecting transport. |
-| Groups | `scripts/production/broadcast.py` selects roles, a production's unit directors, or a unit's workers. |
+| Groups | `scripts/production/broadcast.py` selects roles, a production's unit directors, or a unit's workers. It skips workers without an open session. |
 | Assignment status | `scripts/direct/board.sh` records worker status for the director. |
 | Native completion | `scripts/herdr/turn_end.py` saves the reply and sends its result notice. |
 | User question | `scripts/production/update_registration.py` records the question and its asker. |
@@ -157,6 +157,17 @@ Prerequisites retain that list qualification.
 Row commands accept both displayed IDs and existing list-based IDs.
 An ambiguous displayed ID requires `--list <path>`.
 Saved pins therefore survive attachment changes without copying or renumbering rows.
+
+`change_review.py withdraw --row <id> --reason <text>` records the caller's staff name and preserves any prior verdict.
+The event uses `unknown` when the current session has no staff name.
+Withdrawal of an open row keeps its staff ID, urgency, and check instructions.
+`reopen --row <id> --reason <text>` restores the row to To review.
+It keeps the row ID and review log. It adds an event with the caller's name and reason.
+The change queue uses the saved urgency and move-to-end time to order the row.
+The command refuses a row without a withdrawn verdict.
+If an older withdrawal lacks the saved urgency or check instructions, the command names the missing fields and refuses to reopen it.
+`correct-withdraw-who --row <id> --at <ISO timestamp> --who <staff name>` corrects one withdrawal event in either table.
+Use the full timestamp from the log, with its offset. The correction keeps the other log entries.
 
 `record_verdict` returns `VerdictRecorded`, `VerdictAlreadyRecorded`, or `VerdictConflict`.
 An identical retry repeats the result and scratch cleanup.
@@ -217,7 +228,7 @@ The director creates a model worktree for a parallel phase or trial project.
 The director runs `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>` after the checkpoint reaches origin.
 The director sends the reported paths to the showrunner as a removal list.
 Workers use numbered copies for tests and proofs that need source copies.
-Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_slots.py run --source <worktree> --commit <hash> --showrunner <name> --unit <unit> --work <word> --purpose <word> -- <command>`.
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --showrunner <name> --unit <unit> --work <word> --purpose <word> -- <command>`.
 Workers use `scratch.py new --worker [--name <word>]` only for downloads and files unrelated to builds, tests, gates, or source copies.
 Names have the form `<showrunner>-<unit>-<worker>-<suffix>[-<word>]` under `TMPDIR`.
 `scratch.worker_task(staff_id) -> str` names their shared task.

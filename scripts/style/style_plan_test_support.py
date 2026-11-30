@@ -41,6 +41,7 @@ from scripts.style import style_rules
 from scripts.production import staff, unit_config
 from scripts.production.cli_fixture import invoke_cli, process_boundary_for_case
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_unit_location, isolated_staff_file, recorded_showrunner
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
 REAL_RUN = subprocess.run
@@ -97,7 +98,6 @@ def run_style_command(root: Path, case: unittest.TestCase, command: list[str], *
                       encoding: str | None = None, errors: str | None = None,
                       input: str | None = None, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     """Run supported style commands directly and preserve required child processes."""
-    environment = dict(os.environ) if env is None else env
     directory = Path.cwd() if cwd is None else Path(cwd)
     module = None
     arguments = command[2:]
@@ -107,7 +107,8 @@ def run_style_command(root: Path, case: unittest.TestCase, command: list[str], *
     if module is style_plan and process_boundary_for_case(case):
         command = style_cli_command(Path(command[1]), *arguments)
         module = None
-    executable = Path(shutil.which(command[0], path=environment.get("PATH")) or command[0])
+    search_path = os.environ.get("PATH") if env is None else env.get("PATH")
+    executable = Path(shutil.which(command[0], path=search_path) or command[0])
     if executable.parent == root / "bin" and executable.name in fake_fmt.NAMES:
         module = ModuleType("style_plan_formatter_fixture")
         module.__file__ = str(executable)
@@ -133,6 +134,8 @@ def run_style_command(root: Path, case: unittest.TestCase, command: list[str], *
         return REAL_RUN(command, capture_output=capture_output, text=text, check=check, cwd=cwd, env=env,
                         stdin=stdin, stdout=stdout, stderr=stderr, encoding=encoding, errors=errors,
                         input=input, timeout=timeout)
+    # Copy the environment only for an in-process command. A git call takes the real run and needs no copy.
+    environment = dict(os.environ) if env is None else env
     result = invoke_cli(cast(ModuleType, module), main, arguments, environment, directory)
     if not capture_output:
         if stdout != subprocess.DEVNULL:
@@ -176,7 +179,7 @@ class StylePlanFixture(unittest.TestCase):
         fixture_parent = Path(tempfile.mkdtemp(prefix="style-plan-fixture-")).resolve()
         cls.addClassCleanup(shutil.rmtree, fixture_parent)
         environment = fixture_git_environment(fixture_parent)
-        for key in ("BASH_ENV", "RIPGREP_CONFIG_PATH", "STAFF_CONFIG"):
+        for key in ("BASH_ENV", "RIPGREP_CONFIG_PATH"):
             _ = environment.pop(key, None)
         _ = cast(object, cls.enterClassContext(mock.patch.dict(os.environ, environment, clear=True)))
         cls.template_repo = fixture_parent / "sample"
@@ -237,7 +240,7 @@ class StylePlanFixture(unittest.TestCase):
             **copies_environment(self.root),
             "HOME": str(self.root),
             "STYLE_LEDGER_STATE_DIR": str(self.root / "state"),
-            "HERDR_BIN": "/nonexistent/herdr",
+            "HERDR_BIN": MISSING_HERDR_BIN,
             "STYLE_HISTORY_NATE_STYLE_DIR": str(self.rule_dir.parent),
             fake_fmt.STATE: str(self.root / "fmt"),
             "PATH": str(self.root / "bin") + os.pathsep + os.environ.get("PATH", ""),
@@ -277,9 +280,9 @@ class StylePlanFixture(unittest.TestCase):
         self.doc = self.style / "docs/sample-style-production.md"
         parent = self.repo / "docs/product-production.md"
         parent.parent.mkdir(parents=True)
-        _ = parent.write_text(self.production("main", self.repo, ""))
+        _ = parent.write_text(self.production("main"))
         self.doc.parent.mkdir(parents=True)
-        _ = self.doc.write_text(self.production("style/main", self.style, str(parent)))
+        _ = self.doc.write_text(self.production("style/main"))
         self.style_units()
         self.plan = self.unit / "docs/style-production/units/names-unit.md"
         self.plan.parent.mkdir(parents=True)
@@ -288,9 +291,9 @@ class StylePlanFixture(unittest.TestCase):
         showrunner_plan.parent.mkdir(parents=True)
         _ = showrunner_plan.write_text(self.plan_header() + "Showrunner copy differs.\n")
 
-    def production(self, branch: str, checkout: Path, _parent: str) -> str:
+    def production(self, branch: str) -> str:
         return "\n".join([
-            "# Production", f"- **Merge branch:** {branch}", f"- **Showrunner checkout:** {checkout}",
+            "# Production", f"- **Merge branch:** {branch}",
             "- **Log:** docs/log.md", "- **Branch point:** main", "- **Kind:** style", "",
         ])
 

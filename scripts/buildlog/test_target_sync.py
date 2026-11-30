@@ -21,6 +21,7 @@ from scripts.buildlog import store
 from scripts.buildlog import sync
 from scripts.buildlog import vault_pull
 from scripts.buildlog.test_index import point_root_at
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 
 
 class TargetSyncTests(unittest.TestCase):
@@ -38,6 +39,7 @@ class TargetSyncTests(unittest.TestCase):
         self.commands = []
         self.unavailable = set()
         self.failed_pushes = set()
+        _ = write_config_fixture(temporary / "user_zone.conf")
         for name in ("mac", "spare"):
             _ = (temporary / f"{name}.conf").write_text(f"host=fake-{name}\nci_repo=\n")
         _ = self.registry.write_text(
@@ -48,11 +50,12 @@ class TargetSyncTests(unittest.TestCase):
             + "sync.hosts.mac=Mac,Nates-MacBook-Pro-2023\nsync.hosts.spare=spare-build\n"
             + "sync.hosts.natedev=natedev\n"
             + "# whole: 0..10\nvault.lock_retries=5\n"
+            + UNREACHABLE_WAIT_FIXTURE
             + "# range: 0..5\nvault.lock_retry_delay_s=3\n"
         )
         point_root_at(self, self.root)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            "HOME": str(temporary), "BUILD_TARGETS_CONFIG": str(self.registry), "BUILDLOG_PEER": "",
+            "HOME": str(temporary), "BUILDLOG_PEER": "",
             "CONF_DIR": str(temporary),
         })))
         _ = self.enterContext(mock.patch.object(store, "host_name", return_value="natedev"))
@@ -232,6 +235,14 @@ class TargetSyncTests(unittest.TestCase):
         self.assertEqual(self.exchange(), 0)
 
         self.assertEqual([timeout for argv, timeout in self.commands if argv[0] == "ssh"], [13, 13])
+
+    def test_sync_settings_use_the_code_checkout_without_conf_dir(self) -> None:
+        configuration = Path(record.__file__).resolve().parents[2] / "config/build_targets.conf"
+        with mock.patch.dict(os.environ):
+            del os.environ["CONF_DIR"]
+            with mock.patch("scripts.lib.conf.read") as read:
+                _ = record.sync_config()
+        read.assert_called_once_with(configuration)
 
     def test_pause_prevents_every_peer_command_and_keeps_success_state(self) -> None:
         self.assertEqual(self.exchange(), 0)

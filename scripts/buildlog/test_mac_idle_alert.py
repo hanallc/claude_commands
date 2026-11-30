@@ -24,6 +24,23 @@ use_test_log()
 
 
 class SavedAlertTests(unittest.TestCase):
+    def test_unreachable_alert_describes_the_last_failure_after_backoff(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = write_idle_config(Path(directory))
+            path = write_idle_alert(Path(directory), 1600)
+            row = cast(dict[str, object], json.loads(path.read_text()))
+            row.update(state="unreachable", cause="", until=1560, waiting=2)
+            _ = path.write_text(json.dumps(row))
+
+            with mock.patch.dict(os.environ, {"CONF_DIR": str(config.parent)}):
+                zone = ZoneInfo("UTC")
+                self.assertEqual(mac_idle_alert.alert_line(path, 1559, zone),
+                                 "MAC UNREACHABLE until 00:26: 2 steps wait for the Mac.")
+                for now in (1560, 1600):
+                    with self.subTest(now=now):
+                        self.assertEqual(mac_idle_alert.alert_line(path, now, zone),
+                                         "MAC UNREACHABLE: the last probe failed: 2 steps wait for the Mac.")
+
     def test_free_alert_names_kept_claims_and_uses_the_waiting_count(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config = write_idle_config(Path(directory))
@@ -125,12 +142,12 @@ class SavedAlertTests(unittest.TestCase):
 class MacIdleConfigTests(unittest.TestCase):
     def test_conf_dir_values_apply_without_a_second_read(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            path = write_idle_config(Path(directory), "alert_seconds=7\npush_seconds=11\n"
+            path = write_idle_config(Path(directory), "alert_seconds=7\n"
                                      + "stale_seconds=13\nrepeat_minutes=17\nsend_timeout_s=19\n")
             with mock.patch.dict(os.environ, {"CONF_DIR": directory, "MAC_TEST_CONFIG": "/unused"}), \
                  mock.patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as read:
                 settings = mac_idle_alert.read_idle_config()
-            self.assertEqual(settings, mac_idle_alert.MacIdleConfig(7, 11, 13, 17, 19))
+            self.assertEqual(settings, mac_idle_alert.MacIdleConfig(7, 13, 17, 19))
             self.assertEqual([call.args[0] for call in read.call_args_list], [path])
 
     def test_invalid_values_recover_from_history_without_code_defaults(self) -> None:
@@ -153,7 +170,7 @@ class MacIdleConfigTests(unittest.TestCase):
             path = Path(directory) / "mac_test.conf"
             with redirect_stderr(io.StringIO()), self.assertRaises(conf.Unusable):
                 _ = mac_idle_alert.read_idle_config()
-            for key in ("alert_seconds", "push_seconds", "stale_seconds", "repeat_minutes", "send_timeout_s"):
+            for key in ("alert_seconds", "stale_seconds", "repeat_minutes", "send_timeout_s"):
                 for value in ("0", "-1", "nan", "inf", "bad"):
                     with self.subTest(key=key, value=value):
                         _ = write_idle_config(Path(directory), f"{key}={value}\n")

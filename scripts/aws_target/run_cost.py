@@ -10,9 +10,10 @@ from enum import Enum
 import json
 from pathlib import Path
 from statistics import median
+import sys
 from typing import cast
 
-from scripts.aws_target import hana_spend, ledger
+from scripts.aws_target import config, hana_spend, ledger
 from scripts.aws_target.ledger import gate_vcpus as gate_vcpus
 from scripts.aws_target.measurement import number
 from scripts.lib import conf
@@ -115,7 +116,8 @@ def gate_runs(book: ledger.CostLedger, start: datetime, end: datetime, home: str
     return runs_from_rows(book.launches(), start, end, home)
 
 
-def runs_from_rows(rows: Sequence[dict[str, object]], start: datetime, end: datetime, home: str) -> GateRuns:
+def runs_from_rows(rows: Sequence[Mapping[str, object]], start: datetime, end: datetime, home: str, *,
+                   include_fallbacks: bool = True) -> GateRuns:
     launched = {str(row.get('attempt', '')): row for row in rows if row.get('result') == 'launched' and 'mode' in row}
     runs: list[FinishedGateRun] = []
     fallbacks: list[tuple[datetime, dict[str, object]]] = []
@@ -127,8 +129,8 @@ def runs_from_rows(rows: Sequence[dict[str, object]], start: datetime, end: date
         mode = row.get('mode')
         if isinstance(mode, str):
             mode = _run_kind(mode)
-        if row.get('result') == 'fallback':
-            fallbacks.append((at, {**row, 'mode': mode} if isinstance(mode, str) else row))
+        if include_fallbacks and row.get('result') == 'fallback':
+            fallbacks.append((at, {**row, 'mode': mode} if isinstance(mode, str) else dict(row)))
         if 'mode' not in row:
             omitted += 1
         elif row.get('result') == 'finished':
@@ -146,17 +148,43 @@ def runs_from_rows(rows: Sequence[dict[str, object]], start: datetime, end: date
 
 DayKey = tuple[str, str, str]
 BilledKey = tuple[str, str, str, str]
+BillSettlementPolicy = config.SpendingSettings | config.MeasurementUnavailable
 
 
-def billed_readings(book: ledger.CostLedger, start: datetime, end: datetime) -> list[ledger.ChargeRead]:
-    """The bill reads of the UTC days in [start, end) that have a bill."""
-    return [reading for reading in book.read_bills()
-            if start.date().isoformat() <= reading.day < end.date().isoformat() and ledger.is_billed_day(reading)]
+class UseAccountBillSettlementPolicy(Enum):
+    CURRENT = 'current'
 
 
-def spot_bills(book: ledger.CostLedger, start: datetime, end: datetime) -> dict[tuple[str, str, str], tuple[Decimal, Decimal]]:
+def read_bill_settlement_policy(configuration: conf.ConfigRead) -> BillSettlementPolicy:
+    """Read the policy from the caller's configuration."""
+    try:
+        return config.read_settings(configuration)
+    except (OSError, ValueError, ArithmeticError) as error:
+        print(f'AWS bill settlement unavailable: {error}', file=sys.stderr)
+        return config.MeasurementUnavailable(str(error))
+
+
+def read_account_bill_settlement_policy() -> BillSettlementPolicy:
+    return read_bill_settlement_policy(conf.read(config.account_settings_path()))
+
+
+def billed_readings(book: ledger.CostLedger, start: datetime, end: datetime, *, now: int,
+                    settlement: BillSettlementPolicy,
+                    invalid_files: ledger.InvalidChargeFilePolicy) -> list[ledger.ChargeRead]:
+    """Read the settled UTC bills in [start, end)."""
+    if isinstance(settlement, config.MeasurementUnavailable):
+        return []
+    first, last = start.date().isoformat(), end.date().isoformat()
+    readings = book.read_settled_bills(settlement, now, invalid_files=invalid_files)
+    return [reading for reading in readings if first <= reading.day < last]
+
+
+def spot_bills(book: ledger.CostLedger, start: datetime, end: datetime, *, now: int,
+               settlement: BillSettlementPolicy,
+               invalid_files: ledger.InvalidChargeFilePolicy) -> dict[DayKey, tuple[Decimal, Decimal]]:
     """The billed Spot USD and box hours for each type, region and day in [start, end)."""
-    return bills_from_readings(billed_readings(book, start, end))
+    return bills_from_readings(billed_readings(book, start, end, now=now, settlement=settlement,
+                                             invalid_files=invalid_files))
 
 
 def _spot_usage_key(usage_type: str) -> tuple[str, str] | None:
@@ -297,18 +325,20 @@ def _box_hours(snapshot: ledger.LedgerEvidence, start: datetime, end: datetime, 
 
 
 def day_hours_checks(book: ledger.CostLedger, start: datetime, end: datetime, home: str, builder: str,
-                     scope: SpotHoursScope, max_ratio: Decimal) -> dict[DayKey, HoursCheck]:
+                     scope: SpotHoursScope, max_ratio: Decimal, *,
+                     settlement: BillSettlementPolicy) -> dict[DayKey, HoursCheck]:
     """Check each type in scope by region and UTC day in the window.
 
     A bill without Spot usage for a type counts as zero hours."""
-    readings = billed_readings(book, start, end)
+    now = int(end.timestamp())
+    readings = billed_readings(book, start, end, now=now, settlement=settlement,
+                               invalid_files=ledger.InvalidChargeFilePolicy.SKIP)
     read_days = {reading.day for reading in readings}
     bills = bills_from_readings(readings)
     snapshot = book.read_snapshot()
     boxes = _box_hours(snapshot, start, end, home, builder)
     reserved_by_region: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     seen_generations: set[int] = set()
-    now = int(end.timestamp())
     for exposure in snapshot.hana_compute:
         if exposure.generation in seen_generations or not ledger.hana_compute_counts(snapshot, exposure):
             continue
@@ -327,11 +357,12 @@ def day_hours_checks(book: ledger.CostLedger, start: datetime, end: datetime, ho
 
 
 def hours_checks(book: ledger.CostLedger, start: datetime, end: datetime, home: str, builder: str,
-                 scope: SpotHoursScope, max_ratio: Decimal) -> dict[tuple[str, str], HoursCheck]:
+                 scope: SpotHoursScope, max_ratio: Decimal, *,
+                 settlement: BillSettlementPolicy) -> dict[tuple[str, str], HoursCheck]:
     """The hours check of each type in sizes and region, summed over the days in [start, end) with a bill."""
     billed: dict[tuple[str, str], list[HoursCheck]] = defaultdict(list)
     unbilled: dict[tuple[str, str], list[HoursCheck]] = defaultdict(list)
-    daily = day_hours_checks(book, start, end, home, builder, scope, max_ratio)
+    daily = day_hours_checks(book, start, end, home, builder, scope, max_ratio, settlement=settlement)
     for (size, region, _day), check in daily.items():
         (unbilled if check.billed_hours is None else billed)[size, region].append(check)
     checks: dict[tuple[str, str], HoursCheck] = {}
@@ -531,17 +562,19 @@ def gate_launch_history(directory: Path, now: float, window_seconds: int) -> tup
 @dataclass(frozen=True)
 class PlacementRunHistory:
     """Launch rows for capacity checks and run evidence for placement pricing."""
-    launch_rows: tuple[dict[str, object], ...]
+    launch_rows: tuple[Mapping[str, object], ...]
     evidence: RunEvidence
 
 
-def read_placement_run_history(directory: Path, now: float, values: conf.ConfigRead,
+def read_placement_run_history(source: Path | ledger.GateSpendingSnapshot, now: float, values: conf.ConfigRead,
                                policy: conf.ConfigRead, home: str) -> PlacementRunHistory:
     """Read the launch window once and build evidence for the run window."""
     max_age = policy.whole('price_max_age_seconds')
     cooldown = values.whole('capacity_cooldown_seconds')
     days = policy.whole('run_cost_days')
-    rows = gate_launch_history(directory, now, max(max_age, cooldown, days * 86400))
+    window = max(max_age, cooldown, days * 86400)
+    rows = (gate_launch_history(source, now, window) if isinstance(source, Path)
+            else tuple(source.recent_launches(now - window, now)))
     end = datetime.fromtimestamp(now, UTC)
     return PlacementRunHistory(rows, run_evidence(rows, end - timedelta(days=days), end, home))
 
@@ -574,7 +607,6 @@ def read_gate_pricing_inputs(directory: Path, now: int, values: conf.ConfigRead,
 @dataclass(frozen=True)
 class GateVariantEligibility:
     variants: tuple[GateLaunchVariant, ...]
-    prices: dict[GateLaunchVariant, Decimal]
     slow_box_seconds: dict[tuple[str, str], Decimal]
 
 
@@ -589,15 +621,12 @@ def slow_gate_types(
 
 
 def gate_variant_eligibility(
-    deployed: Sequence[GateLaunchVariant], directory: Path, evidence: RunEvidence, mode: str,
-    *, now: float, max_age: int, max_gate_minutes: int, live_prices: Sequence[ledger.RegionalSpotPrice] = (),
+    deployed: Sequence[GateLaunchVariant], evidence: RunEvidence, mode: str, *, max_gate_minutes: int,
 ) -> GateVariantEligibility:
-    """Filter deployed variants by median time and match prices by region, type, and zone."""
-    zone_prices = current_zone_prices(directory, now, max_age)
-    zone_prices.update({(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices})
+    """Exclude each type and region whose median box time exceeds the limit for this mode."""
     slow = slow_gate_types(deployed, evidence, (mode,), max_gate_minutes)
     variants = tuple(variant for variant in deployed if (variant.instance_type, variant.region) not in slow)
-    return GateVariantEligibility(variants, deployed_gate_prices(variants, zone_prices), slow)
+    return GateVariantEligibility(variants, slow)
 
 
 def gate_comparisons(directory: Path, now: int, values: conf.ConfigRead,
@@ -648,11 +677,11 @@ def read_gate_run_history(book: ledger.CostLedger, start: datetime, end: datetim
     return GateRunHistory(runs, _run_evidence(runs, rows, start, end, home))
 
 
-def run_evidence(rows: Sequence[dict[str, object]], start: datetime, end: datetime, home: str) -> RunEvidence:
-    return _run_evidence(runs_from_rows(rows, start, end, home).runs, rows, start, end, home)
+def run_evidence(rows: Sequence[Mapping[str, object]], start: datetime, end: datetime, home: str) -> RunEvidence:
+    return _run_evidence(runs_from_rows(rows, start, end, home, include_fallbacks=False).runs, rows, start, end, home)
 
 
-def _run_evidence(runs: Sequence[FinishedGateRun], rows: Sequence[dict[str, object]],
+def _run_evidence(runs: Sequence[FinishedGateRun], rows: Sequence[Mapping[str, object]],
                   start: datetime, end: datetime, home: str) -> RunEvidence:
     by_region: dict[tuple[str, str, str], list[Decimal]] = defaultdict(list)
     by_type: dict[tuple[str, str], list[Decimal]] = defaultdict(list)

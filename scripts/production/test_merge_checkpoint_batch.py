@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import gzip
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path
 import re
 import shlex
 import shutil
 import subprocess
 import unittest
-from typing import final
+from typing import NamedTuple, final
 from unittest.mock import patch
 
-from scripts.production import land_runs, merge_checkpoint, staff
+from scripts.buildlog import record as build_record
+from scripts.production import checkpoint_gate, land_runs, merge_checkpoint, staff
 from scripts.production.staff_test_support import recorded_showrunner, unit_membership
 from scripts.lib import atomic_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -27,6 +31,20 @@ def gate_log_pattern(scratch: Path, commit: str) -> str:
 
 def setUpModule() -> None:
     configure_test_environment()
+
+
+def is_checkpoint_merge(arguments: tuple[str, ...]) -> bool:
+    return arguments[:1] == ("merge",) and "--no-ff" in arguments
+
+
+RED_MODULE = "production/test_row_drop.py"
+
+
+class RowDropRun(NamedTuple):
+    probe: bool
+    alpha: bool
+    beta: bool
+    main: bool
 
 
 @final
@@ -89,11 +107,10 @@ with Path(''' + repr(str(self.state / "pushed-refs")) + ''').open("a") as output
                 if outcome in ("separate lists", "second list fails", "second directory sync fails"):
                     other_checkout = self.root / "other-production"
                     _ = self.git("init", "-b", "main", str(other_checkout))
-                    other_doc = self.root / "other-production.md"
+                    other_doc = other_checkout / "other-production.md"
                     beta_review = review.with_name("change-review - other.md")
                     beta_log = other_checkout / "production.log"
                     _ = other_doc.write_text(f"- **Repository:** `{other_checkout}`\n"
-                                           + f"- **Showrunner checkout:** `{other_checkout}`\n"
                                            + "- **Merge branch:** main\n- **Log:** production.log\n"
                                            + f"- **Change review:** `{beta_review}`\n")
                     owner = recorded_showrunner("other", other_doc)
@@ -313,6 +330,25 @@ subprocess.run(["git", "-C", {str(self.root / "main-fix-writer")!r}, "push", "or
         self.assertEqual(self.events("checkpoint-test"), [])
         self.assertEqual(self.git("status", "--porcelain"), "")
 
+    def test_later_rows_name_the_held_row_and_say_they_did_not_run(self) -> None:
+        first = self.checkpoint("src/alpha.txt", "Code in a shrink\n", subject="shrink")
+        second = self.beta_checkpoint("src/beta.txt", "Beta checkpoint\n")
+        third = self.checkpoint("src/third.txt", "Third checkpoint\n")
+        start = self.git("rev-parse", "HEAD")
+
+        result = self.land_batch([self.batch_line("alpha", "2", first, "--shrink"),
+                                  self.batch_line("beta", "5", second), self.batch_line("alpha", "3", third)])
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        notices = [line for line in result.stdout.splitlines() if line.startswith("send ")]
+        self.assertEqual(len(notices), 3, result.stdout)
+        self.assertIn(f"send alpha: phase 2 ({first[:12]}): shrink paths must be", notices[0])
+        detail = f"Not run because alpha phase 2 ({first[:12]}) was held."
+        self.assertEqual(notices[1:], [f"send beta: phase 5 ({second[:12]}): {detail}",
+                                       f"send alpha: phase 3 ({third[:12]}): {detail}"])
+        self.assertEqual(self.events("checkpoint-test"), [])
+        self.assert_rolled_back(start)
+
     def test_batch_preserves_an_open_merge_and_its_staged_resolution(self) -> None:
         start = self.git("rev-parse", "HEAD")
         first = self.checkpoint(content="alpha batch side\n")
@@ -391,7 +427,7 @@ subprocess.run(["git", "-C", {str(self.root / "main-fix-writer")!r}, "push", "or
                         elif args[:2] == ("reset", "--keep"):
                             cleanup.append("reset")
                     result = git(checkout, *args)
-                    if args == ("merge", "--no-ff", "-m", "Merge origin/main into production", main):
+                    if is_checkpoint_merge(args) and args[-1] == main:
                         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                         conflict_tips.append(self.git("rev-parse", "HEAD"))
                         if fault == "origin moves":
@@ -525,7 +561,7 @@ Path({str(saved_index)!r}).write_bytes(Path(".git/index").read_bytes())
                 git = merge_checkpoint.git
 
                 def git_with_fault(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
-                    attempted_merge = args[:2] == ("merge", "--no-ff")
+                    attempted_merge = is_checkpoint_merge(args)
                     if attempted_merge:
                         self.assertEqual(self.batch_record().read_text().splitlines()[-1], f"in-flight\t{args[-1]}")
                     if hook_rejects and attempted_merge and args[-1] == hook_target:
@@ -633,7 +669,7 @@ raise SystemExit(1)
         git = merge_checkpoint.git
 
         def fail_after_autostash(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
-            if args[:2] == ("merge", "--no-ff") and args[-1] == main:
+            if is_checkpoint_merge(args) and args[-1] == main:
                 self.assertEqual(self.git("rev-parse", "HEAD"), published)
                 self.assertFalse(merge_head.exists())
                 self.write(self.checkout, "src/beta.txt", "local edit\n")
@@ -960,6 +996,241 @@ raise SystemExit(1)
         self.assertFalse(self.batch_record().exists())
         self.assertEqual(self.receipts(), [])
 
+    def prepare_row_drop(self, *, dependent: bool = False) -> tuple[str, str, str, list[str]]:
+        self.promotions = str(self.promote)
+        self.production_doc(merge_tests_line="- **Merge tests:** "
+                            + "`python3 scripts/production/gate.py --tests-only` and `checkpoint-test`")
+        self.env.update(GATE_STATE_DIR=str(self.root / "gate-state"), BUILDLOG_DIR=str(self.root / "buildlog"))
+        start = self.git("rev-parse", "HEAD")
+        alpha = self.checkpoint("src/drop-alpha.txt", "alpha fault\n")
+        if dependent:
+            _ = self.git("merge", "--ff-only", alpha, cwd=self.other)
+        beta = self.beta_checkpoint("src/keep-beta.txt", "beta change\n")
+        return start, alpha, beta, [self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)]
+
+    def row_drop_gate(self, runs: list[RowDropRun], *, both_red: bool = False, survivor_red: bool = False,
+                      move_main: bool = False, resumed: bool = False) -> Callable[..., subprocess.CompletedProcess[str]]:
+        run_test_command = checkpoint_gate.run_test_command
+
+        def run(command: list[str], folder: Path, *, merge_head: str = "",
+                raise_start_errors: bool = False) -> subprocess.CompletedProcess[str]:
+            if not checkpoint_gate.runs_merge_gate(command):
+                return run_test_command(command, folder, merge_head=merge_head, raise_start_errors=raise_start_errors)
+            probe = "--module" in command
+            if probe:
+                self.assertNotEqual(folder, self.checkout)
+                self.assertEqual(command[command.index("--module") + 1:], [RED_MODULE])
+                self.assertIn("--tests-only", command)
+                self.assertEqual(self.git("rev-parse", "production", cwd=self.origin),
+                                 self.git("rev-parse", "origin/production"))
+            alpha = (folder / "src/drop-alpha.txt").exists()
+            beta = (folder / "src/keep-beta.txt").exists()
+            main = (folder / "src/main-moved.txt").exists()
+            runs.append(RowDropRun(probe, alpha, beta, main))
+            red = alpha or both_red and beta or (folder / "src/base-red.txt").exists()
+            if not probe and beta and not alpha:
+                expected_rows = {"alpha 2", "beta 2"} if resumed else {"beta 2"}
+                self.assertEqual(set(land_runs.running_lands().values()), expected_rows)
+                if move_main and not main:
+                    _ = self.push_main_change("src/main-moved.txt", "new main change\n")
+                red = red or survivor_red
+            output = f"--- {RED_MODULE} exit=1 ---\nfixture test failure\n" if red else ""
+            return subprocess.CompletedProcess(command, int(red), output, "")
+
+        return run
+
+    @contextmanager
+    def mock_row_drop_gate(self, run: Callable[..., subprocess.CompletedProcess[str]]) -> Generator[None]:
+        def run_probe(command: list[str], folder: Path, _locks: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
+            return run(command, folder)
+
+        with (patch.object(checkpoint_gate, "run_test_command", side_effect=run),
+              patch.object(checkpoint_gate, "run_gate_step_command", side_effect=run_probe)):
+            yield
+
+    def test_persistent_red_drops_only_its_owner_and_full_gates_survivors(self) -> None:
+        start, _, beta, rows = self.prepare_row_drop()
+        runs: list[RowDropRun] = []
+        with self.mock_row_drop_gate(self.row_drop_gate(runs)):
+            result = self.land_batch(rows)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        _ = self.assert_landed(start, [beta])
+        self.assertEqual(runs[0], RowDropRun(False, True, True, False))
+        self.assertEqual(runs[1], RowDropRun(True, False, False, False))
+        self.assertCountEqual(runs[2:4], [RowDropRun(True, True, False, False), RowDropRun(True, False, True, False)])
+        self.assertEqual(runs[4:], [RowDropRun(False, False, True, False)])
+        self.assertEqual(self.events("checkpoint-test"), [[]])
+
+    def test_red_base_or_two_red_rows_keeps_todays_stop(self) -> None:
+        for red_base in (True, False):
+            with self.subTest(red_base=red_base):
+                shutil.rmtree(self.root)
+                _ = shutil.copytree(self.fixture_snapshot, self.root)
+                self.bind_fixture(self.root)
+                start, _, _, rows = self.prepare_row_drop()
+                if red_base:
+                    _ = self.push_main_change("src/base-red.txt", "base fault\n")
+                runs: list[RowDropRun] = []
+                with self.mock_row_drop_gate(self.row_drop_gate(runs, both_red=not red_base)):
+                    result = self.land_batch(rows)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assert_rolled_back(start)
+                self.assertEqual(runs[1:2], [RowDropRun(True, False, False, False)])
+                self.assertEqual(len(runs), 2 if red_base else 4)
+                self.assertIn("send alpha:", result.stdout)
+                self.assertIn("send beta:", result.stdout)
+
+    def test_survivor_with_dropped_ancestor_keeps_todays_stop(self) -> None:
+        start, alpha, beta, rows = self.prepare_row_drop(dependent=True)
+        self.assertEqual(self.git("merge-base", alpha, beta), alpha)
+        runs: list[RowDropRun] = []
+        with self.mock_row_drop_gate(self.row_drop_gate(runs)):
+            result = self.land_batch(rows)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assert_rolled_back(start)
+        self.assertIn("send alpha:", result.stdout)
+        self.assertIn("send beta:", result.stdout)
+        self.assertIn("ancestor", result.stdout)
+
+    def test_survivor_gate_red_prevents_publication(self) -> None:
+        start, _, _, rows = self.prepare_row_drop()
+        runs: list[RowDropRun] = []
+        with self.mock_row_drop_gate(self.row_drop_gate(runs, survivor_red=True)):
+            result = self.land_batch(rows)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assert_rolled_back(start)
+        self.assertEqual(runs[-1], RowDropRun(False, False, True, False))
+        self.assertEqual(sum(run.probe for run in runs), 3)
+        self.assertEqual(result.stdout.count("send alpha:"), 1)
+        self.assertEqual(result.stdout.count("send beta:"), 1)
+
+    def test_interrupted_red_batch_stops_and_retries_all_rows(self) -> None:
+        for survivors, beta_first in ((False, False), (True, False), (True, True)):
+            with self.subTest(survivors=survivors, beta_first=beta_first):
+                shutil.rmtree(self.root)
+                _ = shutil.copytree(self.fixture_snapshot, self.root)
+                self.bind_fixture(self.root)
+                start, alpha, beta, rows = self.prepare_row_drop()
+                if beta_first:
+                    rows.reverse()
+                runs: list[RowDropRun] = []
+                gate = self.row_drop_gate(runs)
+                resend_gate = self.row_drop_gate(runs, survivor_red=survivors, resumed=survivors)
+
+                def interrupt(command: list[str], folder: Path, *, merge_head: str = "",
+                              raise_start_errors: bool = False) -> subprocess.CompletedProcess[str]:
+                    if (checkpoint_gate.runs_merge_gate(command) and "--module" not in command
+                            and (not survivors or not (folder / "src/drop-alpha.txt").exists())):
+                        raise KeyboardInterrupt
+                    return gate(command, folder, merge_head=merge_head, raise_start_errors=raise_start_errors)
+
+                with self.mock_row_drop_gate(gate):
+                    with (patch.object(checkpoint_gate, "run_test_command", side_effect=interrupt),
+                          self.assertRaises(KeyboardInterrupt)):
+                        _ = self.land_batch(rows)
+                    record = self.batch_record()
+                    if survivors:
+                        self.assertEqual(self.git("rev-parse", "HEAD^2"), beta)
+                        recorded = record.read_text().splitlines()
+                        expected = [beta, alpha] if beta_first else [alpha, beta]
+                        self.assertEqual([line.split("\t", 1)[0] for line in recorded], [*expected, "in-flight"])
+                    self.assertNotIn("\ndrop\t", record.read_text())
+                    self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
+                    runs.clear()
+                    with self.mock_row_drop_gate(resend_gate):
+                        retry = self.land_batch(rows)
+                    self.assertEqual(retry.returncode, 1, retry.stdout + retry.stderr)
+                    if survivors:
+                        self.assertIn("batch: resume — beta phase 2 is already merged", retry.stdout)
+                    self.assertNotIn("batch: dropped", retry.stdout)
+                    self.assertIn("send alpha:", retry.stdout)
+                    self.assertIn("send beta:", retry.stdout)
+                    self.assertEqual(runs, [RowDropRun(False, not survivors, True, False)])
+                    self.assert_rolled_back(start)
+                    runs.clear()
+                    retry = self.land_batch(rows)
+                self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+                self.assertEqual(runs[0], RowDropRun(False, True, True, False))
+                self.assertEqual(runs[-1], RowDropRun(False, False, True, False))
+                self.assertEqual(sum(run.probe for run in runs), 3)
+                _ = self.assert_landed(start, [beta])
+                self.assertFalse(record.exists())
+
+    def test_crash_resume_of_partial_batch_red_stops_all_rows(self) -> None:
+        start, alpha, beta, rows = self.prepare_row_drop()
+        runs: list[RowDropRun] = []
+        merge = merge_checkpoint.merge
+
+        def interrupt(
+            request: merge_checkpoint.MergeRequest, *,
+            batch_checkout: merge_checkpoint.ResetBatchCheckout | merge_checkpoint.KeepBatchCheckout,
+        ) -> str:
+            assert isinstance(batch_checkout, merge_checkpoint.ResetBatchCheckout)
+            if batch_checkout.dropped_commit:
+                self.assertEqual(batch_checkout.dropped_commit, alpha)
+                self.assertEqual(request.commit, beta)
+                self.assertEqual(self.git("rev-parse", "HEAD"), start)
+                self.assertFalse((self.checkout / ".git/MERGE_HEAD").exists())
+                raise KeyboardInterrupt
+            return merge(request, batch_checkout=batch_checkout)
+
+        with self.mock_row_drop_gate(self.row_drop_gate(runs)):
+            with (patch.object(merge_checkpoint, "merge", side_effect=interrupt),
+                  self.assertRaises(KeyboardInterrupt)):
+                _ = self.land_batch(rows)
+            record = self.batch_record()
+            saved = record.read_text() if record.exists() else ""
+            self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
+            runs.clear()
+            resend = self.land_batch(rows)
+
+        self.assertEqual(resend.returncode, 1, resend.stdout + resend.stderr)
+        self.assertEqual(saved.splitlines(), [f"{alpha}\t{rows[0]}", f"{beta}\t{rows[1]}", "in-flight\t-"])
+        self.assertIn("send alpha:", resend.stdout)
+        self.assertIn("send beta:", resend.stdout)
+        self.assertNotIn("batch: dropped", resend.stdout)
+        self.assertEqual(runs, [RowDropRun(False, True, True, False)])
+        self.assert_rolled_back(start)
+
+    def test_dropped_row_gets_result_send_line_and_kept_log(self) -> None:
+        _, alpha, beta, rows = self.prepare_row_drop()
+        with self.mock_row_drop_gate(self.row_drop_gate([])):
+            result = self.land_batch(rows)
+        with patch.dict("os.environ", self.env):
+            results = land_runs.last_results()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"batch: dropped — alpha phase 2 ({alpha[:12]})", result.stdout.splitlines())
+        self.assertFalse(results[alpha]["landed"])
+        self.assertEqual(results[alpha]["state"], "dropped")
+        self.assertIn(RED_MODULE, results[alpha]["detail"])
+        self.assertTrue(results[beta]["landed"])
+        log, = (self.root / "buildlog").rglob("*.log.gz")
+        self.assertIn("fixture test failure", gzip.decompress(log.read_bytes()).decode())
+        notice, = (line for line in result.stdout.splitlines() if line.startswith("send alpha:"))
+        self.assertIn(str(log), notice)
+        self.assertIn(str(log), results[alpha]["detail"])
+
+    def test_failed_probe_log_save_rolls_back_the_batch(self) -> None:
+        start, _, _, rows = self.prepare_row_drop()
+        with (self.mock_row_drop_gate(self.row_drop_gate([])),
+              patch.object(build_record, "keep_log", side_effect=OSError("log write refused"))):
+            result = self.land_batch(rows)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("could not keep the batch test log: log write refused", result.stdout)
+        self.assert_rolled_back(start)
+
+    def test_main_move_requires_survivor_retest(self) -> None:
+        _, _, beta, rows = self.prepare_row_drop()
+        runs: list[RowDropRun] = []
+        with self.mock_row_drop_gate(self.row_drop_gate(runs, move_main=True)):
+            result = self.land_batch(rows)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(runs[-2:], [RowDropRun(False, False, True, False), RowDropRun(False, False, True, True)])
+        self.assertEqual(self.events("checkpoint-test"), [[], []])
+        main = self.git("rev-parse", "HEAD^2")
+        self.assertEqual([row["source_checkpoint"] for row in self.receipts()], [beta, main])
+        self.assertEqual(self.git("show", "HEAD:src/main-moved.txt"), "new main change")
+
     def assert_red_batch(self, result: subprocess.CompletedProcess[str], alpha: str, beta: str) -> None:
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         notices = [line for line in result.stdout.splitlines() if line.startswith("send ")]
@@ -1029,6 +1300,8 @@ if not trigger.is_file():
     raise SystemExit(0)
 trigger.write_text("formatted\n")
 subprocess.run(["git", "commit", "-am", "Format alpha"], check=True, timeout=TEST_HANG_GUARD_SECS)
+trigger.write_text("formatted again\n")
+subprocess.run(["git", "commit", "--amend", "-a", "--no-edit"], check=True, timeout=TEST_HANG_GUARD_SECS)
 formatter = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=TEST_HANG_GUARD_SECS)
 (state / "formatter-tip").write_text(formatter.strip())
 print("=== STEP: taplo ===", flush=True)
@@ -1041,6 +1314,7 @@ raise SystemExit(1)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         formatter = (self.state / "formatter-tip").read_text()
         self.assertEqual(self.git("show", "-s", "--format=%s", formatter), "Format alpha")
+        self.assertEqual(self.git("show", f"{formatter}:src/formatter-trigger.txt"), "formatted again")
         self.assertIn("error: invalid TOML", result.stdout)
         notices = [line for line in result.stdout.splitlines() if line.startswith("send ")]
         self.assertEqual([line.split(":", 1)[0] for line in notices], ["send alpha", "send beta"])
@@ -1049,6 +1323,64 @@ raise SystemExit(1)
         next_item = self.land_batch([self.batch_line("beta", "2", beta)])
         self.assertEqual(next_item.returncode, 0, next_item.stdout + next_item.stderr)
         _ = self.assert_landed(start, [beta])
+
+    def test_formatter_rollback_keeps_an_intervening_operator_commit(self) -> None:
+        self.push = "validate_and_push"
+        self.production_doc()
+        start = self.git("rev-parse", "HEAD")
+        alpha = self.checkpoint("src/formatter-trigger.txt", "format this\n")
+        beta = self.beta_checkpoint("src/beta.txt", "clean beta change\n")
+        self.executable(self.bin / "validate_and_push.sh", STUB + r'''
+import os
+import subprocess
+trigger = Path("src/formatter-trigger.txt")
+trigger.write_text("formatted\n")
+subprocess.run(["git", "commit", "-am", "Format alpha"], check=True, timeout=TEST_HANG_GUARD_SECS)
+operator_env = dict(os.environ)
+operator_env.pop("GIT_REFLOG_ACTION", None)
+subprocess.run(["git", "commit", "--allow-empty", "-m", "Operator commit"], env=operator_env,
+               check=True, timeout=TEST_HANG_GUARD_SECS)
+trigger.write_text("formatted again\n")
+subprocess.run(["git", "commit", "-am", "Format again"], check=True, timeout=TEST_HANG_GUARD_SECS)
+print("=== STEP: taplo ===", flush=True)
+print("error: invalid TOML", file=sys.stderr, flush=True)
+raise SystemExit(1)
+''')
+
+        result = self.land_batch([self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)])
+
+        self.assertEqual(result.returncode, 77, result.stdout + result.stderr)
+        self.assertEqual(self.git("log", "-3", "--format=%s").splitlines(),
+                         ["Format again", "Operator commit", "Format alpha"])
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
+
+    def test_formatter_rollback_requires_the_merge_branch(self) -> None:
+        for switch in ("-c operator", "--detach"):
+            with self.subTest(switch=switch):
+                shutil.rmtree(self.root)
+                _ = shutil.copytree(self.fixture_snapshot, self.root)
+                self.bind_fixture(self.root)
+                self.push = "validate_and_push"
+                self.production_doc()
+                start = self.git("rev-parse", "HEAD")
+                alpha = self.checkpoint("src/formatter-trigger.txt", "format this\n")
+                beta = self.beta_checkpoint("src/beta.txt", "clean beta change\n")
+                self.executable(self.bin / "validate_and_push.sh", STUB + r'''
+import subprocess
+Path("src/formatter-trigger.txt").write_text("formatted\n")
+subprocess.run(["git", "commit", "-am", "Format alpha"], check=True, timeout=TEST_HANG_GUARD_SECS)
+''' + f'''
+subprocess.run(["git", "switch", *{switch.split()!r}], check=True, timeout=TEST_HANG_GUARD_SECS)
+raise SystemExit(1)
+''')
+
+                result = self.land_batch([self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)])
+
+                self.assertEqual(self.git("rev-parse", "HEAD"), self.git("rev-parse", "production"))
+                self.assertEqual(self.git("show", "-s", "--format=%s", "HEAD"), "Format alpha")
+                self.assertEqual(self.git("branch", "--show-current"), "operator" if switch == "-c operator" else "")
+                self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
+                self.assertEqual(result.returncode, 77, result.stdout + result.stderr)
 
     def test_batch_stop_keeps_the_gate_failure_and_notifies_pending_rows(self) -> None:
         for case in ("invalid result log", "unrelated later row", "completed later row",
@@ -1264,8 +1596,8 @@ raise SystemExit(1)
         _ = self.interrupt_batch_before_row(rows, beta)
         self.assertEqual(self.git("rev-parse", "HEAD^2"), alpha)
         self.write(self.checkout, "crates/damaged/Cargo.toml", "[package]\n")
-        self.executable(self.bin / "verify.sh", STUB + '''
-Path("Cargo.toml").write_text("[package]\\n")
+        self.executable(self.bin / "verify.sh", STUB + f'''
+Path({str(self.checkout / manifest)!r}).write_text("[package]\\n")
 raise SystemExit(1)
 ''')
 

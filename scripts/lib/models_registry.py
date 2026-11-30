@@ -12,19 +12,23 @@ import os
 import shlex
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal, NamedTuple, cast, final
+from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, cast, final, get_args
 
-from scripts.lib import build_folders
-from scripts.lib import conf_reads, land_main, main_publish, main_push_lock, registry_rows, waiting_rows
+from scripts.lib import conf_reads, names, registry_rows
 from scripts.lib.registry_rows import parse_registry as parse_registry
+from scripts.lib.registry_rows import registry_path as registry_path
 from scripts.lib.operation_environment import OPERATION_ENVIRONMENT as OPERATION_ENVIRONMENT
 from scripts.lib.operation_environment import agent_environment as agent_environment
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib import autocompact
+
+if TYPE_CHECKING:
+    from scripts.lib import waiting_rows
 
 DEFAULT_PATH = Path("~/.claude/config/models.conf").expanduser()
 REGISTRY_PATH = "config/models.conf"
@@ -40,8 +44,17 @@ class LaunchModelConfiguration(NamedTuple):
         return _environment(environment, OPERATION_ENVIRONMENT[0], self)
 
 
+class UnreadableLaunchModelConfiguration(LaunchModelConfiguration):
+    """An empty snapshot that keeps the supplied model and omits the role option."""
+
+    __slots__: ClassVar[tuple[()]] = ()
+
+
 class FreshLaunchConfiguration(NamedTuple):
     """The next operation must read a new registry configuration."""
+
+
+FRESH_LAUNCH_CONFIGURATION = FreshLaunchConfiguration()
 
 
 class RegistryEditBase(NamedTuple):
@@ -77,12 +90,12 @@ def _snapshot(environment: Mapping[str, str], variable: str, path: Path, *,
 def launch_configuration(environment: Mapping[str, str], *, registry: Path | None = None) -> LaunchModelConfiguration:
     """Use the parent's operation configuration, or read a new configuration."""
     return LaunchModelConfiguration(*_snapshot(
-        environment, OPERATION_ENVIRONMENT[0], registry or registry_path(), synchronize=True))
+        environment, OPERATION_ENVIRONMENT[0], registry or registry_path(environment), synchronize=True))
 
 
 def edit_base(environment: Mapping[str, str]) -> RegistryEditBase:
     """Start an editor operation, or continue its parent's editor operation."""
-    return RegistryEditBase(*_snapshot(environment, OPERATION_ENVIRONMENT[1], registry_path(), synchronize=True))
+    return RegistryEditBase(*_snapshot(environment, OPERATION_ENVIRONMENT[1], registry_path(environment), synchronize=True))
 
 
 def _sync_catalog(path: Path, environment: Mapping[str, str]) -> None:
@@ -98,7 +111,7 @@ def _sync_catalog(path: Path, environment: Mapping[str, str]) -> None:
     if state.is_file() and not any(source.exists() and source.stat().st_mtime > state.stat().st_mtime for source in sources):
         return
     try:
-        result = subprocess.run([str(script)], env={**environment, "MODELS_CONFIG_FILE": str(path)},
+        result = subprocess.run([str(script), "--registry", str(path)], env=environment,
                                 stdout=subprocess.DEVNULL, check=False)
         if result.returncode == 0:
             return
@@ -120,6 +133,15 @@ class LaunchSettings(NamedTuple):
     model: str
     effort: str
     service_tier: str
+
+
+def codex_model_arguments(settings: LaunchSettings) -> list[str]:
+    """Build the Codex arguments for model, effort, and service tier."""
+    arguments = ["--model", settings.model] if settings.model else []
+    arguments.extend(("-c", f"model_reasoning_effort={json.dumps(settings.effort)}"))
+    if settings.service_tier:
+        arguments.extend(("-c", f"service_tier={json.dumps(settings.service_tier)}"))
+    return arguments
 
 
 def claude_model(model: str, environment: Mapping[str, str], *, timeout: float | None = None) -> str:
@@ -182,14 +204,30 @@ def producer_defaults() -> ProducerProfile:
     return profile
 
 
+def launch_snapshot(environment: Mapping[str, str] | None = None) -> LaunchModelConfiguration:
+    """Read the configuration of one launch: the inherited operation snapshot, or models.conf once."""
+    return LaunchModelConfiguration(*_snapshot(
+        os.environ if environment is None else environment, OPERATION_ENVIRONMENT[0], registry_path(environment)))
+
+
+def optional_launch_snapshot(environment: Mapping[str, str] | None = None) -> LaunchModelConfiguration:
+    """Read the configuration when the launch already has its model."""
+    try:
+        return launch_snapshot(environment)
+    except (OSError, ValueError) as error:
+        detail = " ".join(str(error).splitlines())
+        print(f"anomaly: cannot read the model registry: {detail}. Use the supplied model and omit the registry window.",
+              file=sys.stderr)
+        return UnreadableLaunchModelConfiguration(registry_path(environment), "", ())
+
+
 def launch_settings(section: str, key: str, family: Literal["claude", "codex", "assigned"] = "assigned", *,
                     configuration: LaunchModelConfiguration | None = None) -> LaunchSettings:
     """Read launch settings through the existing shell resolver.
 
     A named family reads that family's row; a writer passes its candidate text.
     """
-    if configuration is None:
-        configuration = LaunchModelConfiguration(*_snapshot(os.environ, OPERATION_ENVIRONMENT[0], registry_path()))
+    configuration = launch_snapshot() if configuration is None else configuration
     resolver = 'agents_resolve "$2.$3"' if family == "assigned" else '_agents_resolve_in_family "$2.$3" "$4"'
     resolver_arguments: list[str] = [] if family == "assigned" else [family]
     if section in ("producers", "producer_defaults"):
@@ -206,6 +244,55 @@ def launch_settings(section: str, key: str, family: Literal["claude", "codex", "
                              f"{section}.{key}")
 
 
+COMPACT_WINDOWS = "compact_windows"
+CompactRole = Literal["producer", "showrunner", "unit", "worker"]
+COMPACT_ROLES = cast(tuple[CompactRole, ...], get_args(CompactRole))
+
+
+def _compact_role_choices() -> str:
+    """List registry keys with the configured display names."""
+    loaded = names.runtime_names()
+    if not isinstance(loaded, names.Names):
+        return ", ".join(COMPACT_ROLES)
+    display = dict(showrunner=loaded.job("showrunner"), worker=loaded.job("worker"))
+    return ", ".join(f"{key} ({display[key]})" if key in display and display[key] != key else key
+                     for key in COMPACT_ROLES)
+
+
+def compact_window_arguments(role: CompactRole, *, session_id: str = "", unit_window: str = "",
+                             configuration: LaunchModelConfiguration | None = None) -> list[str]:
+    """Give the `--autocompact <tokens>` option for a Claude launch of `role`, or no option.
+
+    Use a unit session's own record even when the registry is unreadable.
+    An absent role key or the value `auto` leaves the window to Claude when the unit has no record.
+    A bad value, or a key that names no role, prints one anomaly line.
+    """
+    configuration = optional_launch_snapshot() if configuration is None else configuration
+    windows = {row.key: row.value for row in configuration.rows if row.section == COMPACT_WINDOWS and row.key}
+    for key in sorted(windows.keys() - set(COMPACT_ROLES)):
+        print(f"anomaly: {configuration.path}: {COMPACT_WINDOWS}.{key}: no role has this name. "
+              + f"Use {_compact_role_choices()}.", file=sys.stderr)
+    if role == "unit" and unit_window:
+        return ["--autocompact", unit_window]
+    if role == "unit" and session_id:
+        try:
+            recorded = autocompact.recorded(session_id)
+        except (autocompact.BadAutocompact, OSError, UnicodeError) as error:
+            print(f"anomaly: {session_id}: auto-compact record: {error}. Use the unit role window.", file=sys.stderr)
+            recorded = ""
+        if recorded and recorded != autocompact.AUTO:
+            return ["--autocompact", recorded]
+    if role not in windows:
+        return []
+    try:
+        value = autocompact.checked(windows[role])
+    except autocompact.BadAutocompact as error:
+        print(f"anomaly: {configuration.path}: {COMPACT_WINDOWS}.{role}: {error}. "
+              + "Use the settings.json window.", file=sys.stderr)
+        return []
+    return [] if value == autocompact.AUTO else ["--autocompact", value]
+
+
 def requested_model(word: str, effort: str, configuration: RegistryEditBase) -> LaunchSettings:
     """Validate a model and effort through the launch resolver."""
     resolver = ('AGENT_FAMILY="$(_agents_agent_families_inline "$2")"; '
@@ -218,6 +305,14 @@ def requested_model(word: str, effort: str, configuration: RegistryEditBase) -> 
                 '_agents_validate_pair model "$AGENT_FAMILY" "$2:$3" && '
                 'AGENT_SERVICE_TIER=""')
     return _resolve_settings(configuration, resolver, [word, effort], word)
+
+
+def check_agent_value(registry: Path, context: str, family: Literal["claude", "codex"], value: str) -> None:
+    """Check an agent value against the given catalog with the launch validator."""
+    configuration = RegistryEditBase(*_snapshot({}, "", registry))
+    resolver = ('AGENT_FAMILY="$3"; _agents_validate_pair "$2" "$3" "$4" && '
+                'AGENT_SERVICE_TIER=""')
+    _ = _resolve_settings(configuration, resolver, [context, family, value], context)
 
 
 def _resolve_settings(configuration: LaunchModelConfiguration | RegistryEditBase, resolver: str,
@@ -251,16 +346,6 @@ class FastForwardCheckFailed(OSError):
     """The check refused the move before any change to the checkout."""
 
 
-def registry_path(environment: Mapping[str, str] | None = None) -> Path:
-    configured = (os.environ if environment is None else environment).get("MODELS_CONFIG_FILE")
-    if configured:
-        return Path(configured)
-    if environment is None:
-        return DEFAULT_PATH
-    home = Path(environment.get("HOME", str(Path.home())))
-    return home / ".claude/config/models.conf"
-
-
 def registry_text(registry: Path | None = None) -> str:
     return conf_reads.read_text(registry or registry_path())
 
@@ -272,7 +357,7 @@ def _shell_rows(rows: tuple[registry_rows.RegistryRow, ...]) -> str:
 
 
 def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBase) -> str:
-    return (f"MODELS_CONFIG_FILE={shlex.quote(str(configuration.path))}\n"
+    return (f"MODELS_REGISTRY_PATH={shlex.quote(str(configuration.path))}\n"
             + f"MODELS_REGISTRY_BASE={shlex.quote(configuration.text)}\n"
             + f"{OPERATION_ENVIRONMENT[0]}={shlex.quote(_encoded(configuration))}\n"
             + _shell_rows(configuration.rows))
@@ -280,6 +365,7 @@ def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBa
 
 def _git(repo: Path, *arguments: str, input_text: str | None = None,
          environment: dict[str, str] | None = None) -> str:
+    from scripts.lib import build_folders
     try:
         done = subprocess.run(["git", "-C", str(repo), *arguments], input=input_text, text=True,
                               capture_output=True, env=environment, timeout=60, check=False,
@@ -294,6 +380,7 @@ def _git(repo: Path, *arguments: str, input_text: str | None = None,
 
 def _publish_repository(path: Path) -> SharedRegistry | UnpublishedRegistry:
     if path.match(REGISTRY_PATH):
+        from scripts.lib import main_publish
         found = main_publish.git(path.parent, "rev-parse", "--show-toplevel", "--absolute-git-dir")
         if not found.returncode:
             top_level, git_directory = found.stdout.splitlines()
@@ -312,6 +399,7 @@ def _fetch(repo: Path, branch: str) -> str:
 
 def _fast_forward(repo: Path, path: Path, target: str, *, registry_already_shared: bool = False,
                   expected_head: str = "", replay_registry: waiting_rows.RegistryReplay = registry_rows.replay_pending) -> None:
+    from scripts.lib import waiting_rows
     with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
         try:
             move = waiting_rows.move_target(repo, target, pending, fast_forward=True, allow_contained=True,
@@ -338,6 +426,7 @@ def _reconcile_shared(repo: Path, path: Path, target: str, expected_head: str) -
 
 def _registry_commit(repo: Path, parent: str, contents: str, description: str) -> str:
     """Commit just the registry through an isolated index; never touch the user's index."""
+    from scripts.lib import build_folders, main_publish
     with build_folders.tool_folder("models-index") as directory:
         environment = {**os.environ, "GIT_INDEX_FILE": str(Path(directory) / "index")}
         _ = _git(repo, "read-tree", parent, environment=environment)
@@ -365,7 +454,9 @@ def _catalog_replay(before: str, written: str, catalog: list[registry_rows.RowCh
     return replay
 
 
-def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_rows.RegistryReplay) -> bool:
+def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_rows.RegistryReplay, *,
+             edit_after_fetch: Callable[[str], str] | None = None) -> bool:
+    from scripts.lib import land_main, waiting_rows
     head_and_branch = _git(repo, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
     if len(head_and_branch) != 2 or not head_and_branch[1].startswith("refs/heads/"):
         raise OSError("registry publication refused: HEAD is not on a branch")
@@ -388,10 +479,15 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
             journal.restore(repo, "HEAD")
             base = _git(repo, "rev-parse", "HEAD")
             contents = registry_text(path)
+            if edit_after_fetch is not None:
+                edited = edit_after_fetch(contents)
+                if edited != contents:
+                    write_text_atomic(path, edited)
+                    contents = edited
         previous = _git(repo, "show", f"{base}:{REGISTRY_PATH}") + "\n"
         if not registry_rows.changes(previous, contents):
             return False
-        commit = _registry_commit(repo, base, contents, description)
+        commit = _registry_commit(repo, base, registry_rows.space_groups(contents), description)
         try:
             landed = land_main.land(repo, commit, branch)
         except (OSError, land_main.LandError) as error:
@@ -432,6 +528,7 @@ def _on_main(target: SharedRegistry) -> bool:
 
 def publish_pending(registry: Path) -> bool:
     """Publish rows that main does not have yet; return False at once when main is busy."""
+    from scripts.lib import main_push_lock, waiting_rows
     path = registry.resolve()
     target = _publish_repository(path)
     if (not isinstance(target, SharedRegistry) or path != DEFAULT_PATH.resolve()
@@ -500,6 +597,7 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
         lock = locks.enter_context(lock_path.open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX)
         if isinstance(target, SharedRegistry):
+            from scripts.lib import waiting_rows
             journal = locks.enter_context(waiting_rows.locked_journal(waiting_rows.journal_path()))
             journal.restore(target.repository, "HEAD")
         latest = registry_text(path)
@@ -511,7 +609,8 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
             replay = _catalog_replay(latest, result, changes)
         changed = registry_rows.values(latest) != registry_rows.values(result)
         if changed:
-            result = after if latest == before and not additive_catalog else result
+            if latest == before and not additive_catalog:
+                result = registry_rows.space_groups(after)
             write_text_atomic(path, result)
     if not isinstance(target, SharedRegistry) or path != DEFAULT_PATH.resolve():
         return SavedRegistry(result, changed, RegistryPublication.LOCAL_ONLY)
@@ -520,6 +619,7 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
         return SavedRegistry(result, changed, RegistryPublication.LOCAL_ONLY)
     if publish == "later":
         return SavedRegistry(result, changed, RegistryPublication.DEFERRED)
+    from scripts.lib import main_push_lock
     try:
         with ExitStack() as locks:
             if _on_main(target):
@@ -533,18 +633,23 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
     return SavedRegistry(result, changed, RegistryPublication.SHARED)
 
 
-def _producer_candidate(name: str, family: str, model: str, effort: str) -> tuple[Path, str, str, LaunchSettings]:
-    path = registry_path()
-    before = registry_text(path)
+def _producer_candidate(name: str, family: str, model: str, effort: str, *,
+                        configuration: LaunchModelConfiguration | None = None) -> tuple[Path, str, str, LaunchSettings]:
+    if configuration is None:
+        path = registry_path()
+        before = registry_text(path)
+    else:
+        path, before = configuration.path, configuration.text
     after = registry_rows.replay(before, [registry_rows.RowChange("producers", name, f"{name}={family}:{model}:{effort}")], False)
     settings = launch_settings("producers", name,
                                configuration=LaunchModelConfiguration(path, after, tuple(registry_rows.records(after))))
     return path, before, after, settings
 
 
-def producer_settings(name: str, family: str, model: str, effort: str) -> LaunchSettings:
+def producer_settings(name: str, family: str, model: str, effort: str, *,
+                      configuration: LaunchModelConfiguration | None = None) -> LaunchSettings:
     """Validate one producer's candidate settings without a write."""
-    return _producer_candidate(name, family, model, effort)[3]
+    return _producer_candidate(name, family, model, effort, configuration=configuration)[3]
 
 
 def store_producer(name: str, family: str, model: str, effort: str) -> LaunchSettings:
@@ -577,6 +682,38 @@ def remove_producer(name: str, profile: ProducerProfile) -> None:
     _ = store_registry(path, before, registry_rows.replay(before, edits, False), f"retire producer {name}")
 
 
+def remove_failed_clone_profile(name: str, profile: ProducerProfile) -> None:
+    """Remove a failed clone's profile from the registry that owns it."""
+    from scripts.lib import main_push_lock
+    path = registry_path().resolve()
+    target = _publish_repository(path)
+    if not isinstance(target, SharedRegistry) or path != DEFAULT_PATH.resolve():
+        remove_producer(name, profile)
+        return
+    if os.environ.get("MODELS_CONFIG_PUBLISH") in ("0", "later"):
+        raise OSError(f"{name}: cannot confirm removal while registry publication is disabled or deferred")
+
+    def remove(text: str) -> str:
+        rows = parse_registry(text).get("producers", {})
+        if name not in rows:
+            return text
+        if rows[name] != profile.value():
+            raise ValueError(f"{path}: {name}'s producer profile changed")
+        return registry_rows.replay(text, [registry_rows.RowChange("producers", name, "")], False)
+
+    def replay(head: str, local: str, shared: str) -> str:
+        return registry_rows.replay_pending(head, remove(local), remove(shared))
+
+    with ExitStack() as locks:
+        if _on_main(target):
+            locks.enter_context(main_push_lock.main_push_lock(target.repository))
+        lock = locks.enter_context(_publish_lock_path(target, path).open("a"))
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _ = _publish(target.repository, path, f"remove failed producer clone {name}", replay, edit_after_fetch=remove)
+        if name in parse_registry(registry_text(path)).get("producers", {}):
+            raise OSError(f"{name}: the producer profile remains after publication")
+
+
 @final
 class Arguments(argparse.Namespace):
     command: str = ""
@@ -595,7 +732,7 @@ class Arguments(argparse.Namespace):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument("command", choices=("store", "catalog", "shell"))
+    _ = parser.add_argument("command", choices=("store", "catalog", "shell", "worker-window"))
     _ = parser.add_argument("--launch", action="store_true")
     _ = parser.add_argument("--edit", action="store_true")
     _ = parser.add_argument("--registry", type=Path)
@@ -605,6 +742,11 @@ def main() -> int:
     _ = parser.add_argument("--additive-catalog", action="store_true")
     arguments = parser.parse_args(namespace=Arguments())
     try:
+        if arguments.command == "worker-window":
+            configuration = LaunchModelConfiguration(*_snapshot(
+                os.environ, OPERATION_ENVIRONMENT[0], arguments.registry))
+            print(" ".join(compact_window_arguments("worker", configuration=configuration)))
+            return 0
         if arguments.command == "shell":
             if arguments.launch:
                 configuration = LaunchModelConfiguration(*_snapshot(

@@ -16,6 +16,7 @@ import tempfile
 import unittest
 from contextlib import closing, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast, final
 from unittest import mock
 
@@ -1064,9 +1065,10 @@ class StylePlanTests(StylePlanFixture):
             _ = ledger.ticket_base("3001")
         self.record(first, "crates/alpha", self.tip, "3001")
         output = io.StringIO()
+        footprint = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
         with (style_ledger.open_ledger(self.repo) as ledger,
               mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as footprint,
+              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint)),
               redirect_stdout(output)):
             self.assertEqual(style_plan.gate(self.repo, "3001"), 1)
             footprint.assert_not_called()
@@ -1077,7 +1079,7 @@ class StylePlanTests(StylePlanFixture):
               mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
               mock.patch.object(style_plan, "synced_style_branch", return_value=""),
               mock.patch.object(style_plan, "format_check", return_value=0),
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as footprint):
+              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint))):
             self.assertEqual(style_plan.gate(self.repo, "3001"), 0)
             footprint.assert_called_once()
         arguments = cast(list[str], footprint.call_args.args[0])
@@ -1098,10 +1100,11 @@ class StylePlanTests(StylePlanFixture):
                 self.record(rule, path, self.tip, "1")
         _ = ledger.ticket_yield("1", self.sources[0])
         self.assertEqual({(cell.rule, cell.path): cell.state for cell in ledger.cells() if cell.path == self.sources[0]}, before)
+        footprint = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
         with (mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
               mock.patch.object(style_plan, "synced_style_branch", return_value=""),
               mock.patch.object(style_plan, "format_check", return_value=0),
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as footprint):
+              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint))):
             self.assertEqual(style_plan.gate(self.repo, "1"), 0)
             footprint.assert_called_once()
         with style_ledger.open_ledger(self.repo) as reopened:
@@ -1117,14 +1120,15 @@ class StylePlanTests(StylePlanFixture):
             for path in ticket["files"]:
                 self.record(rule, path, self.tip, ticket["id"])
         origin = style_ledger.SelectedByCoverage("base-from-origin")
+        footprint = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
         with (style_ledger.open_ledger(self.repo) as ledger,
               mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
               mock.patch.object(style_ledger.Ledger, "ticket_origin", return_value=origin),
               mock.patch.object(style_plan, "synced_style_branch", return_value=""),
               mock.patch.object(style_plan, "format_check", return_value=0),
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run):
+              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint))):
             self.assertEqual(style_plan.gate(self.repo, "1"), 0)
-        arguments = cast(list[str], run.call_args.args[0])
+        arguments = cast(list[str], footprint.call_args.args[0])
         self.assertEqual(arguments[arguments.index("--base") + 1], "base-from-origin")
 
     def test_coverage_gate_excludes_direct_branch_point_work_taken_in_from_the_style_branch(self) -> None:

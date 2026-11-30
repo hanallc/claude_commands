@@ -39,7 +39,8 @@ from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.buildlog import record, store
 from scripts.build_targets.test_targets import END, NOW, SINCE, IsolatedTargetTest, fixture_mac_mirror
-from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS, config_environment,
+                                              write_config_fixture)
 from scripts.lib import test_hang_guard
 
 FIXTURE_STATUS = "\n".join((
@@ -103,6 +104,52 @@ class FolderInvocationTests(NotificationGuardedTestCase):
             with self.assertRaises(ChildProcessError):
                 _ = real_waitpid(children[0], os.WNOHANG)
 
+    def test_linux_ssh_recovery_refuses_before_reading_probe_settings(self) -> None:
+        args = build_targets.CliArguments()
+        args.target = "linux"
+        args.recovery_fd = os.open(os.devnull, os.O_RDONLY)
+        target = target_config.SshTarget("linux", "linux", Path("unused.conf"))
+        with (mock.patch.object(target_config, "configured_ssh_target", return_value=target),
+              mock.patch.object(build_targets, "ssh_target_config") as read_config,
+              mock.patch.object(offload, "probe_mac") as probe,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(build_targets.command_recover_probe(args), 1)
+        self.assertEqual(errors.getvalue(), "target does not permit this command\n")
+        read_config.assert_not_called()
+        probe.assert_not_called()
+
+    def test_linux_ssh_retry_probe_refuses_and_keeps_backoff(self) -> None:
+        target = target_config.SshTarget("linux", "linux", Path("unused.conf"))
+        with (mock.patch.object(target_config, "configured_ssh_target", return_value=target),
+              mock.patch.object(eligibility, "read_backoff", return_value=eligibility.ActiveBackoff()),
+              mock.patch.object(offload, "probe_reachability") as probe,
+              mock.patch.object(offload, "record_reachable") as record,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(build_targets.command_probe_backoff(target.name, probe=True), 1)
+        self.assertEqual(errors.getvalue(), "target does not permit this command\n")
+        probe.assert_not_called()
+        record.assert_not_called()
+
+    def test_saved_linux_ssh_reservation_refuses_a_live_claim(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = target_config.SshTarget("linux", "linux", root / "linux.conf")
+            destination = root / "reservation"
+            _ = destination.write_text(f"{target.name}\t{target.settings}\n")
+            args = build_targets.CliArguments()
+            args.target, args.kind, args.repo_root = target.name, "test", str(root)
+            args.reservation_file, args.pid = str(destination), os.getpid()
+            identity = claim_state.ClaimIdentity("saved", "episode", "attempt")
+            with (mock.patch.object(target_config, "configured_ssh_target", return_value=target),
+                  mock.patch.object(build_targets, "wait_claim_identity", return_value=identity) as read,
+                  mock.patch.object(build_targets, "publish_wait_reservation") as publish,
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(build_targets.command_reserve(args), 1)
+            self.assertEqual(errors.getvalue(), "target does not permit this command\n")
+            self.assertFalse(destination.exists())
+            read.assert_not_called()
+            publish.assert_not_called()
+
     def test_verify_commands_open_each_config_once(self) -> None:
         code = """import io, json, os, runpy, sys
 from contextlib import redirect_stdout
@@ -144,7 +191,7 @@ print(json.dumps({'opens': opens, 'modules': sorted(sys.modules)}))
                 root = Path(directory)
                 configuration = root / "config"
                 environment = {key: value for key, value in os.environ.items()
-                               if key not in ("PYTHONPATH", "BUILD_TARGETS_CONFIG", "MAC_TEST_CONFIG")}
+                               if key not in ("PYTHONPATH", "MAC_TEST_CONFIG")}
                 environment.update({**config_environment(configuration), "HOME": directory,
                                     "BUILDLOG_DIR": str(root / "buildlog"),
                                     "BUILD_HOLD_DIR": str(root / "holds"),
@@ -157,7 +204,8 @@ print(json.dumps({'opens': opens, 'modules': sorted(sys.modules)}))
                 _ = (configuration / "build_targets.conf").write_text(
                     f"targets=natedev,{target}\nkind.natedev=local\nplatform.natedev=linux\n"
                     + f"kind.{target}=ssh\nplatform.{target}={'linux' if target == 'aws' else 'macos'}\n"
-                    + f"settings.{target}={'aws_target' if target == 'aws' else 'mac_test'}.conf\n")
+                    + f"settings.{target}={'aws_target' if target == 'aws' else 'mac_test'}.conf\n"
+                    + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
                 claims = root / "mac-state" / "claims"
                 if present:
                     claims.mkdir(parents=True)
@@ -234,7 +282,8 @@ print(json.dumps({'opens': opens, 'modules': sorted(sys.modules)}))
                 _ = (root / "build_targets.conf").write_text(
                     f"targets={'natedev,mac' if ssh_target else 'natedev'}\n"
                     + "kind.natedev=local\nplatform.natedev=linux\n"
-                    + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n")
+                    + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+                    + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
                 code = (
                     "import sys; from scripts.build_targets import build_targets; "
                     + "sys.argv=['build_targets.py', *sys.argv[1:]]; "
@@ -275,6 +324,9 @@ class IsolatedBuildTargetTest(NotificationGuardedTestCase, IsolatedTargetTest):
         record.update(claim_id=f"claim-{file_name}", episode=f"episode-{file_name}",
                       attempt="attempt-1", submitting_session="")
         _ = path.write_text(json.dumps(record))
+
+
+KEPT_HANA = "kept for cleanup: hana nextest hana since 13:05 PDT"
 
 
 class StatusTests(IsolatedBuildTargetTest):
@@ -470,6 +522,25 @@ class StatusTests(IsolatedBuildTargetTest):
             0, "mac: held by hana since 13:05 PDT (showrunner hana, unit inspectors) until 15:05 PDT — render checks\n", "",
         ))
 
+    def test_blocked_mac_status_lists_each_kept_claim_with_its_owner(self) -> None:
+        self.write_block()
+        self.write_claim("claims/liner.json", "doc workspace", SINCE - timedelta(hours=1))
+        path = self.mac_state / "claims" / "liner.json"
+        record = cast(dict[str, object], json.loads(path.read_text()))
+        record.update(remote_host="test-mac", cleanup_pending=True, proc_start="ended-run-start",
+                      repo_key="https://fixture.invalid/cargo-liner", repo_name="cargo-liner",
+                      holder_session="liner-session")
+        _ = path.write_text(json.dumps(record))
+        config = self.write_config("targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n")
+        labels = {"hana-session": roster.UnitLabels("inspectors", "hana", "inspectors"),
+                  "liner-session": roster.UnitLabels("liner-director", "builds", "liner")}
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(config.parent)}), \
+             mock.patch.object(process_identity, "process_start", return_value=process_identity.Started("test-run-start")), \
+             mock.patch.object(roster, "unit_labels_for", return_value=labels):
+            result = self.capture_status()
+        self.assertEqual(result, (0, "mac: held by hana since 13:05 PDT (showrunner hana, unit inspectors) until 15:05 PDT"
+                                  + " — render checks · kept for cleanup: liner-director doc workspace since 12:05 PDT\n", ""))
+
     def test_dead_remote_holder_is_free_without_deleting_its_cleanup_claim(self) -> None:
         self.write_claim()
         path = self.mac_state / "run.json"
@@ -483,10 +554,10 @@ class StatusTests(IsolatedBuildTargetTest):
         for start in (process_identity.Gone(), process_identity.Started("reused-pid-start")):
             with self.subTest(start=start), mock.patch.dict(os.environ, {"CONF_DIR": str(config.parent)}), \
                  mock.patch.object(process_identity, "process_start", return_value=start):
-                self.assertEqual(self.capture_status(), (0, "mac: free · 1 claim kept for cleanup\nnatedev: free\n", ""))
+                self.assertEqual(self.capture_status(), (0, f"mac: free · {KEPT_HANA}\nnatedev: free\n", ""))
             self.assertEqual(path.read_bytes(), before)
 
-    def test_free_status_counts_kept_claims_without_changing_them(self) -> None:
+    def test_free_status_lists_each_kept_claim_without_changing_them(self) -> None:
         config = self.write_config("targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n")
         before: dict[Path, bytes] = {}
         (self.mac_state / "claims").mkdir(parents=True, exist_ok=True)
@@ -500,9 +571,41 @@ class StatusTests(IsolatedBuildTargetTest):
             before[path] = path.read_bytes()
             with self.subTest(count=count), mock.patch.dict(os.environ, {"CONF_DIR": str(config.parent)}), \
                  mock.patch.object(process_identity, "process_start", return_value=process_identity.Gone()):
-                noun = "claim" if count == 1 else "claims"
-                self.assertEqual(self.capture_status(), (0, f"mac: free · {count} {noun} kept for cleanup\n", ""))
+                self.assertEqual(self.capture_status(), (0, "mac: free" + f" · {KEPT_HANA}" * count + "\n", ""))
             self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+    def test_status_names_guest_claims_under_mac_linux_and_each_kept_claim_with_its_owner(self) -> None:
+        def update(name: str, **fields: object) -> None:
+            path = self.mac_state / name
+            record = cast(dict[str, object], json.loads(path.read_text()))
+            record.update(fields)
+            _ = path.write_text(json.dumps(record))
+
+        self.write_claim("claims/guest.json", "mac-linux test-affected")
+        # The claim id prefix marks a guest claim, also in a record written before this rule.
+        update("claims/guest.json", claim_id=mac_test.MAC_LINUX_CLAIM_ID_PREFIX + "fixture")
+        self.write_claim("claims/hana.json")
+        self.write_claim("claims/liner.json", "doc workspace", SINCE - timedelta(hours=1))
+        update("claims/liner.json", remote_host="test-mac", cleanup_pending=True, proc_start="ended-run-start",
+               repo_key="https://fixture.invalid/cargo-liner", repo_name="cargo-liner", holder_session="liner-session")
+        _ = (self.root / "mac_linux.conf").write_text("ssh.hops=test-mac linux-guest\n")
+        config = self.write_config(
+            "targets=mac,mac-linux\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+            + "kind.mac-linux=ssh\nplatform.mac-linux=linux\nsettings.mac-linux=mac_linux.conf\n")
+        guest = "mac-linux: running mac-linux test-affected since 13:05 PDT\n"
+        for labels, owner in (({}, "cargo-liner"),
+                              ({"liner-session": roster.UnitLabels("liner-director", "builds", "liner")}, "liner-director")):
+            with self.subTest(owner=owner), mock.patch.dict(os.environ, {"CONF_DIR": str(config.parent)}), \
+                 mock.patch.object(process_identity, "process_start", return_value=process_identity.Started("test-run-start")), \
+                 mock.patch.object(roster, "unit_labels_for", return_value=labels):
+                self.assertEqual(self.capture_status(), (0, "mac: running nextest hana since 13:05 PDT"
+                    + f" · kept for cleanup: {owner} doc workspace since 12:05 PDT\n" + guest, ""))
+        for name in ("claims/guest.json", "claims/hana.json"):
+            (self.mac_state / name).unlink()
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(config.parent)}), \
+             mock.patch.object(process_identity, "process_start", return_value=process_identity.Gone()):
+            self.assertEqual(self.capture_status(), (
+                0, "mac: free · kept for cleanup: cargo-liner doc workspace since 12:05 PDT\nmac-linux: free\n", ""))
 
     def test_mac_running_status_adds_idle_since_from_claim(self) -> None:
         self.write_claim()
@@ -715,7 +818,7 @@ class StatusTests(IsolatedBuildTargetTest):
 
         config = self.write_config(
             "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
-            + "kind.natedev=local\nplatform.natedev=linux\n"
+            + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE
         )
         with mock.patch.dict(os.environ, {"CONF_DIR": str(Path(config).parent)}):
             with mock.patch.object(
@@ -730,7 +833,7 @@ class StatusTests(IsolatedBuildTargetTest):
 
     def test_probe_uses_shared_settings_reader_without_building_config(self) -> None:
         target = targets.SshTarget("mac", "macos", self.settings)
-        config = eligibility.OffloadConfig(False, eligibility.SshConnectionSettings("reader-mac", 2.0, 10.0), 3.0, 4.0, 5.0, "6", {})
+        config = eligibility.OffloadConfig(False, eligibility.SshConnectionSettings("reader-mac", 2.0, 10.0, UNREACHABLE_WAIT_FIXTURE_SECONDS), 3.0, 4.0, 5.0, "6", {})
         calls: list[eligibility.OffloadConfig] = []
 
         def reachable(
@@ -811,7 +914,7 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         super().setUp()
         config = self.write_config(
             "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
-            + "kind.natedev=local\nplatform.natedev=linux\n")
+            + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
         _ = write_config_fixture(self.settings, "offload=on\nlinux_only.hana=linux-part\nfree_floor_gib=60\n", template="mac_test")
         _ = (self.root / "Cargo.toml").write_text('[workspace]\nmembers=["crates/*"]\nexclude=["crates/excluded"]\n')
         for directory, name in (("portable", "portable"), ("excluded", "linux-part")):
@@ -872,11 +975,12 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
     def test_floor_sweep_failure_keeps_the_disk_route_and_names_the_cause(self) -> None:
         for result, cause in ((offload.CommandOutput(7, "", "disk busy"), "status 7: disk busy"),
                               (offload.COMMAND_TIMED_OUT, "timed out")):
-            with self.subTest(cause=cause):
-                output, errors = self.floor_answer(200, result)
-                self.assertEqual(output.splitlines()[0], "any_target")
-                self.assertIn("mac\texcluded\tdisk", output)
-                self.assertIn(cause, errors)
+            for free_gib, route in ((59, "mac\texcluded\tdisk"), (200, "mac\teligible\t-")):
+                with self.subTest(cause=cause, free_gib=free_gib):
+                    output, errors = self.floor_answer(free_gib, result)
+                    self.assertEqual(output.splitlines()[0], "any_target")
+                    self.assertIn(route, output)
+                    self.assertIn(cause, errors)
 
     def test_kind_table_keeps_target_order_settings_and_each_mac_decision(self) -> None:
         other_settings = self.settings.with_name("other.conf")
@@ -884,7 +988,7 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         _ = self.write_config(
             "targets=natedev,other,mac\nkind.natedev=local\nplatform.natedev=linux\n"
             + "kind.other=ssh\nplatform.other=macos\nsettings.other=other.conf\n"
-            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n")
+            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
         self.assertEqual(self.kind_output("check"),
                          "any_target\nnatedev\teligible\t-\t-\t-\n"
                          + f"other\texcluded\toff\t{other_settings}\tmacos\nmac\teligible\t-\t{self.settings}\tmacos\n")
@@ -1623,7 +1727,8 @@ class WaitLocalTests(IsolatedBuildTargetTest):
                                          f"# range: 0.01..300\nhold_sender_timeout_seconds={timeout}\n")
                 if label == "unreadable-timeout":
                     _ = (configuration / "build_targets.conf").write_text(
-                        "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+                        "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                        + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
                 sender = [sys.executable, "-c", (program or f"import sys; sys.stderr.write({send_error!r})")
                           + f"; raise SystemExit({send_status})"]
                 sender_arguments = mock.Mock(return_value=sender)
@@ -1728,14 +1833,13 @@ class RecordedStepKindTests(unittest.TestCase):
     def test_step_policy_passes_the_snapshot_backoff_to_each_remote_kind(self) -> None:
         target = targets.SshTarget("mac", "macos", Path("/fixture/mac.conf"))
         unreadable = eligibility.UnreadableBackoff("bad")
-        config = eligibility.OffloadConfig(True, eligibility.SshConnectionSettings("dummy", 1, 1), 1, 1, 1, "1", {})
-        with mock.patch.object(eligibility, "read_config", return_value=config), \
+        with mock.patch.object(eligibility, "read_target_settings"), \
              mock.patch.object(eligibility, "mac_step_eligibility", return_value=eligibility.KnownRepository("hana")) as checks:
             result = build_targets.step_policy(target, Path("/fixture/hana"), "hana", "final", backoff=unreadable)
         self.assertEqual(result, eligibility.KnownRepository("hana"))
         self.assertEqual([call.kwargs["kind"] for call in checks.call_args_list], ["check", "test"])
         self.assertTrue(all(call.kwargs["backoff"] is unreadable for call in checks.call_args_list))
-        with mock.patch.object(eligibility, "read_config", return_value=config), \
+        with mock.patch.object(eligibility, "read_target_settings"), \
              mock.patch.object(eligibility, "mac_step_eligibility", return_value=eligibility.IneligibleMacStep("state")):
             self.assertEqual(build_targets.step_policy(target, Path("/fixture/hana"), "hana", "check", backoff=unreadable),
                              targets.ExcludedTarget(target, "state"))

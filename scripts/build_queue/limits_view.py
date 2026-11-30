@@ -17,7 +17,7 @@ from scripts.aws_target import config as aws_config, hana_box, hana_placement, s
 from scripts.build_queue import admission_protocol as wire, admission_records as records
 from scripts.build_queue import placement, queue_view, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue.slot_wait import public_queue_text
+from scripts.build_queue.queue_wait import public_queue_text
 from scripts.build_targets import target_config, targets
 from scripts.build_targets.execution_transport import HanaControlTransport, HanaGpuNextestTransport
 from scripts.buildlog import charts, machine_facts, repository, store
@@ -45,6 +45,8 @@ WORDS: Mapping[str | type[object], str | WaitWords] = {
     "no_limit": "No limit",
     "running": "{count} running",
     "occupied": "{count} in use",
+    "kept": "{count} kept (leftover of a stopped run)",
+    "kept_many": "{count} kept (leftovers of stopped runs)",
     "other_running": "{count} other running",
     "merge_above": "A merge run above the limit",
     "policy_key": "{name} run limit",
@@ -69,6 +71,7 @@ WORDS: Mapping[str | type[object], str | WaitWords] = {
     "held_until": "Held until {time}",
     "unreachable": "Unreachable",
     "legend_run": "A run that is in progress",
+    "legend_kept": "A place kept by a stopped run",
     "legend_free": "A free place",
     "legend_line": "The limit",
     "legend_wait": "A run that waits",
@@ -91,6 +94,7 @@ WORDS: Mapping[str | type[object], str | WaitWords] = {
         "{count} runs wait because the queue needs new memory estimates before they can start."),
     records.ReadingUnavailable: WaitWords("1 run waits because the queue cannot check whether it can start.",
         "{count} runs wait because the queue cannot check whether they can start."),
+    records.MachineChoiceWait: WaitWords("1 run waits for a machine choice.", "{count} runs wait for a machine choice."),
     records.NatedevHeld: WaitWords("1 run waits for the hold on natedev to end.",
         "{count} runs wait for the hold on natedev to end."),
     records.MemoryPressure: WaitWords("1 run waits while other work on the machine needs memory.",
@@ -167,6 +171,7 @@ class Cell:
     limit: int | None = None
     used: int | None = None
     other_used: int = 0
+    kept: int = 0
     policy: CellPolicy = CellPolicy.UNRESOLVED
     runs: list[str] = field(default_factory=list[str])
     merge_above: list[str] = field(default_factory=list[str])
@@ -185,6 +190,7 @@ class RepositoryRow:
     natedev: Cell = field(default_factory=Cell)
     mac: Cell = field(default_factory=Cell)
     aws: Cell = field(default_factory=Cell)
+    mac_linux: Cell = field(default_factory=Cell)
 
 
 @dataclass(frozen=True)
@@ -195,6 +201,7 @@ class MachineLimits:
     unattributed: int = 0
     unattributed_note: str = ""
     facts: str = ""
+    unattributed_kept: int = 0
 
 
 @dataclass(frozen=True)
@@ -206,6 +213,7 @@ class BuildLimits:
     history_unavailable: bool
     unplaced: WaitGroups
     words: Mapping[str, str] = field(default_factory=lambda: PAGE_WORDS)
+    mac_linux: MachineLimits | None = None
 
 
 def recorded_origin(identity: str) -> str:
@@ -311,7 +319,7 @@ class WaitingCheckout:
     may_wait_on_mac: bool = False
 
 
-def waiting_cause(step: records.WaitingStep) -> records.WaitReason:
+def waiting_cause(step: records.WaitingStep) -> records.WaitingStepReason:
     return step.reason.cause if isinstance(step.reason, records.HeadAdmissionStatus) else step.reason
 
 
@@ -328,8 +336,6 @@ def active_checkouts(reading: records.QueueRead) -> frozenset[CheckoutUse | Wait
                      for step in reading.view.waiting if step.folder)
     if isinstance(reading, wire.CloudQueueRead):
         checkouts.update(CheckoutUse(row.identity.folder, row.owner) for row in reading.cloud if row.identity.folder)
-        checkouts.update(WaitingCheckout(row.identity.folder, row.owner.pid, row.since)
-                         for row in reading.repository_slots if row.identity.folder)
     return frozenset(checkouts)
 
 
@@ -490,7 +496,7 @@ def background(history: frozenset[str] | ReadingState, money: Metric | ReadingSt
     aws = AwsRoutes() if isinstance(routes, ReadingState) else routes
     hana_routes = routes if isinstance(routes, ReadingState) else routes.hana
     hana = (hana_routes if isinstance(hana_routes, ReadingState) else
-            tuple(HanaCapacity(route.settings.repository_key, route.settings.max_steps,
+            tuple(HanaCapacity(route.settings.repository_key, 1,
                                occupancy if isinstance(occupancy, ReadingState)
                                else occupancy.get(route, ReadingState.OMITTED)) for route in hana_routes))
     spend_metric = Metric("money", None, None, "USD", unreadable=money is ReadingState.UNAVAILABLE)
@@ -583,11 +589,29 @@ class LimitsRefresh:
             self.origins.current(now, self.token_interval, read_origins, key=checkouts))
 
 
+class MacClaimUse(Enum):
+    """A working claim holds a live run; a kept claim holds the leftovers of a stopped run."""
+    WORKING = "working"
+    KEPT = "kept"
+
+
 @dataclass(frozen=True)
 class MacClaim:
     scope: claim_state.ClaimScope
     limit: int
     working_session: str
+    use: MacClaimUse = MacClaimUse.WORKING
+
+
+@dataclass(frozen=True)
+class MacHeading:
+    """The Mac claims without a repository row.
+
+    Each one counts in the limit. `kept` counts the kept claims in `unattributed`.
+    """
+    unattributed: int = 0
+    kept: int = 0
+    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -642,9 +666,11 @@ def read_mac(snapshot: targets.TargetSnapshot, origins: Origins) -> MacReading:
         if isinstance(scope, claim_state.RepositoryScope):
             # The Mac admits a checkout under a scope that uses only its name.
             scope = claim_state.RepositoryScope(scope.name)
-        session = (record["submitting_session"]
-                   if not record.get("cleanup_pending") and mac_test.run_holds_work(record) else "")
-        claims.append(MacClaim(scope, mac_test.slot_capacity(paths, scope), session))
+        # Each claim here is live, so a claim that is not kept holds work.
+        kept = mac_test.run_is_kept(record)
+        session = record["submitting_session"] if not record.get("cleanup_pending") and not kept else ""
+        use = MacClaimUse.KEPT if kept else MacClaimUse.WORKING
+        claims.append(MacClaim(scope, 1, session, use))
     configured: dict[str, int] = {}
     if origins.source_names:
         settings = conf.read(target.settings)
@@ -652,7 +678,7 @@ def read_mac(snapshot: targets.TargetSnapshot, origins: Origins) -> MacReading:
             try:
                 policy = eligibility.linux_only_policy(settings, eligibility.KnownRepository(name), Path(), "", "check")
                 if isinstance(policy, eligibility.KnownRepository):
-                    configured[name] = mac_test.slot_capacity(paths, claim_state.RepositoryScope(name), configuration=settings)
+                    configured[name] = 1
             except conf.Unusable:
                 continue
     return MacReading(tuple(claims), configured, claims_readable=True)
@@ -687,7 +713,7 @@ class MacRefresh:
 
 @dataclass(frozen=True)
 class VisibleWait:
-    source: queue_view.WaitingBuild | wire.CloudRow | wire.RepositorySlotRow
+    source: queue_view.WaitingBuild | wire.CloudRow
     name: str
 
 
@@ -698,10 +724,8 @@ def visible_waits(model: queue_view.QueueModel, local_names: Mapping[int, str],
     for entry in queue_view.waiting_builds(model):
         if isinstance(entry, queue_view.WaitingBuild):
             name = local_names.get(entry.position, "")
-        elif isinstance(entry, wire.CloudRow):
-            name = cloud_names.get(entry.owner, "")
         else:
-            name = entry.identity.unit or entry.identity.name
+            name = cloud_names.get(entry.owner, "")
         waits.append(VisibleWait(entry, clean_label(name)))
     return tuple(waits)
 
@@ -723,7 +747,7 @@ def policy_label(key: str) -> str:
     return recorded_origin(key).removeprefix("https://")
 
 
-def wait_words(reason: records.WaitReason | wire.CloudSlotWait) -> WaitWords:
+def wait_words(reason: records.WaitingStepReason | wire.CloudSlotWait) -> WaitWords:
     if isinstance(reason, records.RunLimitWait):
         name = policy_label(reason.repository)
         machine = clean_label(reason.machine)
@@ -793,23 +817,27 @@ def mac_row_name(scope: str) -> str:
     return "claude_commands" if scope == ".claude" else clean_label(scope)
 
 
-def place_mac_counts(mac: MacReading, rows: dict[str, RepositoryRow], names: Mapping[str, str]) -> tuple[int, str]:
+def kept_count(claims: Sequence[MacClaim]) -> int:
+    return sum(1 for claim in claims if claim.use is MacClaimUse.KEPT)
+
+
+def place_mac_counts(mac: MacReading, rows: dict[str, RepositoryRow], names: Mapping[str, str]) -> MacHeading:
     """Put each confirmed claim in its repository row or in the heading."""
     by_row: dict[str, list[MacClaim]] = {}
-    unattributed = 0
+    unattributed: list[MacClaim] = []
     show_free = mac.claims_readable
     missing_scope = False
     for claim in mac.claims:
         if isinstance(claim.scope, claim_state.RepositoryScope):
             name = mac_row_name(claim.scope.name)
             if not name:
-                unattributed += 1
+                unattributed.append(claim)
                 show_free = False
                 missing_scope = True
                 continue
             by_row.setdefault(name, []).append(claim)
         else:
-            unattributed += 1
+            unattributed.append(claim)
             show_free = False
 
     limits_by_row: dict[str, dict[str, int]] = {}
@@ -823,6 +851,7 @@ def place_mac_counts(mac: MacReading, rows: dict[str, RepositoryRow], names: Map
         row = rows[name]
         row.quiet = False
         row.mac.used = len(claims)
+        row.mac.kept = kept_count(claims)
         row.mac.runs.extend(label for claim in claims
                             if claim.working_session and (label := clean_label(names.get(claim.working_session, ""))))
         first = claims[0]
@@ -838,7 +867,8 @@ def place_mac_counts(mac: MacReading, rows: dict[str, RepositoryRow], names: Map
                 limit = next(iter(scopes.values()))
                 cell = rows[name].mac
                 cell.used, cell.limit, cell.policy = 0, limit, CellPolicy.CONFIGURED
-    return unattributed, "A Mac claim has no repository name that this page can show." if missing_scope else ""
+    return MacHeading(len(unattributed), kept_count(unattributed),
+                      "A Mac claim has no repository name that this page can show." if missing_scope else "")
 
 
 def facts_line(saved: machine_facts.SavedFacts | machine_facts.FactsUnread, machine: machine_facts.Machine, now: float,
@@ -891,6 +921,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     rows: dict[str, RepositoryRow] = {}
     local_waits: WaitGroups = {}
     mac_waits: WaitGroups = {}
+    mac_linux_waits: WaitGroups = {}
     aws_waits: WaitGroups = {}
     unplaced: WaitGroups = {}
     metric_waits: dict[str, WaitGroups] = {}
@@ -921,8 +952,12 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             unresolved_policy = True
         return name
 
-    def remote_wait(machine: str) -> WaitGroups:
-        return aws_waits if machine in saved.aws_targets else unplaced
+    def remote_wait(machine: str, name: str, *, scaler: bool = False) -> WaitGroups:
+        if machine == "mac-linux":
+            return row(name).mac_linux.waits if name else mac_linux_waits
+        if scaler or machine in saved.aws_targets:
+            return row(name).aws.waits if name else aws_waits
+        return unplaced
 
     for key in local_limits:
         origin = recorded_origin(key)
@@ -974,7 +1009,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     waiting_origins = {(waiter["pid"], waiter["since"]): origin for _, waiter in reading.ordered
                        if (origin := recorded_origin(waiter.get("repo_identity", "")))}
 
-    def record_wait(destination: WaitGroups, reason: records.WaitReason | wire.CloudSlotWait, name: str) -> None:
+    def record_wait(destination: WaitGroups, reason: records.WaitingStepReason | wire.CloudSlotWait, name: str) -> None:
         # Keep each policy group separate without publishing private keys.
         policy_index = (policy_wait_indices.setdefault(reason.repository, len(policy_wait_indices) + 1)
                         if isinstance(reason, records.RunLimitWait) else 0)
@@ -988,20 +1023,9 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                 destination = row(name).aws.waits if name else metric_waits.setdefault("cloud", {})
                 record_wait(destination, entry.wait, visible.name)
             continue
-        if isinstance(entry, wire.RepositorySlotRow):
-            name = (short_name(origins.resolve("", entry.identity.folder))
-                    or short_name(recorded_origin(entry.wait.repository)) or policy_label(entry.wait.repository))
-            if entry.machine in mac_targets:
-                name = mac_row_name(entry.wait.repository)
-                destination = row(name).mac.waits if name else mac_waits
-            elif entry.machine == local:
-                destination = row(name).natedev.waits if name else local_waits
-            else:
-                destination = row(name).aws.waits if name and entry.machine in saved.aws_targets else remote_wait(entry.machine)
-            add_wait(destination, WAIT_WORDS["run_limit_full"], visible.name)
-            continue
         step = entry.step
-        pinned = step.route.target if isinstance(step.route, target_config.PinnedTarget) else local
+        pinned = step.route.target if isinstance(step.route, target_config.PinnedTarget) else (
+            step.placement_targets[0] if len(step.placement_targets) == 1 else local)
         reason = waiting_cause(step)
         recorded = waiting_origins.get((step.pid, step.since), "")
         checkout = origins.resolve("", step.folder)
@@ -1021,7 +1045,9 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             mac_name = mac_row_name(scope)
             destination = row(mac_name).mac.waits if mac_name else mac_waits
         elif machine != local:
-            destination = row(name).aws.waits if name and machine in saved.aws_targets else remote_wait(machine)
+            scaler = any(candidate.destination.provider == "scaler"
+                and candidate.destination.target == machine for candidate in step.placement_candidates)
+            destination = remote_wait(machine, name, scaler=scaler)
         elif isinstance(reason, records.GpuSlotWait):
             if name:
                 destination = row(name).natedev.waits
@@ -1049,7 +1075,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     cloud_slots = saved.cloud_slots
     cloud_used = cloud_waiting = 0
     cloud_origin_missing = False
-    if isinstance(reading, wire.CloudQueueRead) and reading.cloud:
+    if isinstance(reading, wire.CloudQueueRead):
         cloud_slots = reading.cloud_slots
         for cloud in reading.cloud:
             if isinstance(cloud.wait, wire.CloudSlotWait):
@@ -1072,6 +1098,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             if label:
                 cell.other.append(label)
             cell.note = PAGE_WORDS["uses_cloud"]
+        # The service count also holds runs on a scaler target, which have no cloud row.
+        cloud_used = max(cloud_used, reading.cloud_slots_used)
 
     # Every Hana target uses the same AWS lifecycle controller.
     hana = () if isinstance(saved.hana, ReadingState) else tuple(dict.fromkeys(saved.hana))
@@ -1131,6 +1159,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                 cell.other_used = 0
             if cell.used or cell.limit is not None or cell.waits or cell.runs or cell.other_used or cell.gpu:
                 item.quiet = False
+        if item.mac_linux.waits:
+            item.quiet = False
         if unattributed and item.natedev.policy is CellPolicy.NO_LIMIT:
             item.natedev.used = None
             item.natedev.runs.clear()
@@ -1144,7 +1174,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             item.aws.other.clear()
             item.aws.show_marks = item.aws.limit is None
 
-    mac_unattributed, mac_note = place_mac_counts(mac, rows, names) if mac is not None else (0, "")
+    mac_heading = place_mac_counts(mac, rows, names) if mac is not None else MacHeading()
     room = explanation.room
     memory_used = room.cap_use / records.GIB if isinstance(room, records.MemoryRoom) else None
     memory_cap = room.cap / records.GIB if isinstance(room, records.MemoryRoom) and isinstance(room.cap, int) else None
@@ -1167,11 +1197,13 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     def facts_text(machine: machine_facts.Machine) -> str:
         return facts_line(facts, machine, explanation.now, zone)
 
+    show_mac_linux = bool(mac_linux_waits) or any(item.mac_linux.waits for item in rows.values())
     return BuildLimits(MachineLimits(local_state(snapshots, local, bool(inputs.reservations), zone),
                                     (*limits, *shared), local_waits, unattributed, local_note, facts_text("natedev")),
-                       MachineLimits(mac_state(snapshots, zone), (), mac_waits, mac_unattributed, mac_note,
-                                     facts_text("mac")),
+                       MachineLimits(mac_state(snapshots, zone), (), mac_waits, mac_heading.unattributed,
+                                     mac_heading.note, facts_text("mac"), unattributed_kept=mac_heading.kept),
                        MachineLimits(aws_state, (cloud, saved.aws_money), aws_waits, facts=facts_text("aws")),
                        tuple(sorted(rows.values(), key=lambda item: (first_rows.get(item.name, len(first_rows)),
                                                                      item.name.casefold(), item.name))),
-                       saved.history is ReadingState.UNAVAILABLE, unplaced)
+                       saved.history is ReadingState.UNAVAILABLE, unplaced,
+                       mac_linux=MachineLimits("", (), mac_linux_waits) if show_mac_linux else None)

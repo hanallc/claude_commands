@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 import json
 import os
-from typing import cast
+from typing import cast, override
 import unittest
 from unittest.mock import patch
 
@@ -15,12 +15,14 @@ from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records, execution_identity, head_stall, placement, queue_snapshot
 from scripts.build_queue.admission_service import QueueHeadAnchor, QueuePin, QueueRowAnchor
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB
-from scripts.build_queue.test_placement import (
+from scripts.build_queue.placement_test_support import (
     PlacementFixture, adopt_assignment, assignment_for, consume_permission, local_candidate,
     placement_request, publish_candidate,
 )
 from scripts.build_hold import build_hold
 from scripts.build_targets import build_targets
+from scripts.buildlog import store
+from scripts.lib import conf
 from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import admission_policy_fixture, write_pressure_reading
 from scripts.production import land_runs
@@ -56,6 +58,11 @@ def ids(line: records.QueueMoveLine) -> list[str]:
 
 
 class QueueMoveTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        # The service applies natedev holds only on natedev; the guest has another host name.
+        _ = self.enterContext(patch.object(store, "host_name", return_value="natedev"))
+
     def test_release_skips_remote_waiters_with_local_admission_context(self) -> None:
         for mac_only in (False, True):
             with self.subTest(mac_only=mac_only), PlacementFixture() as fixture:
@@ -532,7 +539,7 @@ class QueueMoveTests(unittest.TestCase):
             inputs = replace(inputs, host=records.HostMemory(60 * GIB, 60 * GIB),
                              spacing=records.ReadyToStart())
             policy = replace(admission_policy_fixture(),
-                repository_runs=records.RepositoryRunLimits({f"{inputs.local_machine}.fixture": 1}))
+                repository_runs=records.RepositoryRunLimits({f"{conf.host_key_name(inputs.local_machine)}.fixture": 1}))
             capped_wait, memory_wait, follower_wait = gate.admission_pass(inputs, inputs.now, policy).rows
             self.assertFalse(memory_wait.decision.room.passes)
             self.assertEqual(capped_wait.decision.run_limit,
@@ -607,6 +614,9 @@ class QueueMoveTests(unittest.TestCase):
             assert isinstance(moved, wire.QueueMoved)
             self.assertEqual(ids(moved.line), [first, hidden, last, third, hidden_tail])
             self.assertEqual(fixture.server.queue_pins, (QueuePin(last, QueueRowAnchor(hidden)),))
+            # A move publishes the new order at once (89154086cf).
+            self.assertEqual(move_line(fixture), moved.line)
+            _ = fixture.run_pass()
             self.assertEqual(move_line(fixture), moved.line)
 
             lifted, = fixture.server.handle_request(wire.QueueMoveRequest(
@@ -618,9 +628,81 @@ class QueueMoveTests(unittest.TestCase):
             self.assertEqual(ids(undone.line), [first, hidden, last, third, hidden_tail])
             self.assertEqual(fixture.server.queue_pins, (QueuePin(last, QueueRowAnchor(hidden)),))
 
+    def test_a_waiting_mac_linux_copy_counts_for_the_kept_place_after_a_move(self) -> None:
+        from scripts.build_queue.placement_test_support import mac_linux_candidate, mac_linux_fixture
+
+        with AdmissionFixture(private=True) as fixture:
+            backoff = mac_linux_fixture(fixture)
+            now = fixture.clock.now()
+            _ = backoff.write_text(str(now + 100))
+            os.utime(backoff, (now, now))
+            with patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(backoff.parents[1])}):
+                parent = fixture.request(run=fixture.run_owner())
+                self.assertIsInstance(fixture.server.handle_request(parent)[0], wire.Admitted)
+                fixture.free(0)
+                fixture.hold_starts()
+                copy = placement_request(fixture, since=now - 30)
+                copy = replace(copy, purpose=placement.SpeculativeCopy(parent.episode, now),
+                               constraints=replace(copy.constraints, candidates=(mac_linux_candidate(),)))
+                self.assertIsInstance(fixture.server.handle_request(copy)[0], wire.PlacementWait)
+                for since in (now - 25, now - 10):
+                    self.assertIsInstance(fixture.server.handle_request(fixture.request(since=since))[0], wire.Wait)
+                fixture.server.held_places = (records.HeldPlace("queue", "fixture", "lint", now - 20,
+                    now, now + 100, "4242-99", ("natedev",), 1, "failed"),)
+                _ = fixture.run_pass()
+                before = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+                self.assertEqual(before.view.waiting[0].pid, copy.owner.pid)
+                self.assertIsInstance(before.view.waiting[0].reason, records.MachineChoiceWait)
+                self.assertEqual(before.held_places[0].position, 3)
+                line = move_line(fixture)
+                fixed, first, second = line.members
+                self.assertFalse(fixed.movable)
+                moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                    "move-beside-copy", second.row_id, line.revision, wire.QueueDrop(first.row_id, "before")))
+                assert isinstance(moved, wire.QueueMoved)
+                self.assertEqual(moved.line.members, (fixed, second, first))
+                self.assertEqual(moved.line.members[1].kept_before, 1)
+                confirmed = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+                self.assertEqual((confirmed.view.move_line, confirmed.held_places[0].position), (moved.line, 2))
+                _ = fixture.run_pass()
+                after = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+                self.assertEqual((after.view.move_line, after.held_places), (moved.line, confirmed.held_places))
+
+    def test_cached_placement_wait_returns_the_new_place_after_a_move(self) -> None:
+        with AdmissionFixture(private=True) as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            waiting = fixture.request(since=now - 1)
+            self.assertIsInstance(fixture.server.handle_request(waiting)[0], wire.Wait)
+            request = placement_request(fixture, since=now)
+            request = replace(request, constraints=replace(request.constraints,
+                candidates=(local_candidate(fixture),)))
+            first, = fixture.server.handle_request(request)
+            assert isinstance(first, wire.PlacementWait)
+            self.assertEqual(first.position, 2)
+            self.assertEqual(fixture.connect(request).replies(), [first])
+
+            line = move_line(fixture)
+            earlier, later = line.members
+            moved, = fixture.connect(wire.QueueMoveRequest(
+                "move-placement", later.row_id, line.revision, wire.QueueHeadDrop())).replies()
+            assert isinstance(moved, wire.QueueMoved)
+            self.assertEqual(moved.line.members, (later, earlier))
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply)
+            snapshot = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+            self.assertEqual(view.reading, snapshot)
+            self.assertEqual(snapshot.view.move_line, moved.line)
+            self.assertEqual([row.pid for row in snapshot.view.waiting], [request.owner.pid, waiting.owner.pid])
+            after, = fixture.server.handle_request(request)
+            assert isinstance(after, wire.PlacementWait)
+            self.assertEqual(after.position, 1)
+            self.assertEqual(fixture.connect(request).replies(), [after])
+
     def test_head_drop_goes_ahead_of_a_leading_unnamed_wait(self) -> None:
-        from scripts.build_queue import admission_client, memory_feed
-        from scripts.build_queue.test_memory_feed import MemoryFeedTests
+        from scripts.build_queue import memory_feed, queue_snapshot
+        from scripts.build_queue.test_memory_feed import MemoryFeedTests, fixture_published_view
 
         with AdmissionFixture() as fixture:
             fixture.free(0)
@@ -644,7 +726,7 @@ class QueueMoveTests(unittest.TestCase):
             feed = MemoryFeedTests()
             feed.setUp()
             try:
-                with patch.object(admission_client, "view", return_value=reply.reading):
+                with patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reply.reading)):
                     page = memory_feed.reading()
             finally:
                 _ = feed.doCleanups()
@@ -652,8 +734,8 @@ class QueueMoveTests(unittest.TestCase):
             self.assertEqual(page.get("move_revision"), moved.line.revision)
 
     def test_undo_restores_the_head_ahead_of_an_unnamed_wait_after_restart(self) -> None:
-        from scripts.build_queue import admission_client, memory_feed
-        from scripts.build_queue.test_memory_feed import MemoryFeedTests
+        from scripts.build_queue import memory_feed, queue_snapshot
+        from scripts.build_queue.test_memory_feed import MemoryFeedTests, fixture_published_view
 
         with AdmissionFixture() as fixture:
             fixture.free(0)
@@ -687,7 +769,7 @@ class QueueMoveTests(unittest.TestCase):
             feed = MemoryFeedTests()
             feed.setUp()
             try:
-                with patch.object(admission_client, "view", return_value=reply.reading):
+                with patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reply.reading)):
                     page = memory_feed.reading()
             finally:
                 _ = feed.doCleanups()
@@ -728,8 +810,8 @@ class QueueMoveTests(unittest.TestCase):
             self.assertEqual(ids(undone.line), [first, second, third])
 
     def test_unstarted_scoped_grant_shows_once_and_keeps_its_memory_charge(self) -> None:
-        from scripts.build_queue import admission_client, memory_feed
-        from scripts.build_queue.test_memory_feed import MemoryFeedTests
+        from scripts.build_queue import memory_feed, queue_snapshot
+        from scripts.build_queue.test_memory_feed import MemoryFeedTests, fixture_published_view
 
         with AdmissionFixture() as fixture:
             request = fixture.request()
@@ -747,7 +829,7 @@ class QueueMoveTests(unittest.TestCase):
             feed = MemoryFeedTests()
             feed.setUp()
             try:
-                with patch.object(admission_client, "view", return_value=reply.reading):
+                with patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reply.reading)):
                     page = memory_feed.reading()
             finally:
                 _ = feed.doCleanups()
@@ -1095,7 +1177,7 @@ class QueueMoveTests(unittest.TestCase):
             self.assertIsInstance(fixture.server.handle_request(wire.QueueMoveRequest(
                 "stale", first, line.revision, wire.QueueDrop(third, "before")))[0], wire.QueueMoveConflict)
             self.assertEqual(fixture.server.handle_request(
-                wire.PriorityClearRequest("clear-later", "fixture", unit="later-unit")), [wire.Ok()])
+                wire.PriorityClearRequest("clear-later", "fixture", unit="later-unit", why="clear words")), [wire.Ok()])
             after_clear = [third, merge, urgent, new_id, first, second]
             self.assertEqual(ids(move_line(fixture)), after_clear)
             self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
@@ -1110,7 +1192,7 @@ class QueueMoveTests(unittest.TestCase):
             restored, = fixture.server.handle_request(wire.QueueMoveRequest(
                 "move-after-undo", third, undone.line.revision, wire.QueueDrop(merge, "before")))
             assert isinstance(restored, wire.QueueMoved)
-            self.assertEqual(fixture.server.handle_request(wire.PriorityClearRequest("clear", "fixture")), [wire.Ok()])
+            self.assertEqual(fixture.server.handle_request(wire.PriorityClearRequest("clear", "fixture", why="clear words")), [wire.Ok()])
             self.assertIsInstance(fixture.server.priority, records.NoQueuePriority)
             self.assertEqual(ids(move_line(fixture)), [third, new_id, merge, urgent, first, second])
             fixture.free(60 * GIB)
@@ -1291,8 +1373,8 @@ class QueueMoveTests(unittest.TestCase):
 
     def check_builds_table(self, fixture: PlacementFixture, requests: tuple[wire.PlacementRequest, ...],
                           mac: wire.PlacementRequest) -> None:
-        from scripts.build_queue import admission_client, memory_feed
-        from scripts.build_queue.test_memory_feed import MemoryFeedTests
+        from scripts.build_queue import memory_feed, queue_snapshot
+        from scripts.build_queue.test_memory_feed import MemoryFeedTests, fixture_published_view
 
         _ = fixture.run_pass()
         reply, = fixture.server.handle_request(wire.ViewRequest())
@@ -1300,7 +1382,7 @@ class QueueMoveTests(unittest.TestCase):
         feed = MemoryFeedTests()
         feed.setUp()
         try:
-            with patch.object(admission_client, "view", return_value=reply.reading):
+            with patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reply.reading)):
                 table = memory_feed.reading()["waiters"]
         finally:
             _ = feed.doCleanups()
@@ -1338,7 +1420,8 @@ class QueueMoveTests(unittest.TestCase):
             held, next_waiter = move_line(fixture).members
             self.assertEqual((held.row_id, held.movable, next_waiter.row_id), (after, False, before))
 
-            fixture.free(60 * GIB)
+            # The first row fits alone but not beside the Mac start's kept need (List 705).
+            fixture.free(12 * GIB)
             write_pressure_reading(fixture.root / "pressure")
             _ = fixture.run_pass()
             self.assertFalse(fixture.caller_reservations())
@@ -1513,8 +1596,8 @@ class QueueMoveTests(unittest.TestCase):
             self.assertEqual([member.row_id for member in move_line(fixture).members], [after, before])
 
     def test_builds_table_reports_a_hold_and_the_speculative_copy_rule(self) -> None:
-        from scripts.build_queue import admission_client, memory_feed
-        from scripts.build_queue.test_memory_feed import MemoryFeedTests
+        from scripts.build_queue import memory_feed, queue_snapshot
+        from scripts.build_queue.test_memory_feed import MemoryFeedTests, fixture_published_view
 
         with PlacementFixture() as fixture:
             fixture.free(0)
@@ -1537,7 +1620,7 @@ class QueueMoveTests(unittest.TestCase):
             feed = MemoryFeedTests()
             feed.setUp()
             try:
-                with patch.object(admission_client, "view", return_value=reply.reading):
+                with patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reply.reading)):
                     table = {row["pid"]: row for row in memory_feed.reading()["waiters"]}
             finally:
                 _ = feed.doCleanups()
@@ -1592,16 +1675,16 @@ class QueueMoveTests(unittest.TestCase):
                 self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
 
             fixture.allow_next_start()
-            fixture.free(16 * GIB)
+            fixture.free(14 * GIB)
             write_pressure_reading(fixture.root / "pressure")
             _ = publish_candidate(fixture, head)
             result = fixture.run_pass()
             self.assertFalse(fixture.caller_reservations())
             self.assertEqual(fixture.queue_pids(), [head.owner.pid, later.owner.pid])
+            # The Mac start keeps its need on natedev, so the later row waits for room (List 705).
             later_decision = result.rows[1].decision
-            self.assertTrue(later_decision.room.passes)
-            assert isinstance(later_decision.order_hold, records.HeldBehindHead)
-            self.assertEqual(later_decision.order_hold.waiter["pid"], head.owner.pid)
+            self.assertIsInstance(later_decision.order_hold, records.NoOrderHold)
+            self.assertIsInstance(later_decision.room.basis, records.DoesNotFit)
             claim = fixture.server.slots[slot_key]
             assert isinstance(claim, records.ContinuationSlot)
             self.assertEqual(claim.owner, records.run_owner(head.owner.pid, head.owner.start_time))
@@ -1722,9 +1805,11 @@ class QueueMoveTests(unittest.TestCase):
                 else:
                     self.assertFalse(fixture.server.reservations)
                     self.assertEqual(set(fixture.server.current_assignments), {b.episode})
-                    hold = result.rows[1].decision.order_hold
-                    assert isinstance(hold, records.HeldBehindHead)
-                    self.assertEqual(hold.waiter["pid"], b.owner.pid)
+                    # The Mac start keeps its need on natedev, so the row behind waits for room (List 705).
+                    behind = result.rows[1]
+                    self.assertEqual(behind.owner, records.run_owner(a.owner.pid, a.owner.start_time))
+                    self.assertIsInstance(behind.decision.order_hold, records.NoOrderHold)
+                    self.assertIsInstance(behind.decision.room.basis, records.DoesNotFit)
 
     def test_move_preserves_the_landing_test_hold(self) -> None:
         with (AdmissionFixture() as fixture,

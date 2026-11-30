@@ -18,6 +18,7 @@ from scripts.direct.verify_lint_diagnostics_test_support import (
     CLIPPY_DENY_WARNINGS,
     RUSTC_DENY_ATTRIBUTE,
 )
+from scripts.direct.verify_helper_harness_test_support import verify_helper_harness
 from scripts.direct.verify_lint_scope_test_support import CARGO_STUB, SCRIPTS, VERIFY
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.shell_test_support import shell_functions
@@ -119,15 +120,15 @@ class VerifyLintJudgmentFixture(VerifyLintCacheFixture):
 
 class VerifyLintJudgmentTests(VerifyLintJudgmentFixture):
     def invoke_lint_functions(
-        self, *, killed: int = 0, held_clippy_failure: bool = False, memory_judgment: bool = False,
+        self, *, killed: int = 0, held_clippy_failure: bool = False, memory_judgment: bool = False, helper: bool = True,
     ) -> subprocess.CompletedProcess[str]:
-        """Run the lint sequence with real tools and private state."""
+        """Run the lint sequence with real tools and private state, through the helper as verify.sh runs it."""
         self.events.unlink(missing_ok=True)
         self.taplo_events.unlink(missing_ok=True)
         functions = shell_functions(
             VERIFY, "collect_child", "verify_helper", "first_judgment_permits_repair", "read_metadata", "load_metadata", "workspace_taplo",
             "lint_code_files", "tree_key", "set_verdict_keys", "after_tree_change", "stop_tree_watch", "cancel_tree_run",
-            "remove_tree_watch", "start_tree_watch", "finish_tree_watch",
+            "remove_tool_folder", "remove_tree_watch", "start_tree_watch", "finish_tree_watch",
             "run_lint_judgment", "run_lint_held_sequence", "run_lint_sequence",
             "lint_copy_begin", "lint_rewrite", "lint_copy_return", "lint_copy_drop", "lint_fix_tree_key",
         )
@@ -172,8 +173,8 @@ TREE_WATCH_SCRIPT="$HOME/.claude/scripts/direct/tree_watch.py"
 FIX_RETURN_SCRIPT="$HOME/.claude/scripts/mac_test/fix_return.py"
 BUILD_FOLDERS_SCRIPT="$HOME/.claude/scripts/lib/build_folders.py"
 GATE_METADATA="$TEST_METADATA"
-trap 'stop_tree_watch' EXIT
 '''
+        script += verify_helper_harness(VERIFY, exit_trap="stop_tree_watch") if helper else "trap 'stop_tree_watch' EXIT\n"
         if held_clippy_failure:
             script += f"TEST_LINT_MEMORY_JUDGMENT={int(memory_judgment)}\n"
             script += r'''
@@ -225,7 +226,8 @@ invoke_clippy() { printf 'clippy\n' >> "$PACKAGE_ROOT/held-calls"; return 101; }
             "TEST_CLIPPY_FIRST_STATUS": "101",
             "TEST_CLIPPY_FIRST_DIAGNOSTIC": CLIPPY_DENY_ATTRIBUTE,
         })
-        result = self.invoke_lint_functions()
+        # This test keeps the path with no helper, where each verify_helper call starts its own Python process.
+        result = self.invoke_lint_functions(helper=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_fix_and_judgment_calls()
 

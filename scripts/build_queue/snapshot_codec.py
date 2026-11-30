@@ -7,14 +7,16 @@ from contextvars import ContextVar
 from dataclasses import MISSING, fields, is_dataclass
 from enum import Enum, auto
 from functools import lru_cache
+from operator import attrgetter
 import math
 import re
 from pathlib import Path
 from string import Formatter
 from types import UnionType
-from typing import TYPE_CHECKING, Callable, Literal, NewType, NotRequired, cast, get_args, get_origin, get_type_hints, is_typeddict, override
+from typing import TYPE_CHECKING, Callable, Literal, NewType, NotRequired, TypeGuard, cast, get_args, get_origin, get_type_hints, is_typeddict, override
 
 if TYPE_CHECKING:
+    from scripts.message.unit_labels import UnitLabels
     from scripts.production.staff import StaffId, StaffSnapshot
 
 # Literal unions use typing.Union on Python 3.13.
@@ -92,6 +94,16 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
         return {**record, "source_key": source}
     if writing and record.get("verify") == {"kind": "NotVerifyCall"}:
         del record["verify"]
+    if (writing and schema.__module__ == "scripts.build_queue.admission_wire" and schema.__name__ == "Identity"
+            and record.get("what") == ""):
+        # An identity with no caller text keeps the wire shape of the clients from before the what field.
+        del record["what"]
+    if writing and schema.__name__ == "KnownPlacementStatus":
+        # A status reply carries the launch facts only when the caller asks for them.
+        if record.get("permission") == {"kind": "LaunchPermissionNotReported"}:
+            del record["permission"]
+        if record.get("report") == {"kind": "NoTerminalReport"}:
+            del record["report"]
     if schema.__module__ == "scripts.build_queue.admission_records":
         if writing and schema.__name__ == "QueueInputs":
             # Pinned clients require this inactive field in the wire record.
@@ -166,11 +178,39 @@ def select_queue_name(*candidates: object) -> str:
     return next((name for value in candidates if (name := public_queue_text(value))), UNKNOWN_CALLER)
 
 
-def wait_line_name(unit: str, caller: str, folder: str, step: str, *, fallback_name: str = "") -> str:
-    """Name a waiting step in queue order."""
-    owner = select_queue_name(unit, caller, Path(folder).name, fallback_name)
-    shown_step = public_queue_text(step)
-    return f"{owner} · {shown_step}" if shown_step else owner
+ROW_SEPARATOR = ": "
+
+
+def row_text(owner: object, what: object) -> str:
+    """Name a queue row `<owner>: <what>`: who started the work, then what it does.
+
+    An unusable owner shows the unknown caller label; an unusable or repeated what shows the owner alone."""
+    shown_owner, shown_what = select_queue_name(owner), public_queue_text(what)
+    return shown_owner + ROW_SEPARATOR + shown_what if shown_what and shown_what != shown_owner else shown_owner
+
+
+def owner_name(identity: UnitLabels | None, unit: str, *later: str) -> str:
+    """Name who started the work: a unit, the staff showrunner or session, then each later name in order."""
+    showrunner = public_queue_text(identity.showrunner) if identity is not None else ""
+    for candidate in (unit, identity.unit if identity is not None else ""):
+        shown = public_queue_text(candidate)
+        if showrunner:
+            shown = public_queue_text(shown.removeprefix(showrunner + "-"))
+        if shown:
+            return shown
+    staff_owner = public_queue_text(identity.owner_text) if identity is not None else ""
+    return staff_owner or next((shown for name in later if (shown := public_queue_text(name))), "")
+
+
+def row_what(what: str, step: str) -> str:
+    """What the work does: the caller's own usable text, such as the mac_queue_run --what text, or else the step."""
+    return public_queue_text(what) or step
+
+
+def wait_line_name(unit: str, caller: str, folder: str, step: str, *, identity: UnitLabels | None = None,
+                   fallback_name: str = "") -> str:
+    """Name a waiting step `<owner>: <step>`; owner_name picks the owner, then the folder name, then the fallback."""
+    return row_text(owner_name(identity, unit, caller, Path(folder).name, fallback_name), step)
 
 
 def ci_label(template: str, runner: str, job: str) -> str:
@@ -258,7 +298,9 @@ NATEDEV_HOLD_SUFFIX = "_natedev_hold"
 CARGO_FOLDER_SUFFIX = "_cargo_folder"
 BUILD_SPACE_SUFFIX = "_build_space"
 RUN_LIMIT_SUFFIX = "_run_limit"
-LEGACY_WAIT_SUFFIXES = (GPU_SLOT_SUFFIX, NATEDEV_HOLD_SUFFIX, CARGO_FOLDER_SUFFIX, BUILD_SPACE_SUFFIX, RUN_LIMIT_SUFFIX)
+MACHINE_CHOICE_SUFFIX = "_machine_choice"
+LEGACY_WAIT_SUFFIXES = (GPU_SLOT_SUFFIX, NATEDEV_HOLD_SUFFIX, CARGO_FOLDER_SUFFIX, BUILD_SPACE_SUFFIX, RUN_LIMIT_SUFFIX,
+                        MACHINE_CHOICE_SUFFIX)
 
 
 @lru_cache(maxsize=None)
@@ -272,7 +314,7 @@ def legacy_wait_shape(schema: type, record: dict[str, object]) -> dict[str, obje
     """Write each newer wait as a wait behind the head, with the newer wait beside it.
 
     Clients at 7fdfd9a6a have no GPU slot wait. The CI client pinned at bbc8803f4 has no natedev hold wait,
-    and it refuses its step on a wait that it cannot read.
+    and it refuses its step on a wait that it cannot read. No pinned client has the machine choice wait of a queue row.
     """
     shaped = dict(record)
     for key in wait_reason_fields(schema):
@@ -291,6 +333,8 @@ def legacy_wait_shape(schema: type, record: dict[str, object]) -> dict[str, obje
             head, suffix = "the build in the same Cargo folder", CARGO_FOLDER_SUFFIX
         elif wait.get("kind") in ("BuildSpaceLow", "BuildSpaceUnreadable"):
             head, suffix = "the build space floor", BUILD_SPACE_SUFFIX
+        elif wait.get("kind") == "MachineChoiceWait":
+            head, suffix = "a machine choice", MACHINE_CHOICE_SUFFIX
         else:
             continue
         shaped[key] = {"kind": "BehindHead", "head_name": head, "joined_at": 0.0, "head_session_id": ""}
@@ -309,22 +353,53 @@ def current_wait_shape(record: dict[str, object]) -> dict[str, object]:
     return shaped
 
 
+def _mac_outage_enum(schema: object) -> TypeGuard[type[Enum]]:
+    # The AWS box can load this codec without the placement module.
+    return (isinstance(schema, type) and schema.__name__ == "MacOutage"
+            and schema.__module__ == "scripts.build_queue.placement" and issubclass(schema, Enum))
+
+
+@lru_cache(maxsize=None)
+def _field_values(schema: type) -> Callable[[object], tuple[object, ...]]:
+    """Read all field values of a record of the schema in one call."""
+    names = record_field_names(schema)
+    if len(names) > 1:
+        return cast(Callable[[object], tuple[object, ...]], attrgetter(*names))
+    if names:
+        read = cast(Callable[[object], object], attrgetter(names[0]))
+        return lambda item: (read(item),)
+    return lambda _item: ()
+
+
+# A value of one of these exact types is its own snapshot.
+_PLAIN_TYPES: frozenset[type] = frozenset({str, int, float, bool, type(None)})
+
+
 def snapshot_value(value: object) -> object:
     """Convert each shared record once within this encoding."""
     converted: dict[int, object] = {}
 
     def convert(item: object) -> object:
-        if type(item) in (str, int, float, bool, type(None)):
+        kind = type(item)
+        if kind in _PLAIN_TYPES:
             return item
         identity = id(item)
         if identity in converted:
             return converted[identity]
-        if isinstance(item, Path):
-            result: object = str(item)
-        elif is_dataclass(item) and not isinstance(item, type):
-            result = legacy_wait_shape(type(item), legacy_pressure_shape(wire_record(type(item),
-                {"kind": type(item).__name__, **{name: convert(cast(object, getattr(item, name)))
-                 for name in record_field_names(type(item))}}, writing=True)))
+        # A plain dict or list takes the Mapping or list branch below; these exact type checks come first.
+        if kind is dict:
+            result: object = {key: convert(value) for key, value in cast(dict[str, object], item).items()}
+        elif kind is list:
+            result = [convert(value) for value in cast(list[object], item)]
+        elif isinstance(item, Path):
+            result = str(item)
+        elif isinstance(item, Enum) and _mac_outage_enum(kind):
+            result = item.name
+        # The same test as is_dataclass on an instance, with no call.
+        elif hasattr(kind, "__dataclass_fields__"):
+            result = legacy_wait_shape(kind, legacy_pressure_shape(wire_record(kind,
+                {"kind": kind.__name__, **{name: convert(field) for name, field
+                 in zip(record_field_names(kind), _field_values(kind)(item))}}, writing=True)))
         elif isinstance(item, Mapping):
             result = {key: convert(value) for key, value in cast(Mapping[str, object], item).items()}
         elif isinstance(item, frozenset):
@@ -393,6 +468,10 @@ def parse_snapshot_value(value: object, schema: object) -> object:
         return None
     if schema is Path:
         return Path(cast(str, parse_snapshot_value(value, str)))
+    if _mac_outage_enum(schema):
+        if not isinstance(value, str) or value not in schema.__members__:
+            raise ValueError("invalid Mac outage evidence")
+        return schema[value]
     if origin in (list, tuple, frozenset, Sequence):
         if not isinstance(value, list):
             raise ValueError("invalid snapshot sequence")

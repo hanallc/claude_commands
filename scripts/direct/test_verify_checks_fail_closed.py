@@ -17,7 +17,7 @@ from scripts.build_queue import placement
 from scripts.build_queue import admission_protocol as wire
 
 from scripts.direct import test_verify_mac_offload as offload_tests
-from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.fixture_test_support import register_fixture_class_cleanup, set_up_fixture
 from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -66,7 +66,8 @@ source = Path(os.environ["TEST_REAL_RECORD"]).resolve().parents[2]
 if command == "constraints" and os.environ.get("TEST_ELIGIBLE_MAC"):
     Path(os.environ["CONF_DIR"], "build_targets.conf").write_text(
         "targets=mac,natedev\\nkind.natedev=local\\nplatform.natedev=linux\\n"
-        + "kind.mac=ssh\\nplatform.mac=macos\\nsettings.mac=mac_test.conf\\n")
+        + "kind.mac=ssh\\nplatform.mac=macos\\nsettings.mac=mac_test.conf\\n"
+        + "# whole: 1..86400\\nunreachable_wait_seconds=45\\n")
 runpy.run_path(str(source / "scripts/build_targets/build_targets.py"), run_name="__main__")
 '''
 
@@ -100,6 +101,12 @@ class VerifyChecksFailClosedTests(unittest.TestCase):
         self.admission: AdmissionFixture = cast(AdmissionFixture, cast(object, None))
         self.invoke: Path = Path()
 
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        # One fixture seed and one bytecode cache serve each test; each test still gets a fresh copy.
+        register_fixture_class_cleanup(cls.addClassCleanup, offload_tests.VerifyMacOffloadTests).setUpClass()
+
     @override
     def setUp(self) -> None:
         _ = set_up_fixture(self.addCleanup, self.fixture)
@@ -132,7 +139,8 @@ class VerifyChecksFailClosedTests(unittest.TestCase):
         })
         self.admission = caller_admission(self, self.fixture.root, self.fixture.environment)
         _ = (self.fixture.root / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         controls = caller_provider_controls(self, self.admission)
         controls.set_host("natedev", placement.AllowedHost())
         self.admission.server.line_filter = self.failure_line

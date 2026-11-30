@@ -22,6 +22,7 @@ from scripts.aws_target import hana_guest, hana_payload, hana_protocol, hana_rec
 from scripts.aws_target.hana_generation import HanaHostGeneration
 from scripts.aws_target.hana_result import HanaAttemptKey, LogicalStepLink
 from scripts.build_queue import execution_identity
+from scripts.lib.socket_test_support import short_socket_directory
 
 
 def request_for(payload: bytes) -> hana_protocol.HanaExecutionRequest:
@@ -194,14 +195,14 @@ assert 'roots.build=/fixture/build' in policy
 assert '# whole: 1..\\nslots.aws-hana.hana.max=1\\n' in policy
 assert '# range: 0..\\nlocks.probe_wait_seconds=0\\n' in policy
 assert '/bad' not in policy
-assert 'patterns.slot=fixture' in policy
+assert 'patterns.tool=fixture' in policy
 print(args['--command-timeout-s'])
 """
             payload = archive_bytes(('source.bundle', bundle, tarfile.REGTYPE),
                 ('runtime/runner.py', runner, tarfile.REGTYPE),
                 ('runtime/abi', f'{hana_protocol.RUNTIME_ABI}\n'.encode(), tarfile.REGTYPE),
                 ('runtime/config/build_folders.conf',
-                 b'patterns.slot=fixture\nroots.build=/bad\nroots.build.aws-hana=/bad\n'
+                 b'patterns.tool=fixture\nroots.build=/bad\nroots.build.aws-hana=/bad\n'
                  + b'slots.aws-hana.hana.max.aws-hana=9\n',
                  tarfile.REGTYPE))
             write_policy(root / 'policy.conf', Path('/fixture/build'))
@@ -217,7 +218,7 @@ print(args['--command-timeout-s'])
                         payload = archive_bytes(('source.bundle', bundle, tarfile.REGTYPE),
                             ('runtime/runner.py', b'import missing_hana_fixture_module\n', tarfile.REGTYPE),
                             ('runtime/abi', f'{hana_protocol.RUNTIME_ABI}\n'.encode(), tarfile.REGTYPE),
-                            ('runtime/config/build_folders.conf', b'patterns.slot=fixture\n', tarfile.REGTYPE))
+                            ('runtime/config/build_folders.conf', b'patterns.tool=fixture\n', tarfile.REGTYPE))
                     if label in ('archive failed', 'wrong digest'):
                         payload = b'not a tar archive'
                     request = request_for(b'different archive' if label == 'wrong digest' else payload)
@@ -251,12 +252,13 @@ print(args['--command-timeout-s'])
                                  timeout=5, check=False)
         if manager.returncode != 0:
             self.skipTest('A Linux systemd user manager is required')
-        with tempfile.TemporaryDirectory() as temporary, socket.socket(socket.AF_UNIX) as listener:
+        with (tempfile.TemporaryDirectory() as temporary, short_socket_directory() as sockets,
+              socket.socket(socket.AF_UNIX) as listener):
             root = Path(temporary)
             home = root / 'home'
             mount = hana_payload.payload_mount(home)
             write_policy(root / 'policy.conf', root / 'slots')
-            address = root / 'ready.sock'
+            address = Path(sockets) / 'ready.sock'
             listener.bind(str(address))
             listener.listen()
             listener.settimeout(10)
@@ -271,7 +273,7 @@ with socket.socket(socket.AF_UNIX) as connection:
             payload = archive_bytes(('source.bundle', b'fixture bundle', tarfile.REGTYPE),
                 ('runtime/runner.py', runner, tarfile.REGTYPE),
                 ('runtime/abi', f'{hana_protocol.RUNTIME_ABI}\n'.encode(), tarfile.REGTYPE),
-                ('runtime/config/build_folders.conf', b'patterns.slot=fixture\n', tarfile.REGTYPE))
+                ('runtime/config/build_folders.conf', b'patterns.tool=fixture\n', tarfile.REGTYPE))
             bootstrap, _, _ = bootstrap_fixture(root, payload, request_for(payload))
             launch = ['systemd-run', '--user', '--wait', '--collect', '--property=PrivateUsers=yes',
                       '--property=KillSignal=SIGKILL',
@@ -280,6 +282,8 @@ with socket.socket(socket.AF_UNIX) as connection:
             command_dir = root / uuid.uuid4().hex
             command_dir.mkdir()
             unit = hana_receiver.command_unit(command_dir)
+            self.addCleanup(subprocess.run, ['systemctl', '--user', 'reset-failed', unit],
+                            capture_output=True, timeout=10, check=False)
             stop = ['systemctl', '--user', 'stop', unit]
             self.addCleanup(subprocess.run, stop, capture_output=True, timeout=10, check=False)
             settings = hana_receiver.ReceiverSettings(10, 1, 83, 1048576, 120, 23)

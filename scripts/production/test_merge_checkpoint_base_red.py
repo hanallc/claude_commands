@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 import unittest
 from typing import final
+from unittest.mock import patch
 
-from scripts.production import checkpoint_gate
+from scripts.production import checkpoint_gate, merge_checkpoint
 from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture, configure_test_environment
+from scripts.production.production_doc import ProductionDocument
 
 MERGE_TEST = "- **Merge tests:** `verify.sh test cargo-tile`"
 GATE = ["py", "/repo/scripts/production/gate.py", "--checkout", ".", "--tests-only"]
@@ -62,6 +64,35 @@ class BaseRedTests(MergeCheckpointFixture):
         self.assertEqual(self.events("verify.sh"),
                          [["test", "cargo-tile"], ["test", "cargo-tile"], ["test", "cargo-tile", "--filter", "main_red"]])
         self.assertIn("merge_test_1_BASE_EXIT=1", self.merge_log(sha))
+
+    def test_the_base_rerun_keeps_the_candidates_main_after_origin_moves(self) -> None:
+        red_path = "src/main-red.txt"
+        self.red_files({red_path: "main_red"})
+        candidate_main = self.push_main_change(red_path, "red on main\n")
+        writer = self.root / "main-fix-writer"
+        _ = self.git("rm", red_path, cwd=writer)
+        _ = self.git("commit", "-m", "Fix the red on main", cwd=writer)
+        fixed_main = self.git("rev-parse", "HEAD", cwd=writer)
+        sha = self.checkpoint()
+        undo = merge_checkpoint.undo_unpushed_merge
+
+        def move_main_then_undo(production: ProductionDocument, merge_head: str, before_merge_tip: str) -> None:
+            self.assertEqual(self.git("rev-parse", f"{merge_head}^2"), candidate_main)
+            _ = self.git("push", "origin", "main", cwd=writer)
+            _ = self.git("fetch", "origin", "main")
+            self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main"), fixed_main)
+            undo(production, merge_head, before_merge_tip)
+
+        with patch.object(merge_checkpoint, "undo_unpushed_merge", side_effect=move_main_then_undo):
+            result = self.run_checkpoint(sha)
+        output = result.process.stdout
+        self.assertEqual(result.process.returncode, 1, output + result.process.stderr)
+        self.assertIn("merge director: merge test 1 (main_red) red on base ", output)
+        self.assertIn("red: held", output)
+        self.assertNotIn("send alpha: repair", output)
+        self.assertIn("merge_test_1_BASE_EXIT=1", self.merge_log(sha))
+        self.assertEqual(self.git("rev-parse", "HEAD"), result.before)
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), result.before)
 
     def test_a_mixed_red_sends_the_unit_only_its_own_names(self) -> None:
         self.red_files({"src/main-red.txt": "main_red", "src/unit-red.txt": "unit_red"})

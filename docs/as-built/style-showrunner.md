@@ -49,7 +49,7 @@ For `**Kind:** style`, that procedure takes precedence over `commands/showrunner
 | `commands/showrunner/add_style.md`, `style_report.md`, `proposal.md` | Showrunner commands |
 | `docs/style_production.md` | Runtime procedure (Tiers, Families, Ticket queue, Ledger, Sync, Merging back, Yielding, Big changes, Lifetime, Report) |
 
-The merge gate finds the `test_*.py` modules under `scripts/style` and reports them as the `style` suite. It has its own pyright environment in `pyrightconfig.json`.
+The gate finds the `test_*.py` modules under `scripts/style` and reports them as the `style` suite. It has its own pyright environment in `pyrightconfig.json`.
 
 Import direction: `declarations → approved_renames → style_footprint`. `style_footprint` imports neither. `style_ledger` never imports `style_proposals` (two module copies under `__main__`), so vault-aware checks live in `style_proposals.py`, and the ledger takes approval as a callable.
 
@@ -298,7 +298,21 @@ Other sibling files remain separate.
 
 ### Ticket selection, busy files and the berth board
 
-**Board.** `berth_board.read_board(repo) -> Board | BoardUnavailable(reason)` runs `cargo-berth board --json` and parses the envelope first. Status `unconfigured` with payload kind `no_facts`, or no reservation, is an empty `Board`. `ledger_unreadable`, empty or non-JSON output, a non-`board` envelope, missing fields, conflicting snapshots of one id, or a reference to an unknown id is `BoardUnavailable`. `Board.reservations()` collects `targets[].reservations` and the `ready_now`, `waiting`, `unresolved_overlaps`, `unconstrained_reservations` and `resolved` sections, deduplicated. `Reservation.blocks(path)` is true only when `edit_blocking_status == "blocking"` and a scope matches (`file:<path>` or bare path exactly, `tree:<root>` by prefix, `tree:.` all). Never persisted.
+**Board.** `berth_board.read_board(repo)` runs `cargo-berth board --json` and parses the envelope first.
+An unconfigured repository or a repository with no reservations returns an empty `Board`.
+An unreadable ledger, empty output, invalid JSON, or an invalid board envelope returns `BoardUnavailable`.
+Invalid fields, conflicting snapshots of one ID, or a reference to an unknown ID also return `BoardUnavailable`.
+`Board.reservations()` collects each reservation once from `targets[].reservations` and the board sections.
+The sections are `ready_now`, `waiting`, `unresolved_overlaps`, `unconstrained_reservations`, and `resolved`.
+The reader does not persist the board.
+`Reservation.blocks(path)` matches declared scopes when the reservation has `blocking` status.
+File scopes match the exact path. Tree scopes match their root and its descendants. `tree:.` matches all paths.
+
+**Mac fix write-back.** `hold_filter` checks declared scopes for local ownership and merge protection for foreign holders.
+An unavailable merge extent uses its retained evidence.
+An active plan shrink uses its declared scope.
+An exact local file scope permits the write even when a foreign holder protects that path.
+An outstanding reservation whose protected tip is in HEAD history does not withhold paths.
 
 **Busy files.** `busy_files(...) -> BusyFiles(board, paths)` supplies path and blocking-reservation membership.
 `unit_file_holders` reads the parent and style productions' staff units.
@@ -614,7 +628,7 @@ Follow `~/.claude/docs/style_production.md`, section Sync, for the Style showrun
   After delivery, `acknowledge_sync_wait` clears the wait by its token.
   If the message goes to the queue, the next merge sends a notice to the director's current roster address.
 
-**Sync trigger.** `merge_checkpoint.notify_style` and `merge_gate.notify_style` call `style_sync.py notify --repo-dir <checkout> --branch <b> --tip <sha>` after each successful push, including hand-off merges.
+**Sync trigger.** `merge_checkpoint.notify_style` and `gate.notify_style` call `style_sync.py notify --repo-dir <checkout> --branch <b> --tip <sha>` after each successful push, including hand-off merges.
 Both callers use a 30 s subprocess timeout and print one line on failure.
 When branch `b` has a style production, `send.py --timeout 10` sends `branch point <b> moved to <sha7>; sync.`
 The send uses the key `style-sync:<showrunner name>` and has a 35 s limit.
@@ -708,7 +722,7 @@ Staged parent changes prevent the merge.
 Unit-only flags also prevent the merge: non-default `--regime`, `--holds`, `--merge-defects`, `--excluded`, and `--scratch`.
 The phase is `style hand-off`, without a review trial.
 
-1. Run `checkpoint_tests` with log `merge_<c7>_test.log`.
+1. Run `checkpoint_tests` with a new log `merge_<c7>_<YYYYmmdd-HHMMSS>[-<n>]_test.log`.
 2. Merge with subject `Merge <child> hand-off (<hash7>) into <branch point>`.
 3. Push the merge.
 4. Run `notify_style`.
@@ -1047,7 +1061,7 @@ All follow writes run in one `BEGIN IMMEDIATE` transaction. The write refuses wh
 | 200 changed lines | `FILE_CHANGED_LINE_LIMIT`, check 5, per file |
 | 30 s | `BUSY_TIMEOUT_SECONDS` on every ledger connection (a split's write takes less when its deadline is closer); `notify_style` subprocess timeout |
 | 90 min | `style_plan.py split` default time limit; one split of the types unit took 8.98 min on a copy of the live ledger |
-| 3 | `LOCK_ATTEMPTS` in `retry_on_change`; the third change refuses `...; rerun` |
+| 3 as shipped | `write.lock_attempts` in `config/style_ledger.conf` sets the attempt limit. `retry_on_change` refuses if the rows change on the last attempt. |
 | 32 | alias expansion bound in trait-path resolution |
 | 10 s / 35 s | `send.py --timeout` / subprocess bound (`SEND_RUN_SECONDS`) in `style_sync.py` |
 | 16 hex | `finding_id` length |

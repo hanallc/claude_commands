@@ -5,6 +5,9 @@ import fcntl
 import io
 import json
 import os
+import shlex
+import subprocess
+import sys
 import tempfile
 from contextlib import redirect_stderr
 from dataclasses import replace
@@ -15,8 +18,13 @@ from unittest.mock import patch
 
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
-from scripts.agents import shutdown_record
+from scripts.accounts import accounts
+from scripts.agents import pane_record, remote, restart, shutdown_record
 from scripts.agents.test_support import ShutdownTestCase
+from scripts.herdr import herdr
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.worktree import worktree_records
 
 
 class ShutdownRecordTests(ShutdownTestCase):
@@ -27,7 +35,79 @@ class ShutdownRecordTests(ShutdownTestCase):
         super().setUp()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
-            "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"), "HERDR_BIN": "/nonexistent/herdr"})))
+            "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"), "HERDR_BIN": MISSING_HERDR_BIN})))
+
+    def test_row_folder_translates_only_local_saved_paths(self) -> None:
+        old = self.root / "former"
+        new = self.root / "current"
+        new.mkdir()
+        machine = remote.local_machine()
+        other = "mac" if machine != "mac" else "natedev"
+        owner = fixture_member("showrunner", name="record-owner")
+        unit = fixture_member("unit", name="moved", parent=owner.id)
+        rows = staff.StaffSnapshot(())
+        with patch.object(worktree_records, "resolve_saved_path", return_value=new) as resolve:
+            launch = replace(unit, launch_folder=staff.SessionLaunchFolder(machine, old))
+            self.assertEqual(shutdown_record.row_folder(launch, rows), (machine, new))
+            tree = replace(unit, worktree=staff.PresentWorktree(machine, old))
+            self.assertEqual(shutdown_record.row_folder(tree, rows), (machine, new))
+            remote_tree = replace(tree, worktree=staff.PresentWorktree(other, old))
+            self.assertEqual(shutdown_record.row_folder(remote_tree, rows), (other, old))
+        self.assertEqual([call.args for call in resolve.call_args_list], [(old,), (old,)])
+
+    def nested_showrunner(self, machine: str) -> tuple[staff.StaffRow, Path]:
+        checkout = (self.root / "checkout").resolve()
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        document = checkout / "docs" / "fixture-production.md"
+        document.parent.mkdir()
+        _ = document.write_text("# Fixture production\n")
+        row = fixture_member("showrunner", name="nested", doc=staff.LiveDoc(machine, document))
+        return row, checkout
+
+    def test_restart_starts_a_showrunner_in_the_git_top_level(self) -> None:
+        row, checkout = self.nested_showrunner(remote.local_machine())
+        record = staff.StaffSnapshot((row,))
+        configuration = self.root / "conf"
+        _ = write_config_fixture(configuration / "shutdown.conf")
+        home = self.root / ".claude2"
+        launch_result = herdr.AgentLaunched("w1:p1", herdr.PromptSubmissionNotRequired())
+
+        def prepare(_session: str, cwd: str, env: dict[str, str],
+                    unset: frozenset[str]) -> herdr.PreparedAgentEnvironment:
+            return herdr.PreparedAgentEnvironment(Path(cwd), env, unset)
+
+        with (patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(pane_record, "publication_for_session", return_value=None),
+              patch.object(restart, "session_launch", return_value=("claude", {}, ["--resume", row.current_session])),
+              patch.object(restart, "named_account_environment", return_value={"CLAUDE_CONFIG_DIR": str(home)}),
+              patch.object(herdr.Herdr, "saved_row_tab", return_value=herdr.NewTab(row.name, row.name)),
+              patch.object(herdr.Herdr, "panes", return_value=[]),
+              patch.object(herdr.Herdr, "remember_row_tab"),
+              patch.object(herdr, "prepare_session_environment", side_effect=prepare),
+              patch.object(herdr, "launch_prepared_agent", return_value=launch_result) as launch):
+            self.assertEqual(restart.start_row(row, record, herdr.Herdr("fixture"),
+                target_account=accounts.NamedAccount("claude2", home),
+                worker_scope=restart.WorkerRestartScope.SELECTED_ROWS), "w1:p1")
+        launch.assert_called_once()
+        prepared = cast(herdr.PreparedAgentEnvironment, launch.call_args.args[2])
+        self.assertEqual(prepared.directory, checkout)
+
+    def test_remote_showrunner_folder_comes_from_the_document_machine(self) -> None:
+        row, checkout = self.nested_showrunner("mac")
+        run = subprocess.run
+
+        def run_fixture(arguments: list[str], *, input: str, capture_output: bool,
+                        text: bool, check: bool) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(arguments[:4], ["ssh", "-o", "BatchMode=yes", "mac"])
+            command = shlex.split(arguments[4])
+            return run([sys.executable, *command[1:]], input=input, capture_output=capture_output,
+                       text=text, check=check)
+
+        with (patch.object(remote, "other_machine", return_value="mac"),
+              patch.object(subprocess, "run", side_effect=run_fixture) as transport):
+            self.assertEqual(shutdown_record.row_folder(row, staff.StaffSnapshot((row,))), ("mac", checkout))
+        transport.assert_called_once()
 
     def test_shutdown_rerun_after_first_worker_stop(self) -> None:
         owner = fixture_member("showrunner", name="record-owner")

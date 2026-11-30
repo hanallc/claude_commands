@@ -94,12 +94,32 @@ Git command limits come from `config/production.conf` at use.
 A finished rerun prints one `unchanged` line.
 
 Use `unit_move.py move-folder --unit <staff id> --to <path>` to move only the folder.
-An explicit folder move retains its stop, move, and resume behavior, including when a rename remains pending.
-The command refuses an existing destination or a concurrent row operation.
-An open phase does not prevent a folder move.
-Staff remains the folder source for runs, panes, recovery, and resume.
-Claude transcripts and Codex threads retain their native ids and existing transcript locations.
-The shared restart path can resume a previously live unit without an older launch record.
+The command stops the live unit, moves the worktree, updates staff, and resumes the same session.
+The command refuses an occupied destination unless it can verify the checkout there as the unit's checkout.
+A pending rename or a concurrent row operation prevents a folder move.
+An open phase can continue after the move if its run records are outside the checkout.
+The managed move removes the old checkout, lease, and lock names.
+It also clears the old build output name when it can move or remove the output.
+It reports the path of a nonempty output that it must keep.
+Staff supplies the new folder for runs, panes, recovery, and resume.
+The managed move record supplies the new path for a saved launch folder.
+Claude transcripts and Codex threads keep their native IDs.
+The managed move renames Claude transcript and session temp folders to the project name for the new checkout.
+The temp roots are `<session root>/<shown name>/claude-<uid>` and `/tmp/claude-<uid>`.
+Each temp folder retains its session IDs, scratchpads, and task output.
+A unit rename keeps the session temp root for the shown name at its original path.
+Before the first rename, the move checks all destinations and checks for live sessions that can use the folders.
+It also checks for a working directory or an open file in an old temp folder.
+For a process that uses an old temp folder, the refusal gives the PID and path.
+The move refuses a real folder at the destination and replaces a destination link to the source.
+Earlier links at the source stay in place.
+A root with no old project folder needs no move.
+A failed rename reports the path and restores earlier renames and replaced links in reverse order.
+The shared restart path can resume a live unit without an older launch record.
+
+For a showrunner folder move, staff supplies the document path and Git supplies its checkout.
+The move updates the staff document path and preserves the production document and the showrunner state folder.
+See `production-rename.md` for the showrunner move steps.
 
 ## Tests
 

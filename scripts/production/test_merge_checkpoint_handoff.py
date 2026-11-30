@@ -5,6 +5,7 @@ from __future__ import annotations
 from scripts.production.cli_fixture import process_boundary
 
 import json
+import shlex
 import shutil
 import unittest
 from pathlib import Path
@@ -110,11 +111,11 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         real_git = shutil.which("git")
         if real_git is None:
             self.fail("git is required for the checkpoint fixture")
+        # A shell wrapper: each git call of the hand-off passes through it, and sh starts fast.
         self.executable(self.bin / "git", "\n".join([
-            "#!/usr/bin/env python3", "import os,sys", "from pathlib import Path",
-            "if 'push' in sys.argv[1:]:",
-            f" Path({str(self.state / 'unexpected-push')!r}).touch()",
-            " raise SystemExit(91)", f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])", "",
+            "#!/bin/sh", 'for word in "$@"; do', '    if [ "$word" = push ]; then',
+            f"        : > {shlex.quote(str(self.state / 'unexpected-push'))}", "        exit 91", "    fi", "done",
+            f'exec {shlex.quote(real_git)} "$@"', "",
         ]))
         result = self.run_handoff(checkpoint)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -227,7 +228,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         result = self.run_handoff(checkpoint)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.events("verify.sh"), [["test", "widget"]])
-        log = self.state / f"merge_{checkpoint[:7]}_test.log"
+        log, = self.state.glob(f"merge_{checkpoint[:7]}_*_test.log")
         self.assertIn("package_widget_EXIT=0", log.read_text())
         self.assertIn("merge_test_1_EXIT=0", log.read_text())
     def test_red_handoff_package_test_restores_the_pre_merge_tip(self) -> None:
@@ -242,7 +243,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(self.events("verify.sh"), [["test", "widget"], ["test", "widget"]])
         self.assertEqual(self.git("rev-parse", "HEAD"), before)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), before)
-        log = (self.state / f"merge_{checkpoint[:7]}_test.log").read_text()
+        log, = (path.read_text() for path in self.state.glob(f"merge_{checkpoint[:7]}_*_test.log"))
         self.assertIn("package_widget_EXIT=1", log)
         self.assertIn("package_widget_RERUN_EXIT=1", log)
         self.assertEqual(self.events("send.py"), [])
