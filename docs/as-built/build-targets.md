@@ -797,7 +797,7 @@ The existing `run()` tee captures `MEND_LOG`; an outer pipeline must not hide th
 This preserves the last cleanup output and avoids SIGPIPE status 141.
 The local stop path waits for the step leader.
 It does not prove that every stopped descendant has exited before verify releases its resources.
-[Pending verify work](../plans/natedev-verify-next.md) records that remaining limit.
+[Pending verify work](../plans/verify.md) records that remaining limit.
 Remote launch signals use `find_mac_runner_pid` and the rules in [Mac step offload](mac-test-offload.md).
 
 ## Cargo token ownership and wait holders

@@ -874,6 +874,29 @@ class LedgerUnavailable(ValueError):
     """Evidence cannot establish a safe spending decision."""
 
 
+class LedgerLockBusy(LedgerUnavailable):
+    """The cost ledger lock remained busy until the deadline."""
+
+
+@dataclass(frozen=True)
+class LedgerLockDeadline:
+    """Limit how long settlement can wait for the cost ledger lock."""
+
+    at: float
+    sample_seconds: float
+
+    def acquire(self, descriptor: int) -> None:
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError as error:
+                remaining = self.at - time.monotonic()
+                if remaining <= 0:
+                    raise LedgerLockBusy('The AWS cost ledger lock remains busy') from error
+                time.sleep(min(self.sample_seconds, remaining))
+
+
 class GateCleanupSuperseded(LedgerUnavailable):
     """The booking closed or changed owner after cleanup selected it."""
 
@@ -2476,10 +2499,14 @@ class CostLedger:
             state.hana_attempts.append(charge)
 
     @contextmanager
-    def _locked(self) -> Generator[LedgerEvidence]:
+    def _locked(self, *, lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available'
+                ) -> Generator[LedgerEvidence]:
         self.directory.mkdir(parents=True, exist_ok=True)
         with (self.directory / "cost-ledger.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            if isinstance(lock_wait, LedgerLockDeadline):
+                lock_wait.acquire(lock.fileno())
+            else:
+                fcntl.flock(lock, fcntl.LOCK_EX)
             try:
                 state = self._read() if self.path.exists() else LedgerEvidence()
                 yield state
@@ -2851,9 +2878,10 @@ class CostLedger:
     def resolve_gate(self, attempt: str, outcome: GateRunning | GateAbsent | GateTerminated, *, instance_type: str = '',
                      expected_owner: GateWorkerOwner | GateOwnerUnknown | NoGateCleanupOwnerCheck = NO_GATE_CLEANUP_OWNER_CHECK,
                      cleanup: GateCleanupTargets | GateCleanupNotStarted = GATE_CLEANUP_NOT_STARTED,
-                     launch_sent_at: float | NoGateLaunchSend = NO_GATE_LAUNCH_SEND) -> None:
+                     launch_sent_at: float | NoGateLaunchSend = NO_GATE_LAUNCH_SEND,
+                     lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available') -> None:
         """Preserve termination and clear quota refusals only with a later launch send."""
-        with self._locked() as state:
+        with self._locked(lock_wait=lock_wait) as state:
             if isinstance(expected_owner, NoGateCleanupOwnerCheck):
                 booking = next((row for row in state.gate_reservations if row.attempt == attempt), None)
             else:

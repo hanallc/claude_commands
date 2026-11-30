@@ -64,9 +64,10 @@ def read_production(path: Path, *, resolver: session_staff.RowResolver | None = 
     except ProductionPathsError as error:
         raise Refusal(str(error)) from error
     if not enrolled:
-        _ = production_field(lines, "Showrunner checkout")
+        if doc.machine == remote.local_machine():
+            _ = session_staff.showrunner_folder(doc.path)
         if Path(production_field(lines, "Log")).is_absolute():
-            raise Refusal("production Log must be relative to Showrunner checkout")
+            raise Refusal("production Log must be relative to the showrunner folder")
     return Production(doc.path, owner.name, user_zone())
 
 

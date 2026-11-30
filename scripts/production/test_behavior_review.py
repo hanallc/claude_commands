@@ -9,8 +9,10 @@ import io
 import json
 import os
 from pathlib import Path
+import pwd
 from tempfile import mkdtemp
 from threading import Barrier, Event
+from types import SimpleNamespace
 from typing import cast, override
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -77,6 +79,8 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         _ = self.enterContext(mock.patch.object(behavior_check, "enabled", return_value=True))
         _ = self.enterContext(mock.patch.object(unit_runs, "ASTRA_RUN_ROOT", self.root))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.environment, clear=True)))
+        # Session records are trusted only under the real user's home; the fixture home stands in for it.
+        _ = self.enterContext(mock.patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.home))))
         _ = self.enterContext(mock.patch.object(astra_review, "review_attempt_folder", return_value=self.folder))
         _ = self.enterContext(mock.patch.object(update_registration.QuestionStaff, "read", return_value=self.identities))
         _ = self.enterContext(mock.patch.object(staff, "local_snapshot", return_value=self.identities.record))

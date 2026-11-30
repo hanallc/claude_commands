@@ -1135,11 +1135,36 @@ def submission_result(result: int) -> int:
     return result
 
 
+def assignment_launch_kind(args: Arguments) -> Literal["claude", "codex"] | None:
+    if args.target == "consultation-pane" and args.operation == AssignmentOperation.ASTRA_REVIEW:
+        return "codex"
+    if args.role == "simplify":
+        try:
+            return models_registry.launch_settings("direct", "simplify").kind
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+    if args.target != "staff-worker" or args.operation == AssignmentOperation.ASTRA_REVIEW:
+        return pane_policy(args.policy or "astra-reviewer", model=args.model, effort=args.effort).settings.kind
+    role = "impl" if args.role == "implement" else cast(staff.WorkerRole, args.role)
+    return worker_panes.resume_launch_kind(role, None)
+
+
+def uses_claude_worker_account(args: Arguments) -> bool:
+    if args.role != "simplify":
+        return True
+    configuration = models_registry.launch_snapshot()
+    options = {row.key: row.value for row in reversed(configuration.rows) if row.section == "direct.options"}
+    return (options.get("claude_account.simplify") or options.get("claude_account")) != "caller"
+
+
 def main() -> int:
     require_live_director()
     args = parse_arguments()
     if quota_state.no_worker_mode():
         refuse(quota_state.NO_WORKER_START)
+    if held := worker_panes.start_hold(lambda: assignment_launch_kind(args),
+                                       claude_workers=lambda: uses_claude_worker_account(args)):
+        refuse(held.refusal())
     from scripts.worktree.worktree_records import resolve_saved_path
 
     if args.cwd:
