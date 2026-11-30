@@ -2949,6 +2949,34 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         cloud_gate.publish_first_counter(sidecar, {'modules': ['scripts/a/test_a.py', 'scripts/b/test_b.py']})
         self.assertEqual(progress_profile.read_counter(sidecar), retry)
 
+    def test_the_row_counter_keeps_the_modules_that_passed_on_a_box_that_aws_ended(self) -> None:
+        sidecar = self.root / 'kept-counter.cgroup'
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1), self.book, self.settings, sidecar)
+        worker.kept_modules = 2
+        _ = (self.folder / 'gate.log').write_text('Runner: 3 modules, whole machine, 8 CPUs\nfixture/test_ok.py exit=0 seconds=1.00\n')
+        worker.publish_log(self.folder)
+        self.assertEqual(progress_profile.read_counter(sidecar), progress_profile.ProgressCounter('modules', 3, 5))
+
+    def test_a_lost_box_keeps_only_modules_with_no_red_or_stopped_result(self) -> None:
+        text = ('fixture/test_a.py exit=0 seconds=1.50\nfixture/test_b.py exit=1 seconds=2.00\n'
+                + 'fixture/test_b.py exit=0 seconds=2.00\nfixture/test_c.py exit=0 seconds=3.00 stopped\n'
+                + 'other/test_d.py exit=0 seconds=4.00\n')
+        modules = ['scripts/fixture/test_a.py', 'scripts/fixture/test_b.py', 'scripts/fixture/test_c.py']
+        self.assertEqual(cloud_gate.lost_box_passes(text, modules), {'scripts/fixture/test_a.py': 1.5})
+
+    def test_a_request_keeps_lost_passes_but_never_drops_every_module(self) -> None:
+        box: dict[str, object] = {'attempt': 'lost', 'kept': [{'module': 'scripts/a/test_a.py', 'seconds': 1.5}]}
+        request: dict[str, object] = {'modules': ['scripts/a/test_a.py', 'scripts/b/test_b.py']}
+        cloud_gate.keep_lost_passes(request, [box])
+        self.assertEqual(request['modules'], ['scripts/b/test_b.py'])
+        self.assertEqual(cloud_gate.kept_passes(request), {'scripts/a/test_a.py': ('lost', 1.5)})
+        jobs = cloud_gate.kept_jobs(request)
+        self.assertEqual([(job.suite, job.module, job.returncode, job.seconds) for job in jobs], [('a', 'test_a.py', 0, 1.5)])
+        every: dict[str, object] = {'modules': ['scripts/a/test_a.py']}
+        cloud_gate.keep_lost_passes(every, [box])
+        self.assertEqual(every['modules'], ['scripts/a/test_a.py'])
+        self.assertEqual(cloud_gate.kept_jobs(every), ())
+
     def test_module_progress_counts_each_module_once(self) -> None:
         text = ('Runner: 2 modules, whole machine, 16 CPUs\n'
                 + 'fixture/test_one.py exit=1 seconds=1.00\n'
@@ -3618,6 +3646,16 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         descriptions = [command for command in self.fake.commands if 'describe-instances' in command]
         self.assertEqual(len(descriptions), 3)
         self.assertTrue(self.fake.terminated)
+
+    def test_a_spot_notice_in_the_box_log_ends_the_box_as_an_interruption_before_aws_does(self) -> None:
+        self.fake.has_result = False
+        self.fake.log += gate_box.SPOT_NOTICE_PREFIX + '{"action": "terminate", "time": "2026-11-30T19:00:00Z"}\n'
+        code = 'Server.SpotInstanceTermination'
+        self.assertEqual(self.execute(), {'status': 'interrupted', 'interruption_code': code,
+            'reason': f'The box received the AWS Spot interruption notice ({code})'})
+        self.assertTrue(self.fake.terminated)
+        self.assertEqual(cloud_gate.spot_notice_code('Spot notice: {"action": "stop"}\n'), 'Server.SpotInstanceShutdown')
+        self.assertEqual(cloud_gate.spot_notice_code('Spot notice: not json\nfixture/test_a.py exit=0 seconds=1.00\n'), '')
 
     def test_spot_shutdown_uses_the_code_and_requires_confirmed_cleanup(self) -> None:
         self.fake.has_result = False
@@ -5448,7 +5486,7 @@ print('200', end='')
                        status: int = 0, one_choice: bool = False, limit_after_first: bool = False,
                        switch_off_after_first: bool = False, crash_after: int | None = None,
                        crash_on_retry_save: bool = False,
-                       lower_limit_on_resume: bool = False) -> tuple[cloud_gate.CloudDeclined | cloud_gate.CloudCompleted,
+                       lower_limit_on_resume: bool = False, lost_log: str = '') -> tuple[cloud_gate.CloudDeclined | cloud_gate.CloudCompleted,
                                                                list[Path], list[FakeGateAws]]:
         values = cloud_gate.settings()
         size = values.words('instance_types')[0]
@@ -5496,7 +5534,11 @@ print('200', end='')
                 fake.boot_error = 'The box failed at stage result upload (exit 1)'
             fake.state = 'running' if fake.has_result or fake.boot_error else 'shutting-down'
             fake.state_reason = {'Code': 'Server.SpotInstanceTermination'}
-            run = gate.GateRun(tuple(gate.GateJobResult('fixture', path.name, status, 1, '') for _, path in self.modules), 1, 1)
+            if lost_log and fake.state == 'shutting-down':
+                fake.log = lost_log
+            requested = cast(list[str], request['modules'])
+            run = gate.GateRun(tuple(gate.GateJobResult('fixture', path.name, status, 1, '') for _, path in self.modules
+                                     if str(path.relative_to(self.repo)) in requested), 1, 1)
             row: dict[str, object] = {key: request[key] for key in ('attempt', 'commit', 'tree')}
             row.update(host='fixture-guest', verdict='pass' if run.passed else 'fail', gate=gate_box.encode_run(run), gate_s=1,
                 record=gate_box.completion_record(run, ledger.text(request, 'attempt'), ledger.text(request, 'commit'),
@@ -5574,6 +5616,42 @@ print('200', end='')
                                      [f'artifacts/{folders[0].name}/{name}' for name in ('boot-error.json', 'gate.log')])
                     self.assertEqual((folders[0] / 'gate.log').read_text(), fakes[0].log)
 
+    def test_a_box_after_a_spot_interruption_runs_only_the_modules_that_did_not_pass(self) -> None:
+        one, two = (str(path.relative_to(self.repo)) for _, path in self.modules)
+        cases = {'fixture/test_one.py exit=0 seconds=3.50\n': [two],
+                 'fixture/test_one.py exit=1 seconds=3.50\nfixture/test_one.py exit=0 seconds=2.00\n': [one, two]}
+        for lost_log, expected in cases.items():
+            with self.subTest(lost_log=lost_log):
+                fixture = self.retry_fixture()
+                outcome, folders, _ = fixture.run_spot_route(1, lost_log=lost_log)
+                assert isinstance(outcome, cloud_gate.CloudCompleted), outcome
+                request = cloud_gate.read(folders[1] / 'request.json')
+                self.assertEqual(request['modules'], expected)
+                lost = list(ledger.rows(request, cloud_gate.LOST_BOXES))
+                self.assertEqual([(box['attempt'], box['aws_ended']) for box in lost], [(folders[0].name, True)])
+                self.assertGreater(ledger.instant(lost[0], 'launched_at'), 0)
+                self.assertLessEqual(ledger.instant(lost[0], 'launched_at'), ledger.instant(lost[0], 'ended_at'))
+                self.assertEqual(lost[0]['kept'], [{'module': one, 'seconds': 3.5}] if expected == [two] else [])
+                self.assertEqual(cloud_gate.read(folders[1].parent / 'current.json')[cloud_gate.LOST_BOXES], lost)
+                self.assertEqual(sorted((job.module, job.returncode) for job in outcome.run.jobs),
+                                 [('test_one.py', 0), ('test_two.py', 0)])
+                self.assertTrue(outcome.run.passed)
+                record = cast(dict[str, list[dict[str, str]]],
+                              json.loads((fixture.root / 'remote-record.jsonl').read_text().splitlines()[-1]))
+                self.assertEqual(sorted(module['module'] for module in record['modules']), ['test_one.py', 'test_two.py'])
+
+    def test_a_saved_request_without_the_lost_passes_reads_as_the_same_module_list(self) -> None:
+        one, two = (str(path.relative_to(self.repo)) for _, path in self.modules)
+        tree, _ = cloud_gate.working_tree(self.repo)
+        folder = self.root / 'saved-attempt'
+        folder.mkdir()
+        lost = {'attempt': 'lost', 'kept': [{'module': one, 'seconds': 1.0}]}
+        cloud_gate.save(folder / 'request.json', {'attempt': folder.name, 'modules': [two], cloud_gate.LOST_BOXES: [lost]})
+        self.assertEqual(cloud_gate.read_saved_request(self.repo, folder / 'request.json', tree, gate.ALL_MODULES)['modules'], [two])
+        cloud_gate.save(folder / 'request.json', {'attempt': folder.name, 'modules': [two]})
+        with self.assertRaises(cloud_gate.IncompatibleSavedGateRequest):
+            _ = cloud_gate.read_saved_request(self.repo, folder / 'request.json', tree, gate.ALL_MODULES)
+
     def test_spot_interruption_limit_records_one_final_fallback(self) -> None:
         retries = cloud_gate.settings().whole('spot_interruption_retries')
         expected = retries + 1
@@ -5641,6 +5719,16 @@ print('200', end='')
             current = cloud_gate.read(folders[-1].parent / 'current.json')
             self.assertEqual(current['box_failures'], 1)
             self.assertEqual(current['spot_interruptions'], 1)
+            # Each ended box gives the tooltip its start, its end and whether AWS ended it.
+            lost = list(ledger.rows(current, cloud_gate.LOST_BOXES))
+            self.assertEqual(sorted((box['attempt'], box['aws_ended']) for box in lost),
+                             sorted([(folders[0].name, folders[0].name == current['counted_interruption']),
+                                     (folders[1].name, folders[1].name == current['counted_interruption'])]))
+            for box in lost:
+                self.assertGreater(ledger.instant(box, 'launched_at'), 0)
+                self.assertLessEqual(ledger.instant(box, 'launched_at'), ledger.instant(box, 'ended_at'))
+                if box['aws_ended'] is False:
+                    self.assertEqual(box['kept'], [])
 
     def test_spot_retry_checks_the_spend_limit_again(self) -> None:
         outcome, folders, fakes = self.run_spot_route(1, limit_after_first=True)
