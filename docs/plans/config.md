@@ -299,48 +299,17 @@ Proposal steps to plan phases: step 1 → Phases 1 and 3; step 2 → Phase 2; st
 **Gotchas:**
 - A fixture that edited a section must replace the row in place: `test_build_folders.py` replaces the `roots.scratch=` row.
 
-### Phase 9 — Comments and limit lines for every setting  · status: todo
-**Depends on:** Phase 6, Phase 8
-
-#### Work Order
-
-**Goal:** Every key row of the files on the comment-limit allow list sits in a block that starts with a comment, every number key has a limit line directly above it, and `COMMENT_LIMIT_FILES` is gone.
-
-**Spec:**
-
-1. **Files.** The `FileException` rows of `COMMENT_LIMIT_FILES` in `scripts/lib/config_form_exceptions_test_support.py` at the phase start. After Phase 1 there were 16 files and 207 violations: `config/build_folders.conf` 49, `config/build_steps.conf` 49, `config/console.conf` 35, `config/models.conf` 30, `config/copies.conf` 10, `config/send_repeat_guard.conf` 9, `config/statusline.conf` 7, `config/build_targets.conf` 4, `config/stall_watch.conf` 4, `config/aws_target.conf` 2, `config/design_roles.conf` 2, `config/mac_linux.conf` 2, `config/lint.conf` 1, `config/memory_feed.conf` 1, `config/notify.conf` 1, `config/production.conf` 1. Phase 4 removed the `config/notify.conf` and `config/send_repeat_guard.conf` rows, which leaves 14 files. The main merge of item 149 (limit lines for numeric rows) removed the `build_targets`, `lint`, `mac_linux`, `stall_watch` and `statusline` rows, which leaves 9. Phases 6 and 8 remove more. List the lines with `check_comment_limits` from `scripts/lib/test_config_form.py`.
-2. **Comments.** Put a comment line above each key block that has none. It says what the keys control; read the reader code to say it. Keep one blank line between blocks (rule 12).
-3. **Limits.** Put a `# whole: A..B` or `# range: A..B` line directly above each key whose value is a number. Put `# one of: a, b` above a key whose reader accepts a closed set of words. The limit states what the reader accepts today; read its checks. When the reader checks nothing, use the limit the code needs to work, for example `# whole: 1..` for a count, and name each such choice in the reply. Every live value passes its limit.
-4. **No key or value changes.** `git diff -U0 -- config/` adds only comment lines and blank lines. A limit line on an existing wait-time key states today's check; it adds no key and no name (Delegation Context wait-limit invariant).
-5. **models.conf.** The comments go above the registry blocks. The registry writers (`scripts/lib/registry_rows.py`, `scripts/lib/models_registry.py`) and `scripts/agents/sync_codex_catalog.sh` must keep them. Run a registry write and the catalog sync on a fixture with the new comments, then run `check_comment_limits` on the output. The catalog sync fixture adds a model, so the sync publishes a change. If a writer drops a comment, fix that writer and add that run as a test row.
-6. Remove each `COMMENT_LIMIT_FILES` row as its file passes. At the end remove `COMMENT_LIMIT_FILES`; the comment and limit rule of `test_repository_form` takes no exceptions.
-
-**Files:**
-- `config/*.conf` — comment and limit lines only, in the files of Spec item 1
-- `scripts/lib/config_form_exceptions_test_support.py` — `COMMENT_LIMIT_FILES` removed
-- `scripts/lib/test_config_form.py` — the comment and limit rule with no exceptions
-- `scripts/lib/registry_rows.py`, `scripts/lib/models_registry.py`, `scripts/agents/sync_codex_catalog.sh`, `scripts/lib/test_models_registry.py`, `scripts/agents/test_sync_codex_catalog.sh` — only if a writer drops a comment
-
-**Workers:** 2 writers — split by file. At phase start, the director splits the files that are still in the live `COMMENT_LIMIT_FILES` list (after Phases 6 and 8 some listed files can pass already); the lists below are the plan-base split.
-- `impl` — `config/models.conf`, `config/build_folders.conf`, `config/copies.conf`, `config/design_roles.conf`, and any registry writer fix with its test row; hub: `scripts/lib/config_form_exceptions_test_support.py` and `scripts/lib/test_config_form.py` (`test` messages this slot for each row to remove)
-- `test` opens as impl — the remaining rows for `config/build_steps.conf`, `config/console.conf`, `config/aws_target.conf`, `config/memory_feed.conf` and `config/production.conf`.
-
-**State:** none
-
-**Constraints from prior phases:**
-- Phase 1 rule 6 and `check_comment_limits`: a key block is the comment lines directly above a run of key rows. Each key row is in a block that starts with a comment. Each number key has `# whole:` or `# range:` directly above it. `_is_number` counts each finite decimal, of any size.
-- `conf.py` reads a limit line only directly above its key and checks the value on each read, so a wrong limit makes the read fail.
-- Phase 1: the registry writers apply `registry_rows.space_groups` on each write.
-- Phase 2: `# agent: claude` and `# agent: codex` are limit kinds for agent values.
-- Phase 4 put limit lines in `config/notify.conf` and `config/send_repeat_guard.conf` and removed their `COMMENT_LIMIT_FILES` rows. Phase 6 removed the `[cli.*]` sections from `config/models.conf`. Phase 8 put `# <section>` comments in place of the `[section]` lines of five of these files, and removed the rows of the files that it made pass.
-
-**Acceptance gate:**
-- `test_config_form.py` passes, and `COMMENT_LIMIT_FILES` is gone.
-- `git diff -U0 -- config/` shows only added comment and blank lines.
-- A script checks each stored value of each changed stem against its limit line, host overrides included, with Git recovery off. (`check_comment_limits` checks only that a limit line exists, and a `conf.read` with recovery can return an older value.) `config/models.conf` is checked by section through the model registry reader. The proof also covers the four Phase 10 keys: `head_stall.times_tail_bytes`, `disk.min_outside_directory_bytes`, `report.max_edited_crates`, `nextest.summary_scan_bytes`; and the five Phase 11 keys: `context_usage` `transcript.tail_bytes`, `notify` `pushover.max_source_chars`, `waste_watch` `alert.max_wait_share`, `codex_pacer` `sampling.max_step_percent`, `mac_linux` `ssh.connect_attempts`.
-- This phase adds no `.conf` keys. The named fixture tests prove each path, format or runtime state change. The director reads each `CONF_DIR` fixture of each changed reader, shell and subprocess fixtures included.
-- The queued `gate.py --affected` run passes, except a red that also fails on the base commit.
-- basedpyright reports zero errors and zero warnings on each changed Python file; `bash -n` passes on each changed shell file.
+### Phase 9 — Comments and limit lines for every setting  · status: done
+#### As-built
+- On main as 226539c9c5 (tip 5d09b3c0e7, batch bugJ2).
+- Every key row of every `.conf` file sits in a commented block, and every number key has a limit line. `COMMENT_LIMIT_FILES` is gone; the comment and limit rule of `test_repository_form` takes no exceptions.
+- A text value that looks like a number takes `# text: <form>` (for example `# text: six hexadecimal digits`). `check_comment_limits` accepts it; `conf.py` reads it as a plain comment. `config/README.md` rule 6 documents it.
+- In `config/models.conf` each `[section]` line comes before the comment of its first key block. `registry_rows.replay` adds the first row of a section below that comment (`_after_comments`).
+- No key or value changed. The value proof checked 799 limited values with Git recovery off, host overrides included.
+**Gotchas:**
+- A `# whole:` line above a text value refuses valid values such as `8a5126` or `auto`; `conf.sh` refuses every `# range:` read.
+- A tune of another color to six digits only makes the form test red: that row has no `# text:` line.
+- `replay` adds a new section with no comment, so a writer that creates a section makes the form test red.
 
 ### Phase 10 — Build tool literals to config  · status: done
 
