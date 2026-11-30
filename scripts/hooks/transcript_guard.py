@@ -230,7 +230,7 @@ def bash_refusal(command: str, cwd: Path, roots: Sequence[Path]) -> str:
     if (PROJECTS_TEXT.search(command) is None and ACCOUNT_TEXT.search(command) is None
             and CONVERSATION_SUFFIX not in command and not any(under(cwd, root) for root in roots)):
         return ""
-    from scripts.hooks.checkpoint_gate import shell_commands
+    from scripts.hooks.checkpoint_gate import shell_commands, without_redirections
     from scripts.hooks.git_guard import program_position
     try:
         segments = [segment.words for segment in shell_commands(command) if segment.words]
@@ -239,16 +239,12 @@ def bash_refusal(command: str, cwd: Path, roots: Sequence[Path]) -> str:
     for raw_words in segments:
         if reason := redirection_refusal(raw_words, cwd, roots):
             return reason
-        words = [shell_word_text(word) for word in raw_words if ">" not in word and "<" not in word]
-        position = program_position(raw_words)
-        if position >= len(raw_words):
+        plain = without_redirections(raw_words)
+        position = program_position(plain)
+        if position >= len(plain):
             continue
-        program = shell_word_text(raw_words[position]).rsplit("/", 1)[-1]
-        rest = [shell_word_text(word) for word in raw_words[position + 1:]]
-        if program == "xargs":
-            words = rest
-        else:
-            words = [word for word in rest if word]
+        program = shell_word_text(plain[position]).rsplit("/", 1)[-1]
+        words = [text for word in plain[position + 1:] if (text := shell_word_text(word))]
         if reason := command_refusal(program, words, command, cwd, roots):
             return reason
     return ""
