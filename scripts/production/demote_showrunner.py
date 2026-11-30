@@ -375,6 +375,9 @@ def _main(argv: list[str]) -> int:
                 path.unlink()
                 fields = {}
     if fields:
+        saved_branch = fields.get("parent_branch", parent.merge_branch)
+        if saved_branch != parent.merge_branch:
+            raise Refusal(f"{parent.checkout}: the pending demotion requires branch {saved_branch}")
         request = saved_request(parent, fields)
         if ((isinstance(plan, Path) and child_plan(request.child, plan) != request.plan)
                 or (raw_port is not None and port != request.port)
@@ -396,7 +399,7 @@ def _main(argv: list[str]) -> int:
         fields = {"source": request.child.owner.to_json(), "session": request.claude.name, "socket": request.claude.socket,
                   "pid": request.claude.pid, "host": request.marked.place.session, "pane": request.marked.place.pane,
                   "worktree": str(request.worktree), "branch": request.branch, "plan": str(request.plan), "port": str(port.number) if isinstance(port, unit_config.AppPort) else "",
-                  "unit_type": request.unit_type,
+                  "unit_type": request.unit_type, "parent_branch": parent.merge_branch,
                   "launch": retained, "directors": [row.id for row in record.rows
                       if row.parent == staff.ReportsTo(request.child.owner.id) and row.kind in {"unit", "showrunner"}]}
         save(path, fields, Step.PREPARED)

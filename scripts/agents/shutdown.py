@@ -88,12 +88,13 @@ from scripts.production import (
 )
 from scripts.production.production_doc import (
     FieldPresent, Production, ProductionPathsError, Refusal, require_removable_checkout,
-    live_paths_lock_file, optional_field, production_field, read_new_production, read_production, remember_document_rename,
+    live_paths_lock_file, optional_field, read_new_production, read_production, remember_document_rename,
 )
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
+from scripts.production.session_staff import production_merge_git
 from scripts.production.unit_move import RenameRefused, read_json, write_json
 from scripts.lib import origin_deletion, scratch, time_limit
-from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
+from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.worktree import worktree_records, worktrees
 from scripts.agents import (
     producer_lifecycle,
@@ -2112,7 +2113,8 @@ class LocalUnitOutcome(TypedDict):
 def retirement_legacy_merge_branch(owner: staff.StaffRow) -> str:
     if isinstance(owner.doc, staff.DocUnfilled) or not unit_machine_is_local(owner.doc.machine):
         raise RetirementBeforeRemoval(f"{owner.name}: cannot read the production document on this machine")
-    return production_field(owner.doc.path.read_text(encoding="utf-8").splitlines(), "Merge branch")
+    document = owner.doc.path.resolve(strict=True)
+    return production_merge_git(document, document.read_text(encoding="utf-8").splitlines()).branch
 
 
 def retirement_production_command(identity: staff.StaffId, *, legacy: bool = False) -> int:
@@ -3918,7 +3920,6 @@ class DocBranchMove:
 class LiveDocBranchMove(DocBranchMove):
     integration: Path
     log: Path
-    documented_branch: str
 
 
 @dataclass(frozen=True)
@@ -3985,21 +3986,21 @@ def _live_rename(source: Path, destination: Path, branch: str, name: str) -> Liv
         raise RenameRefused(f"destination already exists: {destination}")
     path = source if source.exists() else destination
     try:
-        production = read_new_production(path, name, resume_branch=branch)
+        production = read_new_production(path, name)
     except Refusal as error:
         raise RenameRefused(str(error)) from error
-    main = production.merge_checkout
+    main = production.enrolled_main
     assert isinstance(main, Path)
     _ = source.relative_to(main)
     _ = destination.relative_to(main)
     branch = branch or production.merge_branch
     actual = rename_check_branch(production.checkout, branch)
-    if actual != production.merge_branch and unit_move.branch_tip(production.checkout, production.merge_branch):
-        raise RenameRefused(f"{production.checkout}: {production.merge_branch} still exists")
-    if source == destination and actual == production.merge_branch == branch:
+    if actual != production.merge_branch:
+        raise RenameRefused(f"{production.checkout}: the current branch changed during the move")
+    if source == destination and actual == branch:
         return KeepDocBranch()
     return LiveDocBranchMove(source, destination, main, actual, branch, False, NoStagedDocumentBlob(),
-                             production.checkout, production.log, production.merge_branch)
+                             production.checkout, production.log)
 
 
 def _has_merge_checkout(document: Path) -> bool:
@@ -4189,23 +4190,6 @@ def rename_move_branch(move: DocBranchMove) -> bool:
     changed = branch != move.branch
     if changed:
         _ = unit_move.git(checkout, "branch", "-m", move.branch)
-    if isinstance(move, LiveDocBranchMove) and move.documented_branch != move.branch:
-        before = move.destination.read_bytes()
-        mode = move.destination.stat().st_mode & 0o777
-        lines = before.decode("utf-8").splitlines(keepends=True)
-        prefix = "- **Merge branch:**"
-        for number, line in enumerate(lines):
-            if line.startswith(prefix):
-                content = line.rstrip("\r\n")
-                _, separator, commentary = content.partition(" — ")
-                lines[number] = f"{prefix} `{move.branch}`{separator}{commentary}{line[len(content):]}"
-                with prepared_replacement(move.destination, "".join(lines), mode=mode) as temporary:
-                    if move.destination.stat().st_mode & 0o777 != mode or move.destination.read_bytes() != before:
-                        raise RenameRefused(f"{move.destination}: the document changed during the branch rename")
-                    _ = temporary.replace(move.destination)
-                    sync_folder(move.destination.parent)
-                return True
-        raise RenameRefused(f"{move.destination}: production doc lacks Merge branch")
     return changed
 
 

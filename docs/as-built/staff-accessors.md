@@ -146,12 +146,16 @@ Each checkout therefore uses the same question store.
 `session_staff.showrunner_folder(document)` runs Git once in the resolved parent of the staff document.
 It returns the Git top level or raises `production_doc.Refusal`.
 The showrunner folder follows a staff document move.
-`production_session_directory(document)` uses that folder for a legacy production.
+`production_session_directory(document)` uses that folder.
 Restart reads the session folder on the machine that holds the staff document.
-For an enrolled production, the session uses the main checkout that `Repository` and `Merge checkout` identify.
-The production reader selects the separate integration worktree by `Merge branch` in the same Git repository.
+For an enrolled production, the staff document is in the main checkout.
+`showrunner_git(document)` reads the main checkout from the Git common directory.
+It reads the current branch from Git in the showrunner folder.
+The reader refuses a detached HEAD.
+`Merge checkout` gives the path of the separate integration worktree in the same Git repository.
+Git in that worktree supplies the branch that receives checkpoints.
 Resolve the relative `Log` from the document's Git top level.
-Worktree migration reads the old field for archived records.
+Worktree migration uses the staff document for live and wrapped showrunners.
 
 The folder change updates these files.
 

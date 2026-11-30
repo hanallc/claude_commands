@@ -99,7 +99,7 @@ class WaitingRowsTests(unittest.TestCase):
         integration = self.root / "integration"
         self.run_git(self.checkout, "worktree", "add", "-qb", "integration", str(integration))
         doc = self.checkout / "fixture-production-live.md"
-        enrolled_document(doc, self.checkout, integration, "integration", log="live.log")
+        enrolled_document(doc, integration, log="live.log")
         log = self.checkout / "live.log"
         _ = log.write_text("live log\n")
         _ = (self.checkout / ".git/info/exclude").write_text("/live.log\n")

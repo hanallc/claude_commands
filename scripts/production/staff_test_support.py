@@ -1209,12 +1209,9 @@ class StaffTestCase(unittest.TestCase):
         return RowProductionFixture(runner, unit, worker, doc, folder, runner.name)
 
     def separated_unit_folders(self) -> RowProductionFixture:
-        """Give the production doc its checkout fields beside the unit's own folder."""
+        """Add a log path to the document in the showrunner checkout."""
         fixture = self.row_production()
-        repository = fixture.doc.parents[1]
         text = fixture.doc.read_text().replace("# Production\n", "# Production\n"
-                            + f"- **Repository:** `{repository}`\n"
-                            + "- **Merge branch:** `merge-from-git`\n"
                             + "- **Log:** `production.log`\n")
         _ = fixture.doc.write_text(text)
         return fixture

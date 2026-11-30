@@ -22,7 +22,8 @@ The showrunner uses those results to decide the next action.
   `Production` holds `doc`, `name`, `merge_branch`, `checkout`, `log` and `zone`.
   It also retains the resolved staff row as `owner`.
   `ProductionDocument` holds an unbound document; `for_owner` produces a `Production`.
-  The reader takes `Merge branch` and `Log` from that document.
+  The reader takes `Log` from that document.
+  For a legacy production, Git in the showrunner folder supplies the merge branch.
   `session_staff.showrunner_folder` reads the document's Git top level.
   Resolve `Log` from that folder.
 
@@ -246,15 +247,15 @@ Its subject is `Merge <unit> phase <N> as-built (<short>) into <branch>`.
 Each local Promote checkout must exist before the command pushes.
 
 For an enrolled production, use the exact staff document for live policy.
-The showrunner starts in the main checkout from `Repository`.
-The serving merge unit publishes from the integration worktree on `Merge branch`.
+The showrunner starts in the Git checkout that contains its staff document.
+The serving merge unit publishes from the integration worktree at `Merge checkout`.
 Run the enrolled production's merge tests in item 143 test copies.
 Resolve the live LOG relative to the main checkout.
 Removal tools protect both checkouts and their branches.
 Sync refuses incoming paths that overlap the live document, LOG, or notes.
 
 - **Origin ancestry:** The checkpoint must occur on an origin branch. The command fetches and checks the unit's Branch first. If necessary, it fetches all origin heads. Machine-readable fetch output identifies current origin refs. Stale tracking refs cannot certify a checkpoint. Neither ancestry checks nor worktree cleanup prune shared refs. This also applies when the checkout normally fetches one branch. The ancestry line names the containing branch. Without a containing branch, the result stays `commit is not on origin`. Scope, conflict checks, and merging use the submitted checkpoint hash. The overlap report checks other units' branches and dirty worktrees. It excludes the submitting unit. Push preparation, publication, batch preparation, and promotion fetch explicit refspecs before they read full origin ref names.
-- The showrunner staff row supplies the production name and document path. Git supplies the document's checkout. Unit staff rows supply the worktrees. `.unit.toml` supplies each plan. The document supplies `Merge branch`, `Log`, and `Merge tests`. It also supplies `Known flakes` and `Known flaky tests`. Flakes name packages. Flaky tests use the form `` `<path::test>`, `<path::test>` ``. `Push` selects `validate_and_push` by default, or `git`. `Promote` accepts `<checkout>[, mac <path>]`. Its type is `NoPromotion | PromoteTo(checkouts, MacCheckout | NoMac)`.
+- The showrunner staff row supplies the production name and document path. Git supplies the document's checkout. Git also supplies the current branch of the integration worktree. Unit staff rows supply the worktrees. `.unit.toml` supplies each plan. The document supplies `Merge checkout`, `Log`, and `Merge tests`. It also supplies `Known flakes` and `Known flaky tests`. Flakes name packages. Flaky tests use the form `` `<path::test>`, `<path::test>` ``. `Push` selects `validate_and_push` by default, or `git`. `Promote` accepts `<checkout>[, mac <path>]`. Its type is `NoPromotion | PromoteTo(checkouts, MacCheckout | NoMac)`.
 
 - **Input rules.** A code checkpoint needs a `--review-trial` line and a one-line `--delivers`; a shrink refuses `--delivers`.
   [Review regime records](review-regime-trial.md) define the line.
@@ -544,7 +545,8 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   See [merge-gate-and-test-speed.md](merge-gate-and-test-speed.md).
 
 Before the call, the showrunner checks the overlap notice, new public items without a consumer, and the design check.
-After the call, it runs `<ChangeReviewFeatureLog/>` for a merge in `~/rust/hana` or `~/rust/hana_catalyst`.
+After the call, it runs `<ChangeReviewFeatureLog/>` for the Hana and Claude projects.
+The staff document identifies each showrunner folder.
 It records one feature log proposal per change review row. See `docs/as-built/feature-log.md`.
 It then runs `<ClearGate/>` and `<CrossUnitChange/>`.
 It runs `<CIPoint/>` only when `ci_points.py due` reports that CI is due.

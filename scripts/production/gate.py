@@ -3092,17 +3092,20 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
 
 def gate_production(args: GateArguments) -> Path:
     """Resolve the publication checkout from the exact staff document."""
-    from scripts.production import change_review, promotion
-    from scripts.production.production_doc import EnrolledPaths, LegacyProduction, Refusal, production_field, resolve_production_paths
+    from scripts.production import change_review, promotion, session_staff
+    from scripts.production.production_doc import EnrolledPaths, LegacyProduction, Refusal, resolve_production_paths
 
     try:
         document = change_review.production_doc(args.production)
         paths = resolve_production_paths(document)
-        merge_branch = production_field(document.read_text(encoding="utf-8").splitlines(), "Merge branch")
+        merge = session_staff.production_merge_git(document, document.read_text(encoding="utf-8").splitlines())
+        merge_branch = merge.branch
         if args.merge_branch != merge_branch:
             raise GateRefused(f"{document}: expected merge branch {merge_branch}")
         args.legacy_direct_main = isinstance(paths, LegacyProduction) and merge_branch == "main"
         if isinstance(paths, EnrolledPaths):
+            if merge.folder != paths.integration:
+                raise GateRefused(f"{document}: the integration checkout changed during the gate")
             if promotion.is_main_branch(merge_branch):
                 raise GateRefused(f"{document}: main is not an integration branch")
             args.repo = str(paths.integration)

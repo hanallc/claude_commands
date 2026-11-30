@@ -548,7 +548,7 @@ class MergeGateFixture(unittest.TestCase):
         self.main = self.root / "main"
         self.bin = self.root / "tools/bin"
         self.state = self.root / "state"
-        self.quiet_production = self.root / "quiet-production.md"
+        self.quiet_production = self.checkout / "quiet-production.md"
         home = self.root / "home"
         git_config = write_fixture_git_config(root.parent)
         self.environment = {
@@ -706,12 +706,13 @@ class MergeGateFixture(unittest.TestCase):
                 [(f"fixture-normal-{jobs}", vcpus, jobs) for jobs in range(1, vcpus + 1)]).close()
         (self.root / "home").mkdir()
         # A production with no Change review line: a gate always names one, and these write no rows.
-        self.quiet_production = self.root / "quiet-production.md"
-        self.write(self.quiet_production, "# quiet\n\n- **Merge branch:** `integration`\n")
+        self.write(self.quiet_production, "# Quiet production\n")
         with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
             _ = fixture_member("showrunner", name="quiet", doc=staff.LiveDoc(remote.local_machine(), self.quiet_production))
         _ = self.git(self.root, "init", "--bare", str(self.origin))
         _ = self.git(self.root, "init", "-b", "main", str(self.checkout))
+        with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+            _ = stream.write(f"\n/{self.quiet_production.name}\n")
         _ = self.git(self.checkout, "config", "user.name", "Merge Gate Fixture")
         _ = self.git(self.checkout, "config", "user.email", "gate@example.invalid")
         _ = self.git(self.checkout, "remote", "add", "origin", str(self.origin))
@@ -938,9 +939,7 @@ class MergeGateFixture(unittest.TestCase):
         doc = self.checkout / "production.md"
         with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as stream:
             _ = stream.write(f"\n/{doc.name}\n")
-        self.write(doc, f"# p\n\n## Production Context\n\n- **Change review:** `{review}`\n"
-                   + f"- **Repository:** `{self.checkout}`\n"
-                   + "- **Merge branch:** `integration`\n")
+        self.write(doc, f"# p\n\n## Production Context\n\n- **Change review:** `{review}`\n")
         with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
             _ = fixture_member("showrunner", name="fixture-showrunner", doc=staff.LiveDoc(remote.local_machine(), doc))
         return review, doc
