@@ -60,6 +60,7 @@ The timing round runs one box at a time, so it fits.
 ### Phase 1: first number with existing code
 
 - Read the natedev buildlog for Hana step times of the last 14 days: wall time, CPU seconds and peak memory for each step.
+  Check each file size first. Read line by line under `systemd-run --user --scope --collect -p MemoryMax=2G`. Never load the 16 GB AWS build record whole (bob, 14:49 EST).
 - Get the last `hana-gpu` run record from builds. No passed live run is known: the 11-18 pilot was refused in 3 s with no AWS call.
 - Run one pinned GPU route run. This run is also the proof of the route.
   A run that names a machine needs a showrunner (List 845). chana sends the command; builds submits it after nate's yes.
