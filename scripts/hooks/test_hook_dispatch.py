@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -15,6 +16,7 @@ from scripts.lint.memory_test_support import copy_config_file_fixture
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
+from scripts.production.test_holds import write_holds_config
 from typing import NamedTuple, cast, override
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.hooks.test_showrunner_guard import AGENT_REASON, GuardFixture
@@ -28,6 +30,7 @@ DISPATCH = HOOKS / "hook_dispatch.py"
 # bytecode, so without it each start compiles every imported module again.
 BYTECODE = tempfile.TemporaryDirectory(prefix="hook-dispatch-bytecode-")
 ROOT = HOOKS.parents[1]
+WATCH_TIMEOUT = 60
 # The synchronous hooks: order, matcher, timeout.
 LEGACY: dict[str, tuple[tuple[str, str, float], ...]] = {
     "pre_tool_use": (
@@ -143,11 +146,20 @@ class IsolatedHookTests(unittest.TestCase):
         self.home.mkdir()
         temp = self.root / "temp"
         temp.mkdir()
+        config = self.root / "fixture-config"
+        write_holds_config(config)
+        for filename in ("context_deferral.conf", "context_usage.conf", "copies.conf", "idle_update.conf"):
+            _ = shutil.copyfile(ROOT / "config" / filename, config / filename)
+        state = self.home / ".local/state"
+        state.mkdir(parents=True)
+        _ = (state / "holds.json").write_text("[]", encoding="utf-8")
         # Start afresh: never inherit a director's active run, state, pane or log paths.
         self.environment = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
         self.environment.update({
             **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.home), "TMPDIR": str(temp), "USER_ZONE": "UTC",
-            "XDG_STATE_HOME": str(self.home / ".local/state"),
+            "XDG_STATE_HOME": str(state), "CONF_DIR": str(config),
+            "FAST_TRACK_STATE_DIR": str(state / "fast-track"),
+            "NOTIFIER_STATE_DIR": str(state / "notifier"),
             "CLAUDE_CONFIG_DIR": str(self.home / ".claude"),
             "CLAUDE_CONTEXT_HOOK_DEBUG": "0", "CLAUDE_CONTEXT_HOOK_MODE": "dynamic",
             "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause"),
@@ -642,10 +654,10 @@ class SettingsRegistrationTests(IsolatedHookTests):
         required_timeouts = parsed_output(result.stdout)
         settings = object_fields(cast(object, json.loads((ROOT / "settings.json").read_text(encoding="utf-8"))))
         registrations = object_fields(settings["hooks"])
-        # The retired banned-word hooks leave 600 s in the PostToolUse and Stop registrations.
+        # The watch uses part of the time reserved for the retired banned-word hooks.
         for event, settings_event, registered_timeout, retired_allowance in (
             ("pre_tool_use", "PreToolUse", 3050, 0),
-            ("post_tool_use", "PostToolUse", 2430, 600),
+            ("post_tool_use", "PostToolUse", 2430, 600 - WATCH_TIMEOUT),
             ("stop", "Stop", 1850, 600),
         ):
             with self.subTest(event=event):
@@ -681,6 +693,7 @@ class SettingsRegistrationTests(IsolatedHookTests):
         expected["pre_tool_use"][-1][0] = "../copies/copy_guard.py"
         expected["post_tool_use"].append(["post-tool-use-push-delivered.py", "PushNotification", 600])
         expected["post_tool_use"].append(["post-tool-use-sendmessage-miss.py", "SendMessage", 600])
+        expected["post_tool_use"].append(["post-tool-use-self-edit-watch.py", "Edit|MultiEdit|Write", WATCH_TIMEOUT])
         self.assertEqual(parsed_output(result.stdout), expected)
 
     def test_each_event_registers_dispatch_once_and_removes_old_python_commands(self) -> None:

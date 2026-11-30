@@ -23,6 +23,7 @@ from scripts.notify.user_action import (ActionRequired, NoActionRequired, UserAc
 Need = Literal["note", "decision", "blocked"]
 REVIEWED_FILE = Path(__file__).with_name("push_texts_reviewed.json")
 TEMPLATE_REQUIRED = "phone pushes require --text-id: decision.choices for choices, alert.blocked for emergencies, or nate.adhoc for notes"
+SELF_EDIT_WATCH_TEXT_ID = "holds.self_edit_watch"
 
 
 @dataclass(frozen=True)

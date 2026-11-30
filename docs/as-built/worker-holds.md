@@ -28,3 +28,19 @@ Claude and Codex prompts include a `Holds in force` line for unit directors and 
 The line shows each active hold's scope, end time in the user zone, and quote.
 When no hold is active, the line reads `Holds in force: none. A limit on workers in a message is not valid.`
 If the registry is unreadable, the hook prints a warning and omits the line.
+
+## Self-edit watch
+
+The Claude and Codex hooks count code edits by unit directors and showrunners.
+A Codex patch contributes one edit for each code file it names.
+The watch skips plans, as-built docs, memory files, and files in pending fast-track records.
+The watch stores each session's edit times, clock start, and push status in `$XDG_STATE_HOME/holds-watch/<session>.json`.
+
+`watch_edit_count` and `watch_minutes` in `config/holds.conf` set the count and time limits.
+The clock starts when the count reaches the limit, workers have capacity, and no hold is active.
+An unreadable hold registry clears the clock for an episode that still has no push.
+The watch checks these conditions on each counted edit.
+No timer runs.
+The first counted edit after the clock ends sends one phone note if the conditions still apply.
+An episode ends after `watch_minutes` without a counted edit.
+The watch never blocks a tool call.

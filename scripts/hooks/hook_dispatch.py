@@ -142,6 +142,7 @@ POST_TOOL_USE = (
     HookSpec("post-tool-use-context-usage.py", None),
     HookSpec("post-tool-use-push-delivered.py", "PushNotification"),
     HookSpec("post-tool-use-sendmessage-miss.py", "SendMessage"),
+    HookSpec("post-tool-use-self-edit-watch.py", "Edit|MultiEdit|Write", 60),
 )
 STOP = (
     HookSpec("compaction-marker-clear.py", None, 10),

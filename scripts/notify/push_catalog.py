@@ -5,7 +5,7 @@ from functools import partial
 
 from scripts.notify.gpu_xid import XID_MEANINGS
 from scripts.notify.push_texts import (ActionTemplate, NoActionNeeded, PushExample, PushText, SessionTemplate,
-                                       TemplateValues, decision_values, display_values)
+                                       SELF_EDIT_WATCH_TEXT_ID, TemplateValues, decision_values, display_values)
 from scripts.production import nightly_schedule
 
 # Codex usage destination: https://learn.chatgpt.com/docs/pricing (read 2026-10-14).
@@ -260,6 +260,10 @@ def silence_auto_off_values(given: dict[str, str]) -> TemplateValues:
 
 NATE_ADHOC_TEXT_ID = "nate.adhoc"
 ENTRIES = (
+    PushText(SELF_EDIT_WATCH_TEXT_ID, "self-edit watch", "note", "Director code edits", NoActionNeeded(),
+        "The edit count for {session} was {count} in the last {minutes} min. Workers have capacity.",
+        (PushExample("typical", {"session": "security", "count": "12", "minutes": "30"}),),
+        purpose="A director keeps editing code while workers have capacity.", header=False),
     PushText("accounts.login_sitting", "accounts", "note", "Claude logins will expire", NoActionNeeded(),
         "You asked for early login reminders.\nWithout renewal, Claude work stops at these login end dates:\n{accounts}\nFor each account:\n"
         + "1. Sign out of claude.ai in the browser.\n2. Sign in as that account.\n"

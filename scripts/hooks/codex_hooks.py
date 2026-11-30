@@ -142,6 +142,7 @@ HOOKS: tuple[CodexHook, ...] = (
     CodexHook("compaction-clear-end", PythonHookScript("compaction-marker-clear.py"),
               "PostCompact", matcher="*"),
     CodexHook("turn-end", PythonHookScript("../herdr/turn_end.py"), "Stop", matcher="*"),
+    CodexHook("self-edit-watch", PythonHookScript("post-tool-use-self-edit-watch.py"), timeout=60),
 )
 
 

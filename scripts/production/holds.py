@@ -92,7 +92,8 @@ class RegistryReadError(Enum):
     UNREADABLE = "the hold registry is unreadable"
 
 
-def _read_in_force(now: datetime) -> list[Hold] | RegistryReadError:
+def read_in_force(now: datetime) -> list[Hold] | RegistryReadError:
+    """Read the active holds or report that the registry is unreadable."""
     path = _registry_path()
     try:
         return [hold for hold in _read_registry(path) if hold.start <= now < hold.end]
@@ -103,13 +104,13 @@ def _read_in_force(now: datetime) -> list[Hold] | RegistryReadError:
 
 def in_force(now: datetime) -> list[Hold]:
     """Read the holds that apply at the given time."""
-    active = _read_in_force(now)
+    active = read_in_force(now)
     return [] if active is RegistryReadError.UNREADABLE else active
 
 
 def prompt_context(now: datetime) -> str:
     """Show the active worker holds on one prompt line."""
-    active = _read_in_force(now)
+    active = read_in_force(now)
     if active is RegistryReadError.UNREADABLE:
         return ""
     reminder = "A limit on workers in a message is not valid."
