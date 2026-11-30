@@ -2708,7 +2708,12 @@ _EMPTY_GATE_LAUNCH_BILLING = _GateLaunchBillingEvidence((), {}, {})
 
 
 def _decode_gate_launch_billing(stream: TextIO) -> _GateLaunchBillingEvidence:
-    rows = _decode_launch_file(stream)
+    return _index_gate_launches(_decode_launch_file(stream))
+
+
+def _index_gate_launches(rows: tuple[dict[str, object], ...]) -> _GateLaunchBillingEvidence:
+    if not rows:
+        return _EMPTY_GATE_LAUNCH_BILLING
     launches = {str(row.get('attempt', '')): row for row in reversed(rows) if row.get('result') == 'launched'}
     counts: dict[str, int] = {}
     for row in launches.values():
@@ -2863,16 +2868,20 @@ class CostLedger:
         with path.open() as stream:
             return _decode_launch_file(stream)
 
-    def _gate_launch_history(self) -> _GateLaunchBillingEvidence:
-        """Read and index the full file for gate pricing."""
+    def _read_gate_launch_history(self) -> _GateLaunchBillingEvidence:
+        """Read current launch rows for the spending check."""
+        return _index_gate_launches(self.launches())
+
+    def _cached_gate_launch_history(self) -> _GateLaunchBillingEvidence:
+        """Reuse the billing index for an unchanged launch file."""
         path = self.launch_history_path
         if not path.exists():
             return _EMPTY_GATE_LAUNCH_BILLING
         with path.open() as stream, _gate_launch_billing_cache.reading(path, stream, _decode_gate_launch_billing) as history:
             return history
 
-    def _price_gates(self, state: LedgerEvidence, readings: Sequence[ChargeRead], now: int) -> None:
-        launch_evidence = self._gate_launch_history()
+    def _price_gates(self, state: LedgerEvidence, readings: Sequence[ChargeRead], now: int,
+                     launch_evidence: _GateLaunchBillingEvidence) -> None:
         bills = tuple(_billed_readings(readings, now))
         arithmetic = _decimal_rules()
         bill_rates = _gate_bill_rates.use((launch_evidence, bills, arithmetic),
@@ -2912,15 +2921,15 @@ class CostLedger:
     def priced_snapshot(self, now: int) -> LedgerEvidence:
         """Read current bill prices without publishing ledger changes."""
         state = self.read_snapshot()
-        self._price_gates(state, self.read_bills(), now)
+        self._price_gates(state, self.read_bills(), now, self._cached_gate_launch_history())
         return state
 
     def spend_days(self, settings: SpendingSettings, now: int) -> tuple[DailySpend, ...]:
         state = self.read_snapshot()
         readings = self.read_bills()
-        self._price_gates(state, readings, now)
+        self._price_gates(state, readings, now, self._cached_gate_launch_history())
         days = gate_spend_days(state, settings, readings, now)
-        launches = self._gate_launch_history().rows
+        launches = self._cached_gate_launch_history().rows
         logged_attempts = {str(row.get('attempt', '')) for row in launches if row.get('result') == 'launched'}
         return tuple(replace(day, runs=sum(row.get('result') == 'launched'
             and datetime.fromtimestamp(float(str(row['time'])), ZoneInfo('UTC')).date().isoformat() == day.day
@@ -3006,13 +3015,13 @@ class CostLedger:
                                                        if isinstance(row.trial, GateTrialBudget))])
                 trial_id = request.trial.trial_id
                 request = replace(request, trial=GateTrialBudget(trial_id, limit))
-                self._price_gates(state, self.read_bills(), request.at)
+                self._price_gates(state, self.read_bills(), request.at, self._read_gate_launch_history())
                 scoped = [row for row in state.gate_reservations
                     if isinstance(row.trial, GateTrialBudget) and row.trial.trial_id == trial_id]
                 total = sum((trial_gate_cost(row, settings.box_minimum_seconds) for row in scoped), Decimal(0))
                 if total + trial_gate_cost(request, settings.box_minimum_seconds) > limit:
                     return GateCapReached('gpu_size_trial_limit_usd')
-            reason = self._book_gate(state, settings, request)
+            reason = self._book_gate(state, settings, request, self._read_gate_launch_history)
             self._save(state)
             if reason:
                 return GateCapReached(reason)
@@ -3020,12 +3029,13 @@ class CostLedger:
 
     def gate_booking_refusal(self, snapshot: LedgerEvidence, settings_path: Path, request: GateReservation) -> str:
         """Project the booking against local account evidence without changing the ledger."""
-        return self._book_gate(snapshot, read_settings(settings_path), request)
+        return self._book_gate(snapshot, read_settings(settings_path), request, self._cached_gate_launch_history)
 
-    def _book_gate(self, state: LedgerEvidence, settings: SpendingSettings, request: GateReservation) -> str:
+    def _book_gate(self, state: LedgerEvidence, settings: SpendingSettings, request: GateReservation,
+                   read_launch_history: Callable[[], _GateLaunchBillingEvidence]) -> str:
         costs = _charges(state, settings, request.at, current_window=True, require_fresh=False)
         state.gate_reservations.append(request)
-        reason = self.reservation_cap(state, settings, request.at, costs)
+        reason = self._refresh_reservation_cap(state, settings, request.at, costs, read_launch_history)
         if reason:
             _ = state.gate_reservations.pop()
         return reason
@@ -3086,8 +3096,12 @@ class CostLedger:
 
     def reservation_cap(self, state: LedgerEvidence, settings: SpendingSettings, now: int, costs: CostEstimate) -> str:
         """Refresh prices and apply the account bill cap to the proposed reservations."""
+        return self._refresh_reservation_cap(state, settings, now, costs, self._read_gate_launch_history)
+
+    def _refresh_reservation_cap(self, state: LedgerEvidence, settings: SpendingSettings, now: int,
+                                 costs: CostEstimate, read_launch_history: Callable[[], _GateLaunchBillingEvidence]) -> str:
         readings = self.read_bills()
-        self._price_gates(state, readings, now)
+        self._price_gates(state, readings, now, read_launch_history())
         complete_days = self.read_complete_day_amounts(settings, now)
         return self._reservation_cap(state, settings, now, costs, readings, complete_days)
 
@@ -3195,7 +3209,7 @@ class CostLedger:
                                                cleanup=GATE_CLEANUP_NOT_STARTED)
                                        if row.attempt == attempt else row for row in state.gate_reservations]
             state.clear_ended_quota_refusals(now, cooldown)
-            self._price_gates(state, self.read_bills(), now)
+            self._price_gates(state, self.read_bills(), now, self._read_gate_launch_history())
             self._save(state)
 
     def observe(self, observation: InstanceObservation, *, confirms_transition: bool = False) -> None:
@@ -3404,7 +3418,7 @@ class CostLedger:
 
     def estimate(self, settings: SpendingSettings, now: int) -> CostEstimate:
         with self._locked() as state:
-            self._price_gates(state, self.read_bills(), now)
+            self._price_gates(state, self.read_bills(), now, self._read_gate_launch_history())
             costs = _charges(state, settings, now)
             self._save_estimate(state, costs)
             return costs
@@ -3424,7 +3438,7 @@ class CostLedger:
 
     def _guard_estimate(self, state: LedgerEvidence, settings: SpendingSettings, now: int,
                         readings: Sequence[ChargeRead]) -> CostEstimate:
-        self._price_gates(state, readings, now)
+        self._price_gates(state, readings, now, self._read_gate_launch_history())
         costs = _charges(state, settings, now, current_window=True)
         latest = max((row for row in readings if is_billed_day(row) and row.period_end <= now),
                      key=lambda row: row.day, default=None)

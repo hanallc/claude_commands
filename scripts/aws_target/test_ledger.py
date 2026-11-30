@@ -767,6 +767,38 @@ class LedgerTests(CostFixture):
         self.assertEqual(after.state, ended)
         self.assertEqual(aws_trial.trial_cost(self.book, {request.attempt}, self.settings, request.expires + 60), cost)
 
+    def test_gate_closure_saves_allowance_after_a_launch_appears_during_pricing(self) -> None:
+        request = self.allowance_gate()
+        path = self.book.launch_history_path
+        original = path.stat()
+        end = self.start + 86400
+        bill = ledger.ChargeRead('2026-01-15', end, self.start, end, Decimal(60), Decimal(0), Decimal(0),
+                                 (ledger.UsageTypeCost('Requests-Tier1', Decimal(60)),))
+        launches, fstat = self.book.launches, os.fstat
+
+        def append_launch() -> None:
+            with path.open('a') as stream:
+                _ = stream.write(json.dumps({'attempt': 'new-launch', 'time': request.at,
+                    'instance_type': request.instance_type, 'result': 'launched'}) + '\n')
+
+        def read_launches() -> tuple[dict[str, object], ...]:
+            append_launch()
+            return launches()
+
+        def version_before_append(fd: int) -> os.stat_result:
+            status = fstat(fd)
+            if (status.st_dev, status.st_ino, status.st_size) == (original.st_dev, original.st_ino, original.st_size):
+                append_launch()
+            return status
+
+        with mock.patch.object(self.book, 'read_bills', return_value=(bill,)):
+            _ = self.book.priced_snapshot(end)
+            with (mock.patch.object(self.book, 'launches', side_effect=read_launches),
+                  mock.patch.object(os, 'fstat', side_effect=version_before_append)):
+                self.book.resolve_gate(request.attempt, ledger.GateTerminated(end, 'i-allowance'))
+        saved, = self.book.read_snapshot().gate_reservations
+        self.assertEqual(saved.booked_allowance, ledger.GateAllowance(Decimal(12), 'AWS bill 2026-01-15'))
+
     def test_bill_allowance_corrects_the_saved_estimate_once(self) -> None:
         request = self.allowance_gate()
         _ = (self.state / 'cloud-gate-launches.jsonl').write_text(json.dumps(
