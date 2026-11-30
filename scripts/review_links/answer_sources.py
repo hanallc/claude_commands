@@ -2330,7 +2330,8 @@ def _saved_exchanges(inventory: ExchangeInventory) -> set[list_exchange.FiledExc
 
 
 def move_open(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply: bool) -> int:
-    """File open questions with the live route, and finish questions the List holds only in part."""
+    """File open questions with the live route, finish questions the List holds only in part,
+    and close a Working question to nate whose prompt is closed."""
     saved = _saved_exchanges(inventory)
     filed: dict[str, list[tuple[investigation.ListDestination, list_exchange.FiledExchange]]] = defaultdict(list)
     for destination, exchange in inventory.filed:
@@ -2338,8 +2339,13 @@ def move_open(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, app
     current: dict[str, list[Exchange]] = defaultdict(list)
     for exchange in inventory.exchanges:
         current[exchange.source_key].append(exchange)
+    rows = {the_list.destination_key(destination): destination for destination, _ in inventory.filed}
+    closable = {key for key, destination in rows.items()
+                if the_list.closed_question_left_working(the_list.load(destination.keeper, f"L{destination.number}"))}
+    left_working = {exchange.source_key for destination, exchange in inventory.filed
+                    if the_list.destination_key(destination) in closable}
     pending = [(key, record) for key, record in sorted(inventory.question_records.items())
-               if (record.status == "open" or key in filed)
+               if key in left_working or (record.status == "open" or key in filed)
                and not all(list_exchange.FiledExchange.from_exchange(exchange) in saved for exchange in current[key])]
     print(f"questions to move: {len(pending)}")
     zone = user_zone()

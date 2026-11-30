@@ -3448,10 +3448,24 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
             return _move_question(changed, QuestionMove.NATE_ANSWER, ItemState.WORKING, now())
         if answer is list_exchange.QuestionWithoutAnswer.CLOSED:
             return _move_question(changed, QuestionMove.WITHDRAW, ItemState.CLOSED, now())
+    if closed_question_left_working(changed):
+        # A closed prompt with nothing open closes the item, the same as a new filing.
+        return _move_question(changed, QuestionMove.FILE, ItemState.CLOSED, now())
     if returns and (item.state is ItemState.WORKING or
                     item.state is ItemState.CLOSED and origin.kind is QuestionItemKind.FROM_NATE):
         return _move_question(changed, QuestionMove.REPLY, ItemState.ANSWERED, now())
     return changed
+
+
+def closed_question_left_working(item: ListItem) -> bool:
+    """Check if a Working question to nate has a closed prompt and no open exchange."""
+    origin = item.native_question
+    if (item.state is not ItemState.WORKING or not isinstance(origin, NativeQuestionItem)
+            or origin.kind is not QuestionItemKind.TO_NATE):
+        return False
+    native = question_item_exchanges(item)
+    return (bool(native) and _native_prompt(native).answer is list_exchange.QuestionWithoutAnswer.CLOSED
+            and not any(exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in native))
 
 
 @dataclass(frozen=True)

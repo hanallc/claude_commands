@@ -2740,6 +2740,7 @@ Add `--apply` to file them with the live List route and print their List numbers
 The command files each open staff question and each open sent question that has no List item.
 A sent question with a native receipt files as a new item, as a live send does.
 It also adds the missing exchanges of a question that the List holds only in part.
+It also closes a **Working** question to Nate whose original question is closed and that has no open exchange.
 A second run finds nothing to move and changes no file.
 Review hides each moved question.
 
@@ -2784,6 +2785,7 @@ A question to Nate starts in **Waiting for nate** and appears under **Questions*
 **Answer question** opens the answer window in the item.
 After Nate answers, the item shows **Working** until the asker closes it.
 The asker can use `the_list close` while that question is **Working**.
+A filing that brings a closed original question with no open exchange closes a **Working** question to Nate.
 A question Nate sends from **New item** starts in **Working**.
 Send and restart recovery file the question with the stable request key from the locked submission.
 They keep the original keeper and number for a reserved row.
