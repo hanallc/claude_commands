@@ -53,7 +53,9 @@ GIB = records.GIB
 DEFAULT_WIDTH = records.RequestedTestWidth(8)
 DEFAULT_CALL = test_phase.CallRecord("call-1")
 FIXTURE_POLICY = admission_policy_fixture()
-SERVING_POLL_SECONDS = 0.05
+# run_once wakes for each scheduled pass and each socket, eventfd or watch event, and loop_turn
+# wakes it for a test thread. This cap only bounds an idle turn.
+SERVING_POLL_SECONDS = 1.0
 
 
 class FakeClock:
