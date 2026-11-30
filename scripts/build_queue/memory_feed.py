@@ -955,17 +955,16 @@ def ended_step_name(facts: admission_records.EndedStepFacts, names: StepNames, c
         facts.project if isinstance(facts.project, str) else "", facts.folder if isinstance(facts.folder, str) else "", names)
 
 
-class SpotRetryFields(TypedDict):
-    """The tooltip facts of a run that continued on a new machine after AWS ended its machine."""
-    spot_note: str
-    kept_modules: int
-    machine_since: str
+class MachineRun(TypedDict):
+    """One AWS machine of a run: when it started and ended (0 for the current machine or an unknown end)."""
+    started_at: float
+    ended_at: float
+    ended_text: str
+    aws_ended: bool
 
 
 class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
-    spot_note: NotRequired[str]
-    kept_modules: NotRequired[int]
-    machine_since: NotRequired[str]
+    machine_runs: NotRequired[list[MachineRun]]
     kill_ref: NotRequired[str]
     read_at: NotRequired[float]
     machine: NotRequired[str]
@@ -1914,15 +1913,13 @@ def cloud_stage(row: wire.CloudRow) -> str:
     return "testing" if isinstance(row.counter, progress.ProgressCounter) else ""
 
 
-def spot_retry_fields(spot: remote_use.SpotRetry, zone: tzinfo) -> SpotRetryFields:
-    """Say that AWS ended the machine, when, and that the run continued with the tests that had not passed."""
-    def at(instant: float) -> str:
-        return targets.clock(datetime.fromtimestamp(instant, UTC), zone)
-    taken = "the machine" if spot.machines == 1 else f"{spot.machines} machines"
-    when = "" if spot.lost_at <= 0 else f" at {at(spot.lost_at)}" if spot.machines == 1 else f"; the last at {at(spot.lost_at)}"
-    return {"spot_note": f"AWS ended {taken}{when}. The run continued on a new machine with the tests that had not passed.",
-            "kept_modules": spot.kept_modules,
-            "machine_since": at(spot.started_at) if spot.started_at > 0 else ""}
+def machine_runs(spot: remote_use.SpotRetry, zone: tzinfo) -> list[MachineRun]:
+    """List each AWS machine of a run, oldest first: the machines AWS ended, then the current one."""
+    lost: list[MachineRun] = [{"started_at": machine.started_at, "ended_at": machine.ended_at,
+                               "ended_text": targets.clock(datetime.fromtimestamp(machine.ended_at, UTC), zone)
+                               if machine.ended_at > 0 else "", "aws_ended": machine.aws_ended}
+                              for machine in spot.lost]
+    return [*lost, {"started_at": spot.started_at, "ended_at": 0, "ended_text": "", "aws_ended": False}]
 
 
 def cloud_row_progress(counter: progress.ProgressCounter | progress.NoCounter) -> RowProgress | NoProgress:
@@ -4012,10 +4009,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.region, str):
                 remote_row["aws_region"] = step.remote_use.region
             if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.spot, remote_use.SpotRetry):
-                spot = spot_retry_fields(step.remote_use.spot, zone)
-                remote_row["spot_note"] = spot["spot_note"]
-                remote_row["kept_modules"] = spot["kept_modules"]
-                remote_row["machine_since"] = spot["machine_since"]
+                remote_row["machine_runs"] = machine_runs(step.remote_use.spot, zone)
             if placed := gate_placement_notes(step):
                 remote_row["runs_on"] = placed["runs_on"]
                 remote_row["targets"] = placed["targets"]

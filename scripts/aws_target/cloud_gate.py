@@ -1895,11 +1895,12 @@ def read_saved_request(repo: Path, path: Path, tree: str,
 
 def request_spot_retry(request: dict[str, object]) -> remote_use.SpotRetry | remote_use.NoSpotRetry:
     """Read the Spot retry facts that the retry loop saved in the attempt request."""
-    machines = int(str(request.get('spot_retry', 0)))
-    if machines <= 0:
+    boxes = ledger.rows(request, 'lost_boxes') if 'lost_boxes' in request else ()
+    lost = tuple(remote_use.LostMachine(float(str(box.get('launched_at', 0))), float(str(box.get('ended_at', 0))),
+                                        box.get('aws_ended') is True) for box in boxes)
+    if not lost:
         return remote_use.NoSpotRetry()
-    return remote_use.SpotRetry(machines, float(str(request.get('lost_at', 0))),
-                                int(str(request.get('kept_modules', 0))), float(str(request.get('box_started_at', 0))))
+    return remote_use.SpotRetry(lost, float(str(request.get('box_started_at', 0))))
 
 
 def gate_attempt_command(operation: Literal['--worker', '--cleanup'], folder: Path,
@@ -2357,8 +2358,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                     if retry_launch:
                         request['retry_launch'] = retry_launch
                     if attempt.interruptions:
-                        # The Builds page tooltip says that AWS ended the machine and the run continued.
-                        request['spot_retry'] = attempt.interruptions
+                        # The Builds page tooltip shows the run time on each machine; this is when the new one began.
                         _ = request.setdefault('box_started_at', time.time())
                     if isinstance(dispatch, AssignedCloudGate):
                         request['placement_claim'] = dispatch.binding.claim.claim_id

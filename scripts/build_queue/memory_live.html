@@ -2177,10 +2177,8 @@ function stepTooltip(key, data) {
       if (counted) rows.push(...groupRows([...breakdownRows(counted), field('= In queue cap', counted.text, 'sum')]));
       else if (recorded(row.used)) rows.push(...groupRows([field('Uses', used.text)]));
     }
-    // A run whose machine AWS ended continued on a new machine; the tooltip says so in its own group.
-    if (row.spot_note) rows.push(...groupRows([field('', row.spot_note, 'long'),
-      ...(row.kept_modules ? [field('Passed modules kept', row.kept_modules)] : []),
-      ...(row.machine_since ? [field('New machine since', row.machine_since)] : [])]));
+    // The user, 11-30 (List 875): show the run time on each machine and the total.
+    if (row.machine_runs?.length) rows.push(...groupRows(machineRunRows(row, data)));
     if (!placed) rows.push(...progressRows(row, data));
   }
   rows.push(...callFields);
@@ -2190,6 +2188,21 @@ function stepRow(key, data) {
   const kind = key.slice(0, key.indexOf(':'));
   const identity = key.slice(kind.length + 1);
   return (kind === 'row' ? data.walk : kind === 'wait' ? data.waiters : [])?.find(row => row.key === identity);
+}
+// Each machine's run time, the time spent waiting for machines, and the total: the parts add to the Dur column.
+function machineRunRows(row, data) {
+  const runs = row.machine_runs, last = runs.length - 1;
+  const seconds = runs.map((machine, index) => index === last ? data.read_at - machine.started_at
+    : machine.ended_at ? machine.ended_at - machine.started_at : null);
+  const known = seconds.every(value => value !== null);
+  const waiting = known ? data.read_at - row.started_at - seconds.reduce((sum, value) => sum + value, 0) : 0;
+  return [
+    ...runs.map((machine, index) => field(`Machine ${index + 1}`, index === last ? `${durationMinutes(seconds[index] / 60)}, running`
+      : `${seconds[index] === null ? 'time unknown' : durationMinutes(seconds[index] / 60)}, `
+        + `${machine.aws_ended ? 'ended by AWS' : 'failed'}${machine.ended_text ? ` at ${machine.ended_text}` : ''}`)),
+    ...(waiting >= 60 ? [field('Waiting for machines', durationMinutes(waiting / 60))] : []),
+    field('Total', ago(row.started_at, data.read_at), known ? 'sum' : undefined),
+    field('', 'The run continued with the tests that had not passed', 'long')];
 }
 function tipDuration(key, row, data) {
   const since = key.startsWith('wait:') ? row.since : row.started_at;

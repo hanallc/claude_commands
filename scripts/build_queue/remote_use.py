@@ -42,15 +42,23 @@ class NoSpotRetry:
 
 
 @dataclass(frozen=True)
-class SpotRetry:
-    """AWS ended the run's machine; the run continued on a new machine with the tests that had not passed.
+class LostMachine:
+    """An earlier machine of the run: it ran from started_at to ended_at (0 when unknown).
 
-    machines counts the machines AWS ended, lost_at is when it ended the last one,
-    kept_modules counts the passed modules the new machine kept, and started_at is when the new machine began.
+    aws_ended is true when AWS ended it (a Spot interruption), and false for another machine failure.
     """
-    machines: int
-    lost_at: float
-    kept_modules: int
+    started_at: float
+    ended_at: float
+    aws_ended: bool
+
+
+@dataclass(frozen=True)
+class SpotRetry:
+    """The run's earlier machines ended; the run continued on a new machine with the tests that had not passed.
+
+    lost lists each earlier machine, oldest first, and started_at is when the current machine began.
+    """
+    lost: tuple[LostMachine, ...]
     started_at: float
 
 
