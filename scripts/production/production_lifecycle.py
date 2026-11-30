@@ -566,7 +566,8 @@ def _check_wrap_origin(production: Production, branch: str) -> LandedOriginTip |
     tip = _wrap_origin_tip(production, ref)
     if tip is OriginBranchAbsent.ABSENT:
         return tip
-    _ = checked(production.checkout, "retire", "fetch", "--no-tags", "--no-write-fetch-head", "origin", tip.sha)
+    _ = checked(production.checkout, "retire", "fetch", "--no-tags", "--no-prune", "--no-prune-tags",
+                "--no-write-fetch-head", "--refmap=", "--no-recurse-submodules", "origin", tip.sha)
     if not branch_is_landed(production.checkout, tip.sha, production.merge_branch):
         raise LifecycleStop("retire", "held", f"origin/{branch} has work absent from {production.merge_branch}")
     return LandedOriginTip(tip.sha)
@@ -580,15 +581,15 @@ def _delete_wrap_origin(production: Production, branch: str, tip: LandedOriginTi
         return
     if tip is OriginBranchAbsent.ABSENT or observed.sha != tip.sha:
         raise LifecycleStop("retire", "held", pending)
-    result = origin_deletion.delete(production.checkout, "origin", ref, tip.sha)
+    result = origin_deletion.delete_checked(production.checkout, "origin", ref, tip.sha)
+    if isinstance(result, origin_deletion.StaleLease):
+        detail = " ".join(result.reason.splitlines())
+        raise LifecycleStop("retire", "held", f"{pending}. {detail}")
     if isinstance(result, origin_deletion.Kept):
         detail = " ".join(result.reason.splitlines())
         if result.cause is origin_deletion.RetentionCause.PROTECTION:
             report("retire", "kept", f"{ref} on origin: {detail}")
             return
-        current = _wrap_origin_tip(production, ref)
-        if isinstance(current, ObservedOriginTip) and current.sha != tip.sha:
-            raise LifecycleStop("retire", "held", pending)
         raise LifecycleStop("retire", "failed", f"{ref} on origin: {detail}")
     elif isinstance(result, origin_deletion.Deleted):
         report("retire", "ok", f"deleted origin/{branch}")

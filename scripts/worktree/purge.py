@@ -1905,6 +1905,11 @@ def _save_generation(owner: CheckoutGeneration) -> tuple[Path, _Transaction]:
 
 
 def begin_retirement(row: staff.StaffRow, repo: Path, branch: str, evidence: RetirementEvidence) -> staff.StaffRow:
+    return _begin_retirement(row, repo, branch, evidence)
+
+
+def _begin_retirement(row: staff.StaffRow, repo: Path, branch: str, evidence: RetirementEvidence, *,
+                      saved_end: WorktreeRecord | None = None) -> staff.StaffRow:
     location = row.worktree
     if not isinstance(location, staff.PresentWorktree) or not branch:
         raise _Unsafe("retirement requires the current checkout and branch")
@@ -1914,6 +1919,11 @@ def begin_retirement(row: staff.StaffRow, repo: Path, branch: str, evidence: Ret
                 or staff.worktree_generation(current.worktree) != staff.worktree_generation(location)):
             raise _Unsafe(f"{location.path}: the staff worktree changed")
         record = checkout_record_with_generation(location.path)
+        if saved_end is not None and record != saved_end:
+            journal = _pending_file(_record_key(saved_end))
+            if record is not None or _present(location.path) or journal is None or _read_pending(journal) is None:
+                raise _Unsafe(f"{location.path}: the saved worktree record changed")
+            record = saved_end
         if record is not None and (Path(record.repo) != repo or record.branch != branch):
             raise _Unsafe(f"{location.path}: the saved worktree record changed")
         key = _record_key(record) if record is not None else staff.worktree_generation(location)
@@ -1926,6 +1936,7 @@ def begin_retirement(row: staff.StaffRow, repo: Path, branch: str, evidence: Ret
         if state.successor:
             raise _Unsafe(f"{path}: the checkout has a successor")
         _save_retirement_start(path, state, evidence)
+        sync_folder(path.parent)
         return staff.set_worktree_with_generation(row.id, staff.worktree_with_generation(location, key), expected=location)
 
 
@@ -1980,23 +1991,14 @@ def _complete_retirement(row: staff.StaffRow, record: WorktreeRecord) -> None:
         membership = staff.authority_snapshot()
         current = membership.by_id(row.id)
         if (current is None or current.current_session != row.current_session or current.worktree != row.worktree
-                or not isinstance(location := current.worktree, staff.PresentWorktree)
-                or not isinstance(row.worktree, staff.PresentWorktree)
-                or staff.worktree_generation(location) != staff.worktree_generation(row.worktree)
+                or isinstance(location := current.worktree, staff.WorktreeUnfilled)
+                or staff.worktree_generation(location) != _record_key(record)
                 or location.path != Path(record.path) or os.path.lexists(location.path)):
             raise ValueError(f"{record.path}: staff retirement evidence changed")
         try:
             _ = _prove_stopped(membership, current)
         except _InUse as error:
             raise ValueError(str(error)) from error
-        evidence = RetirementEvidence(str(current.id), current.current_session)
-        if not staff.worktree_generation(location):
-            key = _record_key(record)
-            with worktrees.move_lock():
-                path, state = _save_generation(_checkout_generation(key, location.path, Path(record.repo), record.branch))
-                _save_retirement_start(path, state, evidence)
-            current = staff.set_worktree_with_generation(current.id, staff.worktree_with_generation(location, key), expected=location)
-            assert isinstance(location := current.worktree, staff.PresentWorktree)
         finish_retirement(current, retains_branch=True)
         removed = staff.RemovedWorktree(location.machine, location.path, staff.ParkedBranch(record.branch))
         _ = staff.set_worktree_with_generation(row.id,
@@ -2006,11 +2008,22 @@ def _complete_retirement(row: staff.StaffRow, record: WorktreeRecord) -> None:
 def _retry_retirement(record: WorktreeRecord, reason: UnitRetirement) -> staff.StaffRow | None:
     owner = _unit_owner(record, staff.authority_snapshot())
     if owner is not None and (reason.unit in (owner.id, owner.name)
+                             and (not reason.session or owner.current_session == reason.session)
                              and (isinstance(owner.worktree, staff.RemovedWorktree)
                                   or isinstance(owner.worktree, staff.PresentWorktree)
-                                  and reason.session and owner.current_session == reason.session)):
+                                  and reason.session)):
         return owner
     return None
+
+
+def _prepare_end_retirement(owner: staff.StaffRow, record: WorktreeRecord) -> staff.StaffRow:
+    if not staff.is_owner():
+        raise _InUse(f"the local purge cannot hold the staff lock on {staff.OWNER_MACHINE}")
+    _ = _prove_stopped(staff.authority_snapshot(), owner)
+    if isinstance(lock := staff.worktree_write_lock_status(), staff.StaffWorktreeWriteLockHeld):
+        raise _InUse(f"staff lock held: {lock.lock}")
+    return _begin_retirement(owner, Path(record.repo), record.branch,
+                             RetirementEvidence(str(owner.id), owner.current_session), saved_end=record)
 
 
 def _contains(repo: Path, tip: str, source: str) -> bool:
@@ -2156,6 +2169,8 @@ def _end_one(path: Path, candidate: _PendingEnd, event: EndEvent, mode: PurgeMod
         if effective_mode is PurgeMode.REMOVE:
             stack.enter_context(_end_lock(path))
             pending = (_save_end(path, candidate) if isinstance(event, Retirement) else _read_end(path))
+            if isinstance(pending.reason, UnitRetirement):
+                sync_folder(path.parent)
         else:
             pending = candidate
         reason = pending.reason
@@ -2165,14 +2180,22 @@ def _end_one(path: Path, candidate: _PendingEnd, event: EndEvent, mode: PurgeMod
         if retry and owner is None:
             result = WorktreeInUse((checkout,), ("the unit retirement is no longer confirmed",))
         else:
-            result = purge_finished_worktree(record, reason, effective_mode)
+            try:
+                if (owner is not None and not isinstance(owner.worktree, staff.WorktreeUnfilled)
+                        and owner.worktree.path == checkout):
+                    stack.enter_context(staff.row_operation(str(owner.id)))
+                    if isinstance(owner.worktree, staff.PresentWorktree):
+                        owner = _prepare_end_retirement(owner, record)
+                result = purge_finished_worktree(record, reason, effective_mode)
+            except (_InUse, worktrees.WorktreeMoveLockHeld) as error:
+                result = WorktreeInUse((checkout,), (str(error),))
         if result.outside_main is None:
             result = replace(result, outside_main=_outside_main(record, main_tips))
         # Report mode creates only the first end record for a publication to a branch other than main.
         if defer and mode is PurgeMode.REPORT and not _present(path):
             _write_end(path, candidate, create=True)
         if effective_mode is PurgeMode.REMOVE and removed_checkout(result, checkout):
-            if (owner is not None and isinstance(location := owner.worktree, staff.PresentWorktree)
+            if (owner is not None and not isinstance(location := owner.worktree, staff.WorktreeUnfilled)
                     and location.path == checkout):
                 _complete_retirement(owner, record)
             path.unlink()

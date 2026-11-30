@@ -2170,7 +2170,8 @@ mv -f "$temporary" "$directory/staff.json"
 
 
 def _staff_transaction(edit: Callable[
-        [list[StaffRow], set[StaffId], dict[PriorityRequestKey, PriorityRequestOutcome]], _Result]) -> _Result:
+        [list[StaffRow], set[StaffId], dict[PriorityRequestKey, PriorityRequestOutcome]], _Result], *,
+        generation_unit: StaffId | None = None) -> _Result:
     from scripts.lib import atomic_file
     from scripts.agents import worker_lifecycle
 
@@ -2186,6 +2187,9 @@ def _staff_transaction(edit: Callable[
             pending = set(original.pending_retire)
             proofs = dict(original.priority_request_proofs)
             result = edit(proposed, pending, proofs)
+            generation_changed = (generation_unit is not None
+                                  and _row_generation(original.by_id(generation_unit))
+                                  != _row_generation(_row_by_id(proposed, generation_unit)))
             if path.resolve() == _default_file().resolve():
                 previous = {row.id: row for row in original.all_rows}
                 for row in proposed:
@@ -2198,7 +2202,8 @@ def _staff_transaction(edit: Callable[
                             raise StaffRefused("fixture runtime id cannot enter the real staff record")
             proposed.sort(key=lambda row: row.id)
             if (original.schema == 2 and original.current_sessions_recorded and proposed == list(original.all_rows)
-                    and pending == set(original.pending_retire) and proofs == original.priority_request_proofs):
+                    and pending == set(original.pending_retire) and proofs == original.priority_request_proofs
+                    and not generation_changed):
                 # A prior replace may have succeeded before its folder sync failed.
                 atomic_file.sync_folder(path.parent)
                 print("unchanged", file=sys.stderr)
@@ -2622,6 +2627,12 @@ def restore_unit(staff_id: StaffId, worktree: PresentWorktree) -> StaffRow:
     return _record_transaction(edit)
 
 
+def _row_generation(row: StaffRow | None) -> str:
+    if row is None or isinstance(row.worktree, WorktreeUnfilled):
+        return ""
+    return worktree_generation(row.worktree)
+
+
 def restore_unit_with_generation(staff_id: StaffId, worktree: PresentWorktree) -> StaffRow:
     """Reactivate the retained unit in place, preserving its identity and parent."""
     if not is_owner():
@@ -2642,7 +2653,7 @@ def restore_unit_with_generation(staff_id: StaffId, worktree: PresentWorktree) -
         rows[rows.index(existing)] = restored
         return restored
 
-    return _record_transaction(edit)
+    return _staff_transaction(lambda rows, pending, proofs: edit(rows, pending), generation_unit=staff_id)
 
 
 def rename(staff_id: StaffId, new_name: str) -> StaffRow:
@@ -2853,7 +2864,7 @@ def set_worktree_with_generation(unit: StaffId, worktree: PresentWorktree | Remo
         rows[rows.index(row)] = changed
         return changed
 
-    return _transaction(edit)
+    return _staff_transaction(lambda rows, pending, proofs: edit(rows), generation_unit=unit)
 
 
 @dataclass(frozen=True)
