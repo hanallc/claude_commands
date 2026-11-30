@@ -4720,6 +4720,71 @@ class WorkerCommandTests(unittest.TestCase):
             with self.subTest(receipt=receipt):
                 self.assertIs(worker.waiting_recovery(receipt), expected)
 
+    def test_end_saves_finished_run_results_without_a_worker_pane(self) -> None:
+        for pane_state in ("closed", "stopped"):
+            with self.subTest(pane_state=pane_state):
+                name = f"missing-{pane_state}"
+                self.reply = self.run_dir / f"{name}-reply.txt"
+                self.agent.finish_after = 1
+                self.assertIs(self.dispatch(name), worker.DispatchSubmission.SUBMITTED)
+                pane, _ = self.agent.submitted[-1]
+                row = self.agent.row(pane)
+                instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+                run_id = f"{name}-check"
+                path, record = self.detached_record(row, run_id)
+                record.update(pane_dispatch_id=instance, exit_code=7, completion_pending=True,
+                              delivery=f"already delivered: {run_id}")
+                atomic_file.write_text_atomic(path, json.dumps(record))
+                atomic_file.write_text_atomic(Path(record["log"]), "The check recorded a failure.\n")
+                self.agent.append(pane, "user", f"Detached run: {run_id}\nRun finished: private verification")
+                self.agent.append(pane, "assistant", "I read the result.")
+                worker.save_reply(self.reply, "Earlier pass text.")
+                if pane_state == "closed":
+                    self.fixture.world.remove_pane(pane)
+                else:
+                    self.assertTrue(self.fixture.world.stop(row, self.fixture.world))
+                self.assertEqual(self.command("answer", row.name, "--text", "Report the result.")[0],
+                                 worker.ExitCode.UNCERTAIN)
+                with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+                      patch("scripts.production.staff_sources.require_worker_stopped")):
+                    code, output, errors = self.command("end", row.name)
+                self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+                self.assertIn(str(self.reply), output)
+                self.assertIsNone(staff.by_id(row.id))
+                self.assertNotIn(pane, self.fixture.world.locations)
+                self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
+                saved = self.reply.read_text()
+                self.assertTrue(saved.startswith("Earlier pass text.\n"))
+                self.assertIn(f"Detached run: {run_id}", saved)
+                self.assertIn("Result: FAIL (exit 7)", saved)
+                self.assertIn("The check recorded a failure.", saved)
+                self.assertFalse(saved.rstrip().endswith(f"DONE {instance}"))
+
+    def test_end_keeps_waiting_pass_when_worker_or_run_is_live(self) -> None:
+        self.agent.finish_after = 1
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        path, record = self.detached_record(row, "old-result")
+        record.update(pane_dispatch_id=instance, exit_code=0, delivery="already delivered: old-result")
+        atomic_file.write_text_atomic(path, json.dumps(record))
+        self.agent.append(pane, "user", "Detached run: old-result\nRun finished: private verification")
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        code, _, errors = self.command("end", row.name)
+        self.assertEqual(code, worker.ExitCode.KEPT)
+        self.assertIn("Run worker.py answer", errors)
+        self.assertIn(pane, self.fixture.world.locations)
+        self.fixture.world.remove_pane(pane)
+        with pane_fixtures.live_detached_run(self.run_dir, row):
+            code, _, errors = self.command("end", row.name)
+        self.assertEqual(code, worker.ExitCode.KEPT)
+        self.assertIn("a detached run is live", errors)
+        self.assertNotIn("Run worker.py answer", errors)
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "active")
+        self.assertFalse(self.reply.exists())
+
     def test_end_gives_no_answer_step_while_a_detached_run_is_live(self) -> None:
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
         row = self.agent.row(self.agent.submitted[-1][0])

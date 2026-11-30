@@ -2345,7 +2345,7 @@ def _waiting_on_done(row: staff.StaffRow, detached: session_state.RunningDetache
     if not pending:
         return False
     passed = worker_panes.worker_pass(row, run, record=record)
-    return (passed.get("status") != "canceled"
+    return (passed.get("status") in ("active", "refused")
             and pending.get("instance") == passed.get("instance_id")
             and pending.get("stage") == pass_recorder.dispatch_delivery(passed).completion_id)
 
@@ -2870,12 +2870,72 @@ def answer(parent: StaffId, name: WorkerName, text: str) -> ExitCode:
         return _submit_answer(parent, row, run, record, hold, passed, active.instance_id, delivery.completion_id, text)
 
 
+END_WITHOUT_DONE = "The director ended the pass after the worker pane became unavailable."
+
+
+def _stop_pass_with_finished_results(row: staff.StaffRow, director: staff.StaffRow, run: Path,
+                                     passed: dict[str, object], delivery: pass_recorder.DispatchDelivery,
+                                     receipt: DispatchWaitingForRuns | DispatchAwaitingReply) -> None:
+    directory = run / detached_runs.DETACHED_RUNS_DIR
+    if detached_runs.live_runs(directory, row.name, identity=row.id):
+        raise ValueError("a detached run is live")
+    if isinstance(receipt, DispatchWaitingForRuns) and receipt.reap_required:
+        raise ValueError(CompletionRecovery.WAITING_ON_REAP.value)
+    instance = pass_recorder.string(passed.get("instance_id"))
+    slot = pass_recorder.record_slot(passed)
+    started = passed.get("started_at")
+    active = progress_history.active_dispatch(row.id, run)
+    if (not isinstance(active, progress_history.ActiveDispatch) or active.instance_id != instance
+            or not slot or not delivery.reply_file or not isinstance(started, (int, float))):
+        raise ValueError("the open pass or its reply path is unavailable")
+    results, _ = detached_runs.worker_results(directory, row, since=started,
+                                               pane_dispatch_id=instance, include_legacy_pass=True)
+    if not receipt.runs or any(run_id not in results or results[run_id].run["status"] != "finished"
+                               or Path(results[run_id].run["session_dir"]).resolve() != run.resolve()
+                               for run_id in receipt.runs):
+        raise ValueError("a detached run result is unavailable")
+    staff.require_stopped(row.id)
+    artifacts = CompletionArtifacts(director, run)
+    reply = Path(delivery.reply_file)
+    saved = ""
+    with suppress(FileNotFoundError):
+        saved = artifacts.read(reply)
+    sections = [saved.rstrip()] if saved else []
+    saved_lines = saved.splitlines()
+    results_saved = END_WITHOUT_DONE in saved_lines
+    for run_id in receipt.runs:
+        marker = f"Detached run: {run_id}"
+        if not results_saved or marker not in saved_lines:
+            result = results[run_id].run
+            sections.append(marker + "\n" + detached_runs.result_message(result, detached_runs.command_result(result)).rstrip())
+    if not results_saved:
+        sections.append(END_WITHOUT_DONE)
+    artifacts.reply(reply, "\n\n".join(sections))
+    stopped = progress_history.stop_dispatch(run, slot, instance, row, director.id, run_id="", reason=END_WITHOUT_DONE)
+    if isinstance(stopped, progress_history.StopDispatchRefused):
+        raise ValueError(stopped.value)
+
+
+def _record_results_as_stopped_reply(director: staff.StaffRow, run: Path, passed: dict[str, object],
+                                     delivery: pass_recorder.DispatchDelivery,
+                                     completion: progress_history.HookCompletion) -> None:
+    reply = Path(delivery.reply_file)
+    saved = CompletionArtifacts(director, run).read(reply)
+    if END_WITHOUT_DONE not in saved.splitlines():
+        raise ValueError("the saved detached run results are unavailable")
+    progress_history.save_hook_completion(run, pass_recorder.string(passed.get("instance_id")), replace(
+        completion, reply_file=str(reply), stopped_reply=progress_history.StoppedReplyDisposition.ENDED_WITHOUT_DONE))
+    print(f"Saved detached run results in {reply}.")
+
+
 def _end_refusal(row: staff.StaffRow, record: staff.StaffSnapshot, reason: str | CompletionRecovery) -> str:
     """Name the next step when an open pass waits on a DONE."""
     text = reason if isinstance(reason, str) else reason.value
     owner = record.parent_of(row)
-    if reason is not CompletionRecovery.WAITING_ON_REPLY or owner is None or not isinstance(
-            progress_history.active_dispatch(row.id, worker_panes.worker_run(row, record=record)), progress_history.ActiveDispatch):
+    if (reason is not CompletionRecovery.WAITING_ON_REPLY or owner is None
+            or not isinstance(worker_panes.observe_worker(owner.id, row, record), worker_panes.OpenWorker)
+            or not isinstance(progress_history.active_dispatch(row.id, worker_panes.worker_run(row, record=record)),
+                              progress_history.ActiveDispatch)):
         return text
     return f"{text}. Run worker.py answer {row.name} --text TEXT from the {owner.name} session to ask the worker for the DONE."
 
@@ -2907,12 +2967,23 @@ def end(parent: StaffId, name: WorkerName, *,
             delivery = pass_recorder.dispatch_delivery(passed)
             completion = progress_history.hook_completion(passed)
             try:
+                receipt = (dispatch_receipt(row, delivery.line, delivery.completion_id, run=run, require_transcript=True)
+                           if passed.get("status") in ("active", "refused") and delivery.line else DispatchNotSubmitted())
+                if (isinstance(completion, progress_history.NoHookCompletion)
+                        and isinstance(receipt, (DispatchAwaitingReply, DispatchWaitingForRuns))
+                        and isinstance(worker_panes.observe_worker(parent, row, record),
+                                       (worker_panes.StoppedWorker, worker_panes.ClosedWorker))):
+                    _stop_pass_with_finished_results(row, director, run, passed, delivery, receipt)
+                    passed = worker_panes.worker_pass(row, run, record=record)
+                    completion = progress_history.hook_completion(passed)
+                if (passed.get("status") == "canceled" and isinstance(completion, progress_history.HookCompletion)
+                        and completion.outcome == "stopped" and completion.details == (END_WITHOUT_DONE,)
+                        and completion.stopped_reply is not progress_history.StoppedReplyDisposition.ENDED_WITHOUT_DONE):
+                    _record_results_as_stopped_reply(director, run, passed, delivery, completion)
                 unfinished = isinstance(completion, progress_history.HookCompletion) and not completion.finished
                 canceled_without_hook = (passed.get("status") == "canceled"
                                          and isinstance(completion, progress_history.NoHookCompletion))
-                if unfinished or canceled_without_hook or (passed.get("status") in ("active", "refused") and delivery.line and isinstance(
-                        dispatch_receipt(row, delivery.line, delivery.completion_id, run=run, require_transcript=True),
-                        DispatchComplete)):
+                if unfinished or canceled_without_hook or isinstance(receipt, DispatchComplete):
                     recovery = _completion_notices().recover_completion(row, director, run, hold, record=record)
                     instance = passed.get("instance_id")
                     delivered_stop = (recovery is CompletionRecovery.WAITING_ON_REPLY

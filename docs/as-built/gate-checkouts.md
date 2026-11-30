@@ -127,10 +127,14 @@ Records are written atomically under the busy lock. Git's `info/exclude` ignores
 
 ## Commands and Python API
 
-Run targeted tests with the source worktree's uncommitted changes and a merge, in that order:
+In a Claude session, start targeted tests as a detached run.
+Set `RUN_FOLDER` as shown in [Targeted tests](merge-gate-and-test-speed.md#targeted-tests).
+This example applies the source worktree's uncommitted changes before the merge.
 
 ```sh
-~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
+  --session-dir "${RUN_FOLDER}" --kind python-tests --label "Affected gate after merge" -- \
+  ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
   --repo ~/worktrees/claude-build-followups-verify \
   --commit HEAD \
   --apply-uncommitted ~/worktrees/claude-build-followups-verify \
@@ -298,7 +302,7 @@ Supported syntax covers the tested forms, rather than every shell dialect.
 Aliases, sourced files, generated programs, and interprocedural analysis retain known limits.
 Above the choice limit, a tree word split across a literal and a dropped value can pass.
 An unset source or Git path inside interpreter text can also pass when its top-level command would refuse.
-[Pending verify work](../plans/natedev-verify-next.md) records these limits.
+[Pending verify work](../plans/verify.md) records these limits.
 `test_branch_arguments_require_linear_invocation_work` checks the branch-analysis work bound.
 
 | Allowed creator | Reason |

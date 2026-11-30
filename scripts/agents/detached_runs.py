@@ -30,6 +30,7 @@ import math
 import os
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -58,10 +59,11 @@ from scripts.agents.detached_run_record import (
 )
 from scripts.buildlog import treekey
 from scripts.direct import recorder_state
-from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, unit_runs
+from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, unit_runs, verify_script_pin
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.build_steps import OtherCommand, live_process_arguments, parse_command_program
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
-from scripts.lib.cancellation import CANCELLATION_SIGNALS
+from scripts.lib.cancellation import CANCELLATION_SIGNALS, defer_cleanup_signals
 from scripts.message import send_budget
 from scripts.production import staff, worker_admission
 
@@ -74,6 +76,10 @@ if TYPE_CHECKING:
 NOT_A_DETACHED_WORKER = 3
 # A worker at its live-run limit must keep its command pending, never run it attached.
 LIVE_RUN_LIMIT_REACHED = 4
+# The attached Verify owner removes its copy after this refusal.
+PINNED_SUPERVISOR_START_FAILED = 125
+PINNED_SUPERVISOR_PID_WRITE_FAILED = 126
+PIN_READY_FD = "VERIFY_SUPERVISOR_READY_FD"
 # Lines of the log the result message carries.
 RESULT_TAIL_LINES = 20
 # verify.sh's VERIFY_SUPERSEDED_STATUS: a newer call of the same verb from the same worker in the
@@ -415,12 +421,162 @@ def _scope_stop_graces() -> tuple[float, float]:
     return float(settings.text("stop_grace_seconds")), float(settings.text("kill_grace_seconds"))
 
 
+class BuildsSliceStopRefused(process_stop.SliceStopFailed):
+    """The freezer or the member check could not authorize the Builds stop."""
+
+
+class BuildsSliceProcessSurvived(process_stop.SliceStopFailed):
+    """A process outside the checked set kept the run slice populated."""
+
+
+def command_requires_own_stop(arguments: Sequence[str]) -> bool:
+    """Protect gates and the copies that require their own cleanup."""
+    command = parse_command_program(arguments)
+    if isinstance(command, OtherCommand):
+        return False
+    name, words = command
+    return name == "gate.py" or (name == "copies.py" and bool(words) and words[0] in {"run", "gate-step"})
+
+
+def _slice_member_pids(directory: int) -> set[int]:
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    with os.fdopen(os.open("cgroup.procs", flags, dir_fd=directory), "rb") as stream:
+        pids = {int(pid) for pid in stream.read().split()}
+    with os.scandir(directory) as entries:
+        children = [entry.name for entry in entries if entry.is_dir(follow_symlinks=False)]
+    for name in children:
+        child = os.open(name, flags | os.O_DIRECTORY, dir_fd=directory)
+        try:
+            pids.update(_slice_member_pids(child))
+        finally:
+            os.close(child)
+    return pids
+
+
+def _write_slice_control(descriptor: int, value: bytes) -> None:
+    _ = os.lseek(descriptor, 0, os.SEEK_SET)
+    if os.write(descriptor, value) != len(value):
+        raise OSError("the cgroup control write was incomplete")
+
+
+def _frozen_slice_events(events: int, deadline: float) -> None:
+    changes = select.poll()
+    changes.register(events, select.POLLPRI | select.POLLERR)
+    while True:
+        if b"frozen 1" in os.pread(events, 4096, 0).splitlines():
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise BuildsSliceStopRefused("The run slice did not freeze.")
+        _ = changes.poll(math.ceil(remaining * 1000))
+
+
+def _signal_frozen_builds_slice(
+    directory: int, number: signal.Signals, grace: float,
+) -> set[int]:
+    with contextlib.ExitStack() as descriptors:
+        flags = os.O_NOFOLLOW
+        try:
+            freezer = os.open("cgroup.freeze", os.O_WRONLY | flags, dir_fd=directory)
+            _ = descriptors.callback(os.close, freezer)
+            events = os.open("cgroup.events", os.O_RDONLY | flags, dir_fd=directory)
+            _ = descriptors.callback(os.close, events)
+        except OSError as error:
+            raise BuildsSliceStopRefused(f"Cannot freeze the run slice: {error}") from error
+        try:
+            _write_slice_control(freezer, b"1\n")
+            _frozen_slice_events(events, time.monotonic() + grace)
+            pids = _slice_member_pids(directory)
+            members: dict[int, int] = {}
+            for pid in pids:
+                started = process_start.proc_table_start(pid, process_stop.PROC)
+                if isinstance(started, (process_start.Gone, process_start.Zombie)):
+                    continue
+                if not isinstance(started, process_start.Started):
+                    raise BuildsSliceStopRefused(f"Cannot verify run slice PID {pid}.")
+                process = process_stop.ProcessLifetime(pid, started.start)
+                members[pid] = descriptors.enter_context(process_stop.pin_process(process))
+                arguments = live_process_arguments(process_stop.PROC / str(pid), process.start)
+                if not isinstance(arguments, list) or not arguments or command_requires_own_stop(arguments):
+                    raise BuildsSliceStopRefused(f"Run slice PID {pid} requires its own stop path.")
+            if members.keys() - _slice_member_pids(directory):
+                raise BuildsSliceStopRefused("A checked process left the run slice.")
+            if b"frozen 1" not in os.pread(events, 4096, 0).splitlines():
+                raise BuildsSliceStopRefused("The run slice did not stay frozen.")
+        except (OSError, ValueError) as error:
+            if isinstance(error, BuildsSliceStopRefused):
+                raise
+            raise BuildsSliceStopRefused(f"Cannot verify the frozen run slice: {error}") from error
+        else:
+            for descriptor in members.values():
+                with contextlib.suppress(ProcessLookupError):
+                    signal.pidfd_send_signal(descriptor, number)
+        finally:
+            _write_slice_control(freezer, b"0\n")
+        return set(members)
+
+
+def stop_builds_slice(run_slice: process_stop.RunSliceIdentity, grace: float, kill_grace: float) -> None:
+    """Stop a Builds run through its verified slice and refuse protected work."""
+    _stop_builds_slice_processes(run_slice, grace, kill_grace)
+    process_stop.stop_gate_controllers(run_slice)
+
+
+def _stop_builds_slice_processes(run_slice: process_stop.RunSliceIdentity, grace: float, kill_grace: float) -> None:
+    if process_stop.slice_processes_end_by(run_slice, time.monotonic()):
+        return
+    path = process_stop.CGROUP_ROOT / Path(run_slice["path"]).relative_to("/")
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        identity = os.fstat(directory)
+        if (identity.st_dev, identity.st_ino) != (run_slice["device"], run_slice["inode"]):
+            raise process_stop.SliceStopFailed("the run slice identity changed")
+        _ = _signal_frozen_builds_slice(directory, signal.SIGTERM, grace)
+        if process_stop.slice_processes_end_by(run_slice, time.monotonic() + grace):
+            return
+        checked = _signal_frozen_builds_slice(directory, signal.SIGKILL, kill_grace)
+        if process_stop.slice_processes_end_by(run_slice, time.monotonic() + kill_grace):
+            return
+        if late_members := _slice_member_pids(directory) - checked:
+            raise BuildsSliceProcessSurvived(f"Still running after Kill: pid {min(late_members)}")
+        raise process_stop.SliceStopFailed("the slice remains populated after KILL")
+    finally:
+        os.close(directory)
+
+
+BUILDS_STOP_REASON_PREFIX = 'nate killed your run "'
+BUILDS_SLICE_STOP_REFUSAL = "Kill is not available for this run yet"
+
+
+def _is_builds_stop(record: RunRecord) -> bool:
+    # Acknowledge can remove the notice ID while a committed stop still needs recovery.
+    return (bool(record.get("stop_notice_id"))
+            or record.get("stop_reason", "").startswith(BUILDS_STOP_REASON_PREFIX)
+            or record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL)
+
+
+def _refuse_builds_slice_stop(path: Path) -> None:
+    with record_lock(path):
+        record = _read_record(path)
+        if record["status"] == "running" and _is_builds_stop(record):
+            # The record reader requires the flag while a hold request is pending.
+            if not record.get("pending_hold_stop_requests"):
+                _ = record.pop("stop_pass_requested", None)
+            _ = record.pop("stop_reason", None)
+            # Supervisor cleanup must keep the member check after notice acknowledgment.
+            record["scope_error"] = BUILDS_SLICE_STOP_REFUSAL
+            write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
+
+
 def _finish_slice_stop(
     path: Path, run_slice: process_stop.RunSliceIdentity, *, ended: bool,
     grace: float, kill_grace: float, cleanup: bool = False, commit_synced: bool = False,
 ) -> None:
     """Confirm the end of an authorized stop under the stop lock."""
     if not ended:
+        record = _read_record(path)
+        if record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL:
+            raise BuildsSliceStopRefused(BUILDS_SLICE_STOP_REFUSAL)
         if cleanup:
             with record_lock(path):
                 record = _read_record(path)
@@ -429,7 +585,14 @@ def _finish_slice_stop(
                     write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
         elif not commit_synced:
             atomic_file.sync_folder(path.parent)
-        process_stop.stop_slice(run_slice, grace, kill_grace)
+        if _is_builds_stop(record):
+            try:
+                stop_builds_slice(run_slice, grace, kill_grace)
+            except (BuildsSliceStopRefused, BuildsSliceProcessSurvived):
+                _refuse_builds_slice_stop(path)
+                raise
+        else:
+            process_stop.stop_slice(run_slice, grace, kill_grace)
     _confirm_slice_end(path, run_slice)
 
 
@@ -441,9 +604,13 @@ def _confirm_slice_end(path: Path, run_slice: process_stop.RunSliceIdentity) -> 
             raise process_stop.SliceStopFailed("the saved run slice changed during the stop")
         cleanup_pending = record.pop("slice_cleanup_pending", False)
         pending_requests = record.pop("pending_hold_stop_requests", [])
+        builds_refused = record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL
+        if builds_refused:
+            del record["scope_error"]
+            _ = record.pop("stop_pass_requested", None)
         if pending_requests:
             record["hold_stop_requests"] = list(dict.fromkeys([*record.get("hold_stop_requests", []), *pending_requests]))
-        if cleanup_pending or pending_requests:
+        if cleanup_pending or pending_requests or builds_refused:
             write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
 
 
@@ -454,12 +621,15 @@ def _resume_slice_stop(path: Path, run_slice: process_stop.RunSliceIdentity, *, 
         record = _read_record(path)
         if record.get("command_slice") != run_slice or record["status"] != "running":
             return
-        cleanup = allow_cleanup and bool(record.get("slice_cleanup_pending")) and not record.get("stop_pass_requested")
-        if not (record.get("stop_pass_requested") or cleanup):
+        if process_stop.slice_has_ended(run_slice):
+            _confirm_slice_end(path, run_slice)
             return
-        grace, kill_grace = _scope_stop_graces()
-        ended = process_stop.slice_has_ended(run_slice)
-        _finish_slice_stop(path, run_slice, ended=ended, grace=grace, kill_grace=kill_grace, cleanup=cleanup)
+        if record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL:
+            return
+        cleanup = allow_cleanup and bool(record.get("slice_cleanup_pending")) and not record.get("stop_pass_requested")
+        if record.get("stop_pass_requested") or cleanup:
+            grace, kill_grace = _scope_stop_graces()
+            _finish_slice_stop(path, run_slice, ended=False, grace=grace, kill_grace=kill_grace, cleanup=cleanup)
 
 
 def _read_slice_end(run_slice: process_stop.RunSliceIdentity, *, retry_seconds: float) -> bool:
@@ -488,13 +658,22 @@ def _stop_slice_command(
             record = _read_record_if_present(path)
             if record is None or record.get("command_slice") != run_slice or record["status"] != "running" or not check():
                 return False
-            recovered_commit = bool(record.get("stop_pass_requested"))
+            refused = record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL
+            if refused and (not stop_notice_id or record.get("stop_notice_id")):
+                return False
+            recovered_commit = bool(record.get("stop_pass_requested")) and not refused
+            if stop_notice_id and recovered_commit and record.get("stop_notice_id") != stop_notice_id:
+                return False
+            if not recovered_commit and record.get("stop_notice_id"):
+                return False
             pending_requests = record.get("pending_hold_stop_requests", [])
             new_hold_request = (bool(hold_request_id) and hold_request_id not in pending_requests
                                 and hold_request_id not in record.get("hold_stop_requests", []))
             if ended and (not recovered_commit or new_hold_request):
                 return False
             if not recovered_commit:
+                if refused:
+                    del record["scope_error"]
                 record.update(stop_reason=reason, stop_pass_requested=True)
                 if stop_notice_id:
                     record["stop_notice_id"] = stop_notice_id
@@ -899,7 +1078,9 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
             continue
         supervisor_alive = _supervisor_alive(path, raw)
         if (run_slice := raw.get("command_slice")) and (
-                raw.get("stop_pass_requested") or (raw.get("slice_cleanup_pending") and not supervisor_alive)):
+                raw.get("stop_pass_requested") or raw.get("pending_hold_stop_requests")
+                or raw.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL
+                or (raw.get("slice_cleanup_pending") and not supervisor_alive)):
             try:
                 _resume_slice_stop(path, run_slice, allow_cleanup=not supervisor_alive)
             except OSError as error:
@@ -2179,6 +2360,49 @@ def _place_command_in_run_slice(command: list[str]) -> list[str]:
     return [*command[:index + 1], *args[:2], "--slice-inherit", *args[2:]]
 
 
+def _verify_command_pin(command: list[str]) -> verify_script_pin.VerifyScriptPin | verify_script_pin.UnpinnedVerify:
+    pin = verify_script_pin.from_code_root(Path(__file__).resolve().parents[2])
+    if isinstance(pin, verify_script_pin.VerifyScriptPin):
+        if command[:2] == ["bash", str(pin.repository / verify_script_pin.VERIFY_ENTRY)]:
+            return pin
+    return verify_script_pin.UnpinnedVerify.NO_PIN
+
+
+def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, *,
+                       ready_fd: int = -1) -> subprocess.Popen[bytes]:
+    script = Path(__file__).resolve()
+    environment = dict(os.environ)
+    _ = environment.pop(PIN_READY_FD, None)
+    if ready_fd >= 0:
+        environment[PIN_READY_FD] = str(ready_fd)
+    return subprocess.Popen([str(script.parents[1] / "lib/py"), str(script), "supervise", str(record)],
+                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                            start_new_session=True, cwd=cwd, env=environment,
+                            pass_fds=(ready_fd,) if ready_fd >= 0 else ())
+
+
+class PinnedSupervisorStartFailed(RuntimeError):
+    """The launcher did not confirm that it owns the script copy."""
+
+
+def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str) -> subprocess.Popen[bytes]:
+    """Wait for the supervisor to accept the script copy before Verify exits."""
+    read_fd, write_fd = os.pipe()
+    try:
+        try:
+            supervisor = _launch_supervisor(record, log, cwd, ready_fd=write_fd)
+        finally:
+            os.close(write_fd)
+        readable, _, _ = select.select([read_fd], [], [], DETACHED_RUN_START_GRACE_SECS)
+        if readable and os.read(read_fd, 1) == b"1":
+            return supervisor
+        with contextlib.suppress(ProcessLookupError):
+            supervisor.terminate()
+        raise PinnedSupervisorStartFailed("the supervisor exited or did not accept the script copy")
+    finally:
+        os.close(read_fd)
+
+
 def command_start(args: argparse.Namespace) -> int:
     command = [str(part) for part in cast(list[object], getattr(args, "command", []) or [])]
     if command and command[0] == "--":
@@ -2298,14 +2522,26 @@ def command_start(args: argparse.Namespace) -> int:
                     record["pane_dispatch_id"] = {"unavailable": dispatch.reason}
             with record_lock(record_path):
                 write_text_atomic(record_path, json.dumps(record, indent=2, sort_keys=True))
+            pin = _verify_command_pin(command)
             with log_path.open("ab") as log:
-                supervisor = subprocess.Popen(
-                    [str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(__file__).resolve()), "supervise", str(record_path)],
-                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                    start_new_session=True, cwd=cwd,
-                )
+                if isinstance(pin, verify_script_pin.VerifyScriptPin):
+                    try:
+                        supervisor = _launch_pinned_supervisor(record_path, log, cwd)
+                    except (OSError, PinnedSupervisorStartFailed) as error:
+                        record_path.unlink(missing_ok=True)
+                        print(f"detached_runs: {error}; see {log_path}", file=sys.stderr)
+                        return PINNED_SUPERVISOR_START_FAILED
+                else:
+                    supervisor = _launch_supervisor(record_path, log, cwd)
             record["pid"] = supervisor.pid
-            _ = _write_record(record_path, record)
+            try:
+                _ = _write_record(record_path, record)
+            except (OSError, SystemExit) as error:
+                if not isinstance(pin, verify_script_pin.VerifyScriptPin):
+                    raise
+                print(f"detached_runs: the supervisor accepted Verify, but its PID could not be saved: {error}; see {log_path}",
+                      file=sys.stderr)
+                return PINNED_SUPERVISOR_PID_WRITE_FAILED
         print(f"run {run_id} started detached for {name} (pid {supervisor.pid}, log {log_path}); "
               + "its result arrives as your next message", flush=True)
     finally:
@@ -3553,24 +3789,39 @@ def _run(command: list[str], environment: dict[str, str], log: Path) -> int:
     assert child.stdin is not None
     path = Path(environment["UNIT_DETACHED_RECORD"])
     with child.stdin as gate:
-        started = process_start.process_start(child.pid)
-        if not isinstance(started, process_start.Started):
-            with log.open("a", encoding="utf-8") as output:
-                _ = output.write("detached_runs: command identity is unavailable; command did not start\n")
-            # The gate shell reads the end of its input and exits 125.
-            gate.close()
-        else:
+        try:
+            started = process_start.process_start(child.pid)
+            if not isinstance(started, process_start.Started):
+                with log.open("a", encoding="utf-8") as output:
+                    _ = output.write("detached_runs: command identity is unavailable; command did not start\n")
+                # The gate shell reads the end of its input and exits 125.
+                gate.close()
+            else:
+                with record_lock(path):
+                    record = _read_record(path)
+                    record.update(command_pid=child.pid, command_group=os.getpgid(child.pid),
+                                  command_started=started.start)
+                    supervisor = process_start.process_start(os.getpid())
+                    if isinstance(supervisor, process_start.Started):
+                        record["supervisor_started"] = supervisor.start
+                        record["completion_after_slice_cleanup"] = True
+                    write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
+                _send_gate_line(gate, b"start\n")
+            exit_code = _exit_status(child.wait())
+        except SupervisorCancelled as cancelled:
+            with contextlib.suppress(ProcessLookupError):
+                process_group.send_process_group(child.pid, signal.SIGTERM)
+            try:
+                _ = child.wait(timeout=DETACHED_RUN_START_GRACE_SECS)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    process_group.send_process_group(child.pid, signal.SIGKILL)
+                _ = child.wait()
             with record_lock(path):
                 record = _read_record(path)
-                record.update(command_pid=child.pid, command_group=os.getpgid(child.pid),
-                              command_started=started.start)
-                supervisor = process_start.process_start(os.getpid())
-                if isinstance(supervisor, process_start.Started):
-                    record["supervisor_started"] = supervisor.start
-                    record["completion_after_slice_cleanup"] = True
+                _ = record.setdefault("stop_reason", SUPERVISOR_GONE_REASON)
                 write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
-            _send_gate_line(gate, b"start\n")
-        exit_code = _exit_status(child.wait())
+            exit_code = cast(int, cancelled.code)
         if not gate.closed:
             _ = _checkpoint_command_exit(path, exit_code, scoped_only=True)
             _send_gate_line(gate, b"done\n")
@@ -3670,14 +3921,59 @@ def _finish_command_slice(path: Path, run_slice: process_stop.RunSliceIdentity) 
         _finish_slice_stop(path, run_slice, ended=ended, grace=grace, kill_grace=kill_grace, cleanup=not committed)
 
 
+class SupervisorCancelled(SystemExit):
+    """A signal stopped the pinned supervisor."""
+
+
+def _cancel_supervisor(number: int, _frame: object) -> None:
+    for cancellation in CANCELLATION_SIGNALS:
+        _ = signal.signal(cancellation, signal.SIG_IGN)
+    raise SupervisorCancelled(128 + number)
+
+
+def _remove_supervisor_pin(pin: verify_script_pin.VerifyScriptPin) -> None:
+    try:
+        pin.remove()
+    except SupervisorCancelled as cancelled:
+        if pin.folder.exists():
+            number = signal.Signals(cast(int, cancelled.code) - 128)
+            pin.report_retained(f"cleanup interrupted by {number.name}")
+        raise
+
+
 def command_supervise(args: argparse.Namespace) -> int:
     record_path = Path(str(getattr(args, "record", "")))
-    with (record_path.parent / ".start.lock").open("a") as admission:
-        fcntl.flock(admission, fcntl.LOCK_EX)
-        record = _read_record(record_path)
-        if record["pid"] == 0:
-            record["pid"] = os.getpid()
-            record = _write_record(record_path, record)
+    pin = verify_script_pin.from_code_root(Path(__file__).resolve().parents[2])
+    with contextlib.ExitStack() as cleanup:
+        ready_fd = int(os.environ.pop(PIN_READY_FD, "-1"))
+        if ready_fd >= 0:
+            with os.fdopen(ready_fd, "wb", buffering=0) as ready, defer_cleanup_signals():
+                if not isinstance(pin, verify_script_pin.VerifyScriptPin):
+                    raise ValueError("The supervisor has no Verify script copy")
+                for number in CANCELLATION_SIGNALS:
+                    previous = signal.signal(number, _cancel_supervisor)
+                    _ = cleanup.callback(signal.signal, number, previous)
+                # This rename and the attached cleanup compete for the same file.
+                _ = pin.attached_owner.rename(pin.detached_marker)
+                _ = cleanup.callback(_remove_supervisor_pin, pin)
+                _ = ready.write(b"1")
+        else:
+            pin = verify_script_pin.UnpinnedVerify.NO_PIN
+        with (record_path.parent / ".start.lock").open("a") as admission:
+            fcntl.flock(admission, fcntl.LOCK_EX)
+            record = _read_record(record_path)
+            if record["pid"] == 0:
+                record["pid"] = os.getpid()
+                record = _write_record(record_path, record)
+        command = record["command"]
+        if isinstance(pin, verify_script_pin.VerifyScriptPin):
+            if command[:2] != ["bash", str(pin.repository / verify_script_pin.VERIFY_ENTRY)]:
+                raise ValueError("The detached command does not match its Verify script copy")
+            command = [command[0], str(pin.folder / verify_script_pin.VERIFY_ENTRY), *command[2:]]
+        return _supervise(record_path, record, command)
+
+
+def _supervise(record_path: Path, record: RunRecord, command: list[str]) -> int:
     environment = dict(os.environ)
     _ = environment.pop(process_stop.DETACHED_SLICE_ENV, None)
     environment["PYTHONPATH"] = startup_pythonpath(environment.get("PYTHONPATH", ""))
@@ -3695,13 +3991,13 @@ def command_supervise(args: argparse.Namespace) -> int:
         kind = DetachedRunKind.DETECT
     prefix = scope_prefix(log, environment, kind=kind)
     with _completion_sources(Path(__file__).resolve().parents[1], record_path):
-        command = _place_command_in_run_slice(record["command"]) if prefix else record["command"]
+        command = _place_command_in_run_slice(command) if prefix else command
         exit_code = _run(prefix + command, environment, log)
         with record_lock(record_path):
             record = _recover_staged_pane_stop(record_path, _read_record(record_path))
             retry_without_scope = bool(prefix) and "command_slice" not in record and not record.get("stop_reason")
         if retry_without_scope:
-            exit_code = _run(record["command"], environment, log)
+            exit_code = _run(command, environment, log)
             with record_lock(record_path):
                 record = _recover_staged_pane_stop(record_path, _read_record(record_path))
         # Deliver before marking finished: a launcher that reads the run as finished closes its inbox

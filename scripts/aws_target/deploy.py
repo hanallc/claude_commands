@@ -39,7 +39,7 @@ from scripts.aws_target.aws_cli import aws_error_code
 from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
 from scripts.aws_target.hana_provider import AwsHanaProvider
 from scripts.aws_target.config import AwsOn, BudgetNotificationAddress, DeploymentSettings, aws_switch, money, read_budget_notification_address, deployment_record, gate_deployment, gate_regions, read_deployment_settings, read_settings
-from scripts.lib import conf
+from scripts.lib import conf, process_stop
 from scripts.build_targets import target_config
 from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import LockResult
@@ -2796,7 +2796,8 @@ class Deployment:
         timeout = (limits.lifetime_minutes * 60 * (len(limits.spot_max_usd_per_hour) + 2)
                    + cloud_gate.settings().number('termination_timeout_s') * len(limits.spot_max_usd_per_hour))
         def execute(arguments: Sequence[str]) -> int:
-            return self.execute(arguments, capture_output=False, text=True, timeout=timeout, check=False).returncode
+            return self.execute(arguments, capture_output=False, text=True, timeout=timeout, check=False,
+                                env=process_stop.user_systemd_environment()).returncode
         return gpu_size_trial.start_service(folder, self.directory.resolve(),
                                             self.settings_path.resolve(), execute) == 0
 

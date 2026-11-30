@@ -630,11 +630,8 @@ TEST_CONFIG_DEFAULTS = {
     ),
     "nix_env.conf": (
         "command_timeout_seconds=30\n"
-        "alert_timeout_seconds=30\n"
         "trusted_home_prefix=.claude\n"
-        "session_directory_glob=.claude*/sessions\n"
         "trusted_home_folders=rust worktrees\n"
-        "heal_state_directory=~/.local/state/nix-heal\n"
     ),
     "notify.conf": "review_timeout_seconds=30\n",
     "postmaster.conf": (
