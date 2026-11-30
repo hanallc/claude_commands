@@ -34,7 +34,7 @@ from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_comm
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
 from scripts.aws_target.config import SpendingSettings, gate_deployment, read_settings
 from scripts.build_targets import target_config
-from scripts.lib import conf
+from scripts.lib import conf, process_stop
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
 
@@ -1220,7 +1220,7 @@ def assigned_gpu_cleanup_confirmed(trial: str) -> bool:
 def stop_assigned_gpu_service(trial: str) -> int:
     if not assigned_gpu_cleanup_pending(trial) or assigned_gpu_cleanup_confirmed(trial):
         return 0
-    return subprocess.run(['systemctl', '--user', 'stop', gpu_service_name(trial)]).returncode
+    return cloud_gate.run_user_service(['systemctl', '--user', 'stop', gpu_service_name(trial)])
 
 
 def start_service(folder: Path, directory: Path, settings_path: Path,
@@ -2133,7 +2133,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuNextestRequest, *,
         def service(command: Sequence[str]) -> int:
             if isinstance(launch, AssignedHanaGpuLaunch):
                 launch.before_service()
-            return subprocess.run(command, stdout=sys.stderr).returncode
+            return subprocess.run(command, stdout=sys.stderr, env=process_stop.user_systemd_environment()).returncode
 
         directory = target_config.ssh_target_state_directory('aws')
         settings = conf.path('aws_target')

@@ -4723,6 +4723,28 @@ sys.exit(7)
         assert service.call_args is not None
         self.assertEqual(service.call_args.args[0], folder)
 
+    def test_gpu_trial_service_supplies_the_user_runtime_directory(self) -> None:
+        folder = self.root / 'trial'
+        folder.mkdir()
+        manifest = gpu_size_trial.ValidatedTrialManifest(
+            {'trial': folder.name},
+            gpu_size_trial.ValidatedManifestIdentity(folder.name, '', (0, 0, 0, 0, 0)))
+        execute = mock.Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
+        subject = deploy.Deployment(self.settings, self.state, self.bundle, execute=execute)
+        with (mock.patch.dict(os.environ),
+              mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.root),
+              mock.patch.object(gpu_size_trial, 'validate_prepared', return_value=manifest)):
+            _ = os.environ.pop('XDG_RUNTIME_DIR', None)
+            self.assertTrue(subject.gpu_size_trial(folder, approve_resources=True))
+        assert execute.call_args is not None
+        environment = cast(dict[str, str], execute.call_args.kwargs.get('env', {}))
+        self.assertEqual(environment.get('XDG_RUNTIME_DIR'), f'/run/user/{os.getuid()}')
+        command = cast(list[str], execute.call_args.args[0])
+        self.assertEqual(command[:2], ['systemd-run', '--user'])
+        self.assertIn('--unit=' + gpu_size_trial.gpu_service_name(folder.name), command)
+        execute.assert_called_once_with(command, capture_output=False, text=True, timeout=mock.ANY,
+                                        check=False, env=mock.ANY)
+
     def test_gpu_trial_cli_routes_the_approved_run(self) -> None:
         folder = self.root / 'trial'
         argv = ['deploy.py', 'gpu-size-trial', 'run', '--trial-folder', str(folder),

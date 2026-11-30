@@ -542,7 +542,8 @@ def paired_worker_main(argv: Sequence[str], settings_path: Path, directory: Path
 def paired_service(command: Sequence[str], folder: Path, stop_timeout: float) -> int:
     """Run the paired controller and stop it after an interrupt."""
     try:
-        return cloud_gate.run_gate_controller(command, paired_unit(folder), folder, stop_timeout, subprocess.call)
+        return cloud_gate.run_gate_controller(command, paired_unit(folder), folder, stop_timeout,
+                                              cloud_gate.run_user_service)
     except KeyboardInterrupt as interrupted:
         if isinstance(interrupted.__cause__, process_stop.GateControllerStopFailed):
             raise interrupted.__cause__ from None

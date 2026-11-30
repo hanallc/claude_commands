@@ -714,7 +714,7 @@ def release_slice(run_slice: RunSliceIdentity) -> None:
             records.rmdir()
     try:
         stopped = subprocess.run(["systemctl", "--user", "--no-block", "stop", "--", run_slice["unit"]],
-                                 capture_output=True, text=True, check=False)
+                                 capture_output=True, text=True, check=False, env=user_systemd_environment())
     except OSError as error:
         raise SliceStopFailed(f"cannot stop the slice unit: {error}") from error
     if stopped.returncode != 0:
