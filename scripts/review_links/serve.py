@@ -1472,14 +1472,17 @@ def sweep_snapshots(root: Path, now: float) -> int:
 
 
 def sweep_change_images(root: Path, now: float) -> int:
-    """Remove old change images that no To review row names."""
+    """Remove old images with no pending row or List-linked reviewed row."""
     folder = root / image_store.CHANGE_FOLDER
     if folder.is_symlink() or not folder.is_dir():
         return 0
     retention = conf.read("review_links").number("change_image_unclaimed_days") * 86400
     try:
-        claimed = {row.get(change_review.IMAGE, "") for path in change_review.lists_directory().glob(change_review.PREFIX + "*.md")
-                   for row in change_review.pending(path)}
+        claimed: set[str] = set()
+        for path in change_review.lists_directory().glob(change_review.PREFIX + "*.md"):
+            snapshot = change_review.review_snapshot(path)
+            claimed.update(row.get(change_review.IMAGE, "") for row in snapshot.pending)
+            claimed.update(row.get(change_review.IMAGE, "") for row in snapshot.reviewed if row.get(change_review.ITEM))
         entries = list(folder.iterdir())
     except (OSError, change_review.ChangeReviewError) as error:
         print(f"review-links sweep: {error}", file=sys.stderr)
@@ -2974,6 +2977,19 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.list_counts(include_linked_reviews=query == list_page.COUNTS_AND_LINKS_QUERY)
             return
         fields = parse_qs(query)
+        if "change-card" in fields:
+            try:
+                (key,) = fields["change-card"]
+                (item,) = fields.get("item", [])
+                with server.list_store_access(), server.staff_read_scope():
+                    body = list_page.linked_change_card(server.root, item, key)
+            except (review_items.ReviewRecordChanged, ValueError):
+                self.html_response(404, b"The change is unavailable.")
+            except OSError as error:
+                self.browser_failure(503, "The change cannot be read. Try again.", error)
+            else:
+                self.html_response(200, body.encode())
+            return
         if "item-state" in fields:
             self.list_action_state(fields)
             return
@@ -3344,11 +3360,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             server.review_attempts.reserve_response(attempt, ReservedResponseSave(hold_id, delivery_id, target, attempt))
 
         try:
-            if attempt and fields['outcome'][0] == 'read' and words.strip():
-                saved = server.review_cache.save(body, server.delivery_status,
-                                                reserve_response_delivery=reserve_response_delivery)
-            else:
-                saved = server.review_cache.save(body, server.delivery_status)
+            with server.list_store_access() if 'studio_item' in fields else nullcontext():
+                if attempt and fields['outcome'][0] == 'read' and words.strip():
+                    saved = server.review_cache.save(body, server.delivery_status,
+                                                    reserve_response_delivery=reserve_response_delivery)
+                else:
+                    saved = server.review_cache.save(body, server.delivery_status)
         except review_items.ReviewRecordChanged as error:
             self.review_refusal(409, str(error), error, fields, attempt, hold_id)
             return
@@ -3913,9 +3930,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if action in ("top", "clear-top", "remove"):
                 server.clear_staff_snapshot()
             server.review_attempts.finish(attempt, RefusedReviewSave(400, str(error), attempt))
-            self.browser_failure(400, str(error), error)
+            if isinstance(error, list_page.LinkedAnswerChanged):
+                self.json_response(400, {"reason": str(error), "linked_answer_changed": True})
+            else:
+                self.browser_failure(400, str(error), error)
             return
-        except OSError as error:
+        except (OSError, change_review.ChangeReviewError) as error:
             if action in ("top", "clear-top", "remove"):
                 server.clear_staff_snapshot()
             if fields.get("action") == ["top"] and any(words.strip() for words in fields.get("words", ())):
