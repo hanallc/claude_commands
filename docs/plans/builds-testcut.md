@@ -330,3 +330,29 @@ The private admission loop in the test fixture sleeps up to 1.0 s on an idle tur
 **Gotchas:**
 - A thread that takes `loop_lock` without a wake waits up to one idle turn: `mac_test/test_offload.py` went from 47.7 s to 82.3 s wall. Every entry goes through `loop_turn`.
 - A pair over a large user sum needs controls that scale with it. With 52.5 CPU s of controls against 3050 CPU s of users, a 0.8% control ratio swing moved the normalized gain by about 25 s.
+
+### Phase 10 — Round 9: the Codex hook stub and the interrupted installer start with less work  · status: todo
+
+#### Work Order
+
+**Goal:** the 5 hooks modules that use the stub `codex app-server` use less AWS CPU, with each test and each assertion kept (builds, 07:53 EST: "Go to round 9"). `hooks/test_codex_hooks.py` (97 AWS s) starts about 1,700 stub processes and about 120 interrupted installer children. On natedev, child processes use 13.40 of 16.65 CPU s in `test_remove_showrunner_guard_retains_other_hooks_and_their_trust` and 24.45 of 28.50 CPU s in `test_cleanup_preserves_trusted_custom_handlers_at_new_keys`.
+
+**Spec:**
+1. In `scripts/hooks/test_showrunner_guard.py`, the stub source `STUB` starts with `#!__PYTHON__ -IS` and uses `os.path` in place of `pathlib`. Each stub reply, state file write and error stays the same. Remove `pathlib` from the stub imports.
+2. In `scripts/hooks/test_codex_hooks.py`, remove the `-IS` replace from `STUB` (the base has it now). Each other replace anchor still matches the base source once; update an anchor that names a changed line.
+3. `INTERRUPTED_REMOVAL` runs the installer with `runpy.run_module("scripts.hooks.codex_hooks", run_name="__main__", alter_sys=True)`, not `runpy.run_path`. The child then reads the installer bytecode that the gate compiles once, and does not compile the 1,438-line source again. `sys.argv` stays the installer arguments. Each stop point, kill and assertion stays.
+4. Run the two named tests above, `ShowrunnerGuardTests.test_record_ready_replaces_the_proof_only_with_all_registrations`, `test_record_ready_discovers_installed_client_registrations`, and one `test_showrunner_guard_proof` test. Compare the children CPU of the two named codex tests with cProfile.
+
+**Files:**
+- `scripts/hooks/test_showrunner_guard.py` — the stub source. Users: `hooks/test_codex_hooks.py`, `test_showrunner_guard_proof.py`, `test_showrunner_guard_writes.py`, `test_hook_dispatch.py`.
+- `scripts/hooks/test_codex_hooks.py` — the stub replaces and the interrupted driver.
+
+**Workers:** none. The Codex workers have no capacity, so the director does the work as director activities.
+
+**State:** none.
+
+**Constraints from prior phases:**
+- Round 4 gave the Codex stub `-IS` and a shared bytecode folder for one test (Phase 4). Round 6 ruled out `-IS` alone for a small stub user (+0.62, Phase 7).
+- The pair runs the 5 users and the 28 controls of Phase 9 (about 387 CPU s). No control imports a hooks test file.
+
+**Acceptance gate:** the named single tests pass, and `basedpyright` on the changed files prints `0 errors, 0 warnings, 0 notes`. An AWS pair with a control ratio near 1.0 shows a gain of 3 CPU s or more. The Round flow `--affected` run on the tip is green.
