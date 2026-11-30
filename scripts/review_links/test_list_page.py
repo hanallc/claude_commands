@@ -1490,6 +1490,41 @@ if(example.filterOn){
 </script>'''
         self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required to check the wide Studio layout.")
+    def test_browser_wide_studio_keeps_the_filter_beside_the_frozen_tabs(self) -> None:
+        for number in range(1, 13):
+            _ = self.add(f"Check Studio item {number}")
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False)
+        page = page_frame.with_owner(markup, "studio", MORTY, staff.snapshot(), new_item_dialog.render)
+        probe = b'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const box=element=>element.getBoundingClientRect();
+ try{
+  frameElement.style.width='1440px';frameElement.style.height='900px';
+  await paint();
+  const list=document.querySelector('[data-list]'),top=document.querySelector('.page-top');
+  const search=document.querySelector('#list-search'),tab=top.querySelector('.studio-tabs button');
+  check(list.hasAttribute('data-studio-inline-search'),'The wide Studio puts the filter beside the tabs.');
+  const middle=element=>box(element).top+box(element).height/2;
+  const start=middle(search)-middle(tab);
+  document.querySelector('[data-number="12"] .list-row').scrollIntoView({block:'start',behavior:'instant'});
+  await paint();
+  check(scrollY>300,'The page scrolls down.');
+  const {left,top:searchTop,width,height}=box(search);
+  check(searchTop>=box(top).top && searchTop+height<=box(top).bottom,'The filter stays in the frozen top.');
+  check(Math.abs(middle(search)-middle(tab)-start)<=1,'The filter stays level with the producer tabs.');
+  check(left>=box(tab).right && document.elementFromPoint(left+width/2,searchTop+height/2)===search,
+   'The filter shows at the right of the tabs and takes a click.');
+  const band=document.elementFromPoint(left+width/2,box(top).bottom-4);
+  check(band===top || top.contains(band),'The frozen top hides the rows below the filter.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''
+        self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check refresh position.")
     def test_browser_studio_refresh_keeps_open_row_below_the_grown_header(self) -> None:
         root = self.root / "reviews"
