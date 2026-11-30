@@ -3279,13 +3279,44 @@ def clear_change_later(path: Path, row: str) -> Generator[None, None, None]:
         yield
 
 
-def _cleared_validation(delivery: Path, slots: delivery_state.DeliverySlots, *, linked: bool) -> str:
-    fields = cast(dict[str, object], json.loads(delivery.read_text()))
+COMPLETED_VALIDATION = 'completed_validation'
+
+
+def _cleared_validation(delivery: Path, slots: delivery_state.DeliverySlots, *, linked: bool,
+                        completed_attempt: str = '') -> str:
+    fields = delivery_state.read_fields(delivery)
     # A null slot prevents older fields from restoring the completed validation.
     fields["validation"] = None
+    if completed_attempt:
+        fields[COMPLETED_VALIDATION] = completed_attempt
+    else:
+        _ = fields.pop(COMPLETED_VALIDATION, None)
     if not linked and isinstance(slots.question, delivery_state.OpenQuestion):
         fields["question"] = None
     return json.dumps(fields)+"\n"
+
+
+def _saved_validation_retry(delivery: Path, slots: delivery_state.DeliverySlots, validation_id: str,
+                            path: Path, row: str, verdict: str, *, lines: list[str] | None = None
+                            ) -> VerdictAlreadyRecorded | VerdictConflict | None:
+    """Confirm a retry of a saved Works check with the same validation ID."""
+    if not validation_id or slots.validation_requested:
+        return None
+    try:
+        fields = delivery_state.read_fields(delivery)
+    except (OSError, ValueError):
+        return None
+    if fields.get(COMPLETED_VALIDATION) != validation_id:
+        return None
+    if lines is None:
+        lines = read(path).splitlines(keepends=True)
+    for _, _, cells in _row_locations(path, lines, row, (REVIEWED,)):
+        saved, day = _plain(cells.get('Verdict', '')), _plain(cells.get('Date', ''))
+        if cells.get(ITEM) and lands(saved):
+            if saved == verdict:
+                return VerdictAlreadyRecorded(saved, day, row_merge(cells))
+            return VerdictConflict(saved, day)
+    return None
 
 
 def _validation_fault_output(shown: str) -> list[str]:
@@ -3305,6 +3336,9 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
     delivery = change_routing.delivery_path(root, path, local_row)
     with review_delivery_lock(root):
         slots = change_routing.delivery_slots(delivery)
+        retry = _saved_validation_retry(delivery, slots, validation_id, path, local_row, verdict)
+        if retry is not None:
+            return _verdict_output(path, local_row, shown, verdict, retry, warnings, cleanup=cleanup)
         if isinstance(cleanup, PendingVerdictCleanup) and (superseded or cleanup.list_target is not None):
             slots = replace(slots, validation=delivery_state.NoDelivery(), question=delivery_state.NoQuestion())
         try:
@@ -3348,7 +3382,8 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
                                     commit_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append)
         if linked and not isinstance(result, VerdictConflict):
             with clear_change_later(path, local_row):
-                write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=True))
+                write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=True,
+                                                               completed_attempt=validation_id if lands(verdict) else ''))
     return _verdict_output(path, local_row, shown, verdict, result, warnings, cleanup=cleanup)
 
 
@@ -3953,6 +3988,11 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
         def record(lines: list[str]) -> Callable[[], list[str]]:
             delivery = change_routing.delivery_path(review_root, path, target.row)
             slots = change_routing.delivery_slots(delivery)
+            retry = _saved_validation_retry(delivery, slots, validation_id, path, target.row, verdict, lines=lines)
+            if isinstance(retry, VerdictConflict):
+                raise ChangeReviewError(f'{target.row} has the verdict "{retry.recorded}" from {retry.day}')
+            if retry is not None:
+                return lambda: _verdict_output(path, target.row, shown, verdict, retry, []).lines
             _require_verdict_exchange(slots, verdict, validation_id)
             linked = False
             if slots.validation_requested:
@@ -3967,7 +4007,8 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
                 raise ChangeReviewError(f'{target.row} has the verdict "{result.recorded}" from {result.day}')
 
             if linked:
-                cleared_validations[target] = _cleared_validation(delivery, slots, linked=True)
+                cleared_validations[target] = _cleared_validation(delivery, slots, linked=True,
+                                                                  completed_attempt=validation_id)
 
             def after() -> list[str]:
                 change_verdict.after()

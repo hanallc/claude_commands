@@ -4712,9 +4712,11 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
  if(view.openItem!==item) return;
  const request=view.startItemRequest(item.dataset.key);
  if(snapshot){
-  const previous=recordDetails(item).querySelector('.list-changes');
-  const next=recordDetails(snapshot).querySelector('.list-changes');
-  if(previous?.dataset.changesRevision===next?.dataset.changesRevision) return;
+  const shown=recordDetails(item),incoming=recordDetails(snapshot);
+  const previous=shown.querySelector('.list-changes'),next=incoming.querySelector('.list-changes');
+  const form=shown.querySelector('[data-feedback-form]'),nextForm=incoming.querySelector('[data-feedback-form]');
+  const answersChanged=form?.elements.change_read?.value!==nextForm?.elements.change_read?.value;
+  if(!answersChanged && previous?.dataset.changesRevision===next?.dataset.changesRevision) return;
   if(next){
    const opened=openLinkedChanges(previous);
    // Keep the current fields editable until the refreshed cards are ready.
@@ -4724,15 +4726,31 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     }));
   }
   if(!current() || !view.currentItemRequest(request)) return;
-  const restoreFocus=previous?.contains(document.activeElement) ? restoreFocusAfterRefresh() : null;
-  view.installOwnItemResult(request,item.dataset.detailRevision,(_row,detail)=>{
-   if(!next){previous.remove();return;}
+  const focused=document.activeElement;
+  const readFocused=answersChanged && focused===form?.querySelector('[value="read"]');
+  const restoreFocus=(answersChanged ? shown : previous)?.contains(focused) ? restoreFocusAfterRefresh() : null;
+  const revision=answersChanged ? snapshot.dataset.detailRevision : item.dataset.detailRevision;
+  view.installOwnItemResult(request,revision,(row,detail)=>{
    restoreLinkedChanges(next,openLinkedChanges(previous));
+   if(answersChanged){
+    form?.retainDraft?.();
+    detail.replaceChildren(...incoming.childNodes);
+    row.dataset.detailRevision=revision;
+    for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery']){
+     if(name in snapshot.dataset) row.dataset[name]=snapshot.dataset[name];
+     else delete row.dataset[name];
+    }
+    syncUnread(row,null,snapshot.dataset.unread==='true',JSON.parse(snapshot.dataset.sortValues)[7]);
+    installListDetail(row,view);
+    return;
+   }
+   if(!next){previous.remove();return;}
    if(previous) previous.replaceWith(next);
    else detail.querySelector('.list-item-fields')?.after(next);
    for(const card of next.querySelectorAll('[data-studio-change]')) bindLinkedChange(card,view);
   });
   restoreFocus?.();
+  if(readFocused) recordDetails(item).querySelector('[data-feedback-form] [value="read"]')?.focus({preventScroll:true});
   return;
  }
  const [keeper,id]=item.dataset.key.split('/');

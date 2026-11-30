@@ -136,6 +136,7 @@ class StoredDeliverySlots(TypedDict, total=False):
     handed_at: str
     answered_at: str
     answered_by: str
+    completed_validation: str
     waiting_why: str
     validation: StoredValidationIntent | StoredValidationRequested
     verdict: StoredDeliveryIntent
@@ -150,12 +151,12 @@ VALIDATION_QUESTION = "validation-question"
 
 
 def saved_delivery_metadata(path: Path) -> dict[str, str]:
-    """Read the saved handoff time, answer time and answerer."""
+    """Read the saved times, answerer and completed validation ID."""
     try:
         fields = delivery_state.read_fields(path)
     except (FileNotFoundError, ValueError):
         return {}
-    return {key: value for key in ("handed_at", "answered_at", "answered_by")
+    return {key: value for key in ("handed_at", "answered_at", "answered_by", change_review.COMPLETED_VALIDATION)
             if isinstance(value := fields.get(key), str)}
 
 
@@ -1784,6 +1785,8 @@ class DeliveryStatus:
                 fields["handed_at"] = datetime.fromtimestamp(time.time(), user_zone()).isoformat()
             elif (saved := saved_metadata.get("handed_at")) is not None:
                 fields["handed_at"] = saved
+            if saved_attempt := saved_metadata.get(change_review.COMPLETED_VALIDATION):
+                fields["completed_validation"] = saved_attempt
             if isinstance(question, AnsweredQuestion):
                 if isinstance(answered_at, datetime):
                     fields["answered_at"] = answered_at.isoformat()

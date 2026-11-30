@@ -4888,6 +4888,9 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.assertIsInstance(saved, change_review.VerdictSaved)
             self.assertFalse(status.slots(page, 'C1').validation_requested)
             self.answer_linked_change(page, status, 'C1', 'It works on phones.')
+            retry = change_review.save_verdict(page.review_list, 'C1', 'works', page.production, validation_id=attempt)
+            assert isinstance(retry, change_review.VerdictSaved)
+            self.assertIn('already has this verdict', retry.lines[0])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_answered_question_marks_its_linked_change_answer_read(self) -> None:
@@ -5232,6 +5235,52 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
              'the verdict and count in the dialog');
  check(dialog.open && overlay().dataset.number==='1','The linked item dialog remains open.');
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_item_dialog_refreshes_the_unread_mark_and_read_request(self) -> None:
+        target = self.add("Check the change answers")
+        source = self.add("Check the linked item")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
+        with self.studio_linked_changes_fixture(target) as (_, page, status, _deliveries):
+            self.ask_first_linked_change_question()
+            self.check_studio_linked_changes(r"""
+ itemRead().click();
+ await ready(()=>!itemRead(),'the item read before any change reply');
+ row(2).querySelector('.list-toggle').click();
+ recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ const overlay=dialog.querySelector('[data-list-item]');
+ const card=overlay.querySelector('[data-studio-change="sdlc/C1"]');
+ if(!card.querySelector('details').open) card.querySelector('summary').click();
+ await ready(()=>card.querySelector('[data-change-exchange]'),'the question in the dialog');
+ check(!overlay.querySelector('[data-feedback-form] [value="read"]'),'Mark read starts absent.');
+""")
+            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.check_studio_linked_changes(r"""
+ const overlay=dialog.querySelector('[data-list-item]');
+ turn();
+ await ready(()=>overlay.querySelector('[data-change-exchange]')?.textContent.includes('The window stays open.'),
+             'the first change answer');
+ check(overlay.querySelector('[data-label="Update"] [data-new-answer]'),'The item row shows New answer.');
+ check(overlay.querySelector('[data-feedback-form] [value="read"]'),'The dialog shows Mark read.');
+""")
+            change_review.record_review_log(page.review_list, 'C2', 'Answer: The labels fit.',
+                                            page.production, OWNER.id, event_time=NOW)
+            self.check_studio_linked_changes(r"""
+ const overlay=dialog.querySelector('[data-list-item]');
+ const read=()=>overlay.querySelector('[data-feedback-form] [value="read"]');
+ read().focus();
+ turn();
+ await ready(()=>overlay.querySelector('[data-studio-change="sdlc/C2"] [data-new-answer]'),'the second change answer');
+ check(document.activeElement===read(),'The refresh keeps focus on Mark read.');
+ read().click();
+ await ready(()=>!overlay.querySelector('[data-label="Update"] [data-new-answer]'),'both answers marked read');
+ check(dialog.open && overlay.dataset.state==='Working','Mark read keeps the item open in its original state.');
+ check(!read(),'Mark read disappears after both answers are read.');
+""")
+            keys = {'sdlc/C1', 'sdlc/C2'}
+            changes = review_page.read_linked_changes(status.root, keys, staff.snapshot(), zone=user_zone())
+            self.assertEqual(set(changes), keys)
+            self.assertTrue(all(review_page.linked_change_answer(change) is None for change in changes.values()))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_item_dialog_refreshes_a_showrunner_verdict_and_keeps_the_draft(self) -> None:

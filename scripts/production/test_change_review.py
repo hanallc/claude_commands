@@ -507,6 +507,39 @@ class NativeVerdictTests(unittest.TestCase):
                     finally:
                         case.doCleanups()
 
+    def test_linked_validation_works_retry_confirms_the_saved_verdict(self) -> None:
+        from scripts.review_links import change_page, test_review_page
+
+        case = test_review_page.ReviewPageTests('runTest')
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        page = case.fixture.page
+        listing = page.review_list
+        written, = change_review.append_rows(
+            listing, pictured_changes([Visible('Fix spacing', 'Open the menu', 'Check the spacing')]),
+            date(2026, 11, 1), '', page.production, producers=[case.fixture.unit.id], record=staff.snapshot(),
+            bind_items=True)
+        row = change_review.row_id(written)
+        attempt = case.status.begin(page, row, 'validation', 'Check the spacing.')
+        case.status.record(change_page.MessageDelivery(page, row, (), '', attempt))
+        verdict = 'works: The spacing is correct.'
+        args = ('verdict', '--production', 'page-owner', '--list', str(listing), '--row', row, '--verdict', verdict)
+        self.assertEqual(run(*args, '--validation', attempt)[0], 0)
+        self.assertFalse(case.status.slots(page, row).validation_requested)
+        record = case.status.path(page, row)
+        before = listing.read_bytes(), record.read_bytes()
+        code, output, errors = run(*args, '--validation', attempt)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertIn('already has this verdict', output)
+        self.assertEqual(run(*args, '--validation', 'another-check')[0], 1)
+        batch = case.fixture.temporary / 'batch.json'
+        _ = batch.write_text(json.dumps([{'op': 'verdict', 'production': 'page-owner', 'list': str(listing),
+                                          'row': row, 'verdict': verdict, 'validation': attempt}]))
+        code, output, errors = run('batch', '--file', str(batch))
+        self.assertEqual((code, errors), (0, ''))
+        self.assertIn('already has this verdict', output)
+        self.assertEqual((listing.read_bytes(), record.read_bytes()), before)
+
     def test_native_verdict_keeps_validation_when_a_second_question_is_refused(self) -> None:
         from scripts.review_links import change_page, question_record, review_page, test_review_page
 
