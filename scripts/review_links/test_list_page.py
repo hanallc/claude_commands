@@ -4184,7 +4184,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  const ask=form.querySelector('[value="question"]');
  check(submit.getAttribute('aria-description')==='Mark read closes this question.','Mark read explains when it closes a question.');
  check(ask.disabled && !submit.disabled,'Only Ask a follow-up needs words.');
- check(ask.textContent==='Ask a follow-up' && sendReceiver(ask)==='sdlc','Ask a follow-up shows the assignee.');
+ check(ask.textContent==='Ask a follow-up' && sendReceiver(ask)==='morty','Ask a follow-up names the keeper.');
  document.querySelector('[data-list]').dataset.undoSeconds='0';
  const originalFetch=window.fetch.bind(window);
  let posts=0;
@@ -4578,6 +4578,56 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
                                         owner=OWNER.id, members=members)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_ask_followup_names_the_producer(self) -> None:
+        self.file_answered_studio_question()
+        _ = the_list.update(MORTY.id, "L1", {"producer": DWIGHT.id}, source="fixture")
+        with (patch.object(the_list.ListQuestionRouting, "_available", return_value=True),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const item=row(1);
+ item.querySelector('.list-toggle').click();
+ await paint();
+ const ask=recordDetails(item).querySelector('[data-question-read] [value="question"]');
+ check(sendReceiver(ask)==='dwight','Ask a follow-up names the item producer.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_saved_followup_updates_producer_answering(self) -> None:
+        self.file_answered_studio_question()
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
+ const count=value=>show(value).dataset.filterCount;
+ const item=row(1);
+ check(count('answers')==='1' && count('producer-answering')==='0','Start with one answer.');
+ item.querySelector('.list-toggle').click();
+ const form=recordDetails(item).querySelector('[data-question-read]');
+ const fetchPage=window.fetch.bind(window);
+ window.fetch=(url,options)=>{
+  if((options?.method ?? 'GET')==='GET' && String(url).split('?')[0]===location.pathname)
+   return Promise.reject(new Error('Use the action response for this test.'));
+  return fetchPage(url,options);
+ };
+ const words=form.elements.words;
+ words.value='What fits on a phone?';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="question"]').click();
+ await until(()=>item.dataset.openFollowup==='true');
+ await paint();
+ check(count('answers')==='0','Remove the row from the Answers count.');
+ check(count('questions')==='0','Keep the Questions count at zero.');
+ check(count('producer-answering')==='1','Count the row under Producer answering.');
+ check(item.querySelector('[data-open-question-note]')?.textContent==='Producer answering',
+  'Show the Producer answering note after the save.');
+ show('producer-answering').click();
+ await paint();
+ check(!item.hidden,'Show the row under Producer answering.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_only_answered_questions_show_ask_a_follow_up(self) -> None:
         _ = self.studio_team_question()
         self.file_answered_studio_question()
@@ -4588,7 +4638,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  answer.querySelector('.list-toggle').click();
  await paint();
  const followUp=recordDetails(answer).querySelector('[data-question-read] [value="question"]');
- check(followUp.textContent==='Ask a follow-up' && followUp.getAttribute('aria-label')==='Ask a follow-up, sdlc',
+ check(followUp.textContent==='Ask a follow-up' && followUp.getAttribute('aria-label')==='Ask a follow-up, morty',
   'The answered row names the follow-up button.');
  document.querySelector('[data-filter-row="show"] [data-filter-value="questions"]').click();
  await paint();
