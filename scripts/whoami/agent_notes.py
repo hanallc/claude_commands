@@ -56,7 +56,7 @@ from scripts.whoami.agent_accounts import (ClaudeAccountsInUse, ClaudeCreditUsag
                             claude_on_disk, codex_email_on_disk, codex_home_display, codex_homes,
                             codex_report_in_use, live_reports, observe_workers_home as resolve_workers_home, NoWorkersHome)
 from scripts.whoami.quota_alert import (AgentNote, alert, blocked, current_session, refresh, CodexAlertPassReadings,
-                         codex_alert_pass, enforce_claude_credit_use, RefusedAt, RefusalTimeUnknown,
+                         codex_alert_pass, RefusedAt, RefusalTimeUnknown,
                          StoppedWorker, StoppedWorkerUnknown)
 from scripts.whoami.run_out import (READINGS_LOG, ClaudeCreditSpend, NoClaudeCreditSpend,
                                     claude_credit_spend, decode_claude_spend)
@@ -598,7 +598,7 @@ def positive_poll_seconds(value: str) -> float:
 
 
 def usage_only(*, poll_seconds: float = 0) -> None:
-    """Read due accounts, start renewal, and enforce credit policy on the Mac."""
+    """Read due accounts, start renewal, and complete local group moves."""
     from scripts.accounts import accounts, refusal_watch
 
     for line in _publish_mac_token():
@@ -629,12 +629,6 @@ def usage_only(*, poll_seconds: float = 0) -> None:
         reason = str(error).splitlines()[0] if str(error) else type(error).__name__
         print(f"login renewal: {reason}", file=sys.stderr)
     if not role_map.is_role_map_host():
-        if sys.platform == "darwin":
-            try:
-                for line in enforce_claude_credit_use(notes, selection):
-                    print(line)
-            except (OSError, ValueError) as error:
-                print(f"quota-alert: Claude credit check failed: {error}", file=sys.stderr)
         complete_local_groups(poll_seconds=poll_seconds, report_seconds=intervals.claude_seconds)
 
 

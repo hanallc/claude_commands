@@ -156,7 +156,7 @@ class AgentNotesTests(unittest.TestCase):
         self.assertFalse((self.root / "readings.jsonl").exists())
         self.rows.assert_not_called()
 
-    def test_mac_usage_only_enforces_claude_credit_use_after_the_save(self) -> None:
+    def test_mac_usage_only_saves_the_reading_and_completes_groups(self) -> None:
         note = self.note("claude2.md", "desktop@example.invalid")
         before = note.path.read_bytes()
         owner = agent_accounts.NumberedAccount(note.label, self.root / ".claude2", "desktop@example.invalid")
@@ -164,13 +164,11 @@ class AgentNotesTests(unittest.TestCase):
         report = Report("Claude", email=owner.login, source=ClaudeDirectorySource(owner.home),
             quotas=[Quota("Weekly", 100, self.future)], usage_read_outcome=agent_accounts.UsageReadOutcome.OK)
 
-        def enforce(notes: list[Note], observed: agent_accounts.ClaudeAccountsInUse) -> list[str]:
-            self.assertEqual([item.label for item in notes], [note.label])
-            self.assertIs(observed, selection)
+        def complete_usage(*, poll_seconds: float, report_seconds: float) -> None:
+            del poll_seconds, report_seconds
             weekly = usage_store.load()[owner.login].get("weekly")
             assert weekly is not None
             self.assertEqual(weekly["left"], 0)
-            return []
 
         with (patch.object(agent_notes, "sys", SimpleNamespace(platform="darwin")),
               patch.object(role_map, "is_role_map_host", return_value=False),
@@ -179,10 +177,10 @@ class AgentNotesTests(unittest.TestCase):
               patch.object(agent_notes, "resolve_workers_home", return_value=agent_accounts.NoWorkersHome("fixture")),
               patch.object(agent_notes, "live_reports", return_value=[report]),
               patch.object(refusal_watch, "renew_expired_logins", return_value=[]),
-              patch.object(agent_notes, "enforce_claude_credit_use", side_effect=enforce) as check,
-              patch.object(agent_notes, "complete_local_groups") as complete):
+              patch.object(quota_alert, "enforce_claude_credit_use") as check,
+              patch.object(agent_notes, "complete_local_groups", side_effect=complete_usage) as complete):
             agent_notes.usage_only()
-        check.assert_called_once()
+        check.assert_not_called()
         complete.assert_called_once()
         self.assertEqual(note.path.read_bytes(), before)
 

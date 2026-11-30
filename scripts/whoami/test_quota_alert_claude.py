@@ -6,12 +6,13 @@ import json
 import os
 import select
 import signal
+import time
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from types import SimpleNamespace
 from typing import cast
 from unittest import mock
@@ -155,54 +156,97 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         self.assertEqual(stopped, [51])
         self.assertEqual(self.broadcasts.stops, [])
 
-    def test_mac_weekly_zero_protects_members_waiting_for_their_group_move(self) -> None:
-        _ = write_config_fixture(conf.path("accounts"), "claude_credit_accounts=none\n")
-        owner = agent_accounts.NumberedAccount("claude3", self.root / ".claude3", "empty@example.invalid")
-        owner.home.mkdir()
-        note = self.note("claude3.md", "active", "0", login=owner.login)
-        usage_store.save([Report("Claude", email=owner.login, quotas=[
-            Quota("Weekly", 100, self.now + timedelta(days=2))])], self.now)
-        selection = ClaudeAccountsInUse(owner, True, (), frozenset({owner.login}))
+    def test_natedev_protects_mac_members_only_after_the_prepared_selection(self) -> None:
+        from scripts.accounts import refusal_watch
+
+        note, owner, _local_selection = self.claude_zero_fixture("none")
+        selection = ClaudeAccountsInUse(agent_accounts.UnreadableIdentity(self.root / ".claude", "fixture"),
+                                        False, (), frozenset())
+        _ = write_config_fixture(conf.path("accounts"), "role_map_timeout_seconds=13\n")
+        target = "claude2"
+        create_claude_account(target, "target@example.invalid")
         unit = staff.StaffRow(staff.StaffId("unit-row"), "unit", "unit", staff.STAFF_ROOT,
                               current_session=staff.StaffId("unit-session"))
-        sessions = {2001: unit.current_session, 2002: "standalone"}
-        queued = next_moves.ClaudeGroupMove("fixture", "units", 0, next_moves.FixedHold(0), "claude2", self.now)
+        queued = next_moves.ClaudeGroupMove("fixture", "units", 0, next_moves.FixedHold(0), target, self.now)
+        next_moves.write_next_moves((queued,))
 
-        moved = role_map.StoredGroupSelection(label=queued.to, move_id="fixture", cause="auto", window="weekly",
-                                             source_account=owner.label)
-        for case, picked, entries, expected in (
-            ("queued", owner.label, (queued,), [2002]),
-            ("selected", moved, (), [2002]),
-            ("unrelated selection", queued.to, (), [2001, 2002]),
-            ("without move", owner.label, (), [2001, 2002]),
-        ):
-            considered: list[int] = []
-            selected = role_map.RoleMap(role_map.StoredGroupSelections(units=picked), "")
+        for prepared in (False, True):
+            _ = accounts.set_group_account("units", owner.label, why="fixture", now=self.now)
+            requests: list[codex_hard_stop.MacClaudeStopRequest] = []
 
-            def stop(home: Path, *, agent: str, before_signal: object,
-                     move_guard: Callable[[codex_hard_stop.AccountProcess], bool]) -> codex_hard_stop.HardStopReport:
-                self.assertEqual(home, owner.home)
-                self.assertEqual(agent, "claude")
-                self.assertTrue(callable(before_signal))
-                for pid in sessions:
-                    process = codex_hard_stop.AccountProcess(ProcessLifetime(pid, "fixture"), "/opt/claude", ("claude",))
-                    if not move_guard(process):
-                        considered.append(pid)
-                return codex_hard_stop.HardStopReport((), ())
+            def decide(_now: datetime, *, moved_groups: frozenset[role_map.ClaudeGroup]) -> list[str]:
+                self.assertNotIn("units", moved_groups)
+                if prepared:
+                    _ = accounts.set_group_account("units", target, why="fixture", now=self.now,
+                                                   origin=accounts.AutoOrigin())
+                return []
 
-            with (self.subTest(case=case),
-                  mock.patch.object(quota_alert, "sys", SimpleNamespace(platform="darwin")),
-                  mock.patch.object(role_map, "is_role_map_host", return_value=False),
-                  mock.patch.object(role_map, "ssh_role_map", side_effect=[
-                      next_moves.encode_next_moves(entries), role_map.encode_role_map(selected)]) as peer,
-                  mock.patch.object(accounts, "account_identity", return_value=owner),
-                  mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((unit,))),
-                  mock.patch.object(staff, "runtime_id", side_effect=sessions.__getitem__),
-                  mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop) as hard_stop):
+            def mac(arguments: tuple[str, ...], *, machine: str) -> str:
+                self.assertEqual(machine, "mac")
+                action, payload = arguments
+                self.assertEqual(action, "claude-stop-local")
+                requests.append(codex_hard_stop.MacClaudeStopRequest.decode(payload))
+                return '{"killed":[],"failures":[],"awaiting_exit":[],"unverified":[]}'
+
+            with (self.subTest(prepared=prepared),
+                  mock.patch.object(accounts, "is_mac_claude_stop_authority", return_value=True),
+                  mock.patch.object(refusal_watch, "run_auto_moves", side_effect=decide) as move,
+                  mock.patch.object(role_map, "ssh_role_map", side_effect=mac),
+                  mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((unit,))),
+                  mock.patch.object(codex_hard_stop, "stop_live") as local_stop):
                 self.assertEqual(quota_alert.enforce_claude_credit_use([note], selection, clock=lambda: self.now), [])
-                hard_stop.assert_called_once()
-                self.assertEqual(peer.call_args_list, [mock.call(("next-read",)), mock.call(("role-map-read",))])
-                self.assertEqual(considered, expected)
+            move.assert_called_once()
+            local_stop.assert_not_called()
+            self.assertEqual([request.home_name for request in requests], [".claude3", ".claude"])
+            expected: frozenset[str] = frozenset((unit.id, unit.current_session)) if prepared else frozenset()
+            self.assertEqual([request.protection.sessions for request in requests], [expected, expected])
+            self.assertEqual([request.login for request in requests], [owner.login, owner.login])
+
+    def test_mac_stop_holds_selection_claims_and_retries_after_no_reply(self) -> None:
+        note, owner, selection = self.claude_zero_fixture("none")
+        _ = write_config_fixture(conf.path("accounts"), "role_map_timeout_seconds=13\n")
+        requests: list[str] = []
+        local_stop = mock.Mock(return_value=codex_hard_stop.HardStopReport((), ()))
+
+        def assert_claims() -> None:
+            for group in accounts.CLAUDE_GROUPS:
+                with self.assertRaises(accounts.GroupMoveBusy), accounts.claim_group_selection(group):
+                    self.fail("The selection claim was released before the Mac stop.")
+
+        def hold_claims(seconds: float) -> None:
+            self.assertGreater(seconds, 0)
+            assert_claims()
+
+        def mac(arguments: tuple[str, ...], *, machine: str) -> str:
+            self.assertEqual(machine, "mac")
+            request = codex_hard_stop.MacClaudeStopRequest.decode(arguments[1])
+            requests.append(request.home_name)
+            self.assertEqual(local_stop.call_count, 1 if len(requests) == 1 else 2)
+            self.assertEqual(local_stop.call_args.args, (owner.home,))
+            assert_claims()
+            if len(requests) == 1:
+                raise OSError("fixture peer unavailable")
+            return '{"killed":[],"failures":[],"awaiting_exit":[],"unverified":[]}'
+
+        with (mock.patch.object(accounts, "is_mac_claude_stop_authority", return_value=True),
+              mock.patch.object(role_map, "ssh_role_map", side_effect=mac),
+              mock.patch.object(codex_hard_stop, "stop_live", local_stop),
+              mock.patch.object(time, "sleep", side_effect=hold_claims) as hold):
+            self.assertEqual(quota_alert.enforce_claude_credit_use([note], selection, clock=lambda: self.now),
+                             ["quota-alert: claude3: Mac stop not confirmed for .claude3; retry next pass."])
+            self.assertEqual(quota_alert.enforce_claude_credit_use([note], selection, clock=lambda: self.now), [])
+        self.assertEqual(requests, [".claude3", ".claude3", ".claude"])
+        hold.assert_called_once()
+
+    def test_mac_has_no_local_claude_credit_decision_pass(self) -> None:
+        note, _owner, selection = self.claude_zero_fixture("none")
+        with (mock.patch.object(quota_alert, "sys", SimpleNamespace(platform="darwin")),
+              mock.patch.object(role_map, "is_role_map_host", return_value=False),
+              mock.patch.object(role_map, "ssh_role_map") as transport,
+              mock.patch.object(codex_hard_stop, "stop_live") as local_stop):
+            self.assertEqual(quota_alert.enforce_claude_credit_use([note], selection, clock=lambda: self.now), [])
+        transport.assert_not_called()
+        local_stop.assert_not_called()
 
     def test_busy_claude_group_defers_only_its_members_before_claims_are_published(self) -> None:
         note, owner, selection = self.claude_zero_fixture("none")
