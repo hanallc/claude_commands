@@ -200,19 +200,9 @@ def report_worktree_result(result: worktrees.Ended | worktrees.Kept) -> None:
         checkpoint_gate.report("worktrees", "kept", f"{result.path}: {result.reason}".replace("\n", "; "))
 
 
-def review_pushed_worktrees(production: ProductionDocument) -> list[worktrees.PendingWorktreeEnd]:
-    pending: list[worktrees.PendingWorktreeEnd] = []
-    for result in worktrees.scan_landed(production.checkout, production.merge_branch):
-        if isinstance(result, worktrees.Kept):
-            report_worktree_result(result)
-        else:
-            pending.append(result)
-    return pending
-
-
-def end_pushed_worktrees(pending: list[worktrees.PendingWorktreeEnd]) -> None:
-    for record in pending:
-        report_worktree_result(worktrees.finish_absent_record(record))
+def report_pushed_worktrees(production: ProductionDocument, *, present: bool) -> None:
+    for result in worktrees.end_landed(production.checkout, production.merge_branch, present=present):
+        report_worktree_result(result)
 
 
 @contextmanager
@@ -1678,9 +1668,8 @@ def promote(request: MergeRequest | ChildHandoffRequest, tip: str, *, local_only
                            enrolled_main=paths.main if isinstance(paths, production_doc.EnrolledPaths) else None)
 
 
-def finish_promotion(request: MergeRequest | ChildHandoffRequest, result: CheckpointPublication,
-                     pending: list[worktrees.PendingWorktreeEnd]) -> None:
-    end_pushed_worktrees(pending)
+def finish_promotion(request: MergeRequest | ChildHandoffRequest, result: CheckpointPublication) -> None:
+    report_pushed_worktrees(request.production, present=False)
     finish_promotion_targets(request.promotion, source=request.production.checkout,
                              label=promotion_label(request), result=result)
 
@@ -2216,7 +2205,7 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                                 push_base = push_scope.before_batch_tip
                             with push_rollback(request.production, push_base, expected_tip=tested_tip):
                                 tip = publish_checkpoint(request, request.scratch, tested_tip)
-                        pending = review_pushed_worktrees(request.production)
+                        report_pushed_worktrees(request.production, present=True)
                         if request.bump:
                             paths = tuple(good(git(request.production.checkout, "diff", "--name-only",
                                                    before_merge_tip, tip), "test").splitlines())
@@ -2230,7 +2219,7 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                         deliver_gate_result(request, merge_head, tip)
                     into(request.production.checkout, request.production.merge_branch,
                          "the merge branch collects every unit's checkpoints", "the unit’s next checkpoint")
-            finish_promotion(request, published, pending)
+            finish_promotion(request, published)
         finally:
             if tip:
                 record_pushed_merges(request.production, merge_head, request.commit, tip, phase_id=request.phase,
@@ -2603,7 +2592,7 @@ def run_batch_attempt(requests: tuple[MergeRequest, ...], log: Path,
                     with push_rollback(shared.production, start_tip, expected_tip=tested_tip):
                         publication_started = True
                         tip = publish_checkpoint(shared, log.parent, tested_tip)
-                    pending = review_pushed_worktrees(shared.production)
+                    report_pushed_worktrees(shared.production, present=True)
                     batch_checkout.record.retire()
                     published = promote(shared, tip, local_only=True)
                     for item in items:
@@ -2612,7 +2601,7 @@ def run_batch_attempt(requests: tuple[MergeRequest, ...], log: Path,
                 if tip:
                     into(shared.production.checkout, shared.production.merge_branch,
                          "the merge branch collects every unit's checkpoints", "the unit’s next checkpoint")
-            finish_promotion(shared, published, pending)
+            finish_promotion(shared, published)
         finally:
             if tip:
                 for item in items:
@@ -3055,12 +3044,11 @@ def promote_handoff(request: ChildHandoffRequest, merge_head: str, tip: str) -> 
 
 
 def finish_handoff_promotion(request: ChildHandoffRequest, merge_head: str,
-                             result: CheckpointPublication | HandoffPromotionRecorded,
-                             pending: list[worktrees.PendingWorktreeEnd]) -> None:
+                             result: CheckpointPublication | HandoffPromotionRecorded) -> None:
     if isinstance(result, promotion.PublishedMain):
         done = production_checkpoint_step_record(request.production, merge_head, "handoff-promotion")
         before = handoff_promotion_receipt(done)
-        finish_promotion(request, result, pending)
+        finish_promotion(request, result)
         with prepared_replacement(done, result.sha + "\n", mode=0o600) as prepared:
             if handoff_promotion_receipt(done) != before:
                 raise checkpoint_gate.Stop("promote", "held", f"{done} changed during promotion",
@@ -3068,7 +3056,7 @@ def finish_handoff_promotion(request: ChildHandoffRequest, merge_head: str,
             _ = prepared.replace(done)
             sync_folder(done.parent)
     else:
-        end_pushed_worktrees(pending)
+        report_pushed_worktrees(request.production, present=False)
 
 
 def notify_published_style(production: ProductionDocument, merge_head: str, tip: str) -> None:
@@ -3124,9 +3112,9 @@ def run_handoff(request: ChildHandoffRequest) -> int:
                                       checkout_tip=checkout_tip) as tested_tip:
                     if tested_tip != tip:
                         tip = push_git(request.production, tested_tip)
-                    pending = review_pushed_worktrees(request.production)
+                    report_pushed_worktrees(request.production, present=True)
                     published = promote_handoff(request, delivery.merge_head, tip)
-                finish_handoff_promotion(request, delivery.merge_head, published, pending)
+                finish_handoff_promotion(request, delivery.merge_head, published)
         finally:
             record_handoff_publication(request, delivery.merge_head, tip)
         record_publication_changes(request.production, report_unchanged=False)
@@ -3175,9 +3163,9 @@ def run_handoff(request: ChildHandoffRequest) -> int:
                     tip = push_validate(request.production,
                                         f"ci({request.production.name}): format fixes after {request.child.name} style hand-off",
                                         False, request.scratch / f"merge_{checkpoint[:7]}_push.log", tested_tip=tested_tip)
-            pending = review_pushed_worktrees(request.production)
+            report_pushed_worktrees(request.production, present=True)
             published = promote_handoff(request, merge_head, tip)
-        finish_handoff_promotion(request, merge_head, published, pending)
+        finish_handoff_promotion(request, merge_head, published)
     except TestedTipMoved:
         pending_tests.touch()
         raise

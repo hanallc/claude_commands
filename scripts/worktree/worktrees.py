@@ -107,6 +107,14 @@ class PendingWorktreeEnd:
     record_path: Path
     revision: tuple[int, int, int]
 
+    def record_change(self) -> str:
+        try:
+            if worktree_record_revision(self.record_path) != self.revision:
+                return "the worktree record changed during cleanup"
+        except FileNotFoundError:
+            return "the worktree record disappeared during cleanup"
+        return ""
+
 
 @dataclass(frozen=True)
 class Clean:
@@ -917,11 +925,8 @@ def end_absent_record(pending: PendingWorktreeEnd) -> Ended | Kept:
     tips = evidence.branches
 
     def protection() -> str:
-        try:
-            if worktree_record_revision(pending.record_path) != pending.revision:
-                return "the worktree record changed during cleanup"
-        except FileNotFoundError:
-            return "the worktree record disappeared during cleanup"
+        if reason := pending.record_change():
+            return reason
         if os.path.lexists(path) or path in worktree_branches(repo):
             return "the worktree returned during cleanup"
         return origin_retention(ref) or branch_keep_reason(repo, branch, staff_record())
@@ -942,19 +947,24 @@ def end_absent_record(pending: PendingWorktreeEnd) -> Ended | Kept:
         deletion = run("update-ref", "--no-deref", "-d", ref, local)
         if deletion.returncode:
             return Kept(path, "the local branch stays: " + " ".join(failure_detail(deletion).splitlines()))
-    section = f"branch.{branch}"
-    config = subprocess.run(["git", "-C", str(repo), "config", "--local", "--remove-section", section],
-                            capture_output=True, text=True, check=False, env={**os.environ, "LC_ALL": "C"})
-    if config.returncode and not (config.returncode == 128
-                                  and config.stderr == f"fatal: no such section: {section}\n"):
-        raise Refused(1, failure_detail(config))
-    release_worktree_pair(path)
-    record_file(path).unlink(missing_ok=True)
+    with move_lock():
+        if reason := pending.record_change():
+            return Kept(path, reason)
+        if os.path.lexists(path) or path in worktree_branches(repo):
+            return Kept(path, "the worktree returned during cleanup")
+        section = f"branch.{branch}"
+        config = subprocess.run(["git", "-C", str(repo), "config", "--local", "--remove-section", section],
+                                capture_output=True, text=True, check=False, env={**os.environ, "LC_ALL": "C"})
+        if config.returncode and not (config.returncode == 128
+                                      and config.stderr == f"fatal: no such section: {section}\n"):
+            raise Refused(1, failure_detail(config))
+        release_worktree_pair(path)
+        pending.record_path.unlink()
     return Ended(path, branch)
 
 
-def scan_landed(repo: Path, merge_branch: str) -> list[Kept | PendingWorktreeEnd]:
-    """Review present worktrees and collect absent worktrees for cleanup."""
+def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) -> list[Ended | Kept]:
+    """Scan current records and handle the selected worktrees."""
     from scripts.production.staff import StaffRefused
 
     folder = state_folder()
@@ -969,7 +979,7 @@ def scan_landed(repo: Path, merge_branch: str) -> list[Kept | PendingWorktreeEnd
         snapshot = staff_record()
     except (Refused, OSError, ValueError, StaffRefused) as error:
         return [Kept(folder, str(error))]
-    results: list[Kept | PendingWorktreeEnd] = []
+    results: list[Ended | Kept] = []
     registered: dict[Path, str] | None = None
     for path in records:
         if path.suffix != ".json":
@@ -984,9 +994,10 @@ def scan_landed(repo: Path, merge_branch: str) -> list[Kept | PendingWorktreeEnd
             if registered is None:
                 registered = worktree_branches(main_repo)
             if os.path.lexists(tree_path) or tree_path in registered:
-                results.append(check_landed_record(record, snapshot, registered) or review_present_record(record))
-            else:
-                results.append(PendingWorktreeEnd(record, path, revision))
+                if present is not False:
+                    results.append(check_landed_record(record, snapshot, registered) or review_present_record(record))
+            elif present is not True:
+                results.append(finish_absent_record(PendingWorktreeEnd(record, path, revision)))
         except (Refused, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as record_error:
             results.append(Kept(tree_path, " ".join(str(record_error).splitlines())))
     return results
@@ -1000,11 +1011,6 @@ def finish_absent_record(pending: PendingWorktreeEnd) -> Ended | Kept:
         return end_absent_record(pending)
     except (Refused, OSError, ValueError, KeyError, TypeError, staff.StaffRefused, subprocess.SubprocessError) as error:
         return Kept(Path(pending.record.path), " ".join(str(error).splitlines()))
-
-
-def end_landed(repo: Path, merge_branch: str) -> list[Ended | Kept]:
-    """Review present worktrees and end absent worktrees in one call."""
-    return [row if isinstance(row, Kept) else finish_absent_record(row) for row in scan_landed(repo, merge_branch)]
 
 
 def create_checkout(path: Path, source: Path,

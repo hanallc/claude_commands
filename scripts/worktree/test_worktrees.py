@@ -5341,7 +5341,7 @@ raise SystemExit(2)
         self.assert_ended(tree, branch)
 
     def test_absent_worktree_keeps_a_unit_branch_and_plan_only_commits(self) -> None:
-        for case in ("parked unit", "remote unit", "plan-only", "push-only tip"):
+        for case in ("parked unit", "remote unit", "plan-only", "push-only tip", "replacement record"):
             with self.subTest(case=case):
                 if case != "parked unit":
                     self.setUp()
@@ -5351,6 +5351,10 @@ raise SystemExit(2)
                 self.publish(tree, branch)
                 self.land(branch)
                 _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+                if case == "replacement record":
+                    _ = self.git(self.repository, "worktree", "remove", str(tree))
+                    self.check_replaced_worktree_record(tree, branch)
+                    continue
                 push_origin: Path | None = None
                 push_tip = ""
                 if case == "parked unit":
@@ -5400,6 +5404,25 @@ raise SystemExit(2)
                 self.assertEqual(self.repository_state(), before)
                 if push_origin is not None:
                     self.assertEqual(self.git(push_origin, "rev-parse", f"refs/heads/{branch}"), push_tip)
+
+    def check_replaced_worktree_record(self, tree: Path, branch: str) -> None:
+        run_git = worktrees.git
+        with patch.dict(os.environ, self.environment, clear=True):
+            replacement = replace(worktrees.read_record(self.record_path(tree)), owner="replacement")
+
+            def git(repo: Path, *arguments: str, check: bool = True,
+                    input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+                result = run_git(repo, *arguments, check=check, input_text=input_text)
+                if arguments[:5] == ("--no-replace-objects", "update-ref", "--no-deref", "-d", f"refs/heads/{branch}"):
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    with worktrees.move_lock():
+                        worktrees.write_record(replacement)
+                return result
+
+            with patch.object(worktrees, "git", git):
+                result, = worktrees.end_landed(self.repository, "integration")
+            self.assertEqual(result, worktrees.Kept(tree, "the worktree record changed during cleanup"))
+            self.assertEqual(worktrees.read_record(self.record_path(tree)), replacement)
 
 
 if __name__ == "__main__":

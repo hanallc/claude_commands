@@ -193,12 +193,13 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), main)
 
     def test_successful_push_ends_landed_worktrees_and_keeps_dirty_worktrees(self) -> None:
-        for promotion_fails in (False, True):
-            with self.subTest(promotion_fails=promotion_fails):
-                if promotion_fails:
+        for case in ("promote", "promotion fails", "removed during promotion"):
+            with self.subTest(case=case):
+                if case != "promote":
                     shutil.rmtree(self.root)
                     _ = shutil.copytree(self.fixture_snapshot, self.root)
                     self.bind_fixture(self.root)
+                promotion_fails = case == "promotion fails"
                 checkout = Path(__file__).resolve().parents[2]
                 records = self.root / "worktree-records"
                 config = Path(self.env["CONF_DIR"]) / "staff.conf"
@@ -226,7 +227,19 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                     _ = self.git("merge", "--ff-only", checkpoint, cwd=tree)
                     _ = self.git("push", "-u", "origin", branch, cwd=tree)
                 absent = trees.pop("absent-work")
-                _ = self.git("worktree", "remove", str(absent))
+                if case == "removed during promotion":
+                    hook = Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push",
+                                         cwd=self.promote))
+                    command = shlex.join(["git", "-C", str(self.checkout), "worktree", "remove", str(absent)])
+                    self.executable(hook, f"""#!/bin/sh
+while read -r local_ref local_tip remote_ref remote_tip; do
+    if [ "$remote_ref" = refs/heads/main ]; then
+        {command} || exit 1
+    fi
+done
+""")
+                else:
+                    _ = self.git("worktree", "remove", str(absent))
                 self.assertNotIn(checkpoint, self.git("rev-list", "main", cwd=self.origin).splitlines())
                 self.write(trees["dirty-work"], "src/alpha.txt", "uncommitted work\n")
                 retained = self.git("rev-parse", "HEAD")
@@ -246,6 +259,11 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 promotion = "promote: failed" if promotion_fails else "promote: ok"
                 self.assertLess(result.stdout.index("push: ok"), result.stdout.index(review))
                 self.assertLess(result.stdout.index(review), result.stdout.index(promotion))
+                if case == "removed during promotion":
+                    absent_review = f"{absent}: the checkout landed and requires manual review"
+                    self.assertIn(absent_review, result.stdout)
+                    self.assertLess(result.stdout.index(absent_review), result.stdout.index(promotion))
+                    self.assertFalse(absent.exists())
                 self.assertIn(str(trees["dirty-work"]), result.stdout)
                 ended = f"worktrees: ended — {absent}; branch absent-work"
                 self.assertEqual(ended in result.stdout, not promotion_fails)
