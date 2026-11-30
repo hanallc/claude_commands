@@ -24,7 +24,7 @@ import re
 import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -473,7 +473,7 @@ def _merge_account_notices(notices: tuple[CleanupNotice, ...]) -> tuple[CleanupN
     return tuple(merged.values())
 
 
-def _queue_account_notices(path: Path, notices: tuple[CleanupNotice, ...]) -> None:
+def _queue_account_notices(path: Path, notices: tuple[CleanupNotice, ...], *, restore_saved: bool = False) -> None:
     with file_lock.exclusive(path.with_suffix(".lock")):
         try:
             pending = _report_at(path).notices
@@ -482,35 +482,48 @@ def _queue_account_notices(path: Path, notices: tuple[CleanupNotice, ...]) -> No
             _ = path.rename(invalid)
             print(f"worker-capacity: saved the malformed report in {invalid}", file=sys.stderr, flush=True)
             pending = ()
-        AccountCleanupReport(_merge_account_notices((*pending, *notices))).save(path)
+        combined = (*notices, *pending) if restore_saved else (*pending, *notices)
+        AccountCleanupReport(_merge_account_notices(combined)).save(path)
 
 
-def _record_account_notices(path: Path, notices: tuple[CleanupNotice, ...] = ()) -> None:
+def _record_account_notices(path: Path, notices: tuple[CleanupNotice, ...]) -> None:
     from scripts.whoami import quota_alert
 
+    try:
+        _queue_account_notices(path, notices)
+    except OSError as error:
+        print(f"worker-capacity: cannot save the report: {error}", file=sys.stderr, flush=True)
+    else:
+        return
     with quota_alert.state_file(stop_on_mode_entry=False) as state:
-        reports = state.get("weekly_zero_stop_reports", {})
+        reports = state.setdefault("weekly_zero_stop_reports", {})
         saved = tuple(CleanupNotice(notice["recipient"], notice["text"], key)
                       for key, notice in reports.get(path.stem, {}).items())
-        pending = _merge_account_notices((*saved, *notices))
-        if not pending:
-            return
+        reports[path.stem] = {notice.key: {"recipient": notice.recipient, "text": notice.text}
+                              for notice in _merge_account_notices((*saved, *notices))}
+
+
+def _restore_account_notices(path: Path) -> bool:
+    from scripts.whoami import quota_alert
+
+    with ExitStack() as locks:
         try:
-            _queue_account_notices(path, pending)
+            state = locks.enter_context(quota_alert.state_file(stop_on_mode_entry=False))
         except OSError as error:
-            if not notices:
-                raise
-            print(f"worker-capacity: cannot save the report: {error}", file=sys.stderr, flush=True)
-            state.setdefault("weekly_zero_stop_reports", {})[path.stem] = {
-                notice.key: {"recipient": notice.recipient, "text": notice.text} for notice in pending}
-        else:
-            _ = reports.pop(path.stem, None)
+            print(f"worker-capacity: cannot read saved notices: {error}", file=sys.stderr, flush=True)
+            return False
+        reports = state.get("weekly_zero_stop_reports", {})
+        if saved := reports.get(path.stem):
+            notices = tuple(CleanupNotice(notice["recipient"], notice["text"], key) for key, notice in saved.items())
+            _queue_account_notices(path, notices, restore_saved=True)
+            del reports[path.stem]
+    return True
 
 
 def _retry_account_report(path: Path) -> int:
-    _record_account_notices(path)
+    restored = _restore_account_notices(path)
     if not path.is_file():
-        return 0
+        return int(not restored)
     with file_lock.exclusive(path.with_suffix(".delivery.lock"), wait=False) as delivery:
         if delivery is file_lock.LockResult.BUSY:
             return 0
@@ -527,7 +540,7 @@ def _retry_account_report(path: Path) -> int:
                         AccountCleanupReport(remaining).save(path)
                     else:
                         path.unlink(missing_ok=True)
-        return 1 if _report_at(path).notices else 0
+        return int(not restored or bool(_report_at(path).notices))
 
 
 def _run_account_cleanup(home: Path, token: str) -> int:

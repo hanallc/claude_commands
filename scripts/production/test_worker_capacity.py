@@ -513,6 +513,7 @@ class WorkerCapacityTests(StaffTestCase):
             ("live detached run", ((3, "FAILED: no such session"), (0, "SENT: delivered"))),
             ("report write fails", ((0, "SENT: delivered"),)),
             ("pane closes on retry", ((0, "SENT: delivered"), (0, "SENT: delivered"))),
+            ("quota lock fails", ((0, "SENT: delivered"),)),
         ):
             with self.subTest(check=check):
                 if check == "no-worker mode":
@@ -529,8 +530,9 @@ class WorkerCapacityTests(StaffTestCase):
                     run=str(self.run_dir), open_pass="stopped-pass", director=self.parent.id, worker_name=self.codex.name)
                 write_fails = check == "report write fails"
                 pane_retry = check == "pane closes on retry"
+                lock_fails = check == "quota lock fails"
                 has_detached_run = write_fails or pane_retry or check == "live detached run"
-                killed = has_detached_run or check == "malformed"
+                killed = has_detached_run or lock_fails or check == "malformed"
                 if killed:
                     target["killed"] = True
                 self.live_runs.return_value = ([{"run_id": "run-7", "log": "/logs/run-7.log"}]
@@ -557,6 +559,13 @@ class WorkerCapacityTests(StaffTestCase):
                     self.assertEqual(worker_capacity.main(arguments()), 0)
                     return True
 
+                quota_lock = self.root / ".quota.json.lock"
+
+                def cancel_and_fail_quota_lock(_run: Path, _worker: staff.StaffId) -> int:
+                    quota_lock.unlink()
+                    quota_lock.mkdir()
+                    return 1
+
                 with (mock.patch.dict(os.environ, {codex_hard_stop.CLEANUP_HOME_ENV: str(home),
                                                   codex_hard_stop.CLEANUP_REQUEST_ENV: token}),
                       mock.patch.object(quota_alert, "STATE", self.root / "quota.json"),
@@ -568,9 +577,20 @@ class WorkerCapacityTests(StaffTestCase):
                     if pane_retry:
                         self.close.reset_mock()
                         self.close.side_effect = (worker_panes.Kept("a detached run is live"), worker_panes.Closed())
-                    with (mock.patch.object(worker_capacity.AccountCleanupReport, "save", side_effect=OSError("fixture write failed"))
-                          if write_fails or pane_retry else nullcontext()):
-                        self.assertEqual(worker_capacity.main(["stop"]), int(pane_retry))
+                    if lock_fails:
+                        self.cancel.side_effect = cancel_and_fail_quota_lock
+                    try:
+                        with (mock.patch.object(worker_capacity.AccountCleanupReport, "save", side_effect=OSError("fixture write failed"))
+                              if write_fails or pane_retry else nullcontext()):
+                            self.assertEqual(worker_capacity.main(["stop"]), int(pane_retry or lock_fails))
+                        if lock_fails:
+                            self.assertEqual(worker_capacity.main(["retry-report", digest]), 1)
+                            send.assert_called_once()
+                    finally:
+                        if lock_fails:
+                            self.cancel.side_effect = None
+                            if quota_lock.is_dir():
+                                quota_lock.rmdir()
                     if write_fails or pane_retry:
                         send.assert_not_called()
                     if pane_retry:
@@ -581,9 +601,13 @@ class WorkerCapacityTests(StaffTestCase):
                         self.live_runs.return_value = []
                         self.assertEqual(worker_capacity.main(["stop"]), 0)
                         self.assertEqual(self.close.call_count, 2)
+                        self.close.side_effect = None
                     with quota_alert.state_file() as state:
                         requests = state.get("weekly_zero_stop_cleanups", {})
-                        self.assertTrue(requests[token].get("completed"))
+                        if lock_fails:
+                            self.assertIsNone(requests[token].get("completed"))
+                        else:
+                            self.assertTrue(requests[token].get("completed"))
                         del requests[token]
                     with mock.patch.object(quota_alert, "_start_detached", side_effect=start_report) as start:
                         quota_alert._retry_weekly_zero_reports()  # pyright: ignore[reportPrivateUsage]
