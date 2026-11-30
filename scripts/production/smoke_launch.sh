@@ -58,7 +58,9 @@ brp() {
 }
 brp rpc.discover >/dev/null 2>&1 && fail "port $PORT already answers BRP"
 
-checkout_cargo() ( cd "$CHECKOUT" && "$LIB/py" "$LIB/nix_env.py" exec /usr/bin/env cargo "$@" )
+# The smoke launch runs the binary it builds here, so its cargo calls name a local reason.
+checkout_cargo() ( cd "$CHECKOUT" && BUILD_QUEUE_LOCAL_REASON="the smoke launch runs the binary it builds" \
+    "$LIB/py" "$LIB/nix_env.py" exec /usr/bin/env cargo "$@" )
 
 log "build: cargo build -p hana at $CHECKOUT ($SHA)"
 checkout_cargo build --manifest-path "$CHECKOUT/Cargo.toml" -p hana --bin hana >>"$LOG" 2>&1 \

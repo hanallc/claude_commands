@@ -114,6 +114,13 @@ The page owner button names the default recipient and opens one shared dialog.
 Settings uses the shared owner corner and New item dialog.
 `page.settings.owner` names morty in the shipped config.
 The New item dialog captures Settings as `/console/settings.html`.
+Settings shows **Theme** above **Undo time**, with the chips **Dark**, **Light** and **High contrast**.
+The server saves the choice in `.review-link-theme.json` in the store folder. A choice has no Undo; select another chip to change it.
+The server adds `data-theme` to the `<html>` tag of each HTML page that it serves, so every console page uses the saved theme.
+Without a saved theme, each page follows the light or dark mode of the system, and Settings selects the matching chip.
+A choice changes the shell and every open console page at once, without a reload.
+`console_theme.palette` gives each color token its light, dark and High contrast values.
+High contrast uses a black background, white text, a light blue accent, underlined links and strong control borders.
 The dialog offers Bug, Question, Feedback, Proposal, Investigation, Enhancement, and Scheduled.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.
 For a new draft, **To** selects the page owner or the showrunner who receives items for that unit.
@@ -152,7 +159,8 @@ The notice includes any words the user enters.
 An empty or blank box sends the notice with no words.
 The box accepts up to 10,000 characters.
 Both verdicts clear the repair instructions from Next step.
-A saved Not fixed verdict returns the item to Working.
+A saved Not fixed verdict puts the item under All and Working while the owner and producer receive the notice.
+The row stays off all chips during Undo. The row returns when Undo ends, including when the server rejects Undo.
 The action releases a direct link that kept the item visible outside the selected filter.
 The browser stores the signed Not fixed request and its hold ID before sending.
 The card keeps Not fixed available after an unknown result, including after a reload.
@@ -160,6 +168,13 @@ A confirmed Undo of the original hold or an exact refusal ends the request befor
 A refusal keeps the draft so the user can correct it and start a new request.
 A retry sends the original words and keeps any newer edits in the draft.
 The List receipt identifies the exact request and distinguishes acceptance from confirmed delivery.
+The hold reports the saved row while delivery is pending.
+The hold stores the final delivery outcome and any refusal reason.
+A retry reads the original hold if the browser has not received its result.
+A code restart waits for the replay to finish.
+A sender timeout shows that the item was saved and delivery is unconfirmed.
+A definite delivery failure shows the sender's reason.
+When the row leaves the selected chip, Studio shows pending delivery, a timeout, or a refusal below the chips.
 Confirmed delivery clears the draft if it still contains the unchanged submitted words.
 When Tell or Ask clears the draft, the browser also clears its stored copy.
 Server recovery retries pending notices with the same delivery key.
@@ -439,6 +454,7 @@ The browser keeps the scroll place across the reload. The address keeps the open
 Accounts and List read their rendered page at `page_refresh_seconds` intervals.
 Review checks the snapshot version at that interval.
 It requests the compact index only when the version changes.
+Review rejects a snapshot with a read time earlier than the newest one it has seen.
 On machines that read staff over SSH, GET, HEAD, News polls, and background Review builds share a staff snapshot.
 The server reuses this snapshot for `staff_snapshot_seconds`.
 After a cache read fails, readers use direct staff reads for the same interval.
@@ -817,6 +833,9 @@ Proposal filing reports the reason before it saves a record or reserves its ID.
 Review checks that the selected Question still matches the saved record before it replaces a pending follow-up.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.
 Questions without an owner remain visible under Owner unavailable.
+An owner id with no staff row also shows as Owner unavailable in the Owner menu and on each card.
+Other staff ids with no row, on the Review, Studio and Images pages, show as Name unavailable.
+A page never shows a staff id code.
 These questions have the state Open and retain their previous count totals.
 They have no answer control until an owner becomes available.
 
@@ -2025,6 +2044,9 @@ An Updated entry compares Evidence lines with the last Evidence value that a fie
 The comparison ignores line endings.
 The entry shows new lines in order or shows “Not recorded” when the update clears Evidence.
 It omits Evidence in other updates with no new lines.
+For Next step, Latest status, Done when, and Closing words, the entry shows only the sentences that the previous value lacks.
+A sentence ends at `.`, `!`, or `?` before a space, or at a line end.
+The entry shows the full text when the previous value is empty or when the update only removes sentences.
 Evidence cleanup entries remain in the log and do not affect this comparison.
 Added keeps all its recorded fields.
 The Evidence in Added and Updated starts inside a closed Details control.
@@ -2088,7 +2110,7 @@ Mark read, Park, and Remove release the link to the item.
 If the item stops matching the filters, it starts to fade as soon as the user submits the action.
 If the read write fails, the question or feedback remains saved and the sender can deliver it.
 The store keeps the unread update if the read write fails or a newer update exists.
-Tell shows `sent to <producer>` and reports whether the update remains unread.
+Tell shows only the fading Undo message, which names the producer.
 Tell applies the current filters.
 Tell with empty words changes no record.
 Ask question saves an open question in the item record under the List lock.
@@ -2316,8 +2338,9 @@ The page shows “Parking time already expired” for an expired time.
 It shows “No active parking time to clear” when the time is absent.
 Both results preserve the parking draft.
 A replay of a successful Unpark reports the original result and any newer active parking time.
-If the row stays open after Unpark clears parking, it shows “Unparked”.
-If clearing parking removes the row from Parked, the page shows “Item #N unparked.”
+With Undo on, a cleared Unpark shows only the fading Undo message.
+With Undo off, a row that stays open shows “Unparked”.
+With Undo off, a row that leaves Parked shows “Item #N unparked.”
 The page shows confirmations for hidden rows next to the Show filter.
 It keeps one confirmation per hidden row after overlapping Unpark requests.
 Focus moves from **Unpark** to the Parked filter and brings the filter and confirmation into view.
@@ -2585,6 +2608,8 @@ A render failure gives a 503 page with **The Studio page is not available.** and
 
 An expanded item shows a Lucide pencil after its title if the item is open.
 Select the pencil to edit the title.
+While you edit, the title box reaches left over the cells after **#** that share its line, so it shows more of the title.
+On a phone the cells stack, and the box keeps its cell width.
 Press Enter or select **Save** to save it.
 Press Escape or select **Cancel** to discard the edit.
 Save updates the row and shows the shared fading **Undo** notice.
@@ -2920,6 +2945,9 @@ A showrunner or unit uses one command to register an image or a pair.
   A pair copies `before<suffix>` and `after<suffix>` to one folder with one record and one id.
   The record keeps the after image in `file` and the before image in `before`.
   It builds the folder under a private draft name, then renames it, so the page never shows a partial image.
+- A new registration replaces each older copy with the same owner, List item and title.
+  The command removes an older copy only while it has no answer and no question, and prints `replaced <id>`.
+  The removed copy keeps its answers file with `replaced_by`, so an answer to it names the newer copy.
 - It prints the image file links (before, then after, for a pair) and the image's own console link:
   `http://<host>:<server_port>/console/?page=images&at.images=%2Fconsole%2Fimages.html%23image%3D<id>`.
   `console.place_query` builds the query from the console's place key.
@@ -3017,7 +3045,7 @@ The page then hides the card unless a new question answer needs review.
 Delete saves the picture reference, title, and look-for points before it removes the picture folder.
 The server deletes the folder under `images/.review-link-images.lock`.
 An open card can still send an answer after deletion.
-The page shows **This picture was removed; your words went to <owner name>.**
+The page shows only the fading Undo message, which names the recipients.
 If a save or delivery fails, the server answers 503 and names the step or recipient.
 On reload, each pending answer for a removed picture shows its saved title and look-for points.
 It also shows the saved words, **Not sent yet**, and a **Retry** button.
@@ -3027,7 +3055,18 @@ The retry card leaves the page when delivery is confirmed.
 The browser keeps editable drafts separate from saved answer attempts.
 Each edit saves the draft in the tab.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
+The Images snapshot omits pictures with active sends and pictures with a saved verdict.
+The snapshot confirms matching drafts from saved deliveries, even after the hold result expires.
+Images rejects snapshots older than the newest one it has seen.
+After an Approved or Send Feedback answer times out, the tab hides that picture until a snapshot acknowledges the request ID.
+The server only acknowledges a request that it handled before it started the snapshot.
+The receipt stays in server memory, and the tab does not store the pending answer across a reload.
+The tab sends each request ID with the generation of the server that served its newest snapshot.
+A server restart loses the receipts.
+The new server acknowledges a request for an earlier generation when the request never reached it, so the snapshot shows its result.
+Images and Review check the script version before the snapshot sequence so a rollback can reload the page.
 A reload restores the drafts, including drafts for removed pictures.
+The card list keeps its column when no picture card is left, so a draft card for a removed picture keeps the full width.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.
 The buttons remain disabled until response handling and card removal finish.
@@ -3632,6 +3671,8 @@ The toast uses the console colors.
 The toast moves to the top open modal dialog, or to the page, so no dialog covers it or makes it inert.
 The toast stays clear for the first half of the time and then fades out. The bar becomes shorter over the full time.
 Images, Review, and List usually hide the item while the Undo toast is available.
+The page frame keeps this visibility in memory for the view that sent the request.
+Studio reads the current Review card when it refreshes an open Review window.
 A Studio row hides when the Tell Undo toast appears.
 Escape closes an open Studio row when focus is in the row. Menus and dialogs handle their own Escape keys.
 A Response follow-up in a List dialog stays open until the Undo toast appears.

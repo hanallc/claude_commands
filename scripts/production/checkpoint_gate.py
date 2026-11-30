@@ -10,11 +10,12 @@ import signal
 import subprocess
 import tomllib
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime
 from itertools import takewhile
 from pathlib import Path
+from threading import Thread
 from typing import Literal, NamedTuple, TypedDict, cast
 
 from scripts.copies import copies
@@ -200,14 +201,63 @@ def gate_copy_command(command: Sequence[str]) -> list[str]:
     return arguments
 
 
-def gate_step_command(command: list[str], folder: Path, targets: tuple[str, ...]) -> list[str]:
+def gate_step_command(command: list[str], folder: Path, targets: tuple[str, ...], locks: tuple[int, ...]) -> list[str]:
     """Place a gate in its prepared checkout and keep its environment and lease."""
     scripts = Path(__file__).resolve().parents[1]
     start = gate_program_start(command)
     return [*command[:start], str(scripts / "lib/py"), str(scripts / "copies/copies.py"), "gate-step",
             "--repo", str(folder.resolve()), "--targets", ",".join(targets),
-            *(word for fd in copies.COMMAND_LOCKS.get() for word in ("--lease-fd", str(fd))),
+            *(word for fd in locks for word in ("--lease-fd", str(fd))),
             "--", *command[start:]]
+
+
+class GateStepLaunch(NamedTuple):
+    """One gate step with its own checkout, lease descriptors and environment."""
+    command: list[str]
+    folder: Path
+    locks: tuple[int, ...]
+    environment: dict[str, str]
+
+
+def run_gate_step_commands(launches: Sequence[GateStepLaunch]) -> tuple[subprocess.CompletedProcess[str], ...]:
+    """Start every gate step at one time; an interrupt stops each supervisor and waits for it."""
+    outputs: list[tuple[str, str]] = [("", "")] * len(launches)
+    errors: list[BaseException] = []
+    with ExitStack() as running:
+        children: list[subprocess.Popen[str]] = []
+        readers: list[Thread] = []
+
+        def drain(index: int) -> None:
+            try:
+                outputs[index] = children[index].communicate()
+            except BaseException as error:
+                errors.append(error)
+
+        try:
+            for launch in launches:
+                children.append(running.enter_context(subprocess.Popen(
+                    launch.command, cwd=launch.folder, env=launch.environment, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True, pass_fds=launch.locks)))
+            readers.extend(Thread(target=drain, args=(index,), daemon=True) for index in range(len(children)))
+            for reader in readers:
+                reader.start()
+            for reader in readers:
+                reader.join()
+        except BaseException:
+            for child in children:
+                with suppress(Exception):
+                    child.send_signal(signal.SIGINT)
+            for reader in readers:
+                while reader.is_alive():
+                    try:
+                        reader.join()
+                    except KeyboardInterrupt:
+                        continue
+            raise
+    if errors:
+        raise errors[0]
+    return tuple(subprocess.CompletedProcess(launch.command, cast(int, child.returncode), stdout, stderr)
+                 for launch, child, (stdout, stderr) in zip(launches, children, outputs, strict=True))
 
 
 def run_gate_step_command(command: list[str], folder: Path, locks: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
@@ -258,7 +308,7 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
                      "--repo", str(folder.resolve()), "--commit", merge_head, "--",
                      *gate_copy_command(command[start:])]
     elif targets:
-        submitted = gate_step_command(command, folder, targets)
+        submitted = gate_step_command(command, folder, targets, locks)
     try:
         if targets:
             return run_gate_step_command(submitted, folder, locks)
