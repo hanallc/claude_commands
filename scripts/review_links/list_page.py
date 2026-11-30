@@ -3205,7 +3205,10 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             counts = f'<div data-list-counts-url="{studio_page.PAGE_PATH}?{html.escape(counts_query)}"></div>'
         else:
             counts = counts_strip(members, names)
-    picture_tabs = studio_page.tabs(producer_chips, producer_selected)
+    # The filter box and the count stay in the frozen top beside the picture tabs.
+    frozen_controls = (studio_page.tabs(producer_chips, producer_selected) + '<div class="studio-side">'
+                       + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
+                       + '<div data-list-count role="status" aria-live="polite"></div></div>')
     version_attr = ' data-version-item' if version_item is not None else ''
     content = (STYLE + studio_page.STYLE
                + '<p data-review-refresh-error role="status" hidden></p>'
@@ -3221,10 +3224,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-item-aliases="{html.escape(json.dumps(aliases), quote=True)}"'
                + f' data-closed-keys="{html.escape(json.dumps([entry.key for entry in closed]), quote=True)}"'
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
-               + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=picture_tabs)
-               + '<div class="studio-search">'
-               + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
-               + '</div>'
+               + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=frozen_controls)
                + '<div data-record-filters>'
                + tag_filter(tag_totals, tag_all_count, selection.tags)
                + record_table.chip_row('Owner', owner_chips, owner_selected, encode_values=True)
@@ -3236,7 +3236,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f'<template data-top-item-mark><span {TOP_ITEM_MARK_LABEL}>' + TOP_FLAG + '</span></template>'
                + '<p data-missing-item role="status" hidden></p>'
                + '<template data-producer-answering-template>' + producer_answering_note(names) + '</template>'
-               + '<div data-list-count role="status" aria-live="polite"></div>'
                + '<div class="list-table"><table aria-label="The List">' + columns + '<thead><tr>' + headers + '</tr></thead>'
                + ''.join(rows) + '</table>'
                + f'<p data-empty{hide_empty}>No items in this view.</p></div>'
@@ -4726,8 +4725,7 @@ const tableView=createRecordTable({content:()=>content,
  filterFacets,
  counts:(items,count,{counts})=>{
   const open=items.filter(item=>item.dataset.state!=='Closed' || questionNeedsRead(item.dataset));
-  return count+' of '+open.length+' items shown · '+(counts.show['needs-me'] ?? 0)+' need you · '+
-   open.filter(item=>item.dataset.unread==='true').length+' unread';
+  return count+' of '+open.length+' items shown · '+(counts.show['needs-me'] ?? 0)+' need you';
  },
 });
 function listOwnsFocus(){
@@ -4761,20 +4759,7 @@ function sizeListColumns(){
  content.style.setProperty('--list-next-step-width',nextStepWidth+'px');
 }
 addEventListener('resize',sizeListColumns);
-const wideStudio=matchMedia('(width > 640px) and (height > 500px)');
-function alignStudioSearch(){
- const tabs=content.querySelector('.studio-tabs .record-filter-row>div');
- const search=content.querySelector('.studio-search .record-filter-words');
- const count=tabs.children.length;
- const tabWidth=tabs.firstElementChild?.offsetWidth ?? 0;
- const gap=parseFloat(getComputedStyle(tabs).columnGap);
- const reserve=parseFloat(getComputedStyle(search).getPropertyValue('--studio-search-gap'));
- const width=count*tabWidth+Math.max(0,count-1)*gap+search.offsetWidth+reserve;
- content.toggleAttribute('data-studio-inline-search',wideStudio.matches && count>0 && width<=content.clientWidth);
-}
-addEventListener('resize',alignStudioSearch);
 function bindListControls(){
- alignStudioSearch();
  bindListTags();
  const ownerNames=content.querySelectorAll('.list-owner-name');
  ownerNameWidth=0;
