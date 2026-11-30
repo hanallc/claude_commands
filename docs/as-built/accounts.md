@@ -799,9 +799,13 @@ The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
 At current weekly zero with credits off, the quota pass checks prepared group moves before it stops Claude.
 Linux uses the same pinned process stop as Codex and matches Claude by `CLAUDE_CONFIG_DIR` or its default directory.
-An unreadable process from the current user counts as unverified when its observed home matches the account.
-If Linux cannot verify the home, it checks the executable and command line for Claude.
-If Linux cannot read the executable, it checks the command line alone.
+The scan excludes processes that no longer exist or belong to another user.
+For an unreadable process, the scan uses the executable link to identify Claude or another program.
+If the link is unreadable or identifies Node, the scan checks the command line.
+If the required command line is also unreadable, the identity is unknown.
+The scan excludes processes that it identifies as another program.
+For Claude or an unknown identity, a readable environment must name the account home for the process to count as unverified.
+An unreadable or invalid environment also causes the scan to count the process as unverified.
 The bare launcher and stop use the settings file for the same configuration layout.
 An explicit `CLAUDE_CONFIG_DIR` equal to `~/.claude` uses `~/.claude/.claude.json`.
 The implicit home uses `~/.claude.json`.

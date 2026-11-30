@@ -366,32 +366,67 @@ def _verify_process_home(root: Path, process: AccountProcess, home: AccountDirec
     return _verify_observed_home(root, process, home, observed)
 
 
-def _unverified_for_account(entry: Path, account: AccountDirectory, agent: AgentKind) -> bool:
-    """Check whether an unreadable process is relevant to the account scan."""
-    try:
-        owned = entry.stat().st_uid == os.getuid()
-    except OSError:
-        return False
-    if not owned:
-        return False
-    try:
-        observed = _observe_process_home(entry, agent)
-        return isinstance(observed, ObservedProcessHome) and _process_home(entry / "root", observed.directory) == account
-    except OSError:
-        pass
-    try:
-        arguments = _process_arguments(entry)
-    except OSError:
-        arguments = ()
-    if agent == "claude" and arguments and _runs_claude(arguments[0], arguments):
-        return True
+class ClaudeProcessIdentity(Enum):
+    CLAUDE = "the process runs Claude"
+    OTHER = "the process runs another program"
+    UNKNOWN = "the process identity is unknown"
+
+
+def _claude_process_identity(entry: Path) -> ClaudeProcessIdentity:
     try:
         executable = os.readlink(entry / "exe").removesuffix(" (deleted)")
     except OSError:
+        executable = ""
+    if executable and Path(executable).name not in {"node", "nodejs"}:
+        return ClaudeProcessIdentity.CLAUDE if _runs_claude(executable, ()) else ClaudeProcessIdentity.OTHER
+    try:
+        arguments = _process_arguments(entry)
+    except OSError:
+        return ClaudeProcessIdentity.UNKNOWN
+    if not arguments:
+        return ClaudeProcessIdentity.UNKNOWN
+    path = executable or arguments[0]
+    return ClaudeProcessIdentity.CLAUDE if _runs_claude(path, arguments) else ClaudeProcessIdentity.OTHER
+
+
+def _owned_process(entry: Path) -> bool:
+    try:
+        return entry.stat().st_uid == os.getuid()
+    except OSError:
         return False
-    if agent == "codex":
-        return _runs_codex(Path(executable).name, arguments)
-    return _runs_claude(executable, arguments)
+
+
+def _unverified_claude_for_account(entry: Path, account: AccountDirectory) -> bool:
+    if _claude_process_identity(entry) is ClaudeProcessIdentity.OTHER:
+        return False
+    try:
+        observed = _observe_process_home(entry, "claude")
+    except OSError:
+        return True
+    if isinstance(observed, ProcessNotEligible):
+        return False
+    try:
+        return _process_home(entry / "root", observed.directory) == account
+    except OSError:
+        return False
+
+
+def _unverified_for_account(entry: Path, account: AccountDirectory, agent: AgentKind) -> bool:
+    """Check whether an unreadable process is relevant to the account scan."""
+    if not _owned_process(entry):
+        return False
+    if agent == "claude":
+        return _unverified_claude_for_account(entry, account) and _owned_process(entry)
+    try:
+        observed = _observe_process_home(entry, "codex")
+        return isinstance(observed, ObservedProcessHome) and _process_home(entry / "root", observed.directory) == account
+    except OSError:
+        try:
+            name = Path(os.readlink(entry / "exe").removesuffix(" (deleted)")).name
+            arguments = _process_arguments(entry) if name in {"node", "nodejs"} else ()
+            return _runs_codex(name, arguments)
+        except OSError:
+            return False
 
 
 def _stop_process(root: Path, pid: int, home: AccountDirectory | ClaudeAccountDirectories,

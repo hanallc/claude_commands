@@ -68,6 +68,11 @@ class CodexHardStopTests(unittest.TestCase):
             (45, b"/opt/claude", target_home, ""),
             (46, b"", b"", native),
             (47, os.fsencode(native), b"", ""),
+            (48, b"/usr/bin/git", target_home, ""),
+            (49, b"", b"", "/usr/bin/node"),
+            (50, b"/opt/claude", b"PATH=/usr/bin", ""),
+            (51, b"", target_home, "/usr/bin/nodejs"),
+            (52, b"", other_home, "/usr/bin/nodejs"),
         ):
             environ = write_process(root, pid, 1, command, environment, executable=executable or "/opt/claude")
             if not executable:
@@ -81,7 +86,28 @@ class CodexHardStopTests(unittest.TestCase):
         report = codex_hard_stop.stop(home, root=root, kill=attempted.append, agent="claude")
         self.assertEqual(attempted, [])
         self.assertEqual(report.killed, ())
-        self.assertCountEqual([failure.pid for failure in report.unverified], [41, 43, 45, 46, 47])
+        self.assertCountEqual([failure.pid for failure in report.unverified], [41, 43, 44, 45, 46, 47, 49, 51])
+
+    def test_claude_stop_ignores_a_process_that_vanishes_during_the_scan(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        home = root / ".claude2"
+        home.mkdir()
+        environ = write_process(root, 41, 1, b"/opt/claude", b"")
+        environ.with_name("cmdline").unlink()
+        read_bytes = Path.read_bytes
+
+        def read_environment(path: Path) -> bytes:
+            if path == environ:
+                _ = path.parent.rename(root / "exited")
+            return read_bytes(path)
+
+        attempted: list[ProcessLifetime] = []
+        with mock.patch.object(Path, "read_bytes", new=read_environment):
+            report = codex_hard_stop.stop(home, root=root, kill=attempted.append, agent="claude")
+
+        self.assertTrue((root / "exited").is_dir())
+        self.assertEqual(attempted, [])
+        self.assertEqual(report.unverified, ())
 
     def test_claude_stop_uses_the_config_folder_and_verified_executable(self) -> None:
         root = self.enterContext(isolated_hard_stop())
