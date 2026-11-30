@@ -210,26 +210,9 @@ def login_dates(rows: object, machine: str) -> tuple[LoginEnd, ...]:
 
 
 def local_dates(machine: str) -> tuple[LoginEnd, ...]:
-    """Read current login ends for the numbered accounts in stored status."""
+    """Use the same stored rows as the accounts status command."""
     reading = accounts.read_status(source=accounts.StoredUsageOnly())
-    dates = {end.account: end for end in _status_dates(reading, machine)}
-    for row in reading.rows:
-        label = note_file.parse_account_label(row.label)
-        if (row.tool != "claude" or not row.login
-                or not isinstance(label, note_file.NumberedAccountLabel) or label.tool != "claude"):
-            continue
-        directory = accounts.account_dir(label.label)
-        if directory.is_symlink() or (directory / ".credentials.json").is_symlink():
-            continue
-        try:
-            credentials = cast(object, agent_accounts.claude_credentials(directory))
-            oauth = cast(dict[str, object], credentials).get("claudeAiOauth") if isinstance(credentials, dict) else None
-            expires = cast(dict[str, object], oauth).get("refreshTokenExpiresAt") if isinstance(oauth, dict) else None
-            if isinstance(expires, int) and not isinstance(expires, bool):
-                dates[label.label] = LoginEnd(machine, label.label, datetime.fromtimestamp(expires / 1000, timezone.utc))
-        except (OSError, ValueError, OverflowError, agent_accounts.ClaudeCredentialsUnavailable):
-            continue
-    return tuple(dates.values())
+    return _status_dates(reading, machine)
 
 
 def _status_dates(reading: accounts.StatusReading, machine: str) -> tuple[LoginEnd, ...]:
@@ -506,19 +489,11 @@ def login_requests(reading: accounts.StatusReading, settings: conf.ConfigRead) -
     can_read_now = local_host == policy.machine
     if can_read_now:
         state = load_state(path)
-        local = {end.account: end for end in local_ends}
-        for end in state.local:
-            stored = local.get(end.account)
-            if stored is not None and stored.at < end.at:
-                local[end.account] = end
-        dates = (*local.values(), *state.peer)
+        dates = (*local_ends, *state.peer)
     else:
         state = _read_copy(path, policy, now)
         dates = (*state.local, *state.peer)
-    latest = {(end.machine, end.account): end for end in (*local_ends, *dates)}
-    if not can_read_now:
-        for end in local_ends:
-            latest[end.machine, end.account] = end
+    latest = {(end.machine, end.account): end for end in (*dates, *local_ends)}
     current = tuple(sorted(
         (end for end in state.named if latest.get((end.machine, end.account), end) == end),
         key=lambda end: (end.at, end.account, end.machine)))

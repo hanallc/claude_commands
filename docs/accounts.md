@@ -24,10 +24,13 @@ For the selected account, follow these steps.
 1. Sign out of claude.ai in the browser.
 2. Sign in as that account.
 3. On each named machine, run `/login` in a Claude session on that account.
-4. On the natedev Accounts page, click **Read now** to check both machines.
+4. On the natedev Accounts page, click **Read now** to read the latest saved usage on each machine.
 
+A new login appears after that machine's next usage read.
+In `config/agent_notes.toml`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
+On natedev, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
 A renewed login leaves the Logins part. When no login is due, the part is hidden.
-If the Mac read fails, the part keeps the rows and shows a message.
+If the Mac read fails, the part shows a message while a login is due.
 
 A token refresh does not extend the server end date.
 The timer records when it first sees a later stored end on each machine.

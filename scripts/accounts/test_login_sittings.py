@@ -28,9 +28,6 @@ from scripts.whoami import agent_accounts, usage_store
 from scripts.whoami.quota_alert import PushFailed, PushSent
 
 
-READ_CLAUDE_CREDENTIALS = agent_accounts.claude_credentials
-
-
 class LoginSittingsTests(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -51,8 +48,6 @@ class LoginSittingsTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "HOME": str(self.root), "USER_ZONE": "America/New_York"})))
         _ = self.enterContext(mock.patch.object(remote, "this_machine", return_value="natedev"))
-        _ = self.enterContext(mock.patch.object(agent_accounts, "claude_credentials",
-            side_effect=agent_accounts.ClaudeCredentialsUnavailable("fixture has no current date")))
         self.config = self.root / "accounts.conf"
         _ = self.config.write_text(
             "login_sitting_machine=natedev\nlogin_sitting_first=2026-11-17T10:00:00-05:00\n"
@@ -672,7 +667,7 @@ class LoginSittingsTests(unittest.TestCase):
             self.assertEqual(errors.getvalue(), "")
             self.assertEqual(copy_path.read_text(), new.encode())
 
-    def test_local_dates_use_stored_rows_when_current_metadata_is_unavailable(self) -> None:
+    def test_local_dates_use_the_same_stored_rows_as_account_status(self) -> None:
         reports = [agent_accounts.Report("Claude", email="fixture-one",
             source=agent_accounts.ClaudeDirectorySource(self.root / ".claude1"),
             login_ends_at=agent_accounts.LoginEndKnown(self.end("claude1", 5).at)),
@@ -687,26 +682,6 @@ class LoginSittingsTests(unittest.TestCase):
         with mock.patch.object(accounts, "read_status", return_value=self.status_reading(self.end("claude1", 5))) as read:
             self.assertEqual(sittings.local_dates("natedev"), (self.end("claude1", 5),))
         read.assert_called_once_with(source=accounts.StoredUsageOnly())
-
-    def test_exchange_reads_a_renewed_end_when_account_status_still_has_the_old_end(self) -> None:
-        old = self.end("claude1", 2)
-        renewed = self.end("claude1", 30)
-        directory = self.root / ".claude1"
-        directory.mkdir()
-        _ = (directory / ".credentials.json").write_text(json.dumps({
-            "claudeAiOauth": {"refreshTokenExpiresAt": int(renewed.at.timestamp() * 1000)},
-        }), encoding="utf-8")
-        output = io.StringIO()
-        with (mock.patch.object(accounts, "read_status", return_value=self.status_reading(old)) as read,
-              mock.patch.object(agent_accounts, "claude_credentials", new=READ_CLAUDE_CREDENTIALS),
-              mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}),
-              mock.patch.object(remote, "local_machine", return_value="mac")):
-            self.assertEqual(sittings.local_dates("natedev"), (renewed,))
-            self.assertEqual(sittings.main(["exchange"], io.StringIO("{}"), output, io.StringIO()), 0)
-        self.assertEqual(read.call_count, 2)
-        self.assertEqual(json.loads(output.getvalue().splitlines()[0]), {
-            "accounts": [{"label": "claude1", "login_ends_at": renewed.at.isoformat()}],
-        })
 
     def test_deleted_account_has_no_date_even_when_its_stored_directory_link_remains(self) -> None:
         current, removed = self.root / ".claude1", self.root / ".claude2"

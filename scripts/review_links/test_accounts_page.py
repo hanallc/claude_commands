@@ -734,7 +734,7 @@ window.fetch=(path,options)=>{
         self.assertIn('style="color:#b294bb" data-color-text="account.claude2">claude2</span>', card)
         self.assertIn('Next request: claude3 on mac, Fri 11-20', card)
         self.assertNotIn("fixture@example.invalid", card)
-        self.assertIn('<button type="button" data-read-logins>Read now</button>', card)
+        self.assertIn('<button type="button" data-read-logins data-login-read-timeout-ms="60000">Read now</button>', card)
         status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
 
     def test_login_card_uses_configured_tones_and_the_user_zone(self) -> None:
@@ -749,13 +749,17 @@ window.fetch=(path,options)=>{
 
     def test_login_card_removes_only_the_machine_date_that_changes(self) -> None:
         reading = self.login_card_reading()
+        state = login_sittings.load_state(self.reminder_state)
+        state.local = tuple(end for end in state.named if end.machine == "natedev")
+        login_sittings.save_state(self.reminder_state, state)
         original = self.reminder_state.read_bytes()
-        renewed = replace(reading.rows[1], login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=30)))
-        with patch.object(remote, "local_machine", return_value="natedev"):
-            card = accounts_page.logins_board(replace(reading, rows=(reading.rows[0], renewed)))
-        self.assertNotIn("/login in a claude1 session on natedev", card)
-        self.assertIn("/login in a claude1 session on mac", card)
-        self.assertIn("/login in a claude2 session on mac", card)
+        for days in (1, 30):
+            with self.subTest(days=days):
+                changed = replace(reading.rows[1], login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=days)))
+                card = accounts_page.logins_board(replace(reading, rows=(reading.rows[0], changed)))
+                self.assertNotIn("/login in a claude1 session on natedev", card)
+                self.assertIn("/login in a claude1 session on mac", card)
+                self.assertIn("/login in a claude2 session on mac", card)
         self.assertEqual(self.reminder_state.read_bytes(), original)
 
     def test_login_card_is_hidden_when_no_login_is_due(self) -> None:
@@ -763,7 +767,9 @@ window.fetch=(path,options)=>{
         self.assertEqual(accounts_page.logins_board(reading), "")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
-    def test_read_now_sends_one_post_shows_peer_failure_and_removes_the_empty_card(self) -> None:
+    def test_read_now_shows_failures_enables_retry_and_removes_the_empty_card(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=15\naccounts_page_seconds=2.5\n")
+        _ = write_config_fixture(conf.path("accounts"), "login_peer_read_timeout_seconds=11\n")
         reading = self.login_card_reading()
         with patch.object(accounts, "read_status", return_value=reading):
             page = accounts_page.page().decode()
@@ -775,7 +781,7 @@ const after={json.dumps(after).replace("<", "\\u003c")};
 window.fetch=(url,options)=>{{
  if(url!==location.pathname) return realFetch(url,options);
  if(options?.method==='POST') return new Promise(reply=>{{
-  requests.push({{reply,body:new URLSearchParams(options.body).toString()}});
+  requests.push({{reply,signal:options.signal,body:new URLSearchParams(options.body).toString()}});
  }});
  return Promise.resolve({{ok:true,text:async()=>after}});
 }};
@@ -796,8 +802,24 @@ window.fetch=(url,options)=>{{
   check(!button.disabled && !message.hidden,'A failed read enables the button and shows a message.');
   check(message.textContent==='The Mac login dates could not be read.','The card shows one short message.');
   check(document.querySelector('.lg-card tbody').textContent===rows,'A failed read keeps the rows.');
+  const timeout=AbortSignal.timeout, deadline=new AbortController();
+  let timeoutMs;
+  AbortSignal.timeout=ms=>{timeoutMs=ms;return deadline.signal;};
+  try{button.click();}finally{AbortSignal.timeout=timeout;}
+  check(timeoutMs===13500,'The deadline uses the configured peer and local read limits.');
+  const pending=requests[1];
+  check(pending.signal===deadline.signal,'The POST uses the deadline signal.');
+  pending.reply({ok:true,json:()=>new Promise((resolve,reject)=>{
+   pending.signal.addEventListener('abort',()=>reject(pending.signal.reason),{once:true});
+  })});
+  await paint();
+  check(button.disabled && message.hidden,'The button stays disabled while the body is pending.');
+  deadline.abort(new DOMException('Deadline','TimeoutError'));
+  await paint();
+  check(!button.disabled && !message.hidden,'The deadline enables the button and shows a message.');
+  check(message.textContent==='The read timed out. Try again.','The deadline shows one retry message.');
   button.click();
-  requests[1].reply({ok:true,json:async()=>({state:'saved'})});
+  requests[2].reply({ok:true,json:async()=>({state:'saved'})});
   await paint();
   check(!document.querySelector('.lg-card'),'A successful read removes the empty card.');
   check(document.querySelector('.accounts-table'),'The Accounts table stays on the page.');
@@ -834,8 +856,6 @@ window.fetch=(url,options)=>{{
         with (patch.object(remote, "local_machine", return_value="fixture-mac-host"),
               patch.object(remote, "sys", SimpleNamespace(platform="darwin")),
               patch.object(accounts, "read_status", return_value=replace(leader_reading, rows=mac_rows)),
-              patch.object(agent_accounts, "claude_credentials",
-                           side_effect=agent_accounts.ClaudeCredentialsUnavailable("fixture has no current date")),
               patch.object(subprocess, "run", side_effect=AssertionError("unexpected process"))):
             self.assertEqual(remote.local_machine(), "fixture-mac-host")
             self.assertEqual(remote.this_machine(), "mac")

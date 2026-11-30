@@ -159,11 +159,17 @@ The next call sends reminders that the timer records after the previous call sta
 The Accounts page uses the timer's next request selector and reads only local data for the Logins card.
 The page hides the card when no login is due.
 **Read now** on the reminder host uses the Accounts POST action.
-The action reads both machines under the timer lock and ignores the timer interval.
+The action reads the latest saved usage on each machine under the timer lock.
+It skips the wait between timer exchanges.
+A new login appears after that machine's next usage read.
+In `config/agent_notes.toml`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
+On natedev, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
 A busy lock causes the action to refuse the request.
 The action updates the card in place when the read succeeds.
 The button stays disabled during the read.
-If the peer read fails, the card keeps the rows and shows a message.
+The server and browser use the sum of `login_peer_read_timeout_seconds` and `accounts_page_seconds` as the deadline.
+At the browser deadline, the button becomes available and the card shows a retry message.
+If the peer read fails, the card shows a message while a login is due.
 The other machine uses the copied dates for the next request.
 The timer and card match login dates by SSH alias.
 A changed local date can clear its own reported row before the next copy.

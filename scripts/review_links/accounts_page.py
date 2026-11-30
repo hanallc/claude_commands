@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
 import html
 import json
+from math import ceil
 import re
 from pathlib import Path
 from statistics import median
@@ -1403,6 +1404,12 @@ def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzin
     return '<section class="card mv-card" aria-label="Moves"><h2>Moves</h2>' + "".join(current) + archive + "</section>"
 
 
+def _login_read_seconds(settings: conf.ConfigRead) -> float:
+    peer_seconds = settings.whole("login_peer_read_timeout_seconds")
+    local_seconds = conf.read("review_links").number("accounts_page_seconds")
+    return peer_seconds + local_seconds
+
+
 def logins_board(reading: accounts.StatusReading) -> str:
     heading = '<section class="card lg-card"><h2>Logins</h2>'
     try:
@@ -1411,6 +1418,12 @@ def logins_board(reading: accounts.StatusReading) -> str:
         if not requests.current:
             return ""
         thresholds = login_sittings.LoginCardThresholds.read(settings)
+        if requests.can_read_now:
+            timeout_ms = ceil(_login_read_seconds(settings) * 1000)
+            heading = ('<section class="card lg-card"><div class="lg-heading"><h2>Logins</h2>'
+                       f'<button type="button" data-read-logins data-login-read-timeout-ms="{timeout_ms}">'
+                       'Read now</button></div>'
+                       '<p class="lg-next error" data-login-read-error role="status" hidden></p>')
     except (OSError, ValueError):
         return heading + '<p class="lg-next next-muted">Login requests unavailable.</p></section>'
     colors = accounts.role_colors()
@@ -1432,10 +1445,6 @@ def logins_board(reading: accounts.StatusReading) -> str:
                     f'on {html.escape(next_end.machine)}, {at:%a %m-%d}</p>')
     headers = "".join(f'<th class="left" scope="col">{name}</th>'
                       for name in ("account", "machine", "login ends", "action"))
-    if requests.can_read_now:
-        heading = ('<section class="card lg-card"><div class="lg-heading"><h2>Logins</h2>'
-                   '<button type="button" data-read-logins>Read now</button></div>'
-                   '<p class="lg-next error" data-login-read-error role="status" hidden></p>')
     return (heading + '<div class="scroll"><table aria-label="Logins">'
             + f'<thead><tr>{headers}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
             + upcoming + "</section>")
@@ -1444,10 +1453,8 @@ def logins_board(reading: accounts.StatusReading) -> str:
 def read_logins_now() -> Saved | Refused | SaveFailed:
     """Read login dates in a child process."""
     try:
-        peer_seconds = conf.read("accounts").whole("login_peer_read_timeout_seconds")
-        local_seconds = conf.read("review_links").number("accounts_page_seconds")
         done = subprocess.run((*CHILD[:2], "scripts.accounts.login_sittings", "read-now"),
-                              capture_output=True, timeout=peer_seconds + local_seconds, check=False)
+                              capture_output=True, timeout=_login_read_seconds(conf.read("accounts")), check=False)
     except (OSError, ValueError, subprocess.SubprocessError):
         return SaveFailed("The login dates could not be read.")
     if done.returncode == login_sittings.LoginReadExit.SAVED:
@@ -2243,19 +2250,21 @@ document.addEventListener('click',async event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-read-logins]') : null;
  if(!button || loginReading) return;
  const focused=button===document.activeElement;
+ const deadline=AbortSignal.timeout(Number(button.dataset.loginReadTimeoutMs));
  loginReading=true;
  button.disabled=true;
  loginReadError='';
  showLoginReadError();
  updates.abandon();
  try{
-  const response=await fetch(location.pathname,{method:'POST',
+  const response=await fetch(location.pathname,{method:'POST',signal:deadline,
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
    body:new URLSearchParams({read_logins:'now'})});
   const result=await response.json();
   if(!response.ok) throw new Error(result.reason || 'The login dates could not be read.');
  }catch(error){
-  loginReadError=error.message || 'The login dates could not be read.';
+  loginReadError=deadline.aborted ? 'The read timed out. Try again.'
+   : error.message || 'The login dates could not be read.';
   showLoginReadError();
  }finally{
   loginReading=false;
