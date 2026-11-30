@@ -352,7 +352,7 @@ linus 19:24 EST 11-29 (first in line): `test_serve.py` `test_new_item_publishes_
 
 Dropped 11-29 21:21 EST. origin/linus 61a7e8f690 records each packed snapshot, so the reply check finds a superseded version. The merge of origin/linus into raceitem (6f40e5f5eb) has the tree of origin/linus, so phase 31 adds no change.
 
-### Phase 32 — Messages to a producer arrive in groups (List 773)  · status: in merge run (tip 22ddf73d9a)
+### Phase 32 — Messages to a producer arrive in groups (List 773)  · status: done — on main 0049816b86 (batch bugH, 13:56 EST Nov 30)
 
 nate 11-29 23:39 and 23:40 EST, through morty and linus. Normal messages to a producer wait and arrive together as one delivery. The wait is a config value of 15 minutes. An urgent message arrives at once. Each input nate types in that producer tab starts the wait again. The grouping is always on. The separate message hold of the ad hoc review goes away, so one process remains. The skills that describe messages to producers describe the new way.
 
