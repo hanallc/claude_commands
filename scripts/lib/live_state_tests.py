@@ -224,7 +224,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/direct/test_verify_hold_signals.py", Access.PROCESS, Effect.READ,
                 "Check that the waiter and log readers from the verify fixture have ended.", (
-        (154, "test_sigint_before_placement_pid_is_saved_reaps_the_waiter",
+        (155, "test_sigint_before_placement_pid_is_saved_reaps_the_waiter",
          'self.assertFalse(Path(f"/proc/{placement_pid}").exists())'),
         (226, "test_hup_reaps_log_readers_when_the_output_pipe_is_full",
          'self.assertTrue(all(not Path(f"/proc/{pid}").exists() for pid in readers))'),
@@ -457,6 +457,11 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
          'send_process_group(group, signal.SIGTERM)'),
         (107, "test_reaping_waits_for_cleanup_before_delivering_the_saved_status",
          'send_process_group(group, signal.SIGTERM)'),
+    )),
+    *kept_sites("scripts/direct/test_verify_nix_shell.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
+                "Signal the sweep shell by its pidfd after checking that the test process is its parent.", (
+        (687, "test_signals_remove_the_script_copy_after_verify_transfers_it",
+         'signal.pidfd_send_signal(shell_fd, number)'),
     )),
     *kept_sites("scripts/lib/test_process_group.py", Access.PROCESS, Effect.READ,
                 "Read the caller's parent PID to check the signal refusal.", (
