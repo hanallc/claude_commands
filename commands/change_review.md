@@ -246,6 +246,7 @@ The file contains an array of items:
 Each item can set `list` to the path accepted by `--list`.
 For a showrunner check, copy `validation` from the validation message's ID.
 Omit `validation` for an ordinary user verdict.
+Batch verdicts use the same List report rules as single verdicts.
 All lists must be in one folder.
 Each row can appear only once per list in a batch.
 A repeated row reports `batch item <j>: row <id> is already item <i>` before any list write.

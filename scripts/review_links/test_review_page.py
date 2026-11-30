@@ -7227,6 +7227,42 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 assert isinstance(row.report, the_list.ListReport)
                 self.assertEqual((row.report.kind, row.report.words), (the_list.ReportKind.CHANGE, words))
 
+    def test_feedback_reply_appears_on_the_report_item_without_the_review_link(self) -> None:
+        keeper = fixture_member('producer', name='morty').id
+        owner = self.fixture.unit.id
+        first_key, key = 'page-owner/C2', 'page-owner/C1'
+        first_report = the_list.ListReport(the_list.ReportKind.CHANGE, first_key, 'Check the font.')
+        first = the_list.file_report(keeper, first_report, 'Check the font', owner=owner, producer=keeper,
+                                     unit='', source='test')
+        holder = the_list.link(keeper, f'L{first.number}', (key,), source='test')
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+
+        saved = cache.save(self.card_body(cache.get(), key, 'feedback', 'Check the margin.'), self.status)
+        assert isinstance(saved.delivery, change_page.MessageDelivery)
+        request = self.status.slots(saved.delivery.page, saved.delivery.row).question
+        assert isinstance(request, change_page.OpenFeedback)
+        words = 'The margin is wider now.'
+        self.assertTrue(change_page.answer_item(key, words, request.question_id, self.status))
+
+        original, report_item = the_list.records(keeper)
+        self.assertEqual(original, holder)
+        self.assertEqual(report_item.reviews, ())
+        self.assertEqual(report_item.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, 'Check the margin.'))
+        answer = review_page.answer_section(words)
+        self.assertEqual(list_page.render(self.root, include_counts=False).decode().count(answer), 1)
+        updates = list_page.render_review_updates(self.root, staff.snapshot(), {})
+        templates = re.finditer(r'<template data-list-review-key="([^"]+)"[^>]*>(.*?)</template>', updates)
+        self.assertEqual([match[1] for match in templates if answer in match[2]],
+                         [list_page.ListRecord(keeper, report_item).key])
+        for closed in (False, True):
+            with self.subTest(closed=closed):
+                if closed:
+                    _ = the_list.close(keeper, report_item.id, 'Finished', source='nate')
+                detail = list_page.saved_action_state(keeper, report_item.id, status=self.status, include_detail=True)
+                self.assertIn(answer, detail.get('detail_html', ''))
+                self.assertNotIn('data-list-review-card', detail.get('detail_html', ''))
+
     def test_failed_list_filing_leaves_a_change_return_ready_to_retry(self) -> None:
         keeper = fixture_member('producer', name='morty')
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
@@ -7625,7 +7661,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertEqual(review_items.ready_investigations(owner.id), 0)
         page = list_page.render(self.root, include_counts=False).decode()
         self.assertIn('Read the startup log.', page)
-        self.assertIn('The service starts.', page)
+        self.assertEqual(page.count(review_page.answer_section('The service starts.')), 1)
 
     def test_migrated_change_keeps_the_request_and_reply_on_the_list(self) -> None:
         keeper = fixture_member('producer', name='morty')

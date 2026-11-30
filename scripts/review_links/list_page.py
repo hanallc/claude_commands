@@ -1419,17 +1419,10 @@ type ImmediateReviewRecords = ReviewRecords | Literal[LinkedReviewRead.FROM_DISK
 type ReviewDisplay = ReviewRecords | Literal[LinkedReviewRead.AFTER_RENDER]
 
 
-def _validation_report(item: the_list.ListItem) -> the_list.ListReport | None:
-    report = item.report
-    if isinstance(report, the_list.ListReport) and report.kind is the_list.ReportKind.VALIDATION:
-        return report
-    return None
-
-
 def _review_detail_keys(item: the_list.ListItem) -> tuple[str, ...]:
     keys = linked_review_keys(item)
-    report = _validation_report(item)
-    if report is not None and report.evidence_key not in keys:
+    report = item.report
+    if isinstance(report, the_list.ListReport) and report.evidence_key not in keys:
         return (*keys, report.evidence_key)
     return keys
 
@@ -1451,12 +1444,19 @@ def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateR
     return records
 
 
-def _validation_result(item: the_list.ListItem, reviews: ReviewRecords) -> str:
-    report = _validation_report(item)
-    if report is not None and (review := reviews.get(report.evidence_key)) is not None:
+def _report_review_details(item: the_list.ListItem, reviews: ReviewRecords) -> str:
+    report = item.report
+    if not isinstance(report, the_list.ListReport) or (review := reviews.get(report.evidence_key)) is None:
+        return ''
+    words = review_items.list_reply(review)
+    if isinstance(source := review.source, review_items.InvestigationSource) and words == source.record.answer:
+        # The report already shows the native investigation answer.
+        words = ''
+    details = review_page.answer_section(words) if words else ''
+    if report.kind is the_list.ReportKind.VALIDATION:
         if problem := review_items.validation_problem(review, item.number, report.validation_log):
-            return review_page.section('Validation result', problem)
-    return ''
+            details += review_page.section('Validation result', problem)
+    return details
 
 
 def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetime) -> str:
@@ -1465,15 +1465,12 @@ def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetim
         if keys := linked_review_keys(item):
             cards = (review_card(identity, reviews) for identity in keys)
             links = '<p>' + review_summary(item, reviews, today) + '</p><p>' + ' · '.join(cards) + '</p>'
-            if isinstance(item.report, the_list.ListReport) and (review := reviews.get(item.report.evidence_key)):
-                if words := review_items.list_reply(review):
-                    links += review_page.answer_section(words)
-        links += _validation_result(item, reviews)
+        links += _report_review_details(item, reviews)
     return '<div data-list-review-links>' + links + '</div>'
 
 
 def render_review_updates(root: Path, members: staff.StaffSnapshot, review_records: ImmediateReviewRecords) -> str:
-    """Render Review links and validation results for items on the List."""
+    """Render Review links and report details for items on the List."""
     entries = [entry for entry in records() if _review_detail_keys(entry.item)]
     if not entries:
         return ""
@@ -1979,7 +1976,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
         saved["next_step_sort"] = progress.next_step.casefold()
     closed_detail = read_closed_detail and saved.get("detail_closed", False)
     reviews: ReviewRecords = {}
-    if (has_detail and _review_detail_keys(item)) or (closed_detail and _validation_report(item) is not None):
+    if (has_detail and _review_detail_keys(item)) or (closed_detail and report):
         try:
             reviews = linked_reviews(reading.root, members, review_records, (item,))
         except (OSError, ValueError, change_review.ChangeReviewError) as error:
@@ -1989,7 +1986,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     if closed_detail:
         entry = ListRecord(owner, item)
         can_read = the_list.question_can_mark_read(item, unread_answers)
-        sections = _validation_result(item, reviews)
+        sections = _report_review_details(item, reviews)
         if can_read:
             sections += panel_questions(item, local_today, unread_answers) + waiting_feedback_form(
                 entry, form_secret(reading.root), "", members, unread=True, mark=TopPriorityMark.HIDDEN)

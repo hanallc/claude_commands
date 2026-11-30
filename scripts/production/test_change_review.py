@@ -3297,6 +3297,46 @@ class ActionTest(unittest.TestCase):
         reviewed = change_review.review_snapshot(self.path).reviewed[0]
         self.assertEqual((reviewed[change_review.ITEM], reviewed["Verdict"]), (current.id, f"not works: {words}"))
 
+    def test_batch_failed_verdict_follows_the_review_link_after_all_rows_pass_checks(self) -> None:
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                        "--change", "Manual change", "--check", "Read", "--see", "Result"),
+                         (0, "C81\n", ""))
+        key = "change-review/C81"
+        original = change_review.pending(self.path)[-1][change_review.ITEM]
+        current = the_list.add(KEEPER_ID, "Current work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        current = the_list.link(KEEPER_ID, current.id, (key,), source="test")
+        old_item = the_list.load(KEEPER_ID, original)
+        words = "The shield is missing."
+        verdict = f"not works: {words}"
+        entry = {"op": "verdict", "production": DOC, "list": str(self.path), "row": "C81", "verdict": verdict}
+        stale = entry | {"row": "C76", "verdict": "works", "validation": "old-check"}
+        batch = self.path.parent / "batch.json"
+        before = self.path.read_bytes()
+        _ = batch.write_text(json.dumps([entry, stale]), encoding="utf-8")
+
+        code, output, error = run("batch", "--file", str(batch))
+
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("batch item 1: this row has no open question", error)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(the_list.load(KEEPER_ID, current.id), current)
+
+        _ = batch.write_text(json.dumps([entry]), encoding="utf-8")
+        code, _, error = run("batch", "--file", str(batch))
+        self.assertEqual((code, error), (0, ""))
+        saved = the_list.load(KEEPER_ID, current.id)
+        self.assertEqual(saved.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
+        self.assertEqual(saved.log[-1].what, the_list.ChangeVerdict(key, words))
+        self.assertEqual(saved.reviews, (key,))
+        self.assertEqual(the_list.load(KEEPER_ID, original), old_item)
+        reviewed = change_review.review_snapshot(self.path).reviewed[0]
+        self.assertEqual((reviewed[change_review.ITEM], reviewed["Verdict"]), (current.id, verdict))
+
+        code, output, error = run("batch", "--file", str(batch))
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("already has this verdict", output)
+        self.assertEqual(the_list.load(KEEPER_ID, current.id), saved)
+
     def test_add_and_backfill_ignore_a_list_number_in_a_change_trailer(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         repo, _, head = origin_commits(self.path.parent)
