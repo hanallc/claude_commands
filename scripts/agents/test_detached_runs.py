@@ -2146,7 +2146,6 @@ sys.exit(status)
                                 stream = connections.enter_context(connection.makefile("rb"))
                                 return connection, cast(dict[str, object], json.loads(stream.readline()))
 
-                            command_pid = 0
                             try:
                                 observed: dict[str, dict[str, object]] = {}
                                 command_connection: socket.socket | None = None
@@ -2177,9 +2176,9 @@ sys.exit(status)
                                 self.assertEqual(supervisor.wait(timeout=guard.remaining()),
                                                  1 if cancel is None else -cancel)
                             finally:
-                                for group in (supervisor.pid, command_pid):
-                                    with contextlib.suppress(ProcessLookupError, ValueError):
-                                        process_group.send_process_group(group, signal.SIGKILL)
+                                if supervisor.poll() is None:
+                                    supervisor.kill()
+                                # ExitStack closes the command's control socket.
                                 _ = supervisor.wait(timeout=guard.remaining())
                         address.unlink()
                         record = cast(detached_run_record.RunRecord, json.loads(path.read_text()))

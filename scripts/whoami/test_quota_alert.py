@@ -720,16 +720,15 @@ always=always-there
         owner = fixture_member("producer", name="boss of bosses")
         sessions = self.root / "sessions"
         sessions.mkdir()
-        parent = os.getppid()
-        grandparent = parent + 1000
-        with mock.patch.object(quota_alert, "SESSIONS", sessions), mock.patch.object(
-            subprocess, "run", side_effect=[
-                subprocess.CompletedProcess(["ps"], 0, str(grandparent), ""),
-                subprocess.CompletedProcess(["ps"], 0, "1", ""),
-                subprocess.CompletedProcess(["ps"], 0, str(grandparent), ""),
-                subprocess.CompletedProcess(["ps"], 0, str(grandparent), ""),
-            ]
-        ):
+        parent, grandparent = 12001, 12002
+        with (mock.patch.object(quota_alert, "SESSIONS", sessions),
+              mock.patch.object(os, "getppid", return_value=parent),
+              mock.patch.object(subprocess, "run", side_effect=[
+                  subprocess.CompletedProcess(["ps"], 0, str(grandparent), ""),
+                  subprocess.CompletedProcess(["ps"], 0, "1", ""),
+                  subprocess.CompletedProcess(["ps"], 0, str(grandparent), ""),
+                  subprocess.CompletedProcess(["ps"], 0, str(grandparent), ""),
+              ])):
             self.assertIsNone(quota_alert.current_session())
             # Two levels up, so the walk past a parent with no session file is exercised.
             _ = (sessions / f"{grandparent}.json").write_text(json.dumps({"name": "stale registry label", "sessionId": owner.current_session}))

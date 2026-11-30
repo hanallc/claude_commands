@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
 import subprocess
@@ -21,6 +22,8 @@ from unittest import mock
 from scripts.aws_target import aws_trial, cloud_gate, gate_box, gate_source, ledger
 from scripts.aws_target import test_aws_trial as trial_tests
 from scripts.aws_target.ledger_test_support import write_gate_config
+from scripts.direct.wait_for_test_state import wait_until
+from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.python_startup import sitecustomize as python_startup
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import gate
@@ -1061,26 +1064,43 @@ elif name == 'runuser':
         curl = tools / 'curl'
         _ = curl.write_text('#!/bin/sh\ncat > /dev/null\nprintf 200\nif [ ! -e "$box_dir/upload-pid" ]; then\n'
                             + '    echo $$ > "$box_dir/upload-pid.new"\n    mv "$box_dir/upload-pid.new" "$box_dir/upload-pid"\n'
-                            + '    sleep 0.5\n    echo pusher >> "$box_dir/puts"\nelse\n    echo final >> "$box_dir/puts"\nfi\n')
+                            + '    read -r proceed <&3 || exit 1\n    sleep 0.5\n    echo pusher >> "$box_dir/puts"\n'
+                            + 'else\n    echo final >> "$box_dir/puts"\nfi\n')
         curl.chmod(0o700)
         _ = (box / 'boot.log').write_text('2026-11-29T00:00:00Z stage=boot\n')
-        # As in the boot, the output goes to the boot log, so no upload holds the test pipes open.
+        # Keep the log output in the boot log.
         script = (f'set -eu\nbox_dir={shlex.quote(str(box))}\nexport box_dir\nexec >> "$box_dir/boot.log" 2>&1\n'
+                  + 'exec 3<&0 </dev/null\n'
+                  + 'kill() { builtin kill "$@" || return; touch "$box_dir/loop-stopped"; }\n'
                   + 'safe_gate_record() {\n    cat\n}\n' + gate_box.SHELL_CURL
                   + gate_box.boot_trap('boot-error', 'boot-error', production=False)
                   + gate_box.log_push_loop({}, 0.01)
-                  + 'until [ -e "$box_dir/upload-pid" ]; do sleep 0.01; done\nexit 1\n')
-        reply = subprocess.run(['bash', '-c', script], text=True, capture_output=True, check=False,
-                               timeout=TEST_HANG_GUARD_SECS, env={**os.environ, 'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}'})
-        self.assertEqual(reply.returncode, 1, (box / 'boot.log').read_text())
-        # The upload of the loop ends first; the final log PUT and the error record PUT follow it.
+                  + 'until [ -e "$box_dir/upload-owned" ]; do sleep 0.01; done\nexit 1\n')
+        process = subprocess.Popen(['bash', '-c', script], text=True, stdin=subprocess.PIPE,
+                                   env={**os.environ, 'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}'})
+        upload_fds: list[int] = []
+        try:
+            started = box / 'upload-pid'
+            wait_until(started.exists, box, timeout=10)
+            # Open the descriptor before the boot trap stops the upload's parent.
+            if sys.platform == 'linux':
+                upload_fd = open_descendant_pidfd(int(started.read_text()))
+                self.addCleanup(os.close, upload_fd)
+                upload_fds.append(upload_fd)
+            (box / 'upload-owned').touch()
+            wait_until((box / 'loop-stopped').exists, box, timeout=10)
+            _ = process.communicate('proceed\n', timeout=10)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, 1, (box / 'boot.log').read_text())
         puts = (box / 'puts').read_text().split()
         self.assertEqual(puts[0], 'pusher')
         self.assertEqual(set(puts[1:]), {'final'})
-        upload = Path('/proc') / (box / 'upload-pid').read_text().strip() / 'stat'
-        # An ended upload can stay a zombie until its new parent reaps it.
-        state = upload.read_text().rpartition(')')[2].split()[0] if upload.exists() else 'gone'
-        self.assertIn(state, ('gone', 'Z'))
+        for upload_fd in upload_fds:
+            self.assertEqual(select.select([upload_fd], [], [], 0)[0], [upload_fd],
+                             "The original upload process must have exited.")
 
 
 class GateResourcesTests(unittest.TestCase):

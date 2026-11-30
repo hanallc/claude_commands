@@ -4,14 +4,18 @@ from __future__ import annotations
 import os
 import select
 import signal
+import tempfile
 import time
 import unittest
 from collections.abc import Generator
 from contextlib import contextmanager
+from pathlib import Path
+from typing import cast
 from unittest import mock
 
 from scripts.lib import conf
 from scripts.lib.process_stop import ProcessLifetime
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import codex_hard_stop
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
 
@@ -125,6 +129,9 @@ class CodexHardStopTests(unittest.TestCase):
                 send.assert_not_called()
 
     def test_pinned_stop_signals_only_the_matching_process_and_checks_its_exit(self) -> None:
+        config = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(config / "shutdown.conf", "kill_grace_seconds=5\n")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)})))
         for exit_order in ("one match", "all exit", "one still alive"):
             with self.subTest(exit_order=exit_order), isolated_hard_stop() as root:
                 target, other, child, parent = 12001, 12002, 12003, 12004

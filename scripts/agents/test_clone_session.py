@@ -57,7 +57,7 @@ class CloneCommandTests(StaffTestCase):
     def setUp(self) -> None:
         super().setUp()
         _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, {
-            "CONF_DIR": str(Path(scratch.__file__).resolve().parents[2] / "config"),
+            "CONF_DIR": str(Path(__file__).resolve().parents[2] / "config"),
             copy_record.ROOT_ENV: str(self.root / "scratch"),
             session_folder.ROOT_ENV: str(self.root / "session"),
         })))

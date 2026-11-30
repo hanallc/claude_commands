@@ -1083,7 +1083,7 @@ A batch can contain one item.
    Resume checkpoint merges only when the arguments and commits match the record and an unpushed checkpoint belongs to the batch.
    Identify checkpoint merges by their subjects and second parents.
    If the record is missing or differs, refuse the batch and tell the requester how to start again.
-   Remove the record after the push or when the batch ends without unpushed merges.
+   Remove the record after publication or when the batch ends without unpushed merges.
    If record removal fails, report a warning and continue.
    Resume each item that the merge branch already contains through the single command's route, in file order.
 3. Retain the starting tip and whether a merge is unfinished.
@@ -1105,7 +1105,7 @@ Any item's `--cancel-prior` applies to the shared push.
 Review-list publication, style notification, checkout announcement, and Mac promotion run once for the batch.
 Each merge retains its own review ownership and completion record.
 
-A hold, failure, or cancellation ends a fresh batch and returns each row to its requester.
+A hold, unresolved failure, or cancellation returns each pending row to its requester.
 When a row holds during its checks, each later notice names the held row and says that the later row did not run.
 Before each gate run, record the tested tip and each row's selected commands in memory.
 For attribution, compare a merged row with its merge's first parent.
@@ -1113,6 +1113,27 @@ Compare an unmerged row with the destination tip before preparation.
 A red report names the failed test step and says whether the row selects it.
 If command selection failed for a row, report unknown changed paths and include the error.
 The batch stops at the first failed test command.
+
+If a fresh batch gate names red modules, the batch runs those modules on pinned main in a numbered copy.
+It probes unpublished checkpoints separately on the same base and tests the rows with the most changed module paths first.
+The probes request only natedev for gate placement.
+The batch drops a row only if the base passes and that row alone reproduces every red module.
+The batch stops if the base, a survivor, or the starting tip contains the dropped checkpoint.
+A batch gate or probe treats a module that passes on rerun alone as red.
+The batch keeps the test log in buildlog and rolls back the original batch.
+It keeps the full batch resume record while it rebuilds the survivors.
+It records the dropped row's result and removes that row from the running land.
+It keeps the drop decision in memory for this run.
+It rebuilds survivors in order and runs every configured merge command.
+A red survivor gate stops the batch. The existing main advance policy also applies to survivors.
+If a survivor rebuild stops before publication, resend the same full batch.
+Only a fresh batch can drop a row.
+A matching resend resumes merged rows through the single checkpoint command.
+If a resumed gate reports red, the batch returns every pending row for retry.
+If all resumed rows pass, the batch merges the remaining rows as one batch.
+Exit 0 includes a batch that publishes its survivors. Read its `send <unit>:` lines for each row's result.
+Exit 1 reports a failed batch. Exit 77 reports a tree change.
+
 The next queued item can proceed after the batch exits.
 Before publication, the shared stop attempts to restore the starting tip.
 The batch record lists each row tip.

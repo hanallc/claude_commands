@@ -1,6 +1,7 @@
 """Test process counts and module costs with private test modules."""
 from __future__ import annotations
 
+from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.checkout_test_support import copy_test_runner
 
 from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
@@ -777,11 +778,9 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
             process = subprocess.Popen([str(Path(task_cpu.__file__).resolve().parents[1] / "lib/py"), str(tracer)], pass_fds=(writer.fileno(),),
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             writer.close()
-            child = 0
             try:
                 reader.settimeout(TEST_HANG_GUARD_SECS)
-                child = int(reader.recv(32))
-                descriptor = os.pidfd_open(child)
+                descriptor = open_descendant_pidfd(int(reader.recv(32)))
                 try:
                     process.terminate()
                     stdout, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
@@ -790,13 +789,13 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
                     ended.register(descriptor, select.POLLIN)
                     self.assertTrue(ended.poll(int(TEST_HANG_GUARD_SECS * 1000)), "The traced task did not end")
                 finally:
-                    os.close(descriptor)
-            finally:
-                if child:
                     try:
-                        os.kill(child, signal.SIGKILL)
+                        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+                    finally:
+                        os.close(descriptor)
+            finally:
                 if process.poll() is None:
                     process.kill()
                 _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
@@ -965,15 +964,21 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
             folder = tree / "scripts" / "fixture"
             folder.mkdir(parents=True)
             pids = tree / "pids"
+            lifeline = tree / "lifeline"
+            os.mkfifo(lifeline)
             _ = (folder / "test_orphan.py").write_text(
                 "import pathlib, subprocess, sys, unittest\n"
                 + "class Orphan(unittest.TestCase):\n"
                 + "    def test_orphan(self):\n"
-                + "        child=subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'], "
-                + "start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                + "        child=subprocess.Popen([sys.executable, '-c', "
+                + "'import sys; open(sys.argv[1], \"rb\").read()', "
+                + f"{str(lifeline)!r}], start_new_session=True, stdin=subprocess.DEVNULL, "
+                + "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
                 + f"        with pathlib.Path({str(pids)!r}).open('a') as output: output.write(str(child.pid)+'\\n')\n"
                 + "        self.assertIsNone(child.poll())\n", encoding="utf-8")
-            try:
+            with ExitStack() as cleanup:
+                _ = cleanup.enter_context(lifeline.open("r+b", buffering=0))
+                _ = cleanup.callback(lifeline.unlink)
                 output = io.StringIO()
                 with redirect_stdout(output):
                     status = module_cost.main(["--tree", str(tree), "fixture/test_orphan.py"])
@@ -983,13 +988,6 @@ with (mock.patch.object(module_cost, 'supervise', side_effect=stall),
                 for pid in children:
                     with self.assertRaises(ProcessLookupError):
                         os.kill(pid, 0)
-            finally:
-                if pids.is_file():
-                    for line in pids.read_text().splitlines():
-                        try:
-                            os.kill(int(line), signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
 
     @unittest.skipUnless(sys.platform == "linux", "Linux is required")
     def test_ranks_commands_by_their_cpu_and_reports_unassigned_cpu(self) -> None:

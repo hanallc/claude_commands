@@ -1007,13 +1007,15 @@ class BuildFolderTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "fork"), "fork is unavailable")
     def test_editable_git_children_do_not_inherit_the_lease(self) -> None:
+        from scripts.lib.process_group import fixture_process_lifeline
+
         source, tip, bare = self.editable_source()
         real_git = shutil.which("git")
         assert real_git is not None
         commands = self.root / "commands"
         commands.mkdir()
         fake_git = commands / "git"
-        _ = fake_git.write_text(f"#!{sys.executable}\n" + """import os, pathlib, signal, sys
+        _ = fake_git.write_text(f"#!{sys.executable}\n" + """import os, pathlib, sys
 arguments = sys.argv[1:]
 if arguments[:1] == ['clone'] or arguments[2:4] == ['worktree', 'add']:
     child = os.fork()
@@ -1022,7 +1024,8 @@ if arguments[:1] == ['clone'] or arguments[2:4] == ['worktree', 'add']:
         for descriptor in (0, 1, 2):
             os.dup2(sink, descriptor)
         os.close(sink)
-        signal.pause()
+        with open(os.environ['EDITABLE_GIT_LIFELINE'], 'rb') as control:
+            control.read(1)
         os._exit(0)
     pathlib.Path(os.environ['EDITABLE_GIT_CHILD_PID']).write_text(str(child))
 os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arguments])
@@ -1032,25 +1035,21 @@ os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arg
             with self.subTest(remote=remote):
                 path = self.root / f"editable-child-{remote}"
                 pid_file = self.root / f"git-child-{remote}.pid"
+                lifeline = self.root / f"git-child-{remote}.fifo"
                 request: folders.EditableRepositoryRequest = (
                     folders.RemoteEditableRepository(path, bare.as_uri(), "main", 1) if remote else
                     folders.LinkedEditableRepository(path, source, folders.NewWorktreeBranch("child-lease", tip)))
-                try:
+                with fixture_process_lifeline(lifeline):
                     with mock.patch.dict(os.environ, {
                         "PATH": str(commands) + os.pathsep + os.environ["PATH"],
                         "EDITABLE_REAL_GIT": real_git, "EDITABLE_GIT_CHILD_PID": str(pid_file),
+                        "EDITABLE_GIT_LIFELINE": str(lifeline),
                     }):
                         self.assertEqual(folders.create_build_folder(request), path)
                     self.assertTrue(pid_file.is_file())
                     os.kill(int(pid_file.read_text()), 0)
                     self.assertEqual((path / "source.txt").read_text(), "committed source\n")
                     self.assertEqual(folders.build_folder_state(path), "free")
-                finally:
-                    if pid_file.exists():
-                        try:
-                            os.kill(int(pid_file.read_text()), signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
 
     def test_editable_repository_releases_the_lease_while_its_creator_is_alive(self) -> None:
         source, tip, _ = self.editable_source()
@@ -2781,7 +2780,12 @@ assert not loaded, loaded
         self.assertEqual(conf.read(admission).values(), conf.read(ADMISSION_CONFIG_FIXTURE).values())
         for source in sources.glob("*.conf"):
             if source.name != ADMISSION_CONFIG_FIXTURE.name:
-                self.assertEqual((config.parent / source.name).read_bytes(), source.read_bytes())
+                expected = source.read_bytes()
+                if source.name == config.name:
+                    private = os.fsencode(copied.resolve() / "build")
+                    expected = expected.replace(b"roots.build=~/build", b"roots.build=" + private)
+                    expected = expected.replace(b"roots.build.natedev=/build", b"roots.build.natedev=" + private)
+                self.assertEqual((config.parent / source.name).read_bytes(), expected)
         _ = write_config_fixture(config, "prefixes.admit-test=admit-test-\nroots.system=/tmp\n")
         original = config.read_text()
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
