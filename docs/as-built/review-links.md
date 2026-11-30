@@ -152,7 +152,8 @@ The notice includes any words the user enters.
 An empty or blank box sends the notice with no words.
 The box accepts up to 10,000 characters.
 Both verdicts clear the repair instructions from Next step.
-A saved Not fixed verdict returns the item to Working.
+A saved Not fixed verdict puts the item under All and Working while the owner and producer receive the notice.
+The row stays off all chips during Undo. The row returns when Undo ends, including when the server rejects Undo.
 The action releases a direct link that kept the item visible outside the selected filter.
 The browser stores the signed Not fixed request and its hold ID before sending.
 The card keeps Not fixed available after an unknown result, including after a reload.
@@ -160,6 +161,13 @@ A confirmed Undo of the original hold or an exact refusal ends the request befor
 A refusal keeps the draft so the user can correct it and start a new request.
 A retry sends the original words and keeps any newer edits in the draft.
 The List receipt identifies the exact request and distinguishes acceptance from confirmed delivery.
+The hold reports the saved row while delivery is pending.
+The hold stores the final delivery outcome and any refusal reason.
+A retry reads the original hold if the browser has not received its result.
+A code restart waits for the replay to finish.
+A sender timeout shows that the item was saved and delivery is unconfirmed.
+A definite delivery failure shows the sender's reason.
+When the row leaves the selected chip, Studio shows pending delivery, a timeout, or a refusal below the chips.
 Confirmed delivery clears the draft if it still contains the unchanged submitted words.
 When Tell or Ask clears the draft, the browser also clears its stored copy.
 Server recovery retries pending notices with the same delivery key.
