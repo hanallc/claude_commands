@@ -26,7 +26,8 @@ from scripts.lib import atomic_file, legacy_identity, models_registry
 from scripts.production import staff
 
 # The launch environment a resume must give back. Credentials never enter the record.
-KEPT_NAMES = frozenset({"ENABLE_TOOL_SEARCH", PROBE_ENV})
+BERTH_SESSION_ENV = "CARGO_BERTH_SESSION_ID"
+KEPT_NAMES = frozenset({"ENABLE_TOOL_SEARCH", BERTH_SESSION_ENV, PROBE_ENV})
 # Claude flags whose value the resume repeats; every other argument stays out of the record.
 NAME_FLAGS = frozenset({"-n", "--name"})
 MODEL_FLAGS = frozenset({"--model"})
@@ -391,7 +392,11 @@ def current_launch(entry: PaneLaunch, record: staff.StaffSnapshot) -> CurrentLau
     if isinstance(reference, NativeLaunchReference):
         if "session_id" not in entry:
             raise ValueError(f"{reference.session}: staff member is unavailable")
-        return cast(CurrentLaunch, entry.copy())
+        from scripts.worktree.worktree_records import resolve_saved_path
+
+        current = cast(CurrentLaunch, entry.copy())
+        current["cwd"] = str(resolve_saved_path(Path(current["cwd"])))
+        return current
     owner = record.by_id(reference.id)
     if owner is None:
         raise ValueError(f"{reference.id}: staff member is unavailable")

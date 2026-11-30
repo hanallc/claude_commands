@@ -14,11 +14,12 @@ import sys
 import time
 import subprocess
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -27,7 +28,7 @@ from unittest.mock import ANY, patch
 from weakref import finalize
 
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import fake_unit_host, staff, worker_admission
+from scripts.production import fake_unit_host, staff, test_holds, worker_admission
 from scripts.production.production_doc import EnrolledPaths
 from scripts.herdr import herdr_types
 from scripts.agents import pane_record, restart, stop_resume
@@ -147,16 +148,18 @@ class PaneWorld(herdr.Herdr):
                           + "# range: 1..600\nworker_first_turn_seconds=120\n"
                           + "# range: 0.01..600\nworker_publish_lock_seconds=15\n"
                           + "# range: 1..600\npane_agent_start_seconds=90\n")
-        write_text_atomic(config / "shutdown.conf", "# whole: 1..300\nstop_grace_seconds=2\n# whole: 1..300\nkill_grace_seconds=2\n# whole: 1..300\nmove_stop_margin_seconds=2\n")
+        _ = write_config_fixture(config / "shutdown.conf",
+            "stop_grace_seconds=2\nkill_grace_seconds=2\nmove_stop_margin_seconds=2\nworker.stop_attempts=2\n")
+        _ = write_config_fixture(config / "production.conf", "worker.history_bytes=65536\n")
         _ = write_config_fixture(config / "codex_daemon.conf", "# range: 0.001..\ntimeout_seconds=1\n"
                           + "agents_slice=app-agents.slice\n")
         _ = write_config_fixture(config / "script_prompts.conf", "# whole: 1..\nmax_records=4096\n")
-        for name in ("detached_runs.conf", "postmaster.conf", "user_zone.conf"):
+        for name in ("detached_runs.conf", "postmaster.conf", "staff.conf", "user_zone.conf"):
             _ = write_config_fixture(config / name)
-        registry = write_registry(config / "models.conf")
+        _ = write_registry(config / "models.conf")
         _ = cast(object, test.enterContext(patch.dict(os.environ, {
             "XDG_STATE_HOME": str(test.root / "state"), "CONF_DIR": str(config),
-            "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
+            "MODELS_CONFIG_PUBLISH": "0",
             "HERDR_PROC": str(test.root / "proc"), "HERDR_PLATFORM": "linux",
             "HERDR_PANE_RECORD_DIR": str(test.root / "pane-records"),
             "CLAUDE_CONFIG_DIR": str(test.root / "claude"), "CODEX_HOME": str(test.root / "codex"),
@@ -1097,6 +1100,19 @@ class WorkerPaneTests(StaffTestCase):
         link.symlink_to(foreign / unit_runs.STATE_FILE)
         self.assertEqual(worker_panes.worker_run(result.row), first)
 
+    def test_worker_admission_keeps_the_parent_run_when_no_run_is_supplied(self) -> None:
+        first = self.worker_run("a-first", "unit", self.parent.current_session, director_run=True)
+        supplied = self.worker_run("z-supplied", "unit", self.parent.current_session)
+        for name, value, expected in (("implicit", "", first), ("explicit", str(supplied), supplied)):
+            with (self.subTest(supplied=value),
+                  patch.dict(os.environ, {"UNIT_RUN_DIR": value, "PLAN_DELEGATE_BOARD_DIR": ""})):
+                opened = self.start(name)
+                self.assertIsInstance(opened, worker_panes.OpenWorker)
+                assert isinstance(opened, worker_panes.OpenWorker)
+                self.assertEqual(self.world.requests[-1][2]["UNIT_RUN_DIR"], str(expected))
+                directories = worker_panes.worker_run_directories(staff.snapshot())
+                self.assertEqual(directories.by_worker[opened.row.id][0], expected)
+
     def test_worker_run_checks_the_recorded_dispatch_with_the_supplied_staff(self) -> None:
         row = self.worker("before-rename")
         _ = self.recorded_dispatch(row, "completed", at=20)
@@ -1533,6 +1549,38 @@ class WorkerPaneTests(StaffTestCase):
                     self.assertEqual(self.world.requests[-1][2][key], str(destination))
                     self.assertIn(str(first.row.current_session), self.world.requests[-1][1])
                 self.assertEqual(self.world.closed, [])
+
+    def test_standalone_start_and_resume_keep_the_recorded_phase_session(self) -> None:
+        run = self.run_state()
+        opened = self.start()
+        assert isinstance(opened, worker_panes.OpenWorker)
+        key = "CARGO_BERTH_SESSION_ID"
+        expected = f"{self.parent.current_session}.phase-earlier"
+        self.assertEqual(self.world.requests[-1][2].get(key), expected)
+        entries = pane_launch.read(pane_launch.record_directory() / f"{self.world.session}.json")
+        self.assertEqual(entries[opened.pane]["environment"].get(key), expected)
+
+        path = run / "progress_history_state.json"
+        state = cast(dict[str, object], json.loads(path.read_text()))
+        phases = cast(list[dict[str, object]], state["open_phases"])
+        phases.append({"id": "later", "instance_id": "later-phase", "status": "active"})
+        write_text_atomic(path, json.dumps(state))
+        self.assertTrue(self.world.stop(opened.row, self.world))
+        retained = self.start()
+        assert isinstance(retained, worker_panes.OpenWorker)
+        self.assertEqual(self.world.requests[-1][2].get(key), expected)
+
+        state["pass"] = {opened.row.name: {"instance_id": "dispatch-impl", "worker_id": opened.row.id,
+                                         "team_slot": opened.row.name, "kind": "impl", "status": "active",
+                                         "phase": {"id": "earlier", "instance_id": "earlier-phase"}}}
+        write_text_atomic(path, json.dumps(state))
+        self.assertTrue(self.world.stop(retained.row, self.world))
+        account = accounts.CodexWorkersAccount("codex2", self.root / "codex2")
+        resumed = self.start(account=account)
+        assert isinstance(resumed, worker_panes.OpenWorker)
+        self.assertEqual((resumed.terminal, resumed.row.current_session), (opened.terminal, opened.row.current_session))
+        self.assertEqual(self.world.requests[-1][2].get(key), expected)
+        self.assertEqual(self.world.requests[-1][2]["CODEX_HOME"], str(account.home))
 
     def test_unreadable_launch_environment_without_a_current_dispatch_is_uncertain(self) -> None:
         for status in ("missing", "completed", "refused", "error"):
@@ -3098,12 +3146,19 @@ class WorkerPaneTests(StaffTestCase):
         self.assertEqual(self.world.launches, [])
 
     def test_no_worker_mode_cli_starts_no_worker(self) -> None:
-        with (patch.dict(os.environ, {"CODEX_THREAD_ID": self.parent.current_session}),
-              patch.object(quota_state, "no_worker_mode", return_value=True)):
-            code, output, errors = self.command("start-or-resume", "new", "--role", "impl")
-        self.assertEqual((code, output, errors),
-                         (worker_panes.ExitCode.REFUSED, "", f"worker_panes.py: {quota_state.NO_WORKER_START}\n"))
-        self.assertEqual(self.world.launches, [])
+        test_holds.write_holds_config(self.root / "conf")
+        until = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)
+        hold_reason = f'a hold of nate is in force until {until.isoformat()}: "{test_holds.WORKER_HOLD_QUOTE}"; no worker starts'
+        for no_worker_mode, reason in ((True, quota_state.NO_WORKER_START), (False, hold_reason)):
+            with (self.subTest(reason=reason), patch.dict(os.environ, {"CODEX_THREAD_ID": self.parent.current_session}),
+                  patch.object(quota_state, "no_worker_mode", return_value=no_worker_mode)):
+                if not no_worker_mode:
+                    added = test_holds.add_fixture_hold("workers", self.root / "source.jsonl", until)
+                    self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+                code, output, errors = self.command("start-or-resume", "new", "--role", "impl")
+                self.assertEqual((code, output, errors),
+                                 (worker_panes.ExitCode.REFUSED, "", f"worker_panes.py: {reason}\n"))
+                self.assertEqual(self.world.launches, [])
 
     def test_showrunner_can_start_a_worker(self) -> None:
         main, integration, run = (self.root / name for name in ("main", "integration", "review-run"))
@@ -3485,6 +3540,55 @@ class WorkerPaneTests(StaffTestCase):
         self.assertEqual(self.world.layouts["w1:t1"], expected)
         self.assertEqual(self.world.closed, [])
 
+    def test_open_waits_for_the_layout_slot_and_succeeds_if_it_stays_busy(self) -> None:
+        self.assertIsInstance(self.start("first"), worker_panes.OpenWorker)
+        tab = "w1:t1"
+        key = sha256(f"layout:{self.world.session}:{tab}".encode()).hexdigest()
+        slot = staff.record_path().parent / "rows" / f"{key}.lock"
+        holder = {"pid": os.getpid(), "command": "close the previous worker"}
+        config = self.root / "conf/direct.conf"
+        settings = config.read_text()
+        flock = fcntl.flock
+
+        for name, releases, seconds in (("second", True, 1), ("third", False, 0.05)):
+            with self.subTest(releases=releases), slot.open("wb", buffering=0) as held:
+                write_text_atomic(config, settings.replace("worker_publish_lock_seconds=15",
+                                                          f"worker_publish_lock_seconds={seconds}"))
+                before = len(self.world.layout_changes)
+                busy = False
+                flock(held, fcntl.LOCK_EX)
+                _ = held.write(json.dumps(holder).encode())
+
+                def acquire(handle: int | worker_lifecycle.LockFileDescriptor, mode: int) -> None:
+                    nonlocal busy
+                    try:
+                        flock(handle, mode)
+                    except BlockingIOError:
+                        if str(cast(object, getattr(handle, "name", ""))) == str(slot):
+                            busy = True
+                            if releases:
+                                flock(held, fcntl.LOCK_UN)
+                        raise
+
+                with patch.object(fcntl, "flock", side_effect=acquire), redirect_stderr(io.StringIO()) as notes:
+                    result = self.start(name)
+                self.assertIsInstance(result, worker_panes.OpenWorker, notes.getvalue())
+                self.assertTrue(busy)
+                assert isinstance(result, worker_panes.OpenWorker)
+                self.assertEqual(staff.by_id(result.row.id), result.row)
+                self.assertIn(result.pane, self.world.locations)
+                if releases:
+                    self.assertGreater(len(self.world.layout_changes), before)
+                    self.assertEqual(notes.getvalue(), "")
+                else:
+                    self.assertEqual(len(self.world.layout_changes), before)
+                    self.assertEqual(notes.getvalue().splitlines(), [
+                        f"herdr {self.world.session}:{tab}: skipped worker layout. "
+                        + f"The slot holder is pid {os.getpid()}: close the previous worker.",
+                    ])
+        self.assertEqual(len(self.world.launches), 3)
+        self.assertEqual(self.world.closed, [])
+
     def test_start_rerun_finishes_layout_after_a_failed_layout_read(self) -> None:
         for name in ("a", "b", "c"):
             self.assertIsInstance(self.start(name), worker_panes.OpenWorker)
@@ -3502,9 +3606,10 @@ class WorkerPaneTests(StaffTestCase):
                 raise OSError("interrupted before layout")
             return request(method, **params)
 
-        with patch.object(self.world, "socket_request", side_effect=interrupt):
-            with self.assertRaises(OSError):
-                _ = self.start("c")
+        with patch.object(self.world, "socket_request", side_effect=interrupt), redirect_stderr(io.StringIO()) as notes:
+            opened = self.start("c")
+        self.assertIsInstance(opened, worker_panes.OpenWorker)
+        self.assertIn("interrupted before layout", notes.getvalue())
         started = self.observation(row)
         self.assertIsInstance(started, worker_panes.OpenWorker)
         assert isinstance(started, worker_panes.OpenWorker)
@@ -3673,6 +3778,7 @@ class WorkerPaneTests(StaffTestCase):
                 self.assertEqual(arguments[arguments.index("--model") + 1],
                                  models_registry.launch_settings("direct", "impl", family).model)
                 self.assertEqual(environment["CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"], str(target))
+                self.assertEqual(environment.get("CARGO_BERTH_SESSION_ID"), f"{self.parent.current_session}.phase-earlier")
 
     def test_account_move_to_the_current_account_does_nothing(self) -> None:
         from scripts.accounts import pane_moves

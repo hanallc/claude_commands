@@ -14,11 +14,9 @@ import json
 import os
 import select
 import shutil
-import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 from time import monotonic as wall_monotonic
 import unittest
@@ -31,12 +29,12 @@ from pathlib import Path
 from typing import ClassVar, cast, override
 from zoneinfo import ZoneInfo
 
-from scripts.agents import detached_runs
+from scripts.agents import detached_run_record, detached_runs
 from scripts.build_hold.build_hold_test_support import write_holder
 from scripts.buildlog.test_holds import write_mac_block
 from scripts.lib import unit_runs
 from scripts.lib.test_models_registry import write_registry
-from scripts.lib.process_group import send_process_group
+from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -224,7 +222,7 @@ class StallWatchTests(unittest.TestCase):
     @classmethod
     @override
     def setUpClass(cls) -> None:
-        cls.listener_root = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="sw-peers-", dir="/tmp")))
+        cls.listener_root = Path(cls.enterClassContext(short_socket_directory("sw-peers-")))
         cls.listeners = []
         cls.addClassCleanup(cls.close_listeners)
 
@@ -263,7 +261,7 @@ class StallWatchTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sw-", dir="/tmp")))
+        self.root = Path(self.enterContext(short_socket_directory("sw-")))
         _ = cast(object, self.enterContext(mock.patch.multiple(
             unit_runs, RUN_ROOT=self.root / "held", FORMER_RUN_ROOT=self.root / "former-held")))
         configuration = {
@@ -276,8 +274,7 @@ class StallWatchTests(unittest.TestCase):
         }
         for name, contents in configuration.items():
             _ = (self.root / f"{name}.conf").write_text(contents)
-        self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.root),
-            "STAFF_CONFIG": str(self.root / "staff.conf")}))
+        self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}))
         self.environment["HERDR_PANE_RECORD_DIR"] = str(self.root / "pane-records")
         self.enterContext(isolated_staff_file(self.root / "staff.json", self.environment))
         self.bin = self.root / "bin"
@@ -322,7 +319,6 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
             "CODEX_HOME": str(self.root / "codex"),
             "HOME": str(self.root),
             "PATH": f"{self.bin}:{os.environ.get('PATH', '')}",
-            "SHOWRUNNERS_CONFIG": str(self.config),
             "NOTIFIER_STATE_DIR": str(self.notifier),
             "HERDR_PANE_RECORD_DIR": str(self.root / "pane-records"),
             "UNIT_HISTORY_DIR": str(self.root / "history"),
@@ -927,8 +923,7 @@ runpy.run_path(str(script), run_name='__main__')
         with (mock.patch.dict(os.environ, self.environment),
               mock.patch.object(stall_watch, "STATE_DIR", self.state),
               mock.patch.object(stall_watch, "processes", return_value=[]),
-              mock.patch.multiple(showrunners, SESSIONS=reader, CONFIG=self.config,
-                                  NOTIFIER_STATE_DIR=self.notifier),
+              mock.patch.multiple(showrunners, SESSIONS=reader, NOTIFIER_STATE_DIR=self.notifier),
               mock.patch.object(unit_lookup, "read_run_states", return_value=unit_lookup.RunStates({})),
               redirect_stderr(errors)):
             _ = stall_watch.tick(START + 60, deadline=began + 0.15)
@@ -2004,7 +1999,7 @@ runpy.run_path(str(script), run_name='__main__')
         _ = write_config_fixture(self.root / "context_usage.conf", "transcript.tail_bytes=524288\n")
         registry = self.root / "models.conf"
         _ = write_registry(registry, {"claude.context": {"default": str(window)}}, replace_sections=("claude.context",))
-        self.environment.update(MODELS_CONFIG_FILE=str(registry), CLAUDE_CODE_AUTO_COMPACT_WINDOW="400k")
+        self.environment["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "400k"
         transcript = self.projects / "project" / "204f532d-a97a-59e7-a6a7-caf86af3f5ee.jsonl"
         entries = [{"type": "assistant", "message": {"model": "claude-test-1", "usage": usage}}
                    for usage in ({"input_tokens": 400_000},
@@ -2239,6 +2234,26 @@ runpy.run_path(str(script), run_name='__main__')
         self.compacted(self.said({"type": "text", "text": "holding: paused until the showrunner says resume"}))
         self.assertEqual(self.tick(START).returncode, 0)
         self.assertEqual(self.tick(START + 3600).returncode, 0)
+        self.assertEqual(self.sent(), [])
+
+    def test_missing_watch_status_patterns_recover_from_committed_config(self) -> None:
+        git_environment = fixture_git_environment(self.root)
+        _ = subprocess.run(["git", "-C", str(self.root), "init", "-q"], env=git_environment, check=True,
+                           capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = commit_repository(self.root, "Save the watch configuration", "stall_watch.conf", env=git_environment)
+        configuration = self.root / "stall_watch.conf"
+        missing = ("paused_status_pattern=", "external_wait_pattern=", "external_owner_pattern=")
+        _ = configuration.write_text("".join(
+            line for line in configuration.read_text().splitlines(keepends=True) if not line.startswith(missing)))
+        status = "holding: paused until the showrunner says resume"
+        with mock.patch.dict(os.environ, self.environment):
+            self.assertTrue(stall_watch.status_defers_bump(status, (), ()))
+            self.assertFalse(stall_watch.status_defers_bump("holding: waiting on tests", (), ()))
+        self.panes["unit-one"]["pane"] = status + "\n"
+        for at in (START, START + 3600):
+            result = self.tick(at)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("invalid status rule", result.stderr)
         self.assertEqual(self.sent(), [])
 
     def test_an_invalid_status_rule_reports_the_problem_without_bumping(self) -> None:
@@ -2864,9 +2879,9 @@ runpy.run_path(str(script), run_name='__main__')
         director = next(row for row in staff.find(kind="unit")
                         if row.current_session == unit_session("unit-one"))
         pane_worker = fixture_member("worker", name="test", parent=director.id)
-        live_records: dict[tuple[Path, str], list[detached_runs.RunRecord]] = {}
+        live_records: dict[tuple[Path, str], list[detached_run_record.RunRecord]] = {}
 
-        def read_live_runs(runs: Path, worker: str) -> list[detached_runs.RunRecord]:
+        def read_live_runs(runs: Path, worker: str) -> list[detached_run_record.RunRecord]:
             return live_records.get((runs, worker), [])
 
         cases = (
@@ -2901,7 +2916,7 @@ runpy.run_path(str(script), run_name='__main__')
                 detached_folder = held_folder / "detached_runs"
                 if detached_status:
                     detached_folder.mkdir(parents=True, exist_ok=True)
-                    record: detached_runs.RunRecord = {
+                    record: detached_run_record.RunRecord = {
                         "run_id": "worker-test", "status": "running" if detached_status == "running" else "finished",
                         "session_dir": str(detached_folder.parent), "worker": pane_worker.name,
                         "staff_id": pane_worker.id, "label": "worker tests", "command": ["test"],
@@ -3208,8 +3223,10 @@ runpy.run_path(str(script), run_name='__main__')
     def test_sender_timeout_kills_a_grandchild_holding_the_output_pipe(self) -> None:
         script = self.root / "relay.py"
         pid_file = self.root / "grandchild.pid"
+        lifeline = self.root / "grandchild-lifeline"
+        os.mkfifo(lifeline)
         _ = script.write_text("import subprocess, sys\n"
-            + "child = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'])\n"
+            + "child = subprocess.Popen([sys.executable, '-c', 'import sys; open(sys.argv[1], \"rb\").read()', sys.argv[2]])\n"
             + "open(sys.argv[1], 'w').write(str(child.pid))\n"
             + "child.wait()\n")
         state = self.root / "retiring.prompt.json"
@@ -3224,16 +3241,19 @@ runpy.run_path(str(script), run_name='__main__')
             child = original(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True, start_new_session=bool(keywords["start_new_session"]))
             processes.append(child)
+            self.addCleanup(child.wait, timeout=TEST_HANG_GUARD_SECS)
             return child
 
         began = time.monotonic()
         deadline = began + 1.5
-        try:
+        with ExitStack() as cleanup:
+            _ = cleanup.enter_context(lifeline.open("r+b", buffering=0))
+            _ = cleanup.callback(lifeline.unlink)
             with (mock.patch.dict(os.environ, self.environment), redirect_stderr(errors),
                   mock.patch.object(subprocess, "Popen", side_effect=start),
                   mock.patch.object(stall_watch, "retry_cases")):
                 stall_watch.send_all([stall_watch.Delivery(state, "retire",
-                    [sys.executable, str(script), str(pid_file)])], START, deadline=deadline)
+                    [sys.executable, str(script), str(pid_file), str(lifeline)])], START, deadline=deadline)
             self.assertLessEqual(time.monotonic(), deadline)
             self.assertEqual(errors.getvalue(), "stall-watch: retire: send timeout\n")
             self.assertEqual(state.read_text(), "saved retire state\n")
@@ -3253,18 +3273,6 @@ runpy.run_path(str(script), run_name='__main__')
                 capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
             self.assertTrue(not status.stdout.strip() or status.stdout.strip().startswith("Z"), status.stdout)
             self.assertIsNotNone(processes[0].returncode)
-        finally:
-            for child in processes:
-                try:
-                    send_process_group(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
-            if pid_file.exists():
-                try:
-                    os.kill(int(pid_file.read_text()), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
 
     def test_invalid_sender_limits_recover_and_deliver_pending_work(self) -> None:
         git_environment = fixture_git_environment(self.root)

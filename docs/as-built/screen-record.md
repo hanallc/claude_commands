@@ -121,11 +121,10 @@ Every failure deletes only the path this run reserved.
 - Check a clip without watching it: `ffprobe … format=duration` for its length, `signalstats` `lavfi.signalstats.YAVG` per frame for brightness (16 is black). Stills for a design review go to the caller's own scratchpad, never the clip directory, and a fresh helper judges them.
 - Delete the clip (`rm <path>`) as soon as it is sent or reviewed.
 
-### Disk: the prune and the disk-floor job
+### Disk: the prune
 
-The clip directory shares `/` with the disk-floor job (`/etc/nixos/modules/linux/disk-floor.nix`).
-The job runs `scripts/lint/sweep.py --floor-only` every 2 minutes with a 300 GiB floor.
-It clears cargo target directories and sends a phone alert below 150 GiB free.
+The clip directory is on `/`.
+No job deletes files on `/` on a schedule: nixos 03c7c81 removed the disk-floor job on 2026-11-21.
 The recorder prunes its own clips.
 With the shipped limits, the directory starts below 2 GiB and grows by one clip of about 500 MB or less.
 
@@ -159,7 +158,7 @@ With the shipped limits, the directory starts below 2 GiB and grows by one clip 
 
 - **Required duration, hard ceiling, two more bounds.** A default duration would let a forgotten argument record anyway, and an override flag would let a recording run long. `-t` stops a normal run; the outer `timeout` stops ffmpeg when `-t` fails; `-fs` bounds the size whatever the duration.
 - **Prune at the start of every run.** The cleanup needs no separate job: whoever records next leaves the directory under its bound. Age goes first, so a clip within 7 days is deleted only for size.
-- **The recorder prunes for itself.** The disk-floor job frees only cargo target directories, so without the prune nothing would bound the clip directory.
+- **The recorder prunes for itself.** No other job deletes clips, so without the prune nothing would bound the clip directory.
 - **Records an existing window; the caller launches and shuts down.** Each app launches and stops its own way (Hana under Xwayland on a chosen port, stopped over BRP), so the recorder stays generic and the skill doc carries the Hana recipe.
 - **`O_EXCL` reservation, not `-n` with an `exists()` check.** Two runs with one label in one second could otherwise each write and then delete the other's clip.
 - **Not Bevy 0.19's `EasyScreenRecordPlugin`.** It needs libx264 in the app, toggles on Space, and steps `Time<Virtual>`.

@@ -64,7 +64,7 @@ class EnrolledProductionShutdownTests(StaffTestCase):
         _ = commit_repository(self.repository, "Fixture", allow_empty=True, env=self.environment)
         _ = self.git("worktree", "add", "-qb", "integration", str(self.integration))
         self.document = self.repository / "docs/plans/fixture-production-live.md"
-        enrolled_document(self.document, self.repository, self.integration, "integration", log="docs/plans/fixture-log.md")
+        enrolled_document(self.document, self.integration, log="docs/plans/fixture-log.md")
         owner = fixture_member(
             "showrunner", name="fixture", doc=staff.LiveDoc(remote.local_machine(), self.document))
         self.owner_id = owner.id
@@ -98,7 +98,7 @@ class EnrolledProductionShutdownTests(StaffTestCase):
         peer = self.root / "peer"
         _ = self.git("clone", "-qb", "collision", str(origin), str(peer))
         other_doc = peer / "other-production.md"
-        _ = other_doc.write_text(f"- **Merge branch:** collision\n- **Showrunner checkout:** `{peer}`\n")
+        _ = other_doc.write_text("- **Merge branch:** collision\n")
         _ = fixture_member("showrunner", name="other", doc=staff.LiveDoc(remote.local_machine(), other_doc))
         for target, branch, kept, keep_origin in (
             (self.integration, "integration", True, True),
@@ -167,10 +167,11 @@ class EnrolledProductionShutdownTests(StaffTestCase):
             retry_doc = shutdown.rename_plan(self.owner.id, "renamed", to_doc=str(destination), to_branch=move.branch)
             assert isinstance(retry_doc.move, shutdown.LiveDocBranchMove)
             self.assertTrue(shutdown.rename_move_doc(retry_doc, retry_doc.move))
-        _ = self.git("-C", str(self.integration), "branch", "-m", move.branch)
+        document_bytes = destination.read_bytes()
+        self.assertTrue(shutdown.rename_move_branch(move))
         retry = shutdown.rename_plan(self.owner.id, "renamed", to_doc=str(destination), to_branch=move.branch)
-        assert isinstance(retry.move, shutdown.LiveDocBranchMove)
-        self.assertTrue(shutdown.rename_move_branch(retry.move))
+        self.assertIsInstance(retry.move, shutdown.KeepDocBranch)
+        self.assertEqual(destination.read_bytes(), document_bytes)
         row = staff.by_id(self.owner.id)
         assert row is not None and isinstance(row.doc, staff.LiveDoc)
         self.assertEqual(row.doc.path, destination)

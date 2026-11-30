@@ -247,10 +247,14 @@ def land(checkout: Path, commit: str, branch: str = "main", *,
         origin = _advertised_branch_tip(checkout, "origin", branch, ref, advertisement,
                                         time_limit=time_limit, environment=environment).commit
         remote_default = default_branch(advertisement)
-        contained = origin != sha and git("merge-base", "--is-ancestor", sha, origin).returncode == 0
+        # One merge-base call answers both ancestry questions: it names sha when origin contains sha,
+        # and origin when sha fast-forwards origin.
+        base = git("merge-base", sha, origin) if origin != sha else None
+        base_commit = base.stdout.strip() if base is not None and base.returncode == 0 else ""
+        contained = origin != sha and base_commit == sha
         needs_push = origin != sha and not contained
         if needs_push:
-            if git("merge-base", "--is-ancestor", origin, sha).returncode:
+            if base_commit != origin:
                 raise NotFastForward(f"origin/{branch} does not fast-forward to {sha}")
             if branch == remote_default:
                 git_timeout = time_limit.seconds if isinstance(time_limit, CommandTimeLimit) else None
@@ -268,11 +272,12 @@ def land(checkout: Path, commit: str, branch: str = "main", *,
             pushed = Pushed()
         if branch != remote_default:
             return Landed(sha, branch, pushed, HookSkipped())
-        root = Path(checked("rev-parse", "--show-toplevel"))
+        top, common = checked("rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir").splitlines()
+        root = Path(top)
         hook = root / HOOK_PATH
         if not hook.is_file():
             return Landed(sha, branch, pushed, HookAbsent())
-        record = Path(checked("rev-parse", "--path-format=absolute", "--git-common-dir")) / "post-push-completed"
+        record = Path(common) / "post-push-completed"
         return Landed(sha, branch, pushed, run_hook(root, hook, record, sha, branch, retry_source or root,
                                                     git_config=git_config))
 

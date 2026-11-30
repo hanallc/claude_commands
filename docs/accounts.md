@@ -24,6 +24,13 @@ For the selected account, follow these steps.
 1. Sign out of claude.ai in the browser.
 2. Sign in as that account.
 3. On each named machine, run `/login` in a Claude session on that account.
+4. On the natedev Accounts page, click **Read now** to read the latest saved usage on each machine.
+
+A new login appears after that machine's next usage read.
+In `config/agent_notes.toml`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
+On natedev, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
+A renewed login leaves the Logins part. When no login is due, the part is hidden.
+If the Mac read fails, the part shows a message while a login is due.
 
 A token refresh does not extend the server end date.
 The timer records when it first sees a later stored end on each machine.
@@ -87,6 +94,10 @@ The tooltip shows **Whole last hour**, **Partial data**, or **Last known good**.
 After a role changes accounts, the page can use the last known rate from the previous account.
 As readings arrive, the page gives more weight to the measured rate.
 The **empty at** cell uses the displayed rate and a current weekly balance.
+The cell uses the time format of **weekly reset** and the color of **left** in its row.
+When paid credits are enabled and Codex has a current weekly balance of 0%, both forecast columns use credits.
+If the forecast reaches or passes the weekly reset, the tooltip says which balance lasts until the reset.
+A forecast for today shows only the time, even after the weekly reset time.
 
 In a terminal:
 
@@ -143,6 +154,13 @@ Reset and read times are ISO 8601 UTC strings.
 Credits are a number, `"unlimited"`, or null.
 Claude has null credits and `use_credits: false`.
 Codex `use_credits` is true only when `codex_credit_accounts` in `config/accounts.conf` names the account.
+
+On the console Accounts page, Claude credits show the reported credit use and any available USD balance, spend, and limit.
+Set `claude_credit_accounts` in `config/accounts.conf` to `all` or to a space-separated list of labels.
+The default is `all`. Use `none` for an empty list.
+Use `all` and `none` alone. Saves reject mixed or invalid values.
+If the live value is invalid, the reader reports it and leaves credit use on for every account.
+The Enabled switch changes this setting for one account.
 
 The JSON has no login or folder fields. `--json` cannot be combined with `--detail`.
 
@@ -362,12 +380,19 @@ The launcher restores the caller's `HOME` after the shell loads.
 It then applies account variables, so the folder cannot change the selected account.
 Claude labels and groups pass arguments to `claude`.
 Numbered labels set `CLAUDE_CONFIG_DIR` to their numbered folder.
+Launch preparation refuses a numbered account with credit use off and a fresh weekly reading of 0% for the current window.
+The refusal names the account and shows the weekly reset in the user zone.
+A stale or missing reading allows the launch. Credit use on also allows the launch.
+Native staff restart and producer admission check the selected Claude home before Herdr starts it.
 `exec claude` uses `~/.claude` and removes inherited account, remote-memory and OAuth-token overrides.
 It does not select a group.
+`exec --bare claude` keeps the caller's Claude home.
+Both exec paths apply the same refusal when the home maps to a numbered account.
 Put `--probe` before the label: `accounts.py exec --probe claude3 -n check-idle` sets `CLAUDE_PROBE_SESSION=1` for a probe session.
 Its shutdown record has `probe: true` and `alerts: "none"`.
 Restart and move preserve the marker.
 A direct `send.py --to user` from that session sends no phone push.
+Login renewal reports the weekly credit refusal from its probe.
 
 `scripts/accounts/hello.sh <claudeN>` starts a throwaway probe session on that account, sends hello, prints the reply and exits. It needs no prompt; an allow rule covers it.
 
@@ -421,7 +446,10 @@ claude3
 A logout in a unit director's session stops every unit on that account.
 After login, use Hana console, Accounts to check that every directory matches its label.
 
-Historical `default`, `~/.claude` or `~/.codex` records resolve from their own login or a dated cutover entry in `config/accounts.json`, covering only records before that cutover and matching the tool. Without evidence they stay unresolved; today's login never names a past record. A resolved resume uses the numbered account's folder.
+Historical `default`, `~/.claude` or `~/.codex` records use their own login or a dated cutover entry in `~/.local/state/accounts/accounts.json`.
+A cutover applies to earlier records for the same tool on that machine.
+These records stay unresolved until they have evidence from the same period.
+A resolved resume uses the numbered account's folder.
 
 ## Move a session
 
@@ -451,7 +479,7 @@ The `producers` move also resumes eligible stopped Claude producers.
 An empty group still selects its account.
 Missing showrunner registrations are named with their repair command.
 
-A fresh exhausted usage window without credits refuses the move.
+A fresh exhausted weekly or 5-hour window refuses the move when credit use is off or the target has no usable credit balance.
 A missing or stale usage reading permits the move with a notice.
 
 `--dry-run` changes nothing. It uses the lightweight session listing and prints each selected name/id, source account and planned target. It starts no stop or resume.
@@ -465,7 +493,13 @@ Run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py placement -
 
 Claude accounts have room until they have an unresolved provider refusal for the work's model family. A model family refusal (for example Fable) blocks only work of that family; work of an unknown family treats it as a block. The producers use their family from `[producers]` in `config/models.conf`; unit directors and showrunners use `[production.claude]`. Without an account move entry, low and zero percentages do not move a group or remove room. Readings rank accounts: units use the soonest weekly reset, breaking ties by most weekly left; showrunners use most weekly left. A group with an account move entry waits for its head; refusal fallback runs only when that group has no entry. Completing off-target members onto its already-selected account still runs; if fallback finds no destination with room, the group keeps its account and the existing no-room notice names the earliest reset. Codex still uses fresh allowance and credits.
 
-natedev holds the one role map for both machines: Claude groups in `~/.local/state/accounts/groups.json`, workers in `~/.claude/config/accounts.json`, and changes in `~/.local/state/accounts/roles.jsonl`. All readers and writers use `read_role_map()` / `write_role_map(change)`. On the Mac, writes run through `ssh natedev` and preserve the reason, cause and move id; failed writes refuse without changing local selections. Reads fetch the map once per command and save `~/.local/state/accounts/role_map_cache.json`. When natedev is unreachable, a cached map prints `role map from <time in the user's zone>; natedev unreachable`; without a usable cache the command refuses. No machine selects a substitute account.
+natedev holds the role map for both machines.
+Under `~/.local/state/accounts/`, `groups.json` holds Claude groups, `accounts.json` holds worker selection, and `roles.jsonl` records changes.
+On the Mac, `write_role_map(change)` sends writes to natedev through SSH with the reason, cause, and move ID.
+A refused write leaves the local selections in place.
+On the Mac, `read_role_map()` fetches the map once per command and saves it in `~/.local/state/accounts/role_map_cache.json`.
+When natedev is unreachable, the command uses the saved map and reports its time in the user's zone.
+The command refuses when it has no usable saved map.
 
 `groups.json` stores explicitly selected group accounts. A manual group move, a refusal move or an account move entry writes it; selecting one group leaves the other unconfigured. Both groups may use the same account. Changes append `{at, group, label, why}` to `roles.jsonl`; historical burn skips these group entries. Launches, status, `accounts.py placement --explain` and the refusal watcher never initialize missing selections. Status and previews print `not configured`, and the watcher moves no member of an unconfigured group.
 
@@ -699,16 +733,15 @@ The table shows `units` and `showrunners` on separate rows for that account.
 `--hold-minutes N` accepts a finite, nonnegative duration.
 An omitted duration or zero moves the group immediately.
 `--hold half-point` estimates the time to use another 0.5 percentage point on the selected account.
-The hold uses the whole-window rate. The Claude expiry push also uses this rate.
-The rate includes usage from all groups on the account.
+The hold uses the rate shown on the Accounts page. The rate includes usage from all groups on the account.
 The key `rate.lookback_minutes` in `config/accounts.conf` sets the window to 60 minutes by default.
 The window ends at the current time.
-The rate needs a reading at or before the window start and a newest reading at most 15 minutes old.
-The reading at or before the window start can be any age.
-The rate divides the total usage rise by the observed hours in the window.
-It skips refills and gaps over 15 minutes, including gaps that cross the window start.
-It also skips spans that start at 100% used or have two readings at 0% used.
-The hold uses the 40-minute default when no rate is available.
+The rate includes valid spans before and after a weekly reset. It excludes the refill span.
+After a role moves, the page uses readings since the move for its measured rate.
+For a role that moved recently, the rate can use the last known rate from its prior account.
+The Accounts page can combine these two rates.
+The Claude expiry push uses the same rule for valid spans in the whole lookback.
+The hold uses the 40-minute default when no positive rate is available.
 One point per hour gives a 30-minute hold. The estimate rounds up to whole minutes.
 The list shows “showrunners 1: at 1% → claude2, hold half a point (≈30 min)” or “hold half a point (40 min default: no pace history)”.
 The Mac uses the list that natedev renders from its selection and readings.
@@ -727,6 +760,8 @@ Each refusal-watch pass starts a quiet probe session for each local noted Claude
 Account launches and renewal probes find Claude on PATH, then in `~/.local/bin`, and start its full path, including terminal relaunches; Codex account launches use the same search.
 
 Entries require fresh readings, room above the first entry's threshold, and no unresolved target quota refusal for the group's model family.
+The watcher also checks the destination's current weekly and 5-hour usage before it records the choice.
+The entry stays queued if included usage is gone and the destination cannot use paid credits.
 A group that already moved this pass waits.
 Recording the group choice removes its entry under the log lock.
 Recorded `auto: <id>` history prevents a repeated move after an interrupted queue write.

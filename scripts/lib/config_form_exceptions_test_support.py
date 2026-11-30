@@ -69,11 +69,8 @@ class InternalLiteral:
     reason: str
 
 
-_FILE_VARIABLE_PHASE = RemoveInPhase("Per-file config environment variables to CONF_DIR")
 _TOML_PHASE = RemoveInPhase("TOML tunables to .conf")
-_SECTION_PHASE = RemoveInPhase("Remove section lines")
 _CLI_PHASE = RemoveInPhase("config/cli.conf")
-_CONTEXT_DEFERRAL_PHASE = RemoveInPhase("Context deferral rules to the common form")
 
 READER_EXCEPTIONS: tuple[ReaderException, ...] = (
     ReaderException(
@@ -86,9 +83,8 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
         ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
-        "scripts/astra/design_roles.py", ("design_roles.conf", "designer.md"),
-        "Read config/design_roles.conf by section and load config/design_roles/designer.md.",
-        _SECTION_PHASE,
+        "scripts/astra/design_roles.py", ("designer.md",),
+        "Read config/design_roles/designer.md as data.", ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
         "scripts/aws_target/hana_render.py", ("build_folders.conf", "build_targets.conf", "copies.conf", "hana_aws.conf"),
@@ -96,14 +92,9 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
         ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
-        "scripts/direct/pass_record.py", ("direct.conf", "models.conf"),
-        "Hash the exact bytes of config/models.conf and config/direct.conf.",
+        "scripts/direct/pass_record.py", ("direct.conf",),
+        "Hash the exact bytes of config/direct.conf.",
         ExceptionLifetime.PERMANENT,
-    ),
-    ReaderException(
-        "scripts/hooks/stop-context-deferral.py", ("context_deferral.conf",),
-        "Parse the rule list in config/context_deferral.conf.",
-        _CONTEXT_DEFERRAL_PHASE,
     ),
     ReaderException(
         "scripts/lint/lint_config.sh", ("lint.conf",),
@@ -133,6 +124,7 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
             ("scripts/direct/simplify_result.py", "config/review/simplify.md"),
             ("scripts/hooks/post-tool-use-random-ack.sh", "config/acknowledgements.txt"),
             ("scripts/hooks/session-start-ste.py", "config/simplified-technical-english.md"),
+            ("scripts/hooks/stop-context-deferral.py", "config/context_deferral_patterns.txt"),
             ("scripts/lib/names.py", "config/names.toml"),
             ("scripts/lint/folder_audit.py", "config/rust_roots.txt"),
             ("scripts/lint/style_review.py", "config/review/style.md"),
@@ -156,20 +148,13 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
 )
 
 VARIABLE_EXCEPTIONS: tuple[VariableException, ...] = (
-    VariableException("MODELS_CONFIG_FILE", "Select config/models.conf.", _FILE_VARIABLE_PHASE),
-    VariableException("COPIES_CONFIG", "Select config/copies.conf.", _FILE_VARIABLE_PHASE),
-    VariableException("STAFF_CONFIG", "Select config/staff.conf.", _FILE_VARIABLE_PHASE),
-    VariableException("AWS_TARGET_CONFIG", "Select config/aws_target.conf.", _FILE_VARIABLE_PHASE),
-    VariableException("BUILD_TARGETS_CONFIG", "Select config/build_targets.conf.", _FILE_VARIABLE_PHASE),
-    VariableException("LINT_CONFIG_FILE", "Select config/lint.conf.", _FILE_VARIABLE_PHASE),
-    VariableException("SHOWRUNNERS_CONFIG", "Select config/showrunners.conf.", _FILE_VARIABLE_PHASE),
+    VariableException("MODELS_CONFIG_FILE", "Keep the exact registry path in a newly launched Claude worker.",
+                      ExceptionLifetime.PERMANENT),
     VariableException("HERDR_UPKEEP_CONFIG", "Select config/herdr_upkeep.toml.", _TOML_PHASE),
     VariableException("AGENT_NOTES_JOB_CONFIG", "Select config/agent_notes.toml.", _TOML_PHASE),
-    VariableException("DESIGN_ROLES_CONFIG", "Select config/design_roles.conf.", _SECTION_PHASE),
     VariableException("CODEX_CONFIG_FILE", "not a config file", ExceptionLifetime.PERMANENT),
 )
 
-_PRODUCTION_BATCH = RemoveInPhase("Production and direct literals to config")
 
 LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...] = (
     InternalLiteral(
@@ -191,10 +176,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/agents/detached_runs.py", "LIVE_RUN_LIMIT_REACHED",
         "The detached runner returns this status when it reaches the live run limit.",
-    ),
-    TunableLiteral(
-        "scripts/agents/inventory.py", "_LAST_STEP_BYTES", "262_144",
-        "production", "inventory.last_step_scan_bytes", "# whole: 1..", _PRODUCTION_BATCH,
     ),
     InternalLiteral(
         "scripts/agents/pane_record.py", "ANCESTOR_LIMIT",
@@ -227,6 +208,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/aws_target/quota_requests.py", "MAX_REQUESTED_VCPUS",
         "Validate AWS response counts against both limits in cloud_gate.conf.",
+    ),
+    InternalLiteral(
+        "scripts/aws_target/teardown.py", "GATE_BUCKET_DELETE_RETRIES",
+        "Bound retries when teardown finds objects in the gate bucket.",
     ),
     ExternalLiteral(
         "scripts/build_hold/build_hold.py", "RELEASE_NOTICE_RUN_LIMIT",
@@ -268,14 +253,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/buildlog/repository.py", "LINT_COPY_ALLOCATION_BYTES",
         "Set the fixed size of a lint copy allocation id.",
     ),
-    TunableLiteral(
-        "scripts/direct/plan_history.py", "RATE_FACTOR_LIMIT", "2.0",
-        "direct", "plan_history.max_rate_factor", "# range: 1..", _PRODUCTION_BATCH,
-    ),
-    TunableLiteral(
-        "scripts/direct/progress_history.py", "BOARD_NOTE_CHARS", "72",
-        "direct", "board.max_note_chars", "# whole: 1..", _PRODUCTION_BATCH,
-    ),
     InternalLiteral(
         "scripts/hooks/context_usage.py", "ANCESTOR_LIMIT",
         "Limit the search for the nearest Claude process to six processes.",
@@ -308,21 +285,9 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/notify/pushover.py", "MESSAGE_MAX",
         "The Pushover Message API sets the message character limit.",
     ),
-    TunableLiteral(
-        "scripts/orphans/orphans.py", "MAXIMUM_CORPUS_FILE_BYTES", "2_000_000",
-        "orphans", "corpus.max_file_bytes", "# whole: 1..", _PRODUCTION_BATCH,
-    ),
     ExternalLiteral(
         "scripts/prioritize/strip_generated.py", "PACKET_DATA_LIMIT",
         "Git pkt-line sets the payload limit after the four-byte header.",
-    ),
-    TunableLiteral(
-        "scripts/production/gate.py", "RERUN_LIMIT", "8",
-        "gate", "rerun.max_failed_modules", "# whole: 1..", _PRODUCTION_BATCH,
-    ),
-    TunableLiteral(
-        "scripts/production/gate.py", "NIGHTLY_TYPE_LINE_BYTES", "512",
-        "gate", "nightly.type_line_bytes", "# whole: 3..", _PRODUCTION_BATCH,
     ),
     TunableLiteral(
         "scripts/production/hand_made_limit.py", "TAIL_BYTES", "64 * 1024",
@@ -331,18 +296,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/production/hand_made_route.py", "CHUNK_BYTES",
         "Copy command output in fixed chunks.",
-    ),
-    TunableLiteral(
-        "scripts/production/record_store.py", "_HISTORY_LIMIT", "128",
-        "production", "record_store.history_cache_entries", "# whole: 1..", _PRODUCTION_BATCH,
-    ),
-    TunableLiteral(
-        "scripts/production/worker.py", "WORKER_HISTORY_BYTES", "64 * 1024",
-        "production", "worker.history_bytes", "# whole: 1..", _PRODUCTION_BATCH,
-    ),
-    TunableLiteral(
-        "scripts/production/worker_capacity.py", "STOP_ATTEMPTS", "2",
-        "shutdown", "worker.stop_attempts", "# whole: 1..", _PRODUCTION_BATCH,
     ),
     InternalLiteral(
         "scripts/review_links/new_item_dialog.py", "MAX_REQUEST_ID_LENGTH",
@@ -391,6 +344,7 @@ DATA_FILES: tuple[FileException, ...] = tuple(
         "config/rust_roots.txt",
         "config/mac_gate_modules.txt",
         "config/acknowledgements.txt",
+        "config/context_deferral_patterns.txt",
     )
 )
 
@@ -406,13 +360,7 @@ PENDING_TOML_FILES: tuple[FileException, ...] = tuple(
     )
 )
 
-FORMAT_FILES: tuple[FileException, ...] = (
-    FileException(
-        "config/context_deferral.conf",
-        "A rule list with repeated kind: value rows that conf.read cannot read.",
-        _CONTEXT_DEFERRAL_PHASE,
-    ),
-)
+FORMAT_FILES: tuple[FileException, ...] = ()
 
 KEY_FORM_FILES: tuple[FileException, ...] = (
     FileException("config/models.conf", "Catalog keys use model IDs.", ExceptionLifetime.PERMANENT),
@@ -554,29 +502,14 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
 
 SECTION_FILES: tuple[FileException, ...] = (
     FileException("config/models.conf", "The registry uses sections.", ExceptionLifetime.PERMANENT),
-    *(
-        FileException(path, "The file still uses sections.", RemoveInPhase("Remove section lines"))
-        for path in (
-            "config/build_admission.conf",
-            "config/build_folders.conf",
-            "config/build_steps.conf",
-            "config/gate_rename_deploy.conf",
-            "config/copies.conf",
-            "config/design_roles.conf",
-            "config/lint.conf",
-        )
-    ),
 )
 
 COMMENT_LIMIT_FILES: tuple[FileException, ...] = tuple(
     FileException(f"config/{stem}.conf", reason, RemoveInPhase("Comments and limit lines for every setting"))
     for stem, reason in (
         ("aws_target", "Some numeric rows lack a limit line."),
-        ("build_folders", "Some key blocks lack a comment."),
         ("build_steps", "Some key blocks lack a comment."),
         ("console", "Some key blocks lack a comment."),
-        ("copies", "Some key blocks lack comments or numeric limits."),
-        ("design_roles", "Some key blocks lack a comment."),
         ("memory_feed", "Some numeric rows lack a limit line."),
         ("models", "Some key blocks lack comments or numeric limits."),
         ("production", "Some numeric rows lack a limit line."),

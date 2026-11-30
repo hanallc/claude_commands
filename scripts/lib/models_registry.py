@@ -12,20 +12,23 @@ import os
 import shlex
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from enum import StrEnum
 from pathlib import Path
-from typing import ClassVar, Literal, NamedTuple, cast, final, get_args
+from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, cast, final, get_args
 
-from scripts.lib import build_folders
-from scripts.lib import conf_reads, land_main, main_publish, main_push_lock, names, registry_rows, waiting_rows
+from scripts.lib import conf_reads, names, registry_rows
 from scripts.lib.registry_rows import parse_registry as parse_registry
+from scripts.lib.registry_rows import registry_path as registry_path
 from scripts.lib.operation_environment import OPERATION_ENVIRONMENT as OPERATION_ENVIRONMENT
 from scripts.lib.operation_environment import agent_environment as agent_environment
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import autocompact
+
+if TYPE_CHECKING:
+    from scripts.lib import waiting_rows
 
 DEFAULT_PATH = Path("~/.claude/config/models.conf").expanduser()
 REGISTRY_PATH = "config/models.conf"
@@ -87,12 +90,12 @@ def _snapshot(environment: Mapping[str, str], variable: str, path: Path, *,
 def launch_configuration(environment: Mapping[str, str], *, registry: Path | None = None) -> LaunchModelConfiguration:
     """Use the parent's operation configuration, or read a new configuration."""
     return LaunchModelConfiguration(*_snapshot(
-        environment, OPERATION_ENVIRONMENT[0], registry or registry_path(), synchronize=True))
+        environment, OPERATION_ENVIRONMENT[0], registry or registry_path(environment), synchronize=True))
 
 
 def edit_base(environment: Mapping[str, str]) -> RegistryEditBase:
     """Start an editor operation, or continue its parent's editor operation."""
-    return RegistryEditBase(*_snapshot(environment, OPERATION_ENVIRONMENT[1], registry_path(), synchronize=True))
+    return RegistryEditBase(*_snapshot(environment, OPERATION_ENVIRONMENT[1], registry_path(environment), synchronize=True))
 
 
 def _sync_catalog(path: Path, environment: Mapping[str, str]) -> None:
@@ -108,7 +111,7 @@ def _sync_catalog(path: Path, environment: Mapping[str, str]) -> None:
     if state.is_file() and not any(source.exists() and source.stat().st_mtime > state.stat().st_mtime for source in sources):
         return
     try:
-        result = subprocess.run([str(script)], env={**environment, "MODELS_CONFIG_FILE": str(path)},
+        result = subprocess.run([str(script), "--registry", str(path)], env=environment,
                                 stdout=subprocess.DEVNULL, check=False)
         if result.returncode == 0:
             return
@@ -130,6 +133,15 @@ class LaunchSettings(NamedTuple):
     model: str
     effort: str
     service_tier: str
+
+
+def codex_model_arguments(settings: LaunchSettings) -> list[str]:
+    """Build the Codex arguments for model, effort, and service tier."""
+    arguments = ["--model", settings.model] if settings.model else []
+    arguments.extend(("-c", f"model_reasoning_effort={json.dumps(settings.effort)}"))
+    if settings.service_tier:
+        arguments.extend(("-c", f"service_tier={json.dumps(settings.service_tier)}"))
+    return arguments
 
 
 def claude_model(model: str, environment: Mapping[str, str], *, timeout: float | None = None) -> str:
@@ -334,16 +346,6 @@ class FastForwardCheckFailed(OSError):
     """The check refused the move before any change to the checkout."""
 
 
-def registry_path(environment: Mapping[str, str] | None = None) -> Path:
-    configured = (os.environ if environment is None else environment).get("MODELS_CONFIG_FILE")
-    if configured:
-        return Path(configured)
-    if environment is None:
-        return DEFAULT_PATH
-    home = Path(environment.get("HOME", str(Path.home())))
-    return home / ".claude/config/models.conf"
-
-
 def registry_text(registry: Path | None = None) -> str:
     return conf_reads.read_text(registry or registry_path())
 
@@ -355,7 +357,7 @@ def _shell_rows(rows: tuple[registry_rows.RegistryRow, ...]) -> str:
 
 
 def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBase) -> str:
-    return (f"MODELS_CONFIG_FILE={shlex.quote(str(configuration.path))}\n"
+    return (f"MODELS_REGISTRY_PATH={shlex.quote(str(configuration.path))}\n"
             + f"MODELS_REGISTRY_BASE={shlex.quote(configuration.text)}\n"
             + f"{OPERATION_ENVIRONMENT[0]}={shlex.quote(_encoded(configuration))}\n"
             + _shell_rows(configuration.rows))
@@ -363,6 +365,7 @@ def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBa
 
 def _git(repo: Path, *arguments: str, input_text: str | None = None,
          environment: dict[str, str] | None = None) -> str:
+    from scripts.lib import build_folders
     try:
         done = subprocess.run(["git", "-C", str(repo), *arguments], input=input_text, text=True,
                               capture_output=True, env=environment, timeout=60, check=False,
@@ -377,6 +380,7 @@ def _git(repo: Path, *arguments: str, input_text: str | None = None,
 
 def _publish_repository(path: Path) -> SharedRegistry | UnpublishedRegistry:
     if path.match(REGISTRY_PATH):
+        from scripts.lib import main_publish
         found = main_publish.git(path.parent, "rev-parse", "--show-toplevel", "--absolute-git-dir")
         if not found.returncode:
             top_level, git_directory = found.stdout.splitlines()
@@ -395,6 +399,7 @@ def _fetch(repo: Path, branch: str) -> str:
 
 def _fast_forward(repo: Path, path: Path, target: str, *, registry_already_shared: bool = False,
                   expected_head: str = "", replay_registry: waiting_rows.RegistryReplay = registry_rows.replay_pending) -> None:
+    from scripts.lib import waiting_rows
     with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
         try:
             move = waiting_rows.move_target(repo, target, pending, fast_forward=True, allow_contained=True,
@@ -421,6 +426,7 @@ def _reconcile_shared(repo: Path, path: Path, target: str, expected_head: str) -
 
 def _registry_commit(repo: Path, parent: str, contents: str, description: str) -> str:
     """Commit just the registry through an isolated index; never touch the user's index."""
+    from scripts.lib import build_folders, main_publish
     with build_folders.tool_folder("models-index") as directory:
         environment = {**os.environ, "GIT_INDEX_FILE": str(Path(directory) / "index")}
         _ = _git(repo, "read-tree", parent, environment=environment)
@@ -448,7 +454,9 @@ def _catalog_replay(before: str, written: str, catalog: list[registry_rows.RowCh
     return replay
 
 
-def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_rows.RegistryReplay) -> bool:
+def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_rows.RegistryReplay, *,
+             edit_after_fetch: Callable[[str], str] | None = None) -> bool:
+    from scripts.lib import land_main, waiting_rows
     head_and_branch = _git(repo, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
     if len(head_and_branch) != 2 or not head_and_branch[1].startswith("refs/heads/"):
         raise OSError("registry publication refused: HEAD is not on a branch")
@@ -471,6 +479,11 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
             journal.restore(repo, "HEAD")
             base = _git(repo, "rev-parse", "HEAD")
             contents = registry_text(path)
+            if edit_after_fetch is not None:
+                edited = edit_after_fetch(contents)
+                if edited != contents:
+                    write_text_atomic(path, edited)
+                    contents = edited
         previous = _git(repo, "show", f"{base}:{REGISTRY_PATH}") + "\n"
         if not registry_rows.changes(previous, contents):
             return False
@@ -515,6 +528,7 @@ def _on_main(target: SharedRegistry) -> bool:
 
 def publish_pending(registry: Path) -> bool:
     """Publish rows that main does not have yet; return False at once when main is busy."""
+    from scripts.lib import main_push_lock, waiting_rows
     path = registry.resolve()
     target = _publish_repository(path)
     if (not isinstance(target, SharedRegistry) or path != DEFAULT_PATH.resolve()
@@ -583,6 +597,7 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
         lock = locks.enter_context(lock_path.open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX)
         if isinstance(target, SharedRegistry):
+            from scripts.lib import waiting_rows
             journal = locks.enter_context(waiting_rows.locked_journal(waiting_rows.journal_path()))
             journal.restore(target.repository, "HEAD")
         latest = registry_text(path)
@@ -604,6 +619,7 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
         return SavedRegistry(result, changed, RegistryPublication.LOCAL_ONLY)
     if publish == "later":
         return SavedRegistry(result, changed, RegistryPublication.DEFERRED)
+    from scripts.lib import main_push_lock
     try:
         with ExitStack() as locks:
             if _on_main(target):
@@ -617,18 +633,23 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
     return SavedRegistry(result, changed, RegistryPublication.SHARED)
 
 
-def _producer_candidate(name: str, family: str, model: str, effort: str) -> tuple[Path, str, str, LaunchSettings]:
-    path = registry_path()
-    before = registry_text(path)
+def _producer_candidate(name: str, family: str, model: str, effort: str, *,
+                        configuration: LaunchModelConfiguration | None = None) -> tuple[Path, str, str, LaunchSettings]:
+    if configuration is None:
+        path = registry_path()
+        before = registry_text(path)
+    else:
+        path, before = configuration.path, configuration.text
     after = registry_rows.replay(before, [registry_rows.RowChange("producers", name, f"{name}={family}:{model}:{effort}")], False)
     settings = launch_settings("producers", name,
                                configuration=LaunchModelConfiguration(path, after, tuple(registry_rows.records(after))))
     return path, before, after, settings
 
 
-def producer_settings(name: str, family: str, model: str, effort: str) -> LaunchSettings:
+def producer_settings(name: str, family: str, model: str, effort: str, *,
+                      configuration: LaunchModelConfiguration | None = None) -> LaunchSettings:
     """Validate one producer's candidate settings without a write."""
-    return _producer_candidate(name, family, model, effort)[3]
+    return _producer_candidate(name, family, model, effort, configuration=configuration)[3]
 
 
 def store_producer(name: str, family: str, model: str, effort: str) -> LaunchSettings:
@@ -659,6 +680,38 @@ def remove_producer(name: str, profile: ProducerProfile) -> None:
         raise ValueError(f"{path}: producer settings changed during retirement")
     edits = [registry_rows.RowChange("producers", name, "")]
     _ = store_registry(path, before, registry_rows.replay(before, edits, False), f"retire producer {name}")
+
+
+def remove_failed_clone_profile(name: str, profile: ProducerProfile) -> None:
+    """Remove a failed clone's profile from the registry that owns it."""
+    from scripts.lib import main_push_lock
+    path = registry_path().resolve()
+    target = _publish_repository(path)
+    if not isinstance(target, SharedRegistry) or path != DEFAULT_PATH.resolve():
+        remove_producer(name, profile)
+        return
+    if os.environ.get("MODELS_CONFIG_PUBLISH") in ("0", "later"):
+        raise OSError(f"{name}: cannot confirm removal while registry publication is disabled or deferred")
+
+    def remove(text: str) -> str:
+        rows = parse_registry(text).get("producers", {})
+        if name not in rows:
+            return text
+        if rows[name] != profile.value():
+            raise ValueError(f"{path}: {name}'s producer profile changed")
+        return registry_rows.replay(text, [registry_rows.RowChange("producers", name, "")], False)
+
+    def replay(head: str, local: str, shared: str) -> str:
+        return registry_rows.replay_pending(head, remove(local), remove(shared))
+
+    with ExitStack() as locks:
+        if _on_main(target):
+            locks.enter_context(main_push_lock.main_push_lock(target.repository))
+        lock = locks.enter_context(_publish_lock_path(target, path).open("a"))
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _ = _publish(target.repository, path, f"remove failed producer clone {name}", replay, edit_after_fetch=remove)
+        if name in parse_registry(registry_text(path)).get("producers", {}):
+            raise OSError(f"{name}: the producer profile remains after publication")
 
 
 @final

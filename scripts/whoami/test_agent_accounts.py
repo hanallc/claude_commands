@@ -27,6 +27,7 @@ from scripts.whoami import agent_accounts, usage_store
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.whoami.agent_accounts import command_json
+from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES
 
 
 def folder_service(folder: Path) -> str:
@@ -244,6 +245,58 @@ class SharedUsageReadTests(unittest.TestCase):
                 urllib.request.Request("https://example.invalid"), timeout=15)) as request:
             self.assertEqual(self.read().usage_read_outcome, agent_accounts.UsageReadOutcome.OK)
         self.assertEqual(request.call_args.kwargs["timeout"], 23)
+
+    def test_claude_credit_usage_comes_from_the_same_response_as_weekly_usage(self) -> None:
+        for case in CLAUDE_CREDIT_CASES:
+            with self.subTest(case=case.name):
+                self.now += timedelta(minutes=2)
+                payload = {**case.response, "seven_day": {"utilization": 25, "resets_at": "2026-10-25T12:00:00Z"}}
+                with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(payload).encode())) as request:
+                    report = self.read()
+                request.assert_called_once()
+                self.assertEqual(report.claude_credits, case.credit_usage)
+                self.assertEqual(report.weekly_remaining, 75)
+                stored, = usage_store.load().values()
+                assert "claude_credits" in stored
+                self.assertEqual(usage_store.stored_claude_credit_usage(stored["claude_credits"]), case.credit_usage)
+
+    def test_claude_credit_omission_replaces_a_reading_and_request_failure_keeps_it(self) -> None:
+        with patch.object(urllib.request, "urlopen",
+                          return_value=io.BytesIO(b'{"spend":{"enabled":true,"currency":"USD","balance":42}}')):
+            self.assertEqual(self.read().claude_credits,
+                             agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED, balance_usd=42))
+        self.now += timedelta(minutes=2)
+        with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(b"{}")):
+            unknown = agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.UNKNOWN)
+            self.assertEqual(self.read().claude_credits, unknown)
+        stored, = usage_store.load().values()
+        self.assertEqual(stored.get("claude_credits"), {
+            "provider_use": "unknown", "credits_can_pay": "unknown", "at": self.now.isoformat(),
+        })
+        self.now += timedelta(minutes=2)
+        with patch.object(urllib.request, "urlopen", side_effect=urllib.error.URLError("fixture request failed")):
+            self.assertEqual(self.read().claude_credits, agent_accounts.NoClaudeCreditReading())
+        after, = usage_store.load().values()
+        self.assertEqual(after.get("claude_credits"), stored.get("claude_credits"))
+
+    def test_unrecognized_credit_payment_values_are_unknown(self) -> None:
+        values: tuple[object, ...] = (None, 0, 1, "YES", "false", "", [], {})
+        for value in values:
+            with self.subTest(value=value):
+                usage = agent_accounts.claude_credit_usage({"extra_usage": {"is_enabled": True, "credits_can_pay": value}})
+                self.assertEqual(usage, agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED))
+
+    def test_claude_credit_amounts_refuse_bad_values(self) -> None:
+        for invalid in (True, -1, "100", float("inf"), float("nan"), 10 ** 999,
+                        {"amount_minor": 100, "currency": "USD", "exponent": True},
+                        {"amount_minor": 100, "currency": "USD", "exponent": -2},
+                        {"amount_minor": 100, "currency": "EUR", "exponent": 2}):
+            with self.subTest(value=invalid):
+                self.assertEqual(agent_accounts.claude_credit_usage({"spend": {"balance": invalid}}),
+                                 agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.UNKNOWN))
+        non_usd = {"spend": {"balance": 100}, "extra_usage": {"currency": "EUR"}}
+        self.assertEqual(agent_accounts.claude_credit_usage(non_usd),
+                         agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.UNKNOWN))
 
     def test_malformed_usage_response_records_a_failed_read(self) -> None:
         with patch.object(urllib.request, "urlopen", side_effect=self.response):

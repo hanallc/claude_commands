@@ -32,20 +32,19 @@ from scripts.agents.stop_results import shutdown_state_root
 def row_folder(row: staff.StaffRow, record: staff.StaffSnapshot, *,
                resolver: session_staff.RowResolver | None = None) -> tuple[str, Path]:
     if isinstance(row.launch_folder, staff.SessionLaunchFolder):
-        return row.launch_folder.machine, row.launch_folder.path
+        return row.launch_folder.machine, _saved_launch_folder(row.launch_folder.machine, row.launch_folder.path)
     facts = session_staff.RowResolver(record) if resolver is None else resolver
     # A recorded worker folder remains valid for older stopped worker rows.
     tree = row.worktree if isinstance(row.worktree, (staff.PresentWorktree, staff.RemovedWorktree)) else facts.unit_worktree(row)
     if isinstance(tree, (staff.PresentWorktree, staff.RemovedWorktree)):
-        return tree.machine, tree.path
+        return tree.machine, _saved_launch_folder(tree.machine, tree.path)
     if row.kind == "unit":
         raise ValueError(f"{row.name}: the staff worktree is unavailable")
     if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)):
         if row.kind == "showrunner" and isinstance(row.doc, staff.LiveDoc):
             document = facts.production_doc(row)
             if isinstance(document, session_staff.ProductionDoc):
-                return document.machine, session_staff.enrolled_launch_directory(
-                    document.text.splitlines(), document.path.parent)
+                return document.machine, facts.production_launch_directory(document)
             if row.doc.path.name.endswith(LIVE_DOCUMENT_SUFFIX):
                 raise ValueError(f"{row.name}: {document.reason}")
         return row.doc.machine, row.doc.path.parent
@@ -55,8 +54,15 @@ def row_folder(row: staff.StaffRow, record: staff.StaffSnapshot, *,
         return remote.local_machine(), Path.home()
     document = facts.production_doc(row)
     if isinstance(document, session_staff.ProductionDoc):
-        return document.machine, session_staff.enrolled_launch_directory(document.text.splitlines(), document.path.parent)
+        return document.machine, facts.production_launch_directory(document)
     raise ValueError(f"{row.name}: {document.reason}")
+
+
+def _saved_launch_folder(machine: str, folder: Path) -> Path:
+    from scripts.agents import remote
+    from scripts.worktree.worktree_records import resolve_saved_path
+
+    return resolve_saved_path(folder) if machine == remote.local_machine() else folder
 
 
 def record_path() -> Path:

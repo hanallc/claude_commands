@@ -1726,6 +1726,8 @@ def _choose_auto_move_target(rule: AutoMoveRule, current_account: str, now: date
                 reason = TargetAtOrBelowThreshold(0, 0)
             elif refusals.blocking(held_refusals, "claude", sign_in.login, family, target, checked_at) is not None:
                 reason = TargetUnresolvedRefusal()
+            elif isinstance(usage := accounts.claude_move_usage_refusal(label, target, checked_at), accounts.MoveRefused):
+                reason = TargetPreparationRefused(usage.reason)
             elif needs_fable:
                 if isinstance(fable, refusals.NoWindow):
                     reason = TargetAccountUnavailable("no readable Fable weekly window")
@@ -1781,16 +1783,29 @@ class PreviewSelection:
     """The caller can report the decision without writing it."""
 
 
+@dataclass(frozen=True)
+class ReadLocalAutoMoveSources:
+    """Read the local usage store for the current selection."""
+
+
+AutoMoveSourceReadings = Mapping[str, refusals.FreshReading] | ReadLocalAutoMoveSources
+_READ_LOCAL_AUTO_MOVE_SOURCES = ReadLocalAutoMoveSources()
+
+
 def _check_auto_move(rule: AutoMoveRule, selection: GroupSelection, observed_at: datetime,
                      hold: HoldStarted | NoActiveAutoHold, now: datetime, account_config: conf.ConfigRead,
-                     *, dry_run: bool, moved_groups: frozenset[accounts.ClaudeGroup]) -> AutoMoveCheck:
+                     *, dry_run: bool, moved_groups: frozenset[accounts.ClaudeGroup],
+                     source_readings: AutoMoveSourceReadings) -> AutoMoveCheck:
     if selection.account == rule.to:
         return AutoMoveCheck(AutoMoveTargetSelected(), NoActiveAutoHold())
     if isinstance(selection.account, accounts.GroupNotConfigured) or rule.group in moved_groups:
         return AutoMoveCheck(AutoMoveNotDue(), hold)
     stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
-    login = accounts.claude_login(accounts.claude_account_dir(selection.account))
-    source = refusals.stored_reading_with_age("claude", login, now, stale_after)
+    if isinstance(source_readings, ReadLocalAutoMoveSources):
+        login = accounts.claude_login(accounts.claude_account_dir(selection.account))
+        source = refusals.stored_reading_with_age("claude", login, now, stale_after)
+    else:
+        source = source_readings.get(selection.account, refusals.NoReading())
     if rule.when.measure is next_moves.QuotaMeasure.FABLE:
         window = accounts.fable_weekly_reading(source, now, stale_after)
         if isinstance(window, refusals.NoWindow):
@@ -1819,7 +1834,7 @@ def _check_auto_move(rule: AutoMoveRule, selection: GroupSelection, observed_at:
 
 
 def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check: AutoMoveCheck,
-                           state: WatchState, now: datetime,
+                           state: WatchState, now: datetime, account_config: conf.ConfigRead,
                            claim: accounts.GroupSelectionClaim | PreviewSelection) -> list[str]:
     action = check.action
     dry_run = isinstance(claim, PreviewSelection)
@@ -1848,9 +1863,14 @@ def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check:
         members = _action_group_members()
         destination = accounts.NamedAccount(action.to, accounts.account_dir(action.to))
         checked_at = datetime.now(timezone.utc)
-        sign_in = accounts.move_target_sign_in(destination, checked_at)
-        if isinstance(sign_in, accounts.MoveRefused):
-            lines = [_record_blocked_head(state, rule, TargetPreparationRefused(sign_in.reason), checked_at, False)]
+        admission = accounts.move_target_sign_in(destination, checked_at)
+        if isinstance(admission, agent_accounts.NumberedAccount):
+            stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
+            reading = refusals.stored_reading_with_age("claude", admission.login, checked_at, stale_after)
+            admission = (accounts.claude_move_usage_refusal(action.to, reading, checked_at)
+                         if isinstance(reading, refusals.FreshReading) else accounts.TargetCanWork())
+        if isinstance(admission, accounts.MoveRefused):
+            lines = [_record_blocked_head(state, rule, TargetPreparationRefused(admission.reason), checked_at, False)]
         else:
             _ = accounts.set_group_account(rule.group, action.to, why=why, now=now, origin=accounts.AutoOrigin(),
                                            held_claim=claim)
@@ -1904,7 +1924,7 @@ def _replay_auto_moves(rules: list[AutoMoveRule], state: WatchState, now: dateti
     return AutoMoveReplay(consumed, frozenset(deferred))
 
 
-def _run_auto_moves_locked(now: datetime, *, dry_run: bool = False,
+def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceReadings, dry_run: bool = False,
                    moved_groups: frozenset[accounts.ClaudeGroup] = NO_MOVED_GROUPS, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:
     """Apply log entries after the refusal pass while holding the log lock."""
     account_config = accounts.read_account_settings(account_config)
@@ -1932,10 +1952,10 @@ def _run_auto_moves_locked(now: datetime, *, dry_run: bool = False,
         observed_at = datetime.now(timezone.utc)
         hold = _current_saved_hold(state.get("auto_move_holds", {}), rule, selection)
         check = _check_auto_move(rule, selection, observed_at, hold, now, account_config,
-                                 dry_run=dry_run, moved_groups=moved_groups)
+                                 dry_run=dry_run, moved_groups=moved_groups, source_readings=source_readings)
         try:
             with nullcontext(PreviewSelection()) if dry_run else _write_for_selection(rule.group, selection) as claim:
-                lines.extend(_apply_auto_move_check(rule, selection, check, state, now, claim))
+                lines.extend(_apply_auto_move_check(rule, selection, check, state, now, account_config, claim))
         except (accounts.GroupMoveBusy, ObservedGroupSelectionChanged):
             continue
     return lines
@@ -1943,15 +1963,18 @@ def _run_auto_moves_locked(now: datetime, *, dry_run: bool = False,
 
 @role_map.role_map_command
 def run_auto_moves(now: datetime, *, dry_run: bool = False,
+                   source_readings: AutoMoveSourceReadings = _READ_LOCAL_AUTO_MOVE_SOURCES,
                    moved_groups: frozenset[accounts.ClaudeGroup] = NO_MOVED_GROUPS, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:
-    """Read and consume one-shot entries under the same lock as log edits."""
+    """Consume entries under the log lock. Supplied source readings use account labels."""
     account_config = accounts.read_account_settings(account_config)
     if socket.gethostname().split(".", 1)[0] != role_map.ROLE_MAP_HOST:
         return []
     if dry_run:
-        return _run_auto_moves_locked(now, dry_run=True, moved_groups=moved_groups, account_config=account_config)
+        return _run_auto_moves_locked(now, dry_run=True, moved_groups=moved_groups,
+                                      source_readings=source_readings, account_config=account_config)
     with next_moves.next_moves_lock():
-        return _run_auto_moves_locked(now, moved_groups=moved_groups, account_config=account_config)
+        return _run_auto_moves_locked(now, moved_groups=moved_groups, source_readings=source_readings,
+                                      account_config=account_config)
 
 
 def renew_expired_logins(now: datetime, dry_run: bool, *, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:

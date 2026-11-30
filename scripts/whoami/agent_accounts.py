@@ -18,10 +18,8 @@ the endpoint that issued them, or decoded for the email claim.
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import binascii
-import http.client
 import hashlib
 import json
 import os
@@ -32,21 +30,27 @@ import shlex
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, tzinfo
-from enum import Enum
+from decimal import Decimal, DecimalException
+from enum import Enum, StrEnum
+from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
-from collections.abc import Awaitable, Iterator
-from typing import Literal, Protocol, TypedDict, cast
+from collections.abc import Awaitable, Iterator, Mapping
+from threading import Lock
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from zoneinfo import ZoneInfo
 
 from scripts.lib.user_zone import user_zone as setting_zone  # noqa: E402
 from scripts.lib import conf
 from scripts.maintenance.schedule import IntervalHistory
+
+if TYPE_CHECKING:
+    # The live readers import these when they run; a disk read starts faster without them.
+    import asyncio
+    import http.client
 
 
 @dataclass(frozen=True)
@@ -93,7 +97,8 @@ class CreditsOff:
     """Only this account's included allowance may pay for work."""
 
 
-CodexCreditsSetting = CreditsOn | CreditsOff
+CreditUseSetting = CreditsOn | CreditsOff
+CodexCreditsSetting = CreditUseSetting
 
 
 def codex_credit_accounts() -> frozenset[str]:
@@ -104,6 +109,101 @@ def codex_credit_accounts() -> frozenset[str]:
 def codex_credits_setting(label: str) -> CodexCreditsSetting:
     """An account not named in codex_credit_accounts uses only its included allowance."""
     return CreditsOn() if label in codex_credit_accounts() else CreditsOff()
+
+
+CLAUDE_CREDIT_USE_KEY = "claude_credit_accounts"
+_claude_credit_warning_lock = Lock()
+
+
+@dataclass(frozen=True)
+class AllClaudeCreditAccounts:
+    """Every Claude account may use credits."""
+
+
+@dataclass(frozen=True)
+class NamedClaudeCreditAccounts:
+    """Only these Claude accounts may use credits."""
+
+    labels: frozenset[str]
+
+
+def parse_claude_credit_accounts(value: str) -> AllClaudeCreditAccounts | NamedClaudeCreditAccounts:
+    """Read all, none, or a list of numbered Claude labels."""
+    labels = value.split()
+    if labels == ["all"]:
+        return AllClaudeCreditAccounts()
+    if labels == ["none"]:
+        return NamedClaudeCreditAccounts(frozenset())
+    if labels and all(re.fullmatch(r"claude[1-9][0-9]*", label) for label in labels):
+        return NamedClaudeCreditAccounts(frozenset(labels))
+    raise ValueError("Use all, none, or a space-separated list of claudeN labels.")
+
+
+@lru_cache(maxsize=64)
+def _report_invalid_claude_credit_accounts(_stamp: conf.ConfigurationStamp | conf.UnstampedConfiguration,
+                                           reason: str) -> None:
+    print(f"warning: {reason} Credits stay on for every Claude account.", file=sys.stderr)
+
+
+def claude_credits_setting(label: str, *, report_invalid: bool = True) -> CreditUseSetting:
+    """Read the Claude credit policy. An invalid policy keeps credits on."""
+    settings = conf.read("accounts")
+    try:
+        allowed = settings.value(CLAUDE_CREDIT_USE_KEY, parse_claude_credit_accounts,
+                                 default=AllClaudeCreditAccounts(), recover_invalid=False)
+    except conf.Unusable as error:
+        if report_invalid:
+            with _claude_credit_warning_lock:
+                _report_invalid_claude_credit_accounts(settings.stamp, str(error))
+        return CreditsOn()
+    return CreditsOn() if isinstance(allowed, AllClaudeCreditAccounts) or label in allowed.labels else CreditsOff()
+
+
+class ClaudeProviderCreditUse(StrEnum):
+    """Credit use reported by Claude."""
+
+    ENABLED = "enabled"
+    DISABLED = "disabled"
+    UNKNOWN = "unknown"
+
+
+class ClaudeCreditsCanPay(StrEnum):
+    """Whether Claude reports that credits can pay for usage."""
+
+    YES = "yes"
+    NO = "no"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def decode(cls, value: object) -> ClaudeCreditsCanPay:
+        if value is True or (isinstance(value, str) and value == cls.YES):
+            return cls.YES
+        if value is False or (isinstance(value, str) and value == cls.NO):
+            return cls.NO
+        return cls.UNKNOWN
+
+
+class ClaudeCreditAmountUnavailable(Enum):
+    UNAVAILABLE = "unavailable"
+
+
+ClaudeCreditAmount = float | ClaudeCreditAmountUnavailable
+
+
+@dataclass(frozen=True)
+class ClaudeCreditUsage:
+    """Claude's reported credit use and amounts in USD."""
+
+    provider_use: ClaudeProviderCreditUse
+    balance_usd: ClaudeCreditAmount = ClaudeCreditAmountUnavailable.UNAVAILABLE
+    spent_usd: ClaudeCreditAmount = ClaudeCreditAmountUnavailable.UNAVAILABLE
+    limit_usd: ClaudeCreditAmount = ClaudeCreditAmountUnavailable.UNAVAILABLE
+    credits_can_pay: ClaudeCreditsCanPay = field(default=ClaudeCreditsCanPay.UNKNOWN, kw_only=True)
+
+
+@dataclass(frozen=True)
+class NoClaudeCreditReading:
+    """No Claude credit observation is available."""
 
 
 @dataclass(frozen=True)
@@ -395,6 +495,7 @@ class Report:
     # Codex credits that carry work past the weekly allowance: whole credits, "unlimited", or "null"
     # when the rate limits were read and report none. None means they were not read.
     credit_balance: str | None = None
+    claude_credits: ClaudeCreditUsage | NoClaudeCreditReading = field(default_factory=NoClaudeCreditReading, kw_only=True)
     source: ClaudeDirectorySource | CodexHomeSource | AccountSourceUnspecified = field(default_factory=AccountSourceUnspecified)
     codex_startup: CodexStartupStatus = field(default_factory=NoCodexStartupFailure)
     weekly_read_skip: StaleTokenSkip | NoWeeklyReadSkip = field(default_factory=NoWeeklyReadSkip)
@@ -603,15 +704,42 @@ def claude_keychain_service(config_dir: Path | None = None) -> str:
     return f"Claude Code-credentials-{digest}"
 
 
-def claude_config_file(config_dir: Path | None = None) -> Path:
-    """Claude Code's `.claude.json`: inside CLAUDE_CONFIG_DIR when set, else in home."""
+class ClaudeConfigLayout(Enum):
+    IMPLICIT = "Claude uses the default config directory"
+    EXPLICIT = "CLAUDE_CONFIG_DIR selects the config directory"
+
+
+@dataclass(frozen=True)
+class ClaudeConfigHome:
+    directory: Path
+    layout: ClaudeConfigLayout
+
+    def settings_file(self) -> Path:
+        directory = self.directory.parent if self.layout is ClaudeConfigLayout.IMPLICIT else self.directory
+        return directory / ".claude.json"
+
+
+def claude_home_for_directory(directory: Path) -> ClaudeConfigHome:
+    """Resolve a directory from the account inventory."""
+    layout = ClaudeConfigLayout.IMPLICIT if directory == Path.home() / ".claude" else ClaudeConfigLayout.EXPLICIT
+    return ClaudeConfigHome(directory, layout)
+
+
+CLAUDE_ACCOUNT_OVERRIDE_NAMES = (
+    "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_BASE_URL",
+)
+
+
+def claude_config_file(config_dir: Path | ClaudeConfigHome | None = None) -> Path:
+    """Return the settings file for the selected Claude home."""
+    if isinstance(config_dir, ClaudeConfigHome):
+        return config_dir.settings_file()
     if config_dir is not None:
-        return (Path.home() / ".claude.json"
-                if config_dir == Path.home() / ".claude"
-                else config_dir / ".claude.json")
+        return claude_home_for_directory(config_dir).settings_file()
     if "CLAUDE_CONFIG_DIR" in os.environ:
-        return claude_config_dir() / ".claude.json"
-    return Path.home() / ".claude.json"
+        return ClaudeConfigHome(claude_config_dir(), ClaudeConfigLayout.EXPLICIT).settings_file()
+    return ClaudeConfigHome(Path.home() / ".claude", ClaudeConfigLayout.IMPLICIT).settings_file()
 
 
 def codex_home() -> Path:
@@ -820,6 +948,67 @@ def claude_five_hour(usage: dict[str, object]) -> Quota | None:
     return Quota("5-hour", window.get("utilization"), parse_reset(window.get("resets_at")))
 
 
+def claude_usd_number(value: object) -> ClaudeCreditAmount:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return ClaudeCreditAmountUnavailable.UNAVAILABLE
+    try:
+        amount = float(value)
+    except OverflowError:
+        return ClaudeCreditAmountUnavailable.UNAVAILABLE
+    return amount if math.isfinite(amount) and amount >= 0 else ClaudeCreditAmountUnavailable.UNAVAILABLE
+
+
+def _claude_fields(value: object) -> dict[str, object]:
+    return cast(dict[str, object], value) if isinstance(value, dict) else {}
+
+
+def _claude_usd_minor(value: object, currency: object, exponent: object) -> ClaudeCreditAmount:
+    if (not isinstance(currency, str) or currency.upper() != "USD" or type(exponent) is not int or exponent < 0
+            or isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0):
+        return ClaudeCreditAmountUnavailable.UNAVAILABLE
+    try:
+        return claude_usd_number(float(Decimal(str(value)).scaleb(-exponent)))
+    except (DecimalException, OverflowError, ValueError):
+        return ClaudeCreditAmountUnavailable.UNAVAILABLE
+
+
+def _claude_spend_amount(value: object, currency: object) -> ClaudeCreditAmount:
+    if isinstance(value, dict):
+        money = cast(dict[str, object], value)
+        minor = money.get("amount_minor")
+        if type(minor) is not int:
+            return ClaudeCreditAmountUnavailable.UNAVAILABLE
+        return _claude_usd_minor(minor, money.get("currency"), money.get("exponent"))
+    if isinstance(currency, str) and currency.upper() == "USD":
+        return claude_usd_number(value)
+    return ClaudeCreditAmountUnavailable.UNAVAILABLE
+
+
+def claude_credit_usage(usage: Mapping[str, object]) -> ClaudeCreditUsage:
+    """Decode credit fields from the same response as the usage windows."""
+    spend = _claude_fields(usage.get("spend"))
+    extra = _claude_fields(usage.get("extra_usage"))
+    enabled = spend.get("enabled")
+    if not isinstance(enabled, bool):
+        enabled = extra.get("is_enabled")
+    provider_use = (ClaudeProviderCreditUse.ENABLED if enabled is True else ClaudeProviderCreditUse.DISABLED
+                    if enabled is False else ClaudeProviderCreditUse.UNKNOWN)
+    extra_currency = extra.get("currency", "USD")
+    currency = spend.get("currency", extra_currency)
+    balance = _claude_spend_amount(spend.get("balance"), currency)
+    used = _claude_spend_amount(spend.get("used"), currency)
+    limit = _claude_spend_amount(spend.get("limit"), currency)
+    if isinstance(limit, ClaudeCreditAmountUnavailable):
+        limit = _claude_spend_amount(spend.get("cap"), currency)
+    places = extra.get("decimal_places", 2)
+    if isinstance(used, ClaudeCreditAmountUnavailable):
+        used = _claude_usd_minor(extra.get("used_credits"), extra_currency, places)
+    if isinstance(limit, ClaudeCreditAmountUnavailable):
+        limit = _claude_usd_minor(extra.get("monthly_limit"), extra_currency, places)
+    return ClaudeCreditUsage(provider_use, balance, used, limit,
+                             credits_can_pay=ClaudeCreditsCanPay.decode(extra.get("credits_can_pay")))
+
+
 def _checked_claude_usage_reset(value: object) -> datetime | None:
     if value is None:
         return None
@@ -852,6 +1041,8 @@ def _claude_usage_payload(decoded: object) -> dict[str, object]:
 
 def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_identity: bool = False) -> Report:
     """Read usage. Check a supplied numbered account before claiming a read."""
+    import urllib.error
+    import urllib.request
     store = cast(UsageReadStore, cast(object, import_module("scripts.whoami.usage_store")))
 
     selection = config_dir
@@ -935,7 +1126,7 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
                 report.usage_read_outcome = UsageReadOutcome.HELD
                 return report
             report.usage_read_claim = claim
-        opened = cast(http.client.HTTPResponse, urllib.request.urlopen(
+        opened = cast("http.client.HTTPResponse", urllib.request.urlopen(
             request, timeout=conf.read("accounts").whole("claude_usage_timeout_seconds")))
         with opened as response:
             usage = _claude_usage_payload(cast(object, json.loads(response.read())))
@@ -945,6 +1136,7 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
         report.quotas = quotas
         report.five_hour = five_hour
         report.weekly_fable = weekly_fable
+        report.claude_credits = claude_credit_usage(usage)
         if any(quota.label == "Weekly" and quota.remaining_percent is not None for quota in report.quotas):
             report.usage_read_outcome = UsageReadOutcome.OK
         if not any(quota.label == "Weekly" for quota in report.quotas):
@@ -968,7 +1160,7 @@ def claude_live(config_dir: Path | NumberedAccount | None = None, *, use_disk_id
     return report
 
 
-def claude_on_disk(config_dir: Path | None = None) -> Report:
+def claude_on_disk(config_dir: Path | ClaudeConfigHome | None = None) -> Report:
     """The logged-in Claude account and the usage Claude Code last cached for it.
 
     The cache is trusted only when its accountUuid is the logged-in account's, so
@@ -1082,6 +1274,7 @@ class CodexAccountClient:
     async def request(
         self, identifier: int, method: str, params: dict[str, object], *, timeout_seconds: float = 20,
     ) -> object:
+        import asyncio
         await self.send({"id": identifier, "method": method, "params": params})
         stdout = self.process.stdout
         if stdout is None:
@@ -1099,6 +1292,7 @@ class CodexAccountClient:
         return await asyncio.wait_for(receive(), timeout=timeout_seconds)
 
     async def close(self) -> None:
+        import asyncio
         if self.process.returncode is not None:
             return
         try:
@@ -1166,6 +1360,7 @@ CodexHomePreparation = CodexHomePrepared | CodexHomePreparationFailed
 
 async def prepare_codex_home(home: Path) -> CodexHomePreparation:
     """Let Codex finish its own session index, retrying servers that exit unanswered."""
+    import asyncio
     deadline = time.monotonic() + CODEX_HOME_PREPARATION_SECONDS
     reason = "initialize was not answered"
     while deadline - time.monotonic() > 0:
@@ -1204,6 +1399,7 @@ async def prepare_codex_home(home: Path) -> CodexHomePreparation:
 
 
 async def codex_live(home: Path) -> Report:
+    import asyncio
     report = Report("Codex", source=CodexHomeSource(home))
     server: CodexAccountClient | None = None
     initialized = False
@@ -1301,6 +1497,7 @@ class ScheduledUsageReads:
 async def live_reports(selection: ClaudeAccountsInUse, workers_home: Path | NoWorkersHome, *,
                        schedule: ScheduledUsageReads | UnscheduledUsageReads = UNSCHEDULED_USAGE_READS) -> list[Report]:
     """Live Claude directories and every Codex home, fetched concurrently."""
+    import asyncio
     homes = codex_homes(workers_home)
     directories = list(dict.fromkeys([
         *(named.directory for named in selection.named_accounts),

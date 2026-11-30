@@ -463,7 +463,8 @@ class TargetCommandTests(PrivateReleaseBroadcastTest):
         config = self.scratch / "configuration"
         config.mkdir()
         path = config / "build_targets.conf"
-        _ = path.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\ndefault_target=natedev\n")
+        _ = path.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\ndefault_target=natedev\n"
+                            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         with mock.patch.dict(os.environ, {"CONF_DIR": str(config)}):
             self.assertEqual(target_config.command_target_name(None), "natedev")
             _ = path.write_text(path.read_text().replace("default_target=natedev", "default_target=all"))
@@ -1839,7 +1840,8 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
         config = self.scratch / "release-config"
         config.mkdir()
         _ = (config / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\ndefault_target=natedev\n")
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\ndefault_target=natedev\n"
+            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
         member = fixture_member("showrunner", name="staffed")
         codex_member = fixture_member("showrunner", name="staffed Codex")
@@ -2512,7 +2514,8 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
         cycle["release_started_at"] = self.now.isoformat()
         build_hold.save_cycle(cycle)
         config = self.scratch / "build_targets.conf"
-        _ = config.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+        _ = config.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                              + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         events: list[str] = []
 
         def remove_on_wait(_seconds: float) -> None:
@@ -2811,7 +2814,7 @@ class BuildAuditTests(IsolatedBuildHoldTest):
         self.assertEqual([row["pid"] for row in self.rows()], [30])
 
     def test_merge_gate_stops_the_job_root_and_descendants_without_stopping_the_gate(self) -> None:
-        self.gate_job(("python3", "/scripts/production/merge_gate.py", "--tests-only"))
+        self.gate_job(("python3", "/scripts/production/gate.py", "--tests-only"))
         self.assert_gate_job_stopped()
 
     def test_verify_stops_the_job_root_and_descendants_without_stopping_the_gate(self) -> None:
@@ -2831,7 +2834,7 @@ class BuildAuditTests(IsolatedBuildHoldTest):
         self.assertEqual([row["pid"] for row in self.rows()], [30])
 
     def test_two_build_processes_in_one_gate_job_produce_one_stop(self) -> None:
-        self.gate_job(("python3", "/scripts/production/merge_gate.py", "--tests-only"))
+        self.gate_job(("python3", "/scripts/production/gate.py", "--tests-only"))
         _ = self.process(50, "cargo", parent=20, argv=("cargo", "check"))
         signals, decisions = self.enforce_builds()
         self.assertEqual(signals[0], (20, signal.SIGTERM))

@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, cast, override
 
-from scripts.production import staff, unit_lookup, staff_sources, unit_config, session_staff
+from scripts.production import production_log, staff, unit_lookup, staff_sources, unit_config, session_staff
 from scripts.herdr import herdr_types
 from scripts.herdr import pane_launch
 from scripts.herdr import herdr
@@ -283,7 +283,7 @@ def require_merge_branch(production: Production) -> None:
     """Require the parent checkout on its merge branch before any change."""
     branch = git(production, "branch", "--show-current").stdout.strip()
     if branch != production.merge_branch:
-        raise Refusal(f"Showrunner checkout is not on {production.merge_branch}")
+        raise Refusal(f"The production checkout is not on {production.merge_branch}")
 
 
 def relative_plan(production: Production, raw: str) -> Path:
@@ -292,7 +292,7 @@ def relative_plan(production: Production, raw: str) -> Path:
     try:
         return resolved.relative_to(production.checkout)
     except ValueError as error:
-        raise Refusal("plan must be inside Showrunner checkout") from error
+        raise Refusal("the plan must be inside the production checkout") from error
 
 
 def document_paths(production: Production) -> EnrolledPaths | LegacyProduction:
@@ -598,7 +598,7 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount, *,
                                            if isinstance(request.session, ResumedSession) else session_staff.NO_SESSION))
     paths = document_paths(production)
     if isinstance(paths, LegacyProduction) and not production.doc.is_relative_to(production.checkout):
-        raise Refusal("production doc must be inside Showrunner checkout")
+        raise Refusal("the production document must be inside its Git checkout")
     if isinstance(member, staff_sources.NoSuchMember):
         with staff.supplied_snapshot(record):
             require_serving_merge_unit(production, request.unit_type, paths)
@@ -1131,8 +1131,7 @@ def record(request: UnitLaunch) -> None:
     if production.log.exists() and any(log_line in line for line in production.log.read_text(encoding="utf-8").splitlines()):
         return
     stamp = datetime.now(production.zone).strftime("%H:%M %Z")
-    with production.log.open("a", encoding="utf-8") as log:
-        _ = log.write(f"- {stamp}: {log_line}\n")
+    _ = production_log.append_lines(production.log, (f"- {stamp}: {log_line}",))
 
 
 def account_for_launch(request: RequestedUnitLaunch, target: str = "", config_dir: str = "",
@@ -1227,17 +1226,15 @@ def registered_unit(request: RequestedUnitLaunch, record: staff.StaffSnapshot) -
     return isinstance(unit_config.read(worktree, cleanup=False), unit_config.UnitConfig)
 
 
-def set_autocompact(request: RequestedUnitLaunch, session_id: str, value: str, check: bool) -> None:
+def set_autocompact(request: RequestedUnitLaunch, session_id: str, value: str) -> None:
     """Record a registered unit's window for its next restart; a running unit is not relaunched."""
     try:
         value = autocompact.checked(value)
-        if not check:
-            autocompact.record(session_id, value)
+        autocompact.record(session_id, value)
     except (autocompact.BadAutocompact, OSError, UnicodeError) as error:
         raise Refusal(f"auto-compact record: {error}") from error
-    verb = "would apply" if check else "applies"
     setting = "the saved setting" if value == autocompact.AUTO else f"auto-compact {value}"
-    print(f"{request.unit}: {setting} {verb} to session {session_id} at its next restart")
+    print(f"{request.unit}: {setting} applies to session {session_id} at its next restart")
 
 
 def configuration_for(request: UnitLaunch) -> unit_config.UnitConfig:
@@ -1413,7 +1410,6 @@ def _main(argv: list[str]) -> int:
     _ = parser.add_argument("--config-dir", default="", help=argparse.SUPPRESS)
     _ = parser.add_argument("--join-recovery-locks", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--cwd")
-    _ = parser.add_argument("--check", action="store_true")
     args = parser.parse_args(argv)
     staff.validate_unit_name_for_write(cast(str, args.name))
     try:
@@ -1432,7 +1428,7 @@ def _main(argv: list[str]) -> int:
                     and registered_unit(request, identity_record)
                     and not pending_opening(request.production, request.unit, request.session.session_id)):
                 # Setting a registered unit's window is not new work: no new-work check or launch applies.
-                set_autocompact(request, request.session.session_id, explicit_autocompact, cast(bool, args.check))
+                set_autocompact(request, request.session.session_id, explicit_autocompact)
                 return 0
             # Readers import this module from copied trees without accounts.
             from scripts.accounts import accounts
@@ -1454,8 +1450,6 @@ def _main(argv: list[str]) -> int:
                 attach_ready = preflight(request, unit_account, record=identity_record)
                 attach_director = attach_ready.director
                 source = attach_ready.handoff
-                if cast(bool, args.check):
-                    return 0
                 assert isinstance(source, RunningSessionHandoff)
                 stop_for_attach(source)
                 require_stopped_session(source)
@@ -1467,8 +1461,6 @@ def _main(argv: list[str]) -> int:
             ready = (preflight(request, unit_account, record=identity_record) if attach_director is None else
                      preflight(request, unit_account, record=identity_record, director=attach_director))
             request = ready.launch
-            if cast(bool, args.check):
-                return 0
             pending = _pending_launch(request)
             if isinstance(pending, DeadPendingOpening):
                 pending.record.unlink()

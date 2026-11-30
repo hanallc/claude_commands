@@ -152,11 +152,11 @@ Files: `scripts/hooks/pre-tool-use-tool-output-read.py`, `scripts/hooks/test_too
 ### Account usage rate
 
 - `scripts/whoami/run_out.py` provides `Reading(at, used_percent)`, `read_readings`, and `hourly_usage_rate`.
-  The rate measures the rise and elapsed time from the window start to the latest reading.
   The setting `rate.lookback_minutes` sets the window length.
-  The latest reading must be at most `MAX_GAP` old.
-  The observed span must reach the window start without a refill, a gap over `MAX_GAP`, or an interval that starts at 100%.
-  The function returns `NoUsageRate` when these conditions fail or the readings show no rise.
+  The function needs a reading at or before the window start and a latest reading at most `MAX_GAP` old.
+  It divides the usage rise by the observed hours.
+  It skips refills, gaps over `MAX_GAP`, spans that start at 100%, and spans with two readings at 0%.
+  It returns `NoUsageRate` if the remaining spans show no rise.
 
 ### Showrunner settings and stall watcher
 

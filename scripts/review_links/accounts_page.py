@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
 import html
 import json
+from math import ceil
 import re
 from pathlib import Path
 from statistics import median
@@ -16,12 +17,14 @@ import sys
 import time
 from typing import Literal, TypedDict, cast
 
-from scripts.accounts import accounts, login_sittings, moves, next_moves, role_activity, worker_names
+from scripts.accounts import accounts, login_sittings, moves, next_moves, role_activity
 from scripts.agents import shutdown_record
+from scripts.lib import atomic_file, conf, file_lock, live_settings, waiting_rows
 from scripts.production import staff
-from scripts.lib import atomic_file, conf, file_lock, waiting_rows
-from scripts.review_links import change_page, console_theme, page_frame, page_version, review_link
-from scripts.whoami import agent_accounts, mac_fallback_token, note_file, quota_alert, run_out, token_expiry
+from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link
+from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
+from scripts.whoami import agent_accounts, mac_fallback_token, quota_alert, run_out, token_expiry
+from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown
 # The alias keeps the module apart from this page's quota_state() path function.
 from scripts.whoami import quota_state as worker_quota_state
 
@@ -29,25 +32,14 @@ PAGE_NAME = "accounts.html"
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/{PAGE_NAME}"
 # The child process keeps the status read's stderr capture away from the server's request log.
 CHILD = (str(Path(__file__).resolve().parents[1] / "lib/py"), "-m", "scripts.review_links.accounts_page")
-TUNE = (str(Path(__file__).resolve().parents[1] / "lib/py"),
-        str(Path(__file__).resolve().parents[1] / "lib/tune.py"))
 
 
 @dataclass(frozen=True)
-class Saved:
-    """The page change is saved."""
+class CreditUseSaveFailed:
+    """The tune failure and the live credit use read after it."""
 
-
-@dataclass(frozen=True)
-class Refused:
-    """The request names an unsupported account, color or group."""
     reason: str
-
-
-@dataclass(frozen=True)
-class SaveFailed:
-    """The checked change could not be saved."""
-    reason: str
+    live: agent_accounts.CreditUseSetting | conf.UnavailableValue
 
 
 @dataclass(frozen=True)
@@ -245,17 +237,36 @@ def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
         return Refused("The page has no configured color for that key.")
     if not waiting_rows.model_color_value(value):
         return Refused("Use a color in #rrggbb format.")
+    return console_tune.publish_setting("statusline", key, value,
+        why="The user chose this color with the Accounts page color chooser.",
+        user_words=f"{key} set to {value} with Save on the console Accounts page")
+
+
+def save_credit_use(label: str, on: str) -> Saved | Refused | SaveFailed | CreditUseSaveFailed:
+    """Save credit use for one account on the page."""
+    if on not in ("on", "off"):
+        return Refused("Use on or off for credit use.")
+    account = live_settings.credit_use_account(label)
+    if isinstance(account, InvalidAccountLabel):
+        return Refused("The page has no account with that label.")
+    known_labels, read_setting = ((accounts.claude_status_labels, agent_accounts.claude_credits_setting)
+                                  if account.tool == "claude" else
+                                  (accounts.codex_status_labels, agent_accounts.codex_credits_setting))
     try:
-        done = subprocess.run((*TUNE, "statusline", key, value,
-            "--why", "The user chose this color with the Accounts page color chooser.",
-            "--user-words", f"{key} set to {value} with Save on the console Accounts page"),
-            capture_output=True, text=True, check=False)
-    except OSError as error:
+        if label not in known_labels():
+            return Refused("The page has no account with that label.")
+    except (OSError, ValueError) as error:
         return SaveFailed(" ".join(str(error).split()))
-    if done.returncode:
-        lines = done.stderr.strip().splitlines()
-        return SaveFailed(" ".join(lines[-1].split()) if lines else f"Tune exited {done.returncode}.")
-    return Saved()
+    result = console_tune.publish_credit_use(label, on,
+        why="The user switched credit use on the console Accounts page.",
+        user_words=f"{label} credit use {on} with the switch on the console Accounts page")
+    if isinstance(result, Saved):
+        return result
+    try:
+        live = read_setting(label)
+    except (OSError, ValueError) as error:
+        return CreditUseSaveFailed(result.reason, conf.UnavailableValue(" ".join(str(error).split())))
+    return CreditUseSaveFailed(result.reason, live)
 
 
 def save_next_move_settings(group: str, target: str, percent: str, measure: str) -> Saved | Refused | SaveFailed:
@@ -589,115 +600,43 @@ def _account_login_title(login: str) -> str:
     return login or fallback
 
 
-@dataclass(frozen=True)
-class RecordedRoleSelection:
-    role: str
-    account: note_file.NumberedAccountLabel
-    at: datetime
-    source: note_file.NumberedAccountLabel | run_out.UnknownMoveSource
+def _credit_switch(label: str, on: bool) -> str:
+    label = html.escape(label, quote=True)
+    checked = "true" if on else "false"
+    return (f'<button type="button" class="credit-switch" role="switch" aria-checked="{checked}" '
+            f'aria-label="Credit use for {label}" data-credit-account="{label}"></button>')
 
 
-def _role_selections(lines: Sequence[str]) -> tuple[RecordedRoleSelection, ...]:
-    selections: list[RecordedRoleSelection] = []
-    for line in lines:
-        try:
-            decoded = cast(object, json.loads(line))
-            if not isinstance(decoded, dict):
-                continue
-            fields = cast(dict[str, object], decoded)
-            role = fields.get("group", fields.get("role"))
-            if role == "unit":
-                role = "units"
-            if not isinstance(role, str) or role not in (*accounts.CLAUDE_GROUPS, accounts.CODEX_ROLE):
-                continue
-            label = fields.get("account_label", fields.get("label"))
-            stamp = fields.get("at")
-            if not isinstance(label, str) or not isinstance(stamp, str):
-                continue
-            account = note_file.parse_account_label(label)
-            at = datetime.fromisoformat(stamp)
-        except ValueError:
-            continue
-        if isinstance(account, note_file.NumberedAccountLabel) and at.tzinfo is not None:
-            source_field = fields.get("source_account")
-            source = note_file.parse_account_label(source_field) if isinstance(source_field, str) else run_out.UnknownMoveSource()
-            if not isinstance(source, note_file.NumberedAccountLabel) or source.tool != account.tool:
-                source = run_out.UnknownMoveSource()
-            selections.append(RecordedRoleSelection(role, account, at, source))
-    # Stable sorting keeps journal order when selections have the same time.
-    return tuple(sorted(selections, key=lambda selection: selection.at))
+def _claude_credit_cell(credits: agent_accounts.ClaudeCreditUsage | agent_accounts.NoClaudeCreditReading) -> str:
+    if isinstance(credits, agent_accounts.NoClaudeCreditReading):
+        return "—"
+    if credits.provider_use is agent_accounts.ClaudeProviderCreditUse.DISABLED:
+        return "off"
+    if credits.provider_use is agent_accounts.ClaudeProviderCreditUse.UNKNOWN:
+        return "—"
+    if credits.credits_can_pay is agent_accounts.ClaudeCreditsCanPay.NO:
+        return "on · cannot pay"
+    parts = ["on"]
+    if not isinstance(credits.balance_usd, agent_accounts.ClaudeCreditAmountUnavailable):
+        parts.append(f"${credits.balance_usd:,.2f} left")
+    if not isinstance(credits.spent_usd, agent_accounts.ClaudeCreditAmountUnavailable):
+        spent = f"${credits.spent_usd:,.2f} spent"
+        if not isinstance(credits.limit_usd, agent_accounts.ClaudeCreditAmountUnavailable):
+            spent += f" of ${credits.limit_usd:,.2f}"
+        parts.append(spent)
+    return " · ".join(parts)
 
 
-def _recorded_move_source(
-    selection: RecordedRoleSelection, history: Sequence[moves.MoveProgress],
-) -> note_file.NumberedAccountLabel | run_out.UnknownMoveSource:
-    """Use the first valid source from a matching batch in the selection window."""
-    for move in history:
-        if move.group == selection.role and move.target == selection.account.label and selection.at <= move.started:
-            label, _, reason = move.reason.partition(" ")
-            if move.cause in ("auto", "refusal") and reason.startswith(("at ", "refused: ")):
-                source = note_file.parse_account_label(label)
-                if isinstance(source, note_file.NumberedAccountLabel) and source != selection.account:
-                    return source
-    return run_out.UnknownMoveSource()
-
-
-def _inherited_move_source(
-    arrival: RecordedRoleSelection, selections: Sequence[RecordedRoleSelection],
-) -> note_file.NumberedAccountLabel | run_out.UnknownMoveSource:
-    if arrival.role not in accounts.CLAUDE_GROUPS:
-        return run_out.UnknownMoveSource()
-    groups = accounts.GroupAccounts()
-    for selection in selections:
-        if selection is arrival:
-            break
-        if selection.role in accounts.CLAUDE_GROUPS and selection.role != arrival.role:
-            groups[selection.role] = selection.account.label
-    inherited = accounts.group_label(groups, arrival.role)
-    if isinstance(inherited, str):
-        account = note_file.parse_account_label(inherited)
-        if isinstance(account, note_file.NumberedAccountLabel):
-            return account
-    return run_out.UnknownMoveSource()
-
-
-def _role_arrivals(history: Sequence[moves.MoveProgress], selections: Sequence[RecordedRoleSelection],
-                   now: datetime) -> tuple[run_out.RoleArrival, ...]:
-    """Use account changes in the role history as arrivals."""
-    by_role: dict[str, list[RecordedRoleSelection]] = {}
-    for selection in selections:
-        if selection.at <= now:
-            by_role.setdefault(selection.role, []).append(selection)
-
-    batches = sorted((move for move in history if move.started <= now), key=lambda move: move.started)
-    arrivals: list[run_out.RoleArrival] = []
-    for role, role_selections in by_role.items():
-        index = len(role_selections) - 1
-        destination = role_selections[index].account
-        while index > 0 and role_selections[index - 1].account == destination:
-            index -= 1
-        arrival = role_selections[index]
-        window = batches
-        if index + 1 < len(role_selections):
-            end = role_selections[index + 1].at
-            window = [move for move in batches if move.started < end]
-        source = arrival.source
-        if isinstance(source, run_out.UnknownMoveSource):
-            source = _recorded_move_source(arrival, window)
-        if isinstance(source, run_out.UnknownMoveSource):
-            source = (role_selections[index - 1].account if index > 0 else _inherited_move_source(arrival, selections))
-        if source != destination:
-            arrivals.append(run_out.RoleArrival(role, source, destination, arrival.at))
-    return tuple(arrivals)
-
-
-def _usage_rate_title(rate: run_out.PageUsageRate, zone: tzinfo) -> str:
+def _usage_rate_title(rate: run_out.PageUsageRate | run_out.CreditUsageRate, zone: tzinfo) -> str:
     def stamp(at: datetime) -> str:
         return at.astimezone(zone).strftime(quota_alert.WEEKLY_EMPTY_FORMAT)
 
     if isinstance(rate, run_out.WholeWindowRate):
         start, end = stamp(rate.usage.first_reading_at), stamp(rate.usage.last_reading_at)
         return f"Whole last hour: readings from {start} to {end}."
+    if isinstance(rate, run_out.CreditUsageRate):
+        start, end = stamp(rate.usage.first_reading_at), stamp(rate.usage.last_reading_at)
+        return f"Credit readings from {start} to {end}."
     if isinstance(rate, run_out.PartialWindowRate):
         minutes = rate.usage.duration.total_seconds() / 60
         detail = f"Partial data: {round(minutes)} min of readings since {stamp(rate.since)}"
@@ -713,30 +652,74 @@ def _usage_rate_title(rate: run_out.PageUsageRate, zone: tzinfo) -> str:
     return ""
 
 
-def _weekly_empty_cell(run_out_time: run_out.WeeklyRunOut, zone: tzinfo) -> str:
-    if isinstance(run_out_time, run_out.WeeklyRunOutAt):
+def _empty_cell(run_out_time: run_out.RunOut, zone: tzinfo, now: datetime, *,
+                tone: accounts.BoardTone, title: str = "") -> str:
+    if isinstance(run_out_time, run_out.RunOutAt):
         empty = run_out_time.at
-        label = empty.astimezone(zone).strftime(quota_alert.WEEKLY_EMPTY_FORMAT)
-        return f'<time datetime="{empty.isoformat()}">{label}</time>'
+        label = accounts.compact_account_time(empty, zone, now)
+        tooltip = f' title="{html.escape(title, quote=True)}"' if title else ""
+        return f'<time datetime="{empty.isoformat()}" class="{tone}"{tooltip}>{label}</time>'
     reasons = {
-        run_out.WeeklyRunOutWithoutTime.NO_USAGE_RATE: "No usage rate is available.",
-        run_out.WeeklyRunOutWithoutTime.NO_CURRENT_BALANCE: "No current weekly reading is available.",
-        run_out.WeeklyRunOutWithoutTime.ALREADY_EMPTY: "The weekly quota is used up.",
-        run_out.WeeklyRunOutWithoutTime.NO_RESET_TIME: "The weekly reset time is unavailable.",
-        run_out.WeeklyRunOutWithoutTime.LASTS_UNTIL_RESET: "Quota lasts until the weekly reset.",
+        run_out.RunOutWithoutTime.NO_USAGE_RATE: "No usage rate is available.",
+        run_out.RunOutWithoutTime.NO_CURRENT_BALANCE: "No current weekly reading is available.",
+        run_out.RunOutWithoutTime.ALREADY_EMPTY: "The weekly quota is used up.",
+        run_out.RunOutWithoutTime.NO_CREDIT_BALANCE: "No current credit balance is available.",
+        run_out.RunOutWithoutTime.UNLIMITED_CREDITS: "Credits have no limit.",
+        run_out.RunOutWithoutTime.CREDITS_EMPTY: "The paid credits are used up.",
+        run_out.RunOutWithoutTime.BEYOND_CALENDAR: "The forecast is beyond the supported calendar range.",
     }
-    return _forecast_dash(reasons[run_out_time])
+    return _forecast_dash(" ".join(filter(None, (reasons[run_out_time], title))))
+
+
+def _current_credits(row: accounts.StatusRow) -> run_out.CurrentCreditBalance:
+    if row.credits == "unlimited":
+        return run_out.UnlimitedCreditBalance()
+    if isinstance(row.credits, (int, float)) and isinstance(row.credit_read_at, datetime):
+        return run_out.CreditReading(row.credit_read_at, row.credits)
+    return run_out.CreditBalanceUnavailable()
+
+
+@dataclass(frozen=True)
+class ClaudeEmptyForecast:
+    empty: run_out.RunOut
+    title: str
+
+
+def _claude_empty_forecast(row: accounts.StatusRow, weekly: run_out.RunOut, title: str,
+                           inputs: accounts.AccountUsageRateInputs,
+                           reset: datetime | NoResetKnown) -> ClaudeEmptyForecast:
+    credits = row.claude_credits
+    if (not isinstance(row.claude_credit_use, agent_accounts.CreditsOn)
+            or not isinstance(credits, agent_accounts.ClaudeCreditUsage)
+            or credits.provider_use is not agent_accounts.ClaudeProviderCreditUse.ENABLED
+            or credits.credits_can_pay is agent_accounts.ClaudeCreditsCanPay.NO
+            or credits.balance_usd == 0
+            or (isinstance(reset, datetime) and isinstance(weekly, run_out.RunOutAt) and weekly.at >= reset)):
+        return ClaudeEmptyForecast(weekly, title)
+    continuation = "Credits pay for work after the weekly allowance runs out."
+    spend = run_out.claude_credit_spend(credits.limit_usd, credits.spent_usd)
+    if (isinstance(spend, run_out.NoClaudeCreditSpend) or not isinstance(row.claude_credit_read_at, datetime)
+            or (not isinstance(weekly, run_out.RunOutAt) and weekly is not run_out.RunOutWithoutTime.ALREADY_EMPTY)):
+        return ClaudeEmptyForecast(weekly, " ".join(filter(None, (title, continuation))))
+    credit_end = run_out.claude_credit_run_out(inputs.history.claude_spend.get(row.label, []),
+        run_out.ClaudeSpendReading(row.claude_credit_read_at, spend), inputs.now,
+        reported_balance=credits.balance_usd, lookback=inputs.lookback,
+        weekly_empty=weekly.at if isinstance(weekly, run_out.RunOutAt) else inputs.now)
+    if isinstance(credit_end, run_out.RunOutAt):
+        return ClaudeEmptyForecast(credit_end, continuation + " The forecast uses the available credit and recent spend.")
+    if credit_end is run_out.RunOutWithoutTime.CREDITS_EMPTY:
+        return ClaudeEmptyForecast(weekly, title)
+    return ClaudeEmptyForecast(weekly, " ".join(filter(None, (title, continuation))))
 
 
 def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, list[accounts.BoardRow]],
                     labels: dict[str, accounts.BoardSpan], alerts: Mapping[str, QuotaAlert],
                     colors: Mapping[str, str],
-                    arrivals: Mapping[str, Sequence[run_out.RoleArrival]]) -> str:
-    histories = run_out.read_readings(run_out.READINGS_LOG)
-    lookback = timedelta(minutes=conf.read("accounts").whole("rate.lookback_minutes"))
-    source_resets = {row.label: row.resets_at for row in reading.rows if isinstance(row.resets_at, datetime)}
-    source_resets.update({row.label: row.stored_weekly_reset for row in reading.rows
-                          if isinstance(row.stored_weekly_reset, datetime)})
+                    role_arrivals: Sequence[run_out.RoleArrival]) -> str:
+    settings = conf.read("accounts")
+    now = reading.checked_at
+    rate_inputs = accounts.read_account_usage_rate_inputs(reading.rows, now, account_config=settings,
+                                                         role_arrivals=role_arrivals)
     rows: list[str] = []
     values: list[SortValues] = []
     labels_in_row_order: list[str] = []
@@ -751,7 +734,9 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     for label, lines in rows_by_account.items():
         row, cells = facts[label], lines[0]["cells"]
         dot = "Current reading" if cells["dot"][0]["tone"] == "success" else "Reading unavailable or stale"
-        left = _spans(cells["left"])
+        left_spans = cells["left"]
+        left_tone = left_spans[0]["tone"]
+        left = _spans(left_spans)
         if alert := alerts.get(label):
             left = _quota_button(label, alert) + left
         fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
@@ -762,31 +747,65 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         reset_count_text = (
             '<span class="next-muted" title="Claude does not give this count to our tools.">—</span>'
             if row.tool == "claude" else DASH if reset_count is None else str(reset_count))
-        reset = row.resets_at if isinstance(row.resets_at, datetime) else note_file.NoResetKnown()
-        current = (run_out.Reading(row.read_at, 100 - row.weekly_left_percent)
-                   if isinstance(row.read_at, datetime) and isinstance(row.weekly_left_percent, (int, float))
-                   else run_out.WeeklyReadingUnavailable())
-        forecast = run_out.page_usage_rate(label, current, reading.checked_at, lookback=lookback, histories=histories,
-                                           current_reset=reset, source_resets=source_resets, arrivals=arrivals.get(label, ()))
-        empty = run_out.weekly_run_out(forecast, reset, current, reading.checked_at)
-        empty_text = _weekly_empty_cell(empty, reading.zone)
-        rate = None if isinstance(forecast, run_out.NoUsageRate) else forecast.points_per_hour
-        rate_text = f"{rate:.1f}%" if rate is not None else _forecast_dash("No usage rate is available.")
+        current, reset = accounts.weekly_rate_reading(row)
+        empty_title = ""
+        if (row.tool == "codex" and row.use_credits and row.weekly_left_percent == 0
+                and run_out.is_current_weekly_reading(current, now, reset)):
+            credit = run_out.credit_forecast(rate_inputs.history.credits.get(label, []), _current_credits(row),
+                                           now, lookback=rate_inputs.lookback)
+            forecast, empty = credit.rate, credit.empty
+            rate = forecast.credits_per_hour if isinstance(forecast, run_out.CreditUsageRate) else None
+            rate_unit = " credits"
+            until_reset = "paid credits last"
+        else:
+            forecast = accounts.account_usage_rate(label, now, account_config=settings, inputs=rate_inputs)
+            empty = run_out.weekly_run_out(forecast, reset, current, now)
+            rate = None if isinstance(forecast, run_out.NoUsageRate) else forecast.points_per_hour
+            rate_unit = "%"
+            until_reset = "quota lasts"
+        if isinstance(empty, run_out.RunOutAt):
+            if not isinstance(reset, datetime):
+                empty_title = "The weekly reset time is unavailable."
+            elif empty.at >= reset:
+                empty_title = f"At this rate, {until_reset} until the weekly reset."
+        if row.tool == "claude":
+            claude_empty = _claude_empty_forecast(row, empty, empty_title, rate_inputs, reset)
+            empty, empty_title = claude_empty.empty, claude_empty.title
+        empty_text = _empty_cell(empty, reading.zone, now, tone=left_tone, title=empty_title)
+        rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
         rate_title = _usage_rate_title(forecast, reading.zone)
+        credit_sort = row.credits
+        credit_use = row.use_credits
+        credit_title = ""
+        if row.tool == "claude":
+            claude_credits = row.claude_credits
+            credit_use = isinstance(row.claude_credit_use, agent_accounts.CreditsOn)
+            credits = _claude_credit_cell(claude_credits)
+            credit_sort = accounts.StatusUnavailable()
+            if isinstance(claude_credits, agent_accounts.ClaudeCreditUsage):
+                amount = claude_credits.balance_usd
+                if isinstance(amount, agent_accounts.ClaudeCreditAmountUnavailable):
+                    amount = claude_credits.spent_usd
+                if not isinstance(amount, agent_accounts.ClaudeCreditAmountUnavailable):
+                    credit_sort = amount
+                if isinstance(row.claude_credit_read_at, datetime):
+                    credit_title = "Read " + row.claude_credit_read_at.astimezone(reading.zone).strftime(quota_alert.WEEKLY_EMPTY_FORMAT)
+        else:
+            credits = _spans(cells["credits"])
         account_values: SortValues = {
             "account": label.casefold(),
             "left": row.weekly_left_percent if isinstance(row.weekly_left_percent, (int, float)) else None,
             "Fable left": fable, "used / hour": rate,
-            "empty at": empty.at.timestamp() if isinstance(empty, run_out.WeeklyRunOutAt) else None,
+            "empty at": empty.at.timestamp() if isinstance(empty, run_out.RunOutAt) else None,
             "resets": reset.timestamp() if isinstance(reset, datetime) else None, "reset count": reset_count,
-            "credits": float("inf") if row.credits == "unlimited" else
-            row.credits if isinstance(row.credits, (int, float)) else None,
-            "enabled": 1 if row.use_credits else None,
+            "credits": float("inf") if credit_sort == "unlimited" else
+            credit_sort if isinstance(credit_sort, (int, float)) else None,
+            "enabled": 1 if credit_use else None,
         }
         if row.tool == "claude":
             color = accounts.account_color(labels[label].get("color", ""))
-            targets.append((label, "".join(span["text"] for span in cells["left"]),
-                            color.css if isinstance(color, accounts.AccountColor) else "", cells["left"][0]["tone"]))
+            targets.append((label, "".join(span["text"] for span in left_spans),
+                            color.css if isinstance(color, accounts.AccountColor) else "", left_tone))
         name = _spans(cells["label"], title=_account_login_title(row.login))
         account_start = (
             _cell(f'<span title="{dot}" aria-label="{dot}">{_spans(cells["dot"])}</span>')
@@ -794,11 +813,13 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             + _cell(_swatch(cells["label"])) + _cell(left, "right") + _cell(fable_text, "right")
             + _cell(rate_text, "right", title=rate_title) + _cell(empty_text)
         )
+        enabled = (_credit_switch(label, credit_use) if live_settings.is_credit_account_label(label, row.tool)
+                   else _spans(cells["enabled"]))
         reset_span_attributes = reset_attributes.get(label, ' class="weekly-reset-unknown"')
         reset_text = f'<span{reset_span_attributes}>{_spans(cells["resets"])}</span>'
         account_end = (_cell(reset_text, "right")
-                       + _cell(reset_count_text, "right") + _cell(_spans(cells["credits"]), "right")
-                       + _cell(_spans(cells["enabled"])))
+                       + _cell(reset_count_text, "right") + _cell(credits, "right", title=credit_title)
+                       + _cell(enabled))
         for index, line in enumerate(_shown_lines(lines)):
             spans = line["cells"]["roles"]
             visible_role = [span for span in spans if span["text"] != " ✓"] if spans[0]["text"] != "spare" else []
@@ -1061,17 +1082,7 @@ def board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | No
     selected = {row.label: row.selected_roles for row in reading.rows}
     colors = accounts.role_colors()
     samples = role_activity.read(reading.checked_at)
-    latest_arrivals: dict[str, run_out.RoleArrival] = {}
-    for arrival in role_arrivals:
-        if arrival.at <= reading.checked_at and (arrival.role not in latest_arrivals
-                or latest_arrivals[arrival.role].at <= arrival.at):
-            latest_arrivals[arrival.role] = arrival
-    arrivals_by_account: dict[str, list[run_out.RoleArrival]] = {
-        row.label: [arrival for role in row.selected_roles if (arrival := latest_arrivals.get(role)) is not None
-                    and arrival.destination.label == row.label]
-        for row in reading.rows
-    }
-    return (_accounts_table(reading, rows_by_account, labels, alerts or {}, colors, arrivals_by_account)
+    return (_accounts_table(reading, rows_by_account, labels, alerts or {}, colors, role_arrivals)
             + _roles_table(reading, groups, labels, selected, lines[-1], colors, samples))
 
 
@@ -1293,6 +1304,19 @@ def _move_members(move: moves.MoveProgress) -> str:
             + "<tbody>" + "".join(rows) + "</tbody></table></div></details>")
 
 
+def _move_holder_notes(move: moves.MoveProgress, wait_seconds: float | Literal["configured"]) -> str:
+    lines: list[str] = []
+    for row in move.members:
+        if isinstance(row.state, moves.MemberMoved) and row.state.recovered_holder:
+            if wait_seconds == "configured":
+                wait_seconds = conf.read("shutdown").number("move.stuck_seconds")
+            name, holder = html.escape(row.member.name), html.escape(row.state.recovered_holder)
+            limit = _move_duration(timedelta(seconds=wait_seconds))
+            lines.append(f'<p class="mv-line"><span class="next-muted">Note:</span> a hung {holder} held {name}. '
+                         + f'The move ended it after {limit} and moved {name}.</p>')
+    return "".join(lines)
+
+
 def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_seconds: float | Literal["configured"],
                   retryable: Collection[tuple[str, str]]) -> str:
     moved = [row.state for row in move.members if isinstance(row.state, moves.MemberMoved)]
@@ -1303,16 +1327,12 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
     ended = [state.ended for state in (*moved, *already)] + [state.ended for _, state in failed]
     total = len(move.members)
     target = html.escape(move.target) if isinstance(move.target, str) else "destination unavailable"
-    if move.active:
-        if ended:
-            rate = (max(ended) - move.started) / len(ended)
-            remaining = max(rate, rate * total - (now - move.started))
-            timing = f"about {_move_duration(remaining)} left"
-        else:
-            timing = "time left unknown"
+    if ended:
+        rate = (max(ended) - move.started) / len(ended)
+        remaining = max(rate, rate * total - (now - move.started))
+        timing = f"about {_move_duration(remaining)} left"
     else:
-        finished = max(ended, default=move.started)
-        timing = f"done {_move_time(finished, zone)} · {_move_duration(finished - move.started)}"
+        timing = "time left unknown"
     cause = _move_cause(move)
     head = (f'<p class="mv-head"><span class="bold">{html.escape(move.group)} → {target}</span>'
             + f'<span class="next-muted"> · {cause} · started {_move_time(move.started, zone)}</span></p>')
@@ -1339,18 +1359,10 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
         waiting = f" {len(queued) - 1} more units wait." if len(queued) > 1 else ""
         lines.append(f'<p class="mv-line"><span class="next-muted">Next:</span> {html.escape(queued[0])}.{waiting}</p>')
     lines.extend(_move_failure(move, member, failure, retryable) for member, failure in failed)
-    for row in move.members:
-        if isinstance(row.state, moves.MemberMoved) and row.state.recovered_holder:
-            if wait_seconds == "configured":
-                wait_seconds = conf.read("shutdown").number("move.stuck_seconds")
-            name, holder = html.escape(row.member.name), html.escape(row.state.recovered_holder)
-            limit = _move_duration(timedelta(seconds=wait_seconds))
-            lines.append(f'<p class="mv-line"><span class="next-muted">Note:</span> a hung {holder} held {name}. '
-                         + f'The move ended it after {limit} and moved {name}.</p>')
-    return "".join(lines) + _move_members(move)
+    return "".join(lines) + _move_holder_notes(move, wait_seconds) + _move_members(move)
 
 
-def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo,
+def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo, wait_seconds: float | Literal["configured"],
                   retryable: Collection[tuple[str, str]]) -> str:
     rows: list[str] = []
     for move in history:
@@ -1359,11 +1371,13 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo,
         failed = [(row.member, row.state) for row in move.members if isinstance(row.state, moves.MemberMoveFailed)]
         result = _move_result(len(moved), len(move.members), len(failed), len(already))
         ended = [state.ended for state in (*moved, *already)] + [state.ended for _, state in failed]
+        failures = "".join(_move_failure(move, member, failure, retryable) for member, failure in failed)
+        holder_notes = _move_holder_notes(move, wait_seconds)
         if all(row.kind is moves.MoveMemberKind.REQUEST for row in move.members):
-            result = "".join(_move_failure(move, member, failure, retryable) for member, failure in failed)
-        elif failed:
+            result = failures
+        elif failures or holder_notes:
             result = (f'<details data-move-details="{html.escape(move.batch_id, quote=True)}"><summary>{result}</summary>'
-                      + "".join(_move_failure(move, member, failure, retryable) for member, failure in failed) + "</details>")
+                      + failures + holder_notes + "</details>")
         target = move.target if isinstance(move.target, str) else "destination unavailable"
         rows.append("<tr>" + _cell(_move_time(move.started, zone)) + _cell(html.escape(f"{move.group} → {target}"))
                     + _cell(_move_cause(move)) + _cell(result)
@@ -1377,13 +1391,23 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo,
 def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzinfo,
                 wait_seconds: float | Literal["configured"] = "configured",
                 retryable: Collection[tuple[str, str]] = ()) -> str:
-    active = [move for move in history if move.active]
-    earlier = [move for move in history if not move.active]
-    if not active and earlier:
-        active.append(earlier.pop(0))
-    current = ("".join(f'<div class="mv-current">{_move_current(move, now, zone, wait_seconds, retryable)}</div>' for move in active)
-               or '<p class="mv-line"><span class="next-muted">No move in progress.</span></p>')
-    return '<section class="card mv-card" aria-label="Moves"><h2>Moves</h2>' + current + _move_history(earlier, zone, retryable) + "</section>"
+    if not history:
+        return ""
+    current: list[str] = []
+    earlier: list[moves.MoveProgress] = []
+    for move in history:
+        if move.active:
+            current.append(f'<div class="mv-current">{_move_current(move, now, zone, wait_seconds, retryable)}</div>')
+        else:
+            earlier.append(move)
+    archive = _move_history(earlier, zone, wait_seconds, retryable) if earlier else ""
+    return '<section class="card mv-card" aria-label="Moves"><h2>Moves</h2>' + "".join(current) + archive + "</section>"
+
+
+def _login_read_seconds(settings: conf.ConfigRead) -> float:
+    peer_seconds = settings.whole("login_peer_read_timeout_seconds")
+    local_seconds = conf.read("review_links").number("accounts_page_seconds")
+    return peer_seconds + local_seconds
 
 
 def logins_board(reading: accounts.StatusReading) -> str:
@@ -1392,8 +1416,14 @@ def logins_board(reading: accounts.StatusReading) -> str:
         settings = conf.read("accounts")
         requests = login_sittings.login_requests(reading, settings)
         if not requests.current:
-            return heading + '<p class="lg-next next-muted">No login request.</p></section>'
+            return ""
         thresholds = login_sittings.LoginCardThresholds.read(settings)
+        if requests.can_read_now:
+            timeout_ms = ceil(_login_read_seconds(settings) * 1000)
+            heading = ('<section class="card lg-card"><div class="lg-heading"><h2>Logins</h2>'
+                       f'<button type="button" data-read-logins data-login-read-timeout-ms="{timeout_ms}">'
+                       'Read now</button></div>'
+                       '<p class="lg-next error" data-login-read-error role="status" hidden></p>')
     except (OSError, ValueError):
         return heading + '<p class="lg-next next-muted">Login requests unavailable.</p></section>'
     colors = accounts.role_colors()
@@ -1420,9 +1450,27 @@ def logins_board(reading: accounts.StatusReading) -> str:
             + upcoming + "</section>")
 
 
+def read_logins_now() -> Saved | Refused | SaveFailed:
+    """Read login dates in a child process."""
+    try:
+        done = subprocess.run((*CHILD[:2], "scripts.accounts.login_sittings", "read-now"),
+                              capture_output=True, timeout=_login_read_seconds(conf.read("accounts")), check=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return SaveFailed("The login dates could not be read.")
+    if done.returncode == login_sittings.LoginReadExit.SAVED:
+        return Saved()
+    if done.returncode == login_sittings.LoginReadExit.PEER_FAILED:
+        return SaveFailed("The Mac login dates could not be read.")
+    if done.returncode == login_sittings.LoginReadExit.BUSY:
+        return Refused("A login date read is in progress.")
+    if done.returncode == login_sittings.LoginReadExit.WRONG_HOST:
+        return Refused("Read login dates on the reminder host.")
+    return SaveFailed("The login dates could not be read.")
+
+
 def page() -> bytes:
     """Read the stored accounts status, then render the page."""
-    reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True)
+    reading = accounts.read_status(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
     try:
         cleared = cleared_quotas(quota_state(review_link.review_root()))
         alerts = active_quotas(accounts.weekly_quotas(reading.rows), quota_alert_settings(), cleared)
@@ -1430,13 +1478,9 @@ def page() -> bytes:
         reading = replace(reading, notes=(*reading.notes, str(error)))
         alerts = {}
     history = moves.read_move_progress()
-    try:
-        selections = _role_selections(worker_names.role_history_lines(accounts.roles_history_file()))
-    except (OSError, UnicodeError):
-        selections = ()
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=_retryable_members(history, reading))
             + logins_board(reading)
-            + board(reading, alerts, role_arrivals=_role_arrivals(history, selections, reading.checked_at))
+            + board(reading, alerts, role_arrivals=accounts.read_role_arrivals(history, reading.checked_at))
             + models_board(reading) + tokens_board(reading))
     settings = conf.read("review_links")
     refresh_seconds = settings.number("page_refresh_seconds")
@@ -1488,17 +1532,22 @@ h2{margin:16px 0 4px}
 .mv-done{background:var(--room)}
 .mv-now{background:color-mix(in srgb,var(--room) 45%,var(--line))}
 .mv-failed{background:var(--error)}
-.mv-current+.mv-current,.mv-units,.mv-earlier{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
-.mv-fault button{margin-left:8px;border:0;border-radius:7px;padding:3px 12px;background:var(--filter-selected-bg);
+.mv-current+.mv-current,.mv-units,.mv-current+.mv-earlier{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
+.mv-fault button,[data-read-logins]{margin-left:8px;border:0;border-radius:7px;padding:3px 12px;background:var(--filter-selected-bg);
 color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
-.mv-fault button:disabled{opacity:.5;cursor:default}
+.mv-fault button:disabled,[data-read-logins]:disabled{opacity:.5;cursor:default}
 .mv-card summary{width:fit-content;margin-left:-6px;padding:2px 6px;border-radius:4px;font-weight:700;cursor:pointer}
 .mv-card :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .mv-units summary,.mv-earlier>summary{font-size:.93rem}
-.mv-earlier .mv-fault{white-space:normal;min-width:16ch}
+.mv-earlier .mv-line{white-space:normal;min-width:16ch}
 .card{--column-gap:1.125rem;--table-font-size:.86rem;width:fit-content;max-width:100%;padding-right:var(--column-gap)}
 .lg-card{box-sizing:border-box;width:895px;max-width:100%}
+.lg-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
+.lg-heading h2{margin:0}
+[data-read-logins]{font-size:.86rem}
+[data-read-logins]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .lg-next{margin:10px 0 0;font-size:.93rem}
+[data-login-read-error]{margin:0 0 8px}
 .models-card,.tokens-card{margin-top:24px}
 .token-steps{margin-top:12px;padding-top:12px;border-top:1px solid var(--line);font-size:var(--table-font-size)}
 .token-steps summary{width:fit-content;margin-left:-6px;padding:2px 6px;border-radius:4px;
@@ -1546,6 +1595,15 @@ th[aria-sort]:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 left:calc(100% + var(--sort-arrow-gap));transform:translateY(-50%);width:var(--table-font-size);text-align:center;visibility:hidden}
 th.right .sort-arrow{left:auto;right:calc(100% + var(--sort-arrow-gap))}
 th[aria-sort=ascending] .sort-arrow,th[aria-sort=descending] .sort-arrow{visibility:visible}
+@media(min-width:1124px){
+ .card[data-sort-table=accounts]{width:max-content;max-width:calc(100% + (100vw - 1124px) / 2)}
+ .accounts-table{--column-gap:clamp(.625rem,2vw - .875rem,.85rem)}
+ /* Let the role and credits cells wrap at desktop widths. */
+ .accounts-table td:is(:nth-child(8),:nth-last-child(2)){white-space:normal}
+ .accounts-table .sort-arrow{--sort-arrow-gap:1px;width:auto;font-size:.75rem}
+ .accounts-table th:last-child .sort-label{display:inline-flex;align-items:center;gap:.25em}
+ .accounts-table th:last-child .sort-arrow{position:static;transform:none}
+}
 .left{text-align:left}.right{text-align:right}
 tbody tr td{border-top:1px solid var(--line)}
 .roles-table tbody tr[data-summary] td{border-top:1px solid var(--ink-3)}
@@ -1557,6 +1615,15 @@ color-mix(in srgb,var(--room) 75%,var(--ink)));
 .weekly-reset-ready{color:var(--reset-green)}
 .weekly-reset-exhausted{color:color-mix(in srgb,var(--reset-green),var(--reset-orange) var(--reset-orange-weight))}
 .inactive{color:var(--ink-3)}
+.credit-switch{position:relative;width:30px;height:16px;padding:0;border:0;border-radius:999px;
+vertical-align:middle;background:var(--ink-3);cursor:pointer}
+.credit-switch::before{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;
+background:var(--filter-selected-ink);box-shadow:0 1px 2px var(--edge);transition:transform 120ms ease}
+.credit-switch[aria-checked=true]{background:var(--accent)}
+.credit-switch[aria-checked=true]::before{transform:translateX(14px)}
+.credit-switch:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.credit-switch:disabled{cursor:wait}
+@media(prefers-reduced-motion:reduce){.credit-switch::before{transition:none}}
 .color-swatch{width:18px;height:18px;vertical-align:middle;background:var(--ink);border:1px solid var(--ink-3);border-radius:4px;cursor:pointer}
 .color-picker{position:fixed;inset:auto;margin:0;padding:16px;width:280px;box-sizing:border-box;max-width:calc(100vw - 16px);
 max-height:calc(100vh - 16px);overflow:auto;
@@ -1814,10 +1881,14 @@ const moveSubmit=moveForm.querySelector('[data-move-submit]'), moveCancel=moveFo
 const movePercent=moveForm.elements.namedItem('percent');
 let moveButton=null, moveSaving=false;
 const pendingMoves=new Set();
+const pendingCreditChanges=new Set();
+let loginReading=false, loginReadError='';
 const quotaPanel=document.querySelector('#quota-panel'), quotaClear=quotaPanel.querySelector('[data-quota-clear]');
 let quotaButton=null, quotaSaving=false;
 const hold=()=>selected ? 'A color is being edited.' : moveButton ? 'An account move is being chosen.'
  : pendingSaves.size ? 'Colors are being saved.' : pendingMoves.size ? 'An account move is being saved.'
+ : pendingCreditChanges.size ? 'Credit use is being saved.'
+ : loginReading ? 'Login dates are being read.'
  : quotaSaving ? 'A quota alert is being cleared.' : quotaButton ? 'A quota alert is open.' : '';
 const sortSelector='th[aria-sort]';
 const sortKey=header=>header.dataset.accountSort ?? header.dataset.modelSort ?? header.dataset.roleSort;
@@ -1911,6 +1982,13 @@ function keepStepFocus(){
  return ()=>[...view.querySelectorAll('details[data-token]')].find(node=>node.dataset.token===steps.dataset.token)
   ?.querySelectorAll('summary,.token-command')[index]?.focus({preventScroll:true});
 }
+function creditSwitches(label){
+ return [...view.querySelectorAll('[data-credit-account]')].filter(button=>button.dataset.creditAccount===label);
+}
+function showLoginReadError(){
+ const status=view.querySelector('[data-login-read-error]');
+ if(status){status.textContent=loginReadError;status.hidden=!loginReadError;}
+}
 async function refresh(supersede=false,current=()=>true) {
   const request = ++newestRequest;
   const response = await fetch(location.pathname, {cache: 'no-store'});
@@ -1922,6 +2000,8 @@ async function refresh(supersede=false,current=()=>true) {
   if (newer || hold()) return newer;
   if (!fresh) throw new Error('The page has no accounts.');
   const top = scrollY;
+  const creditAccount = document.activeElement?.dataset.creditAccount;
+  const loginFocused = document.activeElement?.matches('[data-read-logins]');
   const restoreFocus = countCell(document.activeElement) ? restoreFocusAfterRefresh() : keepStepFocus() || keepMoveFocus();
   keepOpenSteps(fresh);
   keepMoveDetails(fresh);
@@ -1930,6 +2010,9 @@ async function refresh(supersede=false,current=()=>true) {
   scrollTo({top, behavior: 'instant'});
   hoveredCountCell=null;
   restoreFocus?.();
+  if(creditAccount) creditSwitches(creditAccount)[0]?.focus({preventScroll:true});
+  if(loginFocused) view.querySelector('[data-read-logins]')?.focus({preventScroll:true});
+  showLoginReadError();
   showCountTooltip(countCell(document.activeElement));
   return pageRefreshFacts(page);
 }
@@ -2130,6 +2213,67 @@ async function saveMove(form,button=null){
   if(!hold()) void updates.refresh(true);
  }
 }
+document.addEventListener('click',async event=>{
+ const button=event.target instanceof Element ? event.target.closest('[data-credit-account]') : null;
+ if(!button || button.disabled) return;
+ const {creditAccount}=button.dataset, previous=button.getAttribute('aria-checked');
+ const on=previous!=='true', switches=creditSwitches(creditAccount);
+ const focused=switches.includes(document.activeElement) ? document.activeElement : null;
+ pendingCreditChanges.add(creditAccount);
+ for(const item of switches){item.setAttribute('aria-checked',String(on));item.disabled=true;}
+ showActionFailure(message);
+ updates.abandon();
+ let saved=false;
+ let live=previous;
+ try{
+  const response=await fetch(location.pathname,{method:'POST',
+   headers:{'Content-Type':'application/x-www-form-urlencoded'},
+   body:new URLSearchParams({credit_account:creditAccount,credit_use:on ? 'on' : 'off'})});
+  const result=await response.json();
+  if(!response.ok){
+   if(typeof result.credit_use==='boolean') live=String(result.credit_use);
+   throw new Error(result.reason || 'Credit use could not be saved.');
+  }
+  saved=true;
+ }catch(error){
+  for(const item of switches) item.setAttribute('aria-checked',live);
+  showActionFailure(message,creditAccount+': '+(error.message || 'Credit use could not be saved.'));
+ }finally{
+  pendingCreditChanges.delete(creditAccount);
+  for(const item of switches) item.disabled=false;
+  if(focused && document.activeElement===document.body) focused.focus({preventScroll:true});
+  updates.changed();
+  if(saved && !hold()) void updates.refresh(true);
+ }
+});
+document.addEventListener('click',async event=>{
+ const button=event.target instanceof Element ? event.target.closest('[data-read-logins]') : null;
+ if(!button || loginReading) return;
+ const focused=button===document.activeElement;
+ const deadline=AbortSignal.timeout(Number(button.dataset.loginReadTimeoutMs));
+ loginReading=true;
+ button.disabled=true;
+ loginReadError='';
+ showLoginReadError();
+ updates.abandon();
+ try{
+  const response=await fetch(location.pathname,{method:'POST',signal:deadline,
+   headers:{'Content-Type':'application/x-www-form-urlencoded'},
+   body:new URLSearchParams({read_logins:'now'})});
+  const result=await response.json();
+  if(!response.ok) throw new Error(result.reason || 'The login dates could not be read.');
+ }catch(error){
+  loginReadError=deadline.aborted ? 'The read timed out. Try again.'
+   : error.message || 'The login dates could not be read.';
+  showLoginReadError();
+ }finally{
+  loginReading=false;
+  button.disabled=false;
+  if(focused && document.activeElement===document.body) button.focus({preventScroll:true});
+  updates.changed();
+  if(!loginReadError && !hold()) void updates.refresh(true);
+ }
+});
 document.addEventListener('click',event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-retry-move]') : null;
  if(!button || button.disabled) return;

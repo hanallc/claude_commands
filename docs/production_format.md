@@ -57,9 +57,7 @@ Launch, resume, account move, rename, and compaction select the command from thi
 - **Reviewer** — a unit's read-only worker, role `review`.
   Its native conversation retains context across phases and plans.
   Its standing instructions are in `config/review/code.md`.
-- **Merge branch** — the branch every unit's checkpoints merge into. cargo-berth
-  calls it the trunk. In prose, call it by its branch name, because a unit may be
-  named `trunk`.
+- **Merge branch** — the Git branch that receives unit checkpoints.
 - **Parent, child and root showrunner** — a production's showrunner may report
   to another production's (`/showrunner:attach`). The one at the top of a tree is
   the root: it shows every item that needs the user from the productions below
@@ -89,16 +87,13 @@ The showrunner staff row gives its path. The row's `name` is the production name
 ## Production Context
 
 - **Source plans:** <path(s)> — split on <date> by /producer:to_production
-- **Repository:** <main checkout path>
-- **Merge branch:** `<branch>` — every unit merges here
 - **Kind:** style — optional; absent means a product production. A style production
   reads `~/.claude/docs/style_production.md`
 - **Branch point:** `<branch>` — style productions only: the parent's merge branch
   to sync from and hand back to
 - **Parent production:** <path to parent production doc> — style productions only:
   the hand-off destination and the doc used to merge hand-offs while a root
-- **Showrunner checkout:** <path, on the merge branch>
-- **Merge checkout:** <absolute main checkout path> — add for an enrolled production
+- **Merge checkout:** <absolute integration worktree path> — enrolled productions only
 - **Log:** <repo-relative path> — git-excluded; one line per event
 - **Merge tests:** <backticked commands for the integration checkout on every merge,
   in addition to the changed packages' tests. The nightly run checks types.
@@ -180,14 +175,17 @@ Direct units use `style_sync.py` for normal main merges; see `docs/style_product
   source; omit the section if none>
 ```
 
-An enrolled production uses `Repository` for the showrunner session directory.
-`Merge checkout` names the same main checkout as an absolute path.
-`Showrunner checkout` names the integration worktree on `Merge branch`.
+The Git top level of the staff document identifies the showrunner folder.
+Git in that folder supplies the repository's main checkout.
+For an enrolled production, the document is in the main checkout on `main`.
+`Merge checkout` names a separate integration worktree in the same repository.
+Git in the integration worktree supplies the branch that receives checkpoints.
+The integration worktree must have a checked out branch.
 The serving merge unit uses a separate staging worktree.
 The live production document uses the name `<old-stem>-live.md`.
 Resolve its relative `Log` path from the main checkout.
 Keep both files and the production notes untracked and ignored.
-A document without `Merge checkout` uses the legacy layout.
+For a legacy production, Git in the showrunner folder supplies the branch that receives checkpoints.
 
 A production doc has no list of units. A unit is its staff row.
 The row gives its name, parent and worktree; git there gives the repository and branch.
@@ -219,6 +217,9 @@ Retire records a removed worktree in staff and parks `.unit.toml` under the fixe
 It releases holds, reservations, and Mac claims.
 It stops worker agents and retains their rows, native conversations, and stopped panes for restore.
 `/agents resume NAME --retired` restores the worktree and resumes the director and its retained workers.
+
+`agents retire NAME --remove-record` removes the records for a retired unit.
+Removing a retired unit record also removes its worker rows.
 The showrunner asks the user yes or no before it runs `--retired`.
 
 A retired unit keeps its staff row. The status script, the waits and the stall watch
@@ -287,11 +288,21 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
 
    1. Run `git fetch origin`, then `git merge --no-ff origin/main` on the tip.
       Push the join commit. Do not fetch again before step 3.
-   2. Run the affected tests of the join through the queue, with no `--module`:
-      `~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo ~/.claude --commit <join> -- ./scripts/lib/py scripts/production/gate.py --affected`.
-      The selector finds each module that imports, embeds, copies or reads a
-      changed file. Do not choose the modules by hand. Single cases do not
-      replace this run.
+   2. Set `JOIN_COMMIT` to the join commit hash.
+      Start the affected tests as one detached run. Omit `--module`.
+
+      ```sh
+      ~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
+        --session-dir "${SESSION_DIR}" --kind python-tests --label "Checkpoint affected gate" -- \
+        ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+        --repo ~/.claude --commit "${JOIN_COMMIT}" -- \
+        ./scripts/lib/py scripts/production/gate.py --affected
+      ```
+
+      The selector finds each module that imports, embeds, copies or reads a changed file.
+      Do not choose the modules by hand. Single cases do not replace this run.
+      Resume at step 3 when the result message arrives.
+      See [Targeted tests](as-built/merge-gate-and-test-speed.md#targeted-tests).
    3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/fixture_conf_keys.py --repo ~/.claude --base origin/main --tip <join>`.
       It names each literal test fixture of a config file that lacks a key
       the row adds. Add the key to each named fixture.

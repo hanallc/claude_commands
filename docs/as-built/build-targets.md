@@ -49,13 +49,19 @@ Standalone named module tests use the same default targets as full gates.
 Direct gates can use natedev or `mac-linux`.
 The prepared gate wrappers can also use AWS when the queue grants an AWS assignment.
 Named module tests on `mac-linux` use `run.time_limit_seconds` for each module and the full run.
+The controller writes a gate record for a full-suite guest request in the `mac-linux` folder of Buildlog.
+The record includes module times and Mac load at the start and end.
 A nested named gate reuses its live parent reservation on natedev.
 Copy wrappers apply this rule before target overrides.
 Promotion without tests uses natedev.
 Explicit targets take precedence over `BUILDLOG_GATE_TARGETS`, which takes precedence over the default.
 A gate that does not request placement uses natedev.
+The gate uses `ANY_ELIGIBLE_TARGET` with the candidates in its requested list.
+`GateTargets` records candidate names in registry order and reasons for excluded machines.
+The Builds page shows these reasons in the Because field.
+The AWS gate scaler uses its scaler registry entry.
 
-The AWS scaler is not registered yet. The current registry supplies natedev and mac-linux to Claude gates.
+The registry holds the AWS scaler `claude-aws`. It supplies `claude-aws`, mac-linux and natedev to Claude gates, in that order.
 The admission service requires a synced [Mac Linux state root](mac-test-offload.md#mac-linux-guest-folders) before guest placement.
 If setup fails, the next guest placement request retries it. Other targets remain available.
 To register a scaler, include its name in `targets` and set `kind.<name>=scaler`.
@@ -68,7 +74,6 @@ A scaler assignment uses a cloud slot until the queue confirms settlement.
 
 - `target_state(target) -> TargetState` writes nothing and opens no connection. `TargetState = Free(kept_claims) | Running(jobs: tuple[RunningJob, ...], kept_claims) | Held(holder, reason, since, end: HoldEnd, holder_session, kept_claims) | Unreachable(reason) | StateUnreadable(reason)`, with `RunningJob(what, since, idle: IdleSince(when) | NotSeenIdle, holder_session)`, `KeptClaim(what, repository, since, holder_session)` (`kept_claims: tuple[KeptClaim, ...]`, default empty), `holder_session: HolderSession(session_id) | NoHolderSession` (default `NO_HOLDER_SESSION`) and `HoldEnd = ExpiresAt(when) | ReleaseEstimated(when) | UntilReleased | AwaitingBlockRemoval`. All are frozen dataclasses.
 - A `RunningJob`'s or `KeptClaim`'s `holder_session` is the claim record's `holder_session`. A `KeptClaim`'s `repository` is the claim's repository scope name, else the name of its worktree folder. natedev's `Held` carries the local hold key (the holder's Claude session id, or its given name when it is no live session); the Mac block's `Held` carries its `RecordedSession` name, else `NO_HOLDER_SESSION`.
-- `nix_env/heal.py` `hold_reason` reads the state of each target with the local platform. On natedev that includes `mac-linux`, whose state reads the Mac claim folder first, so an unreadable Mac claim file gives `build hold state unavailable`.
 - natedev is `Held` while `build_hold.natedev_holds` finds a hold in force: `ReleaseEstimated` with an ETA, else `UntilReleased`. The last release removes its file at once and natedev becomes free. Old cycle records still identify files left by a completed hold.
 - The Mac is `Held` whenever a block record exists (`read_claim_block`, the same reader `claim` uses): `ExpiresAt` before its expiry, `AwaitingBlockRemoval` after it. It is `Running` when `mac_test.read_claims` finds a claim that holds work (`mac_test.run_holds_work`), with one `RunningJob` per such claim, oldest first, otherwise `Free`. Each kept claim (`mac_test.run_is_kept`) gives one `KeptClaim` in the `Held`, `Running` or `Free` state. `Unreachable` and `StateUnreadable` carry no kept claims. The state does not change or remove a kept claim. `status_claims` splits the Mac claim folder by `mac_test.claim_kind`: a `GUEST` claim belongs to `mac-linux`, and the `mac` state reads only the other claims. `TargetSnapshot.claims` keeps every claim, because the guest run shares the Mac repository limit. A claim file it cannot read, `claims/<repo>.json` or `run.json`, is `StateUnreadable`.
 - `StateUnreadable` carries the `OSError`, `UnicodeError` or `mac_test.StateReadError` text. A failed-probe record also makes a target `Unreachable`, before any AWS state lookup.
@@ -185,6 +190,7 @@ The default order is Mac, then natedev.
 A pin keeps admission, spending, and version checks.
 Remote steps take no natedev grant or cargo token.
 A remote refusal never sends a pinned movable step to natedev.
+A `busy` decline after a Mac assignment does not end a pinned step: the step waits in its queue episode for its next assignment.
 Lint repairs run on natedev, including under `lint --mac`. The one exception is the Mac fix pass after a held Mac `mend-check` finding.
 
 | Step | Remote verb | Kind |
@@ -198,7 +204,8 @@ Lint repairs run on natedev, including under `lint --mac`. The one exception is 
 | build | build | build |
 | final | check, nextest | check, test |
 
-Linux targets permit only kinds listed in their settings.
+Verify refuses plain Linux SSH offload.
+Hana check and clippy steps use the Hana control transport.
 Remote builds print `binary: <target>:<path>`.
 An unpinned final keeps the local clean-tree and compiler checks and can save a pass.
 A pinned final runs both steps on its target and keeps the clean-tree check.
@@ -547,7 +554,7 @@ Record lookup returns `Registered`, `NotRegistered` or `UnreadableRecord(reason)
 
 Holders create `.claude-busy` and use a shared flock for the whole run. Judges and dry runs do not create the mark. 
 The affected gate takes the shared lock after it accepts the prepared copy.
-The merge gate takes the shared lock before tests start.
+The integrate job takes the shared lock before tests start.
 The tmp sweep takes an exclusive lock on existing busy marks without waiting before it lists a copy.
 The floor sweep also checks existing busy marks before it lists build output.
 Scratch end records task completion and keeps the folders.
@@ -625,6 +632,13 @@ Before deleting a linked worktree, the folder audit saves its source repositorie
 
 ## Verify commands and metadata
 
+On natedev, Verify copies the clean `scripts/` tree at one commit before it enters the queue.
+Local steps use that copy through cleanup and detached result delivery.
+This prevents an install from changing local helper arguments during a wait.
+Configuration stays live.
+Remote routes use their current scripts. The pin does not cover them yet.
+Help and saved-pass queries use the current scripts.
+
 Every command uses `verify.sh <command> [<package>] [flags]`.
 No package selects the whole workspace.
 
@@ -678,17 +692,20 @@ Call records use the package name or `workspace`.
 
 After help and saved-pass query exits, verify reads the Git top level.
 If the root has no `Cargo.toml`, Verify prints `verify.sh: <root> has no Cargo.toml; verify.sh checks Cargo repositories only` on stderr and exits 2.
-If the root has `scripts/copies/copies.py`, Verify also prints the command below on stderr.
+If the root has `scripts/copies/copies.py`, Verify also prints the `copies.py run` command on stderr.
 This refusal precedes environment setup and Cargo calls.
 
-Run affected tests from a `claude_commands` checkout through `copies.py run`.
-A direct `gate.py --affected` call prints the command with the Git worktree root and its current `HEAD` commit.
+A direct `gate.py --affected` call prints the `copies.py run` command with the Git worktree root and its current `HEAD`.
 The gate exits with status 1 before it requests placement.
 
+In a Claude session, use a detached run for the `claude_commands` affected gate.
+Set `RUN_FOLDER` as shown in [Targeted tests](merge-gate-and-test-speed.md#targeted-tests).
 Run this command from the worktree root.
 
 ```sh
-~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
+  --session-dir "${RUN_FOLDER}" --kind python-tests --label "Affected gate" -- \
+  ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
   --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected
 ```
 
@@ -696,7 +713,7 @@ Add `--module <module>` after `--affected` to select a module.
 Merge-line gates use `--tests-only`.
 
 The final run contract chooses the repository's unit gate when the root has no Cargo manifest.
-For `~/.claude`, run the affected gate with the prepared checkout from `copies.py run`.
+For `~/.claude` in a Claude session, use the detached affected gate above.
 No configuration maps repositories to unit gates.
 [Checkpoint documentation and final targets](rustdoc-once-and-final-targets.md) defines the Cargo doc and final behavior.
 
@@ -795,7 +812,7 @@ The existing `run()` tee captures `MEND_LOG`; an outer pipeline must not hide th
 This preserves the last cleanup output and avoids SIGPIPE status 141.
 The local stop path waits for the step leader.
 It does not prove that every stopped descendant has exited before verify releases its resources.
-[Pending verify work](../plans/natedev-verify-next.md) records that remaining limit.
+[Pending verify work](../plans/verify.md) records that remaining limit.
 Remote launch signals use `find_mac_runner_pid` and the rules in [Mac step offload](mac-test-offload.md).
 
 ## Cargo token ownership and wait holders

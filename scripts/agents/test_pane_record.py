@@ -204,6 +204,21 @@ class PaneRecordTests(unittest.TestCase):
                          str(self.root / "work/shared/postmaster"))
         self.assertEqual(entry.get("plugin_directories"), [str(self.root / "work/shared/postmaster")])
 
+    def test_resume_translates_a_saved_plugin_directory(self) -> None:
+        from scripts.worktree import worktree_records
+
+        old = self.root / "former"
+        new = self.root / "current"
+        new.mkdir()
+        entry = pane_record.launch("w1:p2", "plugin-session", str(old), {},
+                                   ["claude", "--plugin-dir", "plugin"])
+        with mock.patch.object(worktree_records, "resolve_saved_path", return_value=new / "plugin") as resolve:
+            arguments = pane_record.resume_arguments(entry)
+        resolve.assert_called_once_with(old / "plugin")
+        parsed = pane_record.parse_claude_arguments(["claude", *arguments])
+        self.assertEqual(parsed.plugin_directories, (str(new / "plugin"),))
+        self.assertEqual(entry.get("plugin_directories"), [str(old / "plugin")])
+
     def test_plugin_options_after_the_terminator_are_only_prompt_text(self) -> None:
         arguments = ["claude", "--plugin-dir", "/wanted", "--", "--plugin-dir=/unwanted"]
         parsed = pane_record.parse_claude_arguments(arguments)
