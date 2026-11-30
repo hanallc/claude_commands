@@ -2786,8 +2786,8 @@ def rename_named_member(old: str, new: str, *, to_doc: str = "", to_branch: str 
         except RenameConfirmationRequired as suggestion:
             print(f"Suggested document {suggestion.document}")
             print(f"Suggested branch {suggestion.branch}")
-            print(shlex.join(["agents", "rename", "--to-doc", str(suggestion.document),
-                              "--to-branch", suggestion.branch, "--", old, new]))
+            print(shlex.join(["agents", "rename", old, new, "--to-doc", str(suggestion.document),
+                              "--to-branch", suggestion.branch]))
             return 3
         except worker_lifecycle.OperationDeadlineExpired as error:
             print(f"rename: anomaly: {error}", file=sys.stderr)

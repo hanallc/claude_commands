@@ -3555,8 +3555,8 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         document, branch, command = result.stdout.splitlines()
         self.assertEqual(document, f"Suggested document {self.new_doc}")
         self.assertEqual(branch, f"Suggested branch {NEW}")
-        self.assertEqual(shlex.split(command), ["agents", "rename", "--to-doc", str(self.new_doc),
-                                                "--to-branch", NEW, "--", OLD, NEW])
+        self.assertEqual(shlex.split(command), ["agents", "rename", OLD, NEW, "--to-doc", str(self.new_doc),
+                                                "--to-branch", NEW])
         self.assertEqual(staff.by_id(row.id), row)
         self.assertEqual(self.file_versions(), before)
 
@@ -3581,8 +3581,8 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         document, branch_line, command = result.stdout.splitlines()
         self.assertEqual(document, f"Suggested document {source}")
         self.assertEqual(branch_line, "Suggested branch merge-new_new.noteshare")
-        self.assertEqual(shlex.split(command), ["agents", "rename", "--to-doc", str(source),
-                                                "--to-branch", "merge-new_new.noteshare", "--", row.id, NEW])
+        self.assertEqual(shlex.split(command), ["agents", "rename", row.id, NEW, "--to-doc", str(source),
+                                                "--to-branch", "merge-new_new.noteshare"])
         self.assertEqual(staff.by_id(row.id), row)
         self.assertEqual(self.file_versions(), before)
 
