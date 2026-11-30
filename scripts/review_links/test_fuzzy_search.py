@@ -7,12 +7,12 @@ import unittest
 from scripts.review_links import fuzzy_search
 from scripts.review_links.browser_test_support import firefox_probe_results
 
-TEXTS = ("bug: a new camera shows no cable", "hana", "waiting for nate", "523")
+TEXTS = ("bug: a new camera shows no cable", "hana", "waiting for nate", "523", "item 12345")
 CASES = (
     ("", True), ("camera", True), ("new camera", True), ("camra", True), ("cmaera", True), ("camr", True),
     ("hana camra", True), ("cabel", True), ("waitng for nate", True), ("523", True),
     ("524", False), ("bog", False), ("zebra", False), ("camra zebra", False), ("cmra", False), ("- -", False),
-    ("smiling", False), ("photographs", False), ("😀", False), ("camera \u1c8a", False),
+    ("smiling", False), ("photographs", False), ("😀", False), ("camera \u1c8a", False), ("12345", True), ("12346", False), ("item 12354", False),
 )
 
 
@@ -24,6 +24,7 @@ class FuzzySearchTests(unittest.TestCase):
 
     def test_the_error_allowance_grows_with_the_word(self) -> None:
         self.assertEqual([fuzzy_search.allowed_errors("x" * size) for size in (1, 3, 4, 7, 8, 12)], [0, 0, 1, 1, 2, 2])
+        self.assertEqual(fuzzy_search.allowed_errors("12345678"), 0)
         self.assertEqual(fuzzy_search.edit_distance("camra", "camera", 1), 1)
         self.assertEqual(fuzzy_search.edit_distance("cmaera", "camera", 1), 1)
         self.assertEqual(fuzzy_search.edit_distance("abcdef", "uvwxyz", 2), 3)
