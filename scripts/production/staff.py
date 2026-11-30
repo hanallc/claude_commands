@@ -2378,12 +2378,14 @@ def migrate_showrunner_logs() -> int:
     """Copy legacy log paths into the staff record on its owner machine."""
     if not is_owner():
         raise StaffRefused(f"run migrate-showrunner-logs on {OWNER_MACHINE}")
-    edit = cast(Callable[[list[StaffRow]], tuple[list[str], bool]],
+    edit = cast(Callable[[list[StaffRow]], tuple[list[str], list[str]]],
                 import_module("scripts.production.session_staff").fill_legacy_showrunner_logs)
-    messages, incomplete = _transaction(edit)
-    for message in messages:
+    filled, failed = _transaction(edit)
+    for message in filled:
         print(message)
-    return int(incomplete)
+    for message in failed:
+        print(message, file=sys.stderr)
+    return int(bool(failed))
 
 
 def _required(rows: list[StaffRow], staff_id: StaffId) -> StaffRow:

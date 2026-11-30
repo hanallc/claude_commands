@@ -676,12 +676,18 @@ class RecordedWorkerRoleTests(StaffCommandTestCase):
 
 
 class ShowrunnerLogMigrationTests(StaffCommandTestCase):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        # The staff owner child names its machine natedev; the test process must use the same name.
+        _ = self.enterContext(mock.patch.object(remote, "local_machine", return_value="natedev"))
+
     def legacy_row(self, name: str, path: Path) -> staff.StaffRow:
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / f"{name}-production.md"
         _ = document.write_text(f"# Production\n- **Log:** `{path}` — Keep this path.\n")
         row = fixture_member("showrunner", name=name)
-        return staff.set_doc(row.id, staff.LiveDoc(local_machine(), document))
+        return staff.set_doc(row.id, staff.LiveDoc(remote.local_machine(), document))
 
     def test_migration_copies_each_missing_path_and_keeps_existing_paths(self) -> None:
         from scripts.production.production_doc import read_production

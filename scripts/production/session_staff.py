@@ -738,14 +738,14 @@ class RowResolver:
         return MemberFound(row) if row is not None else NoSuchMember(FolderMember(machine, path))
 
 
-def fill_legacy_showrunner_logs(rows: list[staff.StaffRow]) -> tuple[list[str], bool]:
-    """Fill missing log paths while the staff writer holds its lock."""
+def fill_legacy_showrunner_logs(rows: list[staff.StaffRow]) -> tuple[list[str], list[str]]:
+    """Fill missing log paths while the staff writer holds its lock; return the filled and failed rows."""
     from scripts.production.production_doc import Refusal
 
     resolver = RowResolver(staff.StaffSnapshot(tuple(rows)))
     machine = remote.local_machine()
-    messages: list[str] = []
-    incomplete = False
+    filled: list[str] = []
+    failed: list[str] = []
     for index, row in enumerate(rows):
         if row.kind != "showrunner" or isinstance(row.showrunner_log, staff.ShowrunnerLog):
             continue
@@ -757,12 +757,11 @@ def fill_legacy_showrunner_logs(rows: list[staff.StaffRow]) -> tuple[list[str], 
             if document.machine == machine:
                 _ = showrunner_log(document.path, binding, showrunner_folder(document.path))
         except (Refusal, OSError, RuntimeError, ValueError) as error:
-            messages.append(f"{row.name} {row.id}: {' '.join(str(error).splitlines())}")
-            incomplete = True
+            failed.append(f"{row.name} {row.id}: {' '.join(str(error).splitlines())}")
             continue
         rows[index] = replace(row, showrunner_log=binding)
-        messages.append(f"{row.name} {row.id}: {binding.path.as_posix()}")
-    return messages, incomplete
+        filled.append(f"{row.name} {row.id}: {binding.path.as_posix()}")
+    return filled, failed
 
 
 @dataclass(frozen=True)
