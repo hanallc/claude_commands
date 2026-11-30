@@ -9366,6 +9366,40 @@ window.fetch=async(_path,options={})=>{
                 self.assertEqual(schedule.rule.rrule, rule)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_park_width_follows_the_content_on_desktop_and_phone(self) -> None:
+        _ = self.add("Check the Park window", number=1)
+        for width in (1440, 390):
+            with self.subTest(width=width):
+                self.browser_action_sequence(r"""
+ const toggle=form.querySelector('[data-later-toggle]');
+ const menu=form.querySelector('[data-later-menu]');
+ const preset=menu.querySelector('[data-later-preset="week"]');
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ function checkBounds(){
+  const box=menu.getBoundingClientRect();
+  check(box.left>=15 && box.right<=document.documentElement.clientWidth-15,
+   'Park fits inside the viewport: '+JSON.stringify(box));
+  check(menu.scrollWidth===menu.clientWidth,'Park has no horizontal overflow.');
+ }
+ toggle.click();
+ await paint();
+ const initial=menu.offsetWidth;
+ preset.querySelector('small').textContent='Wednesday at 09:00';
+ await paint();
+ check(menu.offsetWidth>initial,'A longer preset makes Park wider: '+initial+' -> '+menu.offsetWidth);
+ checkBounds();
+ menu.querySelector('[data-later-choose]').click();
+ await paint();
+ checkBounds();
+ const custom=menu.querySelector('[data-later-custom]');
+ check(custom.getBoundingClientRect().width<=menu.clientWidth,'The date and schedule controls fit.');
+ const calendar=custom.querySelector('[data-later-grid]').getBoundingClientRect();
+ const schedule=custom.querySelector('[data-schedule-fields]').getBoundingClientRect();
+ check(innerWidth>1100 ? schedule.left>=calendar.right : schedule.top>=calendar.bottom,
+  'The schedule stays beside the calendar on desktop and below it on the phone.');
+""", add_item=False, reduced_motion=True, window_size=(width, 900))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_park_opens_the_shared_picker_and_submits_the_chosen_time(self) -> None:
         self.browser_action_sequence(r"""
  Date.now=()=>Date.parse('2026-12-02T13:00:00Z');
