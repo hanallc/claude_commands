@@ -217,7 +217,8 @@ def list_chip(state: the_list.ItemState, *, parked: bool, open_question: bool,
               waiting_for_answer: bool = True) -> ListChip:
     """Find the one status chip for this item."""
     open_question = state is not the_list.ItemState.CLOSED and (open_question or open_followup)
-    if open_question and not parked and (waiting_for_answer or open_followup):
+    if open_question and not parked and (open_followup or waiting_for_answer
+                                         and not (unread_answer or open_ask or unread_delivery)):
         return ListChip.PRODUCER_ANSWERING
     if question_item and (state is the_list.ItemState.ANSWERED or unread_answer):
         return ListChip.ANSWERS
