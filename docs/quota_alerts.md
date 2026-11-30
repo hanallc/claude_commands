@@ -91,6 +91,9 @@ The local pass records the process lifetimes before it sends SIGKILL.
 Before each signal, the Mac checks its SSH input for EOF without a wait.
 A Node process with the matching account home can pass the check if its script symlink now resolves to Claude.
 A move can claim a member during the SSH EOF delay or between the EOF check and the signal.
+The Mac stop misses workers that use an assignment-only `CLAUDE_BIN` outside known install locations. The natedev stop and launch refusal still apply.
+The Mac can stop an unrelated Node script at the Claude package path if it uses the account's config home. Only our tools write to that path and home.
+If the Mac clock moves backward after it saves a positive reading, the Mac discards it as future-dated. natedev can stop workers based on the older zero. Both clocks use NTP.
 natedev logs each reported signal.
 The Mac uses kqueue to confirm each exit.
 natedev retains unresolved local lifetimes for a later pass.
