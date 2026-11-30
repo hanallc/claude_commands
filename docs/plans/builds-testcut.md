@@ -61,7 +61,7 @@ builds, 00:56 EST: origin/builds holds the held natest deferral 2905da6353. test
 ### Numbers
 
 - AWS now (`show.py top --host aws`, 00:10 EST Nov 30): 948 modules, 7,258 median CPU s. Record target: 5,596.7 CPU s (bob, 2026-11-29 14:35). The cut needed: 1,661 CPU s. The record target is a step, not the end: the rounds continue past it while files still gain 3 CPU s or more (user, 00:44 EST).
-- Held by natest: direct/test_verify_* (152 files, 1,590 s), aws_target/ (173 s), production/test_hand_made_guest.py, lib/test_session_move.py, and the support files of these. Held by report: review_links/test_page_frame.py, test_new_item_dialog.py, test_images.py, test_list_page.py; test_times/test_module_run.py and buildlog/test_memory_records.py (builds, 01:09 EST). Held by resources: lib/test_build_folders.py, disks/test_cleanup_old_folders.py, lint/test_removal_bwrap.py (builds, 01:11 EST; lint/test_sweep.py stays in round 1, builds 01:13 EST).
+- Held by natest: direct/test_verify_* (152 files, 1,590 s), aws_target/ (173 s), production/test_hand_made_guest.py, lib/test_session_move.py, and the support files of these. Held by report: review_links/test_page_frame.py, test_new_item_dialog.py, test_images.py, test_list_page.py; test_times/test_module_run.py and buildlog/test_memory_records.py (builds, 01:09 EST); test_times/test_show.py, test_gate_record.py, test_module_cost.py and gate_record_test_support.py (builds, 02:14 EST). Held by resources: lib/test_build_folders.py, disks/test_cleanup_old_folders.py, lint/test_removal_bwrap.py (builds, 01:11 EST; lint/test_sweep.py stays in round 1, builds 01:13 EST).
 - Open to testcut: 748 test files, 5,285 AWS s. A group's goal is the computed cut that brings each grown file back to its Nov 19 ratio (Nov 19 s / now s in test-time-shares.md, applied to AWS s; new files: 30%). The sum is 1,765 AWS s.
 
 ### Ownership rules
@@ -83,7 +83,7 @@ builds, 00:56 EST: origin/builds holds the held natest deferral 2905da6353. test
 | hooks | hooks/, statusline/, settings/ | 45 | 398 | 81 | hooks/build_hold_guard_test_support.py, hooks/conversation_pause_test_support.py |
 | agents | agents/, herdr/, message/, accounts/, whoami/, usage/, notify/, astra/, nightly_review/, shot_report/, adhoc_review/ | 150 | 751 | 246 | accounts/home_test_support.py, move_test_support.py; agents/codex_test_support.py, restart_support.py, unit_staff_test_support.py; astra/design_role_test_support.py; lib/fixture_test_support.py, signal_test_support.py, stop_injection_test_support.py, unit_runs_test_support.py; message/codex_test_support.py, recipient_test_support.py, relay_test_support.py, repeat_guard_test_support.py, session_send_test_support.py, sessions_test_support.py; notify/push_test_support.py; usage/collect_test_support.py; whoami/credit_accounts_test_support.py, notes_state_test_support.py, quota_alert_test_support.py |
 | direct | direct/ (not test_verify_*); berth/, bevy_migration_plan/, bevy_upgrade/, claude_to_codex/, console_text/, exclude/, feature_log/, for_you/, hana_instances/, hana_shot/, history/, issue_score/, new_rust_project/, nix_env/, prioritize/, rebuild/, release/, screen_record/, validate_and_push/ | 107 | 533 | 141 | bevy_upgrade/cli_test_support.py; direct/assign_claude_native_test_support.py, assign_claude_test_support.py, assign_launcher_test_support.py, findings_test_support.py, memory_kill_test_support.py, review_launcher_test_support.py, tree_watch_test_support.py |
-| queue | build_queue/ (rest), buildlog/, lint/, test_times/ | 100 | 507 | 187 | build_queue/admission_protocol_v1_fixture.py, program_start_test_support.py, queue_fixture.py; buildlog/cgroup_test_support.py, cli_probe_test_support.py, mac_natedev_test_support.py, step_outputs_test_support.py; test_times/gate_record_test_support.py |
+| queue | build_queue/ (rest), buildlog/, lint/, test_times/ | 100 | 507 | 187 | build_queue/admission_protocol_v1_fixture.py, program_start_test_support.py, queue_fixture.py; buildlog/cgroup_test_support.py, cli_probe_test_support.py, mac_natedev_test_support.py, step_outputs_test_support.py|
 | style | style/ | 50 | 385 | 88 | style/ledger_test_support.py, style_child_test_support.py, style_plan_test_support.py, style_reader_test_support.py |
 | shared | lib/ (not test_session_move.py) | 73 | 262 | 61 + shared | build_queue/admission_test_support.py, placement_test_support.py; copies/copies_test_support.py, remote_test_support.py; lib/build_copies_test_support.py, cargo_output_test_support.py, checkout_test_support.py, conf_fixture.py, git_test_support.py, helper_tree_test_support.py, main_push_lock_test_support.py, nix_env_test_support.py, py_floor_test_support.py, removal_bwrap_test_support.py, rerun_test_support.py, shell_test_support.py, socket_test_support.py, state_home_test_support.py, transcript_test_support.py; lint/memory_test_support.py; message/process_test_support.py; production/add_showrunner_test_support.py, cli_fixture.py, staff_test_support.py; whoami/account_test_support.py |
 
@@ -128,66 +128,30 @@ Read each commit with `git show <hash>` before you change its file. A reverted c
 
 ### Phase 1 — Round 1: the first two files of each group  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** the first two open files of each group use less AWS CPU, with each test and each assertion kept; computed gain of the first files 383 AWS s.
+Ten test files and one browser support file use less AWS CPU. Each test, subTest case and assertion stays (AST count: 1,762 tests, 11,679 assertion calls, 505 subTest calls, the same before and after). The kept set of 27 modules gains about 82 CPU s (normalized by control modules, estimate).
 
-**Spec:**
-1. Read the commits listed for your slot under "Earlier work to read first".
-2. Take your first file. Read its history: `./scripts/lib/py scripts/test_times/show.py module <folder>/<file> --runs 20`.
-3. Find where the CPU goes: code reading, and cProfile of one named test function (Delegation Context → Scoping).
-4. Change the test code at the cause. The usual causes: a process start for each test, a real wait or poll, a browser start for each test, a git repository for each test, the same setup again for each test, data larger than the check needs. Share setup per class (`setUpClass`) only where the tests stay independent.
-5. Each test and each assertion stays. A test that calls a CLI to check the CLI keeps one real CLI call; logic checks may call the function directly.
-6. Run the changed tests as named single functions, and one test of each caller of a changed support function.
-7. Then take your second file and do the same.
-8. Report for each file: the cause, the change, the test count before and after (count `def test_` and subTest cases), the named checks with their results, and each product change you think pays (with its cause). Make no product change.
-
-The shared slot: find one per-test cost in `lint/memory_test_support.py` (192 users), `production/staff_test_support.py` (220), `production/cli_fixture.py` (72) and `lib/test_hang_guard.py` (336). Change the one with the largest computed gain (cost per test × users). Name 10 user modules that no other slot changes this round; the director measures them. If no shared cost exists, report that, then take lib/test_source_scans.py.
-
-The browser slot also takes one support lever (builds, 00:29 EST, from a report study): `browser_test_support.py:464` clears cookies, storage, caches and history of the whole Firefox profile before each page. Limit the clear to the origins of each ordinary probe. Keep a fresh tab for each probe. Keep the full clear for tests that check history, cache or cross-origin behavior. Prove isolation: list the origins each changed probe visits, including iframes and redirects. Run each affected test alone, and run the callers in reverse order. The director measures the gain with an AWS pair.
+- A class builds its Git or file fixture once; each test gets a private copy.
+- One driver process or forked children replace many interpreter starts.
+- The browser data clear covers only the origins of each ordinary probe; a fresh tab stays for each probe.
+- Retry-delay fixtures run with a zero pause, except the List question tests in `test_serve.py`, which keep the fixture pause so the retry delay path runs.
+- `test_merge_checkpoint_batch.py` copies the first fixture for later cases; each restore runs in its own subtest, so a failed restore skips only its case.
 
 **Files:**
-- `scripts/review_links/test_serve.py`, `scripts/review_links/test_review_page.py` — browser
-- `scripts/production/test_merge_checkpoint_batch.py`, `scripts/production/test_gate.py` — gate
-- `scripts/build_targets/test_mac_linux.py`, `scripts/production/test_gate_suites_mac.py` — macroute
-- `scripts/production/test_worker.py`, `scripts/production/test_production_lifecycle.py` — staff
-- `scripts/worktree/test_worktrees.py`, `scripts/copies/test_copies.py` — copies
-- `scripts/hooks/test_codex_hooks.py`, `scripts/hooks/test_hook_dispatch.py` — hooks
-- `scripts/herdr/test_turn_end.py`, `scripts/agents/test_shutdown_cli.py` — agents
-- `scripts/direct/test_assign_launcher.py`, `scripts/direct/test_review_launcher.py` — direct
-- `scripts/build_queue/test_admission_service.py`, `scripts/lint/test_sweep.py` — queue
-- `scripts/style/test_style_sync.py`, `scripts/style/test_style_proposals.py` — style
-- `scripts/lint/memory_test_support.py`, `scripts/production/staff_test_support.py`, `scripts/production/cli_fixture.py`, `scripts/lib/test_hang_guard.py`, `scripts/lib/test_source_scans.py` — shared
-- `scripts/review_links/browser_test_support.py`, `scripts/review_links/server_test_support.py`, `scripts/lib/fsync_test_support.py`, `scripts/buildlog/mac_idle_test_support.py`, `scripts/production/change_review_test_support.py` — browser support, edited only when needed
-- `scripts/production/gate_test_support.py`, `scripts/production/gate_handoff_test_support.py`, `scripts/production/gate_suites_test_support.py`, `scripts/production/merge_checkpoint_test_support.py`, `scripts/production/extraction_worker_test_support.py` — gate support, edited only when needed
-- `scripts/mac_test/offload_cleanup_test_support.py`, `scripts/build_hold/build_hold_test_support.py`, `scripts/lib/process_start_test_support.py` — macroute support, edited only when needed
-- `scripts/direct/recorder_fixture.py`, `scripts/herdr/fake_herdr_test_support.py`, `scripts/production/add_unit_test_support.py`, `scripts/production/bind_staff_test_support.py`, `scripts/production/codex_hard_stop_test_support.py`, `scripts/production/fixture_conf_keys.py`, `scripts/production/production_lifecycle_test_support.py`, `scripts/production/rename_rerun_test_support.py`, `scripts/production/rename_test_support.py`, `scripts/production/rename_unit_test_support.py`, `scripts/production/staff_rows_test_support.py`, `scripts/production/transfer_unit_test_support.py`, `scripts/production/unit_config_format_test_support.py`, `scripts/production/unit_config_test_support.py`, `scripts/production/unit_status_test_support.py`, `scripts/production/update_registration_test_support.py`, `scripts/production/worker_compaction_fixture.py` — staff support, edited only when needed
-- `scripts/copies/workspace_test_support.py`, `scripts/lib/fork_test_support.py` — copies support, edited only when needed
-- `scripts/hooks/build_hold_guard_test_support.py`, `scripts/hooks/conversation_pause_test_support.py` — hooks support, edited only when needed
-- `scripts/accounts/home_test_support.py`, `scripts/accounts/move_test_support.py`, `scripts/agents/codex_test_support.py`, `scripts/agents/restart_support.py`, `scripts/agents/unit_staff_test_support.py`, `scripts/astra/design_role_test_support.py`, `scripts/lib/fixture_test_support.py`, `scripts/lib/signal_test_support.py`, `scripts/lib/stop_injection_test_support.py`, `scripts/lib/unit_runs_test_support.py`, `scripts/message/codex_test_support.py`, `scripts/message/recipient_test_support.py`, `scripts/message/relay_test_support.py`, `scripts/message/repeat_guard_test_support.py`, `scripts/message/session_send_test_support.py`, `scripts/message/sessions_test_support.py`, `scripts/notify/push_test_support.py`, `scripts/usage/collect_test_support.py`, `scripts/whoami/credit_accounts_test_support.py`, `scripts/whoami/notes_state_test_support.py`, `scripts/whoami/quota_alert_test_support.py` — agents support, edited only when needed
-- `scripts/bevy_upgrade/cli_test_support.py`, `scripts/direct/assign_claude_native_test_support.py`, `scripts/direct/assign_claude_test_support.py`, `scripts/direct/assign_launcher_test_support.py`, `scripts/direct/findings_test_support.py`, `scripts/direct/memory_kill_test_support.py`, `scripts/direct/review_launcher_test_support.py`, `scripts/direct/tree_watch_test_support.py` — direct support, edited only when needed
-- `scripts/build_queue/admission_protocol_v1_fixture.py`, `scripts/build_queue/program_start_test_support.py`, `scripts/build_queue/queue_fixture.py`, `scripts/buildlog/cgroup_test_support.py`, `scripts/buildlog/cli_probe_test_support.py`, `scripts/buildlog/mac_natedev_test_support.py`, `scripts/buildlog/step_outputs_test_support.py`, `scripts/test_times/gate_record_test_support.py` — queue support, edited only when needed
-- `scripts/style/ledger_test_support.py`, `scripts/style/style_child_test_support.py`, `scripts/style/style_plan_test_support.py`, `scripts/style/style_reader_test_support.py` — style support, edited only when needed
-- `scripts/build_queue/admission_test_support.py`, `scripts/build_queue/placement_test_support.py`, `scripts/copies/copies_test_support.py`, `scripts/copies/remote_test_support.py`, `scripts/lib/build_copies_test_support.py`, `scripts/lib/cargo_output_test_support.py`, `scripts/lib/checkout_test_support.py`, `scripts/lib/conf_fixture.py`, `scripts/lib/git_test_support.py`, `scripts/lib/helper_tree_test_support.py`, `scripts/lib/main_push_lock_test_support.py`, `scripts/lib/nix_env_test_support.py`, `scripts/lib/py_floor_test_support.py`, `scripts/lib/removal_bwrap_test_support.py`, `scripts/lib/rerun_test_support.py`, `scripts/lib/shell_test_support.py`, `scripts/lib/socket_test_support.py`, `scripts/lib/state_home_test_support.py`, `scripts/lib/transcript_test_support.py`, `scripts/message/process_test_support.py`, `scripts/production/add_showrunner_test_support.py`, `scripts/whoami/account_test_support.py` — shared support, edited only when needed
+- `scripts/review_links/test_serve.py`, `scripts/review_links/test_review_page.py`, `scripts/review_links/browser_test_support.py` — one-origin data clear; zero retry delay where the delay is not under test
+- `scripts/production/test_merge_checkpoint_batch.py` — first fixture copied for later cases (`batch_cases`, `restored_fixture`)
+- `scripts/build_targets/test_mac_linux.py` — two-commit Git fixture once per class
+- `scripts/worktree/test_worktrees.py`, `scripts/copies/test_copies.py` — private copies of a class fixture; forked children
+- `scripts/hooks/test_codex_hooks.py` — one real CLI call per policy batch, one driver process
+- `scripts/agents/test_shutdown_cli.py`, `scripts/style/test_style_proposals.py` — snapshot or packed seed copied per test
 
-**Workers:** 11 writers — one slot for each group; the file sets are disjoint and each support file has one owner (Groups table).
-- `browser` opens as impl — the browser files above; support: review_links/browser_test_support.py, server_test_support.py, lib/fsync_test_support.py, buildlog/mac_idle_test_support.py, production/change_review_test_support.py
-- `gate` opens as impl — the gate files above; support: production/gate_test_support.py, gate_handoff_test_support.py, gate_suites_test_support.py, merge_checkpoint_test_support.py, extraction_worker_test_support.py
-- `macroute` opens as impl — the macroute files above; support: mac_test/offload_cleanup_test_support.py, build_hold/build_hold_test_support.py, lib/process_start_test_support.py
-- `staff` opens as impl — the staff files above; support: the 17 staff files in the Groups table
-- `copies` opens as impl — the copies files above; support: copies/workspace_test_support.py, lib/fork_test_support.py
-- `hooks` opens as impl — the hooks files above; support: hooks/build_hold_guard_test_support.py, hooks/conversation_pause_test_support.py
-- `agents` opens as impl — the agents files above; support: the 21 agents files in the Groups table
-- `direct` opens as impl — the direct files above; support: the 8 direct files in the Groups table
-- `queue` opens as impl — the queue files above; support: the 8 queue files in the Groups table
-- `style` opens as impl — the style files above; support: the 4 style files in the Groups table
-- `shared` opens as impl — the shared files above; support: the 25 shared files in the Groups table
+**Gotchas:**
+- A fake director transcript stays at `Path.home()/.codex/sessions`; `pass_record` reads only that folder.
+- Two control modules (`aws_target/test_control.py`, `review_links/test_setting_controls.py`) import `browser_test_support.py`; a ratio leaves out each control that imports a changed file.
+- A raw AWS pair measures the box as much as the change (control ratios 1.42 and 1.36).
 
-**State:** none.
-
-**Constraints from prior phases:** none.
-
-**Acceptance gate:** each slot's named single tests pass and `basedpyright` on its changed files prints `0 errors, 0 warnings, 0 notes`. The director's AWS pair (`gate.py --tests-only --module` on base and tip) shows a gain of 3 CPU s or more for each kept file. `copies.py run ... gate.py --affected` on the tip is green.
+**Ruled out:** 15 changes under 3 CPU s, among them disk-sync skips and lighter stubs alone, reverted in 02117388b9.
 
 ### Phase 2 — Round 2: the next two files of each group  · status: todo
 
@@ -208,7 +172,7 @@ The browser slot also takes one support lever (builds, 00:29 EST, from a report 
 - `scripts/direct/test_assign_claude_follow.py`, `scripts/direct/test_assign_claude.py` — direct
 - `scripts/lint/test_memory_admit.py`, `scripts/build_queue/test_placement.py` — queue
 - `scripts/style/test_style_ledger_findings.py`, `scripts/style/test_style_ledger_tickets.py` — style
-- `scripts/lib/test_source_scans.py`, `scripts/lib/test_live_state_tests.py` — shared
+- `scripts/lib/test_source_scans.py`, `scripts/lib/test_process_failure.py` — shared (test_live_state_tests.py is natedev-verify work, not on main; lint/test_origin_deletion_guard.py waits for phases-sr761)
 - `scripts/review_links/browser_test_support.py`, `scripts/review_links/server_test_support.py`, `scripts/lib/fsync_test_support.py`, `scripts/buildlog/mac_idle_test_support.py`, `scripts/production/change_review_test_support.py` — browser support, edited only when needed
 - `scripts/production/gate_test_support.py`, `scripts/production/gate_handoff_test_support.py`, `scripts/production/gate_suites_test_support.py`, `scripts/production/merge_checkpoint_test_support.py`, `scripts/production/extraction_worker_test_support.py` — gate support, edited only when needed
 - `scripts/mac_test/offload_cleanup_test_support.py`, `scripts/build_hold/build_hold_test_support.py`, `scripts/lib/process_start_test_support.py` — macroute support, edited only when needed
@@ -217,7 +181,7 @@ The browser slot also takes one support lever (builds, 00:29 EST, from a report 
 - `scripts/hooks/build_hold_guard_test_support.py`, `scripts/hooks/conversation_pause_test_support.py` — hooks support, edited only when needed
 - `scripts/accounts/home_test_support.py`, `scripts/accounts/move_test_support.py`, `scripts/agents/codex_test_support.py`, `scripts/agents/restart_support.py`, `scripts/agents/unit_staff_test_support.py`, `scripts/astra/design_role_test_support.py`, `scripts/lib/fixture_test_support.py`, `scripts/lib/signal_test_support.py`, `scripts/lib/stop_injection_test_support.py`, `scripts/lib/unit_runs_test_support.py`, `scripts/message/codex_test_support.py`, `scripts/message/recipient_test_support.py`, `scripts/message/relay_test_support.py`, `scripts/message/repeat_guard_test_support.py`, `scripts/message/session_send_test_support.py`, `scripts/message/sessions_test_support.py`, `scripts/notify/push_test_support.py`, `scripts/usage/collect_test_support.py`, `scripts/whoami/credit_accounts_test_support.py`, `scripts/whoami/notes_state_test_support.py`, `scripts/whoami/quota_alert_test_support.py` — agents support, edited only when needed
 - `scripts/bevy_upgrade/cli_test_support.py`, `scripts/direct/assign_claude_native_test_support.py`, `scripts/direct/assign_claude_test_support.py`, `scripts/direct/assign_launcher_test_support.py`, `scripts/direct/findings_test_support.py`, `scripts/direct/memory_kill_test_support.py`, `scripts/direct/review_launcher_test_support.py`, `scripts/direct/tree_watch_test_support.py` — direct support, edited only when needed
-- `scripts/build_queue/admission_protocol_v1_fixture.py`, `scripts/build_queue/program_start_test_support.py`, `scripts/build_queue/queue_fixture.py`, `scripts/buildlog/cgroup_test_support.py`, `scripts/buildlog/cli_probe_test_support.py`, `scripts/buildlog/mac_natedev_test_support.py`, `scripts/buildlog/step_outputs_test_support.py`, `scripts/test_times/gate_record_test_support.py` — queue support, edited only when needed
+- `scripts/build_queue/admission_protocol_v1_fixture.py`, `scripts/build_queue/program_start_test_support.py`, `scripts/build_queue/queue_fixture.py`, `scripts/buildlog/cgroup_test_support.py`, `scripts/buildlog/cli_probe_test_support.py`, `scripts/buildlog/mac_natedev_test_support.py`, `scripts/buildlog/step_outputs_test_support.py` — queue support, edited only when needed
 - `scripts/style/ledger_test_support.py`, `scripts/style/style_child_test_support.py`, `scripts/style/style_plan_test_support.py`, `scripts/style/style_reader_test_support.py` — style support, edited only when needed
 - `scripts/build_queue/admission_test_support.py`, `scripts/build_queue/placement_test_support.py`, `scripts/copies/copies_test_support.py`, `scripts/copies/remote_test_support.py`, `scripts/lib/build_copies_test_support.py`, `scripts/lib/cargo_output_test_support.py`, `scripts/lib/checkout_test_support.py`, `scripts/lib/conf_fixture.py`, `scripts/lib/git_test_support.py`, `scripts/lib/helper_tree_test_support.py`, `scripts/lib/main_push_lock_test_support.py`, `scripts/lib/nix_env_test_support.py`, `scripts/lib/py_floor_test_support.py`, `scripts/lib/removal_bwrap_test_support.py`, `scripts/lib/rerun_test_support.py`, `scripts/lib/shell_test_support.py`, `scripts/lib/socket_test_support.py`, `scripts/lib/state_home_test_support.py`, `scripts/lib/transcript_test_support.py`, `scripts/message/process_test_support.py`, `scripts/production/add_showrunner_test_support.py`, `scripts/whoami/account_test_support.py` — shared support, edited only when needed
 
