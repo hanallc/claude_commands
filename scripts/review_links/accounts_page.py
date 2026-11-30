@@ -23,7 +23,7 @@ from scripts.lib import atomic_file, conf, file_lock, live_settings, waiting_row
 from scripts.production import staff
 from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
-from scripts.whoami import agent_accounts, mac_fallback_token, quota_alert, run_out, token_expiry
+from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
 from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown
 # The alias keeps the module apart from this page's quota_state() path function.
 from scripts.whoami import quota_state as worker_quota_state
@@ -746,7 +746,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
         fable_text = "" if row.tool == "codex" else DASH
         if fable is not None:
-            fable_text = f'<span class="{"error" if fable == 0 else "default"}">{round(fable)}%</span>'
+            fable_tone = "success" if fable > 0 else "error" if fable == 0 else "default"
+            fable_text = f'<span class="{fable_tone}">{round(fable)}%</span>'
         reset_count = row.limit_reset_count if row.tool == "codex" and isinstance(row.limit_reset_count, int) else None
         reset_count_text = (
             '<span class="next-muted" title="Claude does not give this count to our tools.">—</span>'
@@ -1136,6 +1137,35 @@ def _token_steps(token: token_expiry.TokenExpiry) -> str:
             + f'<summary>{html.escape(heading)}</summary>{content}</details>')
 
 
+def github_unlock_board(reading: accounts.StatusReading, *, notice_days: int) -> str:
+    notice = timedelta(days=notice_days)
+    rows: list[str] = []
+    for observation in github_unlock.read_all(reading.checked_at):
+        machine = html.escape(observation.machine)
+        state = observation.state
+        end = days = DASH
+        if isinstance(state, github_unlock.Warm):
+            remaining = state.ends_at - reading.checked_at
+            if remaining > notice:
+                continue
+            at = state.ends_at.astimezone(reading.zone)
+            end = f'<time datetime="{state.ends_at.isoformat()}">{at:%a %m-%d %H:%M %Z}</time>'
+            days = str(ceil(remaining / timedelta(days=1)))
+            status = ('<span class="warning">Unlocked</span>' if remaining <= timedelta(days=1) else "Unlocked")
+        elif isinstance(state, github_unlock.Locked):
+            status = f'<span class="error">Locked: run <code>github-warmup</code> at a terminal on {machine}</span>'
+        else:
+            continue
+        rows.append("<tr>" + _cell(machine) + _cell(end) + _cell(days, "right") + _cell(status) + "</tr>")
+    if not rows:
+        return ""
+    head = "".join(f'<th class="{align}" scope="col">{heading}</th>' for heading, align in (
+        ("machine", "left"), ("ends", "left"), ("days left", "right"), ("state", "left")))
+    return ('<section class="card github-unlock-card"><h2>GitHub unlock</h2><div class="scroll">'
+            f'<table aria-label="GitHub unlock"><thead><tr>{head}</tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table></div></section>')
+
+
 def tokens_board(reading: accounts.StatusReading) -> str:
     mac = mac_fallback_token.read()
     now, zone = reading.checked_at, reading.zone
@@ -1495,6 +1525,7 @@ def page() -> bytes:
     retryable = _retryable_members(history, reading)
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
             + logins_board(reading)
+            + github_unlock_board(reading, notice_days=accounts.github_unlock_notice_days())
             + board(reading, alerts, role_arrivals=accounts.read_role_arrivals(history, reading.checked_at))
             + models_board(reading) + tokens_board(reading))
     settings = conf.read("review_links")
@@ -1541,7 +1572,6 @@ def main() -> int:
 STYLE = "<style>\n" + console_theme.CSS + page_frame.STYLE + """
 h2{margin:16px 0 4px}
 [data-accounts] .card>h2:first-child{margin-top:0}
-.mv-card.card{width:895px;box-sizing:border-box}
 .mv-head,.mv-line{margin:0 0 6px;font-size:.93rem}
 .mv-head{margin-bottom:8px}
 .mv-bar{display:flex;height:10px;margin:0 0 8px;border-radius:5px;overflow:hidden;background:var(--line)}
@@ -1558,7 +1588,7 @@ color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
 #accounts-moves-dialog{--column-gap:1.125rem;--table-font-size:.86rem;width:min(943px,calc(100vw - 32px))}
 [data-moves-history] .mv-line{white-space:normal;min-width:16ch}
 .card{--column-gap:1.125rem;--table-font-size:.86rem;width:fit-content;max-width:100%;padding-right:var(--column-gap)}
-.lg-card{box-sizing:border-box;width:895px;max-width:100%}
+.lg-card,.github-unlock-card{box-sizing:border-box;width:895px;max-width:100%}
 .lg-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
 .lg-heading h2{margin:0}
 [data-read-logins]{font-size:.86rem}
