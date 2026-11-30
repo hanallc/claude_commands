@@ -7,7 +7,7 @@ except FileNotFoundError:
 
 import argparse
 import ast
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, replace
@@ -164,7 +164,7 @@ def gate_quota_capacity(directory: Path, snapshot: ledger.LedgerEvidence, now: f
     return GateQuotaCapacity(quotas, live, refused)
 
 
-def cooling_zones(rows: Sequence[dict[str, object]], now: float, cooldown: int) -> set[tuple[str, str, str]]:
+def cooling_zones(rows: Sequence[Mapping[str, object]], now: float, cooldown: int) -> set[tuple[str, str, str]]:
     """Return the region, type, and zone of each refusal in the cooldown window."""
     return {(str(row.get('region', '')), str(row.get('instance_type', '')), str(row.get('availability_zone', '')))
             for row in rows if row.get('result') == 'refused' and row.get('error_code') in run_cost.ZONE_REFUSALS

@@ -1,7 +1,7 @@
 """Cost evidence must survive retries and refuse unsafe spending."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import MutableMapping, Sequence
 from contextlib import redirect_stderr
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -10,6 +10,7 @@ from decimal import Decimal
 import fcntl
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 from threading import Event
@@ -39,6 +40,159 @@ class LedgerTests(CostFixture):
     def inventory(self, at: int, monthly: str = "0") -> None:
         self.book.record_inventory(ledger.ResourceInventory(
             at, (ledger.PricedResource("retained-storage", Decimal(monthly)),), "priced fixture inventory"))
+
+    def test_snapshot_skips_decode_until_replacement_and_returns_private_evidence(self) -> None:
+        booking = ledger.GateReservation('first', self.start, self.start + 600, Decimal(1), Decimal(0))
+        with self.book.transaction() as evidence:
+            evidence.gate_reservations.append(booking)
+            evidence.decision['limits'] = ['first limit']
+        original = self.book.path.read_text()
+        inode = self.book.path.stat().st_ino
+        with mock.patch.object(json, 'loads', wraps=json.loads) as decode:
+            first = self.book.read_snapshot()
+            first.gate_reservations.clear()
+            cast(list[str], first.decision['limits']).clear()
+            second = ledger.CostLedger(self.state).read_snapshot()
+            self.assertEqual(second.gate_reservations, [booking])
+            self.assertEqual(second.decision, {'limits': ['first limit']})
+            decode.assert_called_once()
+
+            write_text_atomic(self.book.path, original.replace('"first"', '"other"'))
+            self.assertNotEqual(self.book.path.stat().st_ino, inode)
+            self.assertEqual(self.book.read_snapshot().gate_reservations, [replace(booking, attempt='other')])
+            self.assertEqual(decode.call_count, 2)
+
+    def test_spending_history_keeps_midnight_sums_and_refusal_text(self) -> None:
+        midnight = self.start + 86400
+        self.inventory(self.start)
+        self.observe(self.start, 'running')
+        self.observe(self.start + 3600, 'stopped')
+        self.costs({'daily_limit_usd': '20', 'limit_reserve_usd': '0'})
+        _ = (self.root / 'cloud_gate.conf').write_text('regions=us-east-2\nroot_gib=30\n')
+        closed = ledger.GateReservation('closed', self.start + 120, self.start + 600, Decimal('2'), Decimal('.1'),
+            ledger.GateTerminated(self.start + 360, 'i-closed'), 'm7a.4xlarge', region='us-east-2')
+        crossing = replace(closed, attempt='crossing', at=midnight - 120, expires=midnight + 600,
+                          state=ledger.GateTerminated(midnight + 120, 'i-crossing'))
+        running = replace(crossing, attempt='running', state=ledger.GateRunning('i-running'))
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((closed, crossing, running))
+        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', midnight, self.start, midnight,
+            Decimal(2), Decimal(0), Decimal(0),
+            (ledger.UsageTypeCost('USE2-SpotUsage:m7a.4xlarge', Decimal(2), Decimal(1)),)))
+        settings = config.read_settings(self.settings)
+
+        def costs_and_refusal(now: int) -> tuple[tuple[ledger.DailySpend, ...], str]:
+            days = ledger.gate_spend_days(self.book.priced_snapshot(now), settings, self.book.read_bills(), now)
+            proposal = ledger.GateReservation('proposal', now, now + 600, Decimal(5), Decimal(30),
+                instance_type='m7a.4xlarge', region='us-east-2')
+            refusal = self.book.gate_booking_refusal(self.book.read_snapshot(), self.settings, proposal)
+            return days, refusal
+
+        before, after = midnight - 1, midnight + 121
+        cold_before = costs_and_refusal(before)
+        self.assertEqual(costs_and_refusal(before), cold_before)
+        warm_after = costs_and_refusal(after)
+        self.assertEqual(costs_and_refusal(after), warm_after)
+        write_text_atomic(self.book.path, self.book.path.read_text())
+        self.assertEqual(costs_and_refusal(after), warm_after)
+        self.assertEqual(costs_and_refusal(before), cold_before)
+        self.assertEqual((cold_before[1], warm_after[1]), ('daily_limit', 'daily_limit'))
+        self.assertNotEqual(cold_before[0], warm_after[0])
+
+    def test_replaced_ledger_recalculates_closed_gate_costs(self) -> None:
+        self.inventory(self.start)
+        booking = ledger.GateReservation('closed', self.start, self.start + 3600, Decimal(1), Decimal(0),
+            ledger.GateTerminated(self.start + 900, 'i-closed'), 'm7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(booking)
+        now = self.start + 1800
+        with mock.patch.object(ledger, 'day_compute_intervals', wraps=ledger.day_compute_intervals) as compute:
+            first = ledger.gate_compute_intervals(self.book.read_snapshot(), now, 60)
+            compute.assert_called_once()
+            self.assertEqual(ledger.gate_compute_intervals(self.book.read_snapshot(), now + 1, 60), first)
+            compute.assert_called_once()
+            write_text_atomic(self.book.path, self.book.path.read_text())
+            self.assertEqual(ledger.gate_compute_intervals(self.book.read_snapshot(), now + 1, 60), first)
+            self.assertEqual(compute.call_count, 2)
+            with self.book.transaction() as state:
+                state.gate_reservations[0] = replace(booking, state=ledger.GateTerminated(now, 'i-closed'))
+            changed = ledger.gate_compute_intervals(self.book.read_snapshot(), now + 1, 60)
+            self.assertEqual(compute.call_count, 3)
+            self.assertEqual((first[0].usd, changed[0].usd), (Decimal('.25'), Decimal('.5')))
+
+    def test_bill_change_restores_the_reconciliation_floor_for_the_daily_cap(self) -> None:
+        self.costs({'daily_limit_usd': '20', 'limit_reserve_usd': '0'})
+        self.replace('accounting_zone', 'America/New_York')
+        end = self.start + 86400
+        now = end + 60
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.observe(now, 'terminated')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(ledger.GateReservation('closed', end - 3600, end,
+                Decimal('8.15'), Decimal(0), ledger.GateTerminated(end, 'i-closed'),
+                'm7a.4xlarge', region='us-east-2'))
+            state.reconciliations.append(ledger.CostReconciliation(end, self.start, end, Decimal(0),
+                'Cost Explorer', established_days=(ledger.EstablishedDayCost('2026-01-15', Decimal(21)),)))
+        saved = self.book.path.read_bytes()
+        bill = ledger.ChargeRead('2026-01-15', end, self.start, end, Decimal('8.15'), Decimal(0), Decimal(0),
+            (ledger.UsageTypeCost('USE2-PublicIPv4:InUseAddress', Decimal(0), Decimal(1), 'Hrs'),))
+        self.write_complete_bill_fixture(bill)
+        with mock.patch.object(self.book, '_save'):
+            first = self.guard(now)
+            self.assertIs(type(first), ledger.SpendingAllowed)
+            assert isinstance(first.evidence.costs, ledger.CostEstimate)
+            self.assertEqual(first.evidence.costs.daily.usd, Decimal('8.15'))
+
+            self.write_complete_bill_fixture(replace(bill, at=now, actual_usd=Decimal(21)))
+            second = self.guard(now)
+        self.assertEqual(self.book.path.read_bytes(), saved)
+        assert isinstance(second.evidence.costs, ledger.CostEstimate)
+        self.assertEqual((type(second), second.evidence.costs.daily.usd), (ledger.SpendingRefused, Decimal(21)))
+        assert isinstance(second, ledger.SpendingRefused)
+        self.assertEqual(second.reason, 'daily_limit')
+
+    def test_charge_read_caches_refresh_after_file_replacement(self) -> None:
+        end = self.start + 86400
+        bill = ledger.ChargeRead('2026-01-15', end, self.start, end, Decimal(2), Decimal(0), Decimal(0))
+        self.write_complete_bill_fixture(bill)
+        path = self.state / 'charges' / '2026-01-15.json'
+        settings = config.read_settings(self.settings)
+        now = end + 30 * 86400
+        with mock.patch.object(json, 'loads', wraps=json.loads) as decode:
+            self.assertEqual(self.book.read_bills(), (bill,))
+            self.assertEqual(self.book.read_complete_day_amounts(settings, now),
+                             (ledger.CompleteDayAmount(self.start, end, Decimal(2)),))
+            self.assertEqual(self.book.read_bills(), (bill,))
+            _ = self.book.read_complete_day_amounts(settings, now)
+            self.assertEqual(decode.call_count, 2)
+            replacement = replace(bill, actual_usd=Decimal(3))
+            write_text_atomic(path, json.dumps(ledger.charge_record(replacement)))
+            self.assertEqual(self.book.read_bills(), (replacement,))
+            self.assertEqual(self.book.read_complete_day_amounts(settings, now),
+                             (ledger.CompleteDayAmount(self.start, end, Decimal(3)),))
+            self.assertEqual(decode.call_count, 4)
+
+    def test_charge_read_caches_refresh_after_a_rewrite_with_the_same_mtime(self) -> None:
+        end = self.start + 86400
+        bill = ledger.ChargeRead('2026-01-15', end, self.start, end, Decimal(2), Decimal(0), Decimal(0))
+        self.write_complete_bill_fixture(bill)
+        path = self.state / 'charges' / '2026-01-15.json'
+        settings = config.read_settings(self.settings)
+        now = end + 30 * 86400
+        self.assertEqual(self.book.read_bills(), (bill,))
+        self.assertEqual(self.book.read_complete_day_amounts(settings, now),
+                         (ledger.CompleteDayAmount(self.start, end, Decimal(2)),))
+        before = path.stat()
+        replacement = replace(bill, actual_usd=Decimal(3))
+        self.write_complete_bill_fixture(replacement)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = path.stat()
+        self.assertEqual((before.st_ino, before.st_size, before.st_mtime_ns),
+                         (after.st_ino, after.st_size, after.st_mtime_ns))
+        self.assertEqual(self.book.read_bills(), (replacement,))
+        self.assertEqual(self.book.read_complete_day_amounts(settings, now),
+                         (ledger.CompleteDayAmount(self.start, end, Decimal(3)),))
 
     def test_november_20_carries_storage_when_the_dispatch_record_proves_refusal(self) -> None:
         self.replace('limit_reserve_usd', '0')
@@ -2312,6 +2466,87 @@ class SpotPriceEvidenceTests(CostFixture):
                 self.assertEqual(ledger.recent_gate_launches(self.state, 100), tuple(reversed(recent)))
             self.assertEqual(counts, [65536])
         self.assertEqual(ledger.recent_gate_launches(self.root / 'absent', 100), ())
+
+    def test_launch_cache_refreshes_the_window_and_returns_private_rows(self) -> None:
+        path = self.state / 'cloud-gate-launches.jsonl'
+        rows = [dict(time=at, notes=['original']) for at in (5, 10, 20, 40)]
+        write_text_atomic(path, ''.join(json.dumps(row) + '\n' for row in rows))
+        with mock.patch.object(json, 'loads', wraps=json.loads) as decode:
+            first = run_cost.gate_launch_history(self.state, 30, 15)
+            self.assertEqual(first, (rows[2],))
+            cast(list[str], first[0]['notes']).clear()
+            first[0]['time'] = -1
+            second = run_cost.gate_launch_history(self.state, 41, 25)
+            self.assertEqual(second, (rows[3], rows[2]))
+            self.assertEqual(decode.call_count, 3)
+
+            second[0]['time'] = 0
+            self.assertEqual(run_cost.gate_launch_history(self.state, 41, 25), (rows[3], rows[2]))
+            self.assertEqual(decode.call_count, 3)
+            self.assertEqual(run_cost.gate_launch_history(self.state, 41, 41), tuple(reversed(rows)))
+            self.assertEqual(decode.call_count, 4)
+
+            inode = path.stat().st_ino
+            replacement = dict(time=25, notes=['replacement'])
+            write_text_atomic(path, json.dumps(replacement) + '\n')
+            self.assertNotEqual(path.stat().st_ino, inode)
+            self.assertEqual(run_cost.gate_launch_history(self.state, 41, 25), (replacement,))
+            self.assertEqual(decode.call_count, 5)
+
+    def test_placement_launch_views_keep_cached_rows_private(self) -> None:
+        path = self.state / 'cloud-gate-launches.jsonl'
+        write_text_atomic(path, '{"time": 10, "notes": ["original"]}\n')
+        with mock.patch.object(json, 'loads', wraps=json.loads) as decode:
+            first, = ledger.recent_gate_launch_views(self.state, 0, 10)
+            self.assertNotIsInstance(first, MutableMapping)
+            cast(list[str], first['notes']).clear()
+            self.assertEqual(first['notes'], ['original'])
+            second, = ledger.recent_gate_launch_views(self.state, 5, 11)
+            self.assertIs(second, first)
+            self.assertEqual(ledger.recent_gate_launch_views(self.state, 11, 21), ())
+            decode.assert_called_once()
+            write_text_atomic(path, '{"time": 20, "notes": ["new"]}\n')
+            newest, = ledger.recent_gate_launch_views(self.state, 11, 21)
+            self.assertEqual(newest['notes'], ['new'])
+            self.assertEqual(decode.call_count, 2)
+
+    def test_public_launches_read_fresh_rows_and_pricing_cache_detects_an_append(self) -> None:
+        book = ledger.CostLedger(self.state)
+        path = book.launch_history_path
+        first = dict(time=10, notes=['original'])
+        second = dict(time=20, notes=['appended'])
+        write_text_atomic(path, json.dumps(first) + '\n')
+        inode = path.stat().st_ino
+        with (mock.patch.object(json, 'loads', wraps=json.loads) as decode,
+              mock.patch.object(book, 'read_snapshot', side_effect=ledger.LedgerEvidence)):
+            cast(list[str], book.launches()[0]['notes']).clear()
+            self.assertEqual(book.launches(), (first,))
+            self.assertEqual(decode.call_count, 2)
+            _ = book.priced_snapshot(30)
+            _ = book.priced_snapshot(30)
+            self.assertEqual(decode.call_count, 3)
+            self.assertEqual(ledger.recent_gate_launches(self.state, 0), (first,))
+            self.assertEqual(decode.call_count, 4)
+
+            with path.open('a') as stream:
+                _ = stream.write(json.dumps(second) + '\n')
+            self.assertEqual(path.stat().st_ino, inode)
+            self.assertEqual(book.launches(), (first, second))
+            _ = book.priced_snapshot(30)
+            _ = book.priced_snapshot(30)
+            self.assertEqual(decode.call_count, 8)
+            self.assertEqual(ledger.recent_gate_launches(self.state, 0), (second, first))
+            self.assertEqual(decode.call_count, 10)
+
+    def test_pricing_cache_detects_a_launch_time_rewritten_as_a_boolean(self) -> None:
+        book = ledger.CostLedger(self.state)
+        row = {'time': 1, 'attempt': 'fixture', 'result': 'launched', 'instance_type': 'm7a.4xlarge'}
+        write_text_atomic(book.launch_history_path, json.dumps(row) + '\n')
+        with mock.patch.object(book, 'read_snapshot', side_effect=ledger.LedgerEvidence):
+            _ = book.priced_snapshot(30)
+            write_text_atomic(book.launch_history_path, json.dumps({**row, 'time': True}) + '\n')
+            with self.assertRaisesRegex(ValueError, "could not convert string to float"):
+                _ = book.priced_snapshot(30)
 
     def test_history_reassembles_rows_across_blocks_and_ignores_partial_rows(self) -> None:
         path = self.state / 'cloud-gate-launches.jsonl'
