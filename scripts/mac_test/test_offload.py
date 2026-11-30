@@ -47,7 +47,7 @@ else:
     from scripts.buildlog import health as buildlog_health
     from scripts.buildlog import record as buildlog_record
     from scripts.buildlog import store as buildlog_store
-from scripts.lib import conf, conf_reads, session_folder
+from scripts.lib import conf, conf_reads, free_space, session_folder
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production import staff
@@ -2281,7 +2281,7 @@ select.select([], [], [], 2)
             config = eligibility.read_config(self.config_path)
             cleanup = offload.remote_cleanup_command(config, request, repository)
             mirror = self.root / offload.remote_mirror(repository, request.target, request.slot)
-        self.assertNotIn("df -g", cleanup)
+        self.assertNotIn(free_space.IMPORTANT_USAGE_KEY, cleanup)
         self.assertNotIn("rm -rf", cleanup)
         self.assertIn("MacRunTrim.LEASED_MIRROR", cleanup)
         # The cleanup hides the error if the mirror is missing.
@@ -2332,7 +2332,7 @@ select.select([], [], [], 2)
         self.assertEqual(probe[: len(ssh_arguments)], ssh_arguments)
         probe_script = probe[len(ssh_arguments)]
         for fragment in (
-            'df -g "$HOME"',
+            free_space.IMPORTANT_USAGE_KEY,
             "hostname -s",
         ):
             self.assertIn(fragment, probe_script)
