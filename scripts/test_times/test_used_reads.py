@@ -30,6 +30,7 @@ class RepositoryPathTests(unittest.TestCase):
             f"{temporary}/home/.claude/scripts/lib/conf.sh": "scripts/lib/conf.sh",
             f"{temporary}/home/.claude/scripts/lib/__pycache__/conf_reads.cpython-313.pyc": "scripts/lib/conf_reads.py",
             f"{repository}/scripts/lib/conf.sh": "scripts/lib/conf.sh",
+            f"{repository}/scripts/lib/__pycache__/conf_reads.cpython-313.pyc": "scripts/lib/conf_reads.py",
         }
         for path, expected in cases.items():
             with self.subTest(path=path):

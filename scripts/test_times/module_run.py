@@ -454,18 +454,20 @@ def repository_path(path: str, repository: str, temporary: str, *, folder: bool)
     exists = os.path.isdir if folder else os.path.isfile
     if path == repository:
         return "/"
-    if path.startswith(repository + "/"):
-        relative = path[len(repository) + 1:]
-    elif path.startswith(temporary + "/"):
-        parts = path[len(temporary) + 1:].split("/")
-        if not folder and len(parts) >= 2 and parts[-2] == "__pycache__":
-            parts = [*parts[:-2], parts[-1].split(".", 1)[0] + ".py"]
+    in_repository = path.startswith(repository + "/")
+    if not in_repository and not path.startswith(temporary + "/"):
+        return None
+    parts = path[len(repository if in_repository else temporary) + 1:].split("/")
+    if not folder and len(parts) >= 2 and parts[-2] == "__pycache__":
+        # A compiled file stands for its source file.
+        parts = [*parts[:-2], parts[-1].split(".", 1)[0] + ".py"]
+    if in_repository:
+        relative = "/".join(parts)
+    else:
         relative = next(("/".join(parts[start:]) for start in range(len(parts))
                          if exists(os.path.join(repository, *parts[start:]))), "")
         if not relative:
             return None
-    else:
-        return None
     if relative.split("/", 1)[0] in {"config", ".git"} or not exists(os.path.join(repository, relative)):
         return None
     return relative.rstrip("/") + "/" if folder else relative
