@@ -71,7 +71,8 @@ def origin_tip(run: git_merge_tree.GitRunner, ref: str, origin: str = "origin") 
     advertised = [line.partition("\t")[0] for line in result.stdout.splitlines()
                   if line.partition("\t")[2] == ref]
     if not advertised:
-        return ""
+        # Git can report success for a ref that ends with the requested name.
+        raise OSError(f"couldn't find remote ref {ref}")
     if len(advertised) != 1 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", advertised[0]):
         raise ValueError(f"origin advertised an invalid commit for {ref}")
     return advertised[0]

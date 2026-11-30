@@ -1001,10 +1001,11 @@ raise SystemExit(1)
             worktrees.write_record(worktrees.new_record(tree, branch, self.checkout, base, "alpha", ""))
 
     def test_checkpoint_on_second_origin_branch_merges_the_checkpoint_and_names_branch(self) -> None:
+        suffix_ref = "refs/heads/archive/refs/heads/alpha-phase"
         for outcome in ("live-owner", "recorded-unit", "staff-owner", "separate-rebase", "linked-rebase",
                         "linked-worktree", "ancestor", "explicit-phase", "reused-name", "direct-main", "direct-extra",
-                        "local-only", "equal-patch", "merge-branch", "enrolled-merge-branch", "moved", "local-moved",
-                        "unlanded", "local-unlanded", "delete-failed", "unresolved production", "no-promotion"):
+                        "local-only", "suffix-only", "equal-patch", "merge-branch", "enrolled-merge-branch", "moved",
+                        "local-moved", "unlanded", "local-unlanded", "delete-failed", "unresolved production", "no-promotion"):
             with self.subTest(outcome=outcome):
                 shutil.rmtree(self.root)
                 _ = shutil.copytree(self.fixture_snapshot, self.root)
@@ -1065,11 +1066,13 @@ raise SystemExit(1)
                     self.write(git_dir, "rebase-merge/head-name", "refs/heads/alpha-phase\n")
                 if outcome == "linked-worktree":
                     _ = self.git("worktree", "add", str(self.root / "unregistered"), "alpha-phase")
-                if outcome == "local-only":
+                if outcome in ("local-only", "suffix-only"):
+                    suffix = f"git update-ref {suffix_ref} {sha}\n" if outcome == "suffix-only" else ""
                     self.executable(self.origin / "hooks/post-receive", "#!/bin/sh\n"
                         + 'while read old new ref; do\n'
                         + 'if [ "$ref" = refs/heads/main ]; then\n'
                         + 'git update-ref -d refs/heads/alpha-phase\n'
+                        + suffix
                         + 'fi\ndone\n')
                 if outcome == "equal-patch":
                     _ = self.git("cherry-pick", later, cwd=self.promote)
@@ -1145,7 +1148,13 @@ raise SystemExit(1)
                                  self.git("rev-parse", "HEAD", cwd=target))
                 remote = self.git("ls-remote", "--heads", "origin", "refs/heads/alpha-phase")
                 local = self.git("for-each-ref", "--format=%(objectname)", "refs/heads/alpha-phase")
-                if outcome in ("ancestor", "direct-main", "explicit-phase", "local-only", "reused-name", "separate-rebase"):
+                if outcome == "suffix-only":
+                    self.assertEqual(remote, f"{sha}\t{suffix_ref}")
+                    self.assertEqual(local, sha)
+                    kept = [line for line in result.process.stdout.splitlines() if line.startswith("branch:")]
+                    self.assertEqual(kept, ["branch: kept — alpha-phase: cannot read origin tip: "
+                                            + "couldn't find remote ref refs/heads/alpha-phase"])
+                elif outcome in ("ancestor", "direct-main", "explicit-phase", "local-only", "reused-name", "separate-rebase"):
                     self.assertEqual(remote, "")
                     self.assertEqual(local, "")
                     self.assertIn("branch: deleted — local alpha-phase", result.process.stdout)
