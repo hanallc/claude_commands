@@ -2022,6 +2022,9 @@ An Updated entry compares Evidence lines with the last Evidence value that a fie
 The comparison ignores line endings.
 The entry shows new lines in order or shows “Not recorded” when the update clears Evidence.
 It omits Evidence in other updates with no new lines.
+For Next step, Latest status, Done when, and Closing words, the entry shows only the sentences that the previous value lacks.
+A sentence ends at `.`, `!`, or `?` before a space, or at a line end.
+The entry shows the full text when the previous value is empty or when the update only removes sentences.
 Evidence cleanup entries remain in the log and do not affect this comparison.
 Added keeps all its recorded fields.
 The Evidence in Added and Updated starts inside a closed Details control.
