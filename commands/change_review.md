@@ -111,6 +111,32 @@ check cell is `<how to try it> You see: <what you see>`. Pass `--merged` when a
 commit holds the change. The Merged cell holds the date and time of the add, in the
 user's zone, then the commit: `2026-11-13 16:20 · 31770c75`. It prints the new row's id, such as `C12`.
 
+`add`, `list-ready`, and `live` first save the row with an empty `Item` cell.
+They use one List item whose `reviews` key names the row.
+A join record can show that a link belongs to an older row.
+If the join moved the List links, publication can use a link added after the join.
+If no item qualifies, publication creates an item and removes that key from all other items in the same List write.
+A second edit fills the `Item` cell. If item filing or the edit fails, the command keeps the row and prints a warning.
+If an add fails during the write, repeat the original command with the reported `--request-id`.
+The row stores its request ID after publication.
+A join preserves the request ID.
+
+## backfill-items
+
+```sh
+… backfill-items [--list <path>] [--repo <directory>] [--dry-run]
+```
+
+The command reports the row ID, title, verdict, and proposed item on one line.
+It writes no files.
+The join record lets backfill recover a saved link after a row number changes.
+The command trusts a direct reverse link unless join records show that a different change took its key.
+The command can use one explicit `List <n>` reference from the subject or body of a commit that matches the row title.
+The command skips List references in trailers.
+Conflicting List numbers cause the command to propose a new item.
+It reads all configured Change Review lists unless you pass `--list`.
+Use `--repo` to supply a checkout for the commit search.
+
 ## Change images
 
 Every change review carries one image: a dark mode shot at desktop width, or `image --output <text file>` for terminal output.
@@ -220,6 +246,7 @@ The file contains an array of items:
 Each item can set `list` to the path accepted by `--list`.
 For a showrunner check, copy `validation` from the validation message's ID.
 Omit `validation` for an ordinary user verdict.
+Batch verdicts use the same List report rules as single verdicts.
 All lists must be in one folder.
 Each row can appear only once per list in a batch.
 A repeated row reports `batch item <j>: row <id> is already item <i>` before any list write.
@@ -412,6 +439,10 @@ Then:
 Pass the displayed ID, such as `sdlc/C9`, or its existing list-based ID.
 For a showrunner check, include `--validation <id>` from the validation message.
 An ordinary verdict moves the row to `## Reviewed` with the verdict, today's date and its Merged cell.
+For `not works: <words>`, the command files on the item that holds the review key.
+If no item holds the key, the command uses the `Item` cell when it names an open item.
+If the cell names a Closed item without the key, the command clears the cell.
+The command saves the selected item number and moves the row to Reviewed.
 It prints `<showrunner>/C<n> landed` or `<showrunner>/C<n> returns to its unit (merged …)`.
 It ends the row's scratch task: each scratch folder of the row stays for a manual removal list.
 It sends the row's try folder to removal (see "A folder for the user to try").
