@@ -2177,6 +2177,10 @@ function stepTooltip(key, data) {
       if (counted) rows.push(...groupRows([...breakdownRows(counted), field('= In queue cap', counted.text, 'sum')]));
       else if (recorded(row.used)) rows.push(...groupRows([field('Uses', used.text)]));
     }
+    // A run that AWS took back its machine from continued on a new machine; the tooltip says so in its own group.
+    if (row.spot_note) rows.push(...groupRows([field('', row.spot_note, 'long'),
+      ...(row.kept_modules ? [field('Passed modules kept', row.kept_modules)] : []),
+      ...(row.machine_since ? [field('New machine since', row.machine_since)] : [])]));
     if (!placed) rows.push(...progressRows(row, data));
   }
   rows.push(...callFields);

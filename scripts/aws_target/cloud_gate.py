@@ -724,6 +724,7 @@ class GateWorker:
         self.pause = pause
         self.dispatch = dispatch
         self.size_vcpus: int = 0
+        self.spot: remote_use.SpotRetry | remote_use.NoSpotRetry = remote_use.NoSpotRetry()
         self.price_read_evidence: tuple[dict[str, object], ...] = ()
         self._cli_timing: _GateAttemptCliTimings | _NoGateCliTiming = _NoGateCliTiming()
 
@@ -748,7 +749,8 @@ class GateWorker:
         """
         vcpus: int | remote_use.UnknownVcpus = self.size_vcpus if self.size_vcpus > 0 else remote_use.UnknownVcpus()
         used, pid = log_box_use(log)
-        remote_use.publish(self.sidecar, remote_use.RemoteUse(vcpus, used, pid, self.clock(), region=self.box_region))
+        remote_use.publish(self.sidecar, remote_use.RemoteUse(vcpus, used, pid, self.clock(), region=self.box_region,
+                                                               spot=self.spot))
 
     def charges(self, record_query: Callable[[Decimal], None] = lambda _fee: None) -> None:
         now = int(self.clock())
@@ -1381,6 +1383,7 @@ class GateWorker:
 
     def execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> dict[str, object]:
         timing = _GateAttemptCliTimings(self.book.directory, request, self.clock)
+        self.spot = request_spot_retry(request)
         api, apis = self.api, self.apis
         self._cli_timing = timing
         self.api = timing.timed_api(api)
@@ -1890,6 +1893,15 @@ def read_saved_request(repo: Path, path: Path, tree: str,
     return request
 
 
+def request_spot_retry(request: dict[str, object]) -> remote_use.SpotRetry | remote_use.NoSpotRetry:
+    """Read the Spot retry facts that the retry loop saved in the attempt request."""
+    machines = int(str(request.get('spot_retry', 0)))
+    if machines <= 0:
+        return remote_use.NoSpotRetry()
+    return remote_use.SpotRetry(machines, float(str(request.get('lost_at', 0))),
+                                int(str(request.get('kept_modules', 0))), float(str(request.get('box_started_at', 0))))
+
+
 def gate_attempt_command(operation: Literal['--worker', '--cleanup'], folder: Path,
                          directory: Path, sidecar: Path, *, stop_timeout: float,
                          dispatch: AssignedCloudGate | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE) -> list[str]:
@@ -2344,6 +2356,10 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                         request['module_time_limit_s'] = values.whole('lifetime_minutes') * 60
                     if retry_launch:
                         request['retry_launch'] = retry_launch
+                    if attempt.interruptions:
+                        # The Builds page tooltip says that AWS took back the machine and the run continued.
+                        request['spot_retry'] = attempt.interruptions
+                        _ = request.setdefault('box_started_at', time.time())
                     if isinstance(dispatch, AssignedCloudGate):
                         request['placement_claim'] = dispatch.binding.claim.claim_id
                     publish_first_counter(reservation.sidecar, request)

@@ -955,7 +955,17 @@ def ended_step_name(facts: admission_records.EndedStepFacts, names: StepNames, c
         facts.project if isinstance(facts.project, str) else "", facts.folder if isinstance(facts.folder, str) else "", names)
 
 
+class SpotRetryFields(TypedDict):
+    """The tooltip facts of a run that continued on a new machine after AWS took back its machine."""
+    spot_note: str
+    kept_modules: int
+    machine_since: str
+
+
 class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
+    spot_note: NotRequired[str]
+    kept_modules: NotRequired[int]
+    machine_since: NotRequired[str]
     kill_ref: NotRequired[str]
     read_at: NotRequired[float]
     machine: NotRequired[str]
@@ -1902,6 +1912,17 @@ def cloud_stage(row: wire.CloudRow) -> str:
     if isinstance(row.progress, cloud_progress.CloudProgress):
         return row.progress.stage or ("testing" if row.progress.state == "running" else row.progress.state)
     return "testing" if isinstance(row.counter, progress.ProgressCounter) else ""
+
+
+def spot_retry_fields(spot: remote_use.SpotRetry, zone: tzinfo) -> SpotRetryFields:
+    """Say that AWS took back the machine and that the run continued from where it stopped."""
+    def at(instant: float) -> str:
+        return targets.clock(datetime.fromtimestamp(instant, UTC), zone)
+    taken = "the machine" if spot.machines == 1 else f"{spot.machines} machines"
+    when = "" if spot.lost_at <= 0 else f" at {at(spot.lost_at)}" if spot.machines == 1 else f"; the last at {at(spot.lost_at)}"
+    return {"spot_note": f"AWS took back {taken}{when}. The run continued on a new machine from where it stopped.",
+            "kept_modules": spot.kept_modules,
+            "machine_since": at(spot.started_at) if spot.started_at > 0 else ""}
 
 
 def cloud_row_progress(counter: progress.ProgressCounter | progress.NoCounter) -> RowProgress | NoProgress:
@@ -3990,6 +4011,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["run_folder"] = folder
             if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.region, str):
                 remote_row["aws_region"] = step.remote_use.region
+            if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.spot, remote_use.SpotRetry):
+                spot = spot_retry_fields(step.remote_use.spot, zone)
+                remote_row["spot_note"] = spot["spot_note"]
+                remote_row["kept_modules"] = spot["kept_modules"]
+                remote_row["machine_since"] = spot["machine_since"]
             if placed := gate_placement_notes(step):
                 remote_row["runs_on"] = placed["runs_on"]
                 remote_row["targets"] = placed["targets"]
