@@ -316,7 +316,8 @@ class AwsCombinedTableTests(PageCostFixture):
             assert data['kind'] == 'comparison', data
             return data
 
-        with mock.patch.dict(os.environ, {'AWS_TARGET_CONFIG': str(self.root / 'missing.conf')}):
+        missing_home = {'HOME': str(self.root / 'no-account'), 'BUILD_TARGETS_STATE_DIR': str(self.state.parent)}
+        with mock.patch.dict(os.environ, missing_home):
             self.assertEqual([row['kind'] for row in hours()['rows']], ['compared'])
             self.remove('cost_explorer_interval_seconds')
             errors = StringIO()

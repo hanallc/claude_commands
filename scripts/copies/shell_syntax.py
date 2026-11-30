@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 import re
 
+from scripts.lib import conf
+
 
 class ShellSyntaxError(ValueError):
     """The input cannot be represented by the supported shell grammar."""
@@ -148,18 +150,17 @@ _REDIRECT = re.compile(r"<<<|<<-|<<|&>>|&>|>>|<>|<&|>&|>\||<|>")
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
-MAX_SHELL_WORK = 131_072
-MAX_SYNTAX_DEPTH = 32
-
-
 class ShellWorkLimit(ValueError):
     """The shell reader reached a work or nesting limit."""
 
 
-@dataclass
 class ShellBudget:
-    remaining: int = MAX_SHELL_WORK
-    depth: int = field(default=0, init=False)
+    def __init__(self, remaining: int | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> None:
+        config = conf.read_or_repository("copies", missing_keys_from_repository=True)
+        self.remaining: int = (config.value("max_shell_work", conf.positive_whole)
+                               if isinstance(remaining, conf.UseConfiguredValue) else remaining)
+        self.max_depth: int = config.value("max_syntax_depth", conf.positive_whole)
+        self.depth: int = 0
 
     def charge(self, work: int = 1) -> None:
         if work > self.remaining:
@@ -169,7 +170,7 @@ class ShellBudget:
 
     @contextmanager
     def nested(self) -> Generator[None]:
-        if self.depth >= MAX_SYNTAX_DEPTH:
+        if self.depth >= self.max_depth:
             raise ShellWorkLimit("the shell target scan reached its nesting limit")
         self.depth += 1
         try:

@@ -16,7 +16,7 @@ from unittest import mock
 
 from scripts.aws_target import aws_target, ledger, plan_identity, price_days, run_cost, spot_table
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
-from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, instant, write_settled_bill
+from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
 from scripts.build_targets import target_config
 from scripts.buildlog import cli
 from scripts.lib import conf
@@ -89,6 +89,7 @@ class HanaGpuSnapshotTests(CostFixture):
 class BuildlogAwsSnapshotTests(AwsSettingsFixture):
     def test_buildlog_snapshot_accepts_auth_failure_and_reports_local_write_error(self) -> None:
         self.configure_gate('spot_candidate_regions=us-east-1')
+        checkout_settings = self.root / 'aws_target.conf'
         auth_failure = ('aws: [ERROR]: An error occurred (AuthFailure) '
                         + 'when calling the DescribeSpotPriceHistory operation: fixture')
 
@@ -116,8 +117,8 @@ class BuildlogAwsSnapshotTests(AwsSettingsFixture):
                 failure, = aws_target.snapshot_failures(aws_target.read_snapshot(directory))
                 self.assertEqual(failure.error, 'AwsUnavailable')
                 self.assertIn('AuthFailure', failure.reason)
-                hours.assert_called_once_with(self.settings, directory)
-                placement.assert_called_once_with(self.settings, directory)
+                hours.assert_called_once_with(checkout_settings, directory)
+                placement.assert_called_once_with(checkout_settings, directory)
 
 
 class HoursGapPolicyTests(CostFixture):
@@ -135,9 +136,13 @@ class HoursGapPolicyTests(CostFixture):
         bill = ledger.ChargeRead('2026-01-14', end + 1, end - 86400, end, Decimal(1), Decimal(0), Decimal(0),
                                  (ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal(1), Decimal(2), 'Hrs'),))
         write_settled_bill(self.state, bill, self.settings)
-        account = self.root / 'account.conf'
+        account_home = self.root / 'account'
+        account = account_fixture_path(account_home)
+        account.parent.mkdir(parents=True)
         _ = account.write_bytes(self.settings.read_bytes())
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {'AWS_TARGET_CONFIG': str(account)})))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            'HOME': str(account_home), 'BUILD_TARGETS_STATE_DIR': str(self.state.parent),
+        })))
 
     def test_unsettled_bill_sends_no_gap_notice(self) -> None:
         self.replace('cost_explorer_unchanged_reads', '3')

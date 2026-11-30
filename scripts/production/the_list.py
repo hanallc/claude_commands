@@ -4003,7 +4003,7 @@ def check_report(keeper: staff.StaffId, identity: str, verdict: ReportVerdict, w
     if verdict is ReportVerdict.NOT_FIXED:
         words = words.strip(REPORT_WORD_WHITESPACE)
         if len(words) > 10000:
-            raise RepairCheckRefused(request, "Enter your words for the owner and the producer.")
+            raise RepairCheckRefused(request, "Use at most 10,000 characters for Not fixed.")
     state = ItemState.DELIVERED if verdict is ReportVerdict.WORKS else ItemState.WORKING
 
     def check(item: ListItem, _: datetime) -> ListItem:
