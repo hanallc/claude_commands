@@ -12992,6 +12992,89 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(sources.before_read[proof], record_store.file_stamp(proof))
         self.assertNotIn(other_proof, sources.before_read)
 
+    def test_studio_discovers_an_investigation_for_an_existing_store_owner(self) -> None:
+        from scripts.review_links.test_review_submissions import request
+
+        case = self.review_fixture()
+        owner = fixture_member('producer', name='investigation-owner').id
+        _ = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=owner))
+        saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, recipient=owner))
+        members = staff.snapshot()
+        key = review_items.investigation_item(investigation.read_review_record(saved.path), members, saved.path).key
+        folder = saved.path.parent
+        registry = record_store.state_root() / 'review-folders' / owner / 'investigation.json'
+        holding = case.fixture.temporary / 'held-investigation'
+        holding.mkdir()
+        held_folder = folder.rename(holding / folder.name)
+        held_registry = registry.rename(holding / registry.name)
+
+        cache = list_page.LinkedReviewCache()
+        self.assertNotIn(key, cache.read(case.root, members))
+        self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+        _ = held_folder.rename(folder)
+        _ = held_registry.rename(registry)
+        self.assertIn(key, cache.read(case.root, members))
+
+    def test_studio_refreshes_links_after_the_default_question_folder_symlink_changes(self) -> None:
+        from scripts.review_links.test_review_submissions import request
+
+        case = self.review_fixture()
+        owner = fixture_member('producer', name='question-owner').id
+        saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=owner))
+        assert isinstance(saved.record, update_registration.QuestionRecord)
+        key = review_items.question_record_key(saved.record)
+        members = staff.snapshot()
+        link = record_store.default_question_folder(owner)
+        first = link.rename(case.fixture.temporary / 'first-questions')
+        second = case.fixture.temporary / 'second-questions'
+        second.mkdir()
+        link.symlink_to(first, target_is_directory=True)
+
+        cache = list_page.LinkedReviewCache()
+        self.assertIn(key, cache.read(case.root, members))
+        self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+        link.unlink()
+        link.symlink_to(second, target_is_directory=True)
+        self.assertNotIn(key, cache.read(case.root, members))
+
+    def test_studio_refreshes_links_after_a_question_or_proposal_proof_changes(self) -> None:
+        from scripts.review_links.test_review_submissions import request
+
+        case = self.review_fixture()
+        owner = fixture_member('producer', name='proof-owner').id
+        members = staff.snapshot()
+        for kind in (new_item_dialog.SubmissionKind.QUESTION, new_item_dialog.SubmissionKind.PROPOSAL):
+            with self.subTest(kind=kind):
+                saved = review_submissions.submit(request(kind, recipient=owner))
+                proof = reply_proofs.path_for(saved.details.proof_identity(saved.id))
+                original = proof.read_bytes()
+                cache = list_page.LinkedReviewCache()
+                expected = cache.read(case.root, members)
+                self.assertTrue(any(review_items.source_path(item) == saved.path for item in expected.values()))
+                self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+                self.assertIs(cache.read(case.root, members), expected)
+                try:
+                    _ = proof.write_text('{"sha256":"invalid"}', encoding='utf-8')
+                    if kind == new_item_dialog.SubmissionKind.QUESTION:
+                        with self.assertRaises(OSError):
+                            _ = cache.read(case.root, members)
+                    else:
+                        fresh = cache.read(case.root, members)
+                        self.assertFalse(any(review_items.source_path(item) == saved.path for item in fresh.values()))
+                    self.assertIs(cache.projection, list_page.LinkedReviewRead.FROM_DISK)
+                finally:
+                    _ = proof.write_bytes(original)
+
+    def test_studio_keeps_the_full_snapshot_after_an_unchanged_card_publish(self) -> None:
+        case = self.review_fixture(changes=1)
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        current = cache.get()
+        members = staff.snapshot()
+        key = 'page-owner/C1'
+        self.assertIs(cache.linked_records(fresh_for=members), current.records)
+        self.assertIs(cache.publish_item(current, key, current.records[key], members, stamps={}), current)
+        self.assertIs(cache.linked_records(fresh_for=members), current.records)
+
     def test_list_returns_counts_when_the_linked_change_list_is_malformed(self) -> None:
         case = self.review_fixture(changes=1)
         owner = fixture_member("producer", name="morty").id

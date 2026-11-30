@@ -451,6 +451,12 @@ def submission_origin(item: ReviewItem) -> new_item_dialog.SubmissionOrigin:
     return new_item_dialog.NoReviewSubmission()
 
 
+def track_reply_proof(sources: ReviewSourceStamps, origin: new_item_dialog.SubmissionOrigin, number: str) -> None:
+    """Track the exact proof path before reading it."""
+    if isinstance(origin, new_item_dialog.ReviewSubmission):
+        sources.append(reply_proofs.path_for(origin.proof_identity(number)))
+
+
 @dataclass(frozen=True)
 class ExactReviewRecord:
     """Select one record and its production sources."""
@@ -959,8 +965,6 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 folder = update_registration.question_folder(document, members)
                 if isinstance(folder, update_registration.QuestionFolder):
                     current = (folder.path,)
-                    if sources is not None:
-                        sources.extend(current)
         with guard_source(location, sources, skip=(FileNotFoundError,)):
             for folder in record_store.known_folders(record_store.RecordKind.QUESTION, identity, current,
                                                      document=document, strict=sources is not None, sources=sources):
@@ -980,7 +984,9 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             add_owner(owner.id, doc)
         if include_unowned:
             with guard_source(state_root() / "review-folders", sources):
-                for identity, member in record_store.store_owners(record_store.RecordKind.QUESTION, members).items():
+                registered = record_store.store_owners(record_store.RecordKind.QUESTION, members,
+                                                       strict=sources is not None, sources=sources)
+                for identity, member in registered.items():
                     if member is None or member.kind not in ('showrunner', 'producer'):
                         unowned_ids.add(identity)
                         add_owner(identity, None)
@@ -1021,7 +1027,8 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
         if isinstance(selection, ExactReviewRecord):
             selected = (staff.StaffId(selection.key.split('/')[1]),)
         elif not selected:
-            selected = tuple(sorted(record_store.store_owners(record_store.RecordKind.INVESTIGATION)))
+            selected = tuple(sorted(record_store.store_owners(record_store.RecordKind.INVESTIGATION,
+                                                              strict=sources is not None, sources=sources)))
     found: list[ReviewItem] = []
     for identity in selected:
         folder = investigation.folder(identity)
@@ -1045,9 +1052,7 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                                 and header['state'].text == investigation.InvestigationState.READ):
                             continue
                         if (encoded := header.get('review_submission')) is not None:
-                            submission = new_item_dialog.decode_submission(encoded.text)
-                            if isinstance(submission, new_item_dialog.ReviewSubmission):
-                                sources.append(reply_proofs.path_for(submission.proof_identity(header['id'].text)))
+                            track_reply_proof(sources, new_item_dialog.decode_submission(encoded.text), header['id'].text)
                     elif ReviewState.DONE not in states:
                         fields = issue_store.frontmatter(path, sources=sources, keys=frozenset({'state'}))
                         if fields.get('state') == [investigation.InvestigationState.READ]:
@@ -1290,8 +1295,11 @@ def is_open_proposal(issue: Issue) -> bool:
             and PROPOSAL_TAG in issue.fields.get('tags', []))
 
 
-def sent_proposal_origin(issue: Issue) -> new_item_dialog.SubmissionOrigin:
+def sent_proposal_origin(issue: Issue, sources: list[Path] | None = None) -> new_item_dialog.SubmissionOrigin:
     if issue.value('record_type') == 'proposal' and PROPOSAL_TAG in issue.fields.get('tags', []):
+        if isinstance(sources, ReviewSourceStamps):
+            track_reply_proof(sources, new_item_dialog.decode_submission(issue.value('review_submission')),
+                              issue.value(proposal_issue.NUMBER_FIELD))
         return proposal_issue.review_submission(issue)
     return new_item_dialog.NoReviewSubmission()
 
@@ -1312,7 +1320,7 @@ def read_proposal_prerequisite(path: Path, dependency: str, owner: staff.StaffId
             if not candidate.is_file():
                 return False
             other = Issue(candidate, record_store.read_header(candidate, sources=sources, strict=True))
-            sent = isinstance(sent_proposal_origin(other), new_item_dialog.ReviewSubmission)
+            sent = isinstance(sent_proposal_origin(other, sources), new_item_dialog.ReviewSubmission)
             matches = (sent or is_open_proposal(other)) and proposal_belongs_to(other, owner, proposers, sent=sent)
         return matches
 
@@ -1355,7 +1363,8 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 registered: dict[staff.StaffId, staff.StaffRow | None] = {row.id: row for row in members.rows}
                 _ = registered.setdefault(selection.owner, None)
             else:
-                registered = record_store.store_owners(record_store.RecordKind.PROPOSAL, members)
+                registered = record_store.store_owners(record_store.RecordKind.PROPOSAL, members,
+                                                       strict=sources is not None, sources=sources)
             for owner, row in registered.items():
                 if owner not in scopes.values() and (row is None or row.kind in ('showrunner', 'producer')):
                     scopes[owner] = owner
@@ -1395,7 +1404,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
     selected_issues: dict[Path | staff.StaffId, list[Issue]] = {scope:[] for scope in scopes}
 
     def add_issue(issue: Issue, candidates: Iterable[Path | staff.StaffId]) -> None:
-        sent = isinstance(sent_proposal_origin(issue), new_item_dialog.ReviewSubmission)
+        sent = isinstance(sent_proposal_origin(issue, sources), new_item_dialog.ReviewSubmission)
         if not sent and not is_open_proposal(issue):
             return
         for scope in dict.fromkeys(candidates):

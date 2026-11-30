@@ -248,6 +248,7 @@ class ReviewSnapshot:
     undo_enabled: bool = False
     delivery_window_seconds: int = record_table.DELIVERY_WINDOW_SECONDS
     submission_keys: dict[str, str] = field(default_factory=dict)
+    partial: bool = False
 
     def facts(self) -> dict[str,float]:
         return {'readAt':self.read_at,'renderSeconds':self.render_seconds,'answeredAt':time.time()}
@@ -1055,7 +1056,7 @@ class ReviewSnapshotCache:
         fresh = pack_snapshot(replace(current, version=version, members=members, names=names, records=records, assets=assets, entries=entries,
                                       source_stamps={**current.source_stamps, **(stamps or {}), **sources.before_read},
                                       unavailable_cards=current.unavailable_cards-{key, previous_key},
-                                      submission_keys=submission_keys),
+                                      submission_keys=submission_keys, partial=True),
                               index_json(entries), started)
         with self._condition:
             self._snapshot = fresh

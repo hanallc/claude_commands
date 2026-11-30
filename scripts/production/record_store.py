@@ -490,6 +490,8 @@ def known_folders(kind: RecordKind, owner: staff.StaffId, current: Iterable[Path
                         raise
     resolved: dict[Path, None] = {}
     for path in roots:
+        if sources is not None:
+            sources.append(path)
         try:
             with review_scan_input(path, enabled=review_scan):
                 resolved[path.resolve()] = None
@@ -728,8 +730,11 @@ def _read_high_water(path: Path) -> int:
         raise OSError(f"Cannot read the ID sequence {path}: {error}") from error
 
 
-def owner_state_paths(root: Path, *names: str, strict: bool = False, review_scan: bool = False) -> Iterator[Path]:
+def owner_state_paths(root: Path, *names: str, strict: bool = False, review_scan: bool = False,
+                      sources: list[Path] | None = None) -> Iterator[Path]:
     """List the named paths below each directory in the state root."""
+    if sources is not None:
+        sources.append(root)
     parents: tuple[Path, ...] = ()
     try:
         with review_scan_input(root, enabled=review_scan, missing_ok=True):
@@ -743,6 +748,8 @@ def owner_state_paths(root: Path, *names: str, strict: bool = False, review_scan
     for parent in parents:
         for name in names:
             path = parent / name
+            if sources is not None:
+                sources.append(path)
             try:
                 with review_scan_input(path, enabled=review_scan, missing_ok=True):
                     try:
@@ -758,7 +765,7 @@ def owner_state_paths(root: Path, *names: str, strict: bool = False, review_scan
 
 
 def store_owners(kind: RecordKind, members: staff.StaffSnapshot | None = None, *, strict: bool = False,
-                 review_scan: bool = False
+                 review_scan: bool = False, sources: list[Path] | None = None
                  ) -> dict[staff.StaffId, staff.StaffRow | None]:
     """Find staff and former staff with local stores."""
     root = state_root()
@@ -766,10 +773,12 @@ def store_owners(kind: RecordKind, members: staff.StaffSnapshot | None = None, *
     if members is not None:
         owners.update((row.id, row) for row in members.rows
                       if kind is not RecordKind.PROPOSAL or row.kind in ("showrunner", "producer"))
-    for path in owner_state_paths(root / "review-folders", kind.value + ".json", strict=strict, review_scan=review_scan):
+    for path in owner_state_paths(root / "review-folders", kind.value + ".json",
+                                  strict=strict, review_scan=review_scan, sources=sources):
         _ = owners.setdefault(staff.StaffId("" if path.parent.name == ".unowned" else path.parent.name), None)
     if kind in (RecordKind.QUESTION, RecordKind.INVESTIGATION):
-        for path in owner_state_paths(root, kind.value + "s", "archive", strict=strict, review_scan=review_scan):
+        for path in owner_state_paths(root, kind.value + "s", "archive",
+                                      strict=strict, review_scan=review_scan, sources=sources):
             _ = owners.setdefault(staff.StaffId(path.parent.name), None)
     return owners
 

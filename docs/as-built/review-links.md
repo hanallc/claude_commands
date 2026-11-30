@@ -2426,11 +2426,12 @@ See [Undo after Send](#undo-after-send) for the actions that use the send hold.
 The counts request reads the Question stores and checks their List handoffs in one pass.
 If that pass fails, the server reads each showrunner separately to keep counts from readable stores.
 The linked updates use the published Review records when their sources still match and they contain every requested key.
-A single-card update makes Studio use the disk projection until the Review worker publishes a full snapshot.
+A changed card marks the snapshot as partial until the Review worker publishes a full snapshot.
+Studio uses the disk projection while the snapshot is partial.
 A missing key or stale source uses the full Review projection.
 The server reuses that projection while its files, folders, staff and time zone match.
-The source check follows the configured Question folder and tracks each investigation's own reply proof.
-An incomplete projection uses the existing disk read and is not saved for reuse.
+The source check tracks store discovery paths, folder aliases, and the exact reply proof for each submitted record.
+An incomplete projection uses the existing disk read and bypasses the cache.
 If a source changes during the read, the server returns the result and checks the sources again on the next request.
 
 Each producer can name one top priority item with the `top_item` List number in its staff row.
