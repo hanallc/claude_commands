@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from threading import Event
 from typing import Self, cast, override
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.accounts.home_test_support import scratch_account_home
@@ -198,6 +198,39 @@ class RoleMapTests(unittest.TestCase):
         self.assertNotIsInstance(error.exception, role_map.RemoteCommandRefused)
         self.assertEqual(str(error.exception), "fixture cannot connect")
         transport.assert_called_once()
+
+    def test_request_channel_stays_open_until_ssh_is_killed_and_reaped(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "role_map_timeout_seconds=19\n")
+        communicate = Mock(side_effect=subprocess.TimeoutExpired("fixture ssh", 3))
+        descriptors: list[int] = []
+        cleanup: list[str] = []
+
+        def kill() -> None:
+            cleanup.append("kill")
+
+        def reap() -> int:
+            with self.assertRaises(BlockingIOError):
+                _ = os.read(descriptors[0], 1)
+            cleanup.append("reap")
+            return -9
+
+        process = MagicMock(communicate=communicate, kill=kill, wait=reap)
+        cast(Mock, process.__enter__).return_value = process
+
+        def launch(command: tuple[str, ...], *, stdin: int, **_options: object) -> MagicMock:
+            self.assertEqual(command[:7], ("ssh", "-o", "BatchMode=yes", "-T", "-S", "none", "mac"))
+            descriptors.append(stdin)
+            os.set_blocking(stdin, False)
+            return process
+
+        with patch.object(subprocess, "Popen", side_effect=launch):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _ = send_role_map_command(("claude-stop-local", "{}"), machine="mac",
+                    lease=role_map.RequestChannelLease(3))
+        communicate.assert_called_once_with(None, timeout=3)
+        self.assertEqual(cleanup, ["kill", "reap"])
+        with self.assertRaises(OSError):
+            _ = os.fstat(descriptors[0])
 
     def test_role_history_append_is_one_whole_line_write(self) -> None:
         self.seed(self.home, groups={"units": "claude1"})

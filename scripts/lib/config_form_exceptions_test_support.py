@@ -70,9 +70,7 @@ class InternalLiteral:
 
 
 _TOML_PHASE = RemoveInPhase("TOML tunables to .conf")
-_SECTION_PHASE = RemoveInPhase("Remove section lines")
 _CLI_PHASE = RemoveInPhase("config/cli.conf")
-_CONTEXT_DEFERRAL_PHASE = RemoveInPhase("Context deferral rules to the common form")
 
 READER_EXCEPTIONS: tuple[ReaderException, ...] = (
     ReaderException(
@@ -85,9 +83,8 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
         ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
-        "scripts/astra/design_roles.py", ("design_roles.conf", "designer.md"),
-        "Read config/design_roles.conf by section and load config/design_roles/designer.md.",
-        _SECTION_PHASE,
+        "scripts/astra/design_roles.py", ("designer.md",),
+        "Read config/design_roles/designer.md as data.", ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
         "scripts/aws_target/hana_render.py", ("build_folders.conf", "build_targets.conf", "copies.conf", "hana_aws.conf"),
@@ -98,11 +95,6 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
         "scripts/direct/pass_record.py", ("direct.conf",),
         "Hash the exact bytes of config/direct.conf.",
         ExceptionLifetime.PERMANENT,
-    ),
-    ReaderException(
-        "scripts/hooks/stop-context-deferral.py", ("context_deferral.conf",),
-        "Parse the rule list in config/context_deferral.conf.",
-        _CONTEXT_DEFERRAL_PHASE,
     ),
     ReaderException(
         "scripts/lint/lint_config.sh", ("lint.conf",),
@@ -132,6 +124,7 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
             ("scripts/direct/simplify_result.py", "config/review/simplify.md"),
             ("scripts/hooks/post-tool-use-random-ack.sh", "config/acknowledgements.txt"),
             ("scripts/hooks/session-start-ste.py", "config/simplified-technical-english.md"),
+            ("scripts/hooks/stop-context-deferral.py", "config/context_deferral_patterns.txt"),
             ("scripts/lib/names.py", "config/names.toml"),
             ("scripts/lint/folder_audit.py", "config/rust_roots.txt"),
             ("scripts/lint/style_review.py", "config/review/style.md"),
@@ -159,7 +152,6 @@ VARIABLE_EXCEPTIONS: tuple[VariableException, ...] = (
                       ExceptionLifetime.PERMANENT),
     VariableException("HERDR_UPKEEP_CONFIG", "Select config/herdr_upkeep.toml.", _TOML_PHASE),
     VariableException("AGENT_NOTES_JOB_CONFIG", "Select config/agent_notes.toml.", _TOML_PHASE),
-    VariableException("DESIGN_ROLES_CONFIG", "Select config/design_roles.conf.", _SECTION_PHASE),
     VariableException("CODEX_CONFIG_FILE", "not a config file", ExceptionLifetime.PERMANENT),
 )
 
@@ -352,6 +344,7 @@ DATA_FILES: tuple[FileException, ...] = tuple(
         "config/rust_roots.txt",
         "config/mac_gate_modules.txt",
         "config/acknowledgements.txt",
+        "config/context_deferral_patterns.txt",
     )
 )
 
@@ -367,13 +360,7 @@ PENDING_TOML_FILES: tuple[FileException, ...] = tuple(
     )
 )
 
-FORMAT_FILES: tuple[FileException, ...] = (
-    FileException(
-        "config/context_deferral.conf",
-        "A rule list with repeated kind: value rows that conf.read cannot read.",
-        _CONTEXT_DEFERRAL_PHASE,
-    ),
-)
+FORMAT_FILES: tuple[FileException, ...] = ()
 
 KEY_FORM_FILES: tuple[FileException, ...] = (
     FileException("config/models.conf", "Catalog keys use model IDs.", ExceptionLifetime.PERMANENT),
@@ -515,30 +502,14 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
 
 SECTION_FILES: tuple[FileException, ...] = (
     FileException("config/models.conf", "The registry uses sections.", ExceptionLifetime.PERMANENT),
-    *(
-        FileException(path, "The file still uses sections.", RemoveInPhase("Remove section lines"))
-        for path in (
-            "config/build_admission.conf",
-            "config/build_folders.conf",
-            "config/build_steps.conf",
-            "config/gate_rename_deploy.conf",
-            "config/copies.conf",
-            "config/design_roles.conf",
-            "config/lint.conf",
-            "config/waits.conf",
-        )
-    ),
 )
 
 COMMENT_LIMIT_FILES: tuple[FileException, ...] = tuple(
     FileException(f"config/{stem}.conf", reason, RemoveInPhase("Comments and limit lines for every setting"))
     for stem, reason in (
         ("aws_target", "Some numeric rows lack a limit line."),
-        ("build_folders", "Some key blocks lack a comment."),
         ("build_steps", "Some key blocks lack a comment."),
         ("console", "Some key blocks lack a comment."),
-        ("copies", "Some key blocks lack comments or numeric limits."),
-        ("design_roles", "Some key blocks lack a comment."),
         ("memory_feed", "Some numeric rows lack a limit line."),
         ("models", "Some key blocks lack comments or numeric limits."),
         ("production", "Some numeric rows lack a limit line."),

@@ -1122,7 +1122,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
             fixture.seed([GIB] * 5, program="unconfigured")
             with mock.patch.object(client, "admit", wraps=client.admit) as checked:
                 with self.assertRaisesRegex(queue.QueuePlaceRefused,
-                    r"no first peak for unconfigured in build_admission.conf \[memory\]"):
+                    r"build_admission\.conf: program_first_peak_gib\.unconfigured is missing or invalid$"):
                     with queue.queue_place("unconfigured", fixture.root):
                         self.fail("unconfigured program was admitted")
                 checked.assert_not_called()
