@@ -19,6 +19,7 @@ import errno
 import fcntl
 import json
 import re
+import secrets
 import shlex
 import shutil
 import stat
@@ -73,7 +74,9 @@ from scripts.worktree.worktree_records import (
     state_folder,
     worktree_branches,
 )
-from scripts.worktree.worktree_records import PurgeMode, checkout_record_with_generation, purge_policy
+from scripts.worktree.worktree_records import (
+    PurgeMode, WorktreeGenerationRecord, checkout_record_with_generation, purge_policy, record_with_generation,
+)
 
 if TYPE_CHECKING:
     from scripts.lint import tmp_sweep
@@ -1256,7 +1259,7 @@ def create_checkout_with_purge(path: Path, source: Path,
                     base = checkout_base(path, "HEAD")
                     _ensure_target_link_with_purge(path, output)
                     record = new_record(path, branch.name, repo, base, owner, merge_branch)
-                    write_record(replace(record, layout=layout))
+                    _write_new_generation(replace(record, layout=layout))
                 return path
             if exists and not (allow_empty and empty_checkout_path(path)):
                 raise FileExistsError(f"{path}: editable repository destination is occupied")
@@ -1283,7 +1286,7 @@ def create_checkout_with_purge(path: Path, source: Path,
             if exists:
                 raise FileExistsError(f"{path}: editable repository destination is occupied")
             base = record.base if fixed_base else checkout_base(source, start)
-            record = replace(record, base=base, repo=str(repo), owner=owner, merge_branch=merge_branch, layout=layout)
+            record = replace(new_record(path, branch.name, repo, base, owner, merge_branch), layout=layout)
         if record.stage is MakeStage.DONE:
             record = replace(record, stage=MakeStage.MAKING)
             write_record(record)
@@ -1362,11 +1365,16 @@ def _finish_checkout_with_purge(path: Path, source: Path,
         layout = record.layout
         if isinstance(layout, RecordedWorktreeOutput):
             _ensure_target_link_with_purge(path, layout.output)
-        write_record(replace(record, stage=MakeStage.DONE))
+        _write_new_generation(replace(record, stage=MakeStage.DONE))
     except (OSError, ValueError, Refused):
         if os.path.lexists(path):
             report_retained_folder(path, "checkout setup failed")
         raise
+
+
+def _write_new_generation(record: WorktreeRecord) -> None:
+    identity = FolderIdentity.read(Path(record.path))
+    write_record(record_with_generation(record, secrets.token_hex(32), (identity.device, identity.inode)))
 
 
 class UnknownRepoWord(ValueError):
@@ -1707,7 +1715,8 @@ class UnitFolderRename:
                 rename_exclusive(old_fd, path.name, new_fd, path.name)
 
     def _publish_checkout(self, old: Path, new: Path) -> None:
-        record = checkout_record(old) or checkout_record(new)
+        read = checkout_record_with_generation if purge_policy() is PurgeMode.REMOVE else checkout_record
+        record = read(old) or read(new)
         target = new / "target"
         if ((record is not None and isinstance(record.layout, RecordedWorktreeOutput))
                 or (target.is_symlink() and target.readlink() == self.old_build / new.name)):
@@ -1730,6 +1739,11 @@ class UnitFolderRename:
             owner = self.new_unit if record.owner == self.old_unit else record.owner
             branch = head.name if isinstance(head, git_files.OnBranch) else record.branch
             updated = replace(record, path=str(new), branch=branch, owner=owner, layout=layout)
+            if isinstance(updated, WorktreeGenerationRecord):
+                identity = FolderIdentity.read(new)
+                if updated.checkout_identity not in (None, (identity.device, identity.inode)):
+                    raise ValueError(f"{new}: cannot prove the renamed checkout generation")
+                updated = replace(updated, checkout_identity=(identity.device, identity.inode))
             if updated != record:
                 write_record(updated)
             record_file(old).unlink(missing_ok=True)
@@ -2170,6 +2184,61 @@ def _publish_move_source(journal: MoveJournal, protect: RenameGuard, source_leas
     return journal, record
 
 
+def _publish_move_source_with_purge(journal: MoveJournal, protect: RenameGuard, source_lease: MoveNameLease,
+                         cleanup_names: RelocatedNames) -> tuple[MoveJournal, WorktreeRecord]:
+    old, new = journal.move.old, journal.move.new
+    new.parent.mkdir(parents=True, exist_ok=True)
+    destination_exists = os.path.lexists(new)
+    if not journal.copy_tag and not destination_exists:
+        if not journal.source.matches(old):
+            raise ValueError(f"{old}: source identity changed during the move")
+        if _worktree_copy_required(old, new):
+            journal = replace(journal, copy_tag=uuid4().hex)
+            write_move(journal)
+    with ExitStack() as relocation:
+        if journal.copy_tag:
+            journal = _copy_across_filesystems(journal, protect, source_lease)
+        elif not destination_exists:
+            if journal.git_entry == Path(".git"):
+                final_check = relocation.enter_context(protect(old, journal, source_lease))
+                final_check()
+                _check_planned_clone_members(journal)
+                _ = old.rename(new)
+            else:
+                entry = git_files.at(old)
+                if entry.git_dir != journal.git_entry:
+                    raise ValueError(f"{old}: the Git worktree entry changed")
+                main = main_checkout(old)
+                if any(tree.path == new for tree in linked_trees(main)):
+                    raise FileExistsError(f"{new}: Git already registers the move destination")
+                options = _git_move_options(entry)
+                final_check = relocation.enter_context(protect(old, journal, source_lease))
+                final_check()
+                _ = git(main, "worktree", "move", *options, str(old), str(new))
+        if not journal.destination.matches(new):
+            raise ValueError(f"{new}: destination identity changed during the move")
+        members = tuple(_relocated_clone_member(journal.move, member) for member in journal.clone_members)
+        if journal.copy_tag and journal.git_entry != Path(".git"):
+            # Start from the saved Git entry because the copied pointer can be relative.
+            _ = git(journal.git_entry, "worktree", "repair", str(new))
+        else:
+            _ = git(new, "worktree", "repair", *map(str, members))
+        checkout = git_files.at(new)
+        if checkout.git_dir != (new / ".git" if journal.git_entry == Path(".git") else journal.git_entry):
+            raise ValueError(f"{new}: the move changed the Git worktree entry")
+        for member in members:
+            if git_files.at(member).common_dir != checkout.common_dir:
+                raise ValueError(f"{member}: Git still points to the old clone store")
+        _check_former_worktree_path(old, new)
+        cleanup_names(journal)
+    worktree_links.link_transcripts(old, new)
+    _ = _update_worktree_staff(old, new)
+    record = _relocate_worktree_records_with_purge(journal)
+    journal = replace(journal, stage=MoveStage.RELOCATED)
+    write_move(journal)
+    return journal, record
+
+
 def _update_worktree_staff(old: Path, new: Path) -> str:
     from scripts.agents.remote import local_machine
     from scripts.production import staff
@@ -2218,6 +2287,60 @@ def _relocate_worktree_records(journal: MoveJournal) -> WorktreeRecord:
     return record
 
 
+def _relocate_worktree_records_with_purge(journal: MoveJournal) -> WorktreeRecord:
+    move = journal.move
+    repo = main_checkout(move.new)
+    at_destination = checkout_record_with_generation(move.new)
+    previous = checkout_record_with_generation(move.old)
+    if previous is not None:
+        record = replace(previous, path=str(move.new), repo=str(repo), layout=UnassignedOutput())
+    elif at_destination is not None:
+        record = replace(at_destination, repo=str(repo))
+    else:
+        head = git_files.head(git_files.at(move.new))
+        branch = head.name if isinstance(head, git_files.OnBranch) else ""
+        record = new_record(move.new, branch, repo, git(move.new, "rev-parse", "HEAD").stdout.strip(),
+                            _update_worktree_staff(move.old, move.new), "")
+    if journal.require_branch:
+        record = replace(record, branch=_required_branch(git_files.at(move.new)))
+    if isinstance(record, WorktreeGenerationRecord):
+        prior = previous or at_destination
+        assert prior is not None
+        identity = journal.source if previous is not None else journal.destination
+        if (record.checkout_identity is not None
+                and record.checkout_identity != (identity.device, identity.inode)):
+            raise ValueError(f"{move.new}: the move does not match the checkout generation")
+        destination = journal.destination
+        if not destination.matches(move.new):
+            raise ValueError(f"{move.new}: cannot prove the relocated checkout")
+        record = replace(record, checkout_identity=(destination.device, destination.inode))
+    if record != at_destination:
+        write_record(record)
+    for member in journal.clone_members:
+        relocated = _relocated_clone_member(move, member)
+        recorded = checkout_record_with_generation(member) or checkout_record_with_generation(relocated)
+        if recorded is None:
+            continue
+        updated = replace(recorded, repo=str(repo), path=str(relocated))
+        if isinstance(updated, WorktreeGenerationRecord):
+            identity = FolderIdentity.read(relocated)
+            expected = (identity.device, identity.inode)
+            if updated.checkout_identity not in (None, expected):
+                raise ValueError(f"{relocated}: cannot prove the relocated checkout generation")
+            updated = replace(updated, checkout_identity=expected)
+        write_record(updated)
+        if member != relocated:
+            record_file(member).unlink(missing_ok=True)
+    record_file(move.old).unlink(missing_ok=True)
+    return record
+
+
+def _publish_worktree_records(journal: MoveJournal) -> WorktreeRecord:
+    if purge_policy() is PurgeMode.REMOVE:
+        return _relocate_worktree_records_with_purge(journal)
+    return _relocate_worktree_records(journal)
+
+
 def _finish_worktree_move(journal: MoveJournal, *, protect: RenameGuard,
                           source_lease: MoveNameLease = UNRESERVED_MOVE_NAME,
                           cleanup_names: RelocatedNames = lambda _: None) -> MoveJournal:
@@ -2227,11 +2350,12 @@ def _finish_worktree_move(journal: MoveJournal, *, protect: RenameGuard,
     if journal.stage is MoveStage.FINISHED:
         return journal
     if journal.stage is MoveStage.PLANNED:
-        journal, record = _publish_move_source(journal, protect, source_lease, cleanup_names)
+        publish = _publish_move_source_with_purge if purge_policy() is PurgeMode.REMOVE else _publish_move_source
+        journal, record = publish(journal, protect, source_lease, cleanup_names)
     elif journal.destination.matches(move.new):
         cleanup_names(journal)
         # An older journal can record the relocation before it moves the checkout record.
-        record = _relocate_worktree_records(journal)
+        record = _publish_worktree_records(journal)
     else:
         raise ValueError(f"{move.new}: destination identity changed during the move")
     retained_copy = bool(journal.copy_tag) and journal.source.matches(journal.backup)

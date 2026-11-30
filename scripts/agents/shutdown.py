@@ -64,6 +64,7 @@ from scripts.herdr import herdr_types
 from scripts.agents import set_model
 from scripts.agents import worker_lifecycle
 from scripts.build_queue import admission_records
+from scripts.buildlog.repository import remote_identity
 from scripts.copies import copies
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr, pane_launch, worker_panes
@@ -1624,7 +1625,7 @@ class PurgeUnitOutcome(LocalUnitOutcome):
 
 def _purge_unit_remote_command(action: str, row: staff.StaffRow, record: staff.StaffSnapshot,
                         *, merge_branch: str = "", zone: str = "UTC", finish_step: bool = False,
-                        why: str | None = None, repo: Path | None = None) -> PurgeUnitOutcome:
+                        why: str | None = None, production: Production | None = None) -> PurgeUnitOutcome:
     """Run machine-bound work and require an attributed remote answer."""
     location = row.worktree
     assert not isinstance(location, staff.WorktreeUnfilled)
@@ -1635,8 +1636,11 @@ def _purge_unit_remote_command(action: str, row: staff.StaffRow, record: staff.S
             raise ValueError(f"worktree belongs to this machine: {location.machine}")
         payload = {"action": action, "identity": str(row.id), "merge_branch": merge_branch, "zone": zone, "finish_step": finish_step,
                    "rows": [member.to_json() for member in record.rows]}
-        if repo is not None:
-            payload["repo"] = str(repo)
+        if production is not None:
+            repo = worktrees.main_checkout(production.checkout)
+            payload["production"] = str(production.owner.id)
+            payload["repository"] = build_folders.repo_word(repo)
+            payload["origin"] = _portable_purge_origin(repo)
         if why is not None:
             payload["why"] = why
         status, output = run_remote(["_unit-local"], stdin=json.dumps(payload), limit=remote.WhileLinkAlive(kind="while link alive"))
@@ -1792,6 +1796,43 @@ def unit_local_command() -> int:
     return result["code"]
 
 
+def _portable_purge_origin(repo: Path) -> str:
+    origin = worktrees.git(repo, "remote", "get-url", "origin").stdout.strip()
+    identity = remote_identity(origin, str(repo))
+    return identity if identity.startswith("https://") else ""
+
+
+def _receiver_purge_checkout(fields: dict[str, object], row: staff.StaffRow) -> Path:
+    parent = row.parent
+    word, origin = fields.get("repository"), fields.get("origin")
+    if (not isinstance(parent, staff.ReportsTo) or fields.get("production") != parent.id
+            or not isinstance(word, str) or not word or not isinstance(origin, str)):
+        raise ValueError("the remote request has no verified production and repository identity")
+    owner = staff.authority_snapshot().by_id(parent.id)
+    if owner is None or owner.kind != "showrunner":
+        raise ValueError("the production identity is unavailable")
+    candidates: set[Path] = set()
+    if isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)) and unit_machine_is_local(owner.doc.machine):
+        try:
+            document = read_production(owner)
+        except Refusal as error:
+            raise ValueError(str(error)) from error
+        checkout = worktrees.main_checkout(document.checkout)
+        if build_folders.repo_word(checkout) != word or origin and _portable_purge_origin(checkout) != origin:
+            raise ValueError("the local production document names another repository")
+        candidates.add(checkout)
+    try:
+        checkout = worktrees.main_checkout_for_word(word)
+    except worktrees.UnknownRepoWord:
+        pass
+    else:
+        if origin and _portable_purge_origin(checkout) == origin:
+            candidates.add(checkout)
+    if len(candidates) != 1:
+        raise ValueError("the receiver has no unique repository match")
+    return candidates.pop()
+
+
 def _remote_purge_retirement(fields: dict[str, object], row: staff.StaffRow,
                        location: staff.PresentWorktree | staff.RemovedWorktree,
                        record: staff.StaffSnapshot, result: PurgeUnitOutcome) -> None:
@@ -1806,9 +1847,8 @@ def _remote_purge_retirement(fields: dict[str, object], row: staff.StaffRow,
     elif saved is not None:
         checkout, branch = Path(saved.repo), saved.branch
     elif (fields["action"] == "purge-retire-complete" and isinstance(location, staff.RemovedWorktree)
-          and isinstance(location.branch, staff.ParkedBranch) and isinstance(repo := fields.get("repo"), str)
-          and Path(repo).is_absolute()):
-        checkout, branch = worktrees.main_checkout(Path(repo)), location.branch.value
+          and isinstance(location.branch, staff.ParkedBranch)):
+        checkout, branch = _receiver_purge_checkout(fields, row), location.branch.value
     else:
         raise ValueError("the checkout and its saved branch are unavailable")
     if saved is not None and (saved.branch != branch or Path(saved.repo) != checkout):
@@ -2233,7 +2273,7 @@ def _retirement_retire_with_purge(unit: RetiringUnit, *, record: staff.StaffSnap
     if unit_machine_is_local(location.machine):
         return report_retirement(unit, retire_unit(unit, record=record))
     if isinstance(location, staff.RemovedWorktree):
-        completed = _purge_unit_remote_command("purge-retire-complete", row, record, repo=unit.production.checkout)
+        completed = _purge_unit_remote_command("purge-retire-complete", row, record, production=unit.production)
         if not completed["code"]:
             print("unchanged")
         return completed["code"]
@@ -2251,7 +2291,7 @@ def _retirement_retire_with_purge(unit: RetiringUnit, *, record: staff.StaffSnap
             row, location = current, bound
         retired = _publish_remote_purge_retirement(row, location, outcome.get("branch", unit.branch))
         updated = staff.StaffSnapshot(tuple(retired if member.id == row.id else member for member in record.rows))
-        completed = _purge_unit_remote_command("purge-retire-complete", retired, updated, repo=unit.production.checkout)
+        completed = _purge_unit_remote_command("purge-retire-complete", retired, updated, production=unit.production)
         if completed["code"]:
             return completed["code"]
         print(f"{unit.name} retired")
@@ -2333,7 +2373,7 @@ def _recovery_find_unit_with_purge(production_name: str, identity: str, *,
     production, worktree, branch = unit.production, unit.worktree, unit.branch
     location = row.worktree
     try:
-        receipt = purge.read_durable_retirement(row)
+        receipt = purge.read_recovery_retirement(row)
         if receipt is not None:
             if receipt.evidence is not None and not receipt.evidence.removed:
                 raise RecoveryRefused(f"{worktree}: retirement is still pending")

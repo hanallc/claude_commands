@@ -89,6 +89,7 @@ class WorktreeRecord:
 @dataclass(frozen=True)
 class WorktreeGenerationRecord(WorktreeRecord):
     generation: str = field(kw_only=True, repr=False)
+    checkout_identity: tuple[int, int] | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[a-f0-9]{64}", self.generation):
@@ -320,6 +321,10 @@ def read_record_with_generation(path: Path) -> WorktreeRecord:
         decoded = cast(object, json.loads(path.read_text()))
     except ValueError as error:
         raise ValueError(f"{path}: invalid worktree record: {error}") from error
+    return decode_record_with_generation(path, decoded)
+
+
+def decode_record_with_generation(path: Path, decoded: object) -> WorktreeRecord:
     if not isinstance(decoded, dict):
         raise ValueError(f"{path}: worktree record must be an object")
     fields = cast(dict[str, object], decoded)
@@ -350,14 +355,21 @@ def read_record_with_generation(path: Path) -> WorktreeRecord:
     if "generation" in fields:
         key = text_field("generation")
         if key:
-            return record_with_generation(record, key)
+            match fields.get("checkout_identity"):
+                case None:
+                    return record_with_generation(record, key)
+                case [int(device), int(inode)] if type(device) is int and type(inode) is int and min(device, inode) >= 0:
+                    return record_with_generation(record, key, (device, inode))
+                case _:
+                    raise ValueError(f"{path}: invalid checkout identity")
     return record
 
 
-def record_with_generation(record: WorktreeRecord, key: str) -> WorktreeGenerationRecord:
+def record_with_generation(record: WorktreeRecord, key: str,
+                           identity: tuple[int, int] | None = None) -> WorktreeGenerationRecord:
     return WorktreeGenerationRecord(record.version, record.path, record.branch, record.repo, record.base,
                                     record.merge_branch, record.owner, record.made_at, record.layout,
-                                    record.stage, generation=key)
+                                    record.stage, generation=key, checkout_identity=identity)
 
 
 def has_unit_word(owner: str, unit: str) -> bool:
