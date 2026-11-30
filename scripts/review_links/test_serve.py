@@ -4538,7 +4538,8 @@ addEventListener('DOMContentLoaded', async () => {
         record = cast(dict[str, object], json.loads(path.read_text()))
         self.assertIsNone(record["screenshot"])
         result = cast(dict[str, str], json.loads(reply.body))
-        self.assertIn(b"Page data", cache.get().body(result["key"]))
+        self.assertEqual(record["page_data"], {"title": "Review", "rows": [["Item", "State"]]})
+        self.assertNotIn(b"<h3>Page data</h3>", cache.get().body(result["key"]))
 
     def test_r2_bug_without_a_screenshot_keeps_the_reported_viewport(self) -> None:
         folder, cache, request = self.page_bug_fixture()
@@ -4619,7 +4620,7 @@ addEventListener('DOMContentLoaded', async () => {
                 {"key": saved["key"], "id": review_submissions.PAGE_SCREENSHOT.id}))
             self.assertEqual(attachment, HttpReply(200, "image/png", image))
 
-    def test_r2_bug_with_an_expired_or_failed_capture_keeps_page_details(self) -> None:
+    def test_r2_bug_with_an_expired_or_failed_capture_keeps_the_saved_page_state(self) -> None:
         folder, cache, request = self.page_bug_fixture(screenshot=True)
         state = request.page_state
         assert state is not None and state.viewport is not None
@@ -5242,7 +5243,6 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(origin, new_item_dialog.ReviewSubmission)
         self.assertEqual(origin.evidence, EVIDENCE)
         self.assertEqual(origin.bug_page_data, request.evidence)
-        self.assertIn(b"<summary>Page details</summary>", cache.get().body(key))
         self.assertEqual(json.loads(path.read_text())["request_id"], origin.request_id)
         self.assertEqual(len(investigation.records(request.recipient_id)), 1)
 
@@ -5282,7 +5282,9 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(origin.evidence, EVIDENCE)
         self.assertEqual(origin.bug_page_data, request.evidence)
         body = cache.get().body(key)
-        self.assertIn(b"<summary>Page details</summary>", body)
+        self.assertNotIn(b"<summary>Page details</summary>", body)
+        self.assertNotIn(b"<h3>Page data</h3>", body)
+        self.assertIn(b'data-image-zoom href=', body)
         self.assertIn(b"Screenshot of List", body)
         path, = folder.glob("*.json")
         self.assertEqual(json.loads(path.read_text())["screenshot"], review_submissions.PAGE_SCREENSHOT.id)
@@ -5440,7 +5442,6 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(origin, new_item_dialog.ReviewSubmission)
         self.assertEqual(origin.evidence, EVIDENCE)
         self.assertIsNone(origin.bug_page_data)
-        self.assertNotIn(b"<summary>Page details</summary>", cache.get().body(key))
         self.assertEqual(len(investigation.records(request.recipient_id)), 1)
 
     def test_edited_send_resumes_publication_of_the_first_bug(self) -> None:

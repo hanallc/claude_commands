@@ -6306,7 +6306,7 @@ frame.addEventListener('load',async()=>{
                     self.assertIn(f"<p>{status}</p>", left)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_report_page_details_open_separately_from_the_screenshot(self) -> None:
+    def test_browser_report_shows_the_screenshot_without_page_details_or_data(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
 
         words = "The menu hides choices."
@@ -6316,7 +6316,7 @@ frame.addEventListener('load',async()=>{
             0.25, ("One menu option is missing.",), (), "Show All", True, "The List")
         request = new_item_dialog.NewItemRequest(
             f"r1-{uuid4().hex}-bug-{MORTY.id}", new_item_dialog.SubmissionKind.BUG, MORTY.id,
-            words, new_item_dialog.NoEvidence(), page_state=state)
+            words, new_item_dialog.PageDataEvidence("The List", (("A saved menu choice",),)), page_state=state)
         saved = review_submissions.submit(
             request, screenshot=new_item_dialog.PageScreenshot(base64.b64decode(PNG), viewport))
         native = saved.record
@@ -6327,21 +6327,19 @@ frame.addEventListener('load',async()=>{
                                  unit="", source="nate")
         self.browser_action_sequence(r"""
  const box=recordDetails(row).querySelector('[data-submission-page-state]');
- const details=box.querySelector('details'),summary=details.querySelector('summary');
- const table=details.querySelector('dl'),thumbnail=box.querySelector('figure img');
- check(!details.open && summary.textContent==='Page details' && box.innerText.includes('Screenshot of The List') &&
-  !box.innerText.includes('Show All') && thumbnail.getClientRects().length,
-  'Page details start closed and the picture stays visible.');
+ const detail=recordDetails(row),thumbnail=box.querySelector('figure img');
+ const headings=[...detail.querySelectorAll('h3, summary')].map(heading=>heading.textContent);
+ check(!headings.includes('Page details') && !headings.includes('Page data') &&
+  !detail.textContent.includes('A saved menu choice'),
+  'The report hides the saved page details and data.');
+ check(box.innerText.includes('Screenshot of The List') && thumbnail.getClientRects().length,
+  'The report shows the screenshot.');
  const style=getComputedStyle(box);
  check(style.paddingBlockStart==='12px' && style.paddingInlineStart==='14px' && style.marginBlockStart==='12px',
   'The report card has padding and space above it.');
- summary.click();
- check(details.open && table.innerText.includes('Show All') && table.innerText.includes('0.25 s'),
-  'The disclosure shows the saved page details.');
- summary.click();
  thumbnail.click();
  const zoom=document.querySelector('[data-image-zoom-dialog]');
- check(zoom.open && zoom.querySelector('img').src===thumbnail.src && !details.open,
+ check(zoom.open && zoom.querySelector('img').src===thumbnail.src,
   'The picture opens the shared zoom with the original attachment.');
 """, add_item=False, window_size=(1440, 1000))
 
