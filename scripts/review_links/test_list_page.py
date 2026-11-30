@@ -1028,27 +1028,21 @@ window.fetch=async (path,options={})=>{
         !send.disabled,'Send is available while the screenshot is pending.');
   send.click();
   await until(dialog,()=>!dialog.querySelector('.new-item-error').hidden && !send.disabled);
-  dialog.querySelector('[data-later-draft]').click();
-  check(!words.readOnly && document.activeElement===words,'Edit a separate draft opens the words for editing.');
-  type('The words for a new Send');
-  dialog.querySelector('[data-later-draft]').click();
-  check(words.readOnly && words.value==='The first Send','Return to Retry restores the locked words.');
+  check(dialog.querySelector('[data-later-draft]').hidden && words.readOnly && words.value==='The first Send',
+        'A failed send offers only Retry and Cancel, with the locked words.');
   const address=location.href,top=scrollY;
   check(top>0,'The List has scrolled before the retry.');
   send.click();
+  await until(dialog,()=>!dialog.querySelector('.new-item-error').hidden && !send.disabled);
+  send.click();
   const row=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(savedKey)+'"]');
   await until(document.body,()=>row() && !row().hidden);
-  await until(dialog,()=>!send.disabled);
+  await until(dialog,()=>!dialog.open);
   await frame();
   check(sends.length===3 && sends.every(send=>JSON.stringify(send)===JSON.stringify(sends[0])),
         'Both retries use the original draft and capture key.');
-  check(location.href===address && scrollY===top,'The refresh keeps the List address and scroll position.');
-  check(dialog.open && words.value==='The words for a new Send' && document.activeElement===send,
-        'The dialog keeps the edited words and focus.');
-  dialog.querySelector('[data-close]').click();
-  await frame();
-  check(!dialog.open && location.href===address && scrollY===top,
-        'Close keeps the List address and scroll position.');
+  check(location.href===address && scrollY===top,
+        'The refresh and the closed dialog keep the List address and scroll position.');
  }catch(error){failures.push(String(error));}
  const result=document.createElement('p');result.id='probe-results';result.textContent=JSON.stringify(failures);
  document.body.append(result);
