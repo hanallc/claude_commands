@@ -76,13 +76,14 @@ JSON status lists the names under `kept_workers`.
 `agents resume --production SHOWRUNNER` resumes its units.
 It reports each held row and its holder when known.
 It resumes the available rows and returns exit 2 if a row lock blocks a resume.
-The receiving machine uses one pause lock per director for pause changes, deliveries, queue drains, and review releases.
+The receiving machine uses one pause lock per unit, showrunner, or producer for hold changes.
+Director deliveries, queue drains, and review releases use the same lock.
 1. Resume takes the staff row operation lock. Each hold change then takes the pause lock before the staff record lock.
 2. A keyed send takes its delivery lock before the pause lock. It takes the message state lock to save delivery evidence.
 3. An ordinary send takes the pause lock before it reads or writes message and review state.
 4. A review release takes the pause lock before the review state lock. It tries the review delivery lock when it reserves the messages.
 
-For a Mac director, the staff CLI forwards the hold change to the Mac.
+If the Mac is the remote receiving machine, the staff CLI forwards the hold change to it.
 The Mac takes the pause lock, then asks the owner to write the staff record.
 The hold commands use the staff record lock and bypass the staff operation lock.
 The hold saves normal messages, urgent messages, and worker results in one open file per director.
