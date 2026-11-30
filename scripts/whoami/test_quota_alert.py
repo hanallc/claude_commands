@@ -18,7 +18,7 @@ from threading import Event
 from datetime import datetime, timedelta
 from io import StringIO
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from unittest import mock
 
 from scripts.lib import conf
@@ -34,7 +34,7 @@ from scripts.whoami import agent_accounts
 from scripts.whoami.agent_accounts import Quota, Report
 from scripts.whoami import usage_store
 from scripts.whoami.agent_notes import local_reset
-from scripts.accounts import accounts, moves, next_moves, role_map
+from scripts.accounts import accounts, moves, next_moves, refusals, role_map
 from scripts.message import send_budget
 from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT
 from scripts.notify import review
@@ -130,6 +130,43 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         self.assertEqual([(request.weekly_zero.tool, request.weekly_zero.login) for request in requests],
                          [("Codex", login)])
         self.assertIn("codex1 on mac", output.getvalue())
+
+    def test_a_failed_mac_stop_with_a_stale_reading_is_tried_again(self) -> None:
+        _ = self.note(1, "off")
+        replies: list[str | None] = [None, '{"killed":[41],"failures":[],"awaiting_exit":[],"unverified":[]}']
+        calls: list[str] = []
+        stored_reading = refusals.stored_reading
+
+        def mac(arguments: tuple[str, ...], *, machine: str, lease: role_map.RequestChannelLease) -> str:
+            del arguments, machine, lease
+            reply = replies.pop(0)
+            calls.append("mac")
+            if reply is None:
+                raise role_map.RemoteCommandRefused("fixture: Mac refused")
+            return reply
+
+        def stale(tool: Literal["claude", "codex"], login: str, now: datetime) -> refusals.StaleReading | refusals.NoReading:
+            reading = stored_reading(tool, login, now)
+            if isinstance(reading, refusals.FreshReading):
+                return refusals.StaleReading(reading.weekly, reading.five_hour)
+            return refusals.NoReading()
+
+        def tracked() -> list[str]:
+            with quota_alert.state_file() as state:
+                return list(state.get("weekly_zero_stop_accounts", {}))
+
+        with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
+              mock.patch.object(accounts, "is_mac_stop_authority", return_value=True),
+              mock.patch.object(role_map, "ssh_role_map", side_effect=mac),
+              mock.patch.object(codex_hard_stop, "stop_live", return_value=codex_hard_stop.HardStopReport((), ())),
+              redirect_stdout(StringIO())):
+            _ = self.alert()
+            self.assertEqual((calls, tracked()), (["mac"], [str(self.root / ".codex1")]))
+            with mock.patch.object(refusals, "stored_reading", side_effect=stale):
+                _ = self.alert()
+                self.assertEqual((calls, tracked()), (["mac", "mac"], []))
+                _ = self.alert()
+        self.assertEqual(calls, ["mac", "mac"])
 
     def test_weekly_zero_stop_rechecks_time_and_usage_after_the_state_lock(self) -> None:
         _ = self.note(1, "off")
