@@ -7,6 +7,7 @@ from scripts.production.staff_test_support import foreign_hostname
 import io
 import json
 import os
+import shutil
 import socket
 import unittest
 from contextlib import nullcontext, redirect_stdout
@@ -131,10 +132,12 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
 
     def test_uncertain_registry_switch_keeps_the_named_route_until_the_weekly_reset(self) -> None:
         for failed_step in ("edit", "confirmation"):
+            folder = self.root / f"{failed_step}-config"
+            _ = shutil.copytree(conf.directory(), folder)
             with (self.subTest(failed_step=failed_step),
                   mock.patch.object(quota_alert, "STATE", self.root / f"{failed_step}-alerts.json"),
-                  mock.patch.object(quota_alert, "REGISTRY", self.root / f"{failed_step}-models.conf")):
-                _ = write_registry(quota_alert.REGISTRY, base_text=REGISTRY)
+                  mock.patch.dict(os.environ, {"CONF_DIR": str(folder)})):
+                _ = write_registry(conf.path("models"), base_text=REGISTRY)
                 owner = self.readings(self.now).selected_account
                 assert isinstance(owner, agent_accounts.KnownCodexAccount)
                 until = self.now + timedelta(days=2)
@@ -890,7 +893,8 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                 signaled: list[ProcessLifetime] = []
                 checked: list[Path] = []
 
-                def stop_live(home: Path, *, before_signal: codex_hard_stop.PrepareAccountCleanup) -> codex_hard_stop.HardStopReport:
+                def stop_live(home: Path, *, before_signal: codex_hard_stop.AccountCleanupStep,
+                              after_signals: codex_hard_stop.AccountCleanupStep) -> codex_hard_stop.HardStopReport:
                     checked.append(home)
 
                     def kill(process: ProcessLifetime) -> None:
@@ -898,7 +902,8 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                             self.assertIs(move, file_lock.LockResult.BUSY)
                         signaled.append(process)
 
-                    return codex_hard_stop.stop(home, root=proc, kill=kill, before_signal=before_signal)
+                    return codex_hard_stop.stop(home, root=proc, kill=kill,
+                                                before_signal=before_signal, after_signals=after_signals)
 
                 with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
                       mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live)):
@@ -1142,7 +1147,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                         next_moves.next_moves_file().unlink(missing_ok=True)
                         usage_store.store_file().unlink(missing_ok=True)
                         usage_store.label_file().unlink(missing_ok=True)
-                        _ = write_registry(quota_alert.REGISTRY, base_text=REGISTRY)
+                        _ = write_registry(conf.path("models"), base_text=REGISTRY)
                         self.phone.reset_mock()
                         self.relay.reset_mock()
                         self.swap.reset_mock()
@@ -1264,31 +1269,24 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.phone.assert_not_called()
 
     def test_on_credits_notice_handles_a_destination_losing_room_during_the_pass(self) -> None:
-        """F009: an account disappearing between placement reads does not abort the alert."""
-        pick = accounts.pick
-        chosen = False
+        """F009: the selected account can use paid credits when the destination loses room."""
+        reason = "fixture destination lost included room"
+        self.swap.side_effect = accounts.AccountsError(reason)
 
-        def room_changes(tool: str, now: datetime, *, exclude: frozenset[str], keep: accounts.NoKeep,
-                         prefer_weekly_room: bool = False) -> accounts.PickedAccount | accounts.NoAccountWithRoom:
-            nonlocal chosen
-            self.assertEqual(tool, "codex")
-            if chosen:
-                return accounts.NoAccountWithRoom(accounts.EarliestReset(self.now + timedelta(days=2)), ())
-            chosen = True
-            first = pick("codex", now, exclude=exclude, keep=keep, prefer_weekly_room=prefer_weekly_room)
-            self.assertIsInstance(first, accounts.PickedAccount)
-            assert isinstance(first, accounts.PickedAccount)
-            self.assertGreater(first.weekly_left, 0)
-            return first
-
-        with mock.patch.object(accounts, "pick", side_effect=room_changes) as changing_pick:
+        with mock.patch.object(accounts, "pick", wraps=accounts.pick) as pick:
             _ = self.alert(spare_left=50)
-        self.assertGreaterEqual(changing_pick.call_count, 2)
-        push = self.zero_pushes()[-1]
+        self.assertEqual(pick.call_count, 2)
+        self.swap.assert_called_once_with("workers", "codex2",
+            why="codex1 weekly usage used; move to room", cause="auto", included_only=True, worker_moves="detach")
+        entries = moves.read_moves()
+        requested, = [entry for entry in entries if entry["kind"] == "requested"]
+        failed, = [entry for entry in entries if entry["kind"] == "failed"]
+        self.assertEqual((failed["move_id"], failed["reason"]), (requested["move_id"], reason))
+        push, = self.zero_pushes()
         self.assertEqual(push.id, "quota.paid_credits")
         self.assertEqual(push.title, "codex1 now spends paid credits: 6,370 left")
         self.assertEqual(push.body, "")
-        self.swap.assert_not_called()
+        self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
 
     def test_zero_credits_off_prefers_weekly_room_over_a_sooner_reset_on_paid_credits(self) -> None:
         _ = self.note(1, "off")

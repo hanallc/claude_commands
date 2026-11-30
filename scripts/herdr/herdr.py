@@ -54,6 +54,7 @@ from scripts.herdr import pane_launch
 from scripts.herdr import message_proof as _message_proof
 from scripts.agents import worker_lifecycle
 from scripts.lib import conf, installed_tools, models_registry, operation_deadline, script_prompts, session_folder
+from scripts.lib.agent_program import is_agent_process, is_claude_process as is_claude_process, is_codex_process as is_codex_process
 from scripts.lib.agent_scope import agents_slice, agent_scope_prefix
 from scripts.lib import legacy_identity
 from scripts.lib.atomic_file import write_text_atomic
@@ -1284,19 +1285,20 @@ def json_items(value: object, context: str) -> list[object]:
 
 
 def child_environment(environment: dict[str, str]) -> dict[str, str]:
-    """Remove launch proofs, retired identity hints, and NO_COLOR from child processes."""
+    """Remove retired identity hints and NO_COLOR from child processes."""
     return {key: value for key, value in legacy_identity.without_legacy_identity(staff.child_environment(environment)).items()
-            if key not in (nix_env.HEAL_SESSION_ENV, nix_env.HEAL_DIRECTORY_ENV, "NO_COLOR")}
+            if key != "NO_COLOR"}
 
 
 def _pane_environment(environment: dict[str, str]) -> dict[str, str]:
     """The pane's terminal owns TERM and COLORTERM."""
-    return {**{key: value for key, value in child_environment(environment).items()
-               if key not in ("TERM", "COLORTERM")}, "HERDR_AGENT_PANE": "1"}
+    pane = {key: value for key, value in child_environment(environment).items() if key not in ("TERM", "COLORTERM")}
+    pane["HERDR_AGENT_PANE"] = "1"
+    return pane
 
 
 def unmarked_environment() -> dict[str, str]:
-    """Remove legacy labels and launch proofs from inherited child environments."""
+    """Remove legacy labels and NO_COLOR from inherited child environments."""
     return child_environment(dict(os.environ))
 
 
@@ -3819,6 +3821,61 @@ def _foreground_pid(process: dict[str, object]) -> int:
     return pid
 
 
+def _linux_thread_group(status: Path) -> int:
+    try:
+        fields = status.read_bytes().splitlines()
+    except OSError as error:
+        raise HerdrFailure("foreground thread group is unavailable") from error
+    for line in fields:
+        field, _, value = line.partition(b":")
+        if field == b"Tgid":
+            number = value.strip()
+            if number.isdigit():
+                group = int(number)
+                if group > 0:
+                    return group
+            break
+    raise HerdrFailure("foreground thread group is unavailable")
+
+
+def _linux_codex_thread_rows(codex: Sequence[tuple[dict[str, object], list[str]]]) -> list[dict[str, object]]:
+    root = proc_root()
+    rows = {_foreground_pid(process): process for process, _ in codex}
+    if len(rows) != len(codex):
+        raise HerdrFailure("foreground Codex PID appears twice")
+    groups = {pid: _linux_thread_group(root / str(pid) / "status") for pid in rows}
+    threads: list[dict[str, object]] = []
+    for tid, leader in groups.items():
+        if tid == leader:
+            continue
+        if groups.get(leader) != leader:
+            raise HerdrFailure("foreground Codex thread group leader is unproved")
+        if _linux_thread_group(root / str(leader) / "task" / str(tid) / "status") != leader:
+            raise HerdrFailure("foreground Codex thread group changed")
+        threads.append(rows[tid])
+    return threads
+
+
+def _linux_codex_fork_children(codex: Sequence[tuple[dict[str, object], list[str]]]) -> set[int]:
+    root = proc_root()
+    arguments_by_pid = {_foreground_pid(process): arguments for process, arguments in codex}
+    children: set[int] = set()
+    for pid, arguments in arguments_by_pid.items():
+        try:
+            state = _linux_process_state(pid, fresh=True)
+            if state.exited or state.parent == pid or arguments_by_pid.get(state.parent) != arguments:
+                continue
+            child = root / str(pid)
+            parent = root / str(state.parent)
+            command = b"\0".join(os.fsencode(argument) for argument in arguments) + b"\0"
+            if ((child / "exe").samefile(parent / "exe")
+                    and all((process / "cmdline").read_bytes() == command for process in (child, parent))):
+                children.add(pid)
+        except (OSError, ValueError, IndexError):
+            continue
+    return children
+
+
 def _codex_foreground(foreground: list[dict[str, object]], process: dict[str, object],
                       arguments: list[str], *, for_input: bool) -> ProvedCodexForeground:
     pid = _foreground_pid(process)
@@ -3912,6 +3969,14 @@ def _prove_foreground_owner(info: dict[str, object], *, for_input: bool, message
         try:
             if not codex:
                 raise HerdrFailure("agent argv is unavailable")
+            if _platform() == "linux" and len(codex) > 1:
+                # A Linux task can have the leader's arguments and a different name.
+                threads = _linux_codex_thread_rows(codex)
+                codex = [(process, args) for process, args in codex if process not in threads]
+                foreground = [process for process in foreground if process not in threads]
+                if len(codex) > 1:
+                    fork_children = _linux_codex_fork_children(codex)
+                    codex = [(process, args) for process, args in codex if _foreground_pid(process) not in fork_children]
             if len(codex) != 1:
                 raise HerdrFailure(f"expected one foreground codex process, found {len(codex)}")
             process, arguments = codex[0]
@@ -5629,30 +5694,6 @@ def _foreground_arguments(process: dict[str, object]) -> list[str]:
     return [json_text(value, "foreground process argument") for value in cast(list[object], arguments)]
 
 
-def _is_agent_process(arguments: Sequence[str], kind: str) -> bool:
-    if not arguments:
-        return False
-    executable = Path(arguments[0]).name
-    if executable == kind:
-        return True
-    # The npm installations run a specific script through node, not a bare executable.
-    script = arguments[1] if len(arguments) > 1 else ""
-    return executable in {"node", "nodejs"} and (
-        kind == "claude" and script.endswith("/@anthropic-ai/claude-code/cli.js")
-        or kind == "codex" and script.endswith("/@openai/codex/bin/codex.js")
-    )
-
-
-def is_claude_process(arguments: Sequence[str]) -> bool:
-    """The argv is a Claude Code process, native or through node."""
-    return _is_agent_process(arguments, "claude")
-
-
-def is_codex_process(arguments: Sequence[str]) -> bool:
-    """The argv is a Codex process, native or through node."""
-    return _is_agent_process(arguments, "codex")
-
-
 class _StartupProcessGone(Exception):
     """The process has exited or is absent from the process snapshot."""
 
@@ -5872,7 +5913,7 @@ def _startup_processes(shell: PaneShell, kind: str, tracked: set[AgentProcessIde
                         belongs_to_agent = False
                 if not belongs_to_agent:
                     arguments = reader.arguments(pid)
-                    belongs_to_agent = _is_agent_process(arguments, kind)
+                    belongs_to_agent = is_agent_process(arguments, kind)
                     if not belongs_to_agent:
                         commands.append(arguments[0] if arguments else str(pid))
                 if belongs_to_agent:
@@ -7007,6 +7048,9 @@ class PreparedAgentEnvironment:
     directory: Path
     env: dict[str, str]
     unset_environment: frozenset[str] = NO_ENVIRONMENT_REMOVALS
+    model_configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration = (
+        models_registry.FRESH_LAUNCH_CONFIGURATION
+    )
     claude_home: pane_launch.ImplicitClaudeHome | pane_launch.SelectedClaudeAccount = pane_launch.SelectedClaudeAccount.USE_SELECTION
 
 
@@ -7068,7 +7112,7 @@ def agent_base_environment(environment: dict[str, str], unset_environment: froze
     base_env = dict(os.environ)
     for key in tuple(base_env):
         # scripts/lib/unit_env.sh and unit_runs.environ map every PLAN_DELEGATE_ alias to UNIT_.
-        if (key.startswith(("HERDR_", "CODEX_", "UNIT_", "PLAN_DELEGATE_", "SHOWRUNNER_", "CLAUDE_", "STAFF_", "NIX_HEAL_"))
+        if (key.startswith(("HERDR_", "CODEX_", "UNIT_", "PLAN_DELEGATE_", "SHOWRUNNER_", "CLAUDE_", "STAFF_"))
                 or key in {"ANTHROPIC_API_KEY", "SHELL", "TMUX", "TMUX_PANE"}):
             del base_env[key]
     base_env.update(environment)
@@ -7081,8 +7125,9 @@ def agent_base_environment(environment: dict[str, str], unset_environment: froze
 
 def prepare_agent_environment(cwd: str, environment: dict[str, str],
                               unset_environment: frozenset[str] = NO_ENVIRONMENT_REMOVALS) -> PreparedAgentEnvironment | nix_env.Refused:
-    """Load the environment once before the launch."""
-    loaded = nix_env.ensure(Path(cwd), agent_base_environment(environment, unset_environment))
+    """Load the shell before Herdr starts the agent."""
+    directory = Path(cwd).resolve()
+    loaded = nix_env.ensure(directory, agent_base_environment(environment, unset_environment))
     if isinstance(loaded, nix_env.Refused):
         print(f"herdr {cwd}: environment is unavailable: {loaded}", file=sys.stderr)
         launch_environment = agent_base_environment(environment, unset_environment)
@@ -7093,18 +7138,14 @@ def prepare_agent_environment(cwd: str, environment: dict[str, str],
     berth_key = pane_launch.BERTH_SESSION_ENV
     if berth_key in environment and berth_key not in unset_environment:
         launch_environment[berth_key] = environment[berth_key]
-    return PreparedAgentEnvironment(Path(cwd).resolve(), launch_environment,
+    return PreparedAgentEnvironment(directory, launch_environment,
                                     unset_environment | (os.environ.keys() - launch_environment.keys()))
 
 
 def prepare_session_environment(session_id: str, cwd: str, environment: dict[str, str],
                                 unset_variables: frozenset[str]) -> PreparedAgentEnvironment | nix_env.Refused:
-    """Use the healer's environment only for its selected session and folder."""
-    if (os.environ.get(nix_env.HEAL_SESSION_ENV) == session_id
-            and os.environ.get(nix_env.HEAL_DIRECTORY_ENV) == str(Path(cwd).resolve())):
-        launch_environment = agent_base_environment(environment, unset_variables)
-        return PreparedAgentEnvironment(Path(cwd).resolve(), launch_environment,
-                                        unset_variables | (os.environ.keys() - launch_environment.keys()))
+    """Load the shell and keep the session launch interface for callers."""
+    del session_id
     return prepare_agent_environment(cwd, environment, unset_variables)
 
 
@@ -7153,9 +7194,9 @@ def launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane |
                           codex: CodexConversations | CodexLaunchRead = CodexLaunchRead.CURRENT,
                           client: Herdr | LaunchClientSource = LaunchClientSource.NEW) -> AgentLaunched:
     """Launch the prepared environment. Use agent for staff lookup and agent_name for the server name."""
-    prepared = replace(prepared, env={**prepared.env, "PYTHONPATH": startup_pythonpath(prepared.env.get("PYTHONPATH", ""))},
-                       unset_environment=prepared.unset_environment - {"PYTHONPATH"})
     with reboot_lock():
+        environment = {**prepared.env, "PYTHONPATH": startup_pythonpath(prepared.env.get("PYTHONPATH", ""))}
+        prepared = replace(prepared, env=environment, unset_environment=prepared.unset_environment - {"PYTHONPATH"})
         return _launch_prepared_agent(name, destination, prepared, kind, agent_arguments, opening, timeout_ms,
                                       agent=agent, reported_unknown=reported_unknown, agent_name=agent_name,
                                       codex=codex, client=client)
@@ -7169,7 +7210,11 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
     launched_at = datetime.now(timezone.utc)
     _check_agent_arguments(kind, agent_arguments)
     if kind == "claude":
-        agent_arguments = models_registry.claude_arguments(agent_arguments, prepared.env)
+        configuration = prepared.model_configuration
+        if not isinstance(configuration, models_registry.UnreadableLaunchModelConfiguration):
+            model_environment = (configuration.environment(prepared.env)
+                                 if isinstance(configuration, models_registry.LaunchModelConfiguration) else prepared.env)
+            agent_arguments = models_registry.claude_arguments(agent_arguments, model_environment)
         try:
             home = Path(prepared.env.get("HOME") or Path.home())
             configured = prepared.env.get("CLAUDE_CONFIG_DIR")

@@ -33,7 +33,7 @@ def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> 
 
 
 OWNER_PAGES = frozenset(("accounts", "aws", "builds", "disks", "images", "list", "aws_machines", "placement_disk",
-                         "rebuilds", "review", "studio"))
+                         "rebuilds", "review", "settings", "studio"))
 TITLE_ELEMENT = re.compile(rb"<h1(?=[\s>])[^>]*>.*?</h1>", re.DOTALL)
 STATUS_ELEMENT = re.compile(rb'\s*<p class="page-status"(?=[\s>])[^>]*>.*?</p>', re.DOTALL)
 PAGE_TOP = '<div class="page-top">'
@@ -348,8 +348,9 @@ def icon_svg(name: str) -> str:
     return source[source.index("<svg"):].replace("<svg", '<svg aria-hidden="true" focusable="false"', 1)
 
 
-def title(text: str, page: str, *, status_companion: str = "", frozen_controls: str = "") -> str:
-    """Build the title, refresh status and optional frozen controls."""
+def title(text: str, page: str, version: str = "", *, status_companion: str = "",
+          frozen_controls: str = "") -> str:
+    """Build the title, refresh status, and optional frozen controls."""
     settings = conf.read_or_repository("console")
     status_page = "list" if page == "studio" else page
     options = {"roundTripLimit": settings.number("status.round_trip_limit_seconds"),
@@ -364,7 +365,8 @@ def title(text: str, page: str, *, status_companion: str = "", frozen_controls: 
     controls = f'<div data-page-top-controls>{frozen_controls}</div>' if frozen_controls else ''
     return (PAGE_TOP + heading
             + '<p class="page-status" data-page-status data-state="Reading" role="status" aria-live="off" '
-            + f'data-status-options="{html.escape(json.dumps(options), quote=True)}" data-page-facts>'
+            + f'data-status-options="{html.escape(json.dumps(options), quote=True)}" '
+            + (f'data-script-version="{version}" ' if version else '') + 'data-page-facts>'
             + '<span class="page-status-state">' + icons + '<span data-status-word>Reading…</span></span>'
             + '<span data-status-age hidden></span><span data-status-trip hidden></span>'
             + '<span data-status-render hidden></span><span data-status-reason hidden></span>'
@@ -422,7 +424,7 @@ _VERSION_SCRIPT = r'''(() => {
  const notice=document.querySelector('.version-notice'),form=notice.querySelector('form');
  const rows=form.querySelector('ul'),failure=form.querySelector('[role=alert]');
  const frames=document.querySelector('.frame-area'),shell=document.querySelector('#console-shell');
- const listDrafts=new Map();
+ const listDrafts=new Map(),hiddenCards=new Map();
  let current,visible='',reading=false,clearing=false,card,selected='',opener='',requested='',edit=0;
  let refreshPending=false;
  const itemLink=key=>rows.querySelector('a[data-version-item="'+CSS.escape(key)+'"]');
@@ -435,7 +437,11 @@ _VERSION_SCRIPT = r'''(() => {
   itemLink(selected)?.setAttribute('aria-expanded','true');
  }
  function closeCard(){
-  card?.remove();card=null;
+  if(card?.contentDocument?.versionListHasWork?.()){
+   card.hidden=true;
+   hiddenCards.set(requested,card);
+  }else card?.remove();
+  card=null;
   requested='';
   selectItem('');
   itemLink(opener)?.focus({preventScroll:true});
@@ -517,10 +523,28 @@ _VERSION_SCRIPT = r'''(() => {
  });
  function openCard(key){
   if(cardBusy() || key===requested) return false;
+  const hidden=hiddenCards.get(key);
+  if(hidden){
+   card?.remove();
+   hiddenCards.delete(key);
+   card=hidden;requested=key;
+   card.hidden=false;
+   card.dispatchEvent(new Event('version-card-shown'));
+   return true;
+  }
   if(!card){
    const frame=card=document.createElement('iframe');frame.title='List item';frame.dataset.versionCard='';
    frame.listDrafts=listDrafts;
    frame.addEventListener('version-card-closed',()=>{if(card===frame) closeCard();});
+   frame.addEventListener('version-card-idle',()=>{
+    if(!frame.hidden) return;
+    for(const [key,hidden] of hiddenCards){
+     if(hidden!==frame) continue;
+     hiddenCards.delete(key);
+     frame.remove();
+     break;
+    }
+   });
    frame.addEventListener('version-card-item',event=>{
     if(card===frame && (!event.detail || event.detail===requested)) selectItem(event.detail);
    });
@@ -549,7 +573,7 @@ _VERSION_SCRIPT = r'''(() => {
   if(openCard(key)) opener=key;
  });
  document.addEventListener('keydown',event=>{
-  if(event.key==='Escape' && card && !event.defaultPrevented){event.preventDefault();if(!cardBusy()) closeCard();}
+  if(event.key==='Escape' && card && !event.defaultPrevented){event.preventDefault();closeCard();}
  });
  document.addEventListener('visibilitychange',refresh);
  window.addEventListener('focus',refresh);
@@ -580,7 +604,61 @@ CONSOLE_READY_SCRIPT = """(() => {
 })();"""
 
 
-REFRESH_SCRIPT = r'''function pageRefreshFacts(page=document){
+# A save that ends by its timeout can still finish on the server, so its words do not say that it failed.
+# The card frame has no refresh script, so it passes its own seconds.
+SAVE_TIMEOUT_SCRIPT = r'''function saveTimeoutWords(error,seconds=pageRequestSeconds()){
+ return error?.name==='TimeoutError' ? 'No answer in '+seconds+' s. The save can still finish.' : '';
+}
+'''
+REFRESH_SCRIPT = r'''// Only what the user can see now holds a script reload: a field with unsaved text, an open dialog, menu or picker, or a selection.
+function pageHoldsInput(){
+ const shown=node=>node.checkVisibility ? node.checkVisibility() : node.getClientRects().length>0;
+ if([...document.querySelectorAll('dialog[open],[role=dialog],[role=menu]')].some(shown)) return true;
+ // A selection in a hidden row or a closed dialog has no client rects, so it does not hold the reload.
+ const selection=getSelection();
+ if(selection && !selection.isCollapsed && selection.rangeCount && selection.getRangeAt(0).getClientRects().length) return true;
+ // The address restores a [data-reload-safe] field after a short wait, so its text is a draft only while it has focus.
+ const draft=field=>!field.hasAttribute('data-reload-safe') || field===document.activeElement && document.hasFocus();
+ return [...document.querySelectorAll('textarea,input:is([type=text],[type=search],[type=url],[type=email],[type=number],:not([type]))')]
+  .some(field=>!field.readOnly && shown(field) && field.value!==field.defaultValue && draft(field));
+}
+// A fragment from a changed page script can need a newer script than this page runs.
+// Each page refresh calls this first, before any page early return.
+// `page` is the fetched page, or the script version that a JSON read names (none from an older server).
+// `held` is the page's own hold, such as a save in flight; pageHoldsInput always adds the visible edit.
+// Returns refresh facts when the fresh page has another script version, else null.
+// A held reload returns an empty busy reason, so the status shows no hold text and keeps its data time.
+// The page keeps the held reload and loads the newer page as soon as the hold ends.
+let pageReloadHeld=null,pageReloadListening=false;
+function reloadForNewScript(page,held=()=>false){
+ const version=root=>root.querySelector('[data-page-status]')?.dataset.scriptVersion;
+ const fresh=page instanceof Document ? version(page) : page,own=version(document);
+ if(!fresh || !own || fresh===own){pageReloadHeld=null;return null;}
+ if(held() || pageHoldsInput()){pageReloadHeld=held;listenForHoldEnd();return {busy:''};}
+ location.reload();
+ return pageRefreshFacts();
+}
+// The 1 s status clock, an edit, a dialog close, a selection change and each save end call this.
+function reloadWhenHoldEnds(){
+ if(pageReloadHeld && !pageReloadHeld() && !pageHoldsInput()){pageReloadHeld=null;location.reload();}
+}
+// The first held reload adds these listeners, so the script has no top-level page effects.
+// The bubble phase lets the page's own handlers run first. A close event does not bubble, so its check waits one task.
+function listenForHoldEnd(){
+ if(pageReloadListening) return;
+ pageReloadListening=true;
+ for(const name of ['input','change','selectionchange']) document.addEventListener(name,reloadWhenHoldEnds);
+ document.addEventListener('close',()=>setTimeout(reloadWhenHoldEnds,0),true);
+}
+function pageRequestSeconds(){
+ return Number(document.querySelector('[data-request-timeout-seconds]')?.dataset.requestTimeoutSeconds);
+}
+// A save fetch ends after the page_request_timeout_seconds that the page writes in data-request-timeout-seconds.
+// So a save in flight holds a script reload for a limited time.
+function pageRequestSignal(){
+ return AbortSignal.timeout(pageRequestSeconds()*1000);
+}
+''' + SAVE_TIMEOUT_SCRIPT + r'''function pageRefreshFacts(page=document){
  const line=page.querySelector('[data-page-status]');
  if(!line || !line.dataset.readAt) throw new Error('The page has no data time.');
  return {readAt:Number(line.dataset.readAt),renderSeconds:Number(line.dataset.renderSeconds),
@@ -602,7 +680,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  const options=line ? JSON.parse(line.dataset.statusOptions) : {};
  const hidden=()=>document.visibilityState!=='visible' || window.frameElement?.hidden===true;
  const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- let last=null,failure='',reading=false,busy='';
+ let last=null,failure='',reading=false,busy='',heldBeforeData='';
  let request=0,active=false,started=0,pending=null,timer,clock,delay;
  let trip=null,state='',nextAt=0;
  const duration=value=>Number(value)<10 ? Number(value).toFixed(2) : Number(value).toFixed(0);
@@ -612,14 +690,15 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
   const reason=held(),age=last ? Math.max(0,Math.floor(Date.now()/1000-last.readAt)) : 0;
   // An on-demand page can report a server answer separately from the data time.
   const unanswered=last ? Math.max(0,Math.floor(Date.now()/1000-(last.answeredAt ?? last.readAt))) : 0;
-  const next=reason ? 'Paused' : failure ? 'Failed' : last && unanswered>options.ageLimit ? 'Late' : busy || last?.busy ? 'Paused' : reading || !last ? 'Reading' : 'Live';
+  const next=reason ? 'Paused' : failure ? 'Failed' : last && unanswered>options.ageLimit ? 'Late'
+   : busy || last?.busy || heldBeforeData ? 'Paused' : reading || !last ? 'Reading' : 'Live';
   line.dataset.state=next;
   line.querySelectorAll('[data-status-icon]').forEach(icon=>icon.hidden=icon.dataset.statusIcon!==next);
   line.querySelector('[data-status-word]').textContent=next==='Reading' ? 'Reading…' : next;
   if(next!==state){line.querySelector('[data-status-announcement]').textContent=next;state=next;}
   const part=(key,text)=>{const node=line.querySelector('[data-status-'+key+']');node.hidden=!text;node.textContent=text;return node;};
   part('age',last ? age<60 ? age+' s ago' : Math.floor(age/60)+' min ago' : '');
-  const why=next==='Paused' ? reason || busy || last?.busy : next==='Failed' ? failure : next==='Late' ? 'The feed has stopped.' : '';
+  const why=next==='Paused' ? busy || last?.busy || heldBeforeData || reason : next==='Failed' ? failure : next==='Late' ? 'The feed has stopped.' : '';
   part('reason',why);
   const timings=last && !why;
   const round=part('trip',timings && trip!==null ? 'round trip '+duration(trip)+' s' : '');
@@ -631,10 +710,17 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  function failed(error,own){if(own===request){failure=error.message || 'The read failed.';reading=false;draw();}}
  async function present(value,began,own,initial=false){
   try{
+  // A busy answer without data keeps the shown data and counts as an answer now, as setStatus does.
+  // A page hold does not keep it back, because it has no new data. Before the first data, it shows only its reason.
+  const status=value.readAt===undefined;
+  if(status){
+   if(!last){heldBeforeData=value.busy;failure='';reading=false;draw();return;}
+   value={...last,busy:value.busy,answeredAt:Date.now()/1000};
+  }else heldBeforeData='';
   if(!Number.isFinite(value.readAt) || !Number.isFinite(value.renderSeconds)) throw new Error('The data has no render time.');
   if(initial){last=value;if(line) line.dataset.renderSeconds=value.renderSeconds;failure=value.failure || '';draw();}
   await frame();if(own!==request) return;
-  if(held()){pending={value,began,own};draw();return;}
+  if(held() && !status){pending={value,began,own};draw();return;}
   const {aroundStatusDraw,...facts}=value;
   last=facts;if(line) line.dataset.renderSeconds=facts.renderSeconds;
   trip=(performance.now()-began)/1000;failure=facts.failure || '';reading=false;pending=null;
@@ -663,6 +749,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
   draw();
  }
  function changed(){
+  reloadWhenHoldEnds();
   if(pending && !held()){const value=pending;pending=null;void present(value.value,value.began,value.own);}
   draw();
  }
@@ -871,8 +958,7 @@ def verdict_button(item_type: VerdictItemType, action: VerdictAction, *,
     label = "Works" if action is VerdictAction.WORKS else NEGATIVE_VERDICT_LABELS[item_type]
     pressed = 'aria-pressed="true" ' if selected else ""
     style = ' class="primary"' if primary else ""
-    disabled = ' disabled' if item_type is VerdictItemType.LIST_REPAIR and action is VerdictAction.NOT_FIXED else ""
-    return send_button(label, receiver, f'{pressed}name="{item_type}" value="{action}"{style}{disabled}',
+    return send_button(label, receiver, f'{pressed}name="{item_type}" value="{action}"{style}',
                        with_words=with_words)
 
 
@@ -1146,15 +1232,7 @@ document.addEventListener('click',event=>{
 # Undo throws SendUndone. After the hold, heldFetch returns the response of the real send.
 # New item and linked Review callers close their dialogs before the hold and reopen them on Undo or failure.
 # The card and dialog scripts share one definition of heldFetch and SendUndone in each frame.
-HELD_SEND_STYLE = '''
-[data-send-undo-space]{padding-bottom:var(--send-undo-space);scroll-padding-bottom:var(--send-undo-space)}
-[data-send-undo-stack]{--undo-gutter:24px;position:fixed;right:var(--undo-gutter);bottom:24px;z-index:2147483647;
-display:grid;justify-items:end;gap:8px;margin:0;width:max-content;
-max-width:min(var(--undo-width,100%),calc(100% - 2 * var(--undo-gutter)));
-max-height:min(calc(100dvh - 48px),max(var(--send-undo-min,0px),
-calc(100dvh - var(--send-undo-top,56px) - 72px - 24px)));overflow-y:auto}
-@media (max-width:640px){[data-send-undo-stack]{--undo-width:280px}}
-@media (max-width:560px){[data-send-undo-stack]{--undo-gutter:16px}}
+UNDO_TOAST_STYLE = '''
 [data-send-undo]{position:relative;display:flex;align-items:center;gap:16px;padding:10px 10px 12px 16px;
 border:1px solid var(--border,#2d3748);border-radius:8px;background:var(--nav,#141b28);color:var(--text,#e4eaf4);
 box-shadow:0 4px 16px #0008;font:500 14px/20px system-ui,sans-serif;overflow:hidden;min-width:0}
@@ -1163,6 +1241,17 @@ box-shadow:0 4px 16px #0008;font:500 14px/20px system-ui,sans-serif;overflow:hid
 [data-send-undo] button{flex:none;padding:4px 10px;border:0;border-radius:4px;background:none;color:var(--accent,#c2d4ff);
 font:600 14px/20px system-ui,sans-serif;cursor:pointer}
 [data-send-undo] button:is(:hover,:focus-visible){background:#fff2}
+'''
+
+HELD_SEND_STYLE = UNDO_TOAST_STYLE + '''
+[data-send-undo-space]{padding-bottom:var(--send-undo-space);scroll-padding-bottom:var(--send-undo-space)}
+[data-send-undo-stack]{--undo-gutter:24px;position:fixed;right:var(--undo-gutter);bottom:24px;z-index:2147483647;
+display:grid;justify-items:end;gap:8px;margin:0;width:max-content;
+max-width:min(var(--undo-width,100%),calc(100% - 2 * var(--undo-gutter)));
+max-height:min(calc(100dvh - 48px),max(var(--send-undo-min,0px),
+calc(100dvh - var(--send-undo-top,56px) - 72px - 24px)));overflow-y:auto}
+@media (max-width:640px){[data-send-undo-stack]{--undo-width:280px}}
+@media (max-width:560px){[data-send-undo-stack]{--undo-gutter:16px}}
 [data-send-undo-bar]{position:absolute;left:0;right:0;bottom:0;height:3px;background:var(--accent,#c2d4ff);
 transform-origin:left}
 '''
@@ -1283,14 +1372,21 @@ return ()=>document.querySelector('[data-send-undo-stack]') || createSendUndoSta
 
 HELD_SEND_SCRIPT = (f'window.heldFetch || (() => {{\nconst SEND_HOLD_PATH={json.dumps(send_hold.HOLD_PATH)},'
                     f'SEND_REQUEST_HEADER={json.dumps(send_hold.REQUEST_HEADER)},'
+                    f'RELEASE_GRACE_SECONDS={send_hold.RELEASE_GRACE_SECONDS},'
                     f'SEND_UNDO_STACK_SCRIPT={json.dumps(SEND_UNDO_STACK_SCRIPT)};\n') + r'''class SendUndone extends Error{
  constructor(){super('Undone. Edit and send again.');this.name='SendUndone';}
 }
 function sendUndoHost(){
  try{ return window.top.document; }catch{ return document; }
 }
-const pause=(ms,view=window)=>new Promise(resolve=>view.setTimeout(resolve,ms));
-const holdRequestSignal=()=>AbortSignal.timeout(30000);
+const pause=(ms,view=window,signal)=>new Promise((resolve,reject)=>{
+ signal?.throwIfAborted();
+ const abort=()=>{view.clearTimeout(timer);reject(signal.reason);};
+ const timer=view.setTimeout(()=>{signal?.removeEventListener('abort',abort);resolve();},ms);
+ signal?.addEventListener('abort',abort,{once:true});
+});
+const undoRequestSignal=()=>AbortSignal.timeout(30000);
+const releaseGraceEndsAt=()=>performance.now()+RELEASE_GRACE_SECONDS*1000;
 const RETRY_LIMIT_MS=120_000,KEEPALIVE_LIMIT=64*1024;
 const heldRequests=new Map();
 const newHoldId=()=>Array.from(crypto.getRandomValues(new Uint8Array(12)),
@@ -1347,7 +1443,7 @@ async function showImmediateReceipt(request,response,filedReceipt){
  const {toast,text}=createSendToast();
  showFiledReceipt(toast,text,message,()=>toast.remove());
 }
-function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt}={}){
+function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry}={}){
  const {hold}=request,{host,view,toast,text}=createSendToast();
  const button=host.createElement('button'),bar=host.createElement('div');
  const sent=receiver===null ? 'Saved.' : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
@@ -1403,13 +1499,14 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    if(saved){finish(false);return;}
    done=true;
    removeUndo();toast.hidden=true;
+   onExpiry?.();
    resolve(reportResult);
   },()=>{});
   if(!canUndo) return;
   const shrink=bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing);
   button.addEventListener('click',async()=>{
    button.disabled=true;countdown.pause();shrink.pause();
-   const signal=saved || resumable ? holdRequestSignal() : undefined;
+   const signal=saved || resumable ? undoRequestSignal() : undefined;
    let answer=null;
    for(let tries=0;tries<2 && !answer && !signal?.aborted;tries++){
     try{ answer=await fetch(SEND_HOLD_PATH+'/'+hold+'/undo',{method:'POST',signal}); }
@@ -1443,7 +1540,8 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   });
  });
 }
-async function heldFetch(url,{holdRequestId,filedReceipt,...init}={},receiver,onHold,holdId){
+async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,...init}={},receiver,onHold,holdId){
+ const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
  const headers=new Headers(init.headers);headers.set('X-Undo-Hold','1');
  const body=String(init.body ?? '');
  const key=holdId ?? holdRequestId ?? JSON.stringify([new URL(url,location.href).href,headers.get('Content-Type'),body]);
@@ -1452,7 +1550,8 @@ async function heldFetch(url,{holdRequestId,filedReceipt,...init}={},receiver,on
  const keepalive=body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
  const post=async keepalive=>{
   if(request.expired()) throw new Error('The retry time ended. The send may have left.');
-  return fetch(url,{...init,headers,keepalive});
+  postSignal?.throwIfAborted();
+  return fetch(url,{...init,headers,keepalive,signal:postSignal});
  };
  const first=await post(keepalive).catch(error=>{
   if(!keepalive) throw error;
@@ -1465,45 +1564,60 @@ async function heldFetch(url,{holdRequestId,filedReceipt,...init}={},receiver,on
   return first;
  }
  const {hold,seconds}=await first.json();
- if(holdId && hold!==holdId) throw new Error('The send hold does not match this request.');
+ const resumable=Boolean(holdId);
+ if(resumable && hold!==holdId) throw new Error('The send hold does not match this request.');
+ request.releaseDueAt=releaseGraceEndsAt()+seconds*1000;
+ let undoExpired=false;
  request.hold=hold;
  let undo=false;
  if(!request.closed && seconds>0){
-  const shown=showSendUndo(request,seconds,receiver,{resumable:Boolean(holdId),filedReceipt});
+  const shown=showSendUndo(request,seconds,receiver,{resumable,filedReceipt,onExpiry:()=>{
+   undoExpired=true;
+   request.releaseDueAt=Math.min(request.releaseDueAt,releaseGraceEndsAt());
+  }});
   onHold?.();
   undo=await shown;
  }
  if(undo===true){request.finish();throw new SendUndone();}
- const result=await readHeldResult(hold,request,undo,Boolean(holdId));
+ const result=await readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired});
  if(filedReceipt && !undo) await showImmediateReceipt(request,result,filedReceipt);
  return result;
 }
-async function readHeldResult(hold,request,undo,resumable){
- // A server restart drops the connection; the held send waits in its file, so read its result again.
- const signal=resumable ? holdRequestSignal() : undefined;
- for(let failures=0;;){
-  try{
-   const response=await fetch(SEND_HOLD_PATH+'/'+hold,{cache:'no-store',signal});
-   if(response.headers.get('X-Send-Hold')==='pending') continue;
-   if(resumable || response.status!==404 || !request?.expired()) request?.finish();
-   if(typeof undo==='function') await undo(response);
-   if(resumable && response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone')
-    throw new SendUndone();
-   return response;
-  }catch(error){
-   if(error instanceof SendUndone) throw error;
-   if(signal?.aborted || ++failures>=30){
-    if(typeof undo==='function') await undo();
-    throw error;
+async function readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0}={}){
+ let signal=resumable ? undoRequestSignal() : undefined;
+ if(requestTimeoutSeconds!==undefined){
+  // A pending result does not give the remaining Undo time.
+  const releaseDueAt=request?.releaseDueAt ?? (releaseGraceEndsAt()+configuredUndoSeconds*1000);
+  const remainingReleaseMs=request?.closed ? 0 : Math.max(0,Math.ceil(releaseDueAt-performance.now()));
+  // Read at once if Undo was uncertain or the hold had no Undo time.
+  if(undoExpired && remainingReleaseMs>0) await pause(remainingReleaseMs);
+  signal=AbortSignal.timeout(requestTimeoutSeconds*1000+(undoExpired ? 0 : remainingReleaseMs));
+ }
+ try{
+  for(let failures=0;;){
+   signal?.throwIfAborted();
+   try{
+    const response=await fetch(SEND_HOLD_PATH+'/'+hold,{cache:'no-store',signal});
+    if(response.headers.get('X-Send-Hold')==='pending') continue;
+    if(resumable || response.status!==404 || !request?.expired()) request?.finish();
+    if(typeof undo==='function') await undo(response);
+    if(resumable && response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone')
+     throw new SendUndone();
+    return response;
+   }catch(error){
+    if(error instanceof SendUndone || ++failures>=30) throw error;
+    await pause(1000,window,signal);
    }
-   await pause(1000);
   }
+ }catch(error){
+  if(!(error instanceof SendUndone) && typeof undo==='function') await undo();
+  throw error;
  }
 }
 heldFetch.newId=newHoldId;
-heldFetch.resume=id=>{
+heldFetch.resume=(id,limits)=>{
  const request=heldRequests.get(id);
- return readHeldResult(request?.hold ?? id,request,false,true);
+ return readHeldResult(request?.hold ?? id,request,false,true,limits);
 };
 heldFetch.showSaved=({hold,seconds,reason})=>{
  const request={hold,closed:false};
@@ -1550,7 +1664,7 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function holdCard(card,changed){
+function holdCard(card,changed,{hideDuringUndo=true}={}){
  let held=false,motion;
  function setHeld(value){
   if(held===value) return false;
@@ -1566,7 +1680,7 @@ function holdCard(card,changed){
   return true;
  }
  return {
-  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,()=>setHeld(true),id),
+  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id),
   restore:()=>setHeld(false),
  };
 }

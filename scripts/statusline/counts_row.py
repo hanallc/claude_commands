@@ -8,7 +8,8 @@ The review cache is `<showrunner state>/counts/<staff id>`.
 Its first line contains the review counts.
 Its second line contains the next deadline, or an empty value.
 The watched paths and optional `source=unit:<staff id>` follow.
-The final line identifies the count version.
+The final line contains the format tag.
+Failed reads save a blank count line with a retry deadline when available.
 The cache time records when the read began.
 """
 from __future__ import annotations
@@ -30,14 +31,13 @@ from scripts.review_links import review_items, review_later
 from scripts.production.update_registration import InputError, QuestionStaff, RegistrationFailure
 from scripts.statusline.rebuild_row import write_status_cache as write_cache
 
+# Match the format tag in assignment.py.
+REVIEW_CACHE_FORMAT = "review-cache=2"
+
 try:
     from scripts.review_links import for_you
 except Exception:
     for_you = None
-
-
-# Match the count version in assignment.py.
-REVIEW_COUNTS_VERSION = "review-counts=5"
 
 
 def cache_path(name: str) -> Path:
@@ -69,20 +69,14 @@ def row(instance: Path, sources: list[Path], *, identities: QuestionStaff | None
     if member is not None and member.kind == "producer":
         identities = identities if identities is not None else QuestionStaff.for_record(record)
         work = review_items.question_work(member, identities, sources)
-        count = review_items.ready_investigations(member.id, sources=sources)
-        counts = footer_counts.FooterCounts(questions=work.for_session, investigations=count)
+        counts = footer_counts.FooterCounts(questions=work.for_session)
         return footer_counts.counts_line(counts) or "", work.deadline
     doc = showrunner_footer.production_doc(instance)
     if doc is not None:
         sources.append(doc)
     production = showrunner_footer.read_production(instance)
     if production is None:
-        if not source:
-            if member is None or member.kind != "showrunner":
-                return "", ""
-            source = member.id
-        count = review_items.ready_investigations(staff.StaffId(source), sources=sources)
-        return footer_counts.counts_line(footer_counts.FooterCounts(investigations=count)) or "", ""
+        return "", ""
     if identities is None:
         identities = QuestionStaff.read() if read_sources is None else QuestionStaff.read(sources=read_sources)
     own = None
@@ -130,9 +124,8 @@ def write(instance: Path) -> Path:
         later = review_later.deadline()
         due = str(min(int(value) for value in (due,later) if value)) if due or later else ''
     except (OSError, ValueError, showrunner_footer.FooterError):
-        line = ""
-        due = retry_due(sources)
-    write_cache(cache, line, due, sources, began, details=REVIEW_COUNTS_VERSION)
+        line, due = "", retry_due(sources)
+    write_cache(cache, line, due, sources, began, details=REVIEW_CACHE_FORMAT)
     return cache
 
 
@@ -151,8 +144,7 @@ def write_unit(identity: str) -> Path:
         if owner is None:
             if unit is None:
                 raise ValueError(f"{identity}: no staff row")
-            count = review_items.ready_investigations(unit.id, sources=sources)
-            line, due = footer_counts.counts_line(footer_counts.FooterCounts(investigations=count)) or "", ""
+            line, due = "", ""
         else:
             instance = Path(os.environ.get("NOTIFIER_STATE_DIR") or Path.home() / ".local/state/notifier") / f"showrunner-{owner.id}"
             sources.append(instance / "conf")
@@ -161,9 +153,8 @@ def write_unit(identity: str) -> Path:
         later = review_later.deadline()
         due = str(min(int(value) for value in (due,later) if value)) if due or later else ''
     except (OSError, ValueError, staff.StaffRefused, showrunner_footer.FooterError):
-        line = ""
-        due = retry_due(sources)
-    write_cache(cache, line, due, sources, began, details=f"source=unit:{identity}\n{REVIEW_COUNTS_VERSION}")
+        line, due = "", retry_due(sources)
+    write_cache(cache, line, due, sources, began, details=f"source=unit:{identity}\n{REVIEW_CACHE_FORMAT}")
     return cache
 
 

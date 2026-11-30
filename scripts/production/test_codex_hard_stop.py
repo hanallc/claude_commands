@@ -4,21 +4,92 @@ from __future__ import annotations
 import os
 import select
 import signal
-import tempfile
 import time
 import unittest
 from collections.abc import Generator
 from contextlib import contextmanager
-from pathlib import Path
 from unittest import mock
 
-from scripts.lib import process_stop
+from scripts.lib import conf
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.production import codex_hard_stop
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
 
 
 class CodexHardStopTests(unittest.TestCase):
+    def test_claude_stop_uses_the_config_folder_and_verified_executable(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        home = root / ".claude"
+        home.mkdir()
+        other = root / ".claude2"
+        other.mkdir()
+        account = b"CLAUDE_CONFIG_DIR=" + os.fsencode(home)
+        default = b"HOME=" + os.fsencode(root)
+        native = str(root / ".local/share/claude/versions/2.1.99")
+        for pid, command, environment, executable in (
+            (41, b"/opt/claude", account, native),
+            (42, b"/opt/claude", default, ""),
+            (43, b"/bin/node\0/opt/@anthropic-ai/claude-code/cli.js", account, ""),
+            (44, b"/opt/claude", b"CLAUDE_CONFIG_DIR=" + os.fsencode(other), ""),
+            (45, b"/opt/claude", account, "/bin/bash"),
+            (46, b"/opt/codex", account, ""),
+            (47, b"/opt/claude", account + b"\0" + account, ""),
+            (48, b"/opt/claude", b"CLAUDE_CONFIG_DIR=.claude", ""),
+            (49, b"/opt/claude", b"OTHER_" + account, ""),
+            (50, b"/opt/claude", account + b"\0CLAUDE_CODE_OAUTH_TOKEN=", ""),
+            (51, b"/opt/claude", account + b"\0ANTHROPIC_API_KEY=", ""),
+            (52, b"/opt/claude", account + b"\0OTHER_ANTHROPIC_API_KEY=", ""),
+            (53, b"/opt/claude", account + b"\0ANTHROPIC_AUTH_TOKEN=", ""),
+        ):
+            _ = write_process(root, pid, 1, command, environment, executable=executable)
+        attempted: list[ProcessLifetime] = []
+        report = codex_hard_stop.stop(home, root=root, kill=attempted.append, agent="claude")
+        self.assertCountEqual(attempted, [ProcessLifetime(pid, str(pid)) for pid in (41, 42, 43, 52)])
+        self.assertCountEqual(report.killed, [41, 42, 43, 52])
+        self.assertCountEqual([failure.pid for failure in report.unverified], [47, 48, 50, 51, 53])
+
+    def test_claude_stop_treats_provider_overrides_as_unverified(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        home = root / ".claude"
+        home.mkdir()
+        account = b"CLAUDE_CONFIG_DIR=" + os.fsencode(home)
+        for pid, override in (
+            (41, b"CLAUDE_CODE_USE_BEDROCK=1"),
+            (42, b"CLAUDE_CODE_USE_VERTEX=0"),
+            (43, b"ANTHROPIC_BASE_URL="),
+        ):
+            _ = write_process(root, pid, 1, b"/opt/claude", account + b"\0" + override)
+        attempted: list[ProcessLifetime] = []
+        report = codex_hard_stop.stop(home, root=root, kill=attempted.append, agent="claude")
+        self.assertEqual(attempted, [])
+        self.assertEqual(report.killed, ())
+        self.assertCountEqual([failure.pid for failure in report.unverified], [41, 42, 43])
+
+    def test_live_claude_stop_rechecks_authentication_override_after_pinning(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        shutdown = root / "shutdown.conf"
+        _ = shutdown.write_text("# whole: 1..\nkill_grace_seconds=2\n")
+        _ = self.enterContext(mock.patch.object(conf, "read", return_value=conf.read(shutdown)))
+        home = root / ".claude"
+        home.mkdir()
+        pid = 12001
+        account = b"CLAUDE_CONFIG_DIR=" + os.fsencode(home)
+        environment = write_process(root, pid, 1, b"/opt/claude", account)
+
+        @contextmanager
+        def pin(process: ProcessLifetime) -> Generator[int]:
+            self.assertEqual(process, ProcessLifetime(pid, str(pid)))
+            _ = environment.write_bytes(account + b"\0ANTHROPIC_AUTH_TOKEN=\0")
+            yield 1
+
+        with (mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
+              mock.patch.object(signal, "pidfd_send_signal", create=True) as send):
+            report = codex_hard_stop.stop_live(home, agent="claude")
+
+        send.assert_not_called()
+        self.assertEqual(report.killed, ())
+        self.assertEqual([failure.pid for failure in report.unverified], [pid])
+
     def test_stops_only_readable_processes_with_the_matching_home_except_claude(self) -> None:
         root = self.enterContext(isolated_hard_stop())
         home = root / ".codex2"
@@ -61,13 +132,14 @@ class CodexHardStopTests(unittest.TestCase):
             (31, 1, b"/opt/codex", b"HOME=" + os.fsencode(root / "legacy")),
             (32, 1, b"/opt/codex", b"HOME=" + os.fsencode(remote)),
             (33, 1, b"/opt/codex", other + b"\0HOME=" + os.fsencode(root / "legacy")),
+            (34, 25, b"/usr/bin/git", account),
         ):
             environ = write_process(root, pid, parent, command, environment,
                                      executable="/bin/bash" if pid == 27 else "")
             if pid == 19:
                 environ.unlink()
                 environ.mkdir()
-            if pid in (28, 30):
+            if pid in (28, 30, 34):
                 process_root = environ.with_name("root")
                 process_root.unlink()
                 if pid == 28:
@@ -84,138 +156,117 @@ class CodexHardStopTests(unittest.TestCase):
 
         self.assertCountEqual(attempted, [10, 11, 13, 20, 29, 31])
         self.assertCountEqual(report.killed, [10, 11, 13, 29, 31])
-        failures = {failure.pid: failure.reason for failure in report.failures}
-        self.assertEqual(set(failures), {19, 20, 24, 30})
-        self.assertIn("cannot read process", failures[19])
-        self.assertIn("fixture refused the signal", failures[20])
-        self.assertIn("CODEX_HOME is relative", failures[24])
-        self.assertIn("cannot read process", failures[30])
+        unverified = {failure.pid: failure.reason for failure in report.unverified}
+        self.assertEqual(set(unverified), {19, 24, 30})
+        self.assertIn("cannot read process", unverified[19])
+        self.assertIn("CODEX_HOME is relative", unverified[24])
+        self.assertIn("cannot read process", unverified[30])
+        self.assertEqual([failure.pid for failure in report.failures], [20])
+        self.assertIn("fixture refused the signal", report.failures[0].reason)
 
-    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
     def test_live_stop_refuses_a_pinned_process_after_its_home_changes(self) -> None:
         pid = 12001
-        for change_after, changed in (("pin", "home"), ("SIGSTOP", "home"),
-                                      ("pin", "command"), ("SIGSTOP", "command")):
-            with self.subTest(change_after=change_after, changed=changed):
-                root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for changed in ("home", "command", "start"):
+            with self.subTest(changed=changed), isolated_hard_stop() as root:
                 home, other = root / "target", root / "other"
                 home.mkdir()
                 other.mkdir()
                 environ = write_process(root, pid, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(home))
-                thread = root / str(pid) / "task" / str(pid)
-                thread.mkdir(parents=True)
-                signals: list[signal.Signals] = []
-
-                def change_process() -> None:
-                    if changed == "home":
-                        _ = environ.write_bytes(b"CODEX_HOME=" + os.fsencode(other) + b"\0")
-                    else:
-                        executable = environ.with_name("exe")
-                        executable.unlink()
-                        executable.symlink_to("/bin/bash")
 
                 @contextmanager
                 def pin(process: ProcessLifetime) -> Generator[int]:
-                    self.assertEqual(process.pid, pid)
-                    if change_after == "pin":
-                        change_process()
+                    self.assertEqual(process, ProcessLifetime(pid, str(pid)))
+                    if changed == "home":
+                        _ = environ.write_bytes(b"CODEX_HOME=" + os.fsencode(other) + b"\0")
+                    elif changed == "command":
+                        executable = environ.with_name("exe")
+                        executable.unlink()
+                        executable.symlink_to("/bin/bash")
+                    else:
+                        start = environ.with_name("stat")
+                        fields, _, _old_start = start.read_text().rpartition(" ")
+                        _ = start.write_text(f"{fields} {pid + 1}\n")
                     yield 1
 
-                def signal_process(descriptor: int, sent: signal.Signals) -> None:
-                    self.assertEqual(descriptor, 1)
-                    signals.append(sent)
-                    if sent is signal.SIGSTOP:
-                        _ = (thread / "status").write_text("State:\tT (stopped)\n")
-                        if change_after == "SIGSTOP":
-                            change_process()
-
-                with (mock.patch.object(codex_hard_stop, "proc_root", return_value=root),
-                      mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
-                      mock.patch.object(signal, "pidfd_send_signal", side_effect=signal_process)):
+                with (mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
+                      mock.patch.object(signal, "pidfd_send_signal", create=True) as send):
                     report = codex_hard_stop.stop_live(home)
 
                 self.assertEqual(report.killed, ())
-                self.assertEqual([failure.pid for failure in report.failures], [pid])
-                self.assertIn("no longer matches", report.failures[0].reason)
-                self.assertEqual(signals, [] if change_after == "pin" else [signal.SIGSTOP, signal.SIGCONT])
+                self.assertEqual([failure.pid for failure in report.unverified], [pid])
+                self.assertIn("no longer matches", report.unverified[0].reason)
+                send.assert_not_called()
 
     def test_pinned_stop_signals_only_the_matching_process_and_checks_its_exit(self) -> None:
-        for expires in (False, True):
-            with self.subTest(expires=expires), isolated_hard_stop() as root:
-                target, other, blocked, skipped = 12001, 12002, 12003, 12004
+        for exit_order in ("one match", "all exit", "one still alive"):
+            with self.subTest(exit_order=exit_order), isolated_hard_stop() as root:
+                target, other, child, parent = 12001, 12002, 12003, 12004
                 home, other_home = root / "target", root / "other"
                 home.mkdir()
                 other_home.mkdir()
                 session = "65729842-68a2-440e-bf69-4a665691de89"
                 command = b"/opt/codex\0resume\0" + session.encode()
                 environment = b"CODEX_HOME=" + os.fsencode(home)
-                if expires:
-                    _ = write_process(root, skipped, 1, command, environment)
-                    _ = write_process(root, blocked, skipped, b"/usr/bin/python3", environment)
-                    blocked_thread = root / str(blocked) / "task" / str(blocked)
-                    blocked_thread.mkdir(parents=True)
-                    _ = (blocked_thread / "status").write_text("State:\tD (disk sleep)\n")
-                _ = write_process(root, target, blocked if expires else 1,
-                                  b"/usr/bin/git" if expires else command, environment)
+                pids = (target,) if exit_order == "one match" else (target, child, parent)
+                if len(pids) > 1:
+                    _ = write_process(root, parent, 1, command, environment)
+                    _ = write_process(root, child, target, b"/usr/bin/python3", environment)
+                _ = write_process(root, target, 1 if len(pids) == 1 else parent,
+                                  command if len(pids) == 1 else b"/usr/bin/git", environment)
                 _ = write_process(root, other, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(other_home))
-                thread = root / str(target) / "task" / str(target)
-                thread.mkdir(parents=True)
+                descriptors = {ProcessLifetime(pid, str(pid)): fd for fd, pid in enumerate(pids, start=7)}
                 signals: list[tuple[int, signal.Signals]] = []
+                pinned: list[ProcessLifetime] = []
                 received: list[tuple[ProcessLifetime, ...]] = []
-                pinned = ProcessLifetime(target, str(target))
-                blocked_lifetime = ProcessLifetime(blocked, str(blocked))
-                descriptor = 7
-                blocked_descriptor = 8
                 now = 0.0
-                pauses: list[float] = []
+                grace = conf.read("shutdown").whole("kill_grace_seconds")
 
                 def save(processes: tuple[codex_hard_stop.CodexTreeProcess, ...]) -> None:
-                    received.append(tuple(process.member.lifetime for process in processes))
+                    self.assertEqual(signals, [])
+                    selected = tuple(process.member.lifetime for process in processes)
+                    self.assertCountEqual(selected, descriptors)
+                    received.append(selected)
 
                 @contextmanager
                 def pin(process: ProcessLifetime) -> Generator[int]:
-                    self.assertIn(process, (pinned, blocked_lifetime) if expires else (pinned,))
-                    yield descriptor if process == pinned else blocked_descriptor
+                    pinned.append(process)
+                    yield descriptors[process]
 
                 def signal_process(fd: int, sent: signal.Signals) -> None:
+                    self.assertCountEqual(pinned, descriptors)
                     self.assertEqual(len(received), 1)
-                    self.assertCountEqual(received[0], [pinned, blocked_lifetime, ProcessLifetime(skipped, str(skipped))]
-                                          if expires else [pinned])
+                    if not signals:
+                        # The parent can exit as soon as the first signal is sent.
+                        for pid in pids:
+                            (root / str(pid) / "environ").unlink()
                     signals.append((fd, sent))
-                    if fd == descriptor and sent is signal.SIGSTOP:
-                        _ = (thread / "status").write_text("State:\tT (stopped)\n")
 
-                def sleep(seconds: float) -> None:
+                def after_signals(processes: tuple[codex_hard_stop.CodexTreeProcess, ...]) -> None:
                     nonlocal now
-                    pauses.append(seconds)
-                    now += 100
+                    self.assertEqual(tuple(process.member.lifetime for process in processes), received[0])
+                    self.assertCountEqual(signals, [(fd, signal.SIGKILL) for fd in descriptors.values()])
+                    now += 2 * grace
 
-                register = mock.Mock()
-                unregister = mock.Mock()
-                poll = mock.Mock(return_value=[(descriptor, select.POLLIN)])
+                still_alive = ProcessLifetime(child, str(child))
+                expires = exit_order == "one still alive"
+                pending = (still_alive,) if expires else ()
+                ready = [(fd, select.POLLIN) for process, fd in descriptors.items() if process not in pending]
+                register, unregister = mock.Mock(), mock.Mock()
+                poll = mock.Mock(side_effect=[ready, []])
                 observer = mock.Mock(spec=select.poll, register=register, unregister=unregister, poll=poll)
-                with (mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin) as pins,
+                with (mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
                       mock.patch.object(signal, "pidfd_send_signal", side_effect=signal_process, create=True),
                       mock.patch.object(select, "poll", return_value=observer),
-                      mock.patch.object(time, "monotonic", side_effect=lambda: now),
-                      mock.patch.object(time, "sleep", side_effect=sleep)):
-                    report = codex_hard_stop.stop_live(home, before_signal=save)
+                      mock.patch.object(time, "monotonic", side_effect=lambda: now)):
+                    report = codex_hard_stop.stop_live(home, before_signal=save, after_signals=after_signals)
 
-                self.assertEqual(report.killed, (target,))
-                self.assertEqual(report.awaiting_exit, ())
-                register.assert_called_once_with(descriptor, select.POLLIN)
-                unregister.assert_called_once_with(descriptor)
-                expected_signals = [(descriptor, signal.SIGSTOP), (descriptor, signal.SIGKILL)]
+                self.assertCountEqual(report.killed, pids)
+                self.assertEqual(report.unverified, ())
+                self.assertEqual(report.awaiting_exit, pending)
+                self.assertEqual([failure.pid for failure in report.failures], [child] if expires else [])
                 if expires:
-                    self.assertEqual(len(pauses), 1)
-                    self.assertEqual(pins.call_args_list, [mock.call(pinned), mock.call(blocked_lifetime)])
-                    self.assertEqual([failure.pid for failure in report.failures], [blocked, skipped])
-                    self.assertIn("the account stop deadline expired", report.failures[1].reason)
-                    self.assertEqual(signals, [*expected_signals, (blocked_descriptor, signal.SIGSTOP),
-                                               (blocked_descriptor, signal.SIGCONT)])
-                    poll.assert_called_once_with(0)
-                else:
-                    pins.assert_called_once_with(pinned)
-                    self.assertEqual(signals, expected_signals)
-                    self.assertEqual(report.failures, ())
-                    self.assertEqual(received, [(pinned,)])
+                    self.assertIn("exit not confirmed", report.failures[0].reason)
+                self.assertCountEqual(register.call_args_list,
+                                      [mock.call(fd, select.POLLIN) for fd in descriptors.values()])
+                self.assertCountEqual(unregister.call_args_list, [mock.call(fd) for fd, _ in ready])
+                self.assertEqual(poll.call_args_list, [mock.call(grace * 1000)] * (2 if expires else 1))

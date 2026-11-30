@@ -58,10 +58,7 @@ class FolderFormTests(unittest.TestCase):
         })))
         _ = cast(object, self.enterContext(mock.patch("socket.gethostname", return_value="natedev")))
         self.write_config()
-        _ = (self.root / "copies.conf").write_text("# range: 5e-324..\ngit_timeout_seconds=10\n")
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            "COPIES_CONFIG": str(self.root / "copies.conf"),
-        })))
+        _ = write_config_fixture(self.root / "copies.conf", "git_timeout_seconds=10\n")
 
     def write_config(self, *, alias: str = "claude", machine_root: str = "disk") -> None:
         _ = self.config.write_text(
@@ -92,6 +89,7 @@ class FolderFormTests(unittest.TestCase):
             ("git@[::1]:example/cargo-liner.git", "cargo-liner"),
             ("file:///source/local.git", "local"),
             ("/source/repo.with.dots.git", "repo.with.dots"),
+            ("git@example.invalid:example/MixedCase.git", "MixedCase"),
         ):
             with self.subTest(url=url):
                 self.set_origin(url)
@@ -118,6 +116,10 @@ class FolderFormTests(unittest.TestCase):
                 [], 0, stdout="git@example.invalid:team/widget.git\n")) as git:
             self.assertEqual(folders.repo_word(self.root), "widget")
         self.assertEqual(git.call_args.kwargs["timeout"], 10)
+        _ = write_config_fixture(self.root / ".claude/config/copies.conf", "git_timeout_seconds=15\n")
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}):
+            del os.environ["CONF_DIR"]
+            self.assertEqual(folders.repository_git_timeout(), 15)
 
     def test_held_copy_reports_kernel_identity_and_missing_or_partial_lease(self) -> None:
         from scripts.lib import build_copies, process_start
@@ -927,7 +929,6 @@ class BuildFolderTests(unittest.TestCase):
         self.root.mkdir()
         config = Path(self.enterContext(tempfile.TemporaryDirectory(dir=private)))
         environment = fixture_git_environment(private)
-        _ = environment.pop("STAFF_CONFIG", None)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **environment,
             **config_environment(config), "TMPDIR": str(self.root), copy_record.ROOT_ENV: str(self.root / "scratch"),
@@ -1050,6 +1051,21 @@ os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arg
                             os.kill(int(pid_file.read_text()), signal.SIGKILL)
                         except ProcessLookupError:
                             pass
+
+    def test_editable_repository_releases_the_lease_while_its_creator_is_alive(self) -> None:
+        source, tip, _ = self.editable_source()
+        path = self.root / "editable"
+        request = folders.LinkedEditableRepository(path, source, folders.NewWorktreeBranch("editable", tip))
+        self.assertEqual(folders.create_build_folder(request), path)
+
+        fields = folders.gate_folder_lease_fields(path, path.parent)
+        self.assertEqual(fields["pid"], os.getpid())
+        self.assertIs(fields["released"], True)
+        with folders.hold_move_name(path, self.root) as lease:
+            assert isinstance(lease, folders.HeldFolderRemovalLease)
+            self.assertIs(lease.owner_state(), folders.LeaseOwnerState.ACTIVE)
+            self.assertIs(lease.owner_state(allow_released=True), folders.LeaseOwnerState.ENDED)
+            self.assertEqual(set(lease.idle_sidecars()), {path.name + ".lease.json", path.name + ".lock"})
 
     def test_new_worktree_request_keeps_a_branch_created_by_another_request(self) -> None:
         source, tip, _ = self.editable_source()
@@ -2149,6 +2165,25 @@ locks.probe_retry_seconds=0.005
                 contents = "replacement\n" if action == "replace-lock" else "original\n"
                 self.assertEqual(lock.read_text(), contents)
 
+    def test_move_name_cleanup_keeps_a_replacement_lease(self) -> None:
+        old = self.root / "old"
+        old.mkdir()
+        lease_path = folders.lease_path(old)
+        _ = lease_path.write_text(json.dumps({"pid": os.getpid(), "released": True}))
+        replacement = self.root / "replacement"
+        contents = json.dumps({"pid": os.getpid()})
+        _ = replacement.write_text(contents)
+
+        with folders.hold_move_name(old, self.root) as lease:
+            assert isinstance(lease, folders.HeldFolderRemovalLease)
+            expected = lease.idle_sidecars()
+            _ = old.rename(self.root / "new")
+            _ = replacement.replace(lease_path)
+            with self.assertRaisesRegex(ValueError, "the build folder lock is held. Rerun when idle"):
+                lease.release_moved_sidecars(expected)
+
+        self.assertEqual(lease_path.read_text(), contents)
+
     def test_explicit_names_and_attribution_do_not_use_session_names(self) -> None:
         spec = folders.BuildFolderSpec(kind="temporary", parent=self.root, suffix_length=8,
                                        showrunner="builds", unit="queue", work="bf1", purpose="proof")
@@ -2739,8 +2774,7 @@ assert not loaded, loaded
         config = copied / "build_folders.conf"
         config.unlink()
         environment = config_environment(config.parent, values=FixtureConfigValues.EXACT)
-        self.assertEqual(environment, {"CONF_DIR": str(config.parent),
-                                       "BUILD_TARGETS_CONFIG": str(config.parent / "build_targets.conf")})
+        self.assertEqual(environment, {"CONF_DIR": str(config.parent), "MODELS_CONFIG_FILE": ""})
         sources = Path(__file__).resolve().parents[2] / "config"
         admission = config.parent / ADMISSION_CONFIG_FIXTURE.name
         self.assertEqual(conf.read(admission).values(), conf.read(ADMISSION_CONFIG_FIXTURE).values())
@@ -2787,7 +2821,7 @@ assert not loaded, loaded
             return fallback if stem == "build_folders" else original_path(stem)
 
         with (mock.patch.object(conf, "_repository_path", side_effect=repository_path),
-              mock.patch("scripts.lib.conf.subprocess.run", side_effect=AssertionError("Git must not run"))):
+              mock.patch("subprocess.run", side_effect=AssertionError("Git must not run"))):
             self.assertEqual(folders.FOLDER_PREFIXES["verify-hold"], "verify-hold.{owner}.")
             path = folders.create_build_folder(folders.UniqueBuildFolder("private-"))
         self.assertTrue(path.is_dir())
@@ -2797,12 +2831,12 @@ assert not loaded, loaded
         self.assertEqual(folders.FOLDER_PREFIXES["verify-hold"], "private.{owner}.")
 
     def test_folder_rules_keep_the_live_config_reader_without_a_private_override(self) -> None:
-        settings = conf.read(Path(__file__).resolve().parents[2] / "config" / "build_folders.conf")
-        with mock.patch.dict(os.environ):
+        home = self.root / "home"
+        _ = write_config_fixture(home / ".claude/config/build_folders.conf",
+                                 "prefixes.verify-hold=private.{owner}.\n")
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
             _ = os.environ.pop("CONF_DIR", None)
-            with mock.patch.object(conf, "read", return_value=settings) as read:
-                self.assertTrue(folders.FOLDER_PREFIXES["verify-hold"])
-            read.assert_called_once_with("build_folders")
+            self.assertEqual(folders.FOLDER_PREFIXES["verify-hold"], "private.{owner}.")
 
     def test_naming_reads_changed_configuration_at_use(self) -> None:
         config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
