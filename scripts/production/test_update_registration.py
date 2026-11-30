@@ -996,6 +996,25 @@ class QuestionIdentityTests(RegistrationFixture):
             reviewer.assert_called_once_with(key, title + "\n\n" + revised, console_kind="question")
             self.assertEqual(len(self.question_rows()), 1)
 
+    def test_ask_path_hold_shows_the_command_hint_after_the_reason(self) -> None:
+        title = "Update the Mac?"
+        context = "On the Mac, type git -C ~/nixos pull in a terminal, then type rebuild."
+        notify = self.state / "notify"
+        with (mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(notify)}),
+              mock.patch.object(review, "review_question") as reviewer):
+            result = self.run_command("ask", "--ask", title, "--context", context, "--unit", "alpha")
+        reviewer.assert_not_called()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        reason = f"question held for review: {title}: omit-file-path: ~/nixos."
+        hint = "Put any path that Nate must type in the backticked command after `Run this command:`."
+        self.assertIn(f"{reason} {hint}", result.stdout)
+        key = review.QuestionKey(self.fixture_owner_name(), title)
+        hold = notify / "questions" / f"{key.digest}.json"
+        self.assertEqual(json.loads(hold.read_text()), {
+            "slug": key.name, "text": title, "question": title + "\n\n" + context,
+            "details": ["omit-file-path: ~/nixos"],
+        })
+
     def test_question_review_and_defer_keep_the_fixed_asker(self) -> None:
         held = review.QuestionAwaitingFacts("Keep the layout?", ("Which layout?",))
         with mock.patch.object(review, "review_question", return_value=held):
