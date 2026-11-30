@@ -63,6 +63,7 @@ def setUpModule() -> None:
 
 class ProductionReaderTests(StaffTestCase):
     def test_reader_uses_the_staff_name_and_document_from_the_supplied_record(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
         doc = self.root / "tool-based-ui-production.md"
         _ = doc.write_text(f"# Different title\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n- **Log:** production.log\n")
         row = fixture_member("showrunner", name="hana", doc=staff.LiveDoc(remote.local_machine(), doc))

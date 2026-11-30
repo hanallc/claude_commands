@@ -305,7 +305,7 @@ class StyleSyncTests(unittest.TestCase):
         _ = recorded_showrunner(owner.name, self.doc)
 
     def direct_production(self) -> None:
-        self.doc = self.repo / ".git/style-production.md"
+        self.doc = self.repo / ".fixture-style-production.md"
         _ = self.doc.write_text(
             f"# Production\n- **Kind:** product\n- **Merge branch:** main\n- **Showrunner checkout:** {self.repo}\n")
         assignments = (StyleUnitAssignment("names", ("names", "values")),

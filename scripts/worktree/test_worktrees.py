@@ -642,10 +642,14 @@ class WorktreeLifecycleTests(unittest.TestCase):
         archive_doc = self.home / "rust/hanadocs/archive/wrapped-production.md"
         archive_doc.parent.mkdir(parents=True)
         _ = archive_doc.write_text(f"- **Showrunner checkout:** `{archived}`\n")
-        doc = self.merge_tree / "docs/production.md"
+        doc = checkout / "docs/production.md"
         _ = doc.write_text(f"- **Showrunner checkout:** `{checkout}`\n")
-        snapshot = staff.StaffSnapshot.decode(Path(self.environment["STAFF_FILE"]).read_text())
+        staff_file = Path(self.environment["STAFF_FILE"])
+        snapshot = staff.StaffSnapshot.decode(staff_file.read_text())
         showrunner = next(row for row in snapshot.rows if row.kind == "showrunner")
+        updated = replace(showrunner, doc=staff.LiveDoc(host_name(), doc))
+        _ = staff_file.write_text(replace(snapshot, rows=tuple(
+            updated if row == showrunner else row for row in snapshot.rows)).encode())
         python = str(self.home / ".claude/scripts/lib/py")
         destination = self.trees / "origin/fixture-production/worktree"
         move_runner = shlex.join([python, str(self.home / ".claude/scripts/production/unit_move.py"),

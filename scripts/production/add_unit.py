@@ -282,7 +282,7 @@ def require_merge_branch(production: Production) -> None:
     """Require the parent checkout on its merge branch before any change."""
     branch = git(production, "branch", "--show-current").stdout.strip()
     if branch != production.merge_branch:
-        raise Refusal(f"Showrunner checkout is not on {production.merge_branch}")
+        raise Refusal(f"The production checkout is not on {production.merge_branch}")
 
 
 def relative_plan(production: Production, raw: str) -> Path:
@@ -291,7 +291,7 @@ def relative_plan(production: Production, raw: str) -> Path:
     try:
         return resolved.relative_to(production.checkout)
     except ValueError as error:
-        raise Refusal("plan must be inside Showrunner checkout") from error
+        raise Refusal("the plan must be inside the production checkout") from error
 
 
 def document_paths(production: Production) -> EnrolledPaths | LegacyProduction:
@@ -597,7 +597,7 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount, *,
                                            if isinstance(request.session, ResumedSession) else session_staff.NO_SESSION))
     paths = document_paths(production)
     if isinstance(paths, LegacyProduction) and not production.doc.is_relative_to(production.checkout):
-        raise Refusal("production doc must be inside Showrunner checkout")
+        raise Refusal("the production document must be inside its Git checkout")
     if isinstance(member, staff_sources.NoSuchMember):
         with staff.supplied_snapshot(record):
             require_serving_merge_unit(production, request.unit_type, paths)

@@ -906,10 +906,10 @@ def record_wrap_merge_branch(production: Production) -> None:
         updated = re.sub(r"(?m)^- \*\*Merge branch:\*\*[^\r\n]*", lambda _match: line, document, count=1)
     else:
         separator = "\r\n" if "\r\n" in document else "\n"
-        checkout_field = re.search(r"(?m)^- \*\*Showrunner checkout:\*\*", document)
-        if checkout_field is None:
-            raise LifecycleStop("retire", "held", f"{production.doc}: Showrunner checkout is missing")
-        position = checkout_field.start()
+        log_field = re.search(r"(?m)^- \*\*Log:\*\*", document)
+        if log_field is None:
+            raise LifecycleStop("retire", "held", f"{production.doc}: Log is missing")
+        position = log_field.start()
         updated = document[:position] + line + separator + document[position:]
     if production.doc.read_bytes() != before:
         raise LifecycleStop("retire", "held", f"{production.doc}: changed while recording Merge branch")
@@ -1100,7 +1100,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     if isinstance(status, ProductionPlanned):
         raise LifecycleStop("wrap", "held", "production must be running")
     if enrolled:
-        main = session_staff.production_session_directory(production.doc, production.checkout)
+        main = session_staff.production_session_directory(production.doc)
         for path in (production.doc, production.log):
             require_untracked_ignored(main, path.relative_to(main).as_posix())
     record = staff.snapshot()

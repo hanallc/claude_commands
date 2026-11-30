@@ -2315,6 +2315,7 @@ class ShowrunnerAlreadyPlaced(Enum):
 def _production_checkout(lines: list[str]) -> Path:
     from scripts.production import production_doc
 
+    # Only archived records use the old checkout field.
     path = Path(production_doc.production_field(lines, "Showrunner checkout")).expanduser()
     if not path.is_absolute():
         raise production_doc.Refusal("Showrunner checkout must be an absolute path")
@@ -2337,7 +2338,7 @@ def _archived_showrunner_checkouts(archive: Path) -> dict[Path, staff.StaffRow |
 def _migration_names(trees: list[RegisteredTree], repos: dict[Path, RepositoryNames], mains: tuple[Path, ...],
                      snapshot: staff.StaffSnapshot, machine: str
                      ) -> tuple[MigrationShortNames, dict[Path, staff.StaffRow | ArchivedShowrunnerCheckout]]:
-    from scripts.production import production_doc, staff
+    from scripts.production import production_doc, session_staff, staff
 
     machines = conf.read_or_repository("machines")
     aliases = machines.words("aliases")
@@ -2369,10 +2370,8 @@ def _migration_names(trees: list[RegisteredTree], repos: dict[Path, RepositoryNa
             if name:
                 production_words.add(name)
         try:
-            checkout = _production_checkout(lines)
+            checkout = session_staff.showrunner_folder(doc)
         except production_doc.Refusal:
-            checkout = next((path for path in doc.resolve().parents if path in by_path), None)
-        if checkout is None:
             continue
         showrunners[checkout] = row if isinstance(row.doc, staff.LiveDoc) else ArchivedShowrunnerCheckout(row.name)
         if (tree := by_path.get(checkout)) is not None:

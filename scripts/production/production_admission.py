@@ -158,7 +158,7 @@ def require_new_document(document: ProductionDocument) -> None:
     require_guard_ready()
     if isinstance(document.merge_checkout, LegacyProduction):
         raise Refusal(f"{document.doc}: new productions require {MERGE_CHECKOUT_FIELD}")
-    main = session_staff.production_session_directory(document.doc, document.checkout)
+    main = session_staff.production_session_directory(document.doc)
     for path in (document.doc, document.log):
         try:
             require_untracked_ignored(main, path.relative_to(main).as_posix())

@@ -174,9 +174,10 @@ class StyleConfigTests(unittest.TestCase):
         combined = (StyleUnitAssignment("cargo-liner-style", ("names", "values", "types", "modules")),)
         for assignments in (DEFAULT_STYLE_ASSIGNMENTS, combined):
             with self.subTest(assignments=assignments), style_staff_fixture(self.root, self.repo, assignments):
-                config = style_config.read_config(self.repo / ".git/style-production.md")
+                document = self.repo / ".fixture-style-production.md"
+                config = style_config.read_config(document)
                 self.assertEqual(config.assignments, assignments)
-                parent = recorded_showrunner("sample-style", self.repo / ".git/style-production.md")
+                parent = recorded_showrunner("sample-style", document)
                 for assignment in assignments:
                     self.assertEqual(len([row for row in staff.initial_snapshot().find(kind="unit", parent=parent.id)
                                           if row.name == assignment.unit]), 1)

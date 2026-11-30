@@ -1027,6 +1027,8 @@ class ChangePageTests(unittest.TestCase):
         self.repo = self.temporary / "repo"
         if legacy_links:
             _ = shutil.copytree(repository_seed(), self.repo)
+        else:
+            _ = subprocess.run(["git", "init", "-q", str(self.repo)], check=True, capture_output=True)
         self.enterContext(patch.dict(os.environ, {
             "REVIEW_LINKS_ROOT": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1",
             "NEXT_STATE_DIR": str(self.temporary / "next"),
@@ -1050,7 +1052,7 @@ class ChangePageTests(unittest.TestCase):
         merged = self.git("rev-parse", "HEAD") if legacy_links else ""
         # A production file is configuration: neither a recipient nor a checkout
         # comes from the submitted form.
-        self.production = self.temporary / "demo.md"
+        self.production = self.repo / "demo.md"
         self.review_list = self.temporary / "change-review - page-owner.md"
         _ = self.production.write_text(f"""# Demo
 ## Production Context

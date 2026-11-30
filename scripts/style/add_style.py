@@ -214,7 +214,7 @@ def _enrolled_style_checkout(standing: NoStyleProduction) -> UnfinishedStyleChec
     if document.merge_checkout != standing.repository:
         raise Refusal(f"{standing.doc}: Merge checkout must name {standing.repository}")
     try:
-        _ = session_staff.production_session_directory(document.doc, document.checkout)
+        _ = session_staff.production_session_directory(document.doc)
     except ValueError as error:
         raise Refusal(f"{standing.doc}: {error}") from error
     _require_bootstrap_destination(document.log, standing.repository)

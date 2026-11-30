@@ -62,6 +62,7 @@ class NativeClaudeUnitTests(StaffTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
         registry = write_registry(Path.home() / ".claude/config/models.conf")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",

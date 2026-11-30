@@ -206,6 +206,8 @@ class AddStyleTests(unittest.TestCase):
         self.checkout = home / "worktrees" / self.repo.name / self.merge_name / "integration-sample-style"
         self.doc = self.repo / "docs" / f"sample-style-production{LIVE_DOCUMENT_SUFFIX}"
         _ = shutil.copytree(self.repository_seed, self.repo)
+        with (self.repo / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+            _ = stream.write("\n/*-production.md\n")
         config = home / ".claude/config"
         config.mkdir(parents=True)
         _ = (config / "build_folders.conf").write_text(
@@ -260,7 +262,7 @@ class AddStyleTests(unittest.TestCase):
         ).stdout.strip()
 
     def parent_doc(self, name: str, branch: str = "main", *, proposals: bool = True) -> Path:
-        path = self.root / f"{name}-production.md"
+        path = self.repo / f"{name}-production.md"
         fields = [
             f"# Production — {name}", "", "## Production Context", "",
             f"- **Repository:** `{self.repo}`",

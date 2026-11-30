@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
-from scripts.production import production_doc, showrunners, staff
+from scripts.production import production_doc, session_staff, showrunners, staff
 from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.lib.user_zone import user_zone
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
@@ -25,7 +25,21 @@ def enrolled_document(doc: Path, main: Path, integration: Path, branch: str, *, 
 
 
 class ProductionDocumentTests(StaffTestCase):
+    def test_showrunner_folder_uses_git_and_refuses_a_document_outside_git(self) -> None:
+        checkout = self.root / "checkout"
+        nested = checkout / "docs/plans"
+        nested.mkdir(parents=True)
+        _ = self.fixture_git(checkout, "init", "-qb", "main")
+        document = nested / "production.md"
+        _ = document.write_text("# Production\n")
+        link = self.root / "linked-docs"
+        link.symlink_to(nested, target_is_directory=True)
+        self.assertEqual(session_staff.showrunner_folder(link / document.name), checkout)
+        with self.assertRaisesRegex(production_doc.Refusal, "must be in a Git checkout"):
+            _ = session_staff.showrunner_folder(self.root / "other.md")
+
     def test_new_document_keeps_its_explicit_name_before_staff_publication(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"
         _ = document.write_text("# New production\n")
         with document.open("a") as stream:
@@ -37,6 +51,7 @@ class ProductionDocumentTests(StaffTestCase):
         self.assertIsNone(staff.initial_snapshot().by_path("new-showrunner"))
 
     def test_existing_document_uses_the_same_fields_with_its_staff_name(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"
         _ = document.write_text(f"- **Merge branch:** `release`\n"
                                 + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `nested/log.md`\n")
@@ -48,6 +63,7 @@ class ProductionDocumentTests(StaffTestCase):
         self.assertEqual(production_doc.read_production(row.name, staff.snapshot()), replace(expected, owner=wrapped))
 
     def test_both_readers_refuse_an_absolute_log_path(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"
         _ = document.write_text(f"- **Merge branch:** `main`\n"
                                 + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `/outside/log.md`\n")
