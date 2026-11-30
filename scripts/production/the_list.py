@@ -285,7 +285,7 @@ class PageRequest:
 
     request: str
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "action-words",
-                    "unlink-item", "undo-unlink-item",
+                    "unlink-item", "undo-unlink-item", "edit-title",
                     ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
@@ -4995,6 +4995,12 @@ def update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, source
     return _update(keeper, identity, changes, source=source, schedule_edits={}).item
 
 
+def save_title(keeper: staff.StaffId, identity: str, request: str, before: str, title: str) -> ListItem:
+    """Save the title at the shown value and keep a receipt for retries."""
+    receipt = PageRequest(request, "edit-title", title, before)
+    return _update(keeper, identity, {"title": title}, source="nate", schedule_edits={}, title_edit=receipt).item
+
+
 def save_related_item_action(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
     """Remove a link at the shown revision or restore it from its removal receipt."""
     def edit(item: ListItem, _: datetime) -> ListItem:
@@ -5083,7 +5089,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             schedule_edits: ScheduleChanges, add_evidence: str = "",
             assigned_to: staff.StaffRow | AllItems = AllItems.INCLUDED,
             schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
-            say_schedule: bool = False) -> ListEdit:
+            say_schedule: bool = False, title_edit: PageRequest | NoPageRequest = NoPageRequest.ABSENT) -> ListEdit:
     scope: staff.StaffId | AllItems = AllItems.INCLUDED
     if assigned_to is not AllItems.INCLUDED:
         _check_producer_update_fields(changes)
@@ -5102,6 +5108,8 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
 
     def edit(item: ListItem, moment: datetime) -> ListItem:
         _open(item)
+        if isinstance(title_edit, PageRequest) and item.title != title_edit.form_words:
+            raise ListError("The title changed. Open the item again.")
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED:
             raise ListError("use close to record closing words and a time")
@@ -5152,7 +5160,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         if add_evidence:
             fields["evidence"] = changed.evidence
         return FieldChange("Updated", fields)
-    return _change(keeper, identity, edit, event, source, assigned_to=scope)
+    return _change(keeper, identity, edit, event, source, assigned_to=scope, page_action=title_edit)
 
 
 def move_open_producer(keeper: staff.StaffId, identity: str, previous: staff.StaffId,
@@ -5799,7 +5807,8 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     if "unpark_no_change" in fields and (not receipt or action != "unpark"):
         raise ListError("invalid Unpark receipt")
     if receipt:
-        if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item", "undo-unlink-item"):
+        if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
+                          "undo-unlink-item", "edit-title"):
             raise ListError("invalid List request receipt")
         if action not in ("read", ReportVerdict.WORKS) and not words.strip():
             raise ListError("invalid List request receipt")

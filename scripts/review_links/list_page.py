@@ -1584,6 +1584,31 @@ def original_request_words(item: the_list.ListItem) -> str:
     return ""
 
 
+# Lucide pencil, from github.com/lucide-icons/lucide/blob/main/icons/pencil.svg.
+TITLE_PENCIL = (
+    '<svg class="lucide lucide-pencil" width="15" height="15" viewBox="0 0 24 24"'
+    ' fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"'
+    ' aria-hidden="true" focusable="false">'
+    '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352'
+    'a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>'
+)
+
+
+def title_controls(entry: ListRecord, secret: str, row_id: str) -> str:
+    if entry.item.state is the_list.ItemState.CLOSED:
+        return ''
+    request = secrets.token_hex(16)
+    token = signed_token(secret, entry.keeper, entry.item.id, request)
+    return ('<template data-list-title-template><div data-title-controls>'
+            f'<span data-title-line><button type="button" data-edit-title id="edit-title-{row_id}"'
+            f' aria-label="Edit title" title="Edit title">{TITLE_PENCIL}</button></span>'
+            f'<form data-title-editor data-request="{html.escape(request, quote=True)}" data-token="{token}" novalidate hidden>'
+            '<input type="text" name="title" aria-label="Item title" required>'
+            '<button type="submit">Save</button><button type="button" data-cancel-title>Cancel</button></form>'
+            '<p data-title-error role="status" hidden></p>'
+            '</div></template>')
+
+
 def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
               reviews: ReviewDisplay, *, owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
               open_question: bool, open_ask: bool, visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
@@ -1634,7 +1659,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     row_id = html.escape(key.replace("/", "-"))
     number = (f'<button type="button" class="list-toggle" aria-expanded="false" aria-controls="{panel}" '
               + f'aria-label="Show item {item.number}" id="list-toggle-{row_id}">'
-              + f'<span class="list-chevron" aria-hidden="true">›</span>{item.number}</button>')
+              + f'<span class="list-chevron" aria-hidden="true">›</span>{item.number}</button>'
+              + title_controls(entry, secret, row_id))
     title = '<strong>' + html.escape(item.title) + '</strong>'
     if mark is TopPriorityMark.TOP_ITEM:
         title = TOP_ITEM_MARK + title
@@ -1827,6 +1853,8 @@ class SavedActionState(TypedDict):
     tags: NotRequired[list[str]]
     removed_tags: NotRequired[list[str]]
     linked_items_html: NotRequired[str]
+    title: NotRequired[str]
+    title_sort: NotRequired[str]
 
 
 def saved_action_state(keeper: str, identity: str, *, status: change_page.DeliveryStatus | None = None,
@@ -2249,6 +2277,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     removed_tags: list[str] = []
     edits_tags = action in (ListTagAction.ADD, ListTagAction.REMOVE)
     edits_links = action in ("unlink-item", "undo-unlink-item")
+    edits_title = action == "edit-title"
     if action in {"schedule", "unschedule", "start-now", "remove", "park"}:
         submitted = SchedulePageAction.parse(fields)
     else:
@@ -2266,6 +2295,16 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
             if changed_item.log and changed_item.log[-1].source == source:
                 removed_tags.append(tag.text)
         delivery = change_page.NoMessageDelivery()
+    elif edits_title:
+        values = cast(object, json.loads(words))
+        titles = cast(list[object], values) if isinstance(values, list) else []
+        if len(titles) != 2:
+            raise question_record.AnswerRefused("Use the title shown on this page.")
+        before, title = titles
+        if not isinstance(before, str) or not isinstance(title, str):
+            raise question_record.AnswerRefused("Use the title shown on this page.")
+        changed_item = the_list.save_title(keeper, identity, request, before, title)
+        delivery = change_page.NoMessageDelivery()
     elif action in ("unlink-item", "undo-unlink-item"):
         changed_item = the_list.save_related_item_action(keeper, identity, the_list.PageRequest(request, action, words))
         delivery = change_page.NoMessageDelivery()
@@ -2281,11 +2320,14 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     try:
         item = changed_item if changed_item is not None else the_list.load(keeper, identity)
         state = action_state(keeper, item, status=status, review_records=review_records,
-                             include_detail=not (edits_tags or edits_links), top_priority=top_priority,
+                             include_detail=not (edits_tags or edits_links or edits_title), top_priority=top_priority,
                              include_top_bands=action == "top" and delivery is not RefusedPriorityWords.NOT_SAVED)
         if edits_tags:
             state["tags"] = [tag.text for tag in item.tags]
             state["removed_tags"] = removed_tags
+        if edits_title:
+            state["title"] = item.title
+            state["title_sort"] = item.title.casefold()
         if edits_links:
             state["linked_items_html"] = saved_linked_items_html(ListRecord(keeper, item), form_secret(root))
     except Exception as error:
@@ -3261,8 +3303,20 @@ overflow:auto;padding:4px;border:1px solid var(--line);border-radius:8px;backgro
 border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);font-size:13px;
 overflow-wrap:anywhere;pointer-events:auto}
 .list-tag-notice button{border:none;background:none;color:var(--accent);font:inherit;cursor:pointer;padding:2px}
-.list-unlink-notice{min-height:44px;padding:6px 8px}
-.list-unlink-notice button{margin:0}
+[data-title-controls]{display:contents}
+[data-title-line] [data-edit-title]{display:none}
+[data-list-item]:not([data-state="Closed"]) .list-row.open [data-edit-title]{display:inline-flex;
+vertical-align:middle;align-items:center;justify-content:center;min-width:24px;min-height:24px;
+margin:0 0 0 4px;padding:2px;border:0;border-radius:4px;background:none;color:var(--ink-3)}
+.list-row.open [data-edit-title]:hover,[data-edit-title]:focus-visible{color:var(--ink)}
+[data-edit-title]:focus-visible{outline-offset:-2px}
+[data-title-editor]:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+[data-title-editor] input{box-sizing:border-box;flex:1 1 100%;min-width:0;max-width:100%;padding:6px 8px;
+font:inherit;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px}
+[data-title-editor] button{margin:0}
+[data-title-error]{margin:4px 0;color:var(--error);font-size:13px}
+.list-action-notice{min-height:44px;padding:6px 8px}
+.list-action-notice button{margin:0}
 """
 
 STYLE = (record_table.STYLE + record_table.DATE_TIME_STYLE + '<style>' + TAG_STYLE + review_page.QUESTION_COLOR_RULE
@@ -3358,7 +3412,7 @@ a.list-top-link{color:var(--accent);overflow-wrap:anywhere;text-decoration:under
 .item-link-field{color:var(--ink-2);margin-inline-start:8px}
 .item-link-address{display:block;color:var(--ink-3);font-size:12px;margin-top:2px}
 .list-actions{position:relative}
-:is(.list-tell,.list-actions,.list-parking-actions)>button,.list-park [data-later-toggle]{
+:is(.list-tell,.list-actions,.list-parking-actions,[data-title-editor])>button,.list-park [data-later-toggle]{
  border:1px solid var(--ink-3);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer
 }
 [data-list-item][data-parked]:not([data-parked="false"])
@@ -3740,24 +3794,24 @@ function updateListTags(item,tags,keepFocus){
 function placeUndoNotices(){
  const active=tableView.openItem;
  const slot=active && !active.hidden ? listTagEditor(active)?.querySelector('[data-tag-undo-slot]') : null;
- for(const [notice,{key,linked}] of undoItems){
-  const place=linked
+ for(const [notice,{key,fixed}] of undoItems){
+  const place=fixed
    ? (activeListCard?.item?.dataset.key===key ? reviewDialog.querySelector('[data-list-card-undo]') : undoNotices)
    : (slot && active.dataset.key===key ? slot : undoNotices);
   if(notice.parentNode!==place) place.append(notice);
  }
 }
-function offerListUndo({key,linked=false,text,ariaLabel,restore,failure}){
+function offerListUndo({key,fixed=false,text,ariaLabel,restore,failure}){
  const duration=Number(content.dataset.tagUndoSeconds)*1000;
  if(!duration) return;
  const notice=document.createElement('div'),label=document.createElement('span'),button=document.createElement('button');
  notice.className='list-tag-notice';
- if(linked) notice.classList.add('list-unlink-notice');
+ if(fixed) notice.classList.add('list-action-notice');
  label.textContent=text;
  button.type='button';button.textContent='Undo';
  button.setAttribute('aria-label',ariaLabel);
  notice.append(label,button);
- undoItems.set(notice,{key,linked});
+ undoItems.set(notice,{key,fixed});
  placeUndoNotices();
  const fade=notice.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],{duration,fill:'forwards'});
  const remove=()=>{undoItems.delete(notice);notice.remove();publishVersionCardIdle();};
@@ -4459,6 +4513,8 @@ const tableView=createRecordTable({content:()=>content,
  ownsFocus:listOwnsFocus,
  keepItemOnMissingLink:true,
  rememberItem:item=>{
+  resetTitleEditor(item.querySelector('[data-title-editor]'));
+  if(!recordIsOpen(item)) unmountTitleControls(item);
   listTagEditor(item)?.remove();
   recordDetails(item).querySelector('[data-feedback-form]')?.retainDraft?.();
  },
@@ -4484,6 +4540,7 @@ const tableView=createRecordTable({content:()=>content,
  },
  applied:(_items,active,{rows,matches})=>{
   showListTagSelection(active,rows,matches);
+  mountTitleControls(tableView.openItem);
   placeUndoNotices();
  },
  eligibleChip:(data,search,{filters})=>{
@@ -6016,10 +6073,11 @@ async function refresh(_supersede=false,current=()=>true){
  const fresh=page.querySelector('[data-list]');
  await tableView.settled();
  if(!current()) return;
- const newer=reloadForNewScript(page,()=>saving>0);
+ const titleEditor=document.querySelector('[data-title-editor]:not([hidden])');
+ const newer=reloadForNewScript(page,()=>saving>0 || Boolean(titleEditor));
  if(fresh) decodeListKeys(fresh);
  const item=tableView.openItem;
- if(newer || saving || document.querySelector('.list-schedule-dialog[open]') ||
+ if(newer || saving || titleEditor || document.querySelector('.list-schedule-dialog[open]') ||
   parkPickerBlocksRefresh() || listOverlayBlocksRefresh() ||
   (!_supersede && document.activeElement?.closest('[data-studio-question-card]') &&
    !hasStudioQuestionUpdate(item,fresh && item && rowIn(fresh,item.dataset.key)))) return newer;
@@ -6059,6 +6117,8 @@ function applyListSnapshot(fresh){
  if(versionHost && nextItem) nextItem.querySelector('.list-toggle').disabled=true;
  if(key && !nextItem) tableView.closeCard(key);
  const deferred=retainOpenStudioQuestion(tableView.openItem,nextItem);
+ // Keep the caret open when the refresh first measures the new header.
+ if(nextItem && recordIsOpen(tableView.openItem)) nextItem.querySelector('.list-toggle').setAttribute('aria-expanded','true');
  const links=!deferred && nextItem && !nextItem.dataset.listReviewVersion &&
   recordDetails(nextItem).querySelector('[data-list-review-links]');
  // Keep the title, status, and actions that the page frame observes.
@@ -6263,7 +6323,7 @@ bindConsoleDialog(reviewDialog,()=>{
  else closeReviewCard();
 });
 reviewDialog.addEventListener('keydown',event=>{
- if(activeListCard && event.key==='Escape'){
+ if(activeListCard && event.key==='Escape' && !event.target.closest('[data-title-editor]')){
   event.preventDefault();
   closeListCard();
  }
@@ -6361,6 +6421,8 @@ function showListCard(link,key){
   const fallback=detail.querySelector('[data-studio-question-card]');
   if(fallback?.dataset.loaded==='loading') delete fallback.dataset.loaded;
   item.hidden=false;
+  mountTitleControls(item);
+  resetTitleEditor(item.querySelector('[data-title-editor]'));
   nameOverlayFields(item);
   item.querySelector('[data-detail]').hidden=false;
   item.querySelector('.list-row').classList.add('open');
@@ -6409,17 +6471,126 @@ function studioReviewCard(link,row){
  if(!key || (!marked && !JSON.parse(row.dataset.listReviewKeys).includes(key))) return;
  return new URL(reviewPagePath+'?'+new URLSearchParams({body:key,view:'card',from:studioCardSource}),location.href).href;
 }
+const titleSaves=new Set();
+function mountTitleControls(item){
+ const template=item?.querySelector('[data-list-title-template]');
+ const cell=item?.querySelector('[data-label="Item"]');
+ if(!template || cell.querySelector('[data-title-controls]')) return;
+ const controls=template.content.firstElementChild.cloneNode(true);
+ const title=cell.querySelector('strong');
+ title.before(controls);
+ controls.querySelector('[data-title-line]').prepend(title);
+}
+function unmountTitleControls(item){
+ const controls=item.querySelector('[data-title-controls]');
+ if(controls) controls.replaceWith(controls.querySelector('strong'));
+}
+function resetTitleEditor(form,focus=false){
+ if(!form || form.hidden) return;
+ form.hidden=true;
+ const line=form.previousElementSibling;
+ line.hidden=false;
+ form.nextElementSibling.hidden=true;
+ if(focus) line.querySelector('[data-edit-title]').focus({preventScroll:true});
+}
+function showTitleEditor(button){
+ const item=recordFromDetail(button),line=button.closest('[data-title-line]');
+ if(!recordIsOpen(item) || titleSaves.has(item.dataset.key)) return;
+ const form=line.nextElementSibling,input=form.elements.title;
+ form.onclick=event=>{
+  event.stopPropagation();
+  if(event.target.closest('[data-cancel-title]')){
+   resetTitleEditor(form,true);
+   refreshAfterListSave(false);
+  }
+ };
+ input.value=line.querySelector('strong').textContent;
+ line.hidden=true;
+ form.hidden=false;
+ pageRefresh.abandon();
+ input.select();
+ input.focus({preventScroll:true});
+}
+async function saveListTitle(key,signed,before,title){
+ if(titleSaves.has(key)) return null;
+ const [keeper,id]=key.split('/');
+ const body=new URLSearchParams({keeper,id,request:freshListRequest(signed.request),token:signed.token,
+  action:'edit-title',words:JSON.stringify([before,title]),until:''});
+ titleSaves.add(key);
+ startListSave();
+ let saved=false;
+ try{
+  const result=await postListEdit(body,'The title could not be saved.');
+  if(typeof result.title!=='string' || typeof result.title_sort!=='string')
+   throw new Error('The saved title could not be read.');
+  saved=true;
+  keepRowBelowHeader(()=>{
+   const row=rowIn(content,key),overlay=activeListCard?.item;
+   for(const item of [row,overlay?.dataset.key===key ? overlay : null]){
+    if(!item) continue;
+    item.querySelector('[data-label="Item"] strong').textContent=result.title;
+    item.dataset.title=normalizeWords(result.title);
+    const sort=JSON.parse(item.dataset.sortValues);
+    sort[3]=result.title_sort;item.dataset.sortValues=JSON.stringify(sort);
+   }
+   if(overlay?.dataset.key===key) reviewTitle.textContent='#'+overlay.dataset.number+' '+result.title;
+  });
+  return result.title;
+ }finally{
+  titleSaves.delete(key);
+  saving--;
+  refreshAfterListSave(saved);
+ }
+}
+async function submitTitleEditor(form){
+ const item=recordFromDetail(form),key=item.dataset.key,input=form.elements.title;
+ const before=item.querySelector('[data-label="Item"] strong').textContent,title=input.value.trim();
+ if(titleSaves.has(key) || !recordIsOpen(item)) return;
+ const error=form.nextElementSibling;
+ if(!title){error.textContent='Enter a title.';error.hidden=false;input.focus();return;}
+ if(before===title){resetTitleEditor(form,true);refreshAfterListSave(false);return;}
+ error.hidden=true;
+ for(const control of form.elements) control.disabled=true;
+ try{
+  const saved=await saveListTitle(key,form.dataset,before,title);
+  resetTitleEditor(form,true);
+  tableView.apply();
+  if(saved===title) offerListUndo({key,fixed:true,text:'Title changed.',ariaLabel:'Undo title change',
+   restore:async()=>{
+    try{
+     const restored=await saveListTitle(key,form.dataset,title,before);
+     tableView.apply();
+     return restored===before;
+    }catch{return false;}
+   },failure:'Could not restore the title.'});
+ }catch(reason){
+  error.textContent=reason.message;error.hidden=false;
+ }finally{
+  for(const control of form.elements) control.disabled=false;
+  if(!form.hidden && item.isConnected && !item.hidden) input.focus({preventScroll:true});
+ }
+}
+document.addEventListener('submit',event=>{
+ if(!event.target.matches('[data-title-editor]')) return;
+ event.preventDefault();
+ if(!hiddenListControl(event.target)) void submitTitleEditor(event.target);
+});
+document.addEventListener('keydown',event=>{
+ const form=event.target.closest('[data-title-editor]');
+ if(!form || event.key!=='Escape' || event.isComposing || form.hidden) return;
+ event.preventDefault();
+ if(!form.elements.title.disabled){resetTitleEditor(form,true);refreshAfterListSave(false);}
+});
+
 const linkedItemSaves=new Set();
-async function postLinkedItem(body){
+async function postListEdit(body,failure){
  const post=async()=>{
   const response=await fetch(actionPath,{method:'POST',body,signal:listRequestSignal()});
   return {response,result:await response.json()};
  };
  // The request receipt makes a retry safe when the reply is lost.
  const {response,result}=await post().catch(post);
- if(!response.ok) throw new Error(result.reason || 'The link could not be saved.');
- if(typeof result.linked_items_html!=='string')
-  throw new Error('The saved links could not be displayed.');
+ if(!response.ok) throw new Error(result.reason || failure);
  return result;
 }
 async function saveLinkedItem(key,signed,action,words,request,showError){
@@ -6432,7 +6603,8 @@ async function saveLinkedItem(key,signed,action,words,request,showError){
  startListSave();
  let saved=false;
  try{
-  const result=await postLinkedItem(body);
+  const result=await postListEdit(body,'The link could not be saved.');
+  if(typeof result.linked_items_html!=='string') throw new Error('The saved links could not be displayed.');
   saved=true;
   if(reading && view.currentItemRequest(reading)) view.updateItemDetail(view.openItem,detail=>{
    const current=detail.querySelector('[data-linked-items]');
@@ -6467,7 +6639,7 @@ async function unlinkListItem(button){
   line.hidden=false;section.hidden=false;heading.textContent=previous;
   error.textContent=message;error.hidden=false;
  });
- if(saved) offerListUndo({key,linked:true,text:'Unlinked #'+number+'.',ariaLabel:'Undo unlink of #'+number,
+ if(saved) offerListUndo({key,fixed:true,text:'Unlinked #'+number+'.',ariaLabel:'Undo unlink of #'+number,
   restore:()=>saveLinkedItem(key,signed,'undo-unlink-item',request,freshListRequest(signed.request)),
   failure:'Could not restore #'+number+'.'});
 }
@@ -6477,6 +6649,8 @@ document.addEventListener('click',event=>{
  event.stopPropagation();
 },true);
 document.addEventListener('click',event=>{
+ const titleButton=event.target instanceof Element && event.target.closest('[data-edit-title]');
+ if(titleButton && !event.defaultPrevented && event.button===0){showTitleEditor(titleButton);return;}
  const unlink=event.target instanceof Element && event.target.closest('[data-unlink-item]');
  if(unlink && !event.defaultPrevented && event.button===0){void unlinkListItem(unlink);return;}
  const link=event.target instanceof Element && event.target.closest('a[href]');
@@ -6547,7 +6721,8 @@ document.addEventListener('click',event=>{
 tableView.place();
 tableView.bind();bindListControls();tableView.apply(true);
 content.addEventListener('keydown',event=>{
- if(event.key!=='Escape' || event.defaultPrevented || event.isComposing || document.querySelector('dialog[open]') ||
+ if(event.key!=='Escape' || event.defaultPrevented || event.isComposing || event.target.closest('[data-title-editor]') ||
+    document.querySelector('dialog[open]') ||
     window.frameElement?.closest('dialog[open]')) return;
  const item=tableView.openItem;
  if(!item || item.hidden || recordFromDetail(event.target)!==item ||

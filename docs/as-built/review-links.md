@@ -2572,6 +2572,15 @@ Search moves below the tabs on phones and in short desktop views.
 The Top priority band follows these filters and scrolls with the page.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
+An expanded item shows a Lucide pencil after its title if the item is open.
+Select the pencil to edit the title.
+Press Enter or select **Save** to save it.
+Press Escape or select **Cancel** to discard the edit.
+Save updates the row and shows the shared fading **Undo** notice.
+Undo restores the previous title while the saved title still matches.
+Both actions use the signed List update path and record the title change with source `nate`.
+The request receipt lets the browser retry if it loses the response.
+
 The tabs are the List Producer filter: `record_table.chip_row('Producer', ...)` with `data-filter-row="producer"`.
 The tabs use `staff:<id>` values and the `#producer=<id>` fragment.
 All is first. Then each active producer that is not retired follows in name order, also with a count of 0.
