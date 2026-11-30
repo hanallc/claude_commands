@@ -1369,14 +1369,21 @@ esac
         assert owner is not None
         with (mock.patch.dict(os.environ, self.env, clear=True),
               mock.patch.object(tidy_wrapped, "STATE_DIR", self.state / "showrunner")):
-            for local_merge in ("behind", "absent"):
-                with self.subTest(local_merge=local_merge):
-                    if local_merge == "absent":
-                        _ = self.git("switch", "--detach")
-                        _ = self.git("branch", "-D", "production")
+            with self.subTest(local_merge="absent"):
+                _ = self.git("switch", "--detach")
+                _ = self.git("branch", "-D", "production")
+                with self.assertRaisesRegex(ValueError, "the Git checkout has a detached HEAD"):
                     production_lifecycle.require_deferred_branch(removed.to_json(), owner.to_json())
-                    self.assertEqual(self.git("cat-file", "-t", target), "commit")
-                    self.assertEqual(self.staff.staff_file.read_bytes(), before)
+                self.assertEqual(self.staff.staff_file.read_bytes(), before)
+
+            with self.subTest(local_merge="behind"):
+                _ = self.git("switch", "-c", "production")
+                local_tip = self.git("rev-parse", "HEAD")
+                self.assertNotEqual(local_tip, target)
+                production_lifecycle.require_deferred_branch(removed.to_json(), owner.to_json())
+                self.assertEqual(self.git("cat-file", "-t", target), "commit")
+                self.assertEqual(self.git("rev-parse", "HEAD"), local_tip)
+                self.assertEqual(self.staff.staff_file.read_bytes(), before)
 
     def test_wrap_reports_already_retired_unit_with_no_branches(self) -> None:
         self.running()
