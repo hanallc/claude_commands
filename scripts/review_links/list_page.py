@@ -246,8 +246,9 @@ def list_chip_script() -> str:
     outcomes = {
         state: [chips.index(list_chip(state, parked=parked, open_question=question, unread_delivery=delivery,
                                       unread_answer=answer, open_ask=ask, report=report, question_item=native,
-                                      waiting_for_answer=waiting))
-                for native, report, ask, answer, delivery, question, waiting, parked in product((False, True), repeat=8)]
+                                      waiting_for_answer=waiting, open_followup=followup))
+                for native, report, ask, answer, delivery, question, waiting, followup, parked
+                in product((False, True), repeat=9)]
         for state in the_list.ItemState
     }
     return f'const chipsByState={json.dumps(outcomes, separators=(",", ":"))};'
@@ -3811,11 +3812,9 @@ const chipFor=data=>{
  if(data.undoPending==='true' || data.sendHeld!==undefined) return;
  const native=data.questionItem!==undefined;
  const unreadAnswer=(native || data.unread==='true') && data.unreadAnswer==='true';
- const openFollowup=data.openFollowup==='true';
- const openQuestion=openFollowup || data.openQuestion==='true';
- const waiting=openFollowup || data.waitingForAnswer==='true';
- const index=128*native+64*Boolean(data.report)+32*(data.openAsk==='true')+16*unreadAnswer+
-  8*(data.unreadDelivery==='true')+4*openQuestion+2*waiting+Number(isParked(data));
+ const index=256*native+128*Boolean(data.report)+64*(data.openAsk==='true')+32*unreadAnswer+
+  16*(data.unreadDelivery==='true')+8*(data.openQuestion==='true')+4*(data.waitingForAnswer==='true')+
+  2*(data.openFollowup==='true')+Number(isParked(data));
  const chip=shows[chipsByState[data.state]?.[index]];
  if(data.state!=='Closed' || chip==='answers') return chip;
 };
