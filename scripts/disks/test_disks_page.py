@@ -31,7 +31,7 @@ GIB = 1 << 30
 KEEP = 256 << 20
 SETTINGS: disks_page.PageSettings = {"slider_min_gib": 1, "slider_default_gib": 10, "cache_seconds": 600, "poll_seconds": 5,
                                      "wait_seconds": 3600,
-                                     "names": {"/build": "Build </script> drive"}}
+                                     "names": {"/build": "Build </script> drive"}, "zone": "America/New_York"}
 
 
 def folder(name: str, size: int, children: list[dict[str, object]] | None = None) -> dict[str, object]:
@@ -670,6 +670,56 @@ const localStorage={getItem:()=>null};
         done = subprocess.run([node, "--unhandled-rejections=strict", "-"], input=script,
                               capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
         self.assertEqual((done.returncode, done.stdout.strip()), (0, "PASS"), done.stderr)
+
+    def test_the_mac_card_shows_the_last_good_read_and_marks_a_failed_read(self) -> None:
+        self.assert_status_scenario(r"""
+const card={hidden:true,innerHTML:'',classes:new Set(),classList:{toggle:(name,on)=>on?card.classes.add(name):card.classes.delete(name)}};
+elements.mac=card;
+const failures=[];
+const check=(ok,why)=>{if(!ok) failures.push(why);};
+const G=1024**3;
+const text=()=>card.innerHTML.replace(/<[^>]+>/g,'|').replace(/\|+/g,'|');
+// 2026-11-30 15:30 EST.
+const good={read_at:1796070600,free:160e9,total:1995e9,df_free:42.8*G,need:40*G,places:[
+ {name:'cache',path:'~/cache',what:'Compiler cache',size:64.1*G,budget:64*G,limit:true},
+ {name:'ci',path:'/Users/hana-ci/actions-runner',what:'hana GitHub CI builds',size:null},
+ {name:'hana',path:'~/hana',what:'hana test builds',size:235.3*G,budget:56*G},
+ {name:'tmp',path:'/private/tmp',what:'Gate runs',size:2.8*G}],
+ other:{count:2,what:'Mac test logs, worktrees',size:0.2*G}};
+data={drives:[],keep_bytes:0};
+renderMac();
+check(card.hidden,'The card must stay hidden before the first good read.');
+data={drives:[],keep_bytes:0,mac:{failed_at:1796070600,error:'no route'}};
+renderMac();
+check(card.hidden,'The card must stay hidden when no read was good.');
+data={drives:[],keep_bytes:0,mac:{good}};
+renderMac();
+check(!card.hidden && !card.classes.has('stale'),'A good read must show the card in full.');
+const up=text();
+check(up.includes('|Mac|build output|160 GB free| |of 2.0 TB, as the Mac shows it|'),'Up head: '+up);
+check(up.includes('|Read 15:30 EST · a new read every 10 minutes · df free 42.8 GiB; Mac test runs need 40 GiB|'),'Up read line: '+up);
+const rows=[...card.innerHTML.matchAll(/<tr[^>]*>(.*?)<\/tr>/g)].map(match=>match[1].replace(/<[^>]+>/g,'|').replace(/\|+/g,'|'));
+check(JSON.stringify(rows)===JSON.stringify([
+ '|Place|What it holds|Size|Budget|',
+ '|~/hana|hana test builds|235 GiB|56 GiB|4.2× over|',
+ '|~/cache|Compiler cache|64.1 GiB|64 GiB max|at limit|',
+ '|/private/tmp|Gate runs|2.8 GiB|none|',
+ '|Other · 2 places|Mac test logs, worktrees|0.2 GiB|none|',
+ '|/Users/hana-ci/actions-runner|hana GitHub CI builds|no access|none|',
+ '|All build output|302 GiB|']),'Rows: '+JSON.stringify(rows));
+check(/<td class="n red">235 GiB/.test(card.innerHTML),'An over-budget size must be red.');
+check(!up.includes('Mac not available'),'A good read must not show the down mark.');
+data={drives:[],keep_bytes:0,mac:{good,failed_at:1796073000,error:'no route'}};
+renderMac();
+const down=text();
+check(!card.hidden && card.classes.has('stale'),'A failed read must dim the last good read.');
+check(down.includes('|Mac|build output|Mac not available|'),'Down mark: '+down);
+check(down.includes('|The Mac did not answer at 16:10 EST. These are the values of the last good read, 15:30 EST.|'),'Down note: '+down);
+check(!down.includes('a new read every'),'The down view must not show the read line.');
+check(down.includes('|235 GiB|56 GiB|4.2× over|'),'The down view must keep the last good rows.');
+if(failures.length) throw new Error(failures.join('\n'));
+console.log('PASS');
+""")
 
     def test_publish_writes_the_page_only_when_its_content_changes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

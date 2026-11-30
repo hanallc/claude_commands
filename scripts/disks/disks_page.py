@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import NamedTuple, TypedDict, cast
 
 from scripts.build_queue import memory_files
-from scripts.lib import conf, file_lock, session_folder
+from scripts.lib import conf, file_lock, session_folder, user_zone
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.review_links import console_theme, page_frame, review_link
 from scripts.review_links import staff_names
@@ -51,6 +51,8 @@ class PageSettings(TypedDict):
     poll_seconds: int
     wait_seconds: int
     names: dict[str, str]
+    # The user's zone as an IANA name, for the Mac card's read times.
+    zone: str
 
 
 class StepTip(NamedTuple):
@@ -63,14 +65,14 @@ def output_folder() -> Path:
 
 
 def page_settings() -> PageSettings:
-    """The config values the page reads: the slider, the cache time, the measure wait and each drive's name."""
+    """The config values the page reads: the slider, the cache time, the measure wait, each drive's name and the user zone."""
     settings = conf.read("disks")
     drives = settings.words("drives")
     names = {mount: name for mount in drives if (name := settings.values().get(NAME_KEY + mount))}
     return {"slider_min_gib": settings.number("slider.min_gib"), "slider_default_gib": settings.number("slider.default_gib"),
             "cache_seconds": settings.whole("cache_seconds"), "poll_seconds": settings.whole("page.poll_seconds"),
             "wait_seconds": settings.whole("measure.timeout_seconds") * len(drives),
-            "names": names}
+            "names": names, "zone": user_zone.user_zone_name()}
 
 
 def shared_step_tip(source: str) -> StepTip:

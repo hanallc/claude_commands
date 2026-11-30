@@ -2059,3 +2059,19 @@ As built:
 - A tooltip that scrolls as a whole keeps its full card height, so its lower charts are not clipped.
 - Tests: `memory_page_proof.mjs --running-tip` checks no split words, values inside their columns, one line per label at 1440 px, the charts at the right edge, and a 1440 x 720 window where the tooltip scrolls with no clipped card. `write_page_proof_fixture` also writes `program_memory.json` for the proof.
 - This phase moves the two List 599 commits (44afcc70ee, 355087649f) off the joint tip, without the Build limits table (List 603).
+
+### L894 — The Disks page Mac card · status: in progress
+
+From builds, 2026-11-30 16:43 EST: build the Mac card as the approved image cfc3185b3ae6 shows (nate, 16:18 EST), in both states. A change of any shown text needs nate's word. New `disks.conf` keys need bob's yes before main; they use working names until then.
+
+As built:
+
+- `scripts/disks/mac_read.py` reads the Mac in one read-only ssh call: Finder's free space (`NSURLVolumeAvailableCapacityForImportantUsageKey`), `df -k /System/Volumes/Data`, `du -sk` of each place, `SCCACHE_CACHE_SIZE` from the ssh environment and the qcow2 virtual size of the guest disk.
+- A place with no access shows "no access". A missing place holds 0. The `{count}` mark names the children of at least 0.05 GiB.
+- A budget comes from `mac_budget_gib.<repository>`, else `mac_budget_gib`. A place with no budget uses the limit that the Mac gives and shows "N GiB max".
+- The measure runs the Mac read beside the drive walks and stores it as `mac` in `disks.json`, not in a separate file, so the page reads one file.
+- The card sorts places by size, then the Other row, then the places with no access. A size more than 2% over its budget is red with "N.N× over". A size within 2% under it shows "at limit".
+- Times show in the user zone (`zone` in the page settings).
+- Keys (working names, not on main before bob's yes): `mac.places`, `mac.other`, `mac.other_what`, `mac.path.<name>`, `mac.what.<name>`, `mac.budget_repo.<name>`, `mac.limit.<name>`, `mac.timeout_seconds`. Only `mac.places.natedev` and `mac.other.natedev` name places, so the Mac reads nothing.
+- Tests: `test_mac_read.py` (parse, no access, missing, limits, count, failed reads), two measure tests and one page test of both states.
+

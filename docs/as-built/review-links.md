@@ -472,7 +472,12 @@ An explicit gzip quality takes precedence over the wildcard quality.
 Responses that support gzip include `Vary: Accept-Encoding`.
 Static files have different ETags for gzip and identity.
 HEAD returns the headers for the selected encoding with no body.
-Disks shows the drive cards and the session list.
+Disks shows the drive cards, the Mac card and the session list.
+On natedev, each measure also reads the Mac's build output places over one read-only ssh call (`scripts/disks/mac_read.py`).
+The read gives Finder's free space, the `df` line, the size of each place, and the limits that the Mac sets (`SCCACHE_CACHE_SIZE`, the guest disk size).
+The `mac.*` keys in `config/disks.conf` name the places; a repository budget comes from `mac_budget_gib` in `config/mac_test.conf`.
+The measure stores the read as `mac` in `disks.json`. A failed read keeps the last good read and records when the Mac did not answer.
+The Mac card stays hidden until the first good read. After a failed read it shows **Mac not available** over the dimmed last good values.
 Disks reads `disks.json` at `page.poll_seconds` intervals and requests a new measure when needed.
 Disks shows Paused with the reason **Measuring…** while a measure runs and reads succeed.
 The loader result carries `busy:'Measuring…'` while the measure runs within `wait_seconds`.

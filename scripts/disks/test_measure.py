@@ -9,11 +9,12 @@ import threading
 import unittest
 from collections.abc import Sequence
 from contextlib import redirect_stdout
+from dataclasses import replace
 from pathlib import Path, PurePath
 from typing import cast
 from unittest import mock
 
-from scripts.disks import disks_page, measure
+from scripts.disks import disks_page, mac_read, measure
 from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
 
@@ -278,6 +279,42 @@ class MeasureTests(unittest.TestCase):
         self.assertGreater(drive.get("total", 0), 0)
         self.assertEqual(drive.get("tree", {}).get("size"), KEEP * 2)
         self.assertNotIn("error", drive)
+
+    def test_a_measure_reads_the_mac_beside_the_drives_and_a_failed_read_keeps_the_last_good_read(self) -> None:
+        folder = self.temporary()
+        mac = mac_read.MacSettings("mac", (), (mac_read.PlaceSetting("hana", "~/hana", "hana test builds", 56 * GIB, ""),),
+                                   (), "", 40 * GIB, 60)
+        answers = iter([subprocess.CompletedProcess(["ssh"], 0, "important\t160000000000\n"
+                                                    + "df\tdisk 1000 500 400 50% /System/Volumes/Data\nplace\thana\t2048\t/x\n", ""),
+                        subprocess.CompletedProcess(["ssh"], 255, "", "no route\n")])
+
+        def mac_runner(argv: Sequence[str], timeout: int) -> subprocess.CompletedProcess[str]:
+            self.assertEqual((argv[:2], timeout), (["ssh", "mac"], 60))
+            return next(answers)
+
+        def runner(argv: Sequence[str], _timeout: int) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(dust_folder(argv[-1], KEEP * 2)), "")
+
+        with_mac = replace(settings(folder, str(folder)), mac=mac)
+        self.assertEqual(measure.measure(with_mac, runner, no_floors, mac_runner=mac_runner), 0)
+        good = self.data(folder).get("mac", {}).get("good")
+        assert good is not None
+        self.assertEqual((good["free"], good["places"][0]["size"], good["places"][0].get("budget")),
+                         (160_000_000_000, 2 * 1024 * 1024, 56 * GIB))
+        self.assertEqual(measure.measure(with_mac, runner, no_floors, mac_runner=mac_runner), 0)
+        state = self.data(folder).get("mac", {})
+        self.assertEqual((state.get("good"), state.get("error")), (good, "ssh exited 255: no route"))
+        self.assertIn("failed_at", state)
+        self.assertEqual(len(self.data(folder)["drives"]), 1)
+
+    def test_a_host_without_mac_settings_writes_no_mac_state(self) -> None:
+        folder = self.temporary()
+
+        def runner(argv: Sequence[str], _timeout: int) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(dust_folder(argv[-1], KEEP * 2)), "")
+
+        self.assertEqual(measure.measure(settings(folder, str(folder)), runner, no_floors), 0)
+        self.assertNotIn("mac", self.data(folder))
 
     def test_a_timeout_records_an_error_and_the_next_drive_still_runs(self) -> None:
         folder = self.temporary()

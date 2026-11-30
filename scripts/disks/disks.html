@@ -109,6 +109,22 @@ tr[aria-expanded="true"] .twist svg { transform: rotate(90deg); }
 .walk .seg { position: absolute; top: 1px; bottom: 1px; min-width: 2px; border-radius: 3px; background: var(--accent); opacity: 0.7; }
 .walk .seg.other { background: var(--ink-3); opacity: 0.45; }
 .problem { color: var(--ink-2); font-size: 0.86rem; margin: 12px 0 0; }
+/* The Mac card: the Mac's build output places, read over ssh by the measure. */
+#mac { margin: 0 0 16px; }
+#mac .sub { color: var(--ink-2); font-size: 0.86rem; font-weight: 400; margin-left: 6px; }
+#mac .big { font-size: 1.35rem; font-weight: 700; }
+#mac .read { color: var(--ink-3); font-size: 0.84rem; margin: 4px 0 12px; }
+#mac col.place { width: 38%; } #mac col.what { width: 28%; } #mac col.size { width: 92px; } #mac col.budget { width: 96px; } #mac col.flag { width: 108px; }
+#mac td.red { color: var(--error); font-weight: 600; }
+#mac .mtag { display: inline-block; padding: 0 8px; border-radius: 9px; font-size: 0.76rem; line-height: 18px; font-weight: 600; }
+#mac .mtag.over { background: color-mix(in srgb, var(--error) 22%, transparent); color: var(--error); }
+#mac .mtag.at { border: 1px solid color-mix(in srgb, var(--floor) 60%, transparent); color: var(--floor); }
+#mac tfoot td { border-bottom: none; color: var(--ink-2); font-weight: 600; padding-top: 8px; }
+#mac .gone { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 10px; font-size: 0.84rem; font-weight: 700;
+  background: color-mix(in srgb, var(--error) 22%, transparent); color: var(--error); margin-left: 10px; }
+#mac .gone i { width: 8px; height: 8px; border-radius: 4px; background: var(--error); display: inline-block; }
+#mac.stale .big, #mac.stale table { opacity: 0.6; }
+#mac .downnote { color: var(--error); font-size: 0.86rem; margin: 4px 0 12px; }
 @media (max-width: 900px) { .grid { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 560px) {
   .card { padding: 14px 12px 10px; }
@@ -130,6 +146,7 @@ tr[aria-expanded="true"] .twist svg { transform: rotate(90deg); }
   __PAGE_TITLE__
   <p class="action-failure" id="measure-failure" role="alert" hidden></p>
   <div class="grid" id="drives"></div>
+  <section class="card" id="mac" hidden></section>
   <div class="grid" id="cards">
     <section class="card" id="sessions" hidden></section>
   </div>
@@ -583,6 +600,65 @@ function sessionsView(card) {
   };
 }
 
+// The Mac card shows the last good read; a failed later read marks the card "Mac not available".
+const MAC_OVER = 1.02, MAC_AT = 0.98;
+
+function zoneTime(seconds) {
+  return new Date(seconds * 1000).toLocaleTimeString("en-US",
+    {hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: settings.zone, timeZoneName: "short"});
+}
+
+function macGib(bytes) {
+  const value = bytes / GIB;
+  return value >= 100 ? `${Math.round(value)} GiB` : `${value.toFixed(1)} GiB`;
+}
+
+function macBudget(bytes) {
+  const value = bytes / GIB;
+  return Number.isInteger(value) ? `${value} GiB` : `${value.toFixed(1)} GiB`;
+}
+
+function macRow(place) {
+  const path = `<td class="path">${esc(place.path)}</td><td>${esc(place.what)}</td>`;
+  if (place.size == null) {
+    return `<tr>${path}<td class="n dim">no access</td><td class="n"><span class="dim">none</span></td><td></td></tr>`;
+  }
+  const budget = place.budget;
+  const over = budget != null && place.size > budget * MAC_OVER;
+  const at = budget != null && !over && place.size >= budget * MAC_AT;
+  const tag = over ? `<span class="mtag over">${(place.size / budget).toFixed(1)}× over</span>`
+    : at ? '<span class="mtag at">at limit</span>' : "";
+  const limit = budget == null ? '<span class="dim">none</span>' : macBudget(budget) + (place.limit ? " max" : "");
+  return `<tr class="${over ? "isover" : ""}">${path}<td class="n${over ? " red" : ""}">${macGib(place.size)}</td>`
+    + `<td class="n">${limit}</td><td>${tag}</td></tr>`;
+}
+
+function renderMac() {
+  const card = document.getElementById("mac");
+  const state = data && data.mac, good = state && state.good;
+  card.hidden = !good;
+  if (!good) return;
+  const down = state.failed_at != null;
+  const sized = good.places.filter(place => place.size != null).sort((a, b) => b.size - a.size);
+  const closed = good.places.filter(place => place.size == null);
+  const other = good.other ? [`<tr><td class="dim">Other · ${good.other.count} places</td><td>${esc(good.other.what)}</td>`
+    + `<td class="n">${macGib(good.other.size)}</td><td class="n"><span class="dim">none</span></td><td></td></tr>`] : [];
+  const total = sized.reduce((sum, place) => sum + place.size, good.other ? good.other.size : 0);
+  const read = down
+    ? `<div class="downnote">The Mac did not answer at ${zoneTime(state.failed_at)}. These are the values of the last good read, ${zoneTime(good.read_at)}.</div>`
+    : `<div class="read">Read ${zoneTime(good.read_at)} · a new read every ${minutes(settings.cache_seconds)} · `
+      + `df free ${macGib(good.df_free)}; Mac test runs need ${macBudget(good.need)}</div>`;
+  card.classList.toggle("stale", down);
+  card.innerHTML = `<div class="head"><h2>Mac<span class="sub">build output</span>`
+    + `${down ? '<span class="gone"><i></i>Mac not available</span>' : ""}</h2>`
+    + `<div><span class="big">${Math.round(good.free / 1e9)} GB free</span> `
+    + `<span class="sub">of ${(good.total / 1e12).toFixed(1)} TB, as the Mac shows it</span></div></div>${read}`
+    + '<table><colgroup><col class="place"><col class="what"><col class="size"><col class="budget"><col class="flag"></colgroup>'
+    + '<thead><tr><th>Place</th><th>What it holds</th><th class="n">Size</th><th class="n">Budget</th><th></th></tr></thead>'
+    + `<tbody>${[...sized.map(macRow), ...other, ...closed.map(macRow)].join("")}</tbody>`
+    + `<tfoot><tr><td>All build output</td><td></td><td class="n">${macGib(total)}</td><td></td><td></td></tr></tfoot></table>`;
+}
+
 function renderCards() {
   forgetGone();
   const card = document.getElementById("sessions");
@@ -603,6 +679,7 @@ function render() {
     }));
   }
   for (const drive of data.drives) driveViews.get(drive.mount)(drive);
+  renderMac();
   renderCards();
 }
 

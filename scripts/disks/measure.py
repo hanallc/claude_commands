@@ -2,7 +2,7 @@
 
 One measure at a time: a second call while a measure runs exits at once.
 Each drive's dust walk runs at the lowest CPU priority under a memory cap.
-The drives run at the same time.
+The drives and the Mac read run at the same time.
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from pathlib import Path, PurePath
 from typing import NotRequired, TypedDict, cast
 
 from scripts.buildlog import disk, filesystem
-from scripts.disks import disks_page
+from scripts.disks import disks_page, mac_read
 from scripts.disks.disks_page import DATA_FILE, LOCK_FILE
 from scripts.lib import conf, file_lock, process_stop
 from scripts.lib.atomic_file import write_text_atomic
@@ -57,6 +57,7 @@ class DisksData(TypedDict):
     render_seconds: float
     keep_bytes: int
     drives: list[Drive]
+    mac: NotRequired[mac_read.MacState]
 
 
 @dataclass(frozen=True)
@@ -135,6 +136,8 @@ class MeasureSettings:
     output_folder: Path
     max_depth: int
     max_lines: int
+    # None on a host that does not read the Mac.
+    mac: mac_read.MacSettings | None = None
 
 
 def read_settings() -> MeasureSettings:
@@ -142,7 +145,17 @@ def read_settings() -> MeasureSettings:
     return MeasureSettings(settings.words("drives"), settings.whole("measure.keep_bytes"),
                            settings.text("measure.memory_max"), settings.whole("measure.timeout_seconds"),
                            Path(os.path.expanduser(settings.text("output_folder"))),
-                           settings.whole("measure.max_depth"), settings.whole("measure.max_lines"))
+                           settings.whole("measure.max_depth"), settings.whole("measure.max_lines"),
+                           mac_read.read_settings())
+
+
+def previous_mac(output_folder: Path) -> mac_read.MacState | None:
+    """The Mac state of the last measure, so a failed read keeps the last good read."""
+    try:
+        data = cast(DisksData, json.loads((output_folder / DATA_FILE).read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return None
+    return data.get("mac")
 
 
 Runner = Callable[[Sequence[str], int], subprocess.CompletedProcess[str]]
@@ -274,7 +287,8 @@ class TimerMeasure(Enum):
 
 def measure(settings: MeasureSettings, runner: Runner = run_command,
             floors: Callable[[Sequence[str]], dict[int, int | None]] = drive_floors,
-            *, reservation: MeasureReservation | TimerMeasure = TimerMeasure.REQUEST) -> int:
+            *, reservation: MeasureReservation | TimerMeasure = TimerMeasure.REQUEST,
+            mac_runner: mac_read.Runner = mac_read.run_ssh) -> int:
     settings.output_folder.mkdir(parents=True, exist_ok=True)
     active = settings.output_folder / disks_page.ACTIVE_FILE
     coordination = settings.output_folder / disks_page.COORD_FILE
@@ -297,9 +311,13 @@ def measure(settings: MeasureSettings, runner: Runner = run_command,
     try:
         started = time.perf_counter()
         found = floors(settings.drives)
-        with ThreadPoolExecutor(max_workers=len(settings.drives)) as pool:
+        with ThreadPoolExecutor(max_workers=len(settings.drives) + 1) as pool:
+            mac = (None if settings.mac is None else
+                   pool.submit(mac_read.mac_state, previous_mac(settings.output_folder), settings.mac, mac_runner))
             drives = [pool.submit(measure_drive, mount, settings, found, runner) for mount in settings.drives]
             data["drives"] = [drive.result() for drive in drives]
+            if mac is not None:
+                data["mac"] = mac.result()
         data["render_seconds"] = time.perf_counter() - started
         complete = True
     finally:
