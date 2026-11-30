@@ -66,7 +66,7 @@ from scripts.review_links.browser_test_support import Chrome, Firefox
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
     list_exchange,
-    change_review, change_routing, delivery_state, investigation, next_item, proposal_issue,
+    change_review, change_routing, delivery_state, investigation, log_backup, next_item, proposal_issue,
     record_store, staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
@@ -510,7 +510,17 @@ class ReviewLinksServerTests(unittest.TestCase):
         _ = case.enterContext(patch.object(feature_log, "project_of", return_value=project))
         case.fixture.set_up_review(changes=changes, list_keeper=list_keeper)
         case.configure_review()
+        _ = write_config_fixture(conf.path("review_links"), "review_attachments_root=review-attachments\n")
         return case
+
+    @contextmanager
+    def isolated_tidy(self) -> Generator[None]:
+        """Keep tidy off the live backup folder, whose lock the hourly backup holds."""
+        backup_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-backups-")))
+        with (patch.object(tidy_wrapped, "STATE_DIR", record_store.state_root()),
+              patch.object(log_backup, "production_backup_root", return_value=backup_root),
+              patch("scripts.copies.copies.remove_trees")):
+            yield
 
     def configure_list_keeper(self) -> staff.StaffRow:
         keeper = fixture_member("producer", name="morty")
@@ -3796,8 +3806,7 @@ addEventListener('DOMContentLoaded', async () => {
             wrapped = replace(members, rows=tuple(children.get(row.id, row) for row in members.rows))
             _ = staff.record_path().write_text(wrapped.encode())
             def transfer() -> None:
-                with (patch.object(tidy_wrapped, "STATE_DIR", record_store.state_root()),
-                      patch("scripts.copies.copies.remove_trees")):
+                with self.isolated_tidy():
                     for child in children.values():
                         assert isinstance(child.doc, staff.WrappedDoc)
                         _ = tidy_wrapped.tidy(child.name, child.doc.path,
@@ -6304,8 +6313,7 @@ addEventListener('DOMContentLoaded', async () => {
         members = staff.local_snapshot()
         wrapped = replace(members, rows=tuple(wrapped_child if row.id == child.id else row for row in members.rows))
         _ = staff.record_path().write_text(wrapped.encode())
-        with (patch.object(tidy_wrapped, "STATE_DIR", record_store.state_root()),
-              patch("scripts.copies.copies.remove_trees")):
+        with self.isolated_tidy():
             _ = tidy_wrapped.tidy(child.name, child_doc, identities=update_registration.QuestionStaff.for_record(wrapped))
         self.assertFalse(filed.saved.path.exists())
 
