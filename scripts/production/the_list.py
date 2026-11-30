@@ -46,14 +46,14 @@ from scripts.lib.user_zone import user_zone, zone_label
 from scripts.message import send_result, session_send
 from scripts.notify import push_texts
 from scripts.production import issues, list_exchange
-from scripts.production import delivery_state, goal, investigation, producer_map, record_store, repeat_rule, session_pane, staff
-from scripts.review_links import change_page, list_draft, new_item_dialog, page_frame, page_question, question_path, question_record
+from scripts.production import delivery_state, goal, investigation, record_store, repeat_rule, session_pane, staff
+from scripts.review_links import list_draft, new_item_dialog, page_frame, question_path, question_record
 from scripts.review_links.review_items import LegacyValidationLog, ValidationLogStart
 
 
 if TYPE_CHECKING:
     from scripts.production import change_routing
-    from scripts.review_links import review_items, review_submissions
+    from scripts.review_links import change_page, review_items, review_submissions
 
 
 class ListError(ValueError):
@@ -2914,6 +2914,8 @@ class QuestionAttention:
 def question_visibility(keeper: staff.StaffId, item: ListItem,
                         status: change_page.DeliveryStatus) -> WaitingForAnswer | QuestionAttention:
     """Read the published state of each unanswered question."""
+    from scripts.review_links import change_page
+
     unanswered = tuple(question for question in item.questions if question.answer is None)
     if not unanswered:
         return WaitingForAnswer() if _native_answer_pending(item) else QuestionAttention()
@@ -3940,6 +3942,8 @@ def report_route(owner: staff.StaffId, members: staff.StaffSnapshot, *,
                  destination: investigation.ListDestination | investigation.NoListDestination =
                  investigation.NoListDestination.ABSENT) -> ReportRoute:
     """Find the keeper, producer and unit for a report without a saved route."""
+    from scripts.production import producer_map
+
     keeper = record_store.list_keeper(conf.read_or_repository("console"), members)
     if isinstance(destination, investigation.ListDestination):
         keeper_id = destination.keeper
@@ -5446,6 +5450,8 @@ def _scan_change_links(keys: Collection[str]) -> tuple[ScannedListRow, ...]:
 def _assign_review_keys(store: record_store.NumberedRecords, identity: str, keys: tuple[str, ...],
                         rows: tuple[ScannedListRow, ...] | None = None) -> Generator[None]:
     """Move change review keys while the caller holds the destination and item locks."""
+    from scripts.review_links import change_page
+
     assigned = dict.fromkeys(key for key in keys if change_page.change_review.split_row_key(key) is not None)
     if not assigned:
         yield
@@ -5490,6 +5496,8 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
                            original_keys: Mapping[str, str],
                            locks: ExitStack | None) -> dict[Path, bytes]:
     """Prepare List updates for the same write that moves the change rows."""
+    from scripts.review_links import change_page
+
     if locks is not None:
         _ = locks.enter_context(record_store.list_destination_lock())
 
@@ -6310,6 +6318,8 @@ def _publish_priority_words(store: record_store.NumberedRecords, item: ListItem,
 
 def _prepare_priority_words(store: record_store.NumberedRecords, item: ListItem,
                             request: str, words: str) -> tuple[ListItem, PageFeedback]:
+    from scripts.review_links import change_page
+
     notice = _producer_words(item, request, item.producer, words)
     key = staff.PriorityRequestKey(change_page.review_delivery_key(store.path(item.id), item.id, notice.request))
     prepared = replace(notice, priority=PriorityWordsRequest(PriorityWordsSave.PREPARED, key))
@@ -6649,6 +6659,8 @@ def ask_question(keeper: staff.StaffId, identity: str, request: PageRequest,
                  seen: UnreadUpdate | NoUnreadUpdate | ReadCurrentUpdate = ReadCurrentUpdate.CURRENT
                  ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     """Check the shown recipient and save the question before delivery."""
+    from scripts.review_links import change_page
+
     if request.action != "question" or not request.words.strip() or len(request.words) > 10000:
         raise question_record.AnswerRefused("Enter a question first.")
     request = replace(request, words=request.words.strip())
@@ -6708,6 +6720,8 @@ def ask_question(keeper: staff.StaffId, identity: str, request: PageRequest,
 def _claim_question(questions: _ListQuestionStore, item: ListItem, words: str,
                     recipient: staff.StaffId | question_record.KeeperForUnavailableProducer,
                     status: change_page.DeliveryStatus) -> change_page.MessageDelivery:
+    from scripts.review_links import page_question
+
     recipient_id = recipient.keeper if isinstance(recipient, question_record.KeeperForUnavailableProducer) else recipient
     target = list_question_target(questions.keeper, item, recipient_id)
     return page_question.ask(questions, replace(target, initial_recipient=recipient), words, status)
@@ -6716,6 +6730,8 @@ def _claim_question(questions: _ListQuestionStore, item: ListItem, words: str,
 def list_question_target(keeper: staff.StaffId, item: ListItem,
                          recipient: staff.StaffId) -> change_page.QuestionDeliveryTarget:
     """Use the saved keeper and recipient for a List question."""
+    from scripts.review_links import change_page
+
     owner = None if isinstance(item.owner, UnassignedOwner) else item.owner
     return change_page.list_question_target(_store(keeper).path(item.id), item.id, item.number, item.title,
                                            recipient, keeper=keeper, alert_owner=owner)
@@ -7307,6 +7323,8 @@ def _cli_open_ask(args: argparse.Namespace, record: staff.StaffSnapshot, keeper:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from scripts.review_links import page_question
+
     parser = _parser(os.path.basename(sys.argv[0]))
     args = parser.parse_args(argv)
     name = cast(str, args.command)

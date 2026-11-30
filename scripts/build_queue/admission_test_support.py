@@ -9,7 +9,7 @@ from scripts.build_queue.queue_fixture import write_memory_config
 
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, MutableMapping
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
 from dataclasses import dataclass, replace
 import errno
@@ -54,7 +54,9 @@ GIB = records.GIB
 DEFAULT_WIDTH = records.RequestedTestWidth(8)
 DEFAULT_CALL = test_phase.CallRecord("call-1")
 FIXTURE_POLICY = admission_policy_fixture()
-SERVING_POLL_SECONDS = 0.05
+# run_once wakes for each scheduled pass and each socket, eventfd or watch event, and loop_turn
+# wakes it for a test thread. This cap only bounds an idle turn.
+SERVING_POLL_SECONDS = 1.0
 
 
 class FakeClock:
@@ -426,6 +428,22 @@ class GaplessRefill:
                     del self.environ[key]
 
 
+class LoopAccess:
+    """Hold the private loop between its turns. Each entry is a loop_turn, so a sleeping loop wakes at once."""
+    def __init__(self, turn: Callable[[], AbstractContextManager[None]]) -> None:
+        self.turn: Callable[[], AbstractContextManager[None]] = turn
+        self.held: threading.local = threading.local()
+
+    def __enter__(self) -> None:
+        turns = cast(list[AbstractContextManager[None]], self.held.__dict__.setdefault("turns", []))
+        turn = self.turn()
+        turn.__enter__()
+        turns.append(turn)
+
+    def __exit__(self, *_details: object) -> None:
+        _ = cast(list[AbstractContextManager[None]], self.held.turns).pop().__exit__(None, None, None)
+
+
 class AdmissionFixture(ExitStack):
     """Every server test uses this temporary state, socket, clock and owner set."""
     def __init__(self, *, root: Path | None = None, log_dir: Path | None = None,
@@ -483,7 +501,10 @@ class AdmissionFixture(ExitStack):
                 write_memory_config(self.root / "build_admission.conf")
             self.readings: PrivateReadings = PrivateReadings(self.root)
             self.turn_gate: threading.Lock = threading.Lock()
-            self.loop_access: threading.RLock = threading.RLock()
+            # The loop holds loop_lock while it waits for events. A test thread takes it only through
+            # loop_turn or loop_access, which wake the loop first.
+            self.loop_lock: threading.RLock = threading.RLock()
+            self.loop_access: LoopAccess = LoopAccess(self.loop_turn)
             self.serving_active: threading.Event = threading.Event()
             self.loop_permission: threading.local = threading.local()
             # The job start of each CI front pid; a fixture never reads a real runner process.
@@ -577,7 +598,7 @@ class AdmissionFixture(ExitStack):
         try:
             if depth == 0 and self.serving_active.is_set() and not getattr(self.loop_permission, "serves_loop", False):
                 self.server.wake_loop()
-            if not self.loop_access.acquire(timeout=TEST_HANG_GUARD_SECS):
+            if not self.loop_lock.acquire(timeout=TEST_HANG_GUARD_SECS):
                 raise AssertionError(f"the private admission loop did not yield within {TEST_HANG_GUARD_SECS} seconds")
         finally:
             if depth == 0:
@@ -587,7 +608,7 @@ class AdmissionFixture(ExitStack):
             yield
         finally:
             self.loop_permission.depth -= 1
-            self.loop_access.release()
+            self.loop_lock.release()
 
     def configure(self, **seconds: float) -> None:
         write_memory_config(self.root / "build_admission.conf", **{name: str(value) for name, value in seconds.items()})

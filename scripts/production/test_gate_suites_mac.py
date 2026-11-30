@@ -117,6 +117,11 @@ class MacGateSuitesTests(GateSuitesFixture):
         self.output = io.StringIO()
 
     @override
+    def install_tool_runtime(self) -> None:
+        # The Mac route tests use tools from tools/bin and run modules from the checkout.
+        self.bin.parent.mkdir()
+
+    @override
     def setUp(self) -> None:
         super().setUp()
         info_exclude = self.checkout / ".git/info/exclude"

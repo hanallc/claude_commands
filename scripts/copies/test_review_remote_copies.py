@@ -1,7 +1,7 @@
 """Check remote copy removal, admission and recovery through their entry points."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
@@ -69,7 +69,9 @@ def interrupt_descriptor_removal(moment: str, payload: str) -> Generator[None]:
 
 @final
 class RemoteEntryTests(unittest.TestCase):
-    source_seed: ClassVar[ImmutableGitSeed]
+    case_root: ClassVar[Path]
+    case_seed: ClassVar[Path]
+    case_environment: ClassVar[Mapping[str, str]]
     interruption_root: ClassVar[Path]
     interruption_seeds: ClassVar[dict[tuple[str, str], Path]]
 
@@ -77,11 +79,17 @@ class RemoteEntryTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         root = Path(cls.enterClassContext(tempfile.TemporaryDirectory())).resolve()
+        cls.case_root = root / "case"
+        cls.case_seed = root / "case-seed"
         cls.interruption_root = root / "interruptions"
         cls.interruption_seeds = {}
-        with local_remote_transport(root):
-            cls.source_seed = ImmutableGitSeed.create(root, "main", "Copy Tests", "copy@example.invalid",
-                                                     {"Cargo.toml": "[workspace]\n", "source.txt": "content\n"})
+        cls.case_root.mkdir(mode=0o700)
+        # The transport sets paths once. Each test restores files and resets its environment.
+        cls.enterClassContext(local_remote_transport(cls.case_root))
+        _ = ImmutableGitSeed.create(cls.case_root, "main", "Copy Tests", "copy@example.invalid",
+                                    {"Cargo.toml": "[workspace]\n", "source.txt": "content\n"})
+        cls.case_environment = private_copy_config(cls.case_root).environment
+        _ = cls.case_root.rename(cls.case_seed)
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -91,11 +99,12 @@ class RemoteEntryTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.enterContext(local_remote_transport(self.root))
-        private = private_copy_config(self.root)
+        self.root = self.case_root
+        self.root.mkdir(mode=0o700)
+        self.addCleanup(shutil.rmtree, self.root)
+        _ = subprocess.run(["cp", "-a", "--", f"{self.case_seed}/.", str(self.root)], check=True)
         self.enterContext(mock.patch.dict(os.environ, {
-            **private.environment,
+            **self.case_environment,
             "BUILD_TARGETS_STATE_DIR": str(self.root / "build-targets"),
         }))
         self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
@@ -103,7 +112,7 @@ class RemoteEntryTests(unittest.TestCase):
         self.enterContext(own_cgroup_process_scan())
         _ = self.enterContext(mock.patch("scripts.mac_test.offload", offload))
         self.source = self.root / "checkout"
-        self.source_seed.copy_to(self.source, self.root / "origin.git")
+        _ = copies.git(self.source, "update-index", "--refresh")
         self.mirror = self.root / "mirrors/repository"
 
     def mirror_record(self, owner: str = "alpha", path: Path | None = None) -> copies.RemoteMirror:
