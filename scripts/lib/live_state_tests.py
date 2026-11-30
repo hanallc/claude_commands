@@ -106,7 +106,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/agents/test_shutdown_cli.py", Access.TEMPORARY, Effect.READ,
                 "Compare the returned checkout with the runner’s temporary parent.", (
-        (909, "test_retire_without_a_build_cache_has_no_standing_tree_to_remove",
+        (910, "test_retire_without_a_build_cache_has_no_standing_tree_to_remove",
          'self.assertTrue(tree.is_relative_to(Path(tempfile.gettempdir())))'),
     )),
     *kept_sites("scripts/agents/test_stop_resume.py", Access.CONFIG, Effect.READ,
