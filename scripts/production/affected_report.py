@@ -6,7 +6,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -90,7 +90,7 @@ class Arguments(argparse.Namespace):
     head: str = ""
     repo: Path = Path(".")
     reads_index: Path | None = None
-    reads_before: str = ""
+    reads_before: str | affected.NoCompletionCutoff = affected.NO_COMPLETION_CUTOFF
     module: str = ""
     json: bool = False
 
@@ -101,17 +101,19 @@ def main(argv: Sequence[str] = ()) -> int:
     _ = parser.add_argument("head", help="Head commit used for selection")
     _ = parser.add_argument("--repo", type=Path, default=Path.cwd(), help="Git repository")
     _ = parser.add_argument("--reads-index", type=Path, help="Build log index with full-run read records")
-    _ = parser.add_argument("--reads-before", default="", help="Use full runs completed by this ISO time")
+    _ = parser.add_argument("--reads-before", default=affected.NO_COMPLETION_CUTOFF,
+                            help="Use full runs completed before this ISO time")
     _ = parser.add_argument("--module", default="", help="Show evidence for this module path")
     _ = parser.add_argument("--json", action="store_true", help="Write JSON")
     args = parser.parse_args(argv, namespace=Arguments())
     try:
-        completed_before = ""
-        if args.reads_before:
+        if isinstance(args.reads_before, str):
             cutoff = datetime.fromisoformat(args.reads_before)
             if cutoff.utcoffset() is None:
                 raise ValueError("--reads-before needs a time zone offset")
-            completed_before = cutoff.astimezone(UTC).isoformat()
+            completed_before = affected.CompletedBefore(cutoff)
+        else:
+            completed_before = args.reads_before
         path = args.reads_index or index.index_path()
         with closing(sqlite3.connect(index.read_only_path_uri(path), uri=True)) as connection:
             reads = affected.full_run_reads(connection, completed_before=completed_before)

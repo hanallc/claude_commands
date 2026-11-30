@@ -52,31 +52,40 @@ class AffectedReportTests(unittest.TestCase):
                 "CREATE TABLE gate_runs(id, started_at, ended_at, selection, aborted, host);"
                 + "CREATE TABLE gate_modules(run_id, suite, module, attempt, config_reads, folder_scans, content_reads);"
                 + "INSERT INTO gate_runs VALUES ('prior', '2026-11-28T00:00:00Z', '2026-11-28T01:00:00Z',"
-                + "'full', 0, 'natedev'), ('later', '2026-11-28T02:00:00Z', '2026-11-28T04:00:00Z',"
+                + "'full', 0, 'natedev'), ('boundary', '2026-11-28T02:00:00Z', '2026-11-28T03:00:00.000Z',"
+                + "'full', 0, 'natedev'), ('later', '2026-11-28T03:30:00Z', '2026-11-28T04:00:00Z',"
                 + "'full', 0, 'natedev');"
                 + "INSERT INTO gate_modules VALUES ('prior', 'checks', 'test_read.py', 1, '[]', '[]', '[\"data.txt\"]'),"
                 + "('prior', 'checks', 'test_other.py', 1, '[]', '[]', '[]'),"
+                + "('boundary', 'checks', 'test_read.py', 1, '[]', '[]', '[]'),"
+                + "('boundary', 'checks', 'test_other.py', 1, '[]', '[]', '[\"data.txt\"]'),"
                 + "('later', 'checks', 'test_read.py', 1, '[]', '[]', '[]'),"
                 + "('later', 'checks', 'test_other.py', 1, '[]', '[]', '[]');"
             ).close()
         original = db.read_bytes()
-        for cutoff in ("2026-11-28T03:00:00Z", "20261128T030000+0000", "2026-11-28T03:00:01+00:00:01"):
+        for cutoff, selected in (
+            ("2026-11-28T03:00:00Z", "test_read.py"),
+            ("20261128T030000+0000", "test_read.py"),
+            ("2026-11-28T03:00:01+00:00:01", "test_read.py"),
+            ("2026-11-28T03:00:01.000001+00:00:01", "test_other.py"),
+        ):
+            module_path = f"scripts/checks/{selected}"
             with (self.subTest(cutoff=cutoff),
                   mock.patch.object(index, "update", side_effect=AssertionError("Index update")),
                   redirect_stdout(StringIO()) as output):
                 self.assertEqual(affected_report.main([
                     base, head, "--repo", str(repo), "--reads-index", str(db), "--reads-before", cutoff,
-                    "--module", "checks/test_read.py", "--json",
+                    "--module", f"checks/{selected}", "--json",
                 ]), 0)
                 result = cast(dict[str, object], json.loads(output.getvalue()))
                 self.assertEqual(result["base"], base)
                 self.assertEqual(result["head"], head)
                 self.assertEqual(result["selected_count"], 1)
-                self.assertEqual(result["selected_modules"], ["scripts/checks/test_read.py"])
+                self.assertEqual(result["selected_modules"], [module_path])
                 self.assertEqual(result["evidence_counts"], {"recorded file read": 1})
                 self.assertEqual(result["path_counts"], {"data.txt": 1})
                 self.assertEqual(result["matches"], [{"kind": "recorded file read", "changed_path": "data.txt",
-                                                      "source": "scripts/checks/test_read.py", "detail": ""}])
+                                                      "source": module_path, "detail": ""}])
         self.assertEqual(db.read_bytes(), original)
         self.assertEqual(affected.git_output(repo, "rev-parse", "HEAD").strip(), head)
         self.assertIn("RuntimeError", module.read_text())

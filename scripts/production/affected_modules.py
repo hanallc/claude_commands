@@ -8,6 +8,7 @@ from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
 import fcntl
 from functools import cache, partial
@@ -1029,13 +1030,31 @@ def latest_module_reads() -> dict[str, ModuleReadRecord]:
         return full_run_reads(connection)
 
 
-def full_run_reads(connection: sqlite3.Connection, *, completed_before: str = "") -> dict[str, ModuleReadRecord]:
+@dataclass(frozen=True)
+class NoCompletionCutoff:
+    pass
+
+
+@dataclass(frozen=True)
+class CompletedBefore:
+    instant: datetime
+
+
+NO_COMPLETION_CUTOFF: Final = NoCompletionCutoff()
+
+
+def full_run_reads(connection: sqlite3.Connection, *,
+                   completed_before: NoCompletionCutoff | CompletedBefore = NO_COMPLETION_CUTOFF
+                   ) -> dict[str, ModuleReadRecord]:
     query = MODULE_HISTORY_SQL
     parameters = (MAC_LINUX_TARGET,)
-    if completed_before:
+    if isinstance(completed_before, CompletedBefore):
+        from scripts.buildlog.index import epoch_microseconds
+
+        connection.create_function("epoch_microseconds", 1, epoch_microseconds, deterministic=True)
         query = query.replace("AND host IS NOT ?", "AND host IS NOT ? "
-                              + "AND julianday(ended_at) < julianday(?)", 1)
-        parameters = (MAC_LINUX_TARGET, completed_before)
+                              + "AND epoch_microseconds(ended_at) < epoch_microseconds(?)", 1)
+        parameters = (MAC_LINUX_TARGET, completed_before.instant.isoformat())
     rows = cast(list[tuple[str, str, str | None, str | None, str | None]],
                 connection.execute(query, parameters).fetchall())
     recorded: dict[str, ModuleReadRecord] = {}
