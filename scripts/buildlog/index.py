@@ -23,7 +23,6 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from functools import lru_cache
 from pathlib import Path, PurePath
 from typing import BinaryIO, TypeGuard, TypedDict, cast
 from urllib.parse import quote
@@ -77,7 +76,6 @@ BOOKKEEPING_TABLES = {
     "files": "CREATE TABLE files (path TEXT PRIMARY KEY, offset INTEGER, marks TEXT)",
 }
 MARK_BYTES = 256
-RECORD_FIELD_CACHE_SIZE = 4096
 BUSY_TIMEOUT_MS = 30_000
 # A Mac "no tests to run" (status 4) and a natedev nextest step stopped because
 # a Mac copy of its call finished first keep their raw status without counting.
@@ -828,12 +826,7 @@ def epoch_microseconds(value: object) -> int | None:
 
 
 def folder_name(path: object) -> str | None:
-    return _folder_name_from_path(path) if isinstance(path, str) and path else None
-
-
-@lru_cache(maxsize=RECORD_FIELD_CACHE_SIZE)
-def _folder_name_from_path(path: str) -> str:
-    return Path(path).name
+    return Path(path).name if isinstance(path, str) and path else None
 
 
 def insert(connection: sqlite3.Connection, table: str, row: dict[str, object]) -> None:
@@ -873,11 +866,7 @@ class NonCargoBuild:
 
 def build_keys(argv: list[str]) -> CargoBuildKey | NonCargoBuild:
     """The cargo build inputs, excluding test filters and execution-only options."""
-    return _build_keys_from_words(tuple(parse.command_words(argv)))
-
-
-@lru_cache(maxsize=RECORD_FIELD_CACHE_SIZE)
-def _build_keys_from_words(words: tuple[str, ...]) -> CargoBuildKey | NonCargoBuild:
+    words = parse.command_words(argv)
     if not words or PurePath(words[0]).name != "cargo":
         return NonCargoBuild()
     position = 1
