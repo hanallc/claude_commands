@@ -429,6 +429,15 @@ class ReviewLinksServerTests(unittest.TestCase):
         assert self._server is not None
         return self._server
 
+    def finish_background_writes(self) -> None:
+        """Finish each write that can reach the state folders, so none reaches the live folders after the test."""
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
+        self.assertTrue(self.review_posts.wait_until_none_run(), "A Review POST did not finish.")
+        self.assertTrue(self.new_item_posts.wait_until_none_run(), "A New item POST did not finish.")
+        for delivery in self.new_item_deliveries:
+            delivery.join(TEST_HANG_GUARD_SECS)
+            self.assertFalse(delivery.is_alive(), "A New item delivery did not finish.")
+
     @override
     def setUp(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-server-test-")))
@@ -461,6 +470,8 @@ class ReviewLinksServerTests(unittest.TestCase):
             server = self.enterContext(started_review_server(("127.0.0.1", 0), self.root))
         server.review_cache.synchronize()
         self._server = server
+        # Handler threads and held sends can outlive the test body. They finish before the state folders are restored.
+        self.addCleanup(self.finish_background_writes)
         review_posts = self.review_posts
         new_item_posts = self.new_item_posts
         self.new_item_deliveries.clear()
@@ -2686,6 +2697,25 @@ addEventListener('DOMContentLoaded', async () => {
         bug, = investigation.records(keeper.id)
         self.assertIn('The owner is offline.', bug.question)
         self.assertEqual(len(items), 2)
+
+    def test_a_held_send_after_the_test_body_writes_no_state(self) -> None:
+        case = self.review_fixture(changes=1)
+        keeper = fixture_member('producer', name='morty')
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        form = case.card_body(cache.get(), "page-owner/C1", "not works", "The proof failed.")
+        marked = {send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded"}
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status),
+              patch.object(send_hold, "RELEASE_GRACE_SECONDS", 0.0),
+              patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline.")) as sender):
+            status, hold, _fields = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=marked)
+            self.assertEqual((status, hold), (202, "held"))
+            # The cleanup runs before the Undo time ends, as a test that ends at once does.
+            self.finish_background_writes()
+            time.sleep(1.5)
+        sender.assert_not_called()
+        self.assertEqual(investigation.records(keeper.id), [])
 
     def test_list_owner_control_and_sends_use_the_configured_producer(self) -> None:
         case = self.review_fixture()

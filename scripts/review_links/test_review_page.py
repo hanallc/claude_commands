@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import override
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
 from scripts.agents.remote import local_machine
@@ -5404,6 +5404,15 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         self.assertEqual(states[f'investigation/{waiting.owner}/{waiting.id}'],review_items.ReviewState.WAITING)
         _ = investigation.mark_read(ready.owner,ready.id)
         self.assertEqual(next(item.state for item in review_items.read(self.root) if item.key.endswith('/'+ready.id)),review_items.ReviewState.DONE)
+
+    def test_an_owner_without_a_staff_row_shows_a_name_and_never_the_id(self) -> None:
+        missing = staff.StaffId(str(uuid5(NAMESPACE_URL, "review-owner-without-row")))
+        filed = investigation.file(missing, "Review save failed", "Review save failed",
+                                   waiting_why="morty answers this", kind=investigation.InvestigationKind.BUG)
+        item = next(item for item in review_items.read(self.root) if item.key == f"investigation/{missing}/{filed.id}")
+        self.assertEqual(review_page.owner_name(item, staff.snapshot()), review_items.OWNER_UNAVAILABLE)
+        self.assertEqual(item.id, f"{staff.NAME_UNAVAILABLE}/{filed.id}")
+        self.assertIn(review_items.OWNER_UNAVAILABLE, review_page.render(self.root).decode())
 
     def test_reader_retains_questions_without_an_owner(self) -> None:
         key = self.question()
