@@ -62,11 +62,11 @@ from scripts.build_queue import admission_wire, kill_action, memory_feed, memory
 from scripts.for_you.action import ActionStore
 from scripts.message import send_result, session_send
 from scripts.review_links.test_page_question import question_outcome
-from scripts.review_links.browser_test_support import Chrome, Firefox
+from scripts.review_links.browser_test_support import Chrome, Firefox, browser_stall_text
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
     list_exchange,
-    change_review, change_routing, delivery_state, investigation, next_item, proposal_issue,
+    change_review, change_routing, delivery_state, investigation, log_backup, next_item, proposal_issue,
     record_store, staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
@@ -510,7 +510,17 @@ class ReviewLinksServerTests(unittest.TestCase):
         _ = case.enterContext(patch.object(feature_log, "project_of", return_value=project))
         case.fixture.set_up_review(changes=changes, list_keeper=list_keeper)
         case.configure_review()
+        _ = write_config_fixture(conf.path("review_links"), "review_attachments_root=review-attachments\n")
         return case
+
+    @contextmanager
+    def isolated_tidy(self) -> Generator[None]:
+        """Keep tidy off the live backup folder, whose lock the hourly backup holds."""
+        backup_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-backups-")))
+        with (patch.object(tidy_wrapped, "STATE_DIR", record_store.state_root()),
+              patch.object(log_backup, "production_backup_root", return_value=backup_root),
+              patch("scripts.copies.copies.remove_trees")):
+            yield
 
     def configure_list_keeper(self) -> staff.StaffRow:
         keeper = fixture_member("producer", name="morty")
@@ -3796,8 +3806,7 @@ addEventListener('DOMContentLoaded', async () => {
             wrapped = replace(members, rows=tuple(children.get(row.id, row) for row in members.rows))
             _ = staff.record_path().write_text(wrapped.encode())
             def transfer() -> None:
-                with (patch.object(tidy_wrapped, "STATE_DIR", record_store.state_root()),
-                      patch("scripts.copies.copies.remove_trees")):
+                with self.isolated_tidy():
                     for child in children.values():
                         assert isinstance(child.doc, staff.WrappedDoc)
                         _ = tidy_wrapped.tidy(child.name, child.doc.path,
@@ -6090,23 +6099,35 @@ addEventListener('DOMContentLoaded', async () => {
         </style><button autofocus>First</button>
         <button id="focused" data-capture-focus="visible">Second</button>"""
 
+        stalls: list[str] = []
+
         def capture_in_active_browser(command: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
             # Chrome keeps the page active in screenshot mode. Firefox does not.
             profile = command[command.index("--profile") + 1]
             size = command[command.index("--window-size") + 1]
             output = command[command.index("--screenshot") + 1]
-            return run_process_group(
-                ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--no-first-run",
-                 f"--user-data-dir={profile}", f"--window-size={size}", f"--screenshot={output}", command[-1]],
-                timeout=timeout,
-            )
+            started = time.monotonic()
+            try:
+                result = run_process_group(
+                    ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--no-first-run",
+                     f"--user-data-dir={profile}", f"--window-size={size}", f"--screenshot={output}", command[-1]],
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                stalls.append(browser_stall_text("Chrome --screenshot did not finish", "--screenshot",
+                                                 time.monotonic() - started, f"Chrome alive at the {timeout:g} s limit"))
+                raise
+            if result.returncode != 0:
+                stalls.append(browser_stall_text("Chrome --screenshot failed", "--screenshot",
+                                                 time.monotonic() - started, f"Chrome exited {result.returncode}"))
+            return result
 
         self.server.verified_tailscale_address = "127.0.0.1"
         with (patch.object(shutil, "which", side_effect=fake_firefox),
               patch.object(serve, "run_process_group", side_effect=capture_in_active_browser)):
             key = self.start_page_capture(document=document)
             image = self.page_capture_preview(key)
-        self.assertEqual((image.status, image.content_type), (200, "image/png"))
+        self.assertEqual((image.status, image.content_type), (200, "image/png"), "; ".join(stalls))
         pixel = subprocess.run(
             ["magick", "-", "-alpha", "on", "-format", "%[hex:p{98,110}]", "info:"],
             input=image.body, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS,
@@ -6304,8 +6325,7 @@ addEventListener('DOMContentLoaded', async () => {
         members = staff.local_snapshot()
         wrapped = replace(members, rows=tuple(wrapped_child if row.id == child.id else row for row in members.rows))
         _ = staff.record_path().write_text(wrapped.encode())
-        with (patch.object(tidy_wrapped, "STATE_DIR", record_store.state_root()),
-              patch("scripts.copies.copies.remove_trees")):
+        with self.isolated_tidy():
             _ = tidy_wrapped.tidy(child.name, child_doc, identities=update_registration.QuestionStaff.for_record(wrapped))
         self.assertFalse(filed.saved.path.exists())
 
@@ -7975,11 +7995,13 @@ addEventListener('DOMContentLoaded', async () => {
   const frame=()=>document.querySelector('iframe[data-version-card]');
   const studio=document.querySelector('iframe[data-console-page="studio"]');
   const row=page=>page?.querySelector('[data-number="504"]');
+  // The row can parse before the frame's script defines recordDetails.
+  const ready=f=>row(f?.contentDocument) && typeof f.contentWindow.recordDetails==='function';
   if(fromNotice){
    await publish();await until(noticeLink,'The notice did not load.');
    noticeLink().click();
-   await until(()=>row(frame()?.contentDocument),'The notice card did not open.');
-  }else await until(()=>row(studio?.contentDocument),'Studio did not open.');
+   await until(()=>ready(frame()),'The notice card did not open.');
+  }else await until(()=>ready(studio),'Studio did not open.');
   const source=fromNotice ? frame() : studio;
   const page=source.contentDocument,realm=source.contentWindow;
   const toggle=()=>row(page).querySelector('.list-toggle');
@@ -8011,7 +8033,7 @@ addEventListener('DOMContentLoaded', async () => {
    'The held action did not finish.');
   if(fromNotice) check(noticeClosed(),'The result must leave the notice item closed.');
   if(undoSend){
-   if(fromNotice){noticeLink().click();await until(()=>row(frame()?.contentDocument),'The notice card did not reopen.');}
+   if(fromNotice){noticeLink().click();await until(()=>ready(frame()),'The notice card did not reopen.');}
    const restored=fromNotice ? frame() : studio;
    const details=restored.contentWindow.recordDetails(row(restored.contentDocument));
    const draft=details.querySelector('[name="words"]');

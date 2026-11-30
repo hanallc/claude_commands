@@ -3823,7 +3823,7 @@ function renderWalk(d) {
       const tip = `held:${w.key}`, rowClass = `held${i === 0 ? " wait-first" : ""}`;
       const target = targetCell("", w.targets);
       const deadline = w.kept_until.split(" ", 1)[0];
-      cells(String(w.position), {step:"", verify:""}, `until ${deadline}`, null, target, null, tip, rowClass);
+      cells(String(w.position), {step:w.step, verify:w.verify}, `until ${deadline}`, null, target, null, tip, rowClass);
       const labels = {unit, name: "", nameSuffix: ": kept place",
         failureNote: w.failed_step ? `last run failed in ${w.failed_step}` : ""};
       rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${rowLabel(labels)}</div>`);
