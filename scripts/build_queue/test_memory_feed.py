@@ -1802,6 +1802,8 @@ process.stdout.write($("leftover-rows").innerHTML);
                 vcpus, used, pid = row.get("vcpus"), row.get("used"), row.get("pid")
                 self.assertEqual((vcpus if isinstance(vcpus, int) else None, used if isinstance(used, float) else None,
                                   pid if isinstance(pid, int) else None, row.get("aws_region")), shown)
+                # The Reading age of an AWS row is the time of its newest box memory reading.
+                self.assertEqual(row.get("read_at"), now if shown[1] is not None else None)
 
     def test_guest_memory_uses_the_mac_fields_outside_the_queue_cap(self) -> None:
         baseline = self.guest_gate_page()

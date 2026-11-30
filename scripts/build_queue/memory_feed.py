@@ -4007,6 +4007,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     guest_placements.add(step.mac_placement)
             elif scaler is not None:
                 remote_row["scaler_run"] = scaler
+                if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.used, int):
+                    remote_row["read_at"] = step.remote_use.at
                 if placed is None:
                     scaler_only = RunsOn((scaler["target"],))
                     remote_row["runs_on"] = scaler_only.text()
