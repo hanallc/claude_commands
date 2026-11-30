@@ -1772,6 +1772,7 @@ function holdCard(card,changed,{hideDuringUndo=true}={}){
  }
  return {
   post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id),
+  hide:()=>setHeld(true),
   restore:()=>setHeld(false),
  };
 }

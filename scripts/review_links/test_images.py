@@ -785,6 +785,71 @@ class ImagesTests(ImagesFixture):
         self.assertEqual(approval["receiver"], " and ".join(receivers))
         self.assertEqual(approval["toast"], f"Sent to {approval['receiver']}.")
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_approval_timeout_keeps_the_card_hidden_until_the_server_releases_it(self) -> None:
+        identity = self.register()["id"]
+        initial = images.render(self.status).decode()
+        token = images.request_token(images.console_token(self.root), identity)
+        body = urlencode({"image": identity, "token": token, "action": "approved"}).encode()
+        held = images.render(self.status, held_bodies=lambda: (body,)).decode()
+        released = images.render(self.status).decode()
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const realFetch=window.fetch.bind(window);
+ const list=()=>document.querySelector('[data-images]');
+ const changed=previous=>new Promise(resolve=>{
+  const observer=new MutationObserver(()=>{
+   if(!previous.isConnected){observer.disconnect();resolve();}
+  });
+  observer.observe(previous.parentElement,{childList:true});
+ });
+ const checking=Promise.withResolvers(),snapshot=Promise.withResolvers();
+ let reads=0,posts=0;
+ window.fetch=async(path,options={})=>{
+  if(String(path).startsWith('/send-hold/')){
+   const {signal}=options;
+   signal.throwIfAborted();
+   return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));
+  }
+  if(options.method==='POST'){
+   posts++;
+   return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
+  }
+  reads++;
+  if(reads===1){checking.resolve();return snapshot.promise;}
+  return new Response(RELEASED_PAGE);
+ };
+ try{
+  const first=list(),card=first.querySelector('article'),form=card.querySelector('form');
+  first.dataset.requestTimeoutSeconds='0.05';
+  form.elements.feedback.value='Keep my words.';
+  const approval=form.querySelector('[value="approved"]');
+  approval.click();
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+  window.top.document.querySelector('[data-send-undo]').getAnimations()[0].finish();
+  await checking.promise;
+  if(card.getClientRects().length || !approval.disabled)
+   throw new Error('The timeout shows or enables the old card while the snapshot is pending.');
+  approval.click();
+  check(posts===1,'The old button cannot start a second send.');
+  const during=changed(first);
+  snapshot.resolve(new Response(HELD_PAGE));
+  await during;
+  check(!list().querySelector('form'),'The active hold snapshot has no image form.');
+  const after=changed(list());
+  document.dispatchEvent(new Event('visibilitychange'));
+  await after;
+  const restored=list().querySelector('form');
+  check(restored.elements.feedback.value==='Keep my words.','The released card keeps the draft.');
+  check(!restored.querySelector('[value="approved"]').disabled,'The released card enables approval.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        probe = probe.replace("HELD_PAGE", json.dumps(held).replace("</", "<\\/"))
+        probe = probe.replace("RELEASED_PAGE", json.dumps(released).replace("</", "<\\/"))
+        self.assertEqual(firefox_probe_results(initial.replace("</body>", probe + "</body>").encode()), [[]])
+
     def test_card_shows_the_title_look_for_details_image_and_actions(self) -> None:
         record = self.register("Look at <the> cards", look_for=("Check <the> count.", "Look for a gap."))
         record["registered_at"] = "2026-11-15T03:09:00+00:00"

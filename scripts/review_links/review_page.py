@@ -2718,7 +2718,7 @@ async function readCard(){
  if(!body) throw new Error('The card is unavailable.');
  const {cardFadeOutMs,cardFadeInMs}=page.querySelector('[data-review-card]').dataset;
  Object.assign(card.dataset,{cardFadeOutMs,cardFadeInMs});
- return {revision:body.querySelector('[name="revision"]')?.value,show:()=>mountCard(page,true)};
+ return {revision:body.querySelector('[name="revision"]')?.value,show:(animate=true)=>mountCard(page,animate)};
 }
 function mountCard(page,replaceCard=false){
  const {entry,titleText,zone,later:settings}=JSON.parse(page.querySelector('[data-card-settings]').textContent);
@@ -2878,10 +2878,20 @@ if(boxFrame){
  let reading=false;
  const {typingQuietSeconds}=JSON.parse(document.querySelector('[data-card-settings]').textContent);
  const typingPause=pageTypingPause(typingQuietSeconds);
+ const pickerObserver=new MutationObserver(()=>{
+  if(dateTimePickerOpen(card)) return;
+  pickerObserver.disconnect();
+  void refreshCard();
+ });
+ const pickerBlocksRefresh=()=>{
+  if(!dateTimePickerOpen(card)) return false;
+  pickerObserver.observe(card,{subtree:true,attributes:true,attributeFilter:['hidden']});
+  return true;
+ };
  const refreshCard=async()=>{
   const form=card.querySelector('[data-review-form]');
   const revision=form?.elements.revision?.value;
-  const current=()=>form.isConnected && !cardSubmitBlocked(form) && showUpdates.hidden;
+  const current=()=>form.isConnected && !cardSubmitBlocked(form) && showUpdates.hidden && !pickerBlocksRefresh();
   if(reading || !revision || !current()) return;
   reading=true;
   try{
@@ -2900,7 +2910,7 @@ if(boxFrame){
    setCardSubmitting(form,true);
    const readOnly=field.readOnly;
    field.readOnly=true;
-   try{await fresh.show();}
+   try{await fresh.show(false);}
    finally{
     if(form.isConnected){setCardSubmitting(form,false);field.readOnly=readOnly;}
    }

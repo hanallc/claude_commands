@@ -4196,6 +4196,34 @@ STEPS
 """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_studio_defers_refresh_until_the_later_picker_closes(self) -> None:
+        self.studio_card_refresh_probe(r"""
+ const reply=Promise.withResolvers();
+ let reads=0;
+ win.fetch=()=>++reads===1 ? reply.promise : Promise.resolve(fresh());
+ refresh();
+ const toggle=original.querySelector('[data-later-toggle]');
+ toggle.click();
+ const picker=original.querySelector('[data-later-menu]');
+ picker.querySelector('[data-later-choose]').click();
+ const time=picker.querySelector('[data-later-time]');
+ time.value='14:';
+ time.dispatchEvent(new win.Event('input',{bubbles:true}));
+ reply.resolve(fresh());
+ await frames();
+ if(form()!==original || picker.hidden || time.value!=='14:')
+  throw new Error('The refresh replaced the open picker or changed its partial time.');
+ win.matchMedia=()=>({matches:false});
+ const oldCard=original.closest('article'),animate=oldCard.animate.bind(oldCard);
+ let fades=0;
+ oldCard.animate=(...args)=>{fades++;return animate(...args);};
+ toggle.click();
+ await until(()=>revision()==='fresh-revision','the refresh after the picker closes',doc.body);
+ check(reads===2,'Closing the picker reads the current card.');
+ check(fades===0,'Automatic replacement leaves no fade that can block typing.');
+""")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_snapshot_sequence_accepts_a_clock_rollback(self) -> None:
         key = self.change_with_unread_answer()
         record = replace(next(item for item in review_items.read(self.root) if item.key == key), key='change-1')

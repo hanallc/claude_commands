@@ -30,7 +30,7 @@ from scripts.production import staff, the_list
 from scripts.review_links import staff_names
 from scripts.review_links import question_record
 from scripts.review_links import change_browser, change_page, console, image_store, page_frame, page_question, page_version
-from scripts.review_links import review_link
+from scripts.review_links import review_link, send_hold
 
 PAGE_NAME = "images.html"
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/{PAGE_NAME}"
@@ -962,6 +962,7 @@ function showGroups() {
   groups.hidden = rows.length === 0;
 }
 const draftStorageKey = 'images.answer-drafts:' + location.pathname;
+const unconfirmedSend = """ + json.dumps(send_hold.MAY_HAVE_LEFT) + r""";
 const pictureStates = new Map();
 const forms = root => [...root.querySelectorAll('form[data-image-form]')];
 const imageId = form => form.elements.image.value;
@@ -1024,7 +1025,8 @@ function restoreForms(root, previous = []) {
       editable.set(image, form);
     }
   }
-  const previousEdits = new Map(previous.filter(form => !attemptKey(form)).map(form => [imageId(form), form]));
+  const previousEdits = new Map(previous.filter(form => !attemptKey(form) && !cardSubmitBlocked(form))
+                                        .map(form => [imageId(form), form]));
   let cleared = false;
   for (const [image, state] of pictureStates) {
     for (const [key, error] of state.attempts) {
@@ -1167,13 +1169,15 @@ async function submit(event) {
   saveDrafts();
   const card = form.closest('article');
   const hold = holdCard(card, hidden => { if (hidden) apply(); });
-  let postFailed = false, retryable = true;
+  let postFailed = false, retryable = true, checkingSend = true;
   try {
     const response = await hold.post(location.pathname, {method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds()},
                                      sendReceiver(event.submitter));
+    checkingSend = false;
     if (!response.ok) {
       retryable = response.status >= 500;
       const reason = await response.json().then(body => body.reason, () => '');
+      checkingSend = reason === unconfirmedSend || response.headers.get('X-Send-Hold-Outcome') === 'missing';
       throw new Error(reason || 'HTTP ' + response.status);
     }
     const result = question ? {} : await response.json().catch(() => ({}));
@@ -1204,14 +1208,19 @@ async function submit(event) {
       } else await motion.removeCard(card, apply);
     }
   } catch (error) {
-    hold.restore();
     postFailed = true;
     const undone = error instanceof SendUndone;
+    if (undone) checkingSend = false;
+    if (checkingSend) {
+      hold.hide();
+      list.dataset.refreshSeconds = list.dataset.answerRefreshSeconds;
+      pageRefresh.restart();
+    } else hold.restore();
     const message = undone ? error.message : saveTimeoutWords(error) || 'Not sent: ' + error.message;
     if (request.key) state.attempts.set(request.key, message);
     else {
       state.draftError = message;
-      if ((!retryable || undone) && !question && state.revision === request.revision) {
+      if (!checkingSend && (!retryable || undone) && !question && state.revision === request.revision) {
         state.draft.retryAction = undone ? retryAction : undefined;
         state.draft.retryRound = undone ? retryRound : undefined;
         saveDrafts();
@@ -1222,12 +1231,14 @@ async function submit(event) {
     if (undone) field?.focus();
   } finally {
     state.active = null;
-    setPictureSubmitting(image, false);
-    if (field) field.readOnly = false;
+    if (!checkingSend) {
+      setPictureSubmitting(image, false);
+      if (field) field.readOnly = false;
+    }
     pageRefresh.changed();
     if (question && !postFailed) void pageRefresh.refresh(true);
     else void refresh().catch(error => {
-      if (!postFailed) showActionFailure(actionFailure, 'Update failed: ' + error.message);
+      if (!postFailed || checkingSend) showActionFailure(actionFailure, 'Update failed: ' + error.message);
     });
   }
 }
@@ -1236,7 +1247,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
   const own = ++refreshRequest;
   const isCurrent = () => own === refreshRequest && current();
   try {
-    const response = await fetch(location.pathname, {cache: 'no-store'});
+    const response = await fetch(location.pathname, {cache: 'no-store', signal: pageRequestSignal()});
     if (!response.ok) throw new Error('HTTP ' + response.status);
     const markup = await response.text();
     const pause = pauseForTyping();
