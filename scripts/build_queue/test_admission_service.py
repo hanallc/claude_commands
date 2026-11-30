@@ -1965,6 +1965,24 @@ class MacDiskSweepFixture:
         return other
 
 
+class ProbeBeforeRegistrationWorker(service.HostEvidenceWorker):
+    """Finish the first probe before reader registration can seed its cache."""
+
+    def __init__(self, key: placement.HostEvidenceKey,
+                 probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence],
+                 clock: service.Clock, wake: int, interval: float) -> None:
+        self.first_probe_finished: threading.Event = threading.Event()
+        super().__init__(key, probe, clock, wake, interval)
+        if not self.first_probe_finished.wait(test_hang_guard.TEST_HANG_GUARD_SECS):
+            self.close()
+            raise AssertionError("The first probe did not finish during registration.")
+
+    @override
+    def _read(self) -> None:
+        _ = self._probe_mac_cycle(self.key)
+        self.first_probe_finished.set()
+
+
 class LocalHoldPlacementTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
@@ -2937,6 +2955,57 @@ class LocalHoldPlacementTests(unittest.TestCase):
             self.assertEqual(server.retained_claim_eligibility(request.episode, destination, released, placement.AllowedHost()),
                              placement.AllowedHost())
 
+    def test_a_reading_older_than_a_recovered_outage_starts_a_reader(self) -> None:
+        from scripts.build_queue.placement_test_support import ManualEvidenceWorker
+
+        with self.mac_backoff_fixture(backoff=False, probe_timeout=15) as fixture, \
+             mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
+            admission = fixture.admission
+            server = admission.server
+            key = fixture.key
+            request = server.host_requests[key]
+            cached = placement.FreshHostEvidence(key, admission.clock.now(), "", placement.AllowedHost())
+            server.host_observations[key] = cached
+            admission.clock.advance(1)
+            server.mac_outages[key.destination.target] = service.MacOutageFence(admission.clock.now(),
+                recovery_observed=True)
+            self.assertEqual(server.host_evidence(key), cached)
+            self.assertNotIn(key, server.host_readers)
+
+            candidates, _, _ = server._candidate_eligibility(request, {})  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(candidates, (placement.CandidateEligibility(key.destination,
+                placement.EvidenceNeeded("the target reading predates the outage")),))
+            self.assertIn(key, server.host_readers, "The outage wait did not start a reader.")
+            worker = server.host_readers[key].worker
+            assert isinstance(worker, ManualEvidenceWorker)
+            admission.clock.advance(1)
+            refreshed = replace(cached, observed_at=admission.clock.now(), probe_answered=True)
+            server.host_probe = lambda _key: refreshed
+            self.assertEqual(worker.probe_next(), key)
+
+            candidates, _, _ = server._candidate_eligibility(request, {})  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(candidates, (placement.CandidateEligibility(key.destination, placement.AllowedHost()),))
+
+    def test_reader_registration_keeps_the_first_probe_answer(self) -> None:
+        with self.mac_backoff_fixture(backoff=False, probe_timeout=15) as fixture, \
+             mock.patch.object(service, "HostEvidenceWorker", ProbeBeforeRegistrationWorker):
+            admission = fixture.admission
+            server = admission.server
+            key = fixture.key
+            cached = placement.FreshHostEvidence(key, admission.clock.now(), "", placement.AllowedHost())
+            server.host_observations[key] = cached
+            admission.clock.advance(1)
+            answer = replace(cached, observed_at=admission.clock.now(), eligibility=placement.TemporaryExclusion("busy"))
+            server.host_probe = lambda _key: answer
+            configuration = server.last_usable_configuration
+            assert isinstance(configuration, records.MemoryConfig)
+
+            reader = server._host_evidence_reader(key, configuration.waiting_pass_seconds)  # pyright: ignore[reportPrivateUsage]
+
+            self.assertEqual(reader.latest.observed_at, answer.observed_at,
+                             "The cached reading overwrote the first probe answer.")
+            self.assertEqual(reader.latest, answer)
+
     def test_a_reading_older_than_a_retained_report_starts_a_reader(self) -> None:
         # A cached reading can have no reader. Without one the step waits until the reading expires (List 737).
         with AdmissionFixture() as fixture:
@@ -2959,6 +3028,52 @@ class LocalHoldPlacementTests(unittest.TestCase):
             self.assertEqual([candidate.eligibility for candidate in candidates],
                              [placement.EvidenceNeeded("provider evidence predates the retained claim report")])
             reader.assert_called_once_with(cached.key, configuration.waiting_pass_seconds)
+
+    def test_a_new_reading_clears_a_retained_report_wait_before_cache_expiry(self) -> None:
+        from scripts.build_queue.placement_test_support import ManualEvidenceWorker
+
+        for worker_type in (ManualEvidenceWorker, ProbeBeforeRegistrationWorker):
+            with self.subTest(worker=worker_type.__name__), \
+                 self.mac_backoff_fixture(backoff=False, probe_timeout=15) as fixture, \
+                 mock.patch.object(service, "HostEvidenceWorker", worker_type):
+                admission = fixture.admission
+                server = admission.server
+                key = fixture.key
+                destination = key.destination
+                request = server.host_requests[key]
+                cached = placement.FreshHostEvidence(key, admission.clock.now(), "", placement.AllowedHost())
+                server.host_observations[key] = cached
+                attempt_key = self.open_assignment(admission, request, "refused", destination)
+                saved = server.assignments[attempt_key]
+                claim = placement.ProviderClaimReference(destination.provider, destination.target, destination.scope,
+                    "kept", saved.assignment.episode, saved.assignment.attempt)
+                admission.clock.advance(1)
+                refused = placement.TerminalAttemptReport(placement.PrelaunchRefused("copy"),
+                    placement.DispatchPathSettled(), admission.clock.now())
+                server.assignments[attempt_key] = replace(saved, state=placement.ClosedAssignment("copy"),
+                    provider=claim, terminal_report=refused)
+                admission.clock.advance(1)
+                refreshed = replace(cached, observed_at=admission.clock.now())
+                server.host_probe = lambda _key: refreshed
+                self.assertEqual(server.host_evidence(key), cached)
+                self.assertNotIn(key, server.host_readers)
+
+                candidates, _, _ = server._candidate_eligibility(request, {})  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(candidates, (placement.CandidateEligibility(destination,
+                    placement.EvidenceNeeded("provider evidence predates the retained claim report")),))
+                self.assertIn(key, server.host_readers)
+                reader = server.host_readers[key]
+                if isinstance(reader.worker, ManualEvidenceWorker):
+                    self.assertEqual(reader.latest, cached)
+                    self.assertEqual(reader.worker.probe_next(), key)
+
+                configuration = server.last_usable_configuration
+                assert isinstance(configuration, records.MemoryConfig)
+                self.assertLess(admission.clock.now() - cached.observed_at,
+                                configuration.waiting_pass_seconds + reader.timeout)
+                candidates, _, _ = server._candidate_eligibility(request, {})  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(candidates[0].eligibility, placement.AllowedHost())
+                self.assertEqual(server.host_evidence(key), refreshed)
 
     def test_a_busy_mac_is_a_busy_exclusion_and_a_free_mac_is_allowed(self) -> None:
         from scripts.build_queue import placement
