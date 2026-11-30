@@ -221,6 +221,7 @@ class PushTextTests(unittest.TestCase):
                 push = push_texts.render_entry(entry, example.values)
                 self.assertEqual(push.posted_title, title)
                 self.assertEqual(push.message, f"{action}\n{body}")
+                self.assertEqual(push.phone_message, f"{action}\n\n{body}")
 
     def test_aws_snapshot_refuses_a_read_without_a_region(self) -> None:
         for failures in ("[]", json.dumps([{"read": "price"}]), json.dumps(["price"])):
@@ -232,7 +233,7 @@ class PushTextTests(unittest.TestCase):
             for example in entry.examples:
                 with self.subTest(id=entry.id, example=example.name):
                     push = push_texts.render_entry(entry, example.values)
-                    text = push.message
+                    text = push.phone_message
                     if entry.id == "decision.choices":
                         self.assertLess(len(text), 1024)
                     else:
