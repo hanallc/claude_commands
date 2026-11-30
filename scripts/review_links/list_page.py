@@ -1335,6 +1335,17 @@ def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str) -
     return '<section class="item-links"><h3>Links</h3><ul>' + ''.join(blockers) + ''.join(links.values()) + '</ul></section>'
 
 
+def linked_rows(entry: ListRecord) -> list[ListRecord]:
+    """Read the rows that one item links to. A removed row stays out, so its link shows not found."""
+    rows: list[ListRecord] = []
+    for number in sorted(entry.item.related_to):
+        try:
+            rows.append(ListRecord(entry.keeper, the_list.load(entry.keeper, f"L{number}")))
+        except (FileNotFoundError, the_list.ListError):
+            continue
+    return rows
+
+
 def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int], ListRecord], secret: str) -> str:
     rows: list[str] = []
     closed = 0
@@ -3062,7 +3073,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
     targets = {(the_list.list_folder_identity(entry.keeper), number)
                for entry in snapshot if entry.item.related_to for number in entry.item.related_to}
-    linked_records = {key: entry for entry in snapshot
+    # One shown item has no full snapshot, so its links read their own rows.
+    linked_snapshot = snapshot if version_item is None else [version_item, *linked_rows(version_item)]
+    linked_records = {key: entry for entry in linked_snapshot
                       if targets and (key := the_list.destination_key(entry.destination)) in targets}
     if status == "standalone":
         status = change_page.DeliveryStatus(root)
