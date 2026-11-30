@@ -43,7 +43,7 @@ from scripts.console_text import check as console_text
 from scripts.lib import conf, operation_deadline, process_group
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
-from scripts.lib.user_zone import user_zone, zone_label
+from scripts.lib.user_zone import shown_time, user_zone, zone_label
 from scripts.message import send_budget, send_result, session_send
 from scripts.production import issues, list_exchange
 from scripts.production import delivery_state, goal, investigation, record_store, repeat_rule, session_pane, staff
@@ -4422,17 +4422,28 @@ def check_report(keeper: staff.StaffId, identity: str, verdict: ReportVerdict, w
             raise RepairCheckRefused(request, "Use at most 10,000 characters for Not fixed.")
     state = ItemState.DELIVERED if verdict is ReportVerdict.WORKS else ItemState.WORKING
 
-    def check(item: ListItem, _: datetime) -> ListItem:
+    def check(item: ListItem, moment: datetime) -> ListItem:
         if not isinstance(revision, RepairRevision) or revision != item.repair_revision:
             raise RepairCheckRefused(request, "The repair changed. Open the item and check it again.")
         if verdict is ReportVerdict.NOT_FIXED and isinstance(item.owner, UnassignedOwner):
             raise RepairCheckRefused(request, "Assign an owner before sending Not fixed.")
-        return replace(item, state=state, next_step="")
+        if verdict is ReportVerdict.NOT_FIXED:
+            return replace(item, state=state, next_step="")
+        repaired = item.state_entered
+        facts = DeliveryFacts(item.next_step or item.title, "",
+                              f"nate pressed Works on {shown_time(moment, labeled=True)}")
+        status = delivery_status(facts, repaired if isinstance(repaired, datetime) else moment)
+        return replace(item, state=state, latest_status=status, next_step=NOTHING_OPEN)
+
+    def event(item: ListItem) -> FieldChange:
+        if verdict is ReportVerdict.NOT_FIXED:
+            return FieldChange("Updated", {"state": state, "next_step": ""})
+        return FieldChange("Updated", {"state": state, "latest_status": item.latest_status,
+                                       "next_step": item.next_step})
 
     action = (PageItemNotice(request, words, ReportVerdict.NOT_FIXED, origin=PageNoticeOrigin.STUDIO)
               if verdict is ReportVerdict.NOT_FIXED else PageRequest(request, ReportVerdict.WORKS, ""))
-    result = _change(keeper, identity, check, FieldChange("Updated", {"state": state, "next_step": ""}), PAGE_SOURCE,
-                     unread=False, page_action=action)
+    result = _change(keeper, identity, check, event, PAGE_SOURCE, unread=False, page_action=action)
     return result.item
 
 
@@ -5246,6 +5257,73 @@ def update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, source
     return _update(keeper, identity, changes, source=source, schedule_edits={}).item
 
 
+DELIVERED_MARK = "Done."
+NOTHING_OPEN = "Nothing is open."
+NOT_PROVED = "Live, not proved yet."
+DELIVER_COMMAND = "Use deliver with --how, --where and --proof to move an item to Delivered."
+FIXED_DELIVERY = "The Delivered status is fixed. Move the item to another state to change it."
+
+
+class DeliveryRule(Enum):
+    """Say how an update may write the Delivered state."""
+
+    FREE = "an internal write"
+    FIXED = "a CLI update: no move to Delivered, and no new status or next step on a Delivered item"
+    SCRIPTED = "the deliver command: no second delivery of a Delivered item"
+
+
+@dataclass(frozen=True)
+class DeliveryFacts:
+    """Hold what nate can now do, where, and the one real use that proved it."""
+
+    how: str
+    where: str
+    proof: str = ""
+
+
+def _fact(name: str, text: str) -> str:
+    fact = " ".join(text.split()).rstrip(".")
+    if not fact:
+        raise ListError(f"--{name} needs one sentence.")
+    return fact + "."
+
+
+def delivery_status(facts: DeliveryFacts, live_since: datetime) -> str:
+    """Build the fixed Delivered status: one line each for How, Where, When and Proof.
+
+    An empty where leaves the Where line out. An empty proof gives the not proved status.
+    """
+    lines = [f"How: {_fact('how', facts.how)}"]
+    if facts.where.strip():
+        lines.append(f"Where: {_fact('where', facts.where)}")
+    lines.append(f"When: Live since {shown_time(live_since, labeled=True)}.")
+    if not facts.proof.strip():
+        return "\n".join((NOT_PROVED, *lines))
+    return "\n".join((DELIVERED_MARK, *lines, f"Proof: {_fact('proof', facts.proof)}"))
+
+
+def delivered_status_lines(item: ListItem) -> tuple[str, ...]:
+    """Give the How, Where, When and Proof lines of a scripted Delivered status, or none."""
+    first, _, rest = item.latest_status.partition("\n")
+    if item.state not in (ItemState.DELIVERED, ItemState.DONE) or first != DELIVERED_MARK or not rest:
+        return ()
+    return tuple(rest.splitlines())
+
+
+def deliver(keeper: staff.StaffId, identity: str, facts: DeliveryFacts, *, source: str,
+            assigned_to: staff.StaffRow | AllItems = AllItems.INCLUDED) -> ListEdit:
+    """Move an item to Delivered with the fixed status that the script writes.
+
+    The when comes from the clock. Without a proof the item stays Working as live, not proved yet.
+    """
+    _ = _fact("where", facts.where)
+    status = delivery_status(facts, now())
+    changes: ItemChanges = ({"state": ItemState.DELIVERED, "latest_status": status, "next_step": NOTHING_OPEN}
+                            if facts.proof.strip() else {"state": ItemState.WORKING, "latest_status": status})
+    return _update(keeper, identity, changes, source=source, schedule_edits={}, assigned_to=assigned_to,
+                   delivery=DeliveryRule.SCRIPTED)
+
+
 def save_title(keeper: staff.StaffId, identity: str, request: str, before: str, title: str) -> ListItem:
     """Save the title at the shown value and keep a receipt for retries."""
     receipt = PageRequest(request, "edit-title", title, before)
@@ -5360,7 +5438,8 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             schedule_edits: ScheduleChanges, add_evidence: str = "",
             assigned_to: staff.StaffRow | AllItems = AllItems.INCLUDED,
             schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
-            say_schedule: bool = False, title_edit: PageRequest | NoPageRequest = NoPageRequest.ABSENT) -> ListEdit:
+            say_schedule: bool = False, title_edit: PageRequest | NoPageRequest = NoPageRequest.ABSENT,
+            delivery: DeliveryRule = DeliveryRule.FREE) -> ListEdit:
     scope: staff.StaffId | AllItems = AllItems.INCLUDED
     if assigned_to is not AllItems.INCLUDED:
         _check_producer_update_fields(changes)
@@ -5384,6 +5463,14 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED:
             raise ListError("use close to record closing words and a time")
+        if delivery is DeliveryRule.SCRIPTED and item.state is ItemState.DELIVERED:
+            raise ListError(FIXED_DELIVERY)
+        if delivery is DeliveryRule.FIXED and state is ItemState.DELIVERED:
+            if item.state is not ItemState.DELIVERED:
+                raise ListError(DELIVER_COMMAND)
+            if (changes.get("latest_status", item.latest_status) != item.latest_status
+                    or changes.get("next_step", item.next_step) != item.next_step):
+                raise ListError(FIXED_DELIVERY)
         changed = replace(item, **changes)
         if schedule_edits:
             if state is not ItemState.SCHEDULED:
@@ -7381,18 +7468,25 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     _ = tag_action.add_argument("--add")
     _ = tag_action.add_argument("--remove")
     _ = commands.add_parser("tags", help="list tags and open item counts")
-    for name in ("add", "update", "park", "unpark", "close", "reopen", "mark-read", "clean-evidence", "link", "unlink", "list"):
+    for name in ("add", "update", "deliver", "park", "unpark", "close", "reopen", "mark-read", "clean-evidence", "link",
+                 "unlink", "list"):
         command = commands.add_parser(name)
         if name != "list":
-            _ = command.add_argument("--source", required=name != "update")
+            _ = command.add_argument("--source", required=name not in ("update", "deliver"))
         if name in ("link", "unlink"):
             _ = command.add_argument("id")
             _ = command.add_argument("--review", dest="reviews", action="append", type=ReviewByShownId, default=[])
             _ = command.add_argument("--review-key", dest="reviews", action="append", type=ReviewByKey, default=[])
         elif name not in ("add", "list", "clean-evidence"):
             _ = command.add_argument("--id", required=True)
-        if name == "update":
+        if name in ("update", "deliver"):
             _ = command.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + " (defaults to morty's)")
+        if name == "deliver":
+            _ = command.add_argument("--how", required=True, help="one sentence: what nate can now do")
+            _ = command.add_argument("--where", required=True, help="one sentence: the page, command or machine")
+            _ = command.add_argument("--proof", default="",
+                                     help="one sentence: the one real use that proved it; without it the item stays "
+                                          + "Working as live, not proved yet")
         if name in ("add", "update"):
             _ = command.add_argument("--title", required=name == "add")
             _ = command.add_argument("--owner", required=name == "add")
@@ -7589,16 +7683,30 @@ def main(argv: list[str] | None = None) -> int:
             if assigned_to is not AllItems.INCLUDED:
                 _ = _update(keeper, identity, _cli_changes(args, record, add_evidence), source=source or "",
                             add_evidence=add_evidence or "", assigned_to=caller,
-                            schedule_edits=_cli_schedule_edits(args), schedule_scope=schedule_scope, say_schedule=True)
+                            schedule_edits=_cli_schedule_edits(args), schedule_scope=schedule_scope, say_schedule=True,
+                            delivery=DeliveryRule.FIXED)
                 return 0
             if source is None:
                 parser.error("update requires --source for morty")
             changed = _update(keeper, identity, _cli_changes(args, record, add_evidence), source=source,
                               add_evidence=add_evidence or "", schedule_edits=_cli_schedule_edits(args),
-                              schedule_scope=schedule_scope, say_schedule=True)
+                              schedule_scope=schedule_scope, say_schedule=True, delivery=DeliveryRule.FIXED)
             if isinstance(changed, UnchangedEdit):
                 return 0
             return notify_producer_assignment(changed.item, changed.before.producer, keeper, caller=caller.id)
+        if name == "deliver":
+            identity = _cli_item_id(cast(str, args.id))
+            keeper = _record_keeper(list_keeper.id, caller.id, identity, cast(staff.StaffId | None, args.keeper),
+                                    policy=_KeeperRouting.UPDATE)
+            facts = DeliveryFacts(cast(str, args.how), cast(str, args.where), cast(str, args.proof))
+            if assigned_to is not AllItems.INCLUDED:
+                delivered = deliver(keeper, identity, facts, source=source or "", assigned_to=caller)
+            elif source is None:
+                parser.error("deliver requires --source for morty")
+            else:
+                delivered = deliver(keeper, identity, facts, source=source)
+            print(f"{identity} {delivered.item.state.value}")
+            return 0
         if name == "top-priority":
             clear = cast(bool, args.clear)
             write_top_item = clear_top_priority if clear else make_top_priority
@@ -7645,6 +7753,8 @@ def main(argv: list[str] | None = None) -> int:
             _ = edit_reviews(keeper, identity, resolved, source=source)
         elif name == "add":
             changes = _cli_changes(args, record, add_evidence)
+            if changes.get("state") in (ItemState.DELIVERED, ItemState.DONE):
+                raise ListError(DELIVER_COMMAND)
             number = cast(dict[str, object], vars(args)).get("number")
             if assigned_to is not AllItems.INCLUDED:
                 if changes.get("producer", caller.id) != caller.id:
