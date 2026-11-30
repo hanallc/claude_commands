@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
 from functools import cache, partial
+from itertools import product
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
 from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsplit
@@ -212,12 +213,17 @@ SHOW_ALIASES = show_aliases()
 
 def list_chip(state: the_list.ItemState, *, parked: bool, open_question: bool,
               unread_delivery: bool = False, unread_answer: bool = False, open_ask: bool = False,
-              report: bool = False, question_item: bool = False, open_followup: bool = False) -> ListChip:
+              report: bool = False, question_item: bool = False, open_followup: bool = False,
+              waiting_for_answer: bool = True) -> ListChip:
     """Find the one status chip for this item."""
-    if open_followup:
+    open_question = state is not the_list.ItemState.CLOSED and (open_question or open_followup)
+    if open_question and not parked and (open_followup or waiting_for_answer
+                                         and not (unread_answer or open_ask or unread_delivery)):
         return ListChip.PRODUCER_ANSWERING
     if question_item and (state is the_list.ItemState.ANSWERED or unread_answer):
         return ListChip.ANSWERS
+    if open_question and parked and not (unread_answer or open_ask):
+        return ListChip.PARKED
     if state is the_list.ItemState.SCHEDULED:
         return ListChip.SCHEDULED
     if state == the_list.ItemState.REPAIRED:
@@ -231,6 +237,21 @@ def list_chip(state: the_list.ItemState, *, parked: bool, open_question: bool,
     queue = question_path.queue(base, unread_answer=unread_answer or open_ask, later=parked,
                                 unread_delivery=unread_delivery, waiting_for_answer=open_question)
     return CHIP_BY_QUEUE[queue]
+
+
+def list_chip_script() -> str:
+    """Give the browser the same chip outcomes for local row changes."""
+    chips = list(ListChip)
+    # Keep the flags in the order used by chipFor.
+    outcomes = {
+        state: [chips.index(list_chip(state, parked=parked, open_question=question, unread_delivery=delivery,
+                                      unread_answer=answer, open_ask=ask, report=report, question_item=native,
+                                      waiting_for_answer=waiting, open_followup=followup))
+                for native, report, ask, answer, delivery, question, waiting, followup, parked
+                in product((False, True), repeat=9)]
+        for state in the_list.ItemState
+    }
+    return f'const chipsByState={json.dumps(outcomes, separators=(",", ":"))};'
 
 
 class ListRecord(NamedTuple):
@@ -553,6 +574,11 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
     elif isinstance(content, the_list.GoNotDelivered):
         recipient = names.html(content.recipient, owner_name(names.members, content.recipient))
         body = "Go not delivered to " + recipient + by + ": " + item_text_html(content.ask.what)
+    elif isinstance(content, the_list.GoStateChanged):
+        ask = content.ask
+        body = f"Go request {html.escape(ask.ask_id)} is {html.escape(ask.state.replace('_', ' '))}" + by
+        if isinstance(ask.status, the_list.GoResult):
+            body += ": " + item_text_html(ask.status.result)
     elif isinstance(content, str):
         body = item_text_html(content) + by
     else:
@@ -842,6 +868,7 @@ def repair_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, repaired:
 
 
 MARK_READ_CLOSES_QUESTION = "Mark read closes this question."
+FEEDBACK_FORM = '<form method="post" data-feedback-form onsubmit="return false"'
 
 
 def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapshot, parking_label: str,
@@ -860,7 +887,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
         signature = route.signature if route is not None else the_list.ListQuestionRoute.CURRENT
         tooltip = (f'aria-description="{MARK_READ_CLOSES_QUESTION}" '
                    if entry.item.question_kind is the_list.QuestionItemKind.FROM_NATE else "")
-        return (f'<form method="post" data-feedback-form data-question-read data-read-receiver="{receiver}">'
+        return (FEEDBACK_FORM + f' data-question-read data-read-receiver="{receiver}">'
                 + signed_form_fields(entry, secret, ask_signature=signature) + '<input type="hidden" name="until" value="">'
                 + review_page.words_field(field, "words", 4, maxlength=10000)
                 + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
@@ -907,7 +934,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     tell = page_frame.send_button("Tell", page_frame.SendTo(recipient_name),
                                   'name="action" value="tell" disabled', show_receiver=True)
     studio_question = ' data-studio-question' if entry.item.question_kind is not the_list.NoQuestionItem.ORDINARY else ''
-    return (f'<form method="post" data-feedback-form{studio_question}>' + hidden
+    return (FEEDBACK_FORM + studio_question + '>' + hidden
             + f'<p data-parked-detail{parked}>{note}</p>'
             + '<div class="list-actions">' + remove + read + top
             + f'<div class="list-parking-actions">{start_now}<button name="action" value="unpark" id="unpark-{key}"{parked}>Unpark</button>'
@@ -1432,7 +1459,7 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
     key = html.escape(entry.key.replace('/', '-'), quote=True)
     note = 'Parked until ' + parking_label if parking_label else ''
     read = '<button name="action" value="read">Mark read</button>' if unread else ''
-    return ('<form method="post" data-feedback-form data-waiting-actions>' + signed_form_fields(entry, secret)
+    return (FEEDBACK_FORM + ' data-waiting-actions>' + signed_form_fields(entry, secret)
             + '<input type="hidden" name="words"><input type="hidden" name="until">'
             + f'<p data-parked-detail{parked}>{note}</p>'
             + '<div class="list-actions">' + read + top
@@ -1640,18 +1667,19 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     hidden_attr = ' hidden' if hidden else ''
     body = details(entry, today, secret, reviews, names, visibility, unread_answers, parking_label=parking_label,
                    schedule=schedule, mark=mark, progress=progress, routing=routing, linked_items=linked_items)
-    revision = detail_revision(item, body)
+    revision = detail_revision(item, body, secret)
     return (f'<tbody data-list-item{attrs} data-detail-revision="{revision}"{hidden_attr}><tr class="list-row">' + row
             + f'</tr><tr data-detail id="{panel}" hidden><td colspan="{len(HEADERS)}">'
             + body + '</td></tr></tbody>')
 
 
-def detail_revision(item: the_list.ListItem, body: str) -> str:
+def detail_revision(item: the_list.ListItem, body: str, secret: str) -> str:
     version = re.sub(r'<div data-list-review-links>.*?</div>', '', body, count=1, flags=re.DOTALL)
     # Keep the unread fingerprint in the detail revision.
     version = re.sub(r'(name="request" value=")[a-f0-9]{32}', r'\1', version)
     version = re.sub(r'(name="token" value=")[a-f0-9]{64}', r'\1', version)
-    return hashlib.sha256(f'{item.updated}\0{item.title}\0{version}'.encode()).hexdigest()
+    return hmac.new(secret.encode(), f'list-detail:{item.updated}\0{item.title}\0{version}'.encode(),
+                    hashlib.sha256).hexdigest()
 
 @dataclass(frozen=True)
 class ListQuestionDelivery:
@@ -1815,9 +1843,10 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     unread = item.unread_at
     unread_answers = the_list.unread_answer_ids(item)
     reading = status if status is not None else change_page.DeliveryStatus(review_link.review_root())
-    open_question = not scheduled and item.state != the_list.ItemState.CLOSED and the_list.has_open_question(item)
-    visibility = the_list.QuestionAttention() if scheduled else the_list.question_visibility(owner, item, reading)
-    waiting = open_question and isinstance(visibility, the_list.WaitingForAnswer)
+    open_question = item.state != the_list.ItemState.CLOSED and the_list.has_open_question(item)
+    visibility = (the_list.question_visibility(owner, item, reading) if open_question
+                  else the_list.QuestionAttention())
+    waiting = isinstance(visibility, the_list.WaitingForAnswer)
     members = staff.snapshot()
     open_ask = bool(the_list.answerable_asks(item, members))
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
@@ -1902,7 +1931,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
         if waiting:
             saved["waiting_details_html"] = body
         if include_detail:
-            revision = "action:" + detail_revision(item, body)
+            revision = "action:" + detail_revision(item, body, secret)
             saved.update(detail_html=body, detail_revision=revision)
     return saved
 
@@ -2024,13 +2053,17 @@ def save_schedule(keeper: staff.StaffId, identity: str, request: str, operation:
                                        action_words=feedback if operation is the_list.ScheduleOperation.REMOVE else "")
 
 
-def _signed_list_request(root: Path, fields: dict[str, list[str]]) -> tuple[staff.StaffId, str, str, ListFormRequestPrefix]:
+def _list_request(fields: dict[str, list[str]]) -> tuple[staff.StaffId, str, str, ListFormRequestPrefix]:
     keeper, identity = staff.StaffId(fields["keeper"][0]), fields["id"][0]
     if re.fullmatch(r"L[1-9]\d*", identity) is None:
         raise question_record.AnswerRefused("the List request does not match this page")
     prefix, retry = ListFormRequestPrefix.parse(fields["request"][0])
+    return keeper, identity, prefix.format() + retry, prefix
+
+
+def _signed_list_request(root: Path, fields: dict[str, list[str]]) -> tuple[staff.StaffId, str, str, ListFormRequestPrefix]:
+    keeper, identity, request, prefix = _list_request(fields)
     signed_prefix = prefix.format()
-    request = signed_prefix + retry
     expected = signed_token(form_secret(root), keeper, identity, signed_prefix)
     token = fields["token"][0].encode()
     if not secrets.compare_digest(token, expected.encode()):
@@ -2158,18 +2191,31 @@ def words_delivery_status(delivery: ListFeedbackDelivery) -> change_page.Deliver
     return change_page.DeliveryUnconfirmed()
 
 
-def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None = None, *,
-                review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
-                include_detail: bool = False,
-                top_priority: TopPriority = TopPriority.HIDDEN) -> tuple[ListActionSubmission, SavedActionState | None]:
-    """Accept signed item actions and save their notices."""
+_SCHEDULE_FORM_FIELDS = {"scope", "run", "schedule_words", "repeat", "schedule_revision"}
+
+
+def list_action_fields(body: str) -> dict[str, list[str]]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {"keeper", "id", "request", "token", "action", "words", "until"}
     if (not required <= fields.keys()
-            or fields.keys() - required - {"scope", "run", "schedule_words", "repeat", "schedule_revision"}
+            or fields.keys() - required - _SCHEDULE_FORM_FIELDS
             or any(len(values) != 1 for values in fields.values())):
         raise question_record.AnswerRefused("use the form on this page")
-    keeper, identity, request, prefix = _signed_list_request(root, fields)
+    return fields
+
+
+def validate_held_action(root: Path, body: str) -> None:
+    """Check the token before the server accepts the hold."""
+    _ = _signed_list_request(root, list_action_fields(body))
+
+
+def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None = None, *,
+                review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
+                include_detail: bool = False, accepted_hold: bool = False,
+                top_priority: TopPriority = TopPriority.HIDDEN) -> tuple[ListActionSubmission, SavedActionState | None]:
+    """Save an item action after the server checks its token."""
+    fields = list_action_fields(body)
+    keeper, identity, request, prefix = _list_request(fields) if accepted_hold else _signed_list_request(root, fields)
     action, words, until = fields["action"][0], fields["words"][0], fields["until"][0]
     if action == "remove":
         words = words if words.strip() else ""
@@ -2185,7 +2231,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     if action in {"schedule", "unschedule", "start-now", "remove", "park"}:
         submitted = SchedulePageAction.parse(fields)
     else:
-        if fields.keys() != required:
+        if fields.keys() & _SCHEDULE_FORM_FIELDS:
             raise question_record.AnswerRefused("use the form on this page")
         submitted = SchedulePageAction(the_list.ScheduleScope.UNSPECIFIED, 0, "", KeepRepeat.UNCHANGED)
     if edits_tags:
@@ -2960,18 +3006,18 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         return cell, owner.casefold(), normalize_search_text(owner)
 
     for index, (entry, parked, schedule) in enumerate(ordered_items):
-        scheduled = not isinstance(schedule, the_list.NoSchedule)
         owners.add(entry.item.owner)
         mark = top_priority_mark(TopPriority.SHOWN, members, entry.item)
         if mark is TopPriorityMark.TOP_ITEM:
             top_items.append(entry)
-        open_question = not scheduled and the_list.has_open_question(entry.item)
-        visibility = (the_list.QuestionAttention() if scheduled
-                      else the_list.question_visibility(entry.keeper, entry.item, status))
+        open_question = entry.item.state != the_list.ItemState.CLOSED and the_list.has_open_question(entry.item)
+        visibility = (the_list.question_visibility(entry.keeper, entry.item, status) if open_question
+                      else the_list.QuestionAttention())
         unread_answers = the_list.unread_answer_ids(entry.item)
         open_ask = bool(the_list.answerable_asks(entry.item, members))
         chip = list_chip(entry.item.state, parked=parked, open_question=open_question, open_ask=open_ask,
                          open_followup=the_list.has_open_followup(entry.item),
+                         waiting_for_answer=isinstance(visibility, the_list.WaitingForAnswer),
                          report=isinstance(entry.item.report, the_list.ListReport),
                          question_item=the_list.question_item(entry.item) is not the_list.NoQuestionItem.ORDINARY,
                          unread_delivery=the_list.unread_delivery(entry.item), unread_answer=bool(unread_answers))
@@ -3068,10 +3114,12 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-closed-keys="{html.escape(json.dumps([entry.key for entry in closed]), quote=True)}"'
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
                + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=picture_tabs)
+               + '<div class="studio-search">'
+               + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
+               + '</div>'
                + '<div data-record-filters>'
                + tag_filter(tag_totals, tag_all_count, selection.tags)
                + record_table.chip_row('Owner', owner_chips, owner_selected, encode_values=True)
-               + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
                + '</div>'
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
@@ -3311,14 +3359,14 @@ font-weight:600;cursor:pointer}
 .list-table [data-parked]:not([data-parked="false"]) [data-list-check]{display:none}
 .list-table .list-row.open :is([data-parked-note],[data-scheduled-note]){display:none}
 .list-state.scheduled{color:light-dark(#12666d,#62d7dd);background:light-dark(#e7f7f8,#103238)}
-.list-park [data-later-menu]{width:min(34rem,calc(100vw - 32px));max-height:calc(100dvh - 32px);overflow:auto;
+.list-park [data-later-menu]{max-height:calc(100dvh - 32px);overflow:auto;
  transform:translate(var(--list-picker-x,0px),var(--list-picker-y,0px))}
-.list-park [data-later-menu] [data-later-preset]{display:block;width:calc(50% - 12px);margin:6px 6px 4px}
+.list-park [data-later-menu] [data-later-preset]{display:block;width:calc(100% - 12px);margin:6px 6px 4px}
 .list-park [data-later-custom]:not([hidden]){display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px 12px;align-items:start}
 .list-park[data-park-only] [data-later-custom]:not([hidden]){grid-template-columns:minmax(0,1fr)}
 .list-park .later-save{grid-column:1 / -1}
 .list-schedule-fields{display:grid;gap:6px;min-width:0}
-.list-schedule-fields small{color:var(--ink-2)}
+.list-schedule-fields small{color:var(--ink-2);contain:inline-size;overflow-wrap:anywhere}
 .list-schedule-fields textarea{width:100%;box-sizing:border-box;margin:0;resize:vertical}
 :is(.list-schedule-fields,.list-schedule-dialog) :is(select,input:not([type=radio])){
  font:inherit;padding:5px 7px;min-width:0;max-width:100%;border:1px solid var(--line);
@@ -3346,12 +3394,10 @@ font-weight:600;cursor:pointer}
 .list-schedule-dialog [data-weekday]{border-radius:50%;min-width:34px}
 :is([data-schedule-status],[data-dialog-status],[data-repeat-start-status]):empty{display:none}
 @media(max-width:1100px){
- .list-park [data-later-menu]{width:min(20rem,calc(100vw - 32px))}
  .list-park [data-later-custom]:not([hidden]){grid-template-columns:minmax(0,1fr)}
- .list-park [data-later-menu] [data-later-preset]{width:calc(100% - 12px)}
 }
 @media(max-width:620px){
- .list-park [data-later-menu]{position:fixed;inset:16px;bottom:auto;width:auto;max-width:none;transform:none}
+ .list-park [data-later-menu]{position:fixed;inset:16px auto auto 16px;max-width:calc(100% - 32px);transform:none}
  .list-parking-actions{flex-wrap:wrap;justify-content:flex-end}
 }
 .list-table:has([data-later-menu]:not([hidden]),.list-eta:focus-visible),
@@ -3777,9 +3823,7 @@ SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame
           + review_legacy.SHOW_ALIAS_SCRIPT
           + review_page.REVIEW_FORM_SCRIPT
           + record_table.DATE_TIME_SCRIPT + '''(() => {
-''' + question_path.queue_script() + TAG_SCRIPT + '''
-const queuesByState=''' + json.dumps(QUEUE_BY_STATE) + ''';
-const chipsByQueue=''' + json.dumps(CHIP_BY_QUEUE) + ''';
+''' + list_chip_script() + TAG_SCRIPT + '''
 const newAnswerMarkup=''' + json.dumps(question_path.NEW_ANSWER_HTML) + ''';
 const shows=''' + json.dumps(list(ListChip)) + r''';
 const showAliases=''' + json.dumps(SHOW_ALIASES) + r''';
@@ -3811,21 +3855,18 @@ const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
 const chipFor=data=>{
  if(data.undoPending==='true' || data.sendHeld!==undefined) return;
- if(data.openFollowup==='true') return 'producer-answering';
- if(questionNeedsRead(data)) return 'answers';
- if(data.state==='Closed') return;
- if(data.state==='Repaired') return 'needs-me';
- if(data.state==='Scheduled') return 'scheduled';
- const parked=isParked(data);
- if(data.questionItem!==undefined && !parked){
-  if(data.state==='Waiting for nate') return 'questions';
-  if(data.state==='Working') return 'working';
- }
- const queue=data.report && data.state==='Delivered' ? queuesByState.Done : queuesByState[data.state];
- return chipsByQueue[questionQueue(queue,data.openAsk==='true' || data.unread==='true' && data.unreadAnswer==='true',
-  parked,data.unreadDelivery==='true',data.openQuestion==='true')];
+ const native=data.questionItem!==undefined;
+ const unreadAnswer=(native || data.unread==='true') && data.unreadAnswer==='true';
+ const index=256*native+128*Boolean(data.report)+64*(data.openAsk==='true')+32*unreadAnswer+
+  16*(data.unreadDelivery==='true')+8*(data.openQuestion==='true')+4*(data.waitingForAnswer==='true')+
+  2*(data.openFollowup==='true')+Number(isParked(data));
+ const chip=shows[chipsByState[data.state]?.[index]];
+ if(data.state!=='Closed' || chip==='answers') return chip;
 };
 let content=document.querySelector('[data-list]');
+function hiddenListControl(control){
+ return control.closest('[data-list-item][hidden],[data-list-item] [data-detail][hidden],[data-record-motion]');
+}
 /** @type {{item: HTMLTableSectionElement, latest: HTMLTableSectionElement, session: number, revision: string} | undefined} */
 let pendingStudioQuestionUpdate;
 const listAliases=new WeakMap();
@@ -4094,7 +4135,9 @@ const repairRequests=(()=>{
     const delivered=state==='delivered' && !result.send_failure && !result.delivery_pending;
     return {result,delivered,clearDraft:delivered && complete(key,id,true)};
    }
-   if(response.status===400 && state==='refused' && !accepted){
+   const refused=response.headers?.get('X-Send-Hold')==='refused' ||
+    response.status>=400 && response.status<500 && result?.reason && !listHoldMissing(response,result);
+   if(!accepted && (state==='refused' || refused)){
     complete(key,id,false);
     return {refusal:result.reason};
    }
@@ -4149,6 +4192,14 @@ const unparkMessages={
  expired:'Parking time already expired',
  no_active_parking:'No active parking time to clear',
 };
+const listTokenRefusal='the List token does not match this page';
+function listHoldMissing(response,result){
+ return result?.hold_state===reviewHeldMissing || response.headers?.get('X-Send-Hold-Outcome')==='missing';
+}
+function unsentListWords(reason,words){
+ if(!words?.trim()) return reason;
+ return reason+(/[.!?]$/.test(reason) ? ' ' : '. ')+'Your words were not sent.';
+}
 function restoreEvidenceDetails(fresh){
  const opened=new Map();
  for(const details of content.querySelectorAll('.log-evidence[open]')){
@@ -4547,7 +4598,20 @@ function sizeListColumns(){
  content.style.setProperty('--list-next-step-width',nextStepWidth+'px');
 }
 addEventListener('resize',sizeListColumns);
+const wideStudio=matchMedia('(width > 640px) and (height > 500px)');
+function alignStudioSearch(){
+ const tabs=content.querySelector('.studio-tabs .record-filter-row>div');
+ const search=content.querySelector('.studio-search .record-filter-words');
+ const count=tabs.children.length;
+ const tabWidth=tabs.firstElementChild?.offsetWidth ?? 0;
+ const gap=parseFloat(getComputedStyle(tabs).columnGap);
+ const reserve=parseFloat(getComputedStyle(search).getPropertyValue('--studio-search-gap'));
+ const width=count*tabWidth+Math.max(0,count-1)*gap+search.offsetWidth+reserve;
+ content.toggleAttribute('data-studio-inline-search',wideStudio.matches && count>0 && width<=content.clientWidth);
+}
+addEventListener('resize',alignStudioSearch);
 function bindListControls(){
+ alignStudioSearch();
  bindListTags();
  const ownerNames=content.querySelectorAll('.list-owner-name');
  ownerNameWidth=0;
@@ -5271,6 +5335,7 @@ function bindFeedbackForm(form,view=tableView){
    let saved=false,refused=false,retried=false,stale=false,focusParkedAfterClose=false,focusDraft=false,nextForm;
    let removeConfirmedClosed=false;
    let refreshQuestionUpdate=false;
+   let refreshListToken=false;
    let repairDelivered=false;
    const clearsUnread=action==='read' || usesWords && (!asksQuestion || item.dataset.questionItem===undefined);
    const unreadBefore=item.dataset.unread,wasVisible=!item.hidden;
@@ -5365,9 +5430,12 @@ function bindFeedbackForm(form,view=tableView){
      if(questionRead) throw new Error(reviewUnreadableSave);
      throw error;
     });
+    const holdRefused=response.headers?.get('X-Send-Hold')==='refused';
+    if(holdRefused) refused=true;
+    if(listHoldMissing(response,result)) refused=false;
     if(questionRead && response.status===404 && result?.hold_state===reviewHeldUndone) throw new SendUndone();
-    if(questionRead) refused=!response.ok && response.status<500 &&
-     result?.hold_state!==reviewHeldMissing && !result?.failure_attempt;
+    if(questionRead) refused=holdRefused || (!response.ok && response.status<500 &&
+     !listHoldMissing(response,result) && !result?.failure_attempt);
     if(questionRead && response.ok && result?.words_saved!==true){
      throw new Error(reviewUnreadableSave);
     }
@@ -5387,7 +5455,8 @@ function bindFeedbackForm(form,view=tableView){
     delete item.dataset.undoPending;
     if(priorityWithWords){
      const matches=result?.priority_request===data.get('request');
-     refused=response.status===409 && matches && result.priority_outcome==='not_saved';
+     refused=holdRefused || (response.status===400 && Boolean(result?.reason)) ||
+      (response.status===409 && matches && result.priority_outcome==='not_saved');
      if(refused){
       forgetPriorityWords(key,data.get('request'));
       bindActionWordsRetries(item,form);
@@ -5500,6 +5569,7 @@ function bindFeedbackForm(form,view=tableView){
     });
    }catch(error){
     stale=!currentRequest();
+    refreshListToken=refused && error.message===listTokenRefusal;
     // An undone send saved nothing, so the item returns to its state before Send and keeps the words.
     const undone=error instanceof SendUndone;
     const unknownRead=questionRead && !saved && !refused && !undone;
@@ -5569,7 +5639,8 @@ function bindFeedbackForm(form,view=tableView){
      if(restore) restoreLink?.();
      if(!confirmedByReadback){
       if(!stale && (refused || hidUnread) && !view.opened.size) view.openCard(key);
-      if(!refreshQuestionUpdate){
+      const refusedWords=data.get('words') || data.get('schedule_words');
+      if(!refreshQuestionUpdate || refusedWords?.trim()){
        const prefix=refused ? 'Not saved: ' : repairRequests.get(key)?.accepted && rejectsRepair
         ? 'Delivery not confirmed: ' : 'Save not confirmed: ';
        const label='Item '+item.dataset.number;
@@ -5578,7 +5649,8 @@ function bindFeedbackForm(form,view=tableView){
         view.showActionResult(item,undefined,label,
          {kind:'failure',message:reviewSaveUnknown,hiddenMessage:label+': '+reviewSaveUnknown});
        }else{
-        const message=undone ? error.message : prefix+error.message;
+        const reason=refused ? unsentListWords(error.message,refusedWords) : error.message;
+        const message=undone ? error.message : prefix+reason;
         view.showActionResult(item,submission,label,{kind:undone ? 'undone' : 'failure',message});
        }
       }
@@ -5658,7 +5730,7 @@ function bindFeedbackForm(form,view=tableView){
       }
      }
     }
-    refreshAfterListSave(latestRequest() && (refreshQuestionUpdate || changesPriority || action==='remove' || stale || Boolean(view.deliveryRequest()) ||
+    refreshAfterListSave(latestRequest() && (refreshListToken || refreshQuestionUpdate || changesPriority || action==='remove' || stale || Boolean(view.deliveryRequest()) ||
       (saved && (changesParking || item.dataset.waitingForAnswer!=='true')) ||
       (!saved && (refused && asksQuestion || !refused && (parkingReceipt || action==='remove')))));
    }
@@ -5668,6 +5740,7 @@ function bindFeedbackForm(form,view=tableView){
   };
   form.addEventListener('submit',event=>{
    event.preventDefault();
+   if(hiddenListControl(form)) return;
    void submit(event.submitter);
   });
 }
@@ -5862,7 +5935,7 @@ document.addEventListener('submit',async event=>{
  button.disabled=true;
  startListSave();
  const submission=view.startAction(item);
- let saved=false,refused=false;
+ let saved=false,refused=false,refreshListToken=false;
  try{
   const response=await fetch(form.action,{method:'POST',body:data});
   refused=!response.ok && response.status<500;
@@ -5885,13 +5958,15 @@ document.addEventListener('submit',async event=>{
   }
  }catch(error){
   button.disabled=false;
+  const reason=error instanceof Error ? error.message : String(error);
+  refreshListToken=refused && reason===listTokenRefusal;
   view.showActionResult(item,submission,'Item '+item.dataset.number,
-   {kind:'failure',message:'Not sent: '+(error instanceof Error ? error.message : String(error))});
+   {kind:'failure',message:refused ? 'Not sent: '+unsentListWords(reason,data.get('words')) : 'Send not confirmed: '+reason});
   if(!refused && data.get('words').trim())
    void checkActionWords(item,submission,data,{...wordsPath,unknown:true});
  }finally{
   saving--;
-  refreshAfterListSave(saved);
+  refreshAfterListSave(saved || refreshListToken);
  }
 });
 let listCounts=null,reviewSaveVersion=0;
@@ -6393,6 +6468,11 @@ function studioReviewCard(link,row){
  if(!key || (!marked && !JSON.parse(row.dataset.listReviewKeys).includes(key))) return;
  return new URL(reviewPagePath+'?'+new URLSearchParams({body:key,view:'card',from:studioCardSource}),location.href).href;
 }
+document.addEventListener('click',event=>{
+ if(!(event.target instanceof Element) || !hiddenListControl(event.target)) return;
+ event.preventDefault();
+ event.stopPropagation();
+},true);
 document.addEventListener('click',event=>{
  const link=event.target instanceof Element && event.target.closest('a[href]');
  if(!link || event.defaultPrevented || event.button!==0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;

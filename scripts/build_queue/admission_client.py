@@ -524,14 +524,15 @@ def report_prerequisite(request: wire.PrerequisiteReport, *, unit: str = "", rep
     raise wire.AdmissionUnavailable("invalid prerequisite answer")
 
 
-def cancel_placement(request: wire.CancelPlacement, *, unit: str = "") -> wire.Ok:
+def cancel_placement(request: wire.CancelPlacement, *, unit: str = "") -> wire.Ok | wire.DispatchStatus:
+    """Cancel a placement. A DispatchStatus answer keeps an AWS claim current until its provider settles."""
     try:
         reply = _query(request)
     except wire.AdmissionUnavailable as error:
         if (line := replaced_line(error.reason, unit)) is not None:
             raise RunReplaced(line) from error
         raise
-    if isinstance(reply, wire.Ok):
+    if isinstance(reply, (wire.Ok, wire.DispatchStatus)):
         return reply
     raise wire.AdmissionUnavailable("invalid cancellation answer")
 

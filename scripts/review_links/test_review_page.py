@@ -2044,8 +2044,8 @@ function installCardTransport(view){
         created = cache.create_submission(replace(request, evidence=evidence))
         self.assertEqual(created.saved.details.evidence, evidence)
         card = cache.get().body(created.key)
-        self.assertIn(b'Page data', card)
-        self.assertIn(b'Open &lt;1&gt;', card)
+        self.assertNotIn(b'<h3>Page data</h3>', card)
+        self.assertNotIn(b'Open &lt;1&gt;', card)
         answered = change_page.answer_item(created.saved.key, 'The display is correct.', created.saved.reply_token, self.status)
         self.assertTrue(answered)
         self.assertNotIn(created.key, {item.key for item in review_items.read_open(self.root)})
@@ -2063,7 +2063,7 @@ function installCardTransport(view){
                          (the_list.ReportKind.INVESTIGATION, created.key, request.words))
         self.assertEqual(record.answer, 'The display is correct.')
 
-    def test_bug_card_shows_captured_page_state_and_screenshot(self) -> None:
+    def test_bug_card_shows_the_screenshot_without_page_details_or_data(self) -> None:
         owner = self.ready_submission_recipient()
         _ = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.review.owner={owner.id}\n")
@@ -2082,11 +2082,9 @@ function installCardTransport(view){
         snapshot = review_page.build_snapshot(self.root)
         self.assertEqual(snapshot.records[created.key].state, review_items.ReviewState.WAITING)
         card = snapshot.body(created.key).decode()
-        self.assertIn('<details><summary>Page details</summary><dl class="page-state">', card)
-        self.assertIn('<dt>Page</dt><dd>Review</dd>', card)
-        self.assertIn('<dt>Filters</dt><dd>Type All · State Open · Owner &lt;builds&gt;</dd>', card)
-        self.assertIn('<dt>Render time</dt><dd>2.40 s</dd><dt>Errors</dt><dd>1 error line</dd>', card)
-        self.assertIn('</dl></details><figure><a data-image-zoom href="', card)
+        self.assertNotIn('<h3>Page data</h3>', card)
+        self.assertNotIn('<summary>Page details</summary>', card)
+        self.assertIn('<figure><a data-image-zoom href="', card)
         self.assertIn(f'id={review_submissions.PAGE_SCREENSHOT.id}" loading="lazy" alt="Screenshot of Review"', card)
         self.assertIn('<figcaption>Screenshot of Review</figcaption>', card)
 
@@ -8384,8 +8382,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     write(target, content, mode=mode)
 
                 def reject_feedback(recipient: staff.StaffId, sender: str, message: str, *, key: str = "",
-                                    urgent: bool = False) -> None:
-                    self.assertFalse(urgent)
+                                    **_options: str) -> None:
                     nonlocal original_sends
                     if message == original_message:
                         original_sends += 1
@@ -8430,8 +8427,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 seen: list[str] = []
 
                 def relay(_address: str, _sender: str, message: str, *, key: str, recipient_key: str,
-                          urgent: bool = False) -> None:
-                    self.assertFalse(urgent)
+                          **_options: str) -> None:
                     self.assertTrue(recipient_key)
                     seen.append(key)
                     if key not in sent:
@@ -11871,7 +11867,14 @@ Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
   row.querySelector('.list-toggle').click();
   const form=await readyReviewCard(row);
   form.querySelector('[data-later-toggle]').click();
+  const menu=form.querySelector('[data-later-menu]');
+  const originalWidth=menu.offsetWidth;
+  menu.querySelector('[data-later-preset="week"] small').textContent='Wednesday at 09:00';
+  check(menu.offsetWidth>originalWidth,'A longer preset makes Later wider.');
   form.querySelector('[data-later-choose]').click();
+  const bounds=menu.getBoundingClientRect();
+  check(bounds.left>=0 && bounds.right<=document.documentElement.clientWidth,
+   'The Later picker fits inside the viewport: '+JSON.stringify(bounds));
   const previous=form.querySelector('[data-later-month-step="-1"]');
   const grid=form.querySelector('[data-later-grid]');
   previous.focus();
@@ -11884,7 +11887,9 @@ Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         markup = source.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>')
-        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
+        for width in (1440, 390):
+            with self.subTest(width=width):
+                self.assertEqual(self.firefox_probe_results(markup.encode(), width=width), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_time_displays_and_saves_24_hour_time(self) -> None:

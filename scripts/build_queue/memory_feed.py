@@ -716,15 +716,20 @@ def gate_placement_notes(step: admission_records.WaitingStep | admission_records
     candidates = tuple(row for row in cast(tuple[object, ...], recorded)
                        if isinstance(row, placement.CandidateEligibility)
                        and not isinstance(row.eligibility, placement.FixedExclusion))
-    guest = tuple(candidate.eligibility for candidate in candidates if candidate.destination.target == MAC_LINUX_TARGET)
-    if not guest:
+    if not any(candidate.destination.target == MAC_LINUX_TARGET for candidate in candidates):
         return None
-    reason = ""
-    if not any(isinstance(state, placement.AllowedHost) for state in guest):
-        reason = next((state.reason for state in guest if not isinstance(state, placement.AllowedHost)), "")
+    # Each AWS or guest target that refused the step gives its recorded reason, in route order.
+    refused: dict[str, str] = {}
+    for candidate in candidates:
+        target = candidate.destination.target
+        if target in refused or not (candidate.destination.provider == "scaler" or target == MAC_LINUX_TARGET):
+            continue
+        states = tuple(row.eligibility for row in candidates if row.destination.target == target)
+        if not any(isinstance(state, placement.AllowedHost) for state in states):
+            refused[target] = next((state.reason for state in states if not isinstance(state, placement.AllowedHost)), "")
     named = RunsOn(tuple(dict.fromkeys(candidate.destination.target for candidate in candidates)))
     return {"runs_on": named.text(), "targets": list(named.targets), "mac_text": "",
-            "because": f"{MAC_LINUX_TARGET}: {reason}" if reason else ""}
+            "because": "; ".join(f"{target}: {reason}" for target, reason in refused.items() if reason)}
 
 
 def step_target_notes(step: admission_records.WaitingStep | admission_records.RunningStep,
@@ -1686,6 +1691,19 @@ def step_page_owner(step: admission_records.RunningStep | admission_records.Wait
             return StepPageOwner(current, caller, unit=staff_unit(current, missing="—"))
     identity = feed_step_labels(step, labels, runners)
     return StepPageOwner(replace(identity, showrunner="", unit=""), caller)
+
+
+def between_steps_run_row(step: admission_records.RunningStep, memory: admission_records.UnownedSliceMemory,
+                          owner: StepPageOwner, names: StepNames,
+                          row_progress_reading: RowProgress | TokenWaitProgress | NoProgress) -> RunRow:
+    """Show a live queue run between its steps with its owner, in the form of a hold between steps."""
+    assert isinstance(activity := memory.activity, ScopeProcesses) and isinstance(run := activity.run, LiveBuildRun)
+    return {**process_row_labels(ProcessName(leftover_program(step.pid, activity.program))),
+            **owner.fields(), "between_steps": True, "state": "", "pid": run.pid,
+            "detail": SWAP_NAMES["between"], "used": gib(memory.bytes), "run_folder": RunFolderNotReported(),
+            "counted": 0.0, "reserved": 0.0, "started_at": step.started_at, "progress": row_progress_reading,
+            "queued": False, "keep_text": "", "group": "", "parts": [],
+            **job_notes(NotGateStep(), names, kind="between-steps")}
 
 
 def mac_build_units(builds: Sequence[queue_view.MacBuild],
@@ -3747,6 +3765,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         for index, view in program_memory.views(trace_rows, trace_reservations, explanation.now, host_name()):
             walk[index]["program_memory"] = view
     groups: dict[str, list[RunRow]] = {}
+    # One run has one row: a run that shows through its hold or its step needs no scope row (List 718).
+    run_rows = {row["pid"] for row in walk if isinstance(row["pid"], int)}
     remote_groups: set[str] = set()
     guest_placements: set[str] = set()
     guest_start_limit_seconds: float | None = None
@@ -3831,6 +3851,14 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             continue
         if isinstance(memory, admission_records.UnownedSliceMemory):
             if not isinstance(admission_records.recorded_service_state(memory), NotServiceSlice) or memory.diagnostic:
+                continue
+            if isinstance(memory.activity, ScopeProcesses) and isinstance(memory.activity.run, LiveBuildRun):
+                # A live queue run between steps is the queue's own work, not an unowned process (List 718).
+                if memory.activity.run.pid in run_rows:
+                    continue
+                walk.append(between_steps_run_row(step, memory, owner, names,
+                                                  row_progress((step,), progress.TOKEN_WAIT_REASON,
+                                                               memory_paused=memory_paused)))
                 continue
             description = "Memory these processes hold. The queue did not start them."
             if isinstance(memory.activity, ScopeProcesses):
