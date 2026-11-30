@@ -2041,6 +2041,8 @@ class WaiterClaimDisposition(Enum):
 
 BeforeLaunchRefusal = placement.PrelaunchRefused | execution_identity.HanaCommandAdmissionRefused
 SCALER_SETTLEMENT_REQUESTED = placement.AttemptDeclined("scaler settlement requested")
+# A cancelled AWS claim stays current until the provider settlement closes it.
+AWS_CANCEL_PENDING = "provider settlement remains pending"
 GUEST_SETTLEMENT_REQUESTED = placement.AttemptDeclined("Mac Linux settlement requested")
 
 
@@ -7136,6 +7138,15 @@ done
         self._close_for_report(replace(saved, terminal_report=terminal), terminal, persist_change=persist_change)
         return True
 
+    def _cancel_aws_claim(self, saved: records.SavedPlacementAssignment, reason: str) -> bool:
+        """Record the cancel of a consumed AWS claim, and report whether the provider settlement closed it."""
+        if isinstance(saved.terminal_report, placement.NoTerminalReport):
+            key = execution_identity.attempt_key(saved.assignment.episode, saved.assignment.attempt)
+            saved = replace(saved, terminal_report=placement.TerminalAttemptReport(placement.AttemptCancelled(reason),
+                placement.DispatchPathPending(AWS_CANCEL_PENDING), self.clock.now()))
+            self.assignments[key] = saved
+        return self._settle_aws_dispatch(saved, persist_change=False)
+
     def _request_settlement(self, request: wire.SettlementRequest) -> wire.Ok | wire.Refused:
         assignment = request.assignment
         key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
@@ -7430,6 +7441,10 @@ done
                     _ = self.placement_request_digests.pop(request.episode, None)
                     self._remove_waiter(self.waiters.get(request.episode),
                                         claim_disposition=WaiterClaimDisposition.RETURN)
+                elif _holds_scaler_slot(saved) and not self._cancel_aws_claim(saved, request.reason):
+                    self._schedule_pass()
+                    self.persist()
+                    return [self._placement_status(saved.assignment, AWS_CANCEL_PENDING, check_lifetime=False)]
                 self._prune_host_evidence()
             self._schedule_pass()
             self.persist()
