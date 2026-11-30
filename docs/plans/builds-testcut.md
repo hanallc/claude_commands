@@ -432,7 +432,7 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 
 **Gotcha:** the cProfile showed about 40 s in `dotted` and `calls_in`; on AWS it was 0.8 s. Small-call walker work in a profile overstates the AWS gain far more than 7 times.
 
-### Phase 15 — Round 14: a failed module reruns only its failed tests (List 887)  · status: in progress
+### Phase 15 — Round 14: a failed module reruns only its failed tests (List 887)  · status: done
 
 #### Work Order
 
@@ -460,6 +460,8 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 - builds 14:46 EST: List 887 first; the test_list_page split (phase 16) waits behind it. Send builds the time on main as an estimate with the hour.
 
 **Acceptance gate:** a gate fixture with a module of two tests, one failing in the first run, reruns that one test only and passes. A class setup failure reruns the whole module. The existing rerun tests pass. `basedpyright` on the changed files prints `0 errors, 0 warnings, 0 notes`. The Round flow `--affected` run on the tip is green.
+
+**Result:** `--affected` on 282c7887fa (gate-57214877, 748 of 960 modules) is green. In that run, review_links/test_list_page.py failed one test; its rerun ran that test only, 13.73 s against 326.41 s for the whole module. The first run on 5e36c00458 found four tests that expected a whole-module rerun; 282c7887fa updates them.
 
 ### Phase 16 — Round 15: test_list_page runs as three modules  · status: todo
 
