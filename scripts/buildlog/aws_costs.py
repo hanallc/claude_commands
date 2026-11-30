@@ -536,7 +536,8 @@ def read_saved_costs(instant: int) -> AwsCosts:
     except SPEND_READ_ERRORS:
         settings = None
     try:
-        readings = book.read_bills()
+        # A bill day shows as the bill only after the reads settle it; until then it is an estimate.
+        readings = book.shown_bills(book.read_bills(), settings, instant) if settings is not None else ()
     except SPEND_READ_ERRORS:
         readings = ()
     try:

@@ -127,6 +127,14 @@ class BoxRate:
     source: str
 
 
+def cap_rate(usd_per_hour: Decimal) -> BoxRate:
+    """Price a box at its Spot bid ceiling."""
+    return BoxRate(usd_per_hour, 'spot_max_usd_per_hour')
+
+
+SAVED_SPOT_PRICE = 'saved Spot price'
+
+
 @dataclass(frozen=True)
 class GateAllowance:
     usd: Decimal
@@ -536,6 +544,15 @@ def read_spot_quotas(directory: Path) -> tuple[SpotQuota, ...]:
            for row in quotas for limit in (row.standard_vcpus, row.gpu_vcpus, row.p_vcpus)):
         raise ValueError('The regional Spot quota snapshot has invalid rows')
     return quotas
+
+
+def lowest_spot_prices(prices: Iterable[RegionalSpotPrice]) -> dict[tuple[str, str], Decimal]:
+    """The lowest zone price of each type and region."""
+    lowest: dict[tuple[str, str], Decimal] = {}
+    for row in prices:
+        key = (row.instance_type, row.region)
+        lowest[key] = min(lowest.get(key, row.usd_per_hour), row.usd_per_hour)
+    return lowest
 
 
 def write_spot_prices(directory: Path, prices: Sequence[RegionalSpotPrice]) -> None:
@@ -1866,10 +1883,9 @@ class _BillRates:
     allowance_days: tuple[str, ...] = ()
     allowances: tuple[_AllowanceRate | _AllowanceRatesUnavailable, ...] = ()
 
-    def for_day(self, day: str, fallback: Decimal) -> BoxRate:
+    def for_day(self, day: str, fallback: BoxRate) -> BoxRate:
         """Select the day's rate without reading the bill history again."""
-        return (self.rates[max(0, bisect_right(self.days, day) - 1)] if self.days
-                else BoxRate(fallback, 'spot_max_usd_per_hour'))
+        return self.rates[max(0, bisect_right(self.days, day) - 1)] if self.days else fallback
 
     def allowance_for_day(self, day: str) -> _AllowanceRate | _AllowanceRatesUnavailable:
         """Select non-compute rates with the same bill day rule."""
@@ -2000,7 +2016,7 @@ def _correct_allowance_estimates(state: LedgerEvidence, readings: Sequence[Charg
 def box_rate(readings: Sequence[ChargeRead], instance_type: str, fallback: Decimal, now: int, day: str, *,
              region: str = '') -> BoxRate:
     """Use the day's bill, the nearest earlier bill, or the oldest available bill."""
-    return _bill_rates(readings, instance_type, now, region).for_day(day, fallback)
+    return _bill_rates(readings, instance_type, now, region).for_day(day, cap_rate(fallback))
 
 
 def gate_rate(readings: Sequence[ChargeRead], instance_type: str, fallback: Decimal, now: int, day: str,
@@ -2008,7 +2024,7 @@ def gate_rate(readings: Sequence[ChargeRead], instance_type: str, fallback: Deci
     """Use the box region or reserve the highest configured regional rate for the day."""
     regions = (region,) if region else conf.read_or_repository('cloud_gate').words('regions')
     return max((box_rate(readings, instance_type, fallback, now, day, region=item) for item in regions),
-               key=lambda rate: rate.usd_per_hour, default=BoxRate(fallback, 'spot_max_usd_per_hour'))
+               key=lambda rate: rate.usd_per_hour, default=cap_rate(fallback))
 
 
 def box_cost(rate: BoxRate, running_seconds: int, minimum_seconds: int) -> Decimal:
@@ -2057,7 +2073,7 @@ def _gate_compute_charges(reservation: GateReservation, now: int, minimum_second
                           reserve: bool) -> tuple[ChargedInterval, ...]:
     end = (min(now, reservation.state.at) if isinstance(reservation.state, GateTerminated)
            else max(now, reservation.expires) if reserve else now)
-    rate = reservation.rate if reservation.rate.source != 'not priced' else BoxRate(reservation.usd_per_hour, 'spot_max_usd_per_hour')
+    rate = reservation.rate if reservation.rate.source != 'not priced' else cap_rate(reservation.usd_per_hour)
     rates = dict(reservation.day_rates)
     return day_compute_intervals(reservation.at, end, minimum_seconds, lambda day: rates.get(day, rate),
                                  source='gate:' + reservation.attempt)
@@ -2081,7 +2097,7 @@ def hana_intervals(state: LedgerEvidence, now: int, minimum_seconds: int, *,
             continue
         rates = _bill_rates(readings, row.instance_type, now, row.region) if row.instance_type else _BillRates((), ())
         intervals.extend(day_compute_intervals(row.at, end, minimum_seconds,
-            lambda day, rate=row.usd_per_hour, index=rates: index.for_day(day, rate), source='Hana compute'))
+            lambda day, rate=row.usd_per_hour, index=rates: index.for_day(day, cap_rate(rate)), source='Hana compute'))
     for row in state.hana_storage:
         end = min(now, row.state.at) if isinstance(row.state, HanaExposureClosed) else (
             period_bounds(datetime.fromtimestamp(horizon, zone).date(), zone)[1] if reserve else now)
@@ -2103,7 +2119,7 @@ def older_compute_intervals(intervals: Sequence[ChargedInterval], readings: Sequ
     rates = _bill_rates(readings, settings.instance_type, now)
     return tuple(charge for row in lifetimes for charge in day_compute_intervals(
         row.start, row.end, settings.box_minimum_seconds,
-        lambda day: rates.for_day(day, settings.spot_max_usd_per_hour)))
+        lambda day: rates.for_day(day, cap_rate(settings.spot_max_usd_per_hour))))
 
 
 def spending_periods(intervals: Sequence[ChargedInterval], zone: ZoneInfo) -> tuple[dict[str, Decimal], dict[str, Decimal]]:
@@ -2600,6 +2616,14 @@ class CostLedger:
         return tuple(history.latest for history in _utc_account_bill_reads(readings, now)
                      if is_billed_day(history.latest) and _bill_is_complete(history, settings, now))
 
+    def shown_bills(self, readings: Sequence[ChargeRead], settings: SpendingSettings,
+                    now: int) -> tuple[ChargeRead, ...]:
+        """Keep each read except an account bill that the reads have not settled yet."""
+        settled = {history.latest.day for history in _utc_account_bill_reads(
+            self._strict_charge_reads(invalid_files=InvalidChargeFilePolicy.SKIP), now)
+            if _bill_is_complete(history, settings, now)}
+        return tuple(read for read in readings if not read.account_bill or read.day in settled)
+
     def read_complete_day_amounts(self, settings: SpendingSettings, now: int) -> tuple[CompleteDayAmount, ...]:
         """Read amounts that qualify to replace a full UTC day."""
         readings = self._strict_charge_reads(invalid_files=InvalidChargeFilePolicy.SKIP)
@@ -2641,6 +2665,7 @@ class CostLedger:
         indexes: dict[tuple[str, str], _BillRates] = {}
         allowance_indexes: dict[tuple[str, int], _BillRates] = {}
         priced: list[GateReservation] = []
+        saved_prices: dict[tuple[str, str], Decimal] | None = None
         for reservation in state.gate_reservations:
             launch = launches.get(reservation.attempt)
             end = reservation.state.at if isinstance(reservation.state, GateTerminated) else max(now, reservation.expires)
@@ -2666,9 +2691,16 @@ class CostLedger:
                 if isinstance(reservation.state, GateTerminated) and (region, root) not in allowance_indexes:
                     allowance_indexes[(region, root)] = _bill_allowances(
                         readings, now, region, root_gib=root, gate_counts=gate_counts)
-            rates = tuple((day, max((indexes[(size, region)].for_day(day, reservation.usd_per_hour) for region in regions),
+            fallbacks = {region: cap_rate(reservation.usd_per_hour) for region in regions}
+            # A closed box with no bill rate costs its saved Spot price; an open box keeps the cap as its reserve.
+            if not gate_is_open(reservation) and any(not indexes[(size, region)].days for region in regions):
+                if saved_prices is None:
+                    saved_prices = lowest_spot_prices(read_spot_prices(self.directory))
+                fallbacks = {region: BoxRate(saved_prices[(size, region)], SAVED_SPOT_PRICE)
+                             if (size, region) in saved_prices else fallbacks[region] for region in regions}
+            rates = tuple((day, max((indexes[(size, region)].for_day(day, fallbacks[region]) for region in regions),
                                    key=lambda rate: rate.usd_per_hour,
-                                   default=BoxRate(reservation.usd_per_hour, 'spot_max_usd_per_hour'))) for day in days)
+                                   default=cap_rate(reservation.usd_per_hour))) for day in days)
             priced_row = replace(reservation, at=at, instance_type=size, rate=rates[0][1], day_rates=rates)
             allowances = (tuple(allowance_indexes[(region, root)] for region in regions)
                           if isinstance(reservation.state, GateTerminated) else ())
@@ -2692,7 +2724,7 @@ class CostLedger:
         readings = self.read_bills()
         journal = GateSpendingReader(self.directory).read_launch_history()
         self.price_gates(state, readings, now, launch_index=journal.index)
-        days = gate_spend_days(state, settings, readings, now)
+        days = gate_spend_days(state, settings, self.shown_bills(readings, settings, now), now)
         launches = journal.records
         logged_attempts = journal.launches
         return tuple(replace(day, runs=sum(row.get('result') == 'launched'
