@@ -17,6 +17,33 @@ from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, 
 
 
 class CodexHardStopTests(unittest.TestCase):
+    def test_claude_stop_uses_the_config_folder_and_verified_executable(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        home = root / ".claude"
+        home.mkdir()
+        other = root / ".claude2"
+        other.mkdir()
+        account = b"CLAUDE_CONFIG_DIR=" + os.fsencode(home)
+        default = b"HOME=" + os.fsencode(root)
+        native = str(root / ".local/share/claude/versions/2.1.99")
+        for pid, command, environment, executable in (
+            (41, b"/opt/claude", account, native),
+            (42, b"/opt/claude", default, ""),
+            (43, b"/bin/node\0/opt/@anthropic-ai/claude-code/cli.js", account, ""),
+            (44, b"/opt/claude", b"CLAUDE_CONFIG_DIR=" + os.fsencode(other), ""),
+            (45, b"/opt/claude", account, "/bin/bash"),
+            (46, b"/opt/codex", account, ""),
+            (47, b"/opt/claude", account + b"\0" + account, ""),
+            (48, b"/opt/claude", b"CLAUDE_CONFIG_DIR=.claude", ""),
+            (49, b"/opt/claude", b"OTHER_" + account, ""),
+        ):
+            _ = write_process(root, pid, 1, command, environment, executable=executable)
+        attempted: list[ProcessLifetime] = []
+        report = codex_hard_stop.stop(home, root=root, kill=attempted.append, agent="claude")
+        self.assertCountEqual(attempted, [ProcessLifetime(pid, str(pid)) for pid in (41, 42, 43)])
+        self.assertCountEqual(report.killed, [41, 42, 43])
+        self.assertCountEqual([failure.pid for failure in report.unverified], [47, 48])
+
     def test_stops_only_readable_processes_with_the_matching_home_except_claude(self) -> None:
         root = self.enterContext(isolated_hard_stop())
         home = root / ".codex2"

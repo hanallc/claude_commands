@@ -774,6 +774,10 @@ If the file is malformed, the table shows the problem, the sidebar hides the ico
 The Accounts table shows the account, weekly quota, hourly rate, run-out time, role, next move, reset, credits, and whether credit use is enabled.
 The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
+At current weekly zero with credits off, the quota pass checks prepared group moves before it stops Claude.
+Linux uses the same pinned process stop as Codex and matches Claude by `CLAUDE_CONFIG_DIR` or its default directory.
+The stop saves process lifetimes before it sends signals and checks that each signaled process exits.
+The setting `all` keeps the existing behavior.
 The default `all` enables every Claude account.
 If you turn off one account while `all` is set, the save lists the remaining enabled accounts.
 Use `none` for an empty list.
@@ -833,7 +837,9 @@ The last known good rate can appear while the current weekly balance is unavaila
 The **empty at** cell needs a current weekly balance and uses the displayed rate.
 For Codex with paid credits enabled and a current weekly balance of 0%, both forecast columns use credits.
 The credit rate includes the balance from the usage store at its recorded time.
-A zero credit balance shows a dash and the tooltip **The paid credits are used up.**
+A zero Codex credit balance shows a dash and the tooltip **The paid credits are used up.**
+For Claude with both switches on, the empty-time title explains when credits pay for work.
+With a credit limit and enough spend history, the date includes the time to use the remaining credits.
 If the forecast uses weekly quota and that balance is zero, the tooltip says **The weekly quota is used up.**
 If the rate is missing, both cells show a dash with an explanation.
 If the forecast reaches or passes the weekly reset, **empty at** shows the date.

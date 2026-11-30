@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum, auto
 from pathlib import Path
-from typing import TypeGuard, cast
+from typing import TypedDict, TypeGuard, cast
 
 
 from scripts.lib import conf
@@ -31,6 +31,31 @@ class Reading:
 class CreditReading:
     at: datetime
     credits: float
+
+
+class ClaudeCreditSpend(TypedDict):
+    limit_usd: float
+    spent_usd: float
+
+
+@dataclass(frozen=True)
+class NoClaudeCreditSpend:
+    """The reading lacks a numeric credit limit or spend."""
+
+
+def claude_credit_spend(limit: object, spent: object) -> ClaudeCreditSpend | NoClaudeCreditSpend:
+    if _numeric(limit) and _numeric(spent) and limit >= 0 and spent >= 0:
+        return ClaudeCreditSpend(limit_usd=limit, spent_usd=spent)
+    return NoClaudeCreditSpend()
+
+
+@dataclass(frozen=True)
+class ClaudeSpendReading:
+    at: datetime
+    spend: ClaudeCreditSpend
+
+    def balance(self) -> CreditReading:
+        return CreditReading(self.at, max(0, self.spend["limit_usd"] - self.spend["spent_usd"]))
 
 
 @dataclass(frozen=True)
@@ -67,12 +92,14 @@ class UsageUnknown:
 class AccountReadingHistory:
     weekly: dict[str, list[Reading]]
     credits: dict[str, list[CreditReading]]
+    claude_spend: dict[str, list[ClaudeSpendReading]] = field(default_factory=dict)
 
 
 def read_account_history(path: Path) -> AccountReadingHistory:
     """Read weekly usage and credit balances from one copy of the history."""
     weekly: dict[str, list[Reading]] = {}
     credits: dict[str, list[CreditReading]] = {}
+    claude_spend: dict[str, list[ClaudeSpendReading]] = {}
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError):
@@ -95,14 +122,28 @@ def read_account_history(path: Path) -> AccountReadingHistory:
                 weekly.setdefault(account, []).append(Reading(at, 100 - remaining))
             if _numeric(balance) and balance >= 0:
                 credits.setdefault(account, []).append(CreditReading(at, balance))
+            if "claude_spend" in value:
+                spend = decode_claude_spend(value["claude_spend"])
+                if not isinstance(spend, NoClaudeCreditSpend):
+                    claude_spend.setdefault(account, []).append(ClaudeSpendReading(at, spend))
         except (ValueError, TypeError):
             continue
     return AccountReadingHistory({account: sorted(found) for account, found in weekly.items()},
-                                 {account: sorted(found) for account, found in credits.items()})
+                                 {account: sorted(found) for account, found in credits.items()}, claude_spend)
+
+
+def decode_claude_spend(value: object) -> ClaudeCreditSpend | NoClaudeCreditSpend:
+    if not isinstance(value, dict):
+        return NoClaudeCreditSpend()
+    fields = cast(dict[str, object], value)
+    return claude_credit_spend(fields.get("limit_usd"), fields.get("spent_usd"))
 
 
 def _numeric(value: object) -> TypeGuard[int | float]:
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+    try:
+        return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def read_readings(path: Path) -> dict[str, list[Reading]]:
@@ -442,3 +483,15 @@ def credit_forecast(history: list[CreditReading], current: CurrentCreditBalance,
     empty = (RunOutWithoutTime.UNLIMITED_CREDITS if isinstance(current, UnlimitedCreditBalance)
              else RunOutWithoutTime.NO_CREDIT_BALANCE)
     return CreditForecast(rate, empty)
+
+
+def claude_credit_run_out(history: list[ClaudeSpendReading], current: ClaudeSpendReading,
+                         now: datetime, *, lookback: timedelta, weekly_empty: datetime) -> RunOut:
+    """Estimate when paid usage reaches Claude's reported limit."""
+    limit = current.spend["limit_usd"]
+    earlier = [item for item in history if item.at < current.at]
+    changed = max((item.at for item in earlier if item.spend["limit_usd"] != limit), default=None)
+    balance = current.balance()
+    forecast = credit_forecast([item.balance() for item in earlier if changed is None or item.at > changed],
+                               balance, now, lookback=lookback)
+    return forecast.empty if weekly_empty <= now else credit_run_out(forecast.rate, balance.credits, weekly_empty)

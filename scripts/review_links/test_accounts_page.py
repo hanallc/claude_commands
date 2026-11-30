@@ -2090,6 +2090,38 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertIn(f'<time datetime="{(AT + timedelta(hours=15)).isoformat()}" '
                       + 'title="At this rate, quota lasts until the weekly reset.">Mon 11-16 06:00 UTC</time>', claude1)
 
+    def test_claude_empty_time_uses_credit_spend_with_both_switches_on(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        row = replace(status_row("claude3"), weekly_left_percent=10,
+            resets_at=AT + timedelta(days=1), claude_credit_read_at=AT,
+            claude_credit_use=agent_accounts.CreditsOn(),
+            claude_credits=agent_accounts.ClaudeCreditUsage(
+                agent_accounts.ClaudeProviderCreditUse.ENABLED, spent_usd=70, limit_usd=100))
+        records = [
+            {"account": row.label, "at": (AT - timedelta(minutes=age)).isoformat(),
+             "remaining": 10 + age / 6,
+             "claude_spend": {"limit_usd": 100, "spent_usd": 70 - age / 6}}
+            for age in range(60, -1, -10)
+        ]
+        for scenario in ("spend history", "weekly only", "local switch off", "Claude switch off"):
+            with self.subTest(scenario=scenario):
+                found = [dict(record) for record in records]
+                if scenario == "weekly only":
+                    for record in found:
+                        del record["claude_spend"]
+                _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in found))
+                view = row
+                if scenario == "local switch off":
+                    view = replace(row, claude_credit_use=agent_accounts.CreditsOff())
+                elif scenario == "Claude switch off":
+                    view = replace(row, claude_credits=agent_accounts.ClaudeCreditUsage(
+                        agent_accounts.ClaudeProviderCreditUse.DISABLED, spent_usd=70, limit_usd=100))
+                markup = accounts_page.board(accounts.StatusReading((view,), (), (), timezone.utc, AT))
+                hours = 4 if scenario == "spend history" else 1
+                self.assertIn(f'<time datetime="{(AT + timedelta(hours=hours)).isoformat()}"', markup)
+                continuation = "Credits pay for work after the weekly allowance runs out."
+                self.assertEqual(continuation in markup, scenario in ("spend history", "weekly only"))
+
     def test_empty_codex_account_projects_its_paid_credits(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\ncodex_credit_accounts=codex2\n")
         rows = tuple(replace(status_row(label), tool="codex", login="someone@example.com", weekly_left_percent=0,
