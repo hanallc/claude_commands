@@ -238,7 +238,7 @@ class WorkerCapacityTests(StaffTestCase):
         new_director = fixture_member("unit", name="new-director", parent=self.parent.parent.id)
         cases = ("none", "home", "pass", "unknown backend", "unrelated unknown pane", "unknown pane without launch",
                  "owned pane unknown", "session", "restarted killed session", "director changed",
-                 "new pass in killed session", "unknown pane in another tab")
+                 "new pass in killed session", "unknown pane in another tab", "new process in killed session")
         for change in cases:
             with self.subTest(change=change):
                 self.first = [stopped, self.open_worker(other), self.open_worker(same_home), self.open_worker(self.claude)]
@@ -249,6 +249,8 @@ class WorkerCapacityTests(StaffTestCase):
                 fixture_session(self.codex.current_session, staff.CodexBackend(home))
                 new_session = staff.native_id(fixture_runtime_id("cleanup-moved-session"))
                 token = f"cleanup-{change}"
+                stop_notice = (str(self.parent.id), worker_capacity.SENDER,
+                               f"{HEADING}\nStopped: implementer.\nKilled Codex session: {self.codex.current_session}.")
                 self.active.return_value = recorded_pass
                 transcript = home / "sessions" / f"{self.codex.current_session}.jsonl"
                 selected: worker_panes.WorkerPane = stopped
@@ -279,6 +281,15 @@ class WorkerCapacityTests(StaffTestCase):
                                          [herdr.UnknownPane("unknown", tab, "pane evidence is incomplete; absence is unproved")])
                 launch = {"unknown": {"staff_id": same_home.id}} if change == "unrelated unknown pane" else {}
                 selected_observation = mock.Mock(return_value=selected)
+                if change == "new process in killed session":
+                    def observe_restarted(*_arguments: object) -> worker_panes.OpenWorker:
+                        digest = hashlib.sha256(token.encode()).hexdigest()
+                        path = self.root / "quota-stop-reports" / f"{digest}.json"
+                        notice, = worker_capacity.AccountCleanupReport.read(path).notices
+                        self.assertEqual((notice.recipient, notice.text), (stop_notice[0], stop_notice[2]))
+                        return self.open_worker()
+
+                    selected_observation.side_effect = observe_restarted
                 with (mock.patch.dict(os.environ, {codex_hard_stop.CLEANUP_HOME_ENV: str(home),
                                                   codex_hard_stop.CLEANUP_REQUEST_ENV: token, "CODEX_HOME": str(home)}),
                       mock.patch.object(quota_alert, "STATE", self.root / "quota.json"),
@@ -292,13 +303,15 @@ class WorkerCapacityTests(StaffTestCase):
                       mock.patch.object(codex_hard_stop, "stop_live", side_effect=AssertionError("cleanup cannot kill"))):
                     target = codex_hard_stop.WorkerCleanupTarget(worker=self.codex.id, session=self.codex.current_session,
                         run=str(self.run_dir), director=self.parent.id, worker_name=self.codex.name)
-                    if inventory_case or change in ("restarted killed session", "new pass in killed session", "director changed"):
+                    if inventory_case or change in (
+                            "restarted killed session", "new pass in killed session", "director changed",
+                            "new process in killed session"):
                         target["killed"] = True
                     if not inventory_case:
                         target["open_pass"] = recorded_pass.instance_id
                     with quota_alert.state_file() as state:
                         state["weekly_zero_stop_cleanups"] = {token: quota_alert.WeeklyZeroStopCleanup(
-                            home=str(home), workers=[target], awaiting_exit=[])}
+                            home=str(home), workers=[target], awaiting_exit=[], leader_signalled=True)}
                     if change == "director changed":
                         _ = staff.move(self.codex.id, staff.ReportsTo(new_director.id))
                     if change == "unknown backend":
@@ -329,10 +342,20 @@ class WorkerCapacityTests(StaffTestCase):
                             self.assertIsNone(state.get("weekly_zero_stop_cleanups", {})[token].get("completed"))
                         self.cancel.assert_not_called()
                         self.close.assert_not_called()
-                        self.assertEqual(len(self.sent), 2)
-                        self.assertEqual(self.sent[0][:2], (str(self.parent.id), worker_capacity.SENDER))
-                        self.assertIn("pane unknown", self.sent[0][2])
-                        self.assertIn("absence is unproved", self.sent[1][2])
+                        self.assertEqual(len(self.sent), 3)
+                        self.assertEqual(self.sent[0], stop_notice)
+                        self.assertEqual(self.sent[1][:2], (str(self.parent.id), worker_capacity.SENDER))
+                        self.assertIn("pane unknown", self.sent[1][2])
+                        self.assertIn("absence is unproved", self.sent[2][2])
+                        continue
+                    if change == "new process in killed session":
+                        self.assertEqual(worker_capacity.main(["stop"]), 1)
+                        with quota_alert.state_file() as state:
+                            self.assertIsNone(state.get("weekly_zero_stop_cleanups", {})[token].get("completed"))
+                        self.cancel.assert_not_called()
+                        self.close.assert_not_called()
+                        self.assertEqual(self.sent[0], stop_notice)
+                        self.assertIn("worker process remains live", self.sent[1][2])
                         continue
                     self.assertEqual(worker_capacity.main(["stop"]), 0)
                     with quota_alert.state_file() as state:
@@ -347,8 +370,7 @@ class WorkerCapacityTests(StaffTestCase):
                 elif change in ("restarted killed session", "new pass in killed session", "director changed"):
                     self.cancel.assert_not_called()
                     self.close.assert_not_called()
-                    self.assertEqual(self.sent, [(str(self.parent.id), worker_capacity.SENDER,
-                        f"{HEADING}\nStopped: implementer.\nKilled Codex session: {self.codex.current_session}.")])
+                    self.assertEqual(self.sent, [stop_notice])
                 else:
                     self.cancel.assert_not_called()
                     self.close.assert_not_called()
@@ -510,7 +532,7 @@ class WorkerCapacityTests(StaffTestCase):
                       mock.patch.object(worker_capacity, "run_message_command", side_effect=send_command) as send):
                     with quota_alert.state_file() as state:
                         state["weekly_zero_stop_cleanups"] = {token: quota_alert.WeeklyZeroStopCleanup(
-                            home=str(home), workers=[target], awaiting_exit=[])}
+                            home=str(home), workers=[target], awaiting_exit=[], leader_signalled=True)}
                     self.assertEqual(worker_capacity.main(["stop"]), 0)
                     with quota_alert.state_file() as state:
                         requests = state.get("weekly_zero_stop_cleanups", {})

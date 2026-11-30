@@ -891,7 +891,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                 checked: list[Path] = []
 
                 def stop_live(home: Path, *, before_signal: codex_hard_stop.AccountCleanupStep,
-                              after_signals: codex_hard_stop.AccountCleanupStep) -> codex_hard_stop.HardStopReport:
+                              after_signals: codex_hard_stop.AccountSignalStep) -> codex_hard_stop.HardStopReport:
                     checked.append(home)
 
                     def kill(process: ProcessLifetime) -> None:

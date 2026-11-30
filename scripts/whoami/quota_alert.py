@@ -1989,7 +1989,7 @@ def run_weekly_zero_cleanup(home: Path, token: str,
     with state_file(stop_on_mode_entry=False) as state:
         request = state.get("weekly_zero_stop_cleanups", {}).get(token)
         if (request is None or request["home"] != str(home) or request.get("completed")
-                or request["awaiting_exit"] or "unresolved" in request
+                or not request.get("leader_signalled") or request["awaiting_exit"] or "unresolved" in request
                 or "pending_owner" in request or "unreadable_owner" in request):
             return 0
     result = cleanup(request["workers"])
@@ -2173,7 +2173,7 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
     from scripts.accounts import accounts
 
     state: State | None = None
-    captured: dict[str, ProcessLifetime] = {}
+    captured: dict[str, tuple[ProcessLifetime, WeeklyZeroStopCleanup]] = {}
     previous: dict[str, WeeklyZeroStopCleanup] = {}
     selected: dict[int, ProcessLifetime] = {}
     with ExitStack() as locks:
@@ -2213,25 +2213,38 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
                 else:
                     pending["candidates"] = targets
                 token = _matching_cleanup(cleanups, owner.home, identity)
-                captured[token] = leader
                 request = WeeklyZeroStopCleanup(home=str(owner.home), workers=workers, awaiting_exit=members,
                                                 pending_owner=pending)
                 if token in cleanups:
                     current = cleanups[token]
                     previous[token] = current
-                    if (earlier := current.get("pending_owner")) is not None:
-                        request["pending_owner"] = earlier
-                        request["workers"] = current["workers"]
                     request["awaiting_exit"] = [*current["awaiting_exit"],
                         *(member for member in members if member not in current["awaiting_exit"])]
-                    if current.get("leader_signalled"):
-                        request["leader_signalled"] = True
-                cleanups[token] = request
+                captured[token] = (leader, request)
+                if not cleanups.get(token, request).get("leader_signalled"):
+                    cleanups[token] = request
+            _write_state(state)
+
+        def save_signals(signalled: tuple[ProcessLifetime, ...]) -> None:
+            assert state is not None
+            cleanups = state.get("weekly_zero_stop_cleanups", {})
+            accepted = set(signalled)
+            for token, (leader, request) in captured.items():
+                earlier = previous.get(token)
+                if leader in accepted:
+                    request["leader_signalled"] = True
+                    cleanups[token] = request
+                elif earlier is not None and earlier.get("leader_signalled"):
+                    earlier["awaiting_exit"] = request["awaiting_exit"]
+                elif not any(ProcessLifetime(**member) in accepted for member in request["awaiting_exit"]):
+                    if earlier is None:
+                        del cleanups[token]
+                    else:
+                        cleanups[token] = earlier
             _write_state(state)
 
         try:
-            report = codex_hard_stop.stop_live(owner.home, before_signal=save_request,
-                                               after_signals=codex_hard_stop.StopWithoutCleanup.REQUESTED)
+            report = codex_hard_stop.stop_live(owner.home, before_signal=save_request, after_signals=save_signals)
         except AccountStopDeferred:
             return
         except (OSError, ValueError) as error:
@@ -2240,21 +2253,11 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
         if state is None:
             state = locks.enter_context(state_file(stop_on_mode_entry=False))
         cleanups = state.get("weekly_zero_stop_cleanups", {})
-        accepted = {selected[pid] for pid in report.killed if pid in selected}
-        confirmed = accepted - set(report.awaiting_exit)
-        for token, leader in captured.items():
-            request = cleanups[token]
-            members = {ProcessLifetime(**entry) for entry in request["awaiting_exit"]}
-            if not members.intersection(accepted):
-                if token in previous:
-                    cleanups[token] = previous[token]
-                else:
-                    del cleanups[token]
-                continue
-            request["awaiting_exit"] = [entry for entry in request["awaiting_exit"]
-                                        if ProcessLifetime(**entry) not in confirmed]
-            if leader in accepted:
-                request["leader_signalled"] = True
+        confirmed = {selected[pid] for pid in report.killed if pid in selected} - set(report.awaiting_exit)
+        for token in captured:
+            if (request := cleanups.get(token)) is not None:
+                request["awaiting_exit"] = [entry for entry in request["awaiting_exit"]
+                                            if ProcessLifetime(**entry) not in confirmed]
         if not report.unverified and not report.failures and not report.awaiting_exit:
             _ = state.get("weekly_zero_stop_accounts", {}).pop(str(owner.home), None)
         if captured:
@@ -2280,7 +2283,7 @@ def _pending_worker_owner(request: WeeklyZeroStopCleanup) -> PendingWorkerOwner:
 def _resolve_worker_owners() -> None:
     with state_file(stop_on_mode_entry=False) as state:
         pending = {token: request for token, request in state.get("weekly_zero_stop_cleanups", {}).items()
-                   if "pending_owner" in request or "unreadable_owner" in request}
+                   if request.get("leader_signalled") and ("pending_owner" in request or "unreadable_owner" in request)}
     by_home: dict[Path, dict[ProcessLifetime, PendingWorkerOwner]] = {}
     for request in pending.values():
         owner = _pending_worker_owner(request)
@@ -2353,6 +2356,8 @@ def _weekly_zero_state(readings: CodexAlertPassReadings,
             if request.get("completed"):
                 del cleanups[token]
                 continue
+            if not request.get("leader_signalled"):
+                continue
             if request["awaiting_exit"]:
                 processes = {ProcessLifetime(**process) for process in request["awaiting_exit"]}
                 if codex_hard_stop.unconfirmed_exits(processes):
@@ -2371,9 +2376,8 @@ def _weekly_zero_state(readings: CodexAlertPassReadings,
             if not request["workers"]:
                 del cleanups[token]
                 continue
-            if request.get("leader_signalled"):
-                for target in request["workers"]:
-                    target["killed"] = True
+            for target in request["workers"]:
+                target["killed"] = True
             home = request["home"]
             _ = _start_detached("Codex account stop cleanup", "production/worker_capacity.py", lambda: ["stop"],
                 environment=(f"{codex_hard_stop.CLEANUP_HOME_ENV}={home}", f"{codex_hard_stop.CLEANUP_REQUEST_ENV}={token}"),

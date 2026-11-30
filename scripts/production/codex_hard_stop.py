@@ -263,6 +263,7 @@ def _codex_tree_process(root: Path, pid: int, home: AccountDirectory) -> CodexTr
 
 
 AccountCleanupStep = Callable[[tuple[CodexTreeProcess, ...]], None]
+AccountSignalStep = Callable[[tuple[ProcessLifetime, ...]], None]
 
 
 @dataclass(frozen=True)
@@ -291,10 +292,10 @@ def _scan_account(account: AccountDirectory, root: Path) -> AccountProcessScan:
 
 def _signal_matches(processes: tuple[CodexTreeProcess, ...], kill: Callable[[CodexTreeProcess], None],
                     before_signal: AccountCleanupStep | StopWithoutCleanup,
-                    after_signals: AccountCleanupStep | StopWithoutCleanup) -> HardStopReport:
+                    after_signals: AccountSignalStep | StopWithoutCleanup) -> HardStopReport:
     if processes and not isinstance(before_signal, StopWithoutCleanup):
         before_signal(processes)
-    killed: list[int] = []
+    killed: list[ProcessLifetime] = []
     failures: list[ProcessStopFailure] = []
     for process in processes:
         pid = process.member.lifetime.pid
@@ -303,10 +304,10 @@ def _signal_matches(processes: tuple[CodexTreeProcess, ...], kill: Callable[[Cod
         except OSError as error:
             failures.append(ProcessStopFailure(pid, f"cannot kill process: {error}"))
         else:
-            killed.append(pid)
-    if killed and not isinstance(after_signals, StopWithoutCleanup):
-        after_signals(processes)
-    return HardStopReport(tuple(killed), tuple(failures))
+            killed.append(process.member.lifetime)
+    if processes and not isinstance(after_signals, StopWithoutCleanup):
+        after_signals(tuple(killed))
+    return HardStopReport(tuple(process.pid for process in killed), tuple(failures))
 
 
 def _account_directory(home: Path) -> AccountDirectory:
@@ -317,7 +318,7 @@ def _account_directory(home: Path) -> AccountDirectory:
 
 def stop(home: Path, *, root: Path, kill: Callable[[ProcessLifetime], None],
          before_signal: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED,
-         after_signals: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED) -> HardStopReport:
+         after_signals: AccountSignalStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED) -> HardStopReport:
     """Signal each account match in a snapshot of the process table."""
     scan = _scan_account(_account_directory(home), root)
     report = _signal_matches(scan.matches, lambda member: kill(member.member.lifetime), before_signal, after_signals)
@@ -358,7 +359,7 @@ def _remaining_processes(processes: set[ProcessLifetime], root: Path) -> tuple[P
 
 def stop_live(home: Path, *,
               before_signal: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED,
-              after_signals: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED) -> HardStopReport:
+              after_signals: AccountSignalStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED) -> HardStopReport:
     """Check every pinned match, then send SIGKILL."""
     if not supported():
         raise HardStopUnsupported("the host does not support Linux pidfd stop")
@@ -390,6 +391,8 @@ def stop_live(home: Path, *,
             else:
                 checked[member] = descriptor
         if not checked:
+            if pinned and not isinstance(after_signals, StopWithoutCleanup):
+                after_signals(())
             return HardStopReport((), (), unverified=tuple(unverified))
 
         report = _signal_matches(tuple(checked), lambda member: signal.pidfd_send_signal(checked[member], signal.SIGKILL),

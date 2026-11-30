@@ -215,7 +215,7 @@ Each eligible quota pass retries the stop.
 Before the first signal for an account, the quota pass checks eligibility again under the state lock.
 It saves each leader's lifetime and any session from a writable rollout in `/proc`.
 It resolves the account's sessions directory before checking the rollout path.
-It records which leaders receive SIGKILL.
+It records which leaders receive SIGKILL before it waits for exit.
 A shared Codex server's rollout does not identify a worker.
 Before it sends SIGKILL, it saves the worker session, director, and open pass ID.
 After it sends SIGKILL for all accounts, it checks leaders with unreadable sessions in Herdr with the state lock released.
@@ -225,13 +225,13 @@ It keeps requests for workers with busy locks.
 The quota pass retains one exit record for each leader whose session it cannot read.
 A later pass retries owner lookup even after credits return.
 Each worker request tracks exits for its captured session.
-Each worker's cleanup can start once its recorded processes have exited.
+Cleanup requires a saved SIGKILL result for the leader and confirmed exits for the recorded processes.
 The quota pass marks the worker killed after the leader receives SIGKILL and the recorded processes exit.
 The cleanup verifies each worker's account, session, and open pass under the worker lock.
 It checks pane evidence for the recorded worker.
 An unknown pane keeps the request open. The first attempt sends the saved director one notice that names the pane.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
-The recorded director receives a notice for the killed session even if the worker restarts.
+Cleanup queues the kill notice for the saved director and session before it checks the current worker.
 The message service accepts each notice once. A sent or queued notice ends its report retry.
 The quota pass retries failed reports separately from cleanup.
 Only a zero cleanup result records completion.

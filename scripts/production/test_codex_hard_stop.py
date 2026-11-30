@@ -205,9 +205,9 @@ class CodexHardStopTests(unittest.TestCase):
                             (root / str(pid) / "environ").unlink()
                     signals.append((fd, sent))
 
-                def after_signals(processes: tuple[codex_hard_stop.CodexTreeProcess, ...]) -> None:
+                def after_signals(processes: tuple[ProcessLifetime, ...]) -> None:
                     nonlocal now
-                    self.assertEqual(tuple(process.member.lifetime for process in processes), received[0])
+                    self.assertEqual(processes, received[0])
                     self.assertCountEqual(signals, [(fd, signal.SIGKILL) for fd in descriptors.values()])
                     now += 2 * grace
 
