@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+from pathlib import Path
 import re
 import subprocess
 
@@ -184,3 +186,44 @@ def require_on_main(run: git_merge_tree.GitRunner, tips: CleanupTips, *, publica
     if publication and not is_ancestor(run, publication, main):
         raise ValueError("this merge has not reached main")
     require_ancestors(run, tips, main, "main")
+
+
+def rebase_worktree(run: git_merge_tree.GitRunner, branch: str) -> Path | None:
+    """Find a checkout that is rebasing the branch."""
+    listed = run("worktree", "list", "--porcelain", "-z")
+    if listed.returncode:
+        raise OSError(f"cannot list Git worktrees: {git_failure(listed)}")
+    checkouts: list[Path | None] = []
+    for section in listed.stdout.split("\0\0"):
+        entry, *fields = section.split("\0")
+        if entry.startswith("worktree "):
+            checkouts.append(None if "bare" in fields else Path(entry.removeprefix("worktree ")))
+    if not checkouts:
+        return None
+    primary, *linked = checkouts
+    resolved = run("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if resolved.returncode:
+        raise OSError(f"cannot read the common Git folder: {git_failure(resolved)}")
+    common = Path(resolved.stdout.removesuffix("\n"))
+    try:
+        entries = tuple((common / "worktrees").iterdir())
+    except FileNotFoundError:
+        entries = ()
+    expected = f"refs/heads/{branch}"
+    for git_dir in (common, *entries):
+        if git_dir == common and primary is None:
+            continue
+        for operation in ("rebase-merge", "rebase-apply"):
+            try:
+                head_name = (git_dir / operation / "head-name").read_text(encoding="utf-8").removesuffix("\n")
+            except FileNotFoundError:
+                continue
+            if head_name != expected:
+                continue
+            if git_dir == common:
+                return primary
+            pointer = (git_dir / "gitdir").read_text(encoding="utf-8", errors="surrogateescape").removesuffix("\n")
+            checkout = Path(os.path.abspath(git_dir / pointer)).parent
+            if checkout in linked:
+                return checkout
+    return None

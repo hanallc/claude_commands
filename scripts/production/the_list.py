@@ -2610,7 +2610,7 @@ def _require_active_producers(producers: Iterable[staff.StaffId], record: staff.
         producer = record.by_id(identity)
         if producer is None or producer.kind != "producer":
             raise UnavailableListProducer(f"{identity}: {_NO_CURRENT_PRODUCER_ROW}")
-        if isinstance(producer.retirement, staff.RetiredProducer):
+        if producer.awaits_legacy_removal:
             raise RetiredListProducer(f"{producer.name}: retired producer. Choose an active producer.")
 
 
@@ -5095,7 +5095,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         _check_producer_update_fields(changes)
         if assigned_to.kind != "producer":
             raise ListError("the assigned producer has no producer staff row")
-        if isinstance(assigned_to.retirement, staff.RetiredProducer):
+        if assigned_to.awaits_legacy_removal:
             raise ListError(f"{assigned_to.name}: retired producer. Choose an active producer.")
         source = assigned_to.name
         scope = assigned_to.id
@@ -7047,7 +7047,7 @@ def main(argv: list[str] | None = None) -> int:
                 if source is None:
                     parser.error("tag requires --source for morty")
             else:
-                if isinstance(caller.retirement, staff.RetiredProducer):
+                if caller.awaits_legacy_removal:
                     raise ListError(f"{caller.name}: retired producer. Choose an active producer.")
                 source = caller.name
             addition = cast(str | None, args.add)
