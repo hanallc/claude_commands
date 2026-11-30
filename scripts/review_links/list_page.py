@@ -3361,14 +3361,16 @@ max-height:none;border-radius:0;margin:var(--page-window-top,0px) 0 0}
 [data-list-review-dialog][data-fullscreen] iframe{flex:1;height:0}
 :root[data-version-list-view],:root[data-version-list-view] body{background:transparent}
 :root[data-version-list-view] main>:not(dialog){visibility:hidden}
-[data-version-list-dialog]{max-height:calc(100dvh - 32px);overflow:auto}
-[data-version-list-dialog]>header{position:sticky;top:0;z-index:2;display:flex;justify-content:flex-end;
+[data-version-list-dialog]{inset:0;margin:0;width:100%;max-height:none;overflow:visible;border:0;border-radius:0}
+[data-version-list-dialog]::backdrop{background:transparent}
+/* The notice frame takes the height of the open windows, so no window or Later menu has a height limit. */
+:root[data-version-list-view] :is(dialog,.list-park [data-later-menu]){max-height:none}
+[data-version-list-dialog]>header{display:flex;justify-content:flex-end;
 padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line)}
 [data-version-list-dialog] .list-review-close{position:static}
 [data-version-list-dialog] [data-list]{opacity:1!important}
 [data-version-list-dialog] [data-list]>.list-table{margin:0}
 [data-version-list-dialog] [data-list]>.list-table thead,[data-version-list-dialog] [data-list]>:not(.list-table){display:none}
-@media(max-width:520px){[data-version-list-dialog]{width:calc(100% - 24px)}}
 [data-record-filters] .record-filter-row button{max-width:100%;overflow-wrap:anywhere}
 .list-show-controls{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;margin-bottom:8px}
 .list-show-controls .record-filter-row{min-width:0;margin-bottom:0}
@@ -6935,7 +6937,21 @@ if(versionHost && tableView.openItem?.dataset.key===versionItem){
  toggle.disabled=true;
  const syncVersionOpen=trackDialogRoot(dialog,'data-list-review-open');
  document.documentElement.setAttribute('data-version-list-view','');
- dialog.showModal();syncVersionOpen();publish();
+ // The notice frame takes the bottom of the lowest open window or Later menu, so the item shows whole.
+ let reportedHeight=-1;
+ const reportHeight=()=>{
+  const floats=document.querySelectorAll('dialog[open],[data-later-menu]:not([hidden]),[data-tag-choices]:not([hidden])');
+  const height=Math.ceil(Math.max(0,...[...floats].map(node=>node.getBoundingClientRect().bottom+(node===dialog ? 0 : 16))));
+  if(height===reportedHeight) return;
+  reportedHeight=height;
+  versionHost.dispatchEvent(new CustomEvent('version-card-height',{detail:height}));
+ };
+ const sizes=new ResizeObserver(reportHeight);
+ for(const each of document.querySelectorAll('dialog')) sizes.observe(each);
+ new MutationObserver(reportHeight).observe(document.body,{
+  subtree:true,childList:true,attributes:true,attributeFilter:['open','hidden','style'],
+ });
+ dialog.showModal();syncVersionOpen();publish();reportHeight();
 }
 addEventListener('popstate',tableView.restorePlace);
 addEventListener('hashchange',tableView.restorePlace);

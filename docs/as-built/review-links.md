@@ -3620,6 +3620,13 @@ The page adds bottom scroll space and scroll padding from the top of the stack t
 A linked Review card reduces its height by the same amount.
 The card body scrolls when it has enough space between the header and footer.
 The full card scrolls when the body cannot fit between them.
+A link in the New version loaded notice opens its List item inside the notice, under its row.
+The item shows whole, down to its buttons, with no scroll bar of its own.
+While an item is open, the notice has no height limit, and the console page moves down below it.
+The page scrolls to show the item down to its buttons, and it keeps the row of the item in view.
+A click on another row opens that item under its row.
+Escape, Close or the Clear button of the row closes the item. The item also closes when its row goes away.
+The item frame does not move in the page, because a move loads its page again. The flex order puts it under its row.
 A held action on a List item from the New version loaded notice hides the item and its notice row when the Undo toast appears.
 Unpark, Unschedule and the priority buttons do not hide them.
 The notice hides when no row stays visible.

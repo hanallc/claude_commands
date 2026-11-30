@@ -130,6 +130,28 @@ VERSION_BROWSER_PROBE = version_probe(br"""
  const list=()=>document.querySelector('iframe[data-console-page="studio"]');
  const frame=()=>document.querySelector('iframe[data-version-card]');
  const overlay=()=>frame()?.contentDocument.querySelector('[data-version-list-dialog][open] [data-list]');
+ const workspace=document.querySelector('.workspace');
+ // The item shows whole under its row, above the next row, and the Studio page moves down below the notice.
+ const fitted=()=>{
+  const card=frame(),window=card?.contentDocument.querySelector('[data-version-list-dialog][open]');
+  return window && Math.abs(card.clientHeight-window.getBoundingClientRect().bottom)<=1;
+ };
+ const placedUnder=async index=>{
+  await until(fitted,'The item did not take its whole height.');
+  const card=frame(),window=card.contentDocument.querySelector('[data-version-list-dialog][open]');
+  const row=links()[index].closest('li'),next=links()[index+1]?.closest('li');
+  const box=card.getBoundingClientRect();
+  check(notice.contains(card) && box.top>=row.getBoundingClientRect().bottom-1,'The item opens under its row.');
+  check(!next || next.getBoundingClientRect().top>=box.bottom-1,'The next row moves below the item.');
+  check(window.scrollHeight<=window.clientHeight+1 && notice.scrollHeight<=notice.clientHeight+1,
+        'The item and the notice have no scroll bar of their own.');
+  const area=document.querySelector('.frame-area').getBoundingClientRect();
+  check(area.top>=notice.getBoundingClientRect().bottom && Math.abs(area.height-workspace.clientHeight)<=1,
+        'The Studio page moves down below the notice with its full height.');
+  const buttons=[...window.querySelectorAll('button')].filter(button=>button.getClientRects().length);
+  const last=box.top+buttons.at(-1).getBoundingClientRect().bottom;
+  check(last<=workspace.getBoundingClientRect().bottom,'The page scroll shows the item down to its buttons.');
+ };
   await until(()=>list()?.contentDocument.querySelector('[data-list-count]')?.textContent,'Studio did not load.');
   const page=list().contentDocument;
   const proof=new URLSearchParams(location.search).has('shot');
@@ -153,6 +175,7 @@ VERSION_BROWSER_PROBE = version_probe(br"""
   check(close.getBoundingClientRect().bottom<overlay().getBoundingClientRect().top,
         'The Close button is above the List row.');
   check(links()[0].getAttribute('aria-expanded')==='true','The link is selected when the item opens.');
+  await placedUnder(0);
   const relatedReview=()=>overlay()?.querySelector('a[data-list-review-card]');
   await until(relatedReview,'The List item did not show its Review link.');
   relatedReview().click();
@@ -174,11 +197,13 @@ VERSION_BROWSER_PROBE = version_probe(br"""
   check(frame()===listCard && overlay().querySelectorAll('[data-list-item]').length===1,
         'One overlay shows the selected item.');
   check(notice.querySelector('a[aria-expanded="true"]')===links()[1],'The replacement link is selected.');
+  await placedUnder(1);
   const dialog=listCard.contentDocument.querySelector('dialog[open]');
   const realm=listCard.contentWindow;
   dialog.dispatchEvent(new realm.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
   await until(()=>!frame(),'Escape did not close the overlay.');
   check(list().contentDocument===page && document.activeElement===links()[1],'Escape restores the page and link.');
+  check(workspace.scrollTop===0 && workspace.scrollHeight<=workspace.clientHeight,'Escape gives back the page in place.');
   links()[2].click();
   await until(()=>overlay()?.textContent.includes('The List item is closed.'),'The closed List item did not open.');
   frame().contentDocument.querySelector('dialog[open] [data-close]').click();
@@ -7744,20 +7769,24 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(version_notice.read(root), cleared)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_scrollbars_use_the_dark_theme(self) -> None:
+    def test_browser_version_notice_item_scrolls_with_the_page_and_its_clear_closes_it(self) -> None:
         _ = self.check_version_notice_browser(version_card_probe(br"""
   const studio=document.querySelector('iframe[data-console-page="studio"]');
   await until(()=>studio?.contentDocument.querySelector('[data-list]'),'Studio did not load.');
-  const studioRoot=studio.contentDocument.documentElement;
-  const studioStyle=studio.contentWindow.getComputedStyle(studioRoot);
+  const studioStyle=studio.contentWindow.getComputedStyle(studio.contentDocument.documentElement);
   const dialog=page.querySelector('[data-version-list-dialog][open]');
-  const dialogStyle=page.defaultView.getComputedStyle(dialog);
+  const workspace=document.querySelector('.workspace'),workspaceStyle=getComputedStyle(workspace);
   const colors='rgb(154, 152, 143) rgb(18, 18, 17)';
   check(studioStyle.scrollbarGutter==='stable','Studio keeps its scrollbar gutter.');
-  check(dialogStyle.overflowY==='auto' && dialog.scrollHeight>dialog.clientHeight,'The overlay can scroll.');
-  check(studioStyle.scrollbarColor===colors && dialogStyle.scrollbarColor===colors,
-        'Studio and the overlay use dark scrollbar colors. Found '+
-        studioStyle.scrollbarColor+' and '+dialogStyle.scrollbarColor+'.');
+  check(page.defaultView.getComputedStyle(dialog).overflowY==='visible','The item has no scroll bar of its own.');
+  check(workspaceStyle.overflowY==='auto' && workspace.scrollHeight>workspace.clientHeight,
+        'The page scrolls while the item is open.');
+  check(studioStyle.scrollbarColor===colors && workspaceStyle.scrollbarColor===colors,
+        'Studio and the page use dark scrollbar colors. Found '+
+        studioStyle.scrollbarColor+' and '+workspaceStyle.scrollbarColor+'.');
+  banner(504).closest('li').querySelector('button').click();
+  await until(()=>!banner(504) && !frame(),'The Clear of the open item did not close it.');
+  check(getComputedStyle(workspace).overflowY!=='auto','The page stops its scroll when the item closes.');
 """))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")

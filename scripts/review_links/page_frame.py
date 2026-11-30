@@ -396,7 +396,7 @@ def with_version_notice(content: bytes, endpoint: str) -> bytes:
               + '<header><h2 id="version-notice-title">New version loaded</h2>'
               + '<button type="submit" form="version-clear" name="clear" value="all">Clear all</button></header>'
               + f'<form id="version-clear" action="{html.escape(endpoint, quote=True)}" method="post">'
-              + action_failure("version-clear-failure") + '<ul></ul></form></section>')
+              + action_failure("version-clear-failure") + '<ul></ul><div data-version-cards></div></form></section>')
     return (content.replace(b"</head>", (_VERSION_STYLE + "</head>").encode(), 1)
             .replace(b'<main class="workspace">', ('<main class="workspace">' + notice).encode(), 1)
             .replace(b"</body>", ("<script>" + _VERSION_SCRIPT + "</script></body>").encode(), 1))
@@ -418,7 +418,19 @@ background:var(--card);color:var(--ink);border:1px solid var(--line);font:13px/1
 .version-notice a{flex:none;color:var(--accent);font-weight:600;text-underline-offset:3px}
 .version-notice a[aria-expanded=true]{color:var(--ink)}
 .version-notice [role=alert]{color:var(--error)}
-.frame-area > iframe[data-version-card]{z-index:8;background:transparent}
+.version-notice form{display:flex;flex-direction:column}
+.version-notice :is(ul,[data-version-cards]){display:contents}
+.version-notice iframe[data-version-card]{display:block;width:100%;height:160px;border:0;border-top:1px solid var(--line);
+background:transparent}
+/* A hidden item keeps its document live for its save and Undo, out of view. */
+.version-notice iframe[data-version-card][hidden]{display:block!important;position:fixed;inset:0 auto auto 0;
+visibility:hidden;pointer-events:none}
+.version-notice[hidden]:has(iframe[data-version-card]){display:block!important;position:absolute;width:0;height:0;
+margin:0;padding:0;border:0;overflow:hidden;visibility:hidden}
+/* An open item shows whole: the notice has no height limit, and the page moves down below it. */
+.version-notice:has(iframe[data-version-card]:not([hidden])){max-height:none;overflow:visible}
+.workspace:has(>.version-notice iframe[data-version-card]:not([hidden])){overflow-y:auto;scrollbar-color:var(--ink-3) var(--bg)}
+.workspace:has(>.version-notice iframe[data-version-card]:not([hidden]))>.frame-area{flex:none;height:100%}
 @media(max-width:480px){.version-notice{width:calc(100% - 24px);padding-inline:10px}
 .version-notice li,.version-notice header{gap:8px}.version-notice button{min-height:40px}}
 </style>'''
@@ -426,10 +438,11 @@ background:var(--card);color:var(--ink);border:1px solid var(--line);font:13px/1
 _VERSION_SCRIPT = r'''(() => {
  const notice=document.querySelector('.version-notice'),form=notice.querySelector('form');
  const rows=form.querySelector('ul'),failure=form.querySelector('[role=alert]');
- const frames=document.querySelector('.frame-area'),shell=document.querySelector('#console-shell');
+ const cards=form.querySelector('[data-version-cards]'),workspace=document.querySelector('.workspace');
+ const shell=document.querySelector('#console-shell');
  const listDrafts=new Map(),hiddenCards=new Map(),heldKeys=new Set(),pendingClears=[];
  let current,visible='',reading=false,clearing=false,card,selected='',opener='',requested='',edit=0;
- let refreshPending=false;
+ let refreshPending=false,revealKey='';
  const itemLink=key=>rows.querySelector('a[data-version-item="'+CSS.escape(key)+'"]');
  const itemURL=key=>new URL('/console/studio.html?'+new URLSearchParams({item:key,reveal:'1'}),location.href);
  const cardBusy=()=>card?.contentDocument?.versionListBusy?.();
@@ -440,6 +453,7 @@ _VERSION_SCRIPT = r'''(() => {
   itemLink(selected)?.setAttribute('aria-expanded','true');
  }
  function closeCard(){
+  workspace.scrollTop=0;
   if(card?.contentDocument?.versionListHasWork?.()){
    card.hidden=true;
    hiddenCards.set(requested,card);
@@ -452,9 +466,28 @@ _VERSION_SCRIPT = r'''(() => {
   opener='';
  }
  // A held action hides its row until Undo, a failure or the row clear.
+ // An item shows under its row by the flex order, because a move of a frame loads its page again.
  function syncRows(){
-  for(const row of rows.children) row.hidden=heldKeys.has(row.querySelector('a').dataset.versionItem);
+  const keys=[...rows.children].map(row=>row.querySelector('a').dataset.versionItem);
+  keys.forEach((key,index)=>{
+   const row=rows.children[index];
+   row.hidden=heldKeys.has(key);
+   row.style.order=String(2*index+1);
+  });
+  for(const frame of cards.children){
+   const index=keys.indexOf(frame.dataset.versionRow);
+   if(index>=0) frame.style.order=String(2*index+2);
+  }
+  const anchor=keys.indexOf(card?.dataset.versionRow);
+  if(card && !card.hidden && (anchor<0 || rows.children[anchor].hidden)) closeCard();
   notice.hidden=![...rows.children].some(row=>!row.hidden) && failure.hidden;
+ }
+ // Bring the open item into view down to its buttons, but keep its row in view.
+ function revealCard(frame){
+  const area=workspace.getBoundingClientRect(),box=frame.getBoundingClientRect();
+  const row=itemLink(frame.dataset.versionRow)?.closest('li') ?? frame;
+  const down=Math.min(box.bottom+16-area.bottom,row.getBoundingClientRect().top-area.top-8);
+  if(down>0) workspace.scrollBy({top:down,behavior:'instant'});
  }
  function render(data){
   current=data;
@@ -541,7 +574,8 @@ _VERSION_SCRIPT = r'''(() => {
   if(clearing) pendingClears.push([String(change.number),key]);
   else void clearChange(String(change.number),key);
  }
- function openCard(key){
+ // A linked item opens in the same place, under the row of the item it replaces.
+ function openCard(key,anchor=key){
   if(cardBusy() || key===requested) return false;
   const hidden=hiddenCards.get(key);
   if(hidden){
@@ -549,7 +583,9 @@ _VERSION_SCRIPT = r'''(() => {
    hiddenCards.delete(key);
    card=hidden;requested=key;
    card.hidden=false;
-   card.dispatchEvent(new Event('version-card-shown'));
+   syncRows();
+   if(card===hidden) revealCard(card);
+   hidden.dispatchEvent(new Event('version-card-shown'));
    return true;
   }
   if(!card){
@@ -587,7 +623,13 @@ _VERSION_SCRIPT = r'''(() => {
     if(card===frame && (!event.detail || event.detail===requested)) selectItem(event.detail);
    });
    frame.addEventListener('version-card-target',event=>{
-    if(card===frame) openCard(event.detail);
+    if(card===frame) openCard(event.detail,frame.dataset.versionRow);
+   });
+   frame.addEventListener('version-card-height',event=>{
+    frame.style.height=event.detail+'px';
+    if(card!==frame || revealKey!==frame.dataset.versionKey) return;
+    revealKey='';
+    revealCard(frame);
    });
    frame.addEventListener('load',()=>{
     if(card!==frame || frame.contentDocument?.versionListBusy) return;
@@ -595,13 +637,15 @@ _VERSION_SCRIPT = r'''(() => {
     reportFailure('The List item could not open. Try again.');
    });
   }
-  requested=key;
+  requested=revealKey=key;
   card.dataset.versionKey=key;
+  card.dataset.versionRow=anchor;
   selectItem('');
   const url=itemURL(key);
   url.searchParams.set('version-card','1');
   card.src=url;
-  if(!card.isConnected) frames.append(card);
+  if(!card.isConnected) cards.append(card);
+  syncRows();
   return true;
  }
  rows.addEventListener('click',event=>{
