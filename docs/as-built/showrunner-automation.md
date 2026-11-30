@@ -556,7 +556,7 @@ It calls the feature log only for projects that close work by change review (Han
 ### Smoke launch
 
 `smoke_launch.sh` resolves its checkout to an absolute path before any folder change.
-`checkout_cargo` runs `cargo build` and `cargo metadata` through `direnv exec` from that checkout.
+The script uses `nix_env.py exec` from the checkout for both Cargo calls and the Hana launch.
 The checkout's `.cargo/config.toml` applies even when another folder calls the script.
 The caller's working directory stays unchanged.
 

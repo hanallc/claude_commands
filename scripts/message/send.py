@@ -824,16 +824,26 @@ class WorkerResultNotSubmitted(Result):
     """The prompt failed before it could send input."""
 
 
+class WorkerResultNotReady(Result):
+    """The pane can still receive the result when it is ready."""
+
+
 class WorkerResultUnconfirmed(Result):
     """The prompt may have sent input, and the transcript receipt is missing."""
 
 
 @dataclass(frozen=True)
-class BlockedWorkerResult:
-    """The worker needs input, and the result must wait for the pane."""
+class WorkerResultHolderRelay:
+    """The holder can receive the result after the worker lock releases."""
 
     detail: str
     send_to_holder: Callable[[str, str], Result]
+
+
+@dataclass(frozen=True)
+class BlockedWorkerResult(WorkerResultHolderRelay):
+    """The worker needs input, and the result must wait for the pane."""
+
     outcome: Literal["retry"] = field(init=False, default="retry")
 
 
@@ -2677,9 +2687,8 @@ def relay_socket(message: Message, timeout: float, *,
     if isinstance(mailbox, NoRelayReplyMailbox):
         return message, Result("failed", f"{result.detail}; {dead_socket_reason(message.to)}")
     registry = sessions.read_registry()
-    if review_session:
-        mailbox = ConversationRecipient(machine(), review_session)
-    elif isinstance(mailbox, StaffClaudeRecipient):
+    # A staff mailbox follows the member's current session; its review is keyed by the staff id, not the session.
+    if isinstance(mailbox, StaffClaudeRecipient):
         member = staff.snapshot().by_id(mailbox.staff_id)
         if member is None or member.awaits_legacy_removal:
             return message, Result("failed", "the staff recipient is unavailable")
@@ -5659,14 +5668,20 @@ class WorkerResultProbe:
         if isinstance(backend, staff.BackendUnavailable):
             raise ValueError("worker transcript backend is unavailable")
         source = worker_admission.transcript_source(worker, backend)
+        incomplete = False
         for entry in worker_admission.transcript_entries(source, set()):
-            if not isinstance(entry, str) or not entry.startswith("user:\n"):
+            if isinstance(entry, worker_admission.TornTranscriptRecord):
+                incomplete = True
+                continue
+            if not entry.startswith("user:\n"):
                 continue
             body = entry.removeprefix("user:\n")
             if body.lstrip().startswith(SCRIPT_ENVELOPE_START) and not body.rstrip().endswith(SCRIPT_ENVELOPE_END):
                 continue
             if self.marker in body.splitlines():
                 return True
+        if incomplete:
+            raise ValueError("worker transcript has incomplete records")
         return False
 
 
@@ -5681,7 +5696,6 @@ class WorkerResultSubmission:
     wait_for_idle: bool = False
     before_input: Callable[[], object] = lambda: None
     worker_only: bool = False
-    before_holder: Callable[[], object] = lambda: None
 
 
 class NoResultTranscript(Enum):
@@ -5717,12 +5731,12 @@ def _result_transcript_cursors(source: Path, stream: str
 
 
 def _result_submission_boundary(worker: staff.StaffRow, membership: staff.StaffSnapshot
-                                ) -> worker_panes.TranscriptCursor | NoResultTranscript:
+                                ) -> worker_panes.TranscriptCursor:
     from scripts.herdr import worker_panes
 
     source = _result_transcript_source(worker, membership)
     if isinstance(source, NoResultTranscript):
-        return source
+        raise ValueError(source.value)
     stream = worker_panes.transcript_stream(worker, source)
     boundary = worker_panes.TranscriptCursor(stream, 0, hashlib.sha256().hexdigest())
     for _, boundary in _result_transcript_cursors(source, stream):
@@ -5817,11 +5831,16 @@ class OrdinaryWorkerMessage(Enum):
     SEND = "send a message without a detached run receipt"
 
 
+class _WorkerResultReadinessFailure(herdr_types.HerdrFailure):
+    """The checks could not prove that the worker can receive the result."""
+
+
 def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot, text: str, *,
                         sender: str, timeout: float, reason: str = "",
                         receipt: WorkerResultProbe | WorkerResultSubmission | OrdinaryWorkerMessage = OrdinaryWorkerMessage.SEND,
                         selection: RecipientSelection | NoFixedStaffLookup = NO_FIXED_STAFF_LOOKUP,
-                        review_text: str = "", allow_holder_fallback: bool = True, skip_closed: bool = False) -> Result | BlockedWorkerResult | WorkerResultSubmitted:
+                        review_text: str = "", allow_holder_fallback: bool = True, skip_closed: bool = False,
+                        ) -> Result | WorkerResultHolderRelay | WorkerResultSubmitted:
     """Deliver to a proved pane or retain the message through its holder."""
     from scripts.herdr import worker_panes
     from scripts.herdr import herdr
@@ -5838,24 +5857,40 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
         return _send(options._replace(selection=WorkerHolderRecipient(address, holder.id)), membership=membership)
 
     if not reason:
-        state = next((item for item in worker_panes.observe(holder.id, membership) if item.row.id == worker.id), None)
+        try:
+            state = next((item for item in worker_panes.observe(holder.id, membership) if item.row.id == worker.id), None)
+        except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+            if isinstance(receipt, WorkerResultSubmission):
+                return WorkerResultNotReady("retry", str(error))
+            raise
         if isinstance(state, worker_panes.OpenWorker):
+            checking_target = False
             attempting_input = False
             boundary: worker_panes.TranscriptCursor | NoResultTranscript = NoResultTranscript.UNRECORDED
             ordinary_states = (herdr.AgentStatus.WORKING, herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE)
 
-            def require_idle() -> None:
-                nonlocal attempting_input, boundary
-                readiness = prompt_client.readiness(state.pane)
+            def check_readiness() -> None:
+                try:
+                    readiness = prompt_client.readiness(state.pane)
+                except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+                    if isinstance(receipt, WorkerResultSubmission):
+                        raise _WorkerResultReadinessFailure(str(error)) from error
+                    raise
                 if not (readiness["agent_status"].idle and readiness["interactive_ready"]):
-                    raise herdr_types.HerdrFailure("worker is not ready for input")
+                    raise _WorkerResultReadinessFailure("worker is not ready for input")
+
+            def require_idle() -> None:
+                nonlocal checking_target, attempting_input, boundary
+                checking_target = False
+                check_readiness()
                 assert isinstance(receipt, (WorkerResultProbe, WorkerResultSubmission))
                 _ = receipt.before_input()
                 if isinstance(receipt, WorkerResultSubmission):
                     try:
                         boundary = _result_submission_boundary(worker, membership)
-                    except (OSError, ValueError) as error:
-                        raise herdr_types.HerdrFailure(f"worker transcript is unavailable: {error}") from error
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        raise _WorkerResultReadinessFailure(f"worker transcript is unavailable: {error}") from error
+                    check_readiness()
                 attempting_input = True
 
             def check_message_status() -> None:
@@ -5885,18 +5920,23 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         current = _current_staff_session(selection, ExpectedStaffSession(worker.current_session))
                         if isinstance(current, RecipientLookupFailed):
                             return Result("failed", current.reason)
+                    checking_target = True
                     prompt_client.prompt(state.pane, review_text or text, target=str(worker.current_session),
                                          proof=herdr.SubmitStarts(int(timeout * 1000)), on_submission=on_submission)
                     if isinstance(receipt, OrdinaryWorkerMessage):
                         return PaneTextDelivered("sent", f"worker {worker.name} at {state.pane}")
                 except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
-                    reason = str(error)
+                    reason = str(error) or type(error).__name__
+                    if isinstance(receipt, WorkerResultSubmission) and (
+                            checking_target or isinstance(error, _WorkerResultReadinessFailure)):
+                        return WorkerResultNotReady("retry", reason)
                     if isinstance(receipt, OrdinaryWorkerMessage):
                         if submission.may_have_submitted:
                             return WorkerMessageUnconfirmed("failed",
                                 f"worker message delivery unconfirmed: {reason}. "
                                 + "The message may already have arrived. Do not resend it.")
-                    elif isinstance(error, (herdr_types.HerdrFailure, OSError)):
+                    elif (isinstance(receipt, WorkerResultSubmission)
+                            or isinstance(error, (herdr_types.HerdrFailure, OSError))):
                         if not attempting_input or isinstance(error, (herdr.HerdrCommandNotStarted, herdr.AgentBlocked)):
                             return WorkerResultNotSubmitted("retry", reason)
                     else:
@@ -5904,14 +5944,19 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                 if isinstance(receipt, (WorkerResultProbe, WorkerResultSubmission)):
                     try:
                         if isinstance(receipt, WorkerResultSubmission):
-                            return _confirm_worker_result(worker, state.pane, state.terminal, review_text or text, boundary)
-                        if receipt.received(worker, membership):
+                            confirmed = _confirm_worker_result(worker, state.pane, state.terminal, review_text or text, boundary)
+                            if isinstance(confirmed, WorkerResultSubmitted) or not reason:
+                                return confirmed
+                        elif receipt.received(worker, membership):
                             return PaneTextDelivered("sent", f"worker {worker.name} at {state.pane}")
-                    except (OSError, ValueError, staff.StaffUnreadable) as error:
-                        reason = f"worker transcript is unavailable: {error}"
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        if not isinstance(receipt, WorkerResultSubmission) or not reason:
+                            reason = f"worker transcript is unavailable: {error}"
                     return WorkerResultUnconfirmed("retry", reason or "the worker transcript has no result receipt")
             else:
                 reason = f"worker is {state.status.value}"
+                if isinstance(receipt, WorkerResultSubmission) and state.status is herdr.AgentStatus.UNKNOWN:
+                    return WorkerResultNotReady("retry", reason)
                 if isinstance(receipt, (WorkerResultProbe, WorkerResultSubmission)):
                     if state.status != herdr.AgentStatus.BLOCKED or worker_only:
                         return Result("retry", reason)
@@ -5925,11 +5970,16 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
             if skip_closed:
                 return RecipientClosed(f"codex:{worker.current_session}").as_result()
             reason = "worker is stopped" if isinstance(state, worker_panes.StoppedWorker) else "worker pane is closed"
+        if isinstance(receipt, WorkerResultSubmission) and (
+                state is None or isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker))):
+            return WorkerResultNotReady("retry", reason)
     if worker_only:
         return Result("retry", reason)
     if not allow_holder_fallback or isinstance(selection, FixedStaffLookup):
         return Result("failed", reason)
-    if isinstance(receipt, (WorkerResultProbe, WorkerResultSubmission)):
+    if isinstance(receipt, WorkerResultSubmission):
+        return WorkerResultHolderRelay(reason, send_to_holder)
+    if isinstance(receipt, WorkerResultProbe):
         _ = receipt.before_holder()
     return send_to_holder(reason, text)
 
@@ -6138,6 +6188,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             posted_on=options.scope.host if isinstance(options.scope, NamedMachine) else machine())
     log_route: Route = NO_CLAUDE_ROUTE
     review_session = ""
+    # Resolved once, so a /clear during this send cannot move the review to other files and locks.
+    review_key: str | review_hold.ReviewKey = ""
     review_route: review_hold.OpenReview | review_hold.AlreadyKeptForReview | review_hold.ReleasedMessages
     review_route = review_hold.ReleasedMessages(())
     review_error = ""
@@ -6152,8 +6204,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             review_session = claude_worker_session
         if review_session:
             try:
+                review_key = review_hold.review_key(review_session)
                 review_route = review_access.enter_context(review_hold.route(
-                    review_session, review_message, urgent=options.urgent,
+                    review_key, review_message, urgent=options.urgent,
                     record_keys=record_released_acceptances, include_new=isinstance(claim_result, ClaimGranted)))
             except (OSError, ValueError) as error:
                 review_error = f"review hold for {destination}: {error}"
@@ -6197,11 +6250,11 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             new_message_result = Result("failed", f"review hold for {destination}: {error}")
         else:
             new_message_result = Result("kept", f"{options.to} is in a review; held in "
-                                        + f"{review_hold.held_file(review_session)}, delivered at its end")
+                                        + f"{review_hold.held_file(review_key)}, delivered at its end")
 
     def review_transport(batch: review_hold.ReleasedMessages, *, batch_only: bool) -> Message:
         """Write the held part to the held messages file; the body names the file."""
-        body = review_hold.file_release(review_session, batch, now().timestamp(), batch_only=batch_only)
+        body = review_hold.file_release(review_key, batch, now().timestamp(), batch_only=batch_only)
         if not batch_only and isinstance(batch.new_message, review_hold.ReviewMessage):
             body += "\n\n" + review_hold.numbered_entries((batch.new_message,))
         return replace(message, summary="Messages from the review", text=body, review_batch=True,
@@ -6247,10 +6300,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             result = Result("queued", f"no live Claude or Codex session answers to {route.name} ({route.session_id}),"
                             + " so it is kept for it")
             assert isinstance(plan, SessionIdWithoutLiveRecipient)
-            queue_mailbox = conversation_recipient(plan.recipient) if transport_message.review_batch else plan.recipient
             enqueue(replace(transport_message, key=None if transport_message.review_batch and not transport_message.once_per_key
                             else transport_message.key), result.detail, started,
-                    recipient=attempt_recipient, order=order, membership=membership, mailbox=queue_mailbox)
+                    recipient=attempt_recipient, order=order, membership=membership, mailbox=plan.recipient)
         elif isinstance(route, PaneWorkerRecipient):
             worker_message = transport_message if batch_only else message
             review_text = agent_text(transport_message) if transport_message.review_batch and not batch_only else ""
@@ -6281,8 +6333,6 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
                 queue_recipient = attempt.recipient
                 if isinstance(queue_recipient, RelayProcessRecipient):
                     return Result("failed", f"{relayed_result.detail}; {dead_socket_reason(message.to)}")
-                if transport_message.review_batch:
-                    queue_recipient = conversation_recipient(queue_recipient)
                 queued_message = replace(delivery_message, to=stable_mailbox_key(queue_recipient),
                                          key=(None if transport_message.review_batch and not transport_message.once_per_key
                                               else delivery_message.key))
@@ -6304,11 +6354,10 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
                     "queued",
                     f"no live session answers to {plan.address}, so it is kept under that name",
                 )
-                queue_mailbox = conversation_recipient(plan.recipient) if transport_message.review_batch else plan.recipient
                 enqueue(replace(transport_message, key=None if transport_message.review_batch and not transport_message.once_per_key
                                 else transport_message.key), result.detail, started,
                         recipient=attempt_recipient, order=order,
-                        membership=membership, mailbox=queue_mailbox, generation=plan.generation)
+                        membership=membership, mailbox=plan.recipient, generation=plan.generation)
                 if isinstance(plan.generation, session_staff.ProvedProcessGeneration):
                     log_route = ClaudeRoute("queue", "unresolved", time.monotonic() - claude_started)
             else:
@@ -6447,7 +6496,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
         # Settle the urgent key before taking the pending batch.
         review_access.close()
         try:
-            with review_hold.pending_release(review_session, record_keys=record_released_acceptances) as pending:
+            with review_hold.pending_release(review_key, record_keys=record_released_acceptances) as pending:
                 if pending.held:
                     released = deliver(review_transport(pending, batch_only=True), batch_only=True)
                     confirm_review_delivery(pending, released)

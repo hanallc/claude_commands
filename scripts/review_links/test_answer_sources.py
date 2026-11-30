@@ -25,6 +25,7 @@ from urllib.parse import urlencode
 from scripts.console_text import check as console_text
 from scripts.lib import atomic_file
 from scripts.lib.file_lock import exclusive
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import (
@@ -547,6 +548,28 @@ class AnswerSourceTests(unittest.TestCase):
                 self.assertEqual([exchange.answer for _, exchange in filed],
                     [answer_sources.QuestionWithoutAnswer.CLOSED] if file_open_first else [])
                 self.assertTrue(all(item.state is the_list.ItemState.CLOSED for item, _ in filed))
+
+    def test_withdraw_command_closes_the_filed_question_without_a_warning(self) -> None:
+        title = "Choose a plan"
+        key = self.native("withdraw-command", {"since": FILED, "text": title,
+                                              "question": "Which plan?", "review_id": "Q1"})
+        self.assertEqual(self.migrate(apply=True)[0], 0)
+        row, = the_list.records(KEEPER.id)
+        exchange, = row.filed_exchanges
+        self.assertEqual((exchange.source_key, exchange.answer), (key, answer_sources.QuestionWithoutAnswer.OPEN))
+
+        script = Path(__file__).parents[1] / "production/update_registration.py"
+        result = subprocess.run([sys.executable, "-B", str(script), "withdraw", "--production", OWNER.name,
+                                 "--item", title], capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
+                                env={**os.environ, "XDG_STATE_HOME": str(self.root / "xdg-state"),
+                                     "XDG_CACHE_HOME": str(self.root / "cache")})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("Review saved", result.stderr)
+        path = record_store.default_question_folder(OWNER.id) / key.rsplit("/", 1)[-1]
+        self.assertEqual(update_registration.read_question_record(path).status, "closed")
+        closed = the_list.load(KEEPER.id, row.id)
+        self.assertIs(closed.state, the_list.ItemState.CLOSED)
+        self.assertEqual(closed.filed_exchanges, (replace(exchange, answer=answer_sources.QuestionWithoutAnswer.CLOSED),))
 
     def test_withdrawal_serializes_with_the_first_list_save(self) -> None:
         key = self.native("withdraw-during-save", {"since": FILED, "text": "Choose a plan",

@@ -370,9 +370,10 @@ print("SENT: recorded by the fixture")
 """)
 
     def send_notice(recipient: str, sender: str, message: str, *, key: str = "",
-                    recipient_key: str = "", urgent: bool = False) -> Literal["skipped", "pending"] | None:
+                    recipient_key: str = "", purpose: Literal["console words", "alert"] = "console words"
+                    ) -> Literal["skipped", "pending"] | None:
         try:
-            return _SEND_REVIEW_MESSAGE(recipient, sender, message, key=key, recipient_key=recipient_key, urgent=urgent)
+            return _SEND_REVIEW_MESSAGE(recipient, sender, message, key=key, recipient_key=recipient_key, purpose=purpose)
         finally:
             if recorded is not None:
                 recorded.set()
@@ -2338,9 +2339,13 @@ addEventListener('DOMContentLoaded', async () => {
         _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
         _ = self.enterContext(patch.object(change_browser, "browser_manifest", return_value=("token", "")))
         browser = f"/{change_page.CONSOLE_FOLDER}/changes.html"
+        request = uuid4().hex
+        signed = urlencode({"keeper": "keeper", "id": "L1", "action": "tell", "words": "Words", "until": "",
+                            "request": request, "token": list_page.signed_token("token", "keeper", "L1", request)})
         paths = (review_page.PAGE_PATH, list_page.PAGE_PATH, studio_page.PAGE_PATH,
                  images.PAGE_PATH, review_page.NEW_ITEM_PATH, browser)
-        requests = [(path, b"outcome=works") for path in paths]
+        requests = [(path, signed.encode() if path in (list_page.PAGE_PATH, studio_page.PAGE_PATH) else b"outcome=works")
+                    for path in paths]
         requests.append((review_page.NEW_ITEM_PATH, b"{}" + b" " * (1024 * 1024)))
         for path, body in requests:
             with self.subTest(path=path, size=len(body)), patch.object(serve.ReviewLinksHandler, "_write_post") as write:
@@ -2375,6 +2380,68 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.held_http("POST", undo)[::2], (200, {"outcome": "undone"}))
         deliver.assert_not_called()
         self.assertEqual(the_list.load(morty.id, item.id), item)
+
+    def test_studio_held_ask_survives_change_review_join(self) -> None:
+        morty, item = self.list_keeper_item("An item with a held question")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
+        members = staff.StaffSnapshot((morty,))
+        for accessor in ("snapshot", "authority_snapshot"):
+            _ = self.enterContext(patch.object(staff, accessor, return_value=members))
+        folder = change_page.console_folder(self.root)
+        manifest = folder / change_page.BROWSER_MANIFEST
+        before = change_browser.browser_manifest(folder)[0]
+        route = the_list.ListQuestionRouting(members).receiver(morty.id, item.producer)
+        request, token = list_page.signed_item_request(list_page.ListRecord(morty.id, item), before,
+                                                      ask_signature=route.signature)
+        prefix, retry = list_page.ListFormRequestPrefix.parse(request)
+        self.assertEqual(prefix.format() + retry, request)
+        words = "Which check passed?"
+        fields = {"keeper": morty.id, "id": item.id, "request": request, "token": token,
+                  "action": "question", "words": words, "until": ""}
+        headers = {send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded"}
+        status, hold, result = self.held_http("POST", studio_page.PAGE_PATH, urlencode(fields).encode(), headers=headers)
+        self.assertEqual((status, hold), (202, "held"), result)
+        hold_id = cast(str, result["hold"])
+
+        source = self.root / "change-review - source.md"
+        destination = self.root / "change-review - destination.md"
+        remap = change_routing.ListRowRemap(destination, {source: {"C1": "C1"}, destination: {"C1": "C2"}}, {})
+        updates = change_routing.remap_review_link_files(self.root, remap, [])
+        _ = manifest.write_bytes(updates[manifest] or b"")
+        self.assertNotEqual(change_browser.browser_manifest(folder)[0], before)
+
+        status, hold, result = self.held_http("POST", studio_page.PAGE_PATH,
+            urlencode({**fields, "words": "Different words"}).encode(),
+            headers={**headers, send_hold.REQUEST_HEADER: hold_id})
+        self.assertEqual((status, hold, result["hold"]), (202, "held", hold_id))
+
+        self.assertTrue(self.server.send_holds.stop_if_idle())
+        restarted = send_hold.Holds(self.server.store_folder / send_hold.HOLD_FOLDER,
+                                    send_hold.replay_to(self.server.bound_address, self.port),
+                                    record_replay=self.server.review_attempts.record_hold_replay)
+        _ = self.enterContext(patch.object(self.server, "send_holds", restarted))
+        restarted.recover()
+        with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
+            endpoint = f"{send_hold.HOLD_PATH}/{hold_id}"
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            status, _, result = self.held_http("GET", endpoint)
+            self.assertEqual(status, 200, result)
+            send.assert_called_once()
+        question, = the_list.load(morty.id, item.id).questions
+        self.assertEqual(question.words, words)
+        status, hold, result = self.held_http("POST", studio_page.PAGE_PATH, urlencode(fields).encode(), headers=headers)
+        self.assertEqual((status, hold), (400, "refused"), result)
+        self.assertEqual(result["reason"], "the List token does not match this page")
+        fresh_token = list_page.request_token(self.root, morty.id, item.id, request)
+        status, response = self.post(studio_page.PAGE_PATH, urlencode({**fields, "id": "L99999", "token": fresh_token}),
+                                     headers={send_hold.REPLAY_HEADER: "1"})
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(response)["reason"], "the List token does not match this page")
+        status, response = self.post(studio_page.PAGE_PATH, hold_id, headers={
+            send_hold.REPLAY_HEADER: "1", send_hold.LIST_COMMIT_HEADER: "0" * 64})
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(response)["reason"], "The List send does not match an accepted hold.")
 
     def raw_held_post(self, headers: list[str], body: bytes) -> bytes:
         """Send one marked Review POST with these extra header lines, end the send side, and return the answer."""
@@ -3662,7 +3729,7 @@ addEventListener('DOMContentLoaded', async () => {
                             f"session:{later_owner.current_session}", change_page.SENDER,
                             sent_message(delivery, case.status),
                             key=change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt),
-                            recipient_key=later_owner.id, urgent=True)
+                            recipient_key=later_owner.id)
                         self.assertEqual(register.call_count, 2)
                         if scenario == "transfer-two-reopen":
                             sources += (later_owner,)
@@ -3819,7 +3886,7 @@ addEventListener('DOMContentLoaded', async () => {
                     send.assert_called_once_with(
                         f"session:{sent_to.current_session}", change_page.SENDER, sent_message(delivery, case.status),
                         key=change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt),
-                        recipient_key=sent_to.id, urgent=True)
+                        recipient_key=sent_to.id)
                     captures = 2 if later_owner is not None or scenario == "config-reopen" else 1
                     self.assertEqual(register.call_count, captures + len(original_images))
 
@@ -4256,7 +4323,7 @@ addEventListener('DOMContentLoaded', async () => {
                 check_receipt(self.new_item_http(body, finished=True))
             self.assertEqual(order, ["receipt"] + [owner.id] * tries + [showrunner])
             key = change_page.review_delivery_key(first.page.review_list, first.row, first.attempt)
-            self.assertEqual(send.call_args_list[:-1], [call(owner.id, change_page.SENDER, outbound.text, key=key, urgent=True)] * tries)
+            self.assertEqual(send.call_args_list[:-1], [call(owner.id, change_page.SENDER, outbound.text, key=key)] * tries)
             alert = cast(str, send.call_args.args[2])
             self.assertIn(f"Recipient: {owner.id}", alert)
             self.assertIn(f"Tries: {tries}", alert)
@@ -4641,7 +4708,8 @@ addEventListener('DOMContentLoaded', async () => {
         record = cast(dict[str, object], json.loads(path.read_text()))
         self.assertIsNone(record["screenshot"])
         result = cast(dict[str, str], json.loads(reply.body))
-        self.assertIn(b"Page data", cache.get().body(result["key"]))
+        self.assertEqual(record["page_data"], {"title": "Review", "rows": [["Item", "State"]]})
+        self.assertNotIn(b"<h3>Page data</h3>", cache.get().body(result["key"]))
 
     def test_r2_bug_without_a_screenshot_keeps_the_reported_viewport(self) -> None:
         folder, cache, request = self.page_bug_fixture()
@@ -4722,7 +4790,7 @@ addEventListener('DOMContentLoaded', async () => {
                 {"key": saved["key"], "id": review_submissions.PAGE_SCREENSHOT.id}))
             self.assertEqual(attachment, HttpReply(200, "image/png", image))
 
-    def test_r2_bug_with_an_expired_or_failed_capture_keeps_page_details(self) -> None:
+    def test_r2_bug_with_an_expired_or_failed_capture_keeps_the_saved_page_state(self) -> None:
         folder, cache, request = self.page_bug_fixture(screenshot=True)
         state = request.page_state
         assert state is not None and state.viewport is not None
@@ -5417,7 +5485,6 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(origin, new_item_dialog.ReviewSubmission)
         self.assertEqual(origin.evidence, EVIDENCE)
         self.assertEqual(origin.bug_page_data, request.evidence)
-        self.assertIn(b"<summary>Page details</summary>", cache.get().body(key))
         self.assertEqual(json.loads(path.read_text())["request_id"], origin.request_id)
         self.assertEqual(len(investigation.records(request.recipient_id)), 1)
 
@@ -5457,7 +5524,9 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(origin.evidence, EVIDENCE)
         self.assertEqual(origin.bug_page_data, request.evidence)
         body = cache.get().body(key)
-        self.assertIn(b"<summary>Page details</summary>", body)
+        self.assertNotIn(b"<summary>Page details</summary>", body)
+        self.assertNotIn(b"<h3>Page data</h3>", body)
+        self.assertIn(b'data-image-zoom href=', body)
         self.assertIn(b"Screenshot of List", body)
         path, = folder.glob("*.json")
         self.assertEqual(json.loads(path.read_text())["screenshot"], review_submissions.PAGE_SCREENSHOT.id)
@@ -5615,7 +5684,6 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(origin, new_item_dialog.ReviewSubmission)
         self.assertEqual(origin.evidence, EVIDENCE)
         self.assertIsNone(origin.bug_page_data)
-        self.assertNotIn(b"<summary>Page details</summary>", cache.get().body(key))
         self.assertEqual(len(investigation.records(request.recipient_id)), 1)
 
     def test_edited_send_resumes_publication_of_the_first_bug(self) -> None:
@@ -6715,7 +6783,8 @@ addEventListener('DOMContentLoaded', async () => {
             if recipient == fail_notice_for:
                 return send_result.UnconfirmedSendOutcome(), "The result is uncertain."
             if attempt in delivered:
-                return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("skipped", "", "")), ""
+                return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader(
+                    "skipped", "postmaster confirmed delivery of entry fixture", "")), ""
             notices.append(recipient)
             delivered.add(attempt)
             return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", "")), ""
@@ -10157,7 +10226,7 @@ addEventListener('DOMContentLoaded', async () => {
                                      (200, {'outcome': 'saved', 'words_saved': True, 'hold': hold_id}))
                 save.assert_not_called()
                 original_key, = message_keys
-                send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=original_key, urgent=False)
+                send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=original_key)
                 self.assertIn('Thank you for the answer.', cast(str, send.call_args.args[2]))
             self.assertEqual(native_path.read_bytes(), closed_response)
         self.assertEqual(investigation.records(morty.id), [bug])
@@ -10233,7 +10302,7 @@ addEventListener('DOMContentLoaded', async () => {
                 _ = self.post(review_page.PAGE_PATH, form, headers=headers)
             self.assertTrue(self.review_posts.wait_until_none_run())
         self.assertEqual(len(failed_writes), 2 if preparation_fails else 1)
-        send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=ANY, urgent=False)
+        send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=ANY)
         self.assertNotIn(key, cache.get().records)
         for _ in range(2):
             reopened = serve.ReviewSaveAttempts(folder)
@@ -10347,7 +10416,7 @@ addEventListener('DOMContentLoaded', async () => {
                                  ('Delivery failed: The relay stopped.', self.review_bug_link(latest)))
         with patch.object(change_page, 'send_to_staff', return_value='sent') as send:
             self.assertEqual(self.post(review_page.DELIVERY_RETRY_PATH, retry, origin=origin)[0], 200)
-            send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=original_key, urgent=False)
+            send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=original_key)
         for attempt in attempts:
             self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'),
                              (200, {'outcome': 'saved', 'words_saved': True, 'hold': hold_id}))
@@ -10949,7 +11018,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         entered, release = threading.Event(), threading.Event()
 
-        def slow_send(_recipient: staff.StaffId, _sender: str, _words: str, *, key: str, **_options: bool) -> None:
+        def slow_send(_recipient: staff.StaffId, _sender: str, _words: str, *, key: str, **_options: str) -> None:
             self.assertTrue(key.startswith("review:"))
             entered.set()
             self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
@@ -11761,7 +11830,7 @@ addEventListener('DOMContentLoaded', async () => {
         intent = change_review.PendingVerdictCleanup.for_row(case.root, case.fixture.review_list, 'C3')
         save_cleanup = change_review.PendingVerdictCleanup.save
 
-        def send(owner: staff.StaffId, _sender: str, message: str, *, key: str = '', **_options: bool) -> None:
+        def send(owner: staff.StaffId, _sender: str, message: str, *, key: str = '', **_options: str) -> None:
             if 'feature log failed' in message:
                 if 'already dropped' in message:
                     self.assertTrue(key)
