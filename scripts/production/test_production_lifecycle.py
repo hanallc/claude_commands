@@ -49,7 +49,7 @@ from scripts.production.production_lifecycle_test_support import LifecycleFixtur
 from scripts.production.merge_checkpoint_test_support import save_promotion_verdict
 from scripts.production.cli_fixture import invoke_cli, production_paths
 from scripts.production.add_showrunner_test_support import write_guard_proof
-from scripts.lib import land_main
+from scripts.lib import land_main, origin_deletion
 from scripts.lib.atomic_file import prepared_replacement
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.socket_test_support import short_socket_directory
@@ -1411,6 +1411,54 @@ esac
         self.assertIn("alpha", result.stdout)
         self.assertTrue(self.alpha.exists())
 
+    def test_dirty_legacy_wrap_keeps_origin_refs_and_document(self) -> None:
+        self.running()
+        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
+        self.write(self.alpha / "dirty.txt", "unsaved\n")
+        paths = (self.doc, self.log, self.staff.staff_file,
+                 self.alpha / ".unit.toml", self.beta / ".unit.toml")
+        before = tuple(path.read_bytes() for path in paths)
+        refs = self.git("show-ref", cwd=self.origin)
+        result = self.run_lifecycle("wrap", "--no-ci")
+        self.assertEqual(self.git("show-ref", cwd=self.origin), refs, result.stdout)
+        self.assertEqual(tuple(path.read_bytes() for path in paths), before)
+        self.assert_step(result, "failed")
+        self.assertIn("is dirty", result.stdout)
+        self.assertEqual((self.alpha / "dirty.txt").read_text(), "unsaved\n")
+        self.assertTrue(self.beta.is_dir())
+
+    def test_pending_wrap_never_finalizes(self) -> None:
+        self.running()
+        alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
+        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        owner = staff.by_id(self.owner_id())
+        assert owner is not None
+        original = self.doc.read_bytes()
+        delete = origin_deletion.delete
+
+        def retain_alpha(repo: Path, remote_name: str, ref: str, commit: str, *, timeout: float = 30,
+                         expected_push_url: str = "") -> (
+                origin_deletion.Kept | origin_deletion.Deleted | origin_deletion.Absent):
+            if ref == "refs/heads/alpha-branch":
+                return origin_deletion.Kept("fixture retains the alpha ref")
+            return delete(repo, remote_name, ref, commit, timeout=timeout, expected_push_url=expected_push_url)
+
+        with (mock.patch.object(origin_deletion, "delete", retain_alpha),
+              mock.patch.object(production_lifecycle, "capture_release") as capture):
+            result = self.run_lifecycle("wrap", "--no-ci")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        capture.assert_not_called()
+        self.assertEqual(self.doc.read_bytes(), original)
+        self.assertEqual(staff.by_id(owner.id), owner)
+        self.assertFalse(self.beta.exists())
+        members = {row.name: row.worktree for row in staff.find(kind="unit")}
+        self.assertIsInstance(members["alpha"], staff.PresentWorktree)
+        self.assertIsInstance(members["beta"], staff.RemovedWorktree)
+        self.assertIn("fixture retains the alpha ref", result.stdout)
+        self.assertEqual(self.git("ls-remote", "--heads", "origin", "alpha-branch", "beta-branch"),
+                         f"{alpha}\trefs/heads/alpha-branch")
+        self.assertNotIn("notifier.sh remove", (self.state / "calls").read_text())
+
     def test_wrap_without_ci_retires_units_removes_notifier_and_reports(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             snapshot = Path(temporary) / "snapshot"
@@ -1531,8 +1579,12 @@ esac
                             "**Status: PRODUCTION — running.**".encode(),
                             "**Status: PRODUCTION — wrapped.**".encode(), 1) + edit)
                         self.assertFalse(staging.exists())
-                        self.assertEqual(staff.by_id(merge_unit.id), replace(merge_unit, worktree=staff.RemovedWorktree(
-                            remote.local_machine(), staging, staff.ParkedBranch("merge-staging"))))
+                        retired = staff.by_id(merge_unit.id)
+                        assert retired is not None and isinstance(retired.worktree, staff.RemovedWorktree)
+                        self.assertRegex(retired.worktree.generation, r"^[a-f0-9]{64}$")
+                        self.assertEqual(retired, replace(merge_unit, worktree=staff.RemovedWorktree(
+                            remote.local_machine(), staging, staff.ParkedBranch("merge-staging"),
+                            generation=retired.worktree.generation)))
                         self.assertTrue(integration.is_dir())
                         self.assertEqual(self.git("rev-parse", "production", "origin/production"), refs)
                         self.assertEqual(staff.by_id(runner.id), replace(runner, doc=staff.WrappedDoc(remote.local_machine(), live)))
@@ -1582,7 +1634,10 @@ esac
                             continue
                     _ = self.git("push", "origin", "production")
                     result = self.run_lifecycle("wrap", "--no-ci")
-                    self.assert_step(result, "ok")
+                    if landed == "protected origin ref":
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                    else:
+                        self.assert_step(result, "ok")
                     self.assert_no_ci_skips(result.stdout)
                     self.assertFalse(self.alpha.exists())
                     self.assertFalse(self.beta.exists())
@@ -1591,6 +1646,8 @@ esac
                         self.assertEqual(refs, f"{alpha}\trefs/heads/alpha-branch")
                         self.assertEqual(self.git("branch", "--list", "alpha-branch", "beta-branch"), "")
                         self.assertIn("retire: kept — refs/heads/alpha-branch on origin", result.stdout)
+                        self.assertIn("running", self.doc.read_text())
+                        continue
                     else:
                         self.assertEqual(refs, "")
                     if landed == "legacy branch from HEAD":

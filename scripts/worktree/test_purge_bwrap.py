@@ -369,6 +369,12 @@ def run_case(fixture: Fixture, case: str, variant: str) -> None:
             expect_hold_scan(fixture, variant)
         case "hold-fingerprint":
             expect_hold_fingerprint(fixture)
+        case "hold-attribute":
+            expect_changed_hold_attribute(fixture)
+        case "unreadable-attributes":
+            expect_unreadable_attributes(fixture)
+        case "torn-hold-tail":
+            expect_torn_hold_tail(fixture)
         case "hold-pending":
             expect_scan_while_registration_pending(fixture)
         case "hold-restore":
@@ -750,6 +756,72 @@ def expect_interrupted_hold_rename(fixture: Fixture) -> None:
     assert len(notices) == 1, notices
 
 
+def expect_changed_hold_attribute(fixture: Fixture) -> None:
+    tree = fixture.tree
+    rename = session_move.rename_exclusive
+    written: list[Path] = []
+
+    def rename_then_write(source_parent: int, source: str, target_parent: int, target: str) -> None:
+        rename(source_parent, source, target_parent, target)
+        if source != tree.checkout.name:
+            return
+        hold, = tree.checkout.parent.glob(f".removal-*/{source}")
+        if sys.platform == "darwin":
+            _ = subprocess.run(["/usr/bin/xattr", "-w", "user.purge-proof", "changed", str(hold)],
+                               check=True, capture_output=True, timeout=15)
+        else:
+            os.setxattr(hold, "user.purge-proof", b"changed")
+        written.append(hold)
+
+    with mock.patch.object(session_move, "rename_exclusive", rename_then_write):
+        result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+    hold, = written
+    assert isinstance(result, purge.PurgedWorktree) and result.hold == hold, result
+    before = contents(hold)
+    with capture_hold_notice() as notices:
+        report = sweep_holds()
+        _ = sweep_holds()
+    assert hold.is_dir() and contents(hold) == before, report
+    assert "entries changed around the checkout rename" in report and len(notices) == 1, (report, notices)
+    if sys.platform == "darwin":
+        value = subprocess.run(["/usr/bin/xattr", "-p", "user.purge-proof", str(hold)], check=True,
+                               capture_output=True, timeout=15).stdout.strip()
+    else:
+        value = os.getxattr(hold, "user.purge-proof")
+    assert value == b"changed", value
+    fixture.verify_survivors()
+
+
+def expect_unreadable_attributes(fixture: Fixture) -> None:
+    tree = fixture.tree
+    reader = "_mac_attributes" if sys.platform == "darwin" else "_extended_attributes"
+    with mock.patch.object(cleanup_old_folders, reader, create=True,
+                           side_effect=PermissionError("fixture cannot read attributes")) as read:
+        result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+    assert not purge.removed_checkout(result, tree.checkout), result
+    fixture.verify_survivors()
+    assert all(path.exists() for path in (tree.checkout, tree.output, tree.entry)), result
+    assert "fixture cannot read attributes" in str(result), result
+    read.assert_called()
+
+
+def expect_torn_hold_tail(fixture: Fixture) -> None:
+    hold = held_checkout(fixture)
+    journal = purge_journal(fixture.tree)
+    before = journal.read_bytes() + b'["moved",'
+    _ = journal.write_bytes(before)
+    files = contents(hold)
+    with capture_hold_notice() as notices:
+        report = sweep_holds()
+        _ = sweep_holds()
+    heading = f"{hold} (branch {fixture.tree.record.branch}, 0 commits not on origin/main)"
+    assert heading in report and "Kept the checkout" in report, report
+    assert hold.is_dir() and contents(hold) == files and journal.read_bytes() == before
+    assert len(notices) == 1 and "bob" in notices[0], notices
+    assert heading in notices[0][notices[0].index("--text") + 1], notices
+    fixture.verify_survivors()
+
+
 def expect_hold_scan(fixture: Fixture, variant: str) -> None:
     hold = held_checkout(fixture)
     checked: list[tuple[Path, ...]] = []
@@ -783,10 +855,10 @@ def expect_hold_fingerprint(fixture: Fixture) -> None:
                      entries: dict[Path, cleanup_old_folders.CleanupEntry] | cleanup_old_folders.Snapshot =
                      cleanup_old_folders.Snapshot.PREVIEW, *,
                      mode: cleanup_old_folders.CleanupMode = cleanup_old_folders.CleanupMode.STANDARD,
-                     root_ctime: int | None = None) -> cleanup_old_folders.CleanupTree:
+                     root_ctime: int | None = None, verify_attributes: bool = False) -> cleanup_old_folders.CleanupTree:
         if checked.path == hold:
             traversals.append(root_ctime)
-        return inspect(checked, entries, mode=mode, root_ctime=root_ctime)
+        return inspect(checked, entries, mode=mode, root_ctime=root_ctime, verify_attributes=verify_attributes)
 
     with mock.patch.object(cleanup_old_folders, "inspect_cleanup_tree", inspect_once):
         report = sweep_holds()
@@ -1625,6 +1697,15 @@ class PurgeWorktreeSandboxTests(unittest.TestCase):
 
     def test_hold_fingerprints_once(self) -> None:
         self.prove("hold-fingerprint")
+
+    def test_changed_attribute_before_cutoff_keeps_hold(self) -> None:
+        self.prove("hold-attribute")
+
+    def test_unreadable_attributes_keep_checkout(self) -> None:
+        self.prove("unreadable-attributes")
+
+    def test_torn_tail_keeps_hold_and_reports_once(self) -> None:
+        self.prove("torn-hold-tail")
 
     def test_scan_hold_while_registration_pending(self) -> None:
         self.prove("hold-pending")

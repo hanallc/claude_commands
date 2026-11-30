@@ -972,6 +972,30 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.assertEqual(worktree_records.read_record(record_path), replace(record, layout=layout))
         self.assertEqual((self.worktree / "target").readlink(), layout.output)
 
+    def test_an_absent_checkout_with_a_kept_ref_stays_pending(self) -> None:
+        record = worktrees.new_record(self.worktree, "alpha-branch", self.checkout,
+                                      git(self.checkout, "rev-parse", "main"), "alpha", "main")
+        worktrees.write_record(record)
+        code, output = self.retire()
+        self.assertEqual(code, 1, output)
+        self.assertIn("checkout removal is not confirmed", output)
+        _ = git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
+        local = git(self.checkout, "rev-parse", "refs/heads/alpha-branch")
+        upstream = git(self.checkout, "ls-remote", "--heads", "origin", "alpha-branch")
+        self.assertTrue(upstream)
+        for keep_local in (True, False):
+            with self.subTest(keep_local=keep_local):
+                if not keep_local:
+                    _ = git(self.checkout, "update-ref", "-d", "refs/heads/alpha-branch")
+                with mock.patch.object(shutdown, "retirement_remove", return_value=[]):
+                    code, output = self.retire()
+                self.assertEqual(code, 1, output)
+                self.assertIn("alpha-branch: branch removal is not confirmed", output)
+                self.assertIsInstance(self.unit_worktree(), staff.PresentWorktree)
+                self.assertEqual(git(self.checkout, "ls-remote", "--heads", "origin", "alpha-branch"), upstream)
+                if keep_local:
+                    self.assertEqual(git(self.checkout, "rev-parse", "refs/heads/alpha-branch"), local)
+
     def test_retirement_refuses_a_rebase_in_the_main_checkout(self) -> None:
         branch = "refs/heads/alpha-branch"
         tip = git(self.checkout, "rev-parse", branch)
@@ -1931,14 +1955,92 @@ fi
                 case.assertIn("refs/heads/alpha-branch", git(case.checkout, "ls-remote", "--heads", "origin", "alpha-branch"))
 
 
+    def test_remote_completion_keeps_bad_receipt_and_reports_unlink_failure(self) -> None:
+        _ = self.enterContext(mock.patch.object(shutdown, "local_machine", return_value="natedev"))
+        _ = self.enterContext(mock.patch.object(shutdown, "other_machine", return_value="mac"))
+        row = self.move_to_other_machine()
+        _ = git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
+        removed = staff.RemovedWorktree("mac", self.worktree, staff.ParkedBranch("alpha-branch"))
+        _ = staff.set_worktree(row.id, removed, expected=row.worktree)
+        journal = self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
+        journal.parent.mkdir(parents=True)
+        invalid = b'{"session":'
+        _ = journal.write_bytes(invalid)
+        with self.subTest(receipt="malformed"):
+            code, output = self.retire()
+            self.assertEqual(code, 1, output)
+            self.assertEqual(journal.read_bytes(), invalid)
+        legacy = json.dumps({"session": row.current_session, "worktree": str(self.worktree),
+                             "branch": "alpha-branch", "checkout": str(self.checkout), "config": "",
+                             "date": "2026-11-29", "pane_session": "", "pane_id": "", "pane_terminal": ""})
+        _ = journal.write_text(legacy)
+        unlink = Path.unlink
+
+        def fail_receipt(path: Path, missing_ok: bool = False) -> None:
+            if path == journal:
+                raise PermissionError("fixture cannot unlink the retirement receipt")
+            unlink(path, missing_ok=missing_ok)
+
+        with self.subTest(receipt="unlink failed"):
+            with mock.patch.object(Path, "unlink", fail_receipt):
+                code, output = self.retire()
+            self.assertEqual(code, 1, output)
+            self.assertIn("fixture cannot unlink the retirement receipt", output)
+            self.assertEqual(journal.read_text(), legacy)
+        self.assertEqual(self.retire(), (0, "unchanged\n"))
+        self.assertFalse(journal.exists())
+        self.assertEqual(self.unit_worktree(), removed)
+
+    def test_both_remote_completions_return_failure(self) -> None:
+        _ = self.enterContext(mock.patch.object(shutdown, "local_machine", return_value="natedev"))
+        _ = self.enterContext(mock.patch.object(shutdown, "other_machine", return_value="mac"))
+        row = self.move_to_other_machine()
+        actions: list[str] = []
+
+        def call(action: str, member: staff.StaffRow, _record: staff.StaffSnapshot,
+                 **_options: object) -> shutdown.LocalUnitOutcome:
+            actions.append(action)
+            location = member.worktree
+            assert isinstance(location, (staff.PresentWorktree, staff.RemovedWorktree))
+            if action == "retire-complete":
+                self.assertIsInstance(location, staff.RemovedWorktree)
+            return shutdown.LocalUnitOutcome(code=int(action == "retire-complete"), identity=str(member.id),
+                session=member.current_session, machine=location.machine, worktree=str(location.path),
+                output="", branch="alpha-branch")
+
+        with mock.patch.object(shutdown, "unit_remote_command", call):
+            for expected in (["retire", "retire-complete"], ["retire-complete"]):
+                with self.subTest(actions=expected):
+                    actions.clear()
+                    code, output = self.retire()
+                    self.assertEqual(actions, expected)
+                    self.assertEqual(code, 1, output)
+                    self.assertNotIn("alpha retired", output)
+                    self.assertNotIn("unchanged", output)
+                    self.assertEqual(self.unit_worktree(), staff.RemovedWorktree(
+                        "mac", self.worktree, staff.ParkedBranch("alpha-branch")))
+        current = staff.snapshot().by_id(row.id)
+        assert current is not None
+        self.assertEqual(current.current_session, row.current_session)
+
     def test_remote_retirement_retries_failed_steps_without_retiring_the_staff_row(self) -> None:
-        for failure in ("stop", "remove", "branch", "origin", "ssh", "answer", "hold", "copy", "journal", "journal removal"):
+        _ = self.enterContext(mock.patch.object(shutdown, "local_machine", return_value="natedev"))
+        _ = self.enterContext(mock.patch.object(shutdown, "other_machine", return_value="mac"))
+        for failure in ("stop", "remove", "branch", "origin", "ssh", "answer", "hold", "copy", "journal"):
             with self.subTest(failure=failure):
                 case = RetireUnitTests()
                 case.setUp()
                 try:
                     row = case.move_to_other_machine()
                     remove = shutdown.retirement_remove
+
+                    def read_document(host: remote.MachineAlias, *args: str) -> subprocess.CompletedProcess[str]:
+                        case.assertEqual(host.alias, "natedev")
+                        case.assertEqual(args, ("cat", str(case.doc)))
+                        return subprocess.CompletedProcess(args, 0, case.doc.read_text(), "")
+
+                    _ = case.enterContext(mock.patch.object(production_doc, "_remote_protection_command", read_document))
+
                     def blocked_remove(unit: shutdown.RetiringUnit, *, settings: conf.ConfigRead) -> list[str]:
                         case.assertEqual(remote.local_machine(), "mac")
                         if failure == "remove":
@@ -1970,38 +2072,20 @@ fi
                         if failure == "journal":
                             _ = git(case.checkout, "worktree", "remove", "--force", str(case.worktree))
                             code, output = case.retire()
-                            case.assertEqual(code, 0, output)
-                            case.assertEqual(output.count("anomaly:"), 1, output)
-                            case.assertIn("branch is unknown", output)
-                            case.assertEqual(case.unit_worktree(), staff.RemovedWorktree("mac", case.worktree))
-                            case.assertEqual(case.stops()[:2], [["stop_resume.stop", DIRECTOR], ["stop_resume.stop", SEAT]])
+                            case.assertEqual(code, 1, output)
+                            case.assertIn("the checkout and its saved branch are unavailable", output)
+                            case.assertEqual(case.unit_worktree(), row.worktree)
+                            case.assertEqual(case.stops(), [])
                             case.assertNotEqual(git(case.checkout, "ls-remote", "--heads", "origin", "alpha-branch"), "")
-                            continue
-                        if failure == "journal removal":
-                            unlink = Path.unlink
-                            journal = case.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
-                            def refuse_journal(path: Path, missing_ok: bool = False) -> None:
-                                if path == journal:
-                                    case.assertIsInstance(case.unit_worktree(), staff.RemovedWorktree)
-                                    raise PermissionError("fixture journal removal failed")
-                                unlink(path, missing_ok=missing_ok)
-                            with mock.patch.object(Path, "unlink", refuse_journal):
-                                code, output = case.retire()
-                            case.assertEqual(code, 0, output)
-                            case.assertEqual(output.count("anomaly:"), 1, output)
-                            case.assertIn("fixture journal removal failed", output)
-                            case.assertTrue(journal.exists())
-                            before = case.stops()
-                            case.assertEqual(case.retire(), (0, "unchanged\n"))
-                            case.assertEqual(case.stops(), before)
-                            case.assertFalse(journal.exists())
                             continue
                         code, output = case.retire()
                     case.assertNotEqual(code, 0, output)
                     if failure == "copy":
                         case.assertIn("anomaly: TEST copy removal failed", output)
                     case.assertNotIn("alpha retired", output)
-                    case.assertEqual(staff.by_id(row.id), row)
+                    current = staff.by_id(row.id)
+                    assert current is not None and isinstance(current.worktree, staff.PresentWorktree)
+                    case.assertEqual(replace(current, worktree=replace(current.worktree, generation="")), row)
                     case.assertIsInstance(unit_config.read_parked(row.id, cleanup=False), unit_config.ConfigMissing)
                     case.assertEqual(case.worktree.exists(), failure != "origin")
                     journal = case.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
@@ -2015,14 +2099,23 @@ fi
                         code, output = case.retire()
                         case.assertEqual(code, 1, output)
                         case.assertIn("refused: unmerged commits on alpha-branch", output)
-                        case.assertEqual(staff.by_id(row.id), row)
-                        case.assertTrue(journal.exists())
+                        case.assertEqual(staff.by_id(row.id), current)
+                        case.assertRegex(current.worktree.generation, r"^[a-f0-9]{64}$")
                         case.assertIn(commit, git(case.checkout, "ls-remote", "--heads", "origin", "alpha-branch"))
                         _ = git(case.checkout, "merge", "-q", "--ff-only", commit)
                     code, output = case.retire()
+                    if case.worktree.exists():
+                        case.assertEqual(code, 1, output)
+                        case.assertIn("checkout removal is not confirmed", output)
+                        _ = git(case.checkout, "worktree", "remove", "--force", str(case.worktree))
+                        code, output = case.retire()
                     case.assertEqual(code, 0, output)
-                    case.assertEqual(case.worktree.is_dir(), failure != "origin")
-                    case.assertEqual(case.unit_worktree(), staff.RemovedWorktree("mac", case.worktree, staff.ParkedBranch("alpha-branch")))
+                    case.assertFalse(case.worktree.exists())
+                    retired = case.unit_worktree()
+                    assert isinstance(retired, staff.RemovedWorktree)
+                    case.assertRegex(retired.generation, r"^[a-f0-9]{64}$")
+                    case.assertEqual(retired, staff.RemovedWorktree("mac", case.worktree,
+                                     staff.ParkedBranch("alpha-branch"), generation=retired.generation))
                     case.assertFalse(journal.exists())
                     before = case.stops()
                     case.assertEqual(case.retire(), (0, "unchanged\n"))

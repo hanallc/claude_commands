@@ -28,11 +28,12 @@ from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbo
 from scripts.lint.test_removal_bwrap import PROBE_OUTSIDE
 from scripts.message import process_table, session_records, session_send
 from scripts.production import (checkpoint_gate, fast_track, gate, merge_checkpoint, production_doc,
-                                production_lifecycle, staff, unit_config)
+                                production_lifecycle, staff, unit_config, worker)
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.worktree import purge, worktree_records, worktrees
 from scripts.worktree.test_purge_bwrap import (
-    OTHER_OWNER, OWNER, PAYLOAD, SEED, UNIT, Fixture, Tree, at_final_check, canary, contents, git, origin, process_using,
+    OTHER_OWNER, OWNER, PAYLOAD, SEED, UNIT, Fixture, Tree, at_final_check, canary, contents, git,
+    journal_lines, origin, process_using, purge_journal,
 )
 
 PROVE = """
@@ -530,7 +531,15 @@ def prove_retired_recovery(fixture: LifecycleFixture, *, remote_only: bool, inte
     with fixture.staff_path("unit", worktree=staff_location(tree)):
         owner = fixture.staff_row(OWNER)
         if interrupt:
-            with mock.patch.object(staff, "set_worktree", side_effect=OSError("fixture interrupted staff publication")):
+            publish = staff.set_worktree
+
+            def fail_removed(identity: staff.StaffId, location: staff.PresentWorktree | staff.RemovedWorktree, *,
+                             expected: staff.PresentWorktree | staff.RemovedWorktree | staff.WorktreeUnfilled) -> staff.StaffRow:
+                if isinstance(location, staff.RemovedWorktree):
+                    raise OSError("fixture interrupted staff publication")
+                return publish(identity, location, expected=expected)
+
+            with mock.patch.object(staff, "set_worktree", fail_removed):
                 output = fixture.retire(via="local", expected_status=1)
             assert "fixture interrupted staff publication" in output, output
             assert isinstance(fixture.staff_row(OWNER).worktree, staff.PresentWorktree)
@@ -555,6 +564,41 @@ def prove_retired_recovery(fixture: LifecycleFixture, *, remote_only: bool, inte
         assert (tree.checkout / ".unit.toml").read_bytes() == expected
         assert git(tree.checkout, "rev-parse", "HEAD") == fixture.tip
         assert git(tree.checkout, "branch", "--show-current") == tree.record.branch
+
+
+def prove_successor_preserves_hold(fixture: LifecycleFixture) -> None:
+    tree = fixture.tree
+    config = fixture.write_live_config(tree)
+    with fixture.staff_path("unit", worktree=staff_location(tree)):
+        report = fixture.retire(via="local")
+        fixture.check_removed(tree, report)
+        hold, = tree.checkout.parent.glob(f".removal-*/{tree.checkout.name}")
+        saved = contents(hold)
+        journal = purge_journal(tree)
+        events = journal_lines(journal)
+        retired = fixture.staff_row(OWNER)
+        assert isinstance(retired.worktree, staff.RemovedWorktree), retired
+        production = fixture.production("main").for_owner(fixture.staff_row(SHOWRUNNER))
+        with mock.patch.object(shutdown, "retirement_production_of", return_value=production):
+            recovery = shutdown.recovery_find_unit("proof", str(retired.id), record=staff.snapshot())
+        assert isinstance(recovery, shutdown.RetiredUnitRecovery), recovery
+        with (mock.patch.object(shutdown, "recovery_has_transcript", return_value=True),
+              mock.patch.object(shutdown, "recovery_launch"),
+              mock.patch.object(shutdown, "recovery_resumed_session_proven", return_value=True),
+              mock.patch.object(worker, "restore", return_value=0)):
+            status = shutdown.recovery_resume(recovery, staff.snapshot())
+        assert status == 0
+        successor = fixture.staff_row(OWNER)
+        assert isinstance(successor.worktree, staff.PresentWorktree), successor
+        updated = journal_lines(journal)
+        assert len(updated) == len(events) + 1, "recovery did not record a successor in the predecessor journal"
+        record = worktrees.checkout_record(tree.checkout)
+        assert record is not None and record.generation == successor.worktree.generation
+        assert record.generation and record.generation != retired.worktree.generation
+        assert updated == (*events, ["successor", record.generation])
+        assert contents(hold) == saved
+        assert git(tree.checkout, "branch", "--show-current") == tree.record.branch
+        assert (tree.checkout / ".unit.toml").read_bytes() == config
 
 
 def prove_superseded_source(fixture: LifecycleFixture) -> None:
@@ -759,6 +803,112 @@ def prove_publication_order(fixture: LifecycleFixture, *, report: bool) -> None:
         _ = purge.end_finished_worktrees(event)
         assert pending.read_bytes() == saved
     fixture.check_kept(tree)
+
+
+def publish_source(fixture: LifecycleFixture, tree: Tree, tip: str, source: str, *,
+                   destination: str = "production") -> purge.EndResults:
+    evidence = purge.CheckpointSource(tree.checkout, tree.record.branch, source, staff.StaffId(OWNER))
+    event = purge.CheckpointPublication(fixture.main, purge.PublishedCheckpoint(destination, tip), (evidence,))
+    return purge.end_finished_worktrees(event)
+
+
+def publication_end(path: Path) -> dict[str, object]:
+    saved = cast(dict[str, object], json.loads(path.read_text()))
+    return cast(dict[str, object], saved["end"])
+
+
+def prove_bad_publication_row(fixture: LifecycleFixture) -> None:
+    first = fixture.tree
+    second = fixture.make_tree("other-publication")
+    trees = (first, second)
+    sources = tuple(purge.CheckpointSource(tree.checkout, tree.record.branch,
+                                         fixture.commit(tree, f"{tree.checkout.name}.txt"), staff.StaffId(OWNER))
+                    for tree in trees)
+    tip = fixture.contain(*(source.commit for source in sources))
+    event = purge.CheckpointPublication(fixture.main, purge.PublishedCheckpoint("production", tip), sources)
+    _ = git(fixture.main, "push", "origin", f"{tip}:refs/heads/production")
+    with mock.patch.object(purge, "_end_lock", side_effect=BlockingIOError("fixture defers all receipt rows")):
+        _ = purge.end_finished_worktrees(event)
+    folder = worktree_records.state_folder().parent
+    receipt, = (folder / "publications").glob(f"{tip}-*.json")
+    rows = cast(list[list[str]], json.loads(receipt.read_text()))
+    damaged, intact = (next(tree for tree in trees if str(tree.checkout) == row[1]) for row in sorted(rows))
+    valid = damaged.record_path.read_bytes()
+    _ = damaged.record_path.write_text("{")
+    before = receipt.read_bytes()
+    report = fixture.nightly()
+    assert receipt.read_bytes() == before
+    assert publication_end(fixture.pending(intact))["tip"] == tip
+    assert f"Worktree purge: {damaged.checkout} (branch unknown" in report and "Publication pending" in report, report
+    _ = damaged.record_path.write_bytes(valid)
+    _ = fixture.nightly()
+    assert publication_end(fixture.pending(damaged))["tip"] == tip and not receipt.exists()
+
+
+def prove_publication_ancestry(fixture: LifecycleFixture, case: str) -> None:
+    tree = fixture.tree
+    old_source = fixture.commit(tree, "old-source.txt")
+    _ = git(tree.checkout, "reset", "--hard", fixture.tip)
+    new_source = fixture.commit(tree, "new-source.txt")
+    _ = git(tree.checkout, "merge", "--no-ff", "-m", "Join sources", old_source)
+    common = git(tree.checkout, "rev-parse", "HEAD")
+    saved = git(fixture.main, "commit-tree", "HEAD^{tree}", "-p", common, "-m", "Saved publication")
+    if case == "incomparable":
+        incoming = git(fixture.main, "commit-tree", "HEAD^{tree}", "-p", common, "-m", "Other publication")
+    else:
+        incoming = common
+    _ = git(fixture.main, "push", "origin", f"{saved}:refs/heads/production")
+    _ = publish_source(fixture, tree, saved, new_source)
+    pending = fixture.pending(tree)
+    if case == "missing-source":
+        fields = cast(dict[str, object], json.loads(pending.read_text()))
+        cast(dict[str, object], fields["end"])["source"] = ""
+        _ = pending.write_text(json.dumps(fields) + "\n")
+    before = pending.read_bytes()
+    output = io.StringIO()
+    with redirect_stdout(output):
+        _ = publish_source(fixture, tree, incoming, old_source)
+    assert pending.read_bytes() == before, (publication_end(pending), output.getvalue())
+    receipts = tuple((pending.parent.parent / "publications").glob(f"{incoming}-*.json"))
+    if case == "incomparable":
+        assert len(receipts) == 1 and "publications are incomparable" in output.getvalue(), output.getvalue()
+    else:
+        assert not receipts, receipts
+    fixture.check_kept(tree)
+
+
+def prove_equal_tip_repairs_source(fixture: LifecycleFixture) -> None:
+    tree = fixture.tree
+    first = fixture.commit(tree, "first-source.txt")
+    second = fixture.commit(tree, "second-source.txt")
+    tip = fixture.contain(second)
+    canary(tree.checkout / "unsaved.txt")
+    _ = git(fixture.main, "push", "origin", f"{tip}:refs/heads/main", f"{tip}:refs/heads/production")
+    _ = publish_source(fixture, tree, tip, first, destination="main")
+    pending = fixture.pending(tree)
+    fields = cast(dict[str, object], json.loads(pending.read_text()))
+    cast(dict[str, object], fields["end"])["source"] = ""
+    _ = pending.write_text(json.dumps(fields) + "\n")
+    _ = publish_source(fixture, tree, tip, first, destination="main")
+    assert publication_end(pending)["source"] == first
+    repaired = pending.read_bytes()
+    _ = publish_source(fixture, tree, tip, second)
+    assert pending.read_bytes() == repaired and publication_end(pending)["destination"] == "main"
+    fixture.check_kept(tree)
+
+
+def prove_live_receipt_consumed_once(fixture: LifecycleFixture) -> None:
+    tree = fixture.tree
+    source = fixture.commit(tree, "checkpoint.txt")
+    _ = git(fixture.main, "push", "origin", f"{source}:refs/heads/production")
+    _ = publish_source(fixture, tree, source, source)
+    pending = fixture.pending(tree)
+    before = pending.read_bytes()
+    assert not tuple((pending.parent.parent / "publications").glob("*.json"))
+    with mock.patch.object(purge, "_replay_publication", wraps=getattr(purge, "_replay_publication")) as replay:
+        _ = fixture.nightly()
+    replay.assert_not_called()
+    assert pending.read_bytes() == before
 
 
 def prove_follow_order(fixture: LifecycleFixture, *, fails: bool) -> None:
@@ -1246,6 +1396,17 @@ def run_case(fixture: LifecycleFixture, case: str, messages: list[tuple[str, ...
             prove_busy_publication(fixture)
         case "delayed-publication" | "report-publications":
             prove_publication_order(fixture, report=case == "report-publications")
+        case "bad-publication-row":
+            prove_bad_publication_row(fixture)
+        case "incomparable" | "missing-source" | "stale-divergent":
+            prove_publication_ancestry(fixture, case)
+        case "equal-publication":
+            prove_equal_tip_repairs_source(fixture)
+            assert len(messages) == 1, messages
+            expect_notice(messages[0], fixture, fixture.tree, 0, "untracked: unsaved.txt")
+            return
+        case "live-receipt":
+            prove_live_receipt_consumed_once(fixture)
         case "first-remote":
             prove_first_remote_park(fixture)
         case "unavailable-local" | "unavailable-wrap" | "unavailable-checkpoint":
@@ -1254,6 +1415,8 @@ def run_case(fixture: LifecycleFixture, case: str, messages: list[tuple[str, ...
             prove_live_director_wrap(fixture)
         case "recover-local" | "recover-remote" | "recover-interrupted":
             prove_retired_recovery(fixture, remote_only=case == "recover-remote", interrupt=case == "recover-interrupted")
+        case "recover-successor":
+            prove_successor_preserves_hold(fixture)
         case "superseded-source":
             prove_superseded_source(fixture)
         case "failed-shell-lookup":
@@ -1379,6 +1542,24 @@ class PurgeLifecycleSandboxTests(unittest.TestCase):
     def test_delayed_publication_keeps_new_source(self) -> None:
         self.prove("delayed-publication")
 
+    def test_bad_publication_row_preserves_receipt_and_allows_next(self) -> None:
+        self.prove("bad-publication-row")
+
+    def test_incomparable_publication_remains_pending(self) -> None:
+        self.prove("incomparable")
+
+    def test_stale_publication_cannot_replace_a_saved_tip_without_a_source(self) -> None:
+        self.prove("missing-source")
+
+    def test_stale_publication_cannot_replace_a_newer_divergent_source(self) -> None:
+        self.prove("stale-divergent")
+
+    def test_equal_tip_repairs_source_and_preserves_main_evidence(self) -> None:
+        self.prove("equal-publication")
+
+    def test_live_receipt_is_consumed_once(self) -> None:
+        self.prove("live-receipt")
+
     def test_disabled_end_records_are_create_only(self) -> None:
         self.prove("report-publications")
 
@@ -1405,6 +1586,9 @@ class PurgeLifecycleSandboxTests(unittest.TestCase):
 
     def test_retirement_retries_staff_publication_then_recovers(self) -> None:
         self.prove("recover-interrupted")
+
+    def test_recovery_records_successor_and_keeps_old_hold(self) -> None:
+        self.prove("recover-successor")
 
     def test_new_checkpoint_source_replaces_obsolete_pending_source(self) -> None:
         self.prove("superseded-source")
