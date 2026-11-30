@@ -1712,8 +1712,7 @@ class RestartTests(RestartTestCase):
         row = self.rows[0]
         path = staff.record_path().parent / "rows" / f"{row.id}.lock"
         path.parent.mkdir(parents=True, exist_ok=True)
-        config = Path(os.environ["CONF_DIR"]) / "shutdown.conf"
-        _ = write_config_fixture(config, "upkeep_row_wait_seconds=0.04\n")
+        # Use the fixture deadline so a held row reaches the lock retry path.
         for release in (True, False):
             with self.subTest(release=release):
                 shutdown_record.save([str(row.id)])
