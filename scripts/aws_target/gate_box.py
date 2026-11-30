@@ -326,6 +326,8 @@ try:
             output.write(f'gate_pid={os.getpid()}\n')
     except OSError:
         pass
+    # bob, List 542 choice c: the box suites stay in memory; its root disk is too slow for them.
+    suite_location = gate_runner.GateBoxParent(build_folders.configured_gate_root())
     with log.open('w') as output, contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
         cpu_started = busy_cpu_seconds()
         result['gate_started_at'] = time.time()
@@ -336,16 +338,15 @@ try:
             margin_s = conf.read(repo / 'config' / 'cloud_gate.conf').number('result_margin_s')
             life_s = max(0.0, float(links['expires']) - time.time() - margin_s)
             history_s = float(links.get('gate_time_limit_s', 0))
-            # bob, List 542 choice c: the box suites stay in memory; its root disk is too slow for them.
             gate = gate_runner.run_suites(repo, full=gate_request.get('full', False), machine=gate_runner.WholeMachine(timings),
-                                        suite_location=gate_runner.GateBoxParent(build_folders.configured_gate_root()),
+                                        suite_location=suite_location,
                                         time_limit=gate_runner.gate_record.GateTimeLimit(min(history_s, life_s) if history_s > 0 else life_s),
                                         module_time_limit_s=links['module_time_limit_s'],
                                         selected=gate_runner.SelectedModules(tuple(gate_request['modules'])),
                                         mode=gate_runner.SuiteMode(links['mode']))
         else:
             gate = gate_runner.run_suites(repo, full=True, machine=gate_runner.WholeMachine(timings),
-                                        suite_location=gate_runner.GateBoxParent(build_folders.configured_gate_root()),
+                                        suite_location=suite_location,
                                         module_time_limit_s=links['module_time_limit_s'])
         if links.get('production'):
             result['record'] = completion_record(gate, links['attempt'], links['commit'], links['tree'], os.uname().nodename,

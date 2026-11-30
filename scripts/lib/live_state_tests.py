@@ -441,9 +441,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/test_times/test_module_cost.py", Access.PROCESS, Effect.READ,
                 "Check the state of a child that the module cost fixture starts.", (
-        (149, "test_command_leftover_limit_names_and_stops_a_live_orphan",
+        (152, "test_command_leftover_limit_names_and_stops_a_live_orphan",
          'state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]'),
-        (737, "test_time_deadline_stops_children_forked_during_cleanup",
+        (740, "test_time_deadline_stops_children_forked_during_cleanup",
          'self.assertFalse(Path(f"/proc/{pid}").exists(), f"Child {pid} is still present")'),
     )),
     *kept_sites("scripts/whoami/test_quota_alert.py", Access.PROCESS, Effect.READ,
@@ -475,9 +475,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/production/test_gate.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "Kill the gate fixture member by its pidfd; a zombie live-thread leader fails the descendant check.", (
-        (1917, "test_tests_only_sigterm_closes_the_active_record",
+        (1951, "test_tests_only_sigterm_closes_the_active_record",
          'signal.pidfd_send_signal(member_fd, signal.SIGKILL)'),
-        (1936, "test_tests_only_sigterm_closes_the_active_record",
+        (1970, "test_tests_only_sigterm_closes_the_active_record",
          'signal.pidfd_send_signal(member_fd, signal.SIGKILL)'),
     )),
     *kept_sites("scripts/production/test_staff_mac_copy.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
@@ -498,11 +498,6 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
                 "On macOS, pause the verifier PID from the lint fixture report.", (
         (1369, "test_a_stopped_verifier_is_killed_after_the_term_grace_period",
          'os.kill(verifier, signal.SIGSTOP)'),
-    )),
-    *kept_sites("scripts/lib/test_build_folders.py", Access.TEMPORARY, Effect.READ,
-                "Read the explicit TMPDIR values that exercise the tmpfs parent selection.", (
-        (2317, "test_tmpfs_parent_uses_only_inherited_tmpfs_paths",
-         'self.assertEqual(folders.tmpfs_temporary_parent(), expected)'),
     )),
 )
 
@@ -590,7 +585,7 @@ CHECKED_CALLS = PATH_WRITES | PATH_READS | CONFIG_READS | BINDING_CONTEXTS | BUI
     "kill", "killpg", "pidfd_send_signal", "send_process_group", "signal_descendant", "getppid", "connect", "connect_ex",
     "hold_named_lock", "open", "remove_build_folder", "build_folder_claim_lock", "unit_allocation_lock",
     "build_folder_creation", "sweep_temporary_build_folders", "create_build_folder", "gettempdir",
-    "inherited_temporary_parent", "tmpfs_temporary_parent", "write_text_atomic", "atomic_sample",
+    "inherited_temporary_parent", "write_text_atomic", "atomic_sample",
     "write_config_fixture", "use_private_scope", "set_up_fixture", "setUp", "release_removed_folder",
     "config_environment",
     "command_start", "addCleanup", "callback", "moment_fixture", "set_up_review", "update", "stop_slice", "stop_scope",
@@ -1560,7 +1555,7 @@ class TestCaseScan:
                 request = self.value(args[0], frame)
                 if Origin.BUILD in request:
                     self.report(call.lineno, Access.BUILD_WRITE)
-            if last in {"inherited_temporary_parent", "tmpfs_temporary_parent"} and Access.TEMPORARY not in frame.isolation.covered:
+            if last == "inherited_temporary_parent" and Access.TEMPORARY not in frame.isolation.covered:
                 self.report(call.lineno, Access.TEMPORARY)
         if last == "guarded_write" and args and isinstance(call.func, ast.Attribute):
             if (Origin.SCOPE_GUARD not in self.value(call.func.value, frame)

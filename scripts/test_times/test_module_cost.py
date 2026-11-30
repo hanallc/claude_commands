@@ -27,6 +27,7 @@ from unittest import mock
 
 from scripts.lib import build_folders
 from scripts.lib.descendants import adopt_descendants
+from scripts.lib.testing_folders import PreparedTestRunsParent
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.test_times import module_cost, task_cpu
@@ -43,9 +44,11 @@ class ModuleCostTests(unittest.TestCase):
         _ = write_config_fixture(self.config, "# whole: 1..\nmodule_cost.max_output_replay_bytes=1048576\n")
         _ = config_environment(folder)
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {"CONF_DIR": str(folder)})))
-        # A test's TMPDIR stands in for the gate root, so each module folder stays in that TMPDIR.
-        _ = self.enterContext(mock.patch.object(build_folders, "configured_gate_root",
-                                                side_effect=build_folders.inherited_temporary_parent))
+        # A test's TMPDIR stands in for the gate's test-runs parent, so each module folder stays in that TMPDIR.
+        def test_runs_parent(_tree: Path, _location: object) -> PreparedTestRunsParent:
+            return PreparedTestRunsParent(build_folders.inherited_temporary_parent())
+
+        _ = self.enterContext(mock.patch.object(module_cost, "gate_suite_parent", side_effect=test_runs_parent))
 
     def test_a_module_folder_under_a_session_caller_is_a_test_runs_parent(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -66,7 +69,7 @@ class ModuleCostTests(unittest.TestCase):
                 + f"parent = build_folders.test_runs_parent(Path({str(tree)!r}))\n"
                 + f"_ = Path({str(result)!r}).write_text(str(parent))\n", encoding="utf-8")
             with (mock.patch.dict(os.environ, {"TMPDIR": str(caller)}),
-                  mock.patch.object(build_folders, "configured_gate_root", return_value=gate),
+                  mock.patch.object(module_cost, "gate_suite_parent", return_value=PreparedTestRunsParent(gate)),
                   mock.patch.object(module_cost, "runner_command", return_value=[sys.executable, str(script)]),
                   redirect_stderr(io.StringIO()) as stderr,
                   redirect_stdout(io.StringIO()) as stdout):

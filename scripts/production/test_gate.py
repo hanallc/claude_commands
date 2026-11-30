@@ -218,7 +218,41 @@ class GateFolderGuardTests(unittest.TestCase):
              r'f"roots.build={self.build}\n' + gate_key
              + r'={self.gate}\n# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n")'),
         }
-        allowed = move_worker | native_mac | guest_parent | guest_isolation | removal_isolation | move_fixtures
+        # List 542 tip B removes these fixture lines with the key.
+        main_fixtures = {
+            ("scripts/lint/test_memory_test_support.py",
+             r'_ = path.write_bytes(b"roots.build=/build\nroots.build.natedev=/build/other\n' + gate_key
+             + r'=/tmp/fixture\n")'),
+            ("scripts/lint/test_memory_test_support.py",
+             r'f"roots.build={root}/build\nroots.build.natedev={root}/build\n' + gate_key + r'=/tmp/fixture\n",'),
+            ("scripts/lib/conf_fixture.py", f'"{gate_key}={memory}' + r'\n"'),
+            ("scripts/lib/conf_fixture.py", f'"{mac_key}=/private/tmp' + r'\n"'),
+            ("scripts/lib/config_form_exceptions_test_support.py", f'"{mac_key}",'),
+            ("scripts/aws_target/test_cloud_gate.py",
+             "_ = write_config_fixture(conf.path('build_folders'), f'" + gate_key + r"={gate_jobs}\n')"),
+            ("scripts/aws_target/test_cloud_gate.py",
+             "_ = write_config_fixture(self.repo / 'config/build_folders.conf', f'" + gate_key + r"={gate_jobs}\n')"),
+        }
+        # Keep these lines: they name the memory root as a temporary root, not as a gate root.
+        memory_mentions = {
+            ("scripts/lint/memory_test_support.py",
+             'temporary_roots = {Path(path).resolve() for path in (tempfile.gettempdir(), "/tmp", "/var/tmp", "'
+             + memory + '")}'),
+            ("scripts/lint/test_sweep.py",
+             "# Each subtest removes its folder at its end. Kept, the fallocate files of all subtests fill "
+             + memory + "."),
+        }
+        # bob, List 542 choice c: the AWS gate box keeps its suites in memory until nate answers.
+        aws_box = {
+            ("scripts/aws_target/gate_box.py",
+             f"suite_location = gate_runner.GateBoxParent(build_folders.{root_reader}())"),
+            ("scripts/aws_target/test_gate_box.py",
+             r"'from pathlib import Path\ndef " + root_reader + r'(): return Path("/fixture/gate-root")\n' + "')"),
+            ("scripts/aws_target/test_aws_trial.py",
+             r"""f'roots.system={root}\nroots.build={root / "build"}\n""" + gate_key + r"""={root / "gate"}\n'"""),
+        }
+        allowed = (move_worker | native_mac | guest_parent | guest_isolation | removal_isolation | move_fixtures
+                   | main_fixtures | memory_mentions | aws_box)
         checkout = Path(__file__).resolve().parents[2]
         excluded = {".git", "__pycache__", "docs", "node_modules", "target", "test-runs", "typecheck-venv"}
         source_suffixes = {".bash", ".conf", ".js", ".json", ".mjs", ".nix", ".py", ".rs", ".sh", ".toml",

@@ -76,7 +76,7 @@ class GuestTests(unittest.TestCase):
             + '# range: 0..\nindex_touch_minutes=60\n'
             + '# whole: 1..\nindex_spill_pages=65536\n')
         _ = (root / 'build_folders.conf').write_text(
-            f'roots.system={root}\nroots.build={root / "build"}\n'
+            f'roots.system={root}\nroots.build={root / "build"}\nroots.gate={root / "gate"}\n'
             + '# whole: 1..\nnames.suffix_length=8\n'
             + 'names.suffix_characters=abcdefghijklmnopqrstuvwxyz0123456789_\n'
             + 'patterns.legacy-unique={purpose}{suffix}\n'
@@ -286,11 +286,16 @@ class GuestTests(unittest.TestCase):
                         job.process.returncode is None and not job.killed_for):
                     self.assertEqual(ready.recv(5), b'ready')
                     job.started = time.monotonic() - module_limit_s
+            gate_root = Path(os.environ['CONF_DIR']) / 'gate'
+            gate_root.mkdir(exist_ok=True)
             original_run = gate.run_suites
             def run_suites(repo: Path, *, full: bool, machine: gate.WholeMachine,
-                           module_time_limit_s: float) -> gate.GateRun:
+                           suite_location: gate.GateSuiteLocation, module_time_limit_s: float) -> gate.GateRun:
                 self.assertEqual(machine.module_seconds, timings)
-                run = original_run(repo, full=full, machine=machine, module_time_limit_s=module_time_limit_s)
+                # The box suites go under the configured gate root, not the box disk.
+                self.assertEqual(suite_location, gate.GateBoxParent(gate_root))
+                run = original_run(repo, full=full, machine=machine, suite_location=suite_location,
+                                   module_time_limit_s=module_time_limit_s)
                 _ = (root / 'stat').write_text('cpu 500 0 100 20000 5000 0 0 400 20000 20000\n')
                 return run
             with (mock.patch.dict(os.environ, {'GATE_BASEDPYRIGHT': str(types), 'GATE_PYTHON': sys.executable,

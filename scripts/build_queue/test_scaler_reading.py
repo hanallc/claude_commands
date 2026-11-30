@@ -78,8 +78,12 @@ class ScalerChildTests(unittest.TestCase):
             book = ledger.CostLedger(root / 'aws')
             book.record_inventory(ledger.ResourceInventory(now - 3600, (), 'fixture', builder_removed=True))
             book.observe(ledger.InstanceObservation(now - 3600, 'terminated', 'fixture'))
+            # The account settings live under HOME; the child process reads the same private file.
+            home = root / 'home'
+            (home / '.claude').mkdir(parents=True)
+            (home / '.claude/config').symlink_to(root, target_is_directory=True)
             with mock.patch.dict(os.environ, {
-                    **config_environment(root), 'AWS_TARGET_CONFIG': str(settings), 'BUILD_TARGETS_STATE_DIR': str(root)}):
+                    **config_environment(root), 'HOME': str(home), 'BUILD_TARGETS_STATE_DIR': str(root)}):
                 child = ScalerChild(__name__)
                 try:
                     expected = aws_gate_spending((), now)
