@@ -51,11 +51,12 @@ It repeats the same explanation for an unresolved row and prints `unchanged` whe
 
 A new-name rename changes the staff name and sets the displays.
 It reads the folder from staff and the branch from Git.
-It uses `unit_names.swap_stem` for each name independently.
-It replaces the trailing `-<old name>` with `-<new name>`.
-The folder keeps its parent folder.
-A name without the suffix stays unchanged and prints one `anomaly:` line.
-The other name still changes when its suffix matches.
+The bare branch `<old name>` becomes `<new name>`.
+In the managed layout, the checkout keeps its short name under the new unit folder.
+The matching branch `<old name>-<short name>` becomes `<new name>-<short name>`.
+In the legacy layout, the command checks the folder and branch names separately.
+It replaces a trailing `-<old name>` with `-<new name>` and keeps the parent folder.
+An unmatched legacy name stays unchanged and prints one `anomaly:` line.
 
 A rename never stops or restarts the director, its workers, or their commands.
 It sends the director and each worker one message with the new director name.

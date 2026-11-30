@@ -160,7 +160,8 @@ An empty or blank box sends the notice with no words.
 The box accepts up to 10,000 characters.
 Both verdicts clear the repair instructions from Next step.
 A saved Not fixed verdict puts the item under All and Working while the owner and producer receive the notice.
-The row stays off all chips during Undo. The row returns when Undo ends, including when the server rejects Undo.
+The row stays off all chips during Undo. When Undo ends, including when the server rejects Undo, the row returns as Working before the server reply.
+So the row does not come back to Needs me. If the server does not save the verdict, the row returns as Repaired.
 The action releases a direct link that kept the item visible outside the selected filter.
 The browser stores the signed Not fixed request and its hold ID before sending.
 The card keeps Not fixed available after an unknown result, including after a reload.
@@ -220,7 +221,10 @@ Approve sends only to the selected assignee when you select a name.
 Images colors card owners and their roles. The group links use the colored names.
 Legacy Changes and Questions color the Showrunner filter label. Changes also colors the feedback prefix.
 Legacy question pages color each source and its parent separately.
-Branch pages color the Unit prefix and unit names. Rebuilds colors recorded requesters.
+Branch pages color the Unit prefix and unit names.
+The branch list uses parked branches from staff and run history with a recorded unit owner.
+It checks the worktree's repository or the parent production's repository for a missing parked worktree.
+Rebuilds colors recorded requesters.
 Each Builds data reading shares the name spans and role colors with the page.
 Its tables, charts, target owners, queue priorities, and marked staff fields in tooltips use those spans.
 The tooltip renderer escapes other fields as plain text.
@@ -1813,6 +1817,7 @@ It also includes each unparked item with an unread delivery release.
 Producer answering includes each unparked item with an open question that waits for the producer.
 This applies in every state except Closed, including Repaired and Scheduled.
 It also applies to unparked question items with an open follow-up.
+A question item in Working whose filed question still waits for a staff answer also shows there.
 The Producer selection limits which items the chip shows and counts.
 Producer answering uses the Show value `producer-answering`.
 Saved links with `waiting-answer` or `morty-answering` select Producer answering.
@@ -1996,6 +2001,8 @@ An older address with `show=closed`, `show=done`, or `state=Closed` opens All.
 A link to a Closed item shows “Item #N is closed.”
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
 The search field matches the item number, owner name, title, state words, or original request text.
+The search skips a file path pasted into the request text (List 754): a path in quotes, a path with `\ ` spaces, or a bare path of two or more parts.
+A single part such as `/new_item` stays searchable.
 Numbers can include `L` or `#`.
 One match function ignores case for every field.
 Parked items also match the word `Parked`.
@@ -2606,6 +2613,7 @@ An expanded item shows a Lucide pencil after its title if the item is open.
 Select the pencil to edit the title.
 While you edit, the title box reaches left over the cells after **#** that share its line, so it shows more of the title.
 On a phone the cells stack, and the box keeps its cell width.
+A drag that starts in a text field and ends on the row selects text; it does not close the item.
 Press Enter or select **Save** to save it.
 Press Escape or select **Cancel** to discard the edit.
 Save updates the row and shows the shared fading **Undo** notice.
@@ -2723,7 +2731,17 @@ Add `--apply` to file the exchanges and print their List numbers.
 Each source question has one List item.
 Follow-ups use that item and keep their own read state.
 An ordinary List item that receives an exchange keeps its state and links.
-Closed staff questions without a saved answer stay outside the migration.
+A source files when one of its exchanges is open or has an answer.
+The item then also gets the closed original question, so its title and state come from that question.
+A closed staff question with no answer in any exchange stays outside the migration.
+
+Run `./scripts/lib/py -m scripts.review_links.answer_sources move-open` to preview the questions that move.
+Add `--apply` to file them with the live List route and print their List numbers.
+The command files each open staff question and each open sent question that has no List item.
+A sent question with a native receipt files as a new item, as a live send does.
+It also adds the missing exchanges of a question that the List holds only in part.
+A second run finds nothing to move and changes no file.
+Review hides each moved question.
 
 #### Question items in the Studio
 
@@ -2792,6 +2810,8 @@ The fallback preserves the route for recovery if the keeper returns before the c
 The pending delivery marker remains if row verification or fallback saving fails.
 A reply to the native question or a Studio follow-up changes the item from **Working** to **Answered**.
 An open follow-up in **Working** keeps the item under **Producer answering** until it gets a reply.
+A sent question that waits for its first reply also stays under **Producer answering**.
+A closed staff question with an open follow-up files in **Working**.
 An unread reply puts a question item with no open follow-up under **Answers**.
 This includes question items in **Closed** or **Waiting for nate**.
 Only **Mark read** clears a reply mark.
@@ -3216,6 +3236,21 @@ An unregistered unit writes an empty cell and one named note.
 `change_review.py add --repo <directory>` stores the unit id of that worktree.
 A showrunner directory or an unowned directory stores an empty cell.
 A verdict retains the Producer cell in Reviewed.
+Publication saves the row with an empty `Item` cell.
+Publication uses a direct `ListItem.reviews` key when it identifies one item.
+If `joined_rows` shows that the key moved, publication requires proof that the join moved the List links.
+If no link qualifies, publication creates an item and removes the key from the other items in the same List write.
+A second edit saves the item number. If filing or the edit fails, publication keeps the row and prints a warning.
+A withdrawal keeps the `Item` cell in Reviewed.
+A failed verdict uses a Closed item only while that item holds the review key.
+A list join moves the review key on its holder and records the current key for each report.
+Each report keeps its original evidence key in storage.
+`change_review.py backfill-items` reports the verdict and proposed List item from both tables without writing files.
+Backfill can use an exact alias from `joined_rows`.
+It can also propose one explicit `List <n>` reference from the subject or body of a commit that matches the row title.
+It skips List references in trailers.
+It proposes a new item when it finds conflicting references or no link.
+The `Does not work` verdict uses the normal List report state rules.
 Delivery records store fixed staff ids.
 Each send reads `staff.snapshot()` and sends to `session:<current_session>` from the saved staff row.
 An account move changes the next recipient address without changing the stored staff id.

@@ -187,10 +187,12 @@ Resolve its relative `Log` path from the main checkout.
 Keep both files and the production notes untracked and ignored.
 For a legacy production, Git in the showrunner folder supplies the branch that receives checkpoints.
 
-A production doc has no list of units. A unit is its staff row.
-The row gives its name, parent and worktree; git there gives the repository and branch.
-The units appear in staff.json row order. Untracked `.unit.toml` at the worktree root gives
-the plan, app port and short duty names. Responsibilities do not limit changed paths.
+Read production membership from unit staff rows in `staff.json` order.
+Each row gives the unit's name, parent, and worktree.
+Git in that worktree gives the repository and branch.
+The staff row keeps the branch when the unit removes its worktree.
+The untracked `.unit.toml` gives the plan, app port, and short duty names.
+Responsibilities do not limit changed paths.
 
 The staff name names the unit everywhere: in the log, the status table, the waits and
 every tool's arguments. A unit's session name can change, so find the unit at that moment:

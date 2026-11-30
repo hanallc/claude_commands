@@ -803,7 +803,10 @@ A missing or unreadable view file gives the queue read error.
 The service saves a `HeldPlace` when a failed run qualifies to keep its place.
 The record keeps the failed step, the run identity, its targets, and the expiry time.
 An older record can omit the failed step.
+The record also keeps a queue id and the session and folder of the failed run's caller.
 The view uses the queue rank, including priority, to place each kept row in the waiting order.
+A kept place is a member of the move line, so a move or a bump moves it as it moves a waiting step (List 835).
+The next run of the same key takes the kept place's place, and a moved kept place hands its move to that run.
 The service supplies the full waiting order for moves, including waiters without a display name.
 The Builds page uses that order to number the preview and the confirmed move.
 The Builds page shows the unit in its role color in the row label.
@@ -813,7 +816,8 @@ The row has no reorder control or memory bar.
 The hover shows the failed run, step, failure time, and deadline.
 The hover includes the time zone in the failure time and deadline.
 The hover shows the match rule for the saved job.
-`build_queue.py` uses the same place numbers and reports a kept place when the user selects it.
+`build_queue.py` uses the same place numbers.
+It finds a kept place by number, session or folder, as it finds a waiting step, and records a bump for its unit.
 
 The snapshot contains the pass readings, its policy, and the remaining waiters.
 The AWS controller reads this snapshot without a live queue request.
