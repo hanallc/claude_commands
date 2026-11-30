@@ -317,7 +317,35 @@ As built (tip c7b9c05e1c, branch `postmaster-pauseflake`, on main as 22086a99db 
 - Tests: `scripts/hooks/test_conversation_pause_processes.py` (the stop worker loads no `scripts.message`, `scripts.production` or `scripts.lib.conf` module). Doc: `docs/as-built/conversation-pause.md`.
 - Gate: `--affected` green on c7b9c05e1c, 703 modules (11-28); behavior check exit 0, key 056714ba.
 
+### Phase 25 — worktree_records finds the nixos main checkout on each machine  · status: in merge run (tip 2173f56d41)
+
+natedev 14:12 EST 11-29 (bob answer 1) and 14:39 EST: the nixos fix, on the normal phase path. List 673 waits on it. Work Order: `/session/postmaster/run/1965ff92-8600-4c23-8a41-ad0d87146d77/phases/25/implementation_prompt.md`.
+
+### Phase 26 — test_send gives its daemon routing tests a fake herdr  · status: done (main 8a3d939832)
+
+natedev 14:12 EST 11-29 (bob answer 3) and 14:39 EST: the fake herdr in `AccountDaemonRoutingTests`; the commit says the hang cause is not proved.
+
+### Phase 27 — Forked test children for the pilot modules  · status: parked (linus 17:24 EST 11-29; nothing goes to main)
+
+natedev 14:39 EST 11-29: the fork pilot (tip 9ff2188669, about 394 lines) on the normal phase path, after phases 25 and 26.
+
+### Phase 28 — A kernel-hidden thread does not count as folder use  · status: done (main 573c18e378)
+
+List 695 (bug, producer morty): `worktrees.py migrate` moves nothing on natedev; every path reports "in use: unreadable process 2214" because kwin_wayland threads refuse the /proc read. natedev 15:18 EST 11-29: after the phase 25 checkpoint, before phases 26 and 27. It blocks List 690.
+
+### Phase 29 — The account routing tests read the process start on macOS and quote the ps path  · status: done (main 8a3d939832)
+
+natedev 15:48 EST 11-29: fix the 2 old faults the phase 26 review found, before the fork pilot (bug repairs go first). The ps stub at `test_send.py:8763` prints nothing, so `sessions.process_start` fails on macOS. `PROCESS_TABLE_PS` splits a root path with a space.
+
+### Phase 30 — A question, bug or item nate files from the Review page or a Builds row passes the review hold  · status: in merge run (tip bf50bd9123)
+
+List 706 (bug, producer bob; linus 16:45 EST 11-29, urgent): nate's question Q736 sat 36 min in bob's review hold, and Q735 sat 95 min. The hold passes only text that starts with `URGENT:`. Before phase 27.
+
 ## Acceptance gate
 
 - basedpyright reports zero errors, zero warnings and zero notes on each changed Python file.
 - Each tip passes `copies.py run ... gate.py --affected` before its hash goes out.
+
+### Phase 31 — The parallel Bug posts in the new item test check a published version  · status: in merge run (tip 2a1cba3ba7)
+
+linus 19:24 EST 11-29 (first in line): `test_serve.py` `test_new_item_publishes_native_records_before_notices` (kind=bug) fails on main 8a3d939832 in 2 of 6 runs. The repeat Bug post publishes a new snapshot before the first reply is checked.
