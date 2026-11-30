@@ -496,9 +496,10 @@ class OffloadCommandFixture(unittest.TestCase):
         request = wire.PlacementRequest(local.episode, placement.SubmittingOwner(admission.server.host, owner.pid, owner.start_time),
             local.since, local.profile, constraints, identity=local.identity, code_version=local.code_version)
         # A Mac grant waits until an earlier placement of the same scope closes (List 519).
-        # The fixture ends its own unused grants after each command, so a long wait is a fault (List 737).
+        # The fixture ends its own unused grants, so a long wait is a fault (List 737).
         deadline = time.monotonic() + 60
         while True:
+            self.end_fixture_placements(keep=local.episode)
             with admission.loop_turn():
                 reply, = admission.server.handle_request(request)
             if not isinstance(reply, wire.PlacementWait) or time.monotonic() >= deadline:
@@ -512,18 +513,20 @@ class OffloadCommandFixture(unittest.TestCase):
         _ = assignment_file.write_text(wire.encode_reply(reply))
         return ["--assignment-file", str(assignment_file)]
 
-    def end_fixture_placements(self) -> None:
-        """End each unused grant of this test process, as a coordinator exit does.
+    def end_fixture_placements(self, *, keep: str = "") -> None:
+        """End each unused grant of this test process, except the grant of episode keep.
 
         Every in-process command has this process as its coordinator, and this process stays alive.
         The service keeps one grant per Mac scope current (List 519), so an unused grant that never
-        ends makes the next grant for its scope wait for ever (List 737).
+        ends makes the next grant for its scope wait for ever (List 737). A coordinator exit ends it.
+        A grant can also come after its command ended, for example after a busy attempt. So a
+        command that asks for a new grant ends the earlier grants first, and while it waits.
         """
         admission = caller_admission(self, self.root, self.environment)
         with admission.loop_turn():
             unused = [saved for key in admission.server.current_assignments.values()
                       if (saved := admission.server.assignments.get(key)) is not None
-                      and saved.assignment.owner.pid == os.getpid()
+                      and saved.assignment.owner.pid == os.getpid() and saved.assignment.episode != keep
                       and isinstance(saved.state, placement.CurrentAssignment)
                       and isinstance(saved.permission, placement.PermissionAvailable)]
             for saved in unused:
@@ -575,6 +578,9 @@ class OffloadCommandFixture(unittest.TestCase):
         direct_placement: bool = False,
         assigned_adapter: bool = False,
     ) -> subprocess.CompletedProcess[str]:
+        if direct_placement and "--assignment-file" not in runner_options:
+            # The command asks the service for its own grant.
+            self.end_fixture_placements()
         self.result_path.unlink(missing_ok=True)
         arguments = [
             str(SCRIPT.resolve().parents[1] / "lib/py"),
