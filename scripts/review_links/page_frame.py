@@ -1479,6 +1479,7 @@ const pause=(ms,view=window,signal)=>new Promise((resolve,reject)=>{
 });
 const undoRequestSignal=()=>AbortSignal.timeout(30000);
 const releaseGraceEndsAt=()=>performance.now()+RELEASE_GRACE_SECONDS*1000;
+const COUNTDOWN_CLOCK_SLACK_MS=100;
 const RETRY_LIMIT_MS=120_000,KEEPALIVE_LIMIT=64*1024;
 const heldRequests=new Map();
 const newHoldId=()=>Array.from(crypto.getRandomValues(new Uint8Array(12)),
@@ -1679,8 +1680,12 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  request.hold=hold;
  let undo=false;
  if(!request.closed && seconds>0){
-  // The countdown is an animation clock, which can end before the wall clock; the release wait keeps the wall time.
-  const shown=showSendUndo(request,seconds,receiver,{resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{undoExpired=true;}});
+  const shown=showSendUndo(request,seconds,receiver,{resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
+   undoExpired=true;
+   // The countdown runs on the animation clock, which can end a frame before the wall clock.
+   // The slack keeps the wall release time then. A countdown that ends early still moves the release forward.
+   request.releaseDueAt=Math.min(request.releaseDueAt,releaseGraceEndsAt()+COUNTDOWN_CLOCK_SLACK_MS);
+  }});
   onHold?.();
   undo=await shown;
  }
