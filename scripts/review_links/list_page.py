@@ -1459,7 +1459,7 @@ def mark_linked_changes_read(root: Path, keeper: staff.StaffId, observed: Mappin
 
 
 def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, browser: change_page.ReviewBrowser | None,
-                        unread: Mapping[str, review_events.ReviewLog]) -> str:
+                        unread: Mapping[str, review_events.ReviewLog], members: staff.StaffSnapshot) -> str:
     if not changes.items:
         return ''
     rows: list[str] = []
@@ -1474,9 +1474,12 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
         closed += works
         marker = question_path.NEW_ANSWER_HTML if change.key in unread else ''
         actions = review_page.linked_change_actions(change)
+        fault_receiver = change_browser.receiver_field(change_browser.receiver_names(members, target.fault_recipients))
+        fault_route = f' data-send-receiver="{html.escape(fault_receiver, quote=True)}"' if fault_receiver else ''
         buttons = ''.join(
             f'<button type="button" data-change-verdict="{action}" id="change-{identity}-{icon}" '
             + f'aria-label="{label}" title="{label}" aria-pressed="{str(verdict == action).lower()}"'
+            + (fault_route if action == 'not works' else '')
             + (' disabled' if browser is None or action not in actions else '') + '>' + change_icon(icon) + '</button>'
             for action, label, icon in (('works', 'Works', 'thumbs-up'), ('not works', 'Does not work', 'thumbs-down')))
         pending = ('<span class="change-check-pending" role="img" aria-label="Showrunner check pending" '
@@ -2192,7 +2195,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
         change_answers = changes.unread_answers()
         saved['change_answer_time'] = max((answer.time.timestamp() for answer in change_answers.values()), default=0)
         changes_html = render_item_changes(item, changes, change_card_browser(reading.root) if changes.items else None,
-                                           change_answers)
+                                           change_answers, members)
         body = details(entry, local_today, secret, reviews, names,
                        visibility, list_answer_ids(item, changes.keys), parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
@@ -3349,7 +3352,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         search_text=search_text, parked=parked, open_question=open_question, open_ask=open_ask, visibility=visibility,
                         unread_answers=unread_answers, schedule=schedule, mark=mark, routing=routing, selected_tags=selection.tags,
                         hidden=not (visible or linked), linked_items=linked_items_html(entry, linked_records, secret),
-                        changes_html=render_item_changes(entry.item, linked_changes, change_browser_view, change_answers),
+                        changes_html=render_item_changes(entry.item, linked_changes, change_browser_view, change_answers, members),
                         change_keys=change_keys, change_unread=change_unread,
                         change_read=change_read_data(change_answers))
         if linked:
@@ -4741,7 +4744,7 @@ function bindLinkedChange(card,view){
   const data=form===quickForm
    ? new URLSearchParams({...JSON.parse(quickForm.dataset.changeQuick),outcome:action,feedback:reviewDraftWords(card.dataset.studioChange)})
    : reviewActionData(form,action);
-  void send(form,data,undefined,button);
+  void send(form,data,action==='not works' ? button : undefined,button);
  });
  void load();
 }

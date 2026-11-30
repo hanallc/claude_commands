@@ -4893,6 +4893,80 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_change_question_reply_files_on_the_removed_item(self) -> None:
+        with self.studio_linked_changes_fixture() as (item, page, status, _deliveries):
+            report = the_list.ListReport(the_list.ReportKind.VALIDATION, 'sdlc/C1', 'Check the window.')
+            destination = investigation.ListDestination(MORTY.id, item.number)
+            self.assertEqual(the_list.file_report(MORTY.id, report, item.title, owner=OWNER.id,
+                                 producer=item.producer, unit=item.unit, source='nate', reservation=destination),
+                             destination)
+            change_review.record_review_log(page.review_list, 'C1', f'moved to List item {item.number}', page.production)
+            self.ask_first_linked_change_question()
+            _ = the_list.close(MORTY.id, item.id, 'Removed.', source=the_list.PAGE_SOURCE)
+
+            reply = 'The window stays open.'
+            self.answer_linked_change(page, status, 'C1', reply)
+
+            saved = the_list.load(MORTY.id, item.id)
+            self.assertIs(saved.state, the_list.ItemState.CLOSED)
+            self.assertEqual([entry.what.words for entry in saved.log if isinstance(entry.what, the_list.ReturnedAnswer)],
+                             [reply])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_change_old_feedback_reply_does_not_mark_a_new_question_unread(self) -> None:
+        with self.studio_linked_changes_fixture() as (item, page, status, _deliveries):
+            _ = the_list.mark_read(MORTY.id, item.id, source='nate')
+            page = replace(page, rows=('C1',))
+            feedback = 'Keep the filter visible.'
+            reply = 'The filter now stays visible.'
+            change_review.record_review_log(page.review_list, 'C1', 'feedback: ' + feedback, page.production,
+                                            event_time=NOW)
+            request = status.ask(page, 'C1', feedback, kind='feedback')
+            assert isinstance(request, change_page.QuestionDelivery)
+            answered = status.save_question_answer(page, 'C1', request.question_id, reply, author=OWNER.id)
+            assert isinstance(answered, datetime)
+            change_review.record_review_log(page.review_list, 'C1', 'Answer: ' + reply, page.production, OWNER.id,
+                                            event_time=answered)
+            pages = (console.ConsolePage('studio', 'Studio', 'clapperboard', 'Studio',
+                                        console.AvailablePage(studio_page.PAGE_PATH), list_page.waiting_updates),)
+            self.assertEqual(console.news(status.root, pages, 'studio'), ())
+            self.check_studio_linked_changes(r"""
+ row(1).querySelector('.list-toggle').click();
+ await openChange(1);
+ press(1,'question','Can I clear the filter?');
+ await ready(()=>change(1).querySelector('[data-change-exchange]')?.textContent.includes('Can I clear the filter?'),
+             'the new question');
+ check(!change(1).querySelector('[data-new-answer]'),'The change has no New answer mark.');
+ check(!row(1).querySelector('[data-new-answer]'),'The item has no New answer mark.');
+""")
+            self.assertEqual(console.news(status.root, pages, 'review'), ())
+            self.answer_linked_change(page, status, 'C1', reply)
+            self.assertEqual(console.news(status.root, pages, 'review'), ('studio',))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_change_quick_fault_undo_names_the_recipients(self) -> None:
+        with self.studio_linked_changes_fixture():
+            self.check_studio_linked_changes(r"""
+ row(1).querySelector('.list-toggle').click();
+ const read=window.fetch;
+ const hold='/send-hold/'+'a'.repeat(24);
+ window.fetch=(url,options={})=>{
+  if(options.method==='POST' && new Headers(options.headers).get('X-Undo-Hold')==='1')
+   return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
+  if(url===hold+'/undo') return Response.json({outcome:'undone'});
+  return read(url,options);
+ };
+ thumb(1,'not works').click();
+ const toast=()=>document.querySelector('[data-send-undo]');
+ await ready(toast,'the Undo toast');
+ check(toast().querySelector('span').textContent==='Sent to builds and morty.',
+       'The Undo toast names the owner and producer.');
+ check(!change(1).querySelector('details').open,'The change stays collapsed.');
+ toast().querySelector('button').click();
+ await ready(()=>!toast(),'the Undo toast closes');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_second_question_keeps_the_previous_answer_unread(self) -> None:
         with self.studio_linked_changes_fixture() as (_, page, status, _deliveries):
             self.ask_first_linked_change_question()

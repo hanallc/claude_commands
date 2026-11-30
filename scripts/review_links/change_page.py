@@ -74,6 +74,7 @@ CONSOLE_FOLDER = "console"
 SEND_ERRORS = (OSError, RuntimeError, subprocess.SubprocessError)
 SENDER = Path(__file__).stem
 DELIVERY_PREFIX = ".review-link-delivery-"
+REVIEW_DELIVERY_KEY_PREFIX = "review:"
 CLOSEOUT_PREFIX = ".review-link-closeout-alert-"
 IMAGE_QUESTION_ROW_PREFIX = "Images "
 
@@ -3065,7 +3066,7 @@ class UnconfirmedDelivery(DeliveryFailure):
 def review_delivery_key(source: Path, row: str, attempt: str, *, purpose: str = "message") -> str:
     """Identify one send across retries and server restarts."""
     identity = json.dumps((str(source.resolve()), row, attempt, purpose))
-    return "review:" + hashlib.sha256(identity.encode()).hexdigest()
+    return REVIEW_DELIVERY_KEY_PREFIX + hashlib.sha256(identity.encode()).hexdigest()
 
 
 def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], message: str | Callable[[], str], tries: int,
@@ -3984,6 +3985,7 @@ def _change_answer_item(status: DeliveryStatus, page: ReviewPage, row: str,
 
 def _save_and_file_change_reply(status: DeliveryStatus, page: ReviewPage, row: str, question_id: str,
                                 words: str, author: staff.StaffId) -> bool:
+    from scripts.production import the_list
     from scripts.review_links import review_items
 
     answered_at = status.save_question_answer(page, row, question_id, words, author=author)
@@ -3993,11 +3995,15 @@ def _save_and_file_change_reply(status: DeliveryStatus, page: ReviewPage, row: s
             change_review.record_review_log(page.review_list, row, 'Answer: ' + words.strip(),
                                             row_production(page, answer_row(page, row)), author,
                                             feedback_request_id=answer_log_id(question_id), event_time=answered_at)
-        if question_id.startswith('list-'):
-            return changed
         members = staff.snapshot()
         current = _change_answer_item(status, page, row, members)
         if current is not None:
+            if question_id.startswith('list-'):
+                # Open items show the reply in Changes. Closed items use the List log.
+                destination = the_list.review_fallback_destination(current.key)
+                if not isinstance(destination, investigation.ListDestination) or the_list.load(
+                        destination.keeper, f'L{destination.number}').state is not the_list.ItemState.CLOSED:
+                    return changed
             file_saved_review = cast(Callable[[review_items.ReviewItem, staff.StaffSnapshot, Path], None],
                                      import_module("scripts.review_links.answer_sources").file_saved_review)
             file_saved_review(current, members, status.root)

@@ -1491,11 +1491,23 @@ def linked_change_answers(source: review_items.ChangeSource,
                       if isinstance(question, change_page.CompletedFeedback) else None)
     feedback_ids = {event.feedback_request_id for event in log
                     if event.feedback_request_id and event.words.casefold().startswith('feedback: ')}
-    answers = [event for event in log if event.words.startswith('Answer: ') and event != feedback_reply
-               and change_page.linked_reply_id(event) not in feedback_ids]
+    answers: list[review_events.ReviewLog] = []
+    in_feedback = False
+    for event in log:
+        words = event.words.casefold()
+        if event.who == 'nate' and words.startswith('question: '):
+            in_feedback = False
+        # Feedback with a delivery key from Changes does not ask for a reply.
+        elif (event.who == 'nate' and words.startswith('feedback: ')
+              and not event.feedback_request_id.startswith(change_page.REVIEW_DELIVERY_KEY_PREFIX)):
+            in_feedback = True
+        if event.words.startswith('Answer: ') and event != feedback_reply:
+            identity = change_page.linked_reply_id(event)
+            if identity not in feedback_ids and (identity or not in_feedback):
+                answers.append(event)
     if isinstance(question, change_page.AnsweredQuestion) and not isinstance(question, change_page.CompletedFeedback):
         answer_id = question_path.answer_log_id(question.question_id)
-        if isinstance(source.answered_at, datetime) and change_page.logged_linked_reply(log, question) is None:
+        if isinstance(source.answered_at, datetime) and change_page.logged_linked_reply(log, question) not in answers:
             answers.append(review_events.ReviewLog(source.answered_at, source.answered_by,
                            'Answer: ' + question.answer, answer_id))
     return answers
@@ -1586,7 +1598,7 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
     answers = {question_ids[identity]: entry for entry in recorded_answers
                if (identity := change_page.linked_reply_id(entry)) in question_ids}
     if current is not None and isinstance(question, change_page.AnsweredQuestion):
-        if (saved_reply := change_page.logged_linked_reply(log, question)) is not None:
+        if (saved_reply := change_page.logged_linked_reply(log, question)) is not None and saved_reply in recorded_answers:
             answers[current] = saved_reply
     keyed_questions = set(question_ids.values())
     for entry in recorded_answers:
