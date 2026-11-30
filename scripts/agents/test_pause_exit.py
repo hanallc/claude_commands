@@ -14,7 +14,7 @@ from unittest import mock
 
 from scripts.accounts import accounts
 from scripts.herdr import herdr, pane_launch
-from scripts.message import send as message_send, sessions
+from scripts.message import review_hold, send as message_send, sessions
 from scripts.production import live_units, staff, unit_lookup, worker
 from scripts.lib.resume_message import BusyPass, NoOwnPass
 from scripts.production.cli_fixture import invoke_cli
@@ -312,6 +312,50 @@ class PauseExitTests(StaffTestCase):
                     result = self.agents(command, self.unit.name, "--finish-step", "--why", "maintenance")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(events, ["task", "task", "stop"])
+
+    def test_exit_during_a_worker_report_sends_the_held_batch_after_start(self) -> None:
+        report = "Worker report during the exit."
+        directory = review_hold.message_state_directory()
+
+        def finish(row: staff.StaffRow, record: staff.StaffSnapshot) -> None:
+            self.assertIn(self.child, record.find(kind="worker", parent=row.id))
+            hold = review_hold.director_pause(self.current(), directory=directory)
+            assert isinstance(hold, review_hold.DirectorPauseHold)
+            hold.keep_review((review_hold.ReviewMessage("TEST-worker", 100, report),), 100)
+
+        with mock.patch.object(shutdown, "_finish_tasks", side_effect=finish):
+            result = self.agents("exit", self.unit.name, "--finish-step", "--why", "maintenance")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        exited = self.current()
+        self.assertIsInstance(exited.exited, staff.Exited)
+        self.assertEqual(exited.paused, staff.Active())
+        assert isinstance(exited.resume_pending, staff.ResumePending)
+        pending = exited.resume_pending
+        self.assertIn(report, review_hold.PauseFiles(exited.id, pending.key).path.read_text())
+        self.send.assert_not_called()
+
+        def continuation(recipient: str, summary: str, text: str, *, key: str,
+                         recipient_kind: staff.Kind | None, once_per_key: bool) -> restart_support.MessageSendOutcome:
+            self.start.assert_called_once_with(str(self.unit.id), why="resumed by name", to=None)
+            self.assertEqual(self.current().exited, staff.Active())
+            self.assertEqual(self.current().resume_pending, pending)
+            self.assertEqual(recipient, f"session:{exited.current_session}")
+            self.assertEqual(summary, "agents lifecycle")
+            self.assertTrue(text.startswith(review_hold.PAUSE_CONTINUATION))
+            self.assertIsNone(recipient_kind)
+            self.assertTrue(once_per_key)
+            self.assertEqual(key, pending.key)
+            hold = review_hold.director_pause(self.current(), directory=directory)
+            assert isinstance(hold, review_hold.DirectorPauseHold)
+            _ = hold.continuation_notice()
+            self.assertIn(report, hold.sealed_path.read_text())
+            return {"kind": "sent"}
+
+        self.send.side_effect = continuation
+        resumed = self.agents("resume", self.unit.name)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(self.current().resume_pending, staff.NoPendingResume())
+        self.send.assert_called_once()
 
     def resume_on_peer(self, arguments: list[str], *, row: staff.StaffRow, target: tuple[str, ...]) -> tuple[int, str]:
         expected = ["resume", "--here", "--why=resumed by name"]

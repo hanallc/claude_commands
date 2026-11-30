@@ -38,6 +38,7 @@ PAUSE_NOTICE = "Finish your current turn. Hold at the prompt. Do not start new w
 PAUSE_CONTINUATION = "Continue where you stopped."
 RESUME_WORKERS_NOTICE = "Resume your existing workers. Do not open new workers."
 PAUSE_FILE_NOTICE = "Read the messages held during the pause in "
+PAUSE_FOLLOWUP_NOTICE = "Read the messages that arrived while resume was pending in "
 
 
 @dataclass(frozen=True)
@@ -430,6 +431,10 @@ class PauseFiles:
     continuation_key: str
 
     @property
+    def followup_key(self) -> str:
+        return f"pause-followup:{self.continuation_key}"
+
+    @property
     def path(self) -> Path:
         digest = hashlib.sha256(self.identity.encode()).hexdigest()
         return _pause_root() / f"{digest}.held.md"
@@ -453,20 +458,23 @@ class PauseFiles:
         if self.sealed_path.exists():
             self.path.unlink(missing_ok=True)
 
-    def followup(self) -> PauseFollowup | NoPauseFollowup:
-        if not self.sealed_path.exists() or not self.path.exists():
-            return NoPauseFollowup()
-        sealed = self.sealed_path.read_text(encoding="utf-8")
-        contents = self.path.read_text(encoding="utf-8")
+    def late_messages(self) -> str:
+        try:
+            sealed = self.sealed_path.read_text(encoding="utf-8")
+            contents = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return ""
         if not contents.startswith(sealed):
             raise ValueError(f"{self.path}: the open file differs from the sealed batch")
-        late = contents[len(sealed):]
+        return contents[len(sealed):].lstrip("\n")
+
+    def followup(self) -> PauseFollowup | NoPauseFollowup:
+        late = self.late_messages()
         if not late:
             return NoPauseFollowup()
         path = self.sealed_path.with_suffix("").with_suffix(".next.md")
-        if not path.exists():
-            write_text_atomic(path, late.lstrip("\n"), new_file_mode=0o600)
-        return PauseFollowup(path, f"pause-followup:{self.continuation_key}")
+        write_text_atomic(path, late, new_file_mode=0o600)
+        return PauseFollowup(path, self.followup_key)
 
     def reopen(self) -> None:
         self.sealed_path.unlink(missing_ok=True)
@@ -540,7 +548,7 @@ def keep_native_message(session: str | ReviewKey, message: ReviewMessage) -> boo
         return False
     if message.sender in ("shutdown", "relay/shutdown"):
         first = message.text.partition("\n")[0]
-        if first == PAUSE_NOTICE or (first.startswith(PAUSE_CONTINUATION)
+        if first == PAUSE_NOTICE or first.startswith(f"{PAUSE_FOLLOWUP_NOTICE}{_pause_root()}/") or (first.startswith(PAUSE_CONTINUATION)
                                      and f"\n{PAUSE_FILE_NOTICE}{_pause_root()}/" in message.text):
             return False
     count = count_file(session)
@@ -811,8 +819,7 @@ def _emit_saved(count: Path, path: Path, held: tuple[ReviewMessage, ...], at: fl
     if not held:
         return
     with _settle_release(count, path, ReleasedMessages(held, held), record_keys) as batch:
-        if isinstance(hold, DirectorPauseHold) and not any(
-                item.once_per_key and item.key == hold.continuation_key for item in held):
+        if isinstance(hold, DirectorPauseHold):
             hold.keep_review(held, at)
         else:
             emit(_file_release(count, batch, at, batch_only=True))

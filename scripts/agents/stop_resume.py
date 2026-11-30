@@ -1721,7 +1721,8 @@ def _resume(session: str, *, why: str = "resumed by name", to: str | None = None
             with staff.row_operation(str(member.id)):
                 if member.kind == "producer" and isinstance(member.exited, staff.Exited):
                     _ = staff.resume(str(member.id))
-                if not _move_resume.get() and not isinstance(member.paused, staff.Paused):
+                if (not _move_resume.get() and not isinstance(member.paused, staff.Paused)
+                        and not isinstance(member.resume_pending, staff.ResumePending)):
                     shutdown_record.remove_started([str(member.id)])
     return result
 
@@ -1860,9 +1861,11 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         client = herdr.Herdr(herdr.shared_session()) if isinstance(client, herdr.LaunchClientSource) else client
         row = names.tab_record.by_current_session(identity)
         pause = row.paused if row is not None else staff.Active()
-        if (isinstance(pause, staff.Paused) and isinstance(tab, herdr.TabSession)
+        exit_continuation = row.resume_pending if row is not None and isinstance(row.exited, staff.Exited) else staff.NoPendingResume()
+        if ((isinstance(pause, staff.Paused) or isinstance(exit_continuation, staff.ResumePending))
+                and isinstance(tab, herdr.TabSession)
                 and os.environ.get("HERDR_PANE_ID") == tab.pane_id):
-            return ResumeFailed(identity, "Resume the paused director from another pane to deliver its continuation.")
+            return ResumeFailed(identity, "Resume the director from another pane to deliver its continuation.")
         if isinstance(tab, herdr.TabSession):
             identity = tab.session_id or identity
         original = pane_record.publication_for_session(identity, record=names.tab_record)
@@ -2052,7 +2055,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
                 workers = worker.resume_workers(row.id, names.tab_record)
         except (OSError, ValueError) as error:
             print(f"{identity}: workers anomaly: {error}", file=sys.stderr)
-        if keep_workers or isinstance(pause, staff.Paused):
+        if keep_workers or isinstance(pause, staff.Paused) or isinstance(exit_continuation, staff.ResumePending):
             message = ""
         elif isinstance(own, worker.UnsubmittedAssignment):
             message = launcher_prompt(row.id, own.dispatch_id, own.command) if row is not None else ""

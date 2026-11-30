@@ -77,24 +77,30 @@ JSON status lists the names under `kept_workers`.
 It reports each held row and its holder when known.
 It resumes the available rows and returns exit 2 if a row lock blocks a resume.
 The receiving machine uses one pause lock per director for pause changes, deliveries, queue drains, and review releases.
-When an operation needs the pause lock and another lock, take the pause lock first.
+1. Resume takes the staff row operation lock. Each hold change then takes the pause lock before the staff record lock.
+2. A keyed send takes its delivery lock before the pause lock. It takes the message state lock to save delivery evidence.
+3. An ordinary send takes the pause lock before it reads or writes message and review state.
+4. A review release takes the pause lock before the review state lock. It tries the review delivery lock when it reserves the messages.
+
 For a Mac director, the staff CLI forwards the hold change to the Mac.
 The Mac takes the pause lock, then asks the owner to write the staff record.
-These commands use the staff record lock. They do not take the staff operation lock.
-It saves normal messages, urgent messages, and worker results in one open file per director.
-Queue drains and review releases use the same file.
+The hold commands use the staff record lock and bypass the staff operation lock.
+The hold saves normal messages, urgent messages, and worker results in one open file per director.
+Queue drains and review releases transfer waiting reports to the same file.
 Both queue drains use the message's saved ID to prevent a second copy after an interrupted drain.
 Resume omits socket replies with a delivery receipt and leaves unconfirmed replies for the socket drain to archive.
 The sender reports the file path with `KEPT`.
-Only the pause notice and the keyed resume continuation pass the hold.
+The pause notice can reach a paused director.
+The keyed continuation and follow-up require an active director. The sender delivers both directly.
+Queue drains leave old keyed pause rows for the sender to replace on resume.
 Resume saves the pending message and clears the pause in one staff write before calling the sender.
-The sender moves queued messages and ready review releases into the hold under the lock.
+The sender moves queued reports and ready review releases into the hold under the pause lock.
 It seals the batch before delivery and names the sealed file in the continuation.
 The director stays held until the continuation has an acceptance receipt, including after a crash before transport.
-The receipt queues one normal notice for all messages that arrived between the seal and acceptance.
+After acceptance, the sender uses a second key to send one notice for reports that arrived after the seal.
+A retry checks each receipt and sends only the notice that still needs delivery.
 A retry recovers the pending continuation even when the director is active.
-A durable send or queue entry completes the pending resume.
-A retry can also recover a continuation that an older sender saved in a review entry.
+When the required messages have acceptance receipts, resume clears its pending record.
 A remote send saves its destination before delivery.
 A retry checks the remote receipt before it looks for a live director.
 A lost reply keeps the resume pending until the sender can confirm acceptance.
@@ -106,25 +112,24 @@ The machine comes from its worktree or its showrunner document.
 A stopped paused director starts through the shared resume path, including its requested `--to` account.
 Start a stopped paused director from another pane so the command can send its continuation after the start.
 With `--keep-workers`, resume requires a live staff recipient for its continuation.
-If its socket is unavailable, the send fails and leaves no queued continuation.
-Definite delivery failure restores the same pause record.
+If the socket is unavailable, the send fails.
+Definite continuation failure restores the same pause record.
 The next continuation includes the held messages and any messages saved after the pause returns.
 Uncertain delivery keeps the pending resume for a retry.
-A new pause keeps the key and file for a sealed continuation with no receipt.
-The next resume uses that key, so receipt recovery skips a continuation that already arrived.
-A manual pause clear keeps a pending continuation when the director has held messages.
-A failed start or a start exception also restores the pause record.
+A new pause keeps the key and file for a sealed continuation that still needs a receipt or a follow-up.
+The next resume uses the same key.
+A manual pause clear or an exit saves a pending continuation when the director has held messages.
+The command starts the exited director before it sends that continuation.
+Start an exited director with held messages from another pane.
+A failed start leaves the hold record in place.
 The prompt hook records review activity even when the pause lock is busy.
 
 #### Continuation crash limits
 
-The rule is visible pending over double send.
-Claude Code has no atomic keyed input write, so a sender cannot prove whether a killed attempt was accepted.
-Three crash windows remain.
+If Claude Code cannot confirm a keyed input write, the sender keeps the continuation or follow-up pending.
 
-1. A `send.py pending` drain killed after it flushes a queued continuation and before it rewrites the queue sends it again on the next drain. Every queued message has this window.
-2. The resume stays pending if the sender dies after it saves `relay-unconfirmed` and before `record_once` saves acceptance.
-3. A sender stopped after it saves the Mac destination and before SSH, followed by a director move, leaves the resume pending. A retry does not send.
+1. The resume stays pending if the sender stops after it saves `relay-unconfirmed` and before it saves acceptance.
+2. A director can move after the sender saves a remote destination and before it runs SSH. The resume stays pending at the saved destination.
 
 A pending resume exits non-zero and keeps its record.
 Resume starts an exited director through the shared role-account path and removes its exit record after success.

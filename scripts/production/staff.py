@@ -2641,7 +2641,6 @@ class _PauseFiles(Protocol):
 class _PauseStorage(Protocol):
     PauseFiles: Callable[[StaffId, str], _PauseFiles]
     def pause_lock(self, identity: StaffId) -> AbstractContextManager[None]: ...
-    def continuation_accepted(self, key: str, directory: Path) -> bool: ...
     def message_state_directory(self) -> Path: ...
 
 
@@ -2649,12 +2648,9 @@ def _pause_storage() -> _PauseStorage:
     return cast(_PauseStorage, cast(object, import_module("scripts.message.review_hold")))
 
 
-def _settle_pause_files(row: StaffRow, key: str, saved: _PauseFiles) -> None:
-    if saved.sealed_path.exists() and saved.path.exists():
-        queue_followup = cast(Callable[[StaffRow, str], None],
-                              import_module("scripts.message.send").queue_pause_followup)
-        queue_followup(row, key)
-        saved.discard_accepted()
+def _pause_delivery_complete(key: str, directory: Path) -> bool:
+    complete = cast(Callable[[str, Path], bool], import_module("scripts.message.send").pause_delivery_complete)
+    return complete(key, directory)
 
 
 def _hold_row(rows: Sequence[StaffRow], reference: str) -> StaffRow:
@@ -2702,7 +2698,7 @@ def set_hold(reference: str, hold: Paused | Exited | Active) -> StaffRow:
     def write(row: StaffRow) -> StaffRow:
         mode = HoldWrite.OWNER
         if row.kind in ("unit", "showrunner"):
-            if isinstance(hold, Active) and isinstance(row.paused, Paused):
+            if isinstance(hold, (Active, Exited)) and isinstance(row.paused, Paused):
                 saved = _pause_storage().PauseFiles(row.id, row.paused.resume_key(row.id))
                 saved.restore_legacy()
                 if saved.path.exists():
@@ -2711,8 +2707,8 @@ def set_hold(reference: str, hold: Paused | Exited | Active) -> StaffRow:
                 storage = _pause_storage()
                 key = row.resume_pending.key
                 saved = storage.PauseFiles(row.id, key)
-                if storage.continuation_accepted(key, storage.message_state_directory()):
-                    _settle_pause_files(row, key, saved)
+                if _pause_delivery_complete(key, storage.message_state_directory()):
+                    saved.discard_accepted()
                 elif saved.sealed_path.exists():
                     mode = HoldWrite.PRESERVE_MESSAGES
                 else:
@@ -2728,6 +2724,7 @@ def _write_hold(reference: str, hold: Paused | Exited | Active, mode: HoldWrite)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _hold_row(rows, reference)
+        pending = row.resume_pending
         if isinstance(hold, Paused):
             paused = row.paused
             if isinstance(paused, Paused):
@@ -2737,13 +2734,11 @@ def _write_hold(reference: str, hold: Paused | Exited | Active, mode: HoldWrite)
             else:
                 pending = row.resume_pending if mode is HoldWrite.PRESERVE_MESSAGES else NoPendingResume()
                 changed = replace(row, paused=hold, exited=Active(), resume_pending=pending)
-        elif isinstance(hold, Exited):
-            changed = replace(row, exited=row.exited if isinstance(row.exited, Exited) else hold, paused=Active())
         else:
-            pending = row.resume_pending
             if mode is HoldWrite.PRESERVE_MESSAGES and isinstance(row.paused, Paused) and isinstance(pending, NoPendingResume):
                 pending = ResumePending(row.paused.resume_key(row.id), row.paused)
-            changed = replace(row, paused=Active(), exited=Active(), resume_pending=pending)
+            exited = (row.exited if isinstance(row.exited, Exited) else hold) if isinstance(hold, Exited) else Active()
+            changed = replace(row, paused=Active(), exited=exited, resume_pending=pending)
         rows[rows.index(row)] = changed
         return changed
 
@@ -2803,12 +2798,14 @@ def _write_begin_resume(identity: StaffId, pause: Paused) -> StaffRow:
 def finish_resume(identity: StaffId, key: str, *, restore_pause: bool = False) -> StaffRow:
     """Settle the matching continuation and preserve any newer hold."""
     def write(row: StaffRow) -> StaffRow:
+        if isinstance(row.paused, Paused) or isinstance(row.exited, Exited):
+            return row
         if isinstance(row.resume_pending, ResumePending) and row.resume_pending.key == key:
             saved = _pause_storage().PauseFiles(row.id, key)
             if restore_pause:
                 saved.reopen()
             else:
-                _settle_pause_files(row, key, saved)
+                saved.discard_accepted()
         return _write_finish_resume(identity, key, restore_pause=restore_pause)
 
     command = ["finish-resume", identity, f"--resume-key={key}", *(["--restore-pause"] if restore_pause else [])]

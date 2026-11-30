@@ -473,7 +473,7 @@ def _message(row: staff.StaffRow, text: str, *, require_live: bool = False,
     return result
 
 
-def _deliver_pending_resume(row: staff.StaffRow, *, started: stop_resume.ClaudeUp | None = None) -> tuple[staff.StaffRow, int]:
+def _deliver_pending_resume(row: staff.StaffRow, *, started: stop_resume.ClaudeUp | None = None) -> int:
     pending = row.resume_pending
     assert isinstance(pending, staff.ResumePending)
     text = review_hold.PAUSE_CONTINUATION
@@ -490,10 +490,10 @@ def _deliver_pending_resume(row: staff.StaffRow, *, started: stop_resume.ClaudeU
             shutdown_record.remove_started([str(row.id)])
             if started is None:
                 print(f"{row.name}: active")
-        return current, 0
+        return 0
     if delivery["kind"] == "rejected":
-        row = staff.finish_resume(row.id, pending.key, restore_pause=True)
-    return row, 1
+        _ = staff.finish_resume(row.id, pending.key, restore_pause=True)
+    return 1
 
 
 def _finish_tasks(row: staff.StaffRow, record: staff.StaffSnapshot) -> None:
@@ -653,21 +653,27 @@ def _lifecycle(options: CommandLine) -> int:
                     print(f"{row.name}: retired; use agents resume {row.name} --retired", file=sys.stderr)
                     code = 2
                     continue
+                started: stop_resume.ClaudeUp | None = None
                 if isinstance(row.resume_pending, staff.ResumePending) and isinstance(row.paused, staff.Active):
-                    row, status = _deliver_pending_resume(row)
+                    if isinstance(row.exited, staff.Exited):
+                        result = stop_resume.resume(str(row.id), why=why, to=options.to)
+                        code = max(code, _result_code(result))
+                        if not isinstance(result, stop_resume.ClaudeUp):
+                            continue
+                        started = result
+                        row = staff.resume(str(row.id))
+                    status = _deliver_pending_resume(row, started=started)
                     code = max(code, status)
-                    if status or (isinstance(row.paused, staff.Active) and isinstance(row.exited, staff.Active)):
-                        continue
+                    continue
                 pause = row.paused
                 if isinstance(pause, staff.Paused):
-                    started: stop_resume.ClaudeUp | None = None
                     if not _paused_resume_needs_message(row):
                         result = stop_resume.resume(str(row.id), why=why, to=options.to, keep_workers=pause.keep_workers)
                         code = max(code, _result_code(result))
                         if not isinstance(result, stop_resume.ClaudeUp):
                             continue
                         started = result
-                    _, status = _deliver_pending_resume(staff.begin_resume(row.id, pause), started=started)
+                    status = _deliver_pending_resume(staff.begin_resume(row.id, pause), started=started)
                     code = max(code, status)
                 else:
                     result = stop_resume.resume(str(row.id), why=why, to=options.to)

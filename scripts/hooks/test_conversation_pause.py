@@ -130,19 +130,29 @@ class ConversationPauseTests(ConversationPauseFixture):
         assert isinstance(retry.resume_pending, staff.ResumePending)
         key = retry.resume_pending.key
         self.assertEqual(key, hold.continuation_key)
-        with patch.object(send, "STATE", directory):
+        def deliver_followup(options: send.Options) -> send.Result:
+            self.assertEqual(options.key, hold.followup_key)
+            self.assertEqual(options.to, f"session:{director.current_session}")
+            self.assertTrue(options.once_per_key)
+            notice = review_hold.PauseFiles(director.id, key).followup()
+            assert isinstance(notice, review_hold.PauseFollowup)
+            late = notice.path.read_text()
+            self.assertIn("Mail during the second pause.", late)
+            self.assertNotIn("The director read this batch.", late)
+            return send.Result("sent", "fixture accepted the follow-up")
+
+        with (patch.object(send, "STATE", directory),
+              patch.object(send, "send_with_membership", side_effect=deliver_followup) as delivery):
             send.record_once(key)
             options = send.parse(["--here", "--to", f"session:{director.current_session}", "--from", "shutdown",
+                                  "--summary", "agents lifecycle",
                                   "--key", key, "--once-per-key", "--text", "Continue where you stopped."])
             self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
             finished = staff.finish_resume(director.id, key)
-            notices = send.read_queue(send.queue_path(send.staff_queue_key(director.id)))
+            self.assertEqual(send.pending(f"session:{director.current_session}"), "")
         self.assertEqual(finished.resume_pending, staff.NoPendingResume())
         self.assertEqual(hold.sealed_path.read_text(), sealed)
-        self.assertEqual(len(notices), 1)
-        late = Path(notices[0]["text"].rsplit(" in ", 1)[1].removesuffix(".")).read_text()
-        self.assertIn("Mail during the second pause.", late)
-        self.assertNotIn("The director read this batch.", late)
+        delivery.assert_called_once()
 
     def test_manual_clear_preserves_the_continuation_for_held_messages(self) -> None:
         self.isolate_pause_files()

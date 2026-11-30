@@ -1330,9 +1330,14 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                               "--key", key, "--once-per-key", "--text", "Continue where you stopped."])
 
     def continuation_file(self) -> Path:
-        notice = next(line for line in self.relayed[-1].text.splitlines()
+        notice = next(line for message in reversed(self.relayed) for line in message.text.splitlines()
                       if line.startswith(review_hold.PAUSE_FILE_NOTICE))
         return Path(notice.removeprefix(review_hold.PAUSE_FILE_NOTICE).removesuffix("."))
+
+    def followup_file(self) -> Path:
+        notice = self.relayed[-1].text
+        self.assertTrue(notice.startswith(review_hold.PAUSE_FOLLOWUP_NOTICE), notice)
+        return Path(notice.removeprefix(review_hold.PAUSE_FOLLOWUP_NOTICE).removesuffix("."))
 
     def paused_message(self, sender: str, body: str, *flags: str) -> Path:
         result = send.send(local_options(["--to", "session:recipient", "--from", sender, "--text", body, *flags]))
@@ -1426,13 +1431,14 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         assert resume.key is not None
         send.record_once(resume.key)
         self.assertEqual(send.send(resume), send.Result("skipped", send.ONCE_ACCEPTED))
-        self.assertEqual(len(self.relayed), 1)
+        self.assertEqual(len(self.relayed), 2)
         stored = sealed.read_text(encoding="utf-8")
         self.assertEqual(stored.count("Report before the continuation."), 1)
         self.assertNotIn("Report before receipt recovery.", stored)
         followup = review_hold.PauseFiles(row.id, resume.key).followup()
         assert isinstance(followup, review_hold.PauseFollowup)
-        self.assertIn(str(followup.path), send.pending("session:recipient"))
+        self.assertEqual(self.followup_file(), followup.path)
+        self.assertEqual(self.relayed[-1].key, followup.key)
         self.assertEqual(followup.path.read_text().count("Report before receipt recovery."), 1)
         self.assertEqual(send.pending("session:recipient"), "")
 
@@ -1450,14 +1456,94 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(self.relayed, [])
         self.assertEqual(send.pending("session:recipient"), "")
         self.assertEqual(send.send(resume).outcome, "sent")
-        self.assertEqual(len(self.relayed), 1)
+        self.assertEqual(len(self.relayed), 2)
         self.assertIn("Report before the seal.", self.continuation_file().read_text())
         self.assertNotIn("Report after the interrupted seal.", self.continuation_file().read_text())
         followup = files.followup()
         assert isinstance(followup, review_hold.PauseFollowup)
-        self.assertIn(str(followup.path), send.pending("session:recipient"))
+        self.assertEqual(self.followup_file(), followup.path)
+        self.assertEqual(self.relayed[-1].key, followup.key)
         self.assertIn("Report after the interrupted seal.", followup.path.read_text())
         self.assertEqual(send.pending("session:recipient"), "")
+
+    def test_resume_sends_the_late_report_notice_without_a_queue_drain(self) -> None:
+        row = self.pause_recipient()
+        _ = self.paused_message("impl", "Report in the first batch.")
+        resume = self.resume_recipient(row)
+        self.outcome = send.Result("queued", "fixture socket is unavailable")
+        result = send.send(resume)
+        self.assertEqual(result.outcome, "failed")
+        self.assertEqual(list((send.STATE / "queue").glob("*.jsonl")), [])
+        _ = self.paused_message("impl", "Report after the first send attempt.")
+        self.outcome = send.Result("sent", "fixture socket is available")
+        self.assertEqual(send.send(resume).outcome, "sent")
+        self.assertIn("Report after the first send attempt.", self.followup_file().read_text())
+        self.assertEqual(list((send.STATE / "queue").glob("*.jsonl")), [])
+
+    def test_legacy_queued_continuation_waits_for_the_second_resume(self) -> None:
+        row = self.pause_recipient()
+        _ = self.paused_message("impl", "Report for the first pause.")
+        resume = self.resume_recipient(row)
+        assert resume.key is not None
+        pending = self.staff_rows["recipient"]
+        hold = review_hold.director_pause(pending, directory=send.STATE)
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        _ = hold.continuation_notice()
+        send.enqueue(send.Message("session:recipient", "shutdown", "agents lifecycle",
+                                  review_hold.PAUSE_CONTINUATION, resume.key, once_per_key=True),
+                     "fixture row from the old sender", send.now())
+        assert isinstance(row.paused, staff.Paused)
+        second = replace(row.paused, since="2026-11-29T23:01:00-05:00")
+        self.staff_rows["recipient"] = replace(pending, paused=second)
+        self.assertEqual(send.pending("session:recipient"), "")
+        self.assertEqual(send.send(resume).outcome, "pending")
+        self.assertEqual(self.relayed, [])
+        self.assertEqual(send.read_queue(send.queue_for("session:recipient"))[0]["key"], resume.key)
+        self.staff_rows["recipient"] = replace(pending, resume_pending=staff.ResumePending(resume.key, second))
+        self.assertEqual(send.send(resume).outcome, "sent")
+        self.assertEqual([message.key for message in self.relayed], [resume.key])
+        self.assertEqual(send.pending("session:recipient"), "")
+
+    def test_retry_after_the_followup_receipt_sends_no_repeat_notice(self) -> None:
+        row = self.pause_recipient()
+        _ = self.paused_message("impl", "Report before the seal.")
+        resume = self.resume_recipient(row)
+        assert resume.key is not None
+        files = review_hold.PauseFiles(row.id, resume.key)
+        hold = review_hold.director_pause(self.staff_rows["recipient"], directory=send.STATE)
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        _ = hold.continuation_notice()
+        _ = self.paused_message("impl", "Report after the seal.")
+        log = send.log
+
+        def interrupt_followup(message: send.Message, result: send.Result, at: datetime, route: send.Route) -> None:
+            if message.key == files.followup_key:
+                raise RuntimeError("fixture crash after follow-up delivery")
+            log(message, result, at, route)
+
+        with (mock.patch.object(send, "log", side_effect=interrupt_followup),
+              self.assertRaisesRegex(RuntimeError, "fixture crash after follow-up delivery")):
+            _ = send.send(resume)
+        self.assertEqual(send.send(resume), send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertEqual([message.key for message in self.relayed], [resume.key, files.followup_key])
+        self.assertIn("Report after the seal.", self.followup_file().read_text())
+        self.assertEqual(send.pending("session:recipient"), "")
+
+    def test_keyed_continuation_takes_the_delivery_lock_before_the_pause_lock(self) -> None:
+        row = self.pause_recipient()
+        resume = self.resume_recipient(row)
+        identity = send.Message("once", "", "", "", resume.key, sent_header="")
+        pause_lock = review_hold.pause_lock
+
+        def checked_pause_lock(member: staff.StaffId) -> AbstractContextManager[None]:
+            self.assertEqual(member, row.id)
+            with send.delivery_turn(identity, once=True) as can_send:
+                self.assertFalse(can_send)
+            return pause_lock(member)
+
+        with mock.patch.object(review_hold, "pause_lock", side_effect=checked_pause_lock) as lock:
+            self.assertEqual(send.send(resume).outcome, "sent")
+        lock.assert_called_once_with(row.id)
 
     def test_sender_checks_the_pause_after_it_resolves_an_active_route(self) -> None:
         self.session("recipient", "Recipient")

@@ -1816,6 +1816,8 @@ def once_accepted(key: str) -> bool:
 
 
 def recover_once(key: str) -> bool:
+    if pause_files_for_key(key) is not None and any(legacy_pause_queues(key, STATE)):
+        return False
     if once_accepted(key):
         return True
     if review_hold.kept_once(key):
@@ -1843,22 +1845,61 @@ def current_director_hold(identity: staff.StaffId) -> review_hold.DirectorPauseH
     current = staff.authority_snapshot().by_id(identity)
     if current is None:
         return review_hold.NoDirectorPause()
-    hold = review_hold.director_pause(current, directory=STATE)
-    if isinstance(hold, review_hold.NoDirectorPause) and isinstance(current.resume_pending, staff.ResumePending):
-        queue_pause_followup(current, current.resume_pending.key)
-    return hold
+    return review_hold.director_pause(current, directory=STATE)
 
 
-def queue_pause_followup(director: staff.StaffRow, key: str) -> None:
-    """Queue one notice for messages that arrived before the continuation receipt."""
-    followup = review_hold.PauseFiles(director.id, key).followup()
-    if isinstance(followup, review_hold.NoPauseFollowup) or once_accepted(followup.key):
-        return
-    mailbox = StaffClaudeRecipient(director.id, ConversationRecipient(machine(), str(director.current_session)))
-    text = f"Read the messages that arrived while resume was pending in {followup.path}."
-    message = Message(staff_queue_key(director.id), "shutdown", "Held messages", text, followup.key,
-                      once_per_key=True, sent_header="")
-    enqueue(message, "resume continuation accepted", now(), mailbox=mailbox)
+def pause_files_for_key(key: str) -> review_hold.PauseFiles | None:
+    continuation = key.removeprefix("pause-followup:")
+    suffix = continuation.removeprefix("agents-resume:")
+    identity, _, stamp = suffix.partition(":")
+    if suffix != continuation and identity and stamp:
+        return review_hold.PauseFiles(staff.StaffId(identity), continuation)
+    return None
+
+
+def legacy_pause_queue(entry: QueuedMessage) -> bool:
+    key = entry["key"]
+    return (key is not None and entry["from"] == "shutdown"
+            and entry["summary"] in ("agents lifecycle", "Held messages") and pause_files_for_key(key) is not None)
+
+
+def legacy_pause_queues(key: str, directory: Path) -> Generator[tuple[Path, list[QueueRow]]]:
+    for path in (directory / "queue").glob("*.jsonl"):
+        rows = _read_queue_rows(path)
+        kept = [row for row in rows if isinstance(row, QueueRowNeedsInspection)
+                or row.message["key"] != key or not legacy_pause_queue(row.message)]
+        if len(kept) != len(rows):
+            yield path, kept
+
+
+def remove_legacy_pause_queue(key: str) -> None:
+    """Clear queue receipts before replacing the old rows with a keyed send."""
+    with locked():
+        queues = list(legacy_pause_queues(key, STATE))
+        if not queues:
+            return
+        states = read_key_states()
+        state = states.get(key)
+        if state is not None:
+            _ = state.pop("once_accepted", None)
+            _ = state.pop("once_confirmed", None)
+            _ = state.pop("pending", None)
+            _ = state.pop("once_delivery_interrupted", None)
+            write_key_states(states)
+        for path, kept in queues:
+            _rewrite_queue(path, kept)
+
+
+def pause_followup_pending(files: review_hold.PauseFiles, directory: Path) -> bool:
+    key = files.followup_key
+    return bool(files.late_messages()) and (not review_hold.continuation_accepted(key, directory)
+                                          or any(legacy_pause_queues(key, directory)))
+
+
+def pause_delivery_complete(key: str, directory: Path) -> bool:
+    files = pause_files_for_key(key)
+    return (files is not None and review_hold.continuation_accepted(key, directory)
+            and not any(legacy_pause_queues(key, directory)) and not pause_followup_pending(files, directory))
 
 
 def queued_pause_message(entry: QueuedMessage, identity: str) -> review_hold.PauseHeldMessage:
@@ -2896,6 +2937,8 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
                 code = EXIT["failed"]
                 continue
             entry = row.message
+            if legacy_pause_queue(entry):
+                continue
             if not _saved_mailbox_key(entry):
                 lines.append(f"unresolved socket queue {path}: recipient identity is missing; left in place")
                 code = EXIT["failed"]
@@ -3130,6 +3173,10 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                     identified.append(row)
                     continue
                 entry = row.message
+                if legacy_pause_queue(entry):
+                    kept.append(row)
+                    identified.append(row)
+                    continue
                 owner = _saved_mailbox_key(entry)
                 if explicit_staff:
                     matches = bool(own) and owner == to
@@ -3198,8 +3245,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             held: list[review_hold.PauseHeldMessage] = []
             allowed: list[QueuedMessage] = []
             for entry in entries:
-                if (queued_once(entry) and entry["key"] == hold.continuation_key
-                        or entry["from"] == "shutdown" and entry["summary"] == "agents lifecycle"
+                if (entry["from"] == "shutdown" and entry["summary"] == "agents lifecycle"
                         and entry["text"] == review_hold.PAUSE_NOTICE):
                     if transfer is None:
                         allowed.append(entry)
@@ -3207,7 +3253,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                 held.append(queued_pause_message(entry, receipts[id(entry)]))
             hold.keep(tuple(held), now().timestamp())
             record_once_locked(entry["key"] for entry in entries
-                               if entry["key"] is not None and queued_once(entry) and entry["key"] != hold.continuation_key)
+                               if entry["key"] is not None and queued_once(entry))
             entries = allowed
         text = "\n\n".join(stamped_text(
             delivery_preview(f"Queued message {index} of {len(entries)}, from {entry['from']} at {entry['time']}:",
@@ -5706,8 +5752,27 @@ def send(options: Options) -> Result:
         with delivery_turn(identity, once=True) as acquired:
             if not acquired:
                 return Result("retry", f"key {once!r} has a delivery in progress")
-            return send_once(options, once)
+            result = send_once(options, once)
+            files = pause_files_for_key(once)
+            if (files is not None and once == files.continuation_key
+                    and options.sender == "shutdown" and options.summary == "agents lifecycle"
+                    and (result.outcome == "sent" or result.outcome == "skipped" and result.detail == ONCE_ACCEPTED)):
+                return finish_pause_delivery(options, files, result)
+            return result
     return send_with_membership(options)
+
+
+def finish_pause_delivery(options: Options, files: review_hold.PauseFiles, result: Result) -> Result:
+    try:
+        if not pause_followup_pending(files, STATE):
+            return result
+        notice = send(options._replace(key=files.followup_key, text=review_hold.PAUSE_FOLLOWUP_NOTICE.rstrip(),
+                                       scope=LocalOnly()))
+    except (OSError, ValueError) as error:
+        return Result("pending", f"pause follow-up: {error}")
+    if notice.outcome == "sent" or notice.outcome == "skipped" and notice.detail == ONCE_ACCEPTED:
+        return result
+    return Result("pending", f"pause follow-up: {notice.detail}")
 
 
 def once_relay_status(key: str) -> ClaimGranted | RepeatAccepted | RepeatPending:
@@ -5736,7 +5801,8 @@ def send_once(options: Options, key: str) -> Result:
     prior = once_relay_status(key)
     if isinstance(prior, RepeatAccepted):
         return Result("skipped", ONCE_ACCEPTED)
-    if isinstance(prior, RepeatPending):
+    if isinstance(prior, RepeatPending) and not (
+            pause_files_for_key(key) is not None and any(legacy_pause_queues(key, STATE))):
         return Result("pending", prior.reason)
     try:
         result = send_with_membership(options)
@@ -6106,16 +6172,21 @@ class PauseDelivery(Enum):
     ORDINARY = "ordinary message"
     NOTICE = "pause notice"
     CONTINUATION = "resume continuation"
+    FOLLOWUP = "pause follow-up"
 
 
-def _pause_delivery(hold: review_hold.DirectorPauseHold, message: Message) -> PauseDelivery:
+def _pause_delivery(message: Message) -> PauseDelivery:
     if message.sender != "shutdown" or message.summary != "agents lifecycle" or message.urgent:
         return PauseDelivery.ORDINARY
     if message.text == review_hold.PAUSE_NOTICE and message.key is None:
         return PauseDelivery.NOTICE
-    if (isinstance(hold.stage, review_hold.PausedDirector)
-            or not message.once_per_key or message.key != hold.continuation_key):
+    if not message.once_per_key or message.key is None:
         return PauseDelivery.ORDINARY
+    files = pause_files_for_key(message.key)
+    if files is None:
+        return PauseDelivery.ORDINARY
+    if message.key == files.followup_key:
+        return PauseDelivery.FOLLOWUP if message.text == review_hold.PAUSE_FOLLOWUP_NOTICE.rstrip() else PauseDelivery.ORDINARY
     if message.text in (review_hold.PAUSE_CONTINUATION,
                         f"{review_hold.PAUSE_CONTINUATION} {review_hold.RESUME_WORKERS_NOTICE}"):
         return PauseDelivery.CONTINUATION
@@ -6288,13 +6359,36 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
     window = (timedelta(minutes=options.repeat_minutes) if options.repeat_minutes is not None
               else emergency_lifetime() if emergency else None)
     director = _receiving_director(route, recipient, member, membership)
-    pause_delivery = PauseDelivery.ORDINARY
+    pause_delivery = PauseDelivery.ORDINARY if options.urgent else _pause_delivery(message)
+    keyed_pause = pause_delivery in (PauseDelivery.CONTINUATION, PauseDelivery.FOLLOWUP)
+    if keyed_pause and not isinstance(director, staff.StaffRow) and not isinstance(route, RemoteDelivery):
+        return Result("failed", "the pause message requires a staff director")
     if isinstance(director, staff.StaffRow):
         try:
             _ = delivery_access.enter_context(review_hold.pause_lock(director.id))
-            pause_hold = current_director_hold(director.id)
-            if isinstance(pause_hold, review_hold.DirectorPauseHold):
-                pause_delivery = PauseDelivery.ORDINARY if options.urgent else _pause_delivery(pause_hold, message)
+            current = staff.authority_snapshot().by_id(director.id)
+            if keyed_pause:
+                assert key is not None
+                if current is not None and isinstance(current.paused, staff.Paused):
+                    return Result("pending", f"{current.name} is paused")
+                pending = current.resume_pending if current is not None else staff.NoPendingResume()
+                if (current is None or isinstance(current.exited, staff.Exited)
+                        or not isinstance(pending, staff.ResumePending)):
+                    return Result("refused", "the key does not match a pending resume continuation")
+                files = review_hold.PauseFiles(current.id, pending.key)
+                expected = files.continuation_key if pause_delivery is PauseDelivery.CONTINUATION else files.followup_key
+                if key != expected:
+                    return Result("refused", "the key does not match a pending resume continuation")
+                remove_legacy_pause_queue(key)
+                if pause_delivery is PauseDelivery.FOLLOWUP:
+                    if not once_accepted(files.continuation_key):
+                        return Result("pending", "the resume continuation has no receipt")
+                    followup = files.followup()
+                    if isinstance(followup, review_hold.NoPauseFollowup):
+                        return Result("skipped", ONCE_ACCEPTED)
+                    message = replace(message, text=f"{review_hold.PAUSE_FOLLOWUP_NOTICE}{followup.path}.")
+            pause_hold = (review_hold.director_pause(current, directory=STATE)
+                          if current is not None else review_hold.NoDirectorPause())
             if pause_delivery is PauseDelivery.ORDINARY and key is not None and (
                     isinstance(pause_hold, review_hold.DirectorPauseHold) and key == pause_hold.continuation_key
                     or message.sender == "shutdown" and message.summary == "agents lifecycle"
@@ -6333,6 +6427,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
                             pause_hold, started.timestamp(), record_keys=record_released_acceptances)
                     text = f"{text}\n\n{pause_hold.continuation_notice()}"
                     message = replace(message, text=text)
+            elif pause_delivery is PauseDelivery.CONTINUATION:
+                return Result("skipped", ONCE_ACCEPTED)
         except (OSError, ValueError) as error:
             return Result("failed", f"pause hold for {destination}: {error}")
     if isinstance(route, (RecipientClosed, RecipientAbsent)):
@@ -6485,6 +6581,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             result = deliver_codex(message, route, options.timeout, selection=options.selection,
                                    review_recipient=stable.value)
         elif isinstance(route, QueuedStaffRecipient):
+            if pause_delivery is not PauseDelivery.ORDINARY:
+                return Result("failed", f"no live director answers to {route.name} ({route.session_id})")
             result = Result("queued", f"no live Claude or Codex session answers to {route.name} ({route.session_id}),"
                             + " so it is kept for it")
             assert isinstance(plan, SessionIdWithoutLiveRecipient)
@@ -6516,6 +6614,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
                         return relayed_result._replace(receiver=owner.recipient.current.address)
                 if relayed_result.outcome != "queued":
                     return relayed_result
+                if pause_delivery is not PauseDelivery.ORDINARY:
+                    return Result("failed", relayed_result.detail)
                 attempt = delivery_message.claude_attempt
                 assert isinstance(attempt, ClaudeDeliveryAttempt)
                 queue_recipient = attempt.recipient
@@ -6538,6 +6638,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
                 return relayed
 
             if isinstance(plan, SessionIdWithoutLiveRecipient):
+                if pause_delivery is not PauseDelivery.ORDINARY:
+                    return Result("failed", f"no live director answers to {plan.address}")
                 result = Result(
                     "queued",
                     f"no live session answers to {plan.address}, so it is kept under that name",
@@ -6641,10 +6743,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             confirm_review_delivery(review_route, result)
     if new_message_result is not None:
         result = new_message_result
-    if (pause_delivery is PauseDelivery.CONTINUATION and key is not None
-            and isinstance(director, staff.StaffRow) and result.outcome in ("sent", "queued")):
+    if keyed_pause and key is not None and isinstance(director, staff.StaffRow) and result.outcome == "sent":
         record_once(key)
-        queue_pause_followup(director, key)
     if result.outcome == "sent" and message.key is not None:
         addresses = ((native_address,) if isinstance(plan, RelayAttempt) and native_address
                      else () if isinstance(plan, RelayAttempt)
@@ -6805,7 +6905,10 @@ def main(argv: list[str]) -> int:
         case ["reopen", key]:
             print(reopen(key))
         case ["once-receipt", key]:
-            if recover_once(key) or isinstance(once_relay_status(key), RepeatAccepted):
+            files = pause_files_for_key(key)
+            followup_pending = (files is not None and key == files.continuation_key
+                                and pause_followup_pending(files, STATE))
+            if not followup_pending and (recover_once(key) or isinstance(once_relay_status(key), RepeatAccepted)):
                 print(f"SKIPPED: {ONCE_ACCEPTED}")
                 return EXIT["skipped"]
             print("PENDING: no durable acceptance receipt")
