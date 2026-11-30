@@ -65,7 +65,7 @@ from scripts.accounts import moves, worker_names
 from scripts.whoami import account, note_file
 from scripts.whoami import agent_accounts
 from scripts.whoami import usage_store
-from scripts.whoami.account_test_support import create_claude_account, stored_room
+from scripts.whoami.account_test_support import FABLE_LIMIT, create_claude_account, stored_room
 from scripts.whoami import quota_alert
 from scripts.whoami import run_out
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -10279,8 +10279,7 @@ class PickerTests(unittest.TestCase):
         assert general is not None
         usage: dict[str, object] = {
             "seven_day": {"utilization": 100 - general["left"], "resets_at": general["resets"]},
-            "limits": {"weekly_scoped": {"percent": 100 - left, "is_active": True,
-                                        "resets_at": (self.now + timedelta(days=2)).isoformat()}},
+            "limits": [{**FABLE_LIMIT, "percent": 100 - left, "resets_at": (self.now + timedelta(days=2)).isoformat()}],
         }
         report = agent_accounts.Report("Claude", email=identity.login,
             quotas=agent_accounts.claude_usage_quotas(usage), weekly_fable=agent_accounts.claude_fable_weekly(usage))
@@ -10289,8 +10288,7 @@ class PickerTests(unittest.TestCase):
     def test_fable_usage_survives_store_and_timer_round_trips(self) -> None:
         payload: dict[str, object] = {
             "seven_day": {"utilization": 75, "resets_at": (self.now + timedelta(days=3)).isoformat()},
-            "limits": {"weekly_scoped": {"percent": 100, "is_active": True,
-                                        "resets_at": (self.now + timedelta(days=1)).isoformat()}},
+            "limits": [{**FABLE_LIMIT, "percent": 100, "resets_at": (self.now + timedelta(days=1)).isoformat()}],
         }
         look_up = usage_store.key("Claude", "first@example.invalid")
         report = agent_accounts.Report("Claude", email="first@example.invalid",
