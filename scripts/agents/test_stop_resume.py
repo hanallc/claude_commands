@@ -1882,6 +1882,24 @@ class StopResumeTests(unittest.TestCase):
                     start_row.assert_called_once_with(row, record, self.client, target_account="",
                         worker_scope=restart.WorkerRestartScope.SELECTED_ROWS)
 
+    def test_stopped_paused_director_starts_without_a_second_prompt(self) -> None:
+        identity = staff.StaffId(self.entry["session_id"])
+        pause = staff.Paused("2026-11-29T21:59:00-05:00", "operator", "maintenance")
+        row = staff.StaffRow(identity, "unit", "alpha", staff.StaffRoot(), current_session=identity,
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root),
+                             unit_type=staff.UnitDetails("direct"), paused=pause)
+        up = stop_resume.ClaudeUp(identity, "w1:p2", "claude3")
+        with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+              patch.object(stop_resume, "running_on_account", side_effect=[sessions.SessionNotLive(), up]),
+              patch.object(stop_resume, "_start_session", return_value=sessions.LiveSessionProcess(456)) as start,
+              patch.object(stop_resume, "_watch_resume"),
+              patch.object(shutdown_record, "remove_started") as remove,
+              patch.object(worker_panes, "observe", return_value=())):
+            result = stop_resume.resume(str(row.id))
+        self.assertEqual(result, up, str(result))
+        self.assertEqual(start.call_args.args[3], "")
+        remove.assert_not_called()
+
     def test_admitted_pane_run_with_no_start_fails_after_one_attempt(self) -> None:
         with patch.object(self.client, "run", self.start):
             result = stop_resume.resume("alpha", why="maintenance")

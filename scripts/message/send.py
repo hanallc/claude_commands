@@ -1833,6 +1833,30 @@ def recover_once(key: str) -> bool:
     return once_accepted(key)
 
 
+def director_recipient(row: staff.StaffRow | None) -> staff.StaffRow | NoStaffRecipient:
+    if row is not None and row.kind in ("unit", "showrunner"):
+        return row
+    return NoStaffRecipient()
+
+
+def current_director_hold(identity: staff.StaffId) -> review_hold.DirectorPauseHold | review_hold.NoDirectorPause:
+    current = staff.snapshot().by_id(identity)
+    return (review_hold.director_pause(current, directory=STATE) if current is not None
+            else review_hold.NoDirectorPause())
+
+
+def queued_pause_message(entry: QueuedMessage, identity: str) -> review_hold.PauseHeldMessage:
+    try:
+        sent = datetime.fromisoformat(entry["time"]).timestamp()
+    except (OSError, OverflowError, ValueError):
+        sent = now().timestamp()
+    message = review_hold.ReviewMessage(entry.get("shown_sender", entry["from"]),
+        sent,
+        delivery_preview(entry["text"], urgent=entry.get("urgent", False)),
+        entry.get("sender_native_id", "unavailable"), key=entry["key"] or "", once_per_key=queued_once(entry))
+    return review_hold.PauseHeldMessage.queued(message, identity)
+
+
 def remote_once_receipt(destination: OnceRemoteDestination, key: str) -> bool:
     """Read the peer receipt without resolving the recipient."""
     command = ["ssh", "-o", "BatchMode=yes", destination["host"],
@@ -2896,6 +2920,15 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
                 code = EXIT["failed"]
                 continue
             target = conversation_recipient(mailbox)
+            director = director_recipient(membership.by_current_session(target.conversation))
+            if isinstance(director, staff.StaffRow) and isinstance(
+                    review_hold.director_pause(director, directory=STATE), review_hold.DirectorPauseHold):
+                with review_hold.pause_lock(director.id):
+                    hold = current_director_hold(director.id)
+                    if isinstance(hold, review_hold.DirectorPauseHold):
+                        hold.keep((queued_pause_message(entry, identity),), at.timestamp())
+                        finish_socket_reply(checkpoint, remaining, row, f"KEPT: held in {hold.path}")
+                        continue
             message = Message(target.address, entry["from"], entry["summary"],
                               f"Stuck message from {entry['time']}:\n" + entry["text"], identity,
                               entry.get("shown_sender", entry["from"]),
@@ -3012,14 +3045,22 @@ def pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             keys.append(f"session-{own}")
         if session is not None:
             keys.append(f"uds:{session['messagingSocketPath']}")
-    if own:
-        owner = membership.by_current_session(own)
-        if owner is not None:
-            keys.append(staff_queue_key(owner.id))
+    owner_session = to[8:] if isinstance(to, str) and to.startswith("session:") else own
+    owner = membership.by_current_session(owner_session) if owner_session else None
+    if owner is not None:
+        keys.append(staff_queue_key(owner.id))
     paths = list(dict.fromkeys(queue_path(key) for key in keys if key))
     stable_values = set(keys)
     native = to if isinstance(to, str) and to.startswith("session:") else f"session:{own}" if own else ""
-    with locked():
+    with ExitStack() as locks:
+        hold: review_hold.DirectorPauseHold | review_hold.NoDirectorPause = review_hold.NoDirectorPause()
+        director = director_recipient(owner)
+        if isinstance(director, staff.StaffRow) and isinstance(
+                review_hold.director_pause(director, directory=STATE), review_hold.DirectorPauseHold):
+            if not locks.enter_context(review_hold.try_pause_lock(director.id)):
+                return ""
+            hold = current_director_hold(director.id)
+        _ = locks.enter_context(locked())
         entries: list[QueuedMessage] = []
         rewrites: list[tuple[Path, list[QueueRow]]] = []
         candidates = list(dict.fromkeys([*paths, *(STATE / "queue").glob("*.jsonl")]))
@@ -3060,7 +3101,8 @@ def pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             if selected:
                 entries.extend(selected)
                 rewrites.append((path, kept))
-        if (not isinstance(to, CodexQueueOwner) and not explicit_staff
+        if (isinstance(hold, review_hold.NoDirectorPause)
+                and not isinstance(to, CodexQueueOwner) and not explicit_staff
                 and any("claude_recipient" in entry or entry["to"].startswith("uds:") for entry in entries)
                 and (session is None or not _pending_owner_is_current(session))):
             return ""
@@ -3081,6 +3123,23 @@ def pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             else:
                 unkeyed_or_legacy.append(entry)
         entries = sorted([*unkeyed_or_legacy, *newest.values()], key=lambda entry: entry["time"])
+        if isinstance(hold, review_hold.DirectorPauseHold):
+            held: list[review_hold.PauseHeldMessage] = []
+            allowed: list[QueuedMessage] = []
+            occurrences: dict[str, int] = {}
+            for entry in entries:
+                if (queued_once(entry) and entry["key"] == hold.continuation_key
+                        or entry["from"] == "shutdown" and entry["summary"] == "agents lifecycle"
+                        and entry["text"] == review_hold.PAUSE_NOTICE):
+                    allowed.append(entry)
+                    continue
+                digest = hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
+                occurrences[digest] = occurrences.get(digest, 0) + 1
+                held.append(queued_pause_message(entry, f"{digest}:{occurrences[digest]}"))
+            hold.keep(tuple(held), now().timestamp())
+            record_once_locked(entry["key"] for entry in entries
+                               if entry["key"] is not None and queued_once(entry) and entry not in allowed)
+            entries = allowed
         text = "\n\n".join(stamped_text(
             delivery_preview(f"Queued message {index} of {len(entries)}, from {entry['from']} at {entry['time']}:",
                              urgent=entry.get("urgent", False))
@@ -3566,6 +3625,18 @@ def resolve_recipient(
             return RemoteDelivery(scope.host, (f"codex:{member.current_session}" if to.startswith("codex:")
                                               else to if to.startswith("worker:") else staff_queue_key(member.id))
                                   if isinstance(member, staff.StaffRow) else to)
+        director = director_recipient(
+            membership.by_current_session(to.removeprefix(SESSION_PREFIX)) if native
+            else member if isinstance(member, staff.StaffRow) else None)
+        director_hold = (review_hold.director_pause(director, directory=STATE)
+                         if isinstance(director, staff.StaffRow) else review_hold.NoDirectorPause())
+        if isinstance(director, staff.StaffRow) and isinstance(director_hold, review_hold.DirectorPauseHold):
+            host = staff.member_machine(director)
+            if host and host != machine_routes.local_machine():
+                peer = machine_routes.machine_alias(host)
+                if isinstance(scope, LocalThenPeer) and isinstance(peer, machine_routes.MachineAlias):
+                    return RemoteDelivery(peer.alias, to if native else staff_queue_key(director.id),
+                                          selected_conversation=native)
         if to.startswith("codex:"):
             thread_id = to.removeprefix("codex:")
             if not thread_id:
@@ -3590,6 +3661,12 @@ def resolve_recipient(
                     if (entry.reach.address.startswith("worker:") and isinstance(member, staff.StaffRow)
                             and member.kind == "worker"):
                         return PaneWorkerRecipient(member)
+            if (isinstance(director, staff.StaffRow) and isinstance(director_hold, review_hold.DirectorPauseHold)
+                    and len(result.entries) == 1 and isinstance(result.entries[0].reach, roster.CannotReceiveMessages)):
+                if isinstance(result.destination, NamedMachine):
+                    return RemoteDelivery(result.destination.host, to if native else staff_queue_key(director.id),
+                                          selected_conversation=native)
+                return RecipientLookupFailed(result.entries[0].reach.reason)
             route = _matched_recipient(to, result.entries, result.destination)
             if (isinstance(route, RemoteDelivery) and route.selected_conversation
                     and isinstance(member, staff.StaffRow)):
@@ -3616,6 +3693,8 @@ def resolve_recipient(
             if sessions.addressed(address, records or [], membership=membership) is not None:
                 return ClaudeRecipient(address)
             if isinstance(target, FixedStaffLookup):
+                if isinstance(director_hold, review_hold.DirectorPauseHold):
+                    return RecipientLookupFailed(f"no live session answers to staff ID {to}")
                 usage_error(f"no live session answers to staff ID {to}")
             return QueuedStaffRecipient(address, member.name, str(member.current_session))
         if to.startswith("session:"):
@@ -5938,6 +6017,46 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
         return _send_with_review(options, membership, review_access)
 
 
+def _receiving_director(route: DeliveryRoute, recipient: ClaudeRecipientIdentity | NoRelayReplyMailbox,
+                        member: staff.StaffRow | NoStaffRecipient, membership: staff.StaffSnapshot
+                        ) -> staff.StaffRow | NoStaffRecipient:
+    if isinstance(route, (RemoteDelivery, UserDelivery)):
+        return NoStaffRecipient()
+    if isinstance(recipient, RelayProcessRecipient):
+        recipient = recipient.reply_to
+    if isinstance(recipient, StaffClaudeRecipient):
+        return director_recipient(membership.by_id(recipient.staff_id))
+    if isinstance(recipient, ConversationRecipient):
+        return director_recipient(membership.by_current_session(recipient.conversation))
+    if isinstance(route, (CodexPaneRecipient, CodexSessionRecipient)):
+        return director_recipient(membership.by_current_session(route.thread_id))
+    return director_recipient(member if isinstance(member, staff.StaffRow) else None)
+
+
+class PauseDelivery(Enum):
+    ORDINARY = "ordinary message"
+    NOTICE = "pause notice"
+    CONTINUATION = "resume continuation"
+
+
+def _pause_delivery(hold: review_hold.DirectorPauseHold, message: Message) -> PauseDelivery:
+    if message.sender != "shutdown" or message.summary != "agents lifecycle" or message.urgent:
+        return PauseDelivery.ORDINARY
+    if message.text == review_hold.PAUSE_NOTICE and message.key is None:
+        return PauseDelivery.NOTICE
+    if (not isinstance(hold.stage, review_hold.AwaitingContinuation)
+            or not message.once_per_key or message.key != hold.continuation_key):
+        return PauseDelivery.ORDINARY
+    if message.text in (review_hold.PAUSE_CONTINUATION,
+                        f"{review_hold.PAUSE_CONTINUATION} {review_hold.RESUME_WORKERS_NOTICE}"):
+        return PauseDelivery.CONTINUATION
+    from scripts.whoami import quota_state
+
+    if message.text == f"{review_hold.PAUSE_CONTINUATION} {quota_state.no_worker_notice()}":
+        return PauseDelivery.CONTINUATION
+    return PauseDelivery.ORDINARY
+
+
 def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_access: ExitStack) -> Result:
     from scripts.message import roster
 
@@ -6035,8 +6154,6 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
 
             failed_lookup.report(options.sender or default_sender(), options.to, f"send.py: {error.reason}")
             raise
-    if isinstance(route, (RecipientClosed, RecipientAbsent)):
-        return route.as_result()
     if (options.once_per_key and options.key is not None and not isinstance(route, RemoteDelivery)
             and "once_remote" in read_key_states().get(options.key, {"last": {}})):
         return Result("pending", ONCE_REMOTE_UNCONFIRMED)
@@ -6098,6 +6215,50 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
         else f"staff:{member.id}" if isinstance(member, staff.StaffRow) else options.to)
     stable = (StableRecipient(options.recipient_identity.name)
               if isinstance(options.recipient_identity, LogicalRecipientIdentity) else attempt_recipient)
+    window = (timedelta(minutes=options.repeat_minutes) if options.repeat_minutes is not None
+              else emergency_lifetime() if emergency else None)
+    director = _receiving_director(route, recipient, member, membership)
+    pause_delivery = PauseDelivery.ORDINARY
+    if isinstance(director, staff.StaffRow):
+        try:
+            pause_hold = review_hold.director_pause(director, directory=STATE)
+            if isinstance(pause_hold, review_hold.DirectorPauseHold):
+                _ = review_access.enter_context(review_hold.pause_lock(director.id))
+                pause_hold = current_director_hold(director.id)
+            if isinstance(pause_hold, review_hold.DirectorPauseHold):
+                pause_delivery = PauseDelivery.ORDINARY if options.urgent else _pause_delivery(pause_hold, message)
+                if pause_delivery is PauseDelivery.ORDINARY:
+                    if key == pause_hold.continuation_key:
+                        return Result("refused", "the key belongs to the resume continuation")
+                    if isinstance(member, staff.StaffRow) and member.id != director.id:
+                        return Result("failed", "the pause recipient differs from the requested member")
+                    evidence = recorded_delivery(replace(message, to=stable.value), window, started,
+                                                 aliases=(attempt_recipient.value, destination))
+                    if isinstance(evidence, RepeatAccepted):
+                        return Result("skipped", evidence.reason)
+                    if isinstance(evidence, RepeatPending):
+                        return Result("pending", evidence.reason)
+                    saved = review_hold.ReviewMessage(display, started.timestamp(),
+                        delivery_preview(text, urgent=options.urgent), sender_native_id(stamp),
+                        key=key or "", key_recipient=stable.value, once_per_key=options.once_per_key)
+                    pause_hold.keep((review_hold.PauseHeldMessage.incoming(saved),), started.timestamp())
+                    record_acceptance(replace(message, to=stable.value), started)
+                    result = Result("kept", f"{director.name} is paused; held in {pause_hold.path}")
+                    address = f"{CODEX_PREFIX if isinstance(route, (CodexPaneRecipient, CodexSessionRecipient))
+                                  else SESSION_PREFIX}{director.current_session}"
+                    if not options.no_accounting:
+                        log(replace(message, to=address), result, started)
+                    if options.report_recipient:
+                        print(f"SEND_RECIPIENT: {address}", file=sys.stderr)
+                    return result
+                if pause_delivery is PauseDelivery.CONTINUATION:
+                    review_hold.keep_deferred_review(pause_hold, started.timestamp(), record_keys=record_released_acceptances)
+                    text = f"{text}\n\n{pause_hold.continuation_notice()}"
+                    message = replace(message, text=text)
+        except (OSError, ValueError) as error:
+            return Result("failed", f"pause hold for {destination}: {error}")
+    if isinstance(route, (RecipientClosed, RecipientAbsent)):
+        return route.as_result()
     legacy_aliases = () if typed_recipient else (destination, stable.value)
     pane_aliases: tuple[str, ...] = ()
     if isinstance(route, CodexPaneRecipient):
@@ -6107,8 +6268,6 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
     # An emergency push repeats on the phone until the user acknowledges it, it is retired, or it
     # expires: with no --repeat-minutes, a send with its key inside that lifetime is skipped.
     live = emergency and options.repeat_minutes is None
-    window = (timedelta(minutes=options.repeat_minutes) if options.repeat_minutes is not None
-              else emergency_lifetime() if live else None)
     # Held before the claim, so the resend with the template is not skipped by --repeat-minutes.
     action_text = options.action.text if isinstance(options.action, ActionRequired) else ""
     # An emergency push with no clear step would repeat after its cause is fixed: refused, not claimed.
@@ -6145,7 +6304,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
     review_message = review_hold.ReviewMessage(display, started.timestamp(), text, sender_native_id(stamp),
                                                key=key or "", key_recipient=stable.value if key is not None else "",
                                                once_per_key=options.once_per_key)
-    if not isinstance(options.sender_origin, ForwardedSender) or options.once_per_key:
+    if (pause_delivery is PauseDelivery.ORDINARY
+            and (not isinstance(options.sender_origin, ForwardedSender) or options.once_per_key)):
         if isinstance(route, (ClaudeRecipient, QueuedStaffRecipient)):
             if not isinstance(recipient, (NoRelayReplyMailbox, RelayProcessRecipient)):
                 review_session = conversation_recipient(recipient).conversation
@@ -6161,7 +6321,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
                 review_error = f"review hold for {destination}: {error}"
 
     guarded = repeat_guard.Decision()
-    if (not refused and held is None and not review_error and isinstance(claim_result, ClaimGranted)
+    if (pause_delivery is PauseDelivery.ORDINARY
+            and not refused and held is None and not review_error and isinstance(claim_result, ClaimGranted)
             and not isinstance(review_route, review_hold.AlreadyKeptForReview)
             and not isinstance(route, (RecipientLookupFailed, RemoteDelivery))):
         guarded = repeat_guard.check(STATE / "repeats", repeat_guard.Attempt(
@@ -6402,6 +6563,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             confirm_review_delivery(review_route, result)
     if new_message_result is not None:
         result = new_message_result
+    if (pause_delivery is PauseDelivery.CONTINUATION and key is not None
+            and result.outcome in ("sent", "queued")):
+        record_once(key)
     if result.outcome == "sent" and message.key is not None:
         addresses = ((native_address,) if isinstance(plan, RelayAttempt) and native_address
                      else () if isinstance(plan, RelayAttempt)

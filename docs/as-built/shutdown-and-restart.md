@@ -76,25 +76,32 @@ JSON status lists the names under `kept_workers`.
 `agents resume --production SHOWRUNNER` resumes its units.
 It reports each held row and its holder when known.
 It resumes the available rows and returns exit 2 if a row lock blocks a resume.
-Resume sends a running director one continuation per pause.
+The receiving machine checks the director's pause before it delivers a message.
+It saves normal messages, urgent messages, and worker results in one file for the pause.
+Queue drains and review releases also save messages in that file during the pause.
+The sender reports the file path with `KEPT`.
+Only the pause notice and the keyed resume continuation pass the hold.
+Resume sends one continuation per pause. The continuation names the file of held messages.
 Resume saves the pending message and clears the pause in one staff write before calling the sender.
 A retry recovers the pending continuation even when the director is active.
-A durable send, queue entry, or review entry completes the pending resume.
+A durable send or queue entry completes the pending resume.
+A retry can also recover a continuation that an older sender saved in a review entry.
 A remote send saves its destination before delivery.
 A retry checks the remote receipt before it looks for a live director.
 A lost reply keeps the resume pending until the sender can confirm acceptance.
 A retry can reclaim a relay if its owner died before the socket write.
 An unconfirmed socket write keeps the resume pending.
-Review release publishes the continuation once and can retry the notice.
 Resume skips worker restoration for a director paused with `--keep-workers`.
-A worker message to a paused director waits in the director's transcript until resume.
 A paused director on the other machine gets the continuation message without a local liveness read.
 The machine comes from its worktree or its showrunner document.
 A stopped paused director starts through the shared resume path, including its requested `--to` account.
+Start a stopped paused director from another pane so the command can send its continuation after the start.
 With `--keep-workers`, resume requires a live staff recipient for its continuation.
 If its socket is unavailable, the send fails and leaves no queued continuation.
 Definite delivery failure restores the same pause record.
+The file of held messages stays available for the next continuation attempt.
 Uncertain delivery keeps the pending resume for a retry.
+A message that arrives before acceptance can still enter the same file.
 A failed start or a start exception also restores the pause record.
 
 #### Continuation crash limits
@@ -109,8 +116,7 @@ Three crash windows remain.
 
 A pending resume exits non-zero and keeps its record.
 Resume starts an exited director through the shared role-account path and removes its exit record after success.
-The Claude prompt hook reads the director hold for every prompt source.
-It adds the hold instruction and preserves the message in the transcript.
+The Claude prompt hook adds the hold instruction to prompts that reach a paused director, including the pause notice.
 An own-pane resume resolves the agent executable before it removes the exit record.
 It executes that path directly. A missing executable retains the exit record.
 The stop hook skips the automatic continuation for that director.

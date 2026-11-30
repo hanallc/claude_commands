@@ -290,6 +290,16 @@ def worktree_machine(row: StaffRow) -> str:
     return ""
 
 
+def member_machine(row: StaffRow) -> str:
+    """Read the machine recorded for this member."""
+    if isinstance(row.launch_folder, SessionLaunchFolder):
+        return row.launch_folder.machine
+    worktree = worktree_machine(row)
+    if worktree:
+        return worktree
+    return row.doc.machine if isinstance(row.doc, (LiveDoc, WrappedDoc)) else ""
+
+
 @dataclass(frozen=True)
 class SessionLaunchFolder:
     """The machine and folder where a standalone session starts."""
@@ -392,6 +402,9 @@ class Paused(HoldRecord):
     """The director holds at its prompt."""
 
     keep_workers: bool = False
+
+    def resume_key(self, identity: StaffId) -> str:
+        return f"agents-resume:{identity}:{self.since}"
 
     @override
     def to_json(self) -> dict[str, object]:
@@ -2677,7 +2690,7 @@ def begin_resume(identity: StaffId, pause: Paused) -> StaffRow:
             return row
         if row.paused != pause or isinstance(row.exited, Exited):
             raise StaffRefused(f"{row.name}: the pause changed")
-        pending = ResumePending(f"agents-resume:{identity}:{pause.since}", pause)
+        pending = ResumePending(pause.resume_key(identity), pause)
         changed = replace(row, paused=Active(), resume_pending=pending)
         rows[rows.index(row)] = changed
         return changed

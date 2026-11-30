@@ -20,17 +20,22 @@ from enum import Enum
 from pathlib import Path
 from time import time
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
+from uuid import uuid4
 
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 
 if TYPE_CHECKING:
-    from scripts.production.staff import StaffSnapshot
+    from scripts.production.staff import StaffId, StaffRow, StaffSnapshot
 
 
 URGENT_PREFIX = "URGENT:"
 RELEASED_AT = "Released at "
+PAUSE_NOTICE = "Finish your current turn. Hold at the prompt. Do not start new work. Wait for agents resume."
+PAUSE_CONTINUATION = "Continue where you stopped."
+RESUME_WORKERS_NOTICE = "Resume your existing workers. Do not open new workers."
+PAUSE_FILE_NOTICE = "Read the messages held during the pause in "
 
 
 @dataclass(frozen=True)
@@ -248,19 +253,29 @@ def held_file(session: str | ReviewKey) -> Path:
 
 
 @contextmanager
-def _locked(path: Path) -> Generator[None]:
+def _file_lock(path: Path, mode: int) -> Generator[None]:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with path.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with path.open("a") as lock:
+        fcntl.flock(lock, mode)
         yield
+
+
+def _locked(path: Path) -> AbstractContextManager[None]:
+    return _file_lock(path.with_suffix(".lock"), fcntl.LOCK_EX)
 
 
 @contextmanager
 def _delivery_turn(path: Path) -> Generator[bool]:
     """Give one sender the reservation until it finishes or exits."""
-    with path.with_suffix(".delivery.lock").open("a") as lock:
+    with _try_file_lock(path.with_suffix(".delivery.lock")) as acquired:
+        yield acquired
+
+
+@contextmanager
+def _try_file_lock(path: Path) -> Generator[bool]:
+    with ExitStack() as locks:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _ = locks.enter_context(_file_lock(path, fcntl.LOCK_EX | fcntl.LOCK_NB))
         except BlockingIOError:
             yield False
         else:
@@ -316,7 +331,104 @@ def kept_once(key: str) -> bool:
             continue
         if any(item.key == key and item.once_per_key for item in (*state.reserved, *state.messages)):
             return True
-    return False
+    marker = _key_marker(_pause_once_key(key))
+    return any(marker in path.read_text(encoding="utf-8") for path in _pause_root().glob("*.held.md"))
+
+
+def _pause_root() -> Path:
+    return _review_root() / ".pause-holds"
+
+
+def _pause_lock_path(identity: StaffId) -> Path:
+    return _pause_root() / (hashlib.sha256(identity.encode()).hexdigest() + ".lock")
+
+
+def pause_lock(identity: StaffId) -> AbstractContextManager[None]:
+    """Serialize a director's holds and continuation on its receiving machine."""
+    return _file_lock(_pause_lock_path(identity), fcntl.LOCK_EX)
+
+
+def try_pause_lock(identity: StaffId) -> AbstractContextManager[bool]:
+    return _try_file_lock(_pause_lock_path(identity))
+
+
+class NoDirectorPause:
+    """The recipient has no pause left to release."""
+
+
+class PausedDirector:
+    """The director has a pause record."""
+
+
+class AwaitingContinuation:
+    """Resume has saved its key and has no acceptance receipt."""
+
+
+def _pause_once_key(key: str) -> str:
+    return f"pause-once:{key}"
+
+
+@dataclass(frozen=True)
+class PauseHeldMessage:
+    message: ReviewMessage
+    receipt: str
+
+    @classmethod
+    def incoming(cls, message: ReviewMessage) -> PauseHeldMessage:
+        receipt = _pause_once_key(message.key) if message.once_per_key else f"pause-send:{uuid4()}"
+        return cls(message, receipt)
+
+    @classmethod
+    def queued(cls, message: ReviewMessage, identity: str) -> PauseHeldMessage:
+        receipt = _pause_once_key(message.key) if message.once_per_key else f"pause-queue:{identity}"
+        return cls(message, receipt)
+
+
+@dataclass(frozen=True)
+class DirectorPauseHold:
+    identity: StaffId
+    continuation_key: str
+    stage: PausedDirector | AwaitingContinuation
+
+    @property
+    def path(self) -> Path:
+        digest = hashlib.sha256(self.continuation_key.encode()).hexdigest()
+        return _pause_root() / f"{digest}.held.md"
+
+    def keep(self, messages: tuple[PauseHeldMessage, ...], at: float) -> None:
+        if messages:
+            _ = _file_once(self.path, tuple(replace(item.message, key=item.receipt) for item in messages),
+                           _release_header(at))
+
+    def continuation_notice(self) -> str:
+        # The file also accepts messages if the continuation's receipt is uncertain.
+        if not self.path.exists():
+            write_text_atomic(self.path, "", new_file_mode=0o600)
+        return f"{PAUSE_FILE_NOTICE}{self.path}."
+
+    def keep_review(self, held: tuple[ReviewMessage, ...], at: float) -> None:
+        occurrences: dict[str, int] = {}
+        messages: list[PauseHeldMessage] = []
+        for message in held:
+            digest = hashlib.sha256(json.dumps(asdict(message), sort_keys=True).encode()).hexdigest()
+            occurrences[digest] = occurrences.get(digest, 0) + 1
+            receipt = (_pause_once_key(message.key) if message.once_per_key
+                       else f"pause-review:{digest}:{occurrences[digest]}")
+            messages.append(PauseHeldMessage(message, receipt))
+        self.keep(tuple(messages), at)
+
+
+def director_pause(row: StaffRow, *, directory: Path) -> DirectorPauseHold | NoDirectorPause:
+    from scripts.production import staff
+
+    if isinstance(row.paused, staff.Paused):
+        return DirectorPauseHold(row.id, row.paused.resume_key(row.id), PausedDirector())
+    pending = row.resume_pending
+    if isinstance(pending, staff.ResumePending):
+        state = cast(dict[str, dict[str, object]], read_message_keys(directory)).get(pending.key, {})
+        if not (state.get("once_accepted") or state.get("once_confirmed")):
+            return DirectorPauseHold(row.id, pending.key, AwaitingContinuation())
+    return NoDirectorPause()
 
 
 def _enabled(settings: conf.ConfigRead) -> bool:
@@ -335,6 +447,11 @@ def keep_native_message(session: str | ReviewKey, message: ReviewMessage) -> boo
     session = review_key(session)
     if message.text.startswith(URGENT_PREFIX):
         return False
+    if message.sender in ("shutdown", "relay/shutdown"):
+        first = message.text.partition("\n")[0]
+        if first == PAUSE_NOTICE or (first.startswith(PAUSE_CONTINUATION)
+                                     and f"\n{PAUSE_FILE_NOTICE}{_pause_root()}/" in message.text):
+            return False
     count = count_file(session)
     if _carries_held_notice(message.text, _held_file(count)):
         return False
@@ -406,6 +523,10 @@ def _carries_held_notice(text: str, path: Path) -> bool:
     return re.search(pattern, text) is not None
 
 
+def _key_marker(key: str) -> str:
+    return f"\n<!-- review key {hashlib.sha256(key.encode()).hexdigest()} -->\n"
+
+
 def _file_once(target: Path, messages: tuple[ReviewMessage, ...], header: str) -> list[str]:
     """Publish each keyed entry once and reuse its notice after an interrupted release."""
     try:
@@ -420,7 +541,7 @@ def _file_once(target: Path, messages: tuple[ReviewMessage, ...], header: str) -
             continue
         seen.add(message.key)
         digest = hashlib.sha256(message.key.encode()).hexdigest()
-        marker = f"\n<!-- review key {digest} -->\n"
+        marker = _key_marker(message.key)
         location = existing.find(marker)
         if location == -1:
             new[digest] = message
@@ -440,6 +561,12 @@ def _file_once(target: Path, messages: tuple[ReviewMessage, ...], header: str) -
     return [held_notice(count, target, section) for section, count in released.items()]
 
 
+def _release_header(at: float) -> str:
+    released = datetime.fromtimestamp(at, timezone.utc)
+    return RELEASED_AT + (_zone_time(released, "%H:%M:%S", unreadable="review hold: release time in UTC")
+                          or f"{released:%H:%M:%S} UTC")
+
+
 def _file_release(count: Path, batch: ReleasedMessages, at: float, *, batch_only: bool) -> str:
     """Append the batch's held part to the held messages file and give the notice that names it."""
     if not isinstance(batch.filed, NothingFiled):
@@ -448,9 +575,7 @@ def _file_release(count: Path, batch: ReleasedMessages, at: float, *, batch_only
     if not messages:
         return ""
     target = _held_file(count)
-    released = datetime.fromtimestamp(at, timezone.utc)
-    header = RELEASED_AT + (_zone_time(released, "%H:%M:%S", unreadable="review hold: release time in UTC")
-                            or f"{released:%H:%M:%S} UTC")
+    header = _release_header(at)
     once = tuple(item for item in messages if item.key and item.once_per_key)
     ordinary = tuple(item for item in messages if item not in once)
     notices: list[str] = []
@@ -558,9 +683,48 @@ def _remove_undelivered(filed: HeldFileAppend) -> None:
 
 def _emit_saved(count: Path, path: Path, held: tuple[ReviewMessage, ...], at: float,
                 emit: Callable[[str], None], record_keys: RecordReleasedKeys) -> None:
-    if held:
-        with _settle_release(count, path, ReleasedMessages(held, held), record_keys) as batch:
+    from scripts.production import staff
+
+    if not held:
+        return
+    with _settle_release(count, path, ReleasedMessages(held, held), record_keys) as batch, ExitStack() as gate:
+        try:
+            row = staff.local_snapshot().by_member_reference(count.name)
+        except staff.StaffAbsent:
+            row = None
+        hold: DirectorPauseHold | NoDirectorPause = NoDirectorPause()
+        if row is not None and row.kind in ("unit", "showrunner"):
+            current = staff.snapshot().by_id(row.id)
+            if current is not None:
+                hold = director_pause(current, directory=message_state_directory())
+            if isinstance(hold, DirectorPauseHold):
+                if not gate.enter_context(try_pause_lock(row.id)):
+                    return
+                current = staff.snapshot().by_id(row.id)
+                hold = (director_pause(current, directory=message_state_directory()) if current is not None
+                        else NoDirectorPause())
+        if isinstance(hold, DirectorPauseHold) and not any(
+                item.once_per_key and item.key == hold.continuation_key for item in held):
+            hold.keep_review(held, at)
+        else:
             emit(_file_release(count, batch, at, batch_only=True))
+        batch.accepted_at = at
+
+
+def keep_deferred_review(hold: DirectorPauseHold, at: float, *, record_keys: RecordReleasedKeys) -> None:
+    """Transfer a review release that could not run while the director was paused."""
+    count = count_file(ReviewKey(str(hold.identity)))
+    path = _state_file(count)
+    if not path.exists():
+        return
+    with ExitStack() as delivery:
+        with _locked(path):
+            state = _read_state(count, path)
+            if not state.release_pending and _hold_open(count, state, at, conf.read("send")):
+                return
+            held = _reserve(path, _end_review(path, state), delivery)
+        with _settle_release(count, path, ReleasedMessages(held, held), record_keys) as batch:
+            hold.keep_review(held, at)
             batch.accepted_at = at
 
 
