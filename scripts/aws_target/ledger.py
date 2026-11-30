@@ -12,12 +12,13 @@ from enum import Enum
 import fcntl
 from hashlib import sha256
 import json
-from math import ceil, inf, isfinite
+from math import ceil, inf, isfinite, isnan
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+from threading import local
 import time
 from types import MappingProxyType
 from uuid import uuid4
@@ -2483,9 +2484,9 @@ class _LaunchIndex:
 _EMPTY_LAUNCH_INDEX = _LaunchIndex(MappingProxyType({}), MappingProxyType({}))
 
 
-def _launch_index(rows: Iterable[dict[str, object]]) -> _LaunchIndex:
-    launches: dict[str, _GateLaunch] = {}
-    counts: dict[str, int] = {}
+def _launch_index(rows: Iterable[dict[str, object]], prior: _LaunchIndex = _EMPTY_LAUNCH_INDEX) -> _LaunchIndex:
+    launches = dict(prior.rows)
+    counts = dict(prior.counts)
     utc = ZoneInfo('UTC')
     for row in rows:
         if row.get('result') != 'launched':
@@ -2685,10 +2686,11 @@ class CostLedger:
     def spend_days(self, settings: SpendingSettings, now: int) -> tuple[DailySpend, ...]:
         state = self.read_snapshot()
         readings = self.read_bills()
-        self.price_gates(state, readings, now)
+        journal = GateSpendingReader(self.directory).read_launch_history()
+        self.price_gates(state, readings, now, launch_index=journal.index)
         days = gate_spend_days(state, settings, readings, now)
-        launches = self.launches()
-        logged_attempts = {str(row.get('attempt', '')) for row in launches if row.get('result') == 'launched'}
+        launches = journal.records
+        logged_attempts = journal.launches
         return tuple(replace(day, runs=sum(row.get('result') == 'launched'
             and datetime.fromtimestamp(float(str(row['time'])), ZoneInfo('UTC')).date().isoformat() == day.day
             for row in launches) + sum(r.attempt not in logged_attempts and isinstance(r.state, (GateRunning, GateTerminated))
@@ -3336,6 +3338,9 @@ class _SpendingFileVersion:
     def from_stat(cls, status: os.stat_result) -> _SpendingFileVersion:
         return cls(status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
 
+    def grew_from(self, old: _SpendingFileVersion) -> bool:
+        return self.size > old.size and (self.device, self.inode) == (old.device, old.inode)
+
 
 @dataclass(frozen=True)
 class _SpendingFileMissing:
@@ -3492,21 +3497,65 @@ class _LaunchRowView(Mapping[str, object]):
 
 
 @dataclass(frozen=True, slots=True)
-class _GateLaunchHistory:
+class GateLaunchHistory:
+    """One journal version for spending and outcome-time reports."""
+
     index: _LaunchIndex
-    newest_first: tuple[tuple[float, _LaunchRowView], ...]
+    records: tuple[Mapping[str, object], ...]
+    launches: Mapping[str, Mapping[str, object]]
+    _by_time: tuple[tuple[float, int], ...]
+
+    def window(self, since: float, through: float) -> list[tuple[float, Mapping[str, object]]]:
+        """Return the closed time window in journal order."""
+        first = bisect_left(self._by_time, (since, 0))
+        end = bisect_right(self._by_time, (through, len(self.records)))
+        ordered = sorted(self._by_time[first:end], key=lambda entry: entry[1])
+        return [(at, self.records[position]) for at, position in ordered]
+
+    def with_appended_rows(self, rows: tuple[dict[str, object], ...]) -> GateLaunchHistory:
+        """Index the new rows and keep the original snapshot available."""
+        indexed = _launch_index(rows, self.index)
+        launches = dict(self.launches)
+        records: list[Mapping[str, object]] = []
+        by_time: list[tuple[float, int]] = []
+        for position, row in enumerate(rows, len(self.records)):
+            view = _LaunchRowView.from_row(row)
+            records.append(view)
+            try:
+                at = float(str(row['time']))
+            except (ValueError, KeyError):
+                continue
+            if row.get('result') == 'launched':
+                launches[str(row.get('attempt', ''))] = view
+            if not isnan(at):
+                by_time.append((at, position))
+        return GateLaunchHistory(indexed, (*self.records, *records), MappingProxyType(launches),
+                                 tuple(sorted((*self._by_time, *by_time))))
 
 
-def _spending_launch_history(rows: tuple[dict[str, object], ...]) -> _GateLaunchHistory:
-    indexed = _launch_index(rows)
-    newest_first: list[tuple[float, _LaunchRowView]] = []
-    for row in reversed(rows):
-        try:
-            at = float(str(row['time']))
-        except (ValueError, KeyError):
-            continue
-        newest_first.append((at, _LaunchRowView.from_row(row)))
-    return _GateLaunchHistory(indexed, tuple(newest_first))
+_EMPTY_GATE_HISTORY = GateLaunchHistory(_EMPTY_LAUNCH_INDEX, (), MappingProxyType({}), ())
+_GATE_JOURNAL_TAIL_BYTES = 4096
+
+
+@dataclass(frozen=True)
+class _CachedGateJournal:
+    history: _SpendingFileRead[GateLaunchHistory]
+    tail: bytes
+
+    def append_tail(self, version: _SpendingFileVersion) -> bytes:
+        if version.grew_from(self.history.version) and self.tail.endswith(b'\n'):
+            return self.tail
+        return b''
+
+
+class _GateLaunchCache(local):
+    """Share journal versions among readers in the same thread."""
+
+    def __init__(self) -> None:
+        self.versions: dict[Path, _CachedGateJournal] = {}
+
+
+_gate_launch_cache = _GateLaunchCache()
 
 
 @dataclass(frozen=True)
@@ -3514,15 +3563,14 @@ class GateSpendingSnapshot:
     """The ledger and launch history for one spending check."""
     evidence: LedgerEvidence
     version: _SpendingFileVersion
-    launches: _SpendingFileRead[_GateLaunchHistory] | _SpendingFileMissing
+    launches: _SpendingFileRead[GateLaunchHistory] | _SpendingFileMissing
+
+    @property
+    def launch_history(self) -> GateLaunchHistory:
+        return self.launches.value if isinstance(self.launches, _SpendingFileRead) else _EMPTY_GATE_HISTORY
 
     def recent_launches(self, since: float, through: float) -> Iterator[Mapping[str, object]]:
-        if isinstance(self.launches, _SpendingFileRead):
-            for at, row in self.launches.value.newest_first:
-                if at < since:
-                    break
-                if at <= through:
-                    yield row
+        return (row for _, row in reversed(self.launch_history.window(since, through)))
 
 
 class GateSpendingReader:
@@ -3532,7 +3580,6 @@ class GateSpendingReader:
         self._book: CostLedger = CostLedger(directory)
         self._snapshot: _SpendingFileRead[LedgerEvidence] | None = None
         self._ledger_rows: _LedgerRows = _LedgerRows()
-        self._launches: _SpendingFileRead[_GateLaunchHistory] | _SpendingFileMissing = _SpendingFileMissing()
         self._charge_files: dict[Path, _SpendingFileRead[_ChargeFileRead]] = {}
         self._pricing: _GatePricing = _GatePricing()
 
@@ -3560,17 +3607,57 @@ class GateSpendingReader:
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             raise LedgerUnavailable(f"ledger evidence is unavailable: {error}") from error
 
-    def _read_launch_history(self) -> _SpendingFileRead[_GateLaunchHistory] | _SpendingFileMissing:
-        path = self._book.launch_history_path
+    def read_launch_history(self) -> GateLaunchHistory:
+        """Read the journal for reports that need no cost ledger snapshot."""
+        saved = self._read_launch_history()
+        return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
+
+    def startup_launches(self, since: float, through: float) -> Iterator[tuple[float, Mapping[str, object]]]:
+        """Read startup samples in newest-first journal order."""
+        try:
+            saved = self._read_launch_history(keep_snapshot_on_append=True)
+        except (ValueError, KeyError, TypeError, ArithmeticError):
+            for at, row in gate_launches_newest_first(self._book.directory):
+                if at < since:
+                    break
+                if at <= through:
+                    yield at, row
+            return
+        if isinstance(saved, _SpendingFileRead):
+            yield from reversed(saved.value.window(since, through))
+
+    def _read_launch_history(
+        self, *, keep_snapshot_on_append: bool = False,
+    ) -> _SpendingFileRead[GateLaunchHistory] | _SpendingFileMissing:
+        path = self._book.launch_history_path.absolute()
+        versions = _gate_launch_cache.versions
         version = _spending_file_version(path)
         if isinstance(version, _SpendingFileMissing):
-            self._launches = version
+            _ = versions.pop(path, None)
             return version
-        saved = self._launches
-        if isinstance(saved, _SpendingFileMissing) or saved.version != version:
-            rows = tuple(_ordinary_launch_rows(_read_spending_bytes(path, version).decode()))
-            saved = self._launches = _SpendingFileRead(version, _spending_launch_history(rows))
-        return saved
+        saved = versions.get(path)
+        if saved is not None and saved.history.version == version:
+            return saved.history
+        prior, start, tail = _EMPTY_GATE_HISTORY, 0, b''
+        with path.open('rb') as stream:
+            if saved is not None and (old_tail := saved.append_tail(version)):
+                old_size = saved.history.version.size
+                _ = stream.seek(old_size - len(old_tail))
+                if stream.read(len(old_tail)) == old_tail:
+                    prior, start, tail = saved.history.value, old_size, old_tail
+                else:
+                    _ = stream.seek(0)
+            content = stream.read()
+            after = _SpendingFileVersion.from_stat(os.fstat(stream.fileno()))
+            if len(content) != version.size - start or after != version:
+                if keep_snapshot_on_append and saved is not None and start > 0 and after.grew_from(version):
+                    return saved.history
+                raise LedgerUnavailable(f'{path.name} changed during the spending check')
+        current = _SpendingFileRead(version, prior.with_appended_rows(tuple(_ordinary_launch_rows(content.decode()))))
+        if saved is None and len(versions) == 4:
+            del versions[next(iter(versions))]
+        versions[path] = _CachedGateJournal(current, (tail + content[-_GATE_JOURNAL_TAIL_BYTES:])[-_GATE_JOURNAL_TAIL_BYTES:])
+        return current
 
     def _read_bills(self) -> tuple[tuple[ChargeRead, ...], tuple[tuple[str, _ChargeReadHistory], ...]]:
         files: dict[Path, _SpendingFileRead[_ChargeFileRead]] = {}
@@ -3606,8 +3693,7 @@ class GateSpendingReader:
         if pricing.minimum_seconds != settings.box_minimum_seconds:
             pricing.closed.clear()
             pricing.minimum_seconds = settings.box_minimum_seconds
-        index = (snapshot.launches.value.index if isinstance(snapshot.launches, _SpendingFileRead)
-                 else _EMPTY_LAUNCH_INDEX)
+        index = snapshot.launch_history.index
         self._book.price_gates(state, readings, now, launch_index=index, memory=pricing)
         complete = tuple(CompleteDayAmount(row.latest.period_start, row.latest.period_end, row.latest.actual_usd)
                          for row in _bill_day_reads(histories, now) if _bill_is_complete(row, settings, now))

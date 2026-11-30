@@ -933,7 +933,9 @@ The availability and spending checks use `GateSpendingReader`.
 The reader reuses the decoded ledger, bills, and launch records while their file stamps match.
 After a ledger rewrite, it reuses unchanged observations and gate reservations.
 It validates changed rows and checks all rules that use more than one row.
-It decodes the full launch history when its file stamp changes.
+It reuses the launch index when the journal version matches.
+The reader compares up to 4 KiB from the end of the cached journal with the same bytes in the file.
+It reads only new journal rows when that check passes.
 It checks the ledger stamp from the snapshot used for the decision.
 It refuses a booking if the cost files change during the check.
 It reuses closed gate prices and compute intervals for the retired builder when their inputs match.
@@ -1330,7 +1332,7 @@ Below the Prices and quotas card, the page shows one run table per standard type
 Each run table has one line per candidate region.
 The user asked for this layout on 2026-11-14 through builds. Each line has these columns.
 
-1. The median box time for the selected runs in minutes, from launch through finish, with one decimal such as `7.5`.
+1. The median box time for the selected runs in minutes, from launch through finish or expiry, with one decimal such as `7.5`.
    Times come from `cloud-gate-launches.jsonl` over the last `run_cost_days` days.
 2. Runs gives the number of runs used to calculate the median.
    A region without its own runs uses the type's runs in other regions, and the cell says `elsewhere`.
@@ -1496,22 +1498,36 @@ The controller saves the job with the attempt ID in `current.json`.
 The request and every launch history row for the attempt use that saved job.
 An attempt uses `GateJobNotRecorded` if its saved job is missing or unreadable.
 Resumed launches keep the saved ranking and evidence without another live read.
-Placement does not try a type and region whose median box time, boot included, is above `max_gate_minutes=12`.
+Placement skips a type and region when the median box time, including boot, exceeds `max_gate_minutes=20`.
 The user, 2026-11-14: a slow type costs more gate time than its lower price saves.
 The median uses the type's runs in that region, or its runs in all regions when the region has none.
-A type without runs is tried; `lifetime_minutes` is not a measurement.
+Placement can try a type without run history.
+A box that expires without a final result writes an `expired` launch history row.
+Placement skips a type, region, and mode if its latest outcome in the history window is an expiry.
+A later finish restores eligibility when the median box time meets the limit.
+Pricing and reports use measured box times from launch to finish or expiry.
+The run window includes a finish or expiry even when its launch is before the window.
+The break-even report and the run table use the same run history for each page.
+The billed run list keeps only finished runs.
 The worker ranks alternatives by recent quota refusals, estimated live quota use, and recent zone refusals.
 The quota check adds the new box to known live gate vCPUs.
 A G or VT type uses the G and VT quota. Other types use the Standard quota.
 The check uses quotas from the hourly snapshot within `price_max_age_seconds`.
-The worker prints `Cloud gate skips <type> in <region>` for a type above the median time limit.
-If that limit removes every variant, the gate refuses before launch.
-The median check uses past box times. The worker also checks the time left on this request.
+The worker logs why it skips each type and region during ranking.
+If the run time rules remove every variant, the gate refuses before launch.
+The median check uses past box times.
+The worker checks request expiry before and after each test history read.
+It checks expiry before it reads startup history.
+If an append interrupts the read after the journal bytes match, startup timing keeps the last validated snapshot.
+Startup timing skips damaged rows. Spending checks still require valid rows.
 Before each launch send, it reserves the expected test time, measured startup time, AWS call timeout, and `result_margin_s`.
 The expected test time is the history stop limit divided by `gate_time_limit_factor`.
-The worker omits startup time when startup history is missing. It skips this check when the test history has no limit.
+The worker omits startup time when startup history is missing.
+It skips the reserve check when test history has no limit.
 A variant that passes the median check can still need more time than the request has left.
-The worker skips that variant and checks the next one. If an earlier send is uncertain, it keeps the booking for reconciliation.
+The worker skips that variant and checks the next one.
+If the request expires or no variant fits the time left, it returns `The gate request expired before launch`.
+If an earlier send is uncertain, it keeps the booking for reconciliation.
 Within each group, variants with a current price come first, ranked by the expected USD per run.
 The user, 2026-11-14: "base our spot Requests on lowest price per run".
 If any variant has a current price, equal costs and unpriced variants follow the `instance_types` order, then input order.
@@ -1527,12 +1543,13 @@ After the first run in a region, its own median box time replaces the borrowed t
 `gate_wait_usd_per_minute=0` disables the wait cost until the delay trial and builds review set it.
 It also includes the expected refusals: refused requests per launch for the type and region, times the median wait of one refusal, times `gate_wait_usd_per_minute`.
 Refusals count the zone and quota codes below over the last `run_cost_days` days; `UnauthorizedOperation` does not count.
-Expected box time is the median box time, launch to finish, for the type, region and mode over the last `run_cost_days` days.
+Expected box time is the median measured box time for the type, region, and mode over the last `run_cost_days` days.
 A region without its own runs uses the type's runs in all regions.
 A type without runs uses the runs of the types with its vCPU count, so m7a.8xlarge uses the c7a.8xlarge runs.
 The user, 2026-11-16: "it should be entirley based on who has the lowest price per run".
 Without runs of that vCPU count, it uses all runs of the mode.
-Without any runs, it uses `lifetime_minutes`.
+Without any runs, it uses `lifetime_minutes` for the fewest vCPUs in `instance_types`.
+A type with more vCPUs gets that time divided by its share, so twice the vCPUs gives half the time.
 The AWS page shows the same expected cost and refusals per launch, without the remote transfer and regional delay.
 Its expected cost includes the unmeasured seconds.
 `remote_region_transfer_usd=0.00015` applies when the region differs from the home region.
@@ -1562,9 +1579,14 @@ The ledger clears the refusal early only when a valid launch reply confirms a re
 The request must use the same pool. The ledger stores refusal times in whole seconds.
 The existing cooldown still applies after token recovery, a retry after an uncertain send, or box termination.
 The worker logs launch evidence before it reads the instance ID.
-Ranking reads the end of `cloud-gate-launches.jsonl` in 64 KiB blocks.
-It stops at the first row before the longer of the price-age and cooldown windows.
-The current two-hour window reads 65,536 bytes from a 750,584-byte local history file.
+Ranking and the AWS page use the spending reader's index of `cloud-gate-launches.jsonl`.
+The single journal cache replaces `cloud-gate-launches.append`.
+The index selects recent rows by time and matches outcomes to launches by attempt ID.
+An unchanged journal needs no row decoding.
+The reader keeps up to 4 KiB from the end of the journal in memory.
+When the same file grows, the reader checks that the old tail ends at a newline and still matches.
+If it matches, the reader decodes only the new rows.
+The reader decodes the full journal if the file did not grow, the file identity changed, or the tail check failed.
 `launch.json` saves the ranked region, type, subnet, and zone list before the first launch step.
 Resumed launches keep that list and their offset-based ClientToken values.
 Older files with only `variant` retain configured order.

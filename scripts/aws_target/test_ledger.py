@@ -24,6 +24,7 @@ from scripts.aws_target import aws_trial, config, ledger, run_cost, spend
 from scripts.aws_target.ledger_test_support import (
     AwsSettingsFixture, CostFixture, charge_readings, git_only, instant,
 )
+from scripts.buildlog import store
 from scripts.lib import conf, process_stop
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_text_atomic
 
@@ -2770,16 +2771,58 @@ class SpotPriceEvidenceTests(CostFixture):
             self.assertEqual(tuple(reader.read_snapshot().recent_launches(0, 30)), (first,))
             self.assertEqual(decode.call_count, 4)
 
-            with path.open('a') as stream:
-                _ = stream.write(json.dumps(second) + '\n')
+            store.append_line(path, second)
             self.assertEqual(path.stat().st_ino, inode)
             self.assertEqual(book.launches(), (first, second))
             self.assertEqual(tuple(reader.read_snapshot().recent_launches(0, 30)), (second, first))
             self.assertEqual(tuple(reader.read_snapshot().recent_launches(0, 30)), (second, first))
-            self.assertEqual(decode.call_count, 8)
+            self.assertEqual(decode.call_count, 7)
+            self.assertEqual(tuple(before.recent_launches(0, 30)), (first,))
             offered = ledger.GateReservation('preview', 30, 90, Decimal(0), Decimal(0), region='us-east-2')
             with self.assertRaisesRegex(ledger.LedgerUnavailable, 'Cost files changed during the spending check'):
                 _ = reader.gate_booking_refusal(before, self.settings, offered)
+
+    def test_journal_tail_reuses_appended_rows_and_detects_a_rewrite(self) -> None:
+        book = ledger.CostLedger(self.state)
+        reader = ledger.GateSpendingReader(self.state)
+        first = {'time': 20, 'attempt': 'first', 'result': 'launched', 'instance_type': 'm7a.4xlarge'}
+        second = dict(first, time=10, attempt='second')
+        third = dict(first, time=30, attempt='third')
+        path = book.launch_history_path
+        store.append_line(path, first)
+        before = reader.read_launch_history()
+        with mock.patch.object(json, 'loads', wraps=json.loads) as decode:
+            store.append_line(path, second)
+            store.append_line(path, third)
+            current = reader.read_launch_history()
+            self.assertEqual(decode.call_count, 2)
+            self.assertEqual([row for _, row in current.window(0, 15)], [second])
+            self.assertEqual(before.records, (first,))
+            self.assertIs(ledger.GateSpendingReader(self.state).read_launch_history(), current)
+
+            text = path.read_text()
+            self.assertEqual(text.count('m7a.4xlarge'), 3)
+            _ = path.write_text(text.replace('m7a.4xlarge', 'c7a.4xlarge', 1))
+            store.append_line(path, dict(first, time=40, attempt='fourth'))
+            rewritten = reader.read_launch_history()
+            self.assertEqual(decode.call_count, 6)
+            self.assertEqual(rewritten.launches['first']['instance_type'], 'c7a.4xlarge')
+            self.assertEqual(current.launches['first']['instance_type'], 'm7a.4xlarge')
+
+    def test_journal_append_after_a_row_without_newline_rebuilds_the_index(self) -> None:
+        path = ledger.CostLedger(self.state).launch_history_path
+        reader = ledger.GateSpendingReader(self.state)
+        first = dict(time=10, notes=['first'])
+        second = dict(time=20, notes=['second'])
+        before = json.dumps(first)
+        _ = path.write_text(before)
+        self.assertEqual(reader.read_launch_history().records, (first,))
+
+        with path.open('a') as stream:
+            _ = stream.write('\n' + json.dumps(second) + '\n')
+        with mock.patch.object(json, 'loads', wraps=json.loads) as decode:
+            self.assertEqual(reader.read_launch_history().records, (first, second))
+            self.assertEqual(decode.call_count, 2)
 
     def test_pricing_cache_detects_a_launch_time_rewritten_as_a_boolean(self) -> None:
         book = ledger.CostLedger(self.state)

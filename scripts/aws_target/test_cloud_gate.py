@@ -667,7 +667,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             with self.book.transaction() as state:
                 state.observations.clear()
             before = self.book.path.read_bytes()
-            self.assertIsInstance(cloud_gate.availability(), cloud_gate.Available)
+            with mock.patch.object(ledger.CostLedger, 'launches', side_effect=AssertionError('Availability uses the cache')):
+                self.assertIsInstance(cloud_gate.availability(), cloud_gate.Available)
             self.assertEqual(self.book.path.read_bytes(), before)
             now = int(self.now)
             booking = ledger.gate_booking(cloud_gate.settings(), 'fixture-booking', now,
@@ -795,6 +796,59 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 ('gate-bad-startup', b'2026-01-15T00:58:00+00:00')).close()
 
         self.assertEqual(cloud_gate.gate_startup_seconds(self.state, self.now, 1200), 60)
+
+    def test_gate_keeps_startup_reserve_when_the_journal_grows_during_read(self) -> None:
+        self.record_gate_startup()
+        override_fixture_settings(self.root / 'cloud_gate.conf', 'instance_types=m7a.8xlarge')
+        margin = cloud_gate.settings().number('result_margin_s')
+        self.request['expires'] = int(self.now + 400 + 30 + margin + 1)
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        path = self.book.launch_history_path
+        journal = path.stat()
+        fstat = os.fstat
+        append_pending = False
+        appended = {'time': self.now, 'result': 'refused'}
+
+        def history(*_arguments: object) -> gate_record.GateTimeLimit:
+            nonlocal append_pending
+            store.append_line(path, {'time': self.now - 1, 'result': 'refused'})
+            append_pending = True
+            return gate_record.GateTimeLimit(800)
+
+        def append_before_stat(fd: int) -> os.stat_result:
+            nonlocal append_pending
+            status = fstat(fd)
+            if append_pending and (status.st_dev, status.st_ino) == (journal.st_dev, journal.st_ino):
+                append_pending = False
+                store.append_line(path, appended)
+                return fstat(fd)
+            return status
+
+        with (mock.patch.object(gate, 'read_time_limit', side_effect=history) as read_history,
+              mock.patch.object(os, 'fstat', side_effect=append_before_stat),
+              mock.patch.object(ledger, 'gate_launches_newest_first', side_effect=AssertionError('Full journal read'))):
+            outcome = self.execute()
+
+        read_history.assert_called_once()
+        self.assertFalse(append_pending)
+        self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate request expired before launch'})
+        self.assertEqual(self.fake.launches, [])
+        self.assertEqual(ledger.GateSpendingReader(self.state).read_launch_history().records[-1], appended)
+
+    def test_gate_startup_skips_rows_that_spending_rejects(self) -> None:
+        self.record_gate_startup()
+        path = self.book.launch_history_path
+        content = path.read_bytes()
+        reader = ledger.GateSpendingReader(self.state)
+        for damaged in (b'{\n', b'[]\n', b'\xff\n', b'{"time":"broken","result":"launched"}\n'):
+            with self.subTest(damaged=damaged):
+                _ = path.write_bytes(content)
+                _ = reader.read_snapshot()
+                with path.open('ab') as stream:
+                    _ = stream.write(damaged)
+                self.assertEqual(cloud_gate.gate_startup_seconds(self.state, self.now, 1200), 60)
+                with self.assertRaises(ledger.LedgerUnavailable):
+                    _ = reader.read_snapshot()
 
     def test_gate_skips_variants_that_do_not_fit_and_launches_the_next(self) -> None:
         self.record_gate_startup()
@@ -1055,6 +1109,25 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.assertEqual(run.jobs[1].returncode, 124)
                 self.assertEqual(ledger.mapping(row['record'])['vcpus'], 32)
 
+    def test_a_box_that_expires_without_a_result_writes_an_expired_row(self) -> None:
+        folder = self.root / 'expires'
+        folder.mkdir()
+        request = {**self.request, 'attempt': 'expires', 'source_key': '', 'expires': int(self.now) + 60}
+        cloud_gate.save(folder / 'request.json', request)
+        fake = FakeGateAws()
+        fake.has_result = False
+        fake.log = 'Runner: 1 module, whole machine, 32 CPUs\n'
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=fake),
+            self.book, self.settings, folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
+        with mock.patch.object(time, 'monotonic', side_effect=lambda: self.now), redirect_stdout(StringIO()):
+            outcome = worker.execute(folder, request, self.deployment)
+        self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The instance expired without a final result'})
+        rows = [ledger.mapping(cast(object, json.loads(line)))
+                for line in (self.state / 'cloud-gate-launches.jsonl').read_text().splitlines()]
+        launched, expired = (next(row for row in rows if row['result'] == result) for result in ('launched', 'expired'))
+        self.assertEqual((expired['attempt'], expired['instance_type']), ('expires', launched['instance_type']))
+        self.assertGreaterEqual(float(str(expired['time'])), ledger.instant(request, 'expires'))
+
     def test_finished_result_wins_when_polling_crosses_the_time_limit(self) -> None:
         import sqlite3
         self.record_gate_startup()
@@ -1201,7 +1274,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             '.1' if row.region == 'us-east-2' else '.5' for row in variants})
         for region in regions:
             self.fake.spot_history[region] = [dict(InstanceType=row.instance_type, AvailabilityZone=row.zone,
-                SpotPrice='.05' if region == 'eu-south-2' else '.6', Timestamp='2026-01-15T00:59:00Z')
+                SpotPrice='.04' if region == 'eu-south-2' else '.6', Timestamp='2026-01-15T00:59:00Z')
                 for row in variants if row.region == region]
         return worker, variants
 
@@ -1267,7 +1340,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertEqual(east.prices, ())
             prices = [price for reading in reads for price in reading.prices]
             ranked = worker.rank_variants(variants, 'gate', prices)
-            # Every type in eu-south-2 has the live price, so all of them come before us-east-2.
+            # The live price makes even a 16-vCPU eu-south-2 run cheaper than a 32-vCPU us-east-2 run.
             self.assertEqual([row.region for row in ranked[:8]], ['eu-south-2'] * 6 + ['us-east-2'] * 2)
             self.assertEqual((self.state / 'spot-prices.json').read_bytes(), hourly)
         finally:
@@ -1276,6 +1349,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(len(timeouts), 1)
         self.assertGreater(timeouts[0], 0)
         self.assertLessEqual(timeouts[0], read_limit_s)
+
+    def test_equal_run_cost_across_vcpu_counts_keeps_the_configured_type_order(self) -> None:
+        worker, variants = self.live_price_fixture()
+        south = next(row for row in variants if row.region == 'eu-south-2' and row.instance_type == 'm7a.4xlarge')
+        east = next(row for row in variants if row.region == 'us-east-2' and row.instance_type == 'm7a.8xlarge')
+        live = ledger.RegionalSpotPrice(south.region, south.zone, south.instance_type, Decimal('.05'), int(self.now))
+
+        self.assertEqual(worker.rank_variants([south, east], 'gate', [live]), [east, south])
 
     def test_all_live_price_failures_keep_the_hourly_order(self) -> None:
         worker, variants = self.live_price_fixture()
@@ -1737,10 +1818,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
     def test_remote_transfer_uses_the_recent_mode_median_or_the_lifetime(self) -> None:
         worker, variants = self.steering_fixture()
         numeric_settings(self.root / 'cloud_gate.conf', {'remote_region_transfer_usd': '.005'})
-        self.variant_prices(variants, {('us-west-2', 'm7a.8xlarge', 'us-west-2b'): '.48'})
+        self.variant_prices(variants, {('us-west-2', 'm7a.8xlarge', 'us-west-2b'): '.46'})
         self.assertEqual(worker.rank_variants(variants, 'gate')[0], variants[7])
         # Box times of another type give the mode's median when the ranked types have no runs.
-        self.gate_history([('other.8xlarge', 'us-east-2', duration) for duration in (300, 600, 900)])
+        self.gate_history([('other.8xlarge', 'us-east-2', duration) for duration in (240, 300, 360)])
         self.assertEqual(worker.rank_variants(variants, 'gate')[0], variants[0])
 
     def test_regions_try_home_types_and_zones_before_west_and_keep_home_transfers(self) -> None:
