@@ -10618,14 +10618,14 @@ window.fetch=async(_path,options={})=>{
   check(near(remove.left,box.left) && near(park.right,box.right) && near(remove.top,park.top),'one aligned control row');
   check(pick('[value=unpark]').hidden===(item===other),'Unpark only shows on the parked item');
   check(pick('[data-parked-detail]').hidden===(item===other),'parking line only shows on the parked item');
-  const padding=item===row ? '8px' : '12px';
+  const padding=item===row ? '6px' : '12px';
   check(['[value=remove]','[data-later-toggle]'].every(selector=>
    getComputedStyle(pick(selector)).paddingInlineStart===padding),'The row uses its expected control padding.');
   if(item===row){
    const top=pick('[value=top]');
    check(top?.textContent==='Make top priority' && near(rectangle(top).top,remove.top),
     'The parked row shows Make top priority on the control row.');
-   check(near(park.left-rectangle(pick('[value=unpark]')).right,8),'parking controls are adjacent');
+   check(near(park.left-rectangle(pick('[value=unpark]')).right,6),'parking controls are adjacent');
    check(recordDetails(item).querySelectorAll('[data-parked-detail]:not([hidden])').length===1,
     'The expanded row shows one parking line.');
    pick('[data-later-toggle]').click();
