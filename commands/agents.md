@@ -21,9 +21,12 @@ Use the `agents` program.
 - Use `agents clone NAME NEW_NAME` to fork a live Claude or Codex session beside its source tab.
 - Use `agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]` to rename a staff member.
 - `agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]`: move Claude sessions to a numbered account.
-- `agents retire NAME`: remove the unit worktree and branch. Keep its retired staff row and conversations.
-- `agents resume NAME --retired`: restore a retired unit and its retained workers.
-- Before running `--retired`, ask the user yes or no. Run it only after yes.
+- Use `agents retire NAME` to retire an active unit and keep its staff record.
+- Use `agents retire NAME --remove-record` to remove the staff records of a retired unit and its workers.
+  The command keeps the records if the local branch or the branch on the fetch origin has unmerged work or cannot be read.
+  Retry incomplete retirement cleanup with `agents retire NAME`.
+- Use `agents resume NAME --retired` to restore a retired unit and its retained workers.
+  Ask the user for a yes or no answer before you run the command. Run it only after yes.
 - Run `agents reboot [--dry-run]` from a terminal outside Herdr. See Reboot below.
 - `agents restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here]`: restore saved rows or restart local live rows with `--all`.
 - `agents stop SESSION [--dry-run]`: stop the session and its workers. Keep their rows, conversations, and panes at the shell.
@@ -116,7 +119,7 @@ Codex uses the `workers` account. Claude units, showrunners, and producers use t
 Other Claude sessions use the units account; `--to ACCOUNT` overrides the account.
 The default reason is `resumed by name`.
 Retired units do not appear in active status or the board.
-Resume without `--retired` refuses a retired unit.
+Resume requires `--retired` for a retired unit.
 When resume selects a running conversation, it prints `unchanged` and returns status 0.
 A closed tab uses the existing restore path.
 An empty current pane can resume its own saved session.
