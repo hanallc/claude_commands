@@ -1352,6 +1352,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  if(!sharedWords()) words().value=query;
  for(const name of filterNames)
   filters[name]=filterSelection(name).set(filters[name]);
+ options.filtersSelected?.(filters);
  const active=currentSelection({now});
  const counts=options.filterFacets && Object.fromEntries(options.filterFacets.map(([name])=>[name,Object.create(null)]));
  const column=columns.indexOf(sort);

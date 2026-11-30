@@ -1987,6 +1987,24 @@ window.fetch=()=>new Promise(resolve=>{
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_studio_producer_selection_sets_the_band_attribute(self) -> None:
+        _ = self.studio_avatars(MORTY.id, DWIGHT.id)
+        item = self.add("First item", number=1)
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
+        self.browser_action_sequence(r'''
+ const list=document.querySelector('[data-list]');
+ const producer='staff:'+MORTY;
+ const tab=value=>list.querySelector('[data-filter-row="producer"] [data-filter-value="'+value+'"]');
+ const shown=()=>[...list.querySelectorAll('[data-top-band]')].filter(band=>getComputedStyle(band).display==='flex');
+ check(list.dataset.selectedProducer==='all' && shown().length===0,'All starts without a band');
+ tab(producer).click();
+ check(list.dataset.selectedProducer===producer && shown().length===1 && shown()[0].dataset.topBand===producer,
+  'The selected producer sets the root attribute and shows its band');
+ tab('all').click();
+ check(list.dataset.selectedProducer==='all' && shown().length===0,'All clears the producer band');
+'''.replace('MORTY', json.dumps(MORTY.id)), reduced_motion=True, add_item=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_studio_top_priority_link_opens_the_item(self) -> None:
         item = self.add("Check the top item", number=264)
         _ = self.add("Check the other item", owner=OTHER.id, number=265)
@@ -9568,6 +9586,36 @@ window.fetch=async(_path,options={})=>{
  check(errors.length===0,'The keys cause no JavaScript errors');
  check(requests.length===0,'Navigation sends no POST');
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_park_menu_sets_and_clears_overflow_state(self) -> None:
+        self.browser_action_sequence(r'''
+ const toggle=form.querySelector('[data-later-toggle]'),menu=form.querySelector('[data-later-menu]');
+ const wrapper=menu.closest('.list-table'),group=menu.closest('tbody');
+ const marked=element=>element.hasAttribute('data-park-overflow');
+ const state=open=>[wrapper,group].every(element=>marked(element)===open);
+ check(state(false),'The table starts without a picker or ETA');
+ toggle.click();
+ await flush();
+ check(state(true) && [wrapper,group].every(element=>getComputedStyle(element).overflow==='visible'),
+  'Opening Later sets the table and row group overflow');
+ document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ await flush();
+ check(menu.hidden && state(false),'Escape closes Later and clears the overflow state');
+ const eta=row.querySelector('.list-eta');
+ eta.focus();
+ await flush();
+ check(eta.matches(':focus-visible') && state(true),'Keyboard focus on ETA sets the overflow state');
+ form.elements.words.focus();
+ await flush();
+ check(state(false),'Moving focus from ETA clears the overflow state');
+ toggle.click();
+ await flush();
+ group.remove();
+ await flush();
+ check(state(false),'Removing the open row clears the overflow state');
+ check(requests.length===0,'The controls send no POST');
+''', reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_park_uses_the_click_time_after_midnight(self) -> None:

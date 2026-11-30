@@ -2832,13 +2832,13 @@ class ListQuery:
 TOP_LABEL = '<span class="list-top-label">' + TOP_FLAG + 'Top priority</span>'
 NO_TOP_ITEM = ('<div class="list-top-what"><b>No top priority item</b>'
                + '<div class="list-top-next">Open an item and click "Make top priority".</div></div>')
-SELECTED_PRODUCER = '[data-list]:has([data-filter-row="producer"] [aria-pressed="true"]'
+SELECTED_PRODUCER = 'data-selected-producer'
 
 
 def top_band(value: str, content: str) -> str:
     rules = ''
     if value != "none":
-        selected = f'{SELECTED_PRODUCER}[data-filter-value={css_string(value)}])'
+        selected = f'[data-list][{SELECTED_PRODUCER}={css_string(value)}]'
         rules = (f'<style>{selected} [data-top-band={css_string(value)}]{{display:flex}}'
                  + f'{selected} [data-top-band="none"]{{display:none}}</style>')
     return (f'<section class="list-top-band" data-top-band="{html.escape(value, quote=True)}" aria-label="Top priority">'
@@ -2864,8 +2864,9 @@ def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNa
 def top_bands(top_items: Iterable[ListRecord], today: datetime, names: staff_names.StaffNames) -> str:
     """Show the band of the selected Producer tab."""
     bands = (top_item_band(entry, today, names) for entry in sorted(top_items, key=lambda entry: entry.item.producer))
-    rules = ('.list-top-band{display:none}' +
-             f'{SELECTED_PRODUCER}:not([data-filter-value="all"])) [data-top-band="none"]{{display:flex}}')
+    rules = ('.list-top-band{display:none}'
+             + f'[data-list]:where([{SELECTED_PRODUCER}]:not([{SELECTED_PRODUCER}="all"])) '
+             + '[data-top-band="none"]{display:flex}')
     return ('<div class="list-top-bands"><style>' + rules + '</style>'
             + ''.join(bands) + top_band("none", NO_TOP_ITEM) + '</div>')
 
@@ -3038,6 +3039,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     content = (STYLE + studio_page.STYLE
                + '<p data-review-refresh-error role="status" hidden></p>'
                + f'<div data-list data-list-path="{studio_page.PAGE_PATH}"{version_attr} data-refresh-seconds="{seconds}"'
+               + f' {SELECTED_PRODUCER}="{html.escape(producer_selected, quote=True)}"'
                + f' data-zone="{html.escape(zone.key, quote=True)}"'
                + f' data-request-timeout-seconds="{request_timeout}" data-delivery-window-seconds="{delivery_window}"'
                + f' data-park-retry-seconds="{park_retry}"' + deadline_attr
@@ -3197,13 +3199,13 @@ position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;whit
 [data-list-review-dialog]:has([data-list-linked-overlay]:not([hidden])) .list-review-close{margin-inline-start:auto}
 [data-list-review-dialog] iframe{display:block;width:100%;height:var(--review-card-height,15rem);
 min-height:0;border:0}
-:root:has([data-list-review-dialog][open]){overflow:hidden}
-:root:has([data-list-review-dialog][open][data-fullscreen]){scrollbar-gutter:auto}
+:root[data-list-review-open]{overflow:hidden}
+:root[data-list-review-fullscreen]{scrollbar-gutter:auto}
 [data-list-review-dialog][data-fullscreen]{width:100vw;height:calc(100dvh - var(--page-window-top,0px));border:0;
 max-height:none;border-radius:0;margin:var(--page-window-top,0px) 0 0}
 [data-list-review-dialog][data-fullscreen] iframe{flex:1;height:0}
-:root:has([data-version-list-dialog]),body:has([data-version-list-dialog]){background:transparent}
-main:has([data-version-list-dialog])>:not(dialog){visibility:hidden}
+:root[data-version-list-view],:root[data-version-list-view] body{background:transparent}
+:root[data-version-list-view] main>:not(dialog){visibility:hidden}
 [data-version-list-dialog]{max-height:calc(100dvh - 32px);overflow:auto}
 [data-version-list-dialog]>header{position:sticky;top:0;z-index:2;display:flex;justify-content:flex-end;
 padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line)}
@@ -3332,8 +3334,7 @@ font-weight:600;cursor:pointer}
  .list-park [data-later-menu]{position:fixed;inset:16px;bottom:auto;width:auto;max-width:none;transform:none}
  .list-parking-actions{flex-wrap:wrap;justify-content:flex-end}
 }
-.list-table:has([data-later-menu]:not([hidden]),.list-eta:focus-visible),
-.list-table tbody:has([data-later-menu]:not([hidden]),.list-eta:focus-visible){overflow:visible}
+.list-table[data-park-overflow],.list-table tbody[data-park-overflow]{overflow:visible}
 .list-tell{display:flex;justify-content:flex-end;align-items:center;gap:10px;flex-wrap:wrap}
 .list-tell [value="tell"]{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
 .list-tell button:disabled{opacity:.45;cursor:default}.list-tell [data-send-status]{margin-left:0}
@@ -4325,6 +4326,10 @@ const tableView=createRecordTable({content:()=>content,
   }
  },
  filters:['producer','tag'],
+ filtersSelected:({producer})=>{
+  const selected=producer ? staffChipPrefix+producer : 'all';
+  if(content.dataset.selectedProducer!==selected) content.dataset.selectedProducer=selected;
+ },
  staffChipFilters:staffFilters,
  emptyFilters:(root,{filters})=>[
   ...activeChipLabels(root,'[data-filter-row] [aria-pressed="true"]:not([data-filter-value="all"])'),
@@ -4590,14 +4595,42 @@ function fitOpenSchedulePicker(){
 }
 addEventListener('scroll',fitOpenSchedulePicker,{passive:true});
 addEventListener('resize',fitOpenSchedulePicker);
+const openParkMenus=new Set();
+const parkOverflowRemoval=new MutationObserver(syncParkOverflow);
+let parkOverflowContainers=new Set();
+function syncParkOverflow(){
+ const next=new Set();
+ const include=control=>{
+  const wrapper=control.closest('.list-table');
+  if(!wrapper) return;
+  next.add(wrapper);
+  const rows=control.closest('tbody');
+  if(rows && wrapper.contains(rows)) next.add(rows);
+ };
+ for(const menu of openParkMenus){
+  if(menu.isConnected && !menu.hidden) include(menu);
+  else openParkMenus.delete(menu);
+ }
+ const focus=document.activeElement;
+ if(focus?.matches('.list-eta:focus-visible')) include(focus);
+ for(const container of parkOverflowContainers) if(!next.has(container)) container.removeAttribute('data-park-overflow');
+ for(const container of next) if(!parkOverflowContainers.has(container)) container.setAttribute('data-park-overflow','');
+ if(next.size && !parkOverflowContainers.size) parkOverflowRemoval.observe(document.body,{childList:true,subtree:true});
+ if(!next.size) parkOverflowRemoval.disconnect();
+ parkOverflowContainers=next;
+}
+for(const event of ['focusin','focusout','keydown','pointerdown']) document.addEventListener(event,event=>{
+ if(event.target instanceof Element && event.target.matches('.list-eta')) queueMicrotask(syncParkOverflow);
+},true);
 function trackParkMenu(menu,onClose=()=>{}){
- const anchor=menu.closest('.later-menu');
  const fitPicker=()=>{
   if(!menu.offsetWidth){pickerSize.disconnect();return;}
   fitSchedulePicker(menu);
  };
  const pickerSize=new ResizeObserver(fitPicker);
  const observer=new MutationObserver(()=>{
+  if(!menu.hidden) openParkMenus.add(menu);
+  syncParkOverflow();
   if(menu.hidden){onClose();pickerSize.disconnect();}
   else{
    fitPicker();
@@ -5941,6 +5974,17 @@ const linkedReviewSaveReports=createReviewSaveReports(linkedReviewDrafts,listReq
 });
 addEventListener('online',()=>void linkedReviewSaveReports.flush());
 const reviewRefreshError=document.querySelector('[data-review-refresh-error]');
+const syncReviewOpen=trackDialogRoot(reviewDialog,'data-list-review-open');
+const syncReviewFullscreen=trackDialogRoot(reviewDialog,'data-list-review-fullscreen',
+ '[open][data-fullscreen]',['open','data-fullscreen']);
+function showListReviewDialog(){
+ reviewDialog.showModal();
+ syncReviewOpen();syncReviewFullscreen();
+}
+function closeListReviewDialog(){
+ reviewDialog.close();
+ syncReviewOpen();syncReviewFullscreen();
+}
 function fitReviewDialog(){
  const phone=(listHost?.ownerDocument.defaultView || window).matchMedia(''' + json.dumps(console.PHONE_QUERY) + r''');
  const style=listHost?.ownerDocument.createElement('style');
@@ -5950,6 +5994,7 @@ function fitReviewDialog(){
  }
  const fit=()=>{
   reviewDialog.toggleAttribute('data-fullscreen',phone.matches);
+  syncReviewFullscreen();
   listHost?.toggleAttribute('data-list-review-fullscreen',phone.matches);
  };
  phone.addEventListener('change',fit);fit();
@@ -5999,7 +6044,7 @@ function showReviewCard(card){
  card.frame.reviewDraft?.reveal();
  card.restoreHost=fitReviewDialog();
  reviewClose.disabled=card.frame.hasAttribute('data-saving');
- reviewDialog.showModal();
+ showListReviewDialog();
  if(card.frame.hasAttribute('data-focus-review-draft')){
   card.frame.removeAttribute('data-focus-review-draft');
   card.frame.contentDocument?.querySelector('[data-review-form] textarea[name="feedback"]')?.focus();
@@ -6009,7 +6054,7 @@ function hideReviewCard(card){
  if(activeReview!==card) return;
  card.frame.reviewDraft?.hide(reviewRefreshError);
  activeReview=null;
- reviewDialog.close();
+ closeListReviewDialog();
  card.restoreHost();
  card.frame.hidden=true;
  if(!listHost?.hidden && document.visibilityState==='visible'){
@@ -6075,7 +6120,7 @@ function closeListCard({resume=true}={}){
  const card=activeListCard;
  if(!card) return;
  activeListCard=null;
- reviewDialog.close();
+ closeListReviewDialog();
  card.restoreHost();
  listOverlay.hidden=true;
  listOverlay.replaceChildren();
@@ -6188,7 +6233,7 @@ function showListCard(link,key){
   listOverlay.append(notice);
  }
  reviewClose.disabled=false;
- if(!reviewDialog.open) reviewDialog.showModal();
+ if(!reviewDialog.open) showListReviewDialog();
  reviewClose.focus({preventScroll:true});
 }
 function studioReviewCard(link,row){
@@ -6302,7 +6347,9 @@ if(versionHost && tableView.openItem?.dataset.key===versionItem){
  new MutationObserver(publish).observe(reviewDialog,{attributes:true,attributeFilter:['open']});
  const toggle=tableView.openItem.querySelector('.list-toggle');
  toggle.disabled=true;
- dialog.showModal();publish();
+ const syncVersionOpen=trackDialogRoot(dialog,'data-list-review-open');
+ document.documentElement.setAttribute('data-version-list-view','');
+ dialog.showModal();syncVersionOpen();publish();
 }
 addEventListener('popstate',tableView.restorePlace);
 addEventListener('hashchange',tableView.restorePlace);

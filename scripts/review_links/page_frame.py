@@ -924,7 +924,25 @@ CONSOLE_DIALOG_STYLE = '''
 '''
 
 
-CONSOLE_DIALOG_SCRIPT = '''
+DIALOG_ROOT_SCRIPT = '''
+var openDialogsByRootAttribute=openDialogsByRootAttribute ?? new Map();
+function trackDialogRoot(dialog,attribute,match='[open]',attributes=['open']){
+ let open=openDialogsByRootAttribute.get(attribute);
+ if(!open){open=new Set();openDialogsByRootAttribute.set(attribute,open);}
+ const root=dialog.ownerDocument.documentElement;
+ const sync=()=>{
+  if(dialog.isConnected && dialog.matches(match)) open.add(dialog);
+  else open.delete(dialog);
+  root.toggleAttribute(attribute,open.size>0);
+ };
+ new MutationObserver(sync).observe(dialog,{attributes:true,attributeFilter:attributes});
+ sync();
+ return sync;
+}
+'''
+
+
+CONSOLE_DIALOG_SCRIPT = DIALOG_ROOT_SCRIPT + '''
 // A dialog takes one binding. A second call for the same dialog does nothing.
 function bindConsoleDialog(dialog,close){
  if(dialog.dataset.consoleDialogBound) return;
@@ -1034,7 +1052,7 @@ document.addEventListener('click',async event=>{
 # A touch screen has no hover, so a tap only moves and never shows a tip that names a key.
 # The zoom keeps hrefs, not link nodes, so a page refresh while it is open changes nothing.
 ZOOM_STYLE = '''
-:root:has([data-image-zoom-dialog][open]){overflow:hidden;scrollbar-gutter:stable}
+:root[data-image-zoom-open]{overflow:hidden;scrollbar-gutter:stable}
 [data-image-zoom]{cursor:zoom-in}
 [data-image-zoom-dialog]{position:fixed;inset:0;box-sizing:border-box;width:100vw;height:100dvh;
 max-width:none;max-height:none;margin:0;padding:16px;border:0;background:#000d;outline:none;overflow:hidden}
@@ -1065,7 +1083,7 @@ max-height:calc(100dvh - 2 * max(16px, var(--page-window-top, 16px)));
 border:0;border-radius:0;cursor:zoom-out}
 '''
 
-ZOOM_SCRIPT = r'''(() => {
+ZOOM_SCRIPT = DIALOG_ROOT_SCRIPT + r'''(() => {
 const dialog=document.createElement('dialog'), image=document.createElement('img'), badge=document.createElement('div');
 dialog.dataset.imageZoomDialog='';dialog.setAttribute('role','dialog');
 dialog.setAttribute('aria-modal','true');dialog.tabIndex=-1;
@@ -1084,6 +1102,7 @@ const steps=[[-1,mac ? '◀' : '←','ArrowLeft',['m12 19-7-7 7-7','M19 12H5'],'
  tip.append('Press ',kbd,' to show ',name);button.append(tip);return {step,place,button,name};
 });
 dialog.append(badge,image,...steps.map(item=>item.button));document.body.append(dialog);
+const syncZoomOpen=trackDialogRoot(dialog,'data-image-zoom-open');
 let opener='', shown='', position=[0,0];
 const live=href=>[...document.querySelectorAll('a[data-image-zoom]')].find(link=>link.getAttribute('href')===href);
 function neighbor(step){
@@ -1113,6 +1132,7 @@ function move(step){
 function close(){
  if(!dialog.open) return;
  dialog.close();image.removeAttribute('src');
+ syncZoomOpen();
  live(opener)?.focus({preventScroll:true});
  window.scrollTo(...position);opener=shown='';
 }
@@ -1136,7 +1156,8 @@ document.addEventListener('click',event=>{
  if(!thumbnail) return;
  event.preventDefault();position=[window.scrollX,window.scrollY];
  opener=link.getAttribute('href');show(link);
- dialog.showModal();dialog.focus({preventScroll:true});
+ dialog.showModal();syncZoomOpen();
+ dialog.focus({preventScroll:true});
 });
 })();'''
 

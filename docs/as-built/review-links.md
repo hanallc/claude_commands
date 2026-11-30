@@ -2463,7 +2463,11 @@ A save makes earlier snapshot replies stale.
 Clear keeps the form disabled until Studio applies a snapshot.
 Studio keeps the draft and requires words for Tell and Ask.
 The page renders one band for each top item and one band for no top item.
-A `:has()` rule for each band shows the band of the pressed Producer tab, so a tab click makes no request.
+The Producer filter sets `data-selected-producer` on the list root.
+CSS shows the matching band without a request.
+The Later menu and keyboard focus on an ETA field set `data-park-overflow` on the table wrapper and row group.
+This attribute lets the picker and full ETA extend beyond those containers.
+Dialog state on the document root controls scroll lock, the scrollbar gutter, and scroll anchoring.
 `CONSOLE_DOCUMENTS` maps the Studio path to `list` for screenshot capture.
 The New item button and the List store use `page.list.owner`.
 Saved New item requests with either page name use the same List filing path.
