@@ -581,23 +581,39 @@ It skips the stop if it cannot take the lock without waiting.
 The quota pass checks the current time and saved weekly reading under the state lock.
 On Linux, the stop compares directory identity in the process root.
 It selects Codex processes and their descendants with the matching `CODEX_HOME`.
+It reads the parent of a wrapper with an empty command line to find the Codex ancestor.
+It continues past an ancestor whose executable it cannot read due to permissions.
 If the process omits `CODEX_HOME`, the stop uses that process's `$HOME/.codex`.
 It scans the process table once and skips Claude processes and processes from other users.
 It verifies each pinned process's account home, lifetime, and Codex tree before it sends any signals.
 It sends SIGKILL to each verified process.
 It reports each signal and each signal or exit check failure.
-It reports the number of unverified processes and the first PID for each account.
+It reports unreadable processes (with the first PID) when account evidence matches or a Codex executable has an unreadable home.
 One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
-Before the first signal, the quota pass saves the account's staff workers, their open passes, and the selected process lifetimes.
-It holds each available worker lock through the stop.
-It includes workers with busy locks in the cleanup request and continues the stop.
-The quota pass uses Herdr to check process ownership after it sends all signals for all accounts.
-If Herdr cannot prove ownership, the worker stays unresolved for a later pass.
-Each worker's cleanup can start once its recorded processes have exited.
+Before the first signal for an account, the quota pass checks eligibility again under the state lock.
+It saves each leader's lifetime and any session from a writable rollout in `/proc`.
+It resolves the account's sessions directory before checking the rollout path.
+It records which leaders receive SIGKILL before it waits for exit.
+A shared Codex server's rollout does not identify a worker.
+Before it sends SIGKILL, it saves the worker session, director, and open pass ID.
+After it sends SIGKILL for all accounts, it checks leaders with unreadable sessions in Herdr with the state lock released.
+The cleanup cancels only the saved pass ID.
+It uses each available worker lock while it reads the worker and pass records.
+It keeps requests for workers with busy locks.
+The quota pass saves a separate record for each leader whose session it cannot read.
+A later pass retries owner lookup even after credits return.
+A worker gets exit checks only for its captured session.
+New requests require a saved SIGKILL result for the leader. Cleanup keeps the first confirmed capture for each leader lifetime.
+Legacy requests use the recorded worker evidence. All requests require confirmed exits for the recorded processes.
 The cleanup uses pane proof and checks the account, session, and open pass under the worker lock.
+An unknown pane keeps the request open. The first attempt sends the saved director one notice that names the pane.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
 The cleanup sends no signals.
-The cleanup records completion after success. A later quota pass retries incomplete cleanup.
+After the worker check, cleanup queues a report for the saved director. It includes canceled passes and paths for continuing detached runs.
+A kill-only notice uses a separate delivery key. Quota state retains notices if the report file write fails.
+The message service accepts sent and queued notices. The quota pass retries failed reports separately from cleanup.
+The cleanup records completion only when the worker cleanup returns zero.
+A later quota pass retries a failed cleanup.
 It ends a recorded pass as `canceled`, even when the worker's pane is already closed.
 It closes the pane of a stopped worker when the close checks permit. Claude workers are not touched.
 Each affected director gets one stop report. A worker that is not proved stopped, or a pass that is not canceled, also goes to `faults_to`.

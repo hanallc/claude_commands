@@ -103,7 +103,7 @@ The rule is visible pending over double send.
 Claude Code has no atomic keyed input write, so a sender cannot prove whether a killed attempt was accepted.
 Three crash windows remain.
 
-1. A `send.py pending` drain killed after it flushes a queued continuation and before it rewrites the queue sends it again on the next drain. Every queued message has this window.
+1. If `send.py pending` stops after it flushes a queued message and before it rewrites the queue, the next drain can send it again.
 2. The resume stays pending if the sender dies after it saves `relay-unconfirmed` and before `record_once` saves acceptance.
 3. A sender stopped after it saves the Mac destination and before SSH, followed by a director move, leaves the resume pending. A retry does not send.
 
@@ -723,19 +723,39 @@ The quota watcher checks every Codex account at weekly zero with credits off.
 The quota pass holds the workers move run lock through each stop.
 It skips the stop if it cannot take the lock without waiting.
 On Linux, the quota pass selects Codex processes and their descendants by the directory identity of `CODEX_HOME` in the process root.
+The ancestry check can pass through a wrapper with an empty command line.
+It continues past an ancestor whose executable it cannot read due to permissions.
 If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
 It verifies each pinned process's account home, lifetime, and Codex tree before it sends any signals.
 It sends SIGKILL to each verified process.
 One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
-Before the first signal, the quota pass saves the account's staff workers, their open passes, and the selected process lifetimes.
-It holds each available worker lock through the stop.
-It includes workers with busy locks in the cleanup request and continues the stop.
-The quota pass uses Herdr to check process ownership after it sends all signals for all accounts.
-If Herdr cannot prove ownership, the worker stays unresolved for a later pass.
-Each worker's cleanup can start once its recorded processes have exited.
+Before the first signal for an account, the quota pass checks eligibility again under the state lock.
+It saves each leader's lifetime and any session from a writable rollout in `/proc`.
+It resolves the account's sessions directory before checking the rollout path.
+It records which leaders receive SIGKILL before it waits for exit.
+A shared Codex server's rollout does not identify a worker.
+Before it sends SIGKILL, it saves the worker session, director, and open pass ID.
+After it sends SIGKILL for all accounts, it checks leaders with unreadable sessions in Herdr with the state lock released.
+The cleanup cancels only the saved pass ID.
+It uses each available worker lock while it reads the worker and pass records.
+It keeps requests for workers with busy locks.
+It retains one record for each leader whose session it cannot read.
+A later pass retries owner lookup even after credits return.
+Each worker request tracks exits for its captured session.
+New requests require a saved SIGKILL result for the leader. Cleanup keeps the first confirmed capture for each leader lifetime.
+Legacy requests use the recorded worker evidence. All requests require confirmed exits for the recorded processes.
 The cleanup checks each worker's account, session, and open pass under the worker lock.
+It uses pane evidence for that worker.
+An unknown pane keeps the request open. The first attempt sends the saved director one notice that names the pane.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
-The cleanup records completion after success. A later quota pass retries incomplete cleanup.
+After the worker check, cleanup queues a report for the saved director.
+The notice includes canceled passes and the result and log paths for continuing detached runs.
+A kill-only notice uses a separate delivery key.
+Quota state retains notices if the report file write fails.
+The message service accepts each notice once. A sent or queued notice ends its report retry.
+The quota pass retries failed reports separately from cleanup.
+The cleanup records completion after it finishes the worker records.
+A nonzero result leaves the request open for a later pass.
 In no-worker mode, no command starts new worker work. Each refuses with exit 2 and the `quota_state.NO_WORKER_START` text:
 - `assign.sh`, before it writes run state;
 - `worker.py add` and `worker.py assign`;
