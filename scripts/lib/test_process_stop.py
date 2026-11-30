@@ -54,6 +54,16 @@ class StopFixture:
 
 @unittest.skipUnless(process_stop.supported(), "pidfd stop needs Linux")
 class ProcessStopTests(unittest.TestCase):
+    def test_publish_run_slice_removes_a_lock_opened_after_prune(self) -> None:
+        with TemporaryDirectory() as folder:
+            record = Path(folder) / "pruned.json"
+            scope = process_stop.ScopeUnit("builds-detached-fixture.slice", "step.scope")
+            with (patch.object(process_stop, "command_slice") as identify,
+                  self.assertRaises(FileNotFoundError)):
+                process_stop.publish_run_slice(record, scope)
+            identify.assert_not_called()
+            self.assertEqual(list(record.parent.iterdir()), [])
+
     def test_a_reused_pid_is_never_signaled(self) -> None:
         with TemporaryDirectory() as folder:
             proc = Path(folder)
@@ -214,7 +224,7 @@ class ReleaseSliceTests(unittest.TestCase):
         with (patch.object(process_stop, "CGROUP_ROOT", self.cgroups),
               patch.object(process_stop, "SYSTEM_CGROUP_ROOT", self.cgroups),
               patch.object(subprocess, "run", return_value=stopped) as run):
-            process_stop.release_slice(self.identity)
+            _ = process_stop.release_slice(self.identity)
         return run
 
     def test_an_empty_slice_in_the_system_tree_stops_its_unit(self) -> None:
@@ -236,9 +246,12 @@ class ReleaseSliceTests(unittest.TestCase):
         _ = self.events.write_text("populated 1\n")
         self.release().assert_not_called()
 
-    def test_a_removed_slice_needs_no_stop(self) -> None:
-        self.events.unlink()
-        self.events.parent.rmdir()
+    def test_a_gone_or_replaced_slice_needs_no_stop(self) -> None:
+        scope = self.events.parent
+        _ = scope.rename(scope.with_name("old.slice"))
+        self.release().assert_not_called()
+        scope.mkdir()
+        _ = self.events.write_text("populated 0\n")
         self.release().assert_not_called()
 
     def test_a_slice_outside_the_system_tree_needs_no_stop(self) -> None:
