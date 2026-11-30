@@ -93,14 +93,15 @@ class ReviewSubmissionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(accepting_console_text())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        checkout = self.root / "checkout"
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
         self.issues = self.root / "issues"
         _ = self.enterContext(patch.object(record_store, "configured_review_vaults", return_value=()))
-        self.doc = self.root / "production.md"
+        self.doc = checkout / "production.md"
         _ = self.doc.write_text(f"""# Builds
 > **Status: PRODUCTION — running.**
 
 - **Merge branch:** main
-- **Showrunner checkout:** `{self.root}`
 - **Log:** log.md
 - **Proposals:** `{self.issues}`
 """)

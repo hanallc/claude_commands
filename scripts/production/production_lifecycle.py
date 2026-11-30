@@ -364,9 +364,8 @@ def require_move_window(approval: MoveApproval) -> datetime:
 def migrated_document(production: Production, lines: list[str], plan: MovePlan) -> bytes:
     fields = {
         "Repository": f"- **Repository:** `{plan.main}`",
-        "Merge branch": f"- **Merge branch:** `{plan.merge_branch}`",
-        "Showrunner checkout": (f"- **Showrunner checkout:** `{plan.integration}`\n"
-                                + f"- **{MERGE_CHECKOUT_FIELD}:** `{plan.main}`"),
+        "Merge branch": (f"- **Merge branch:** `{plan.merge_branch}`\n"
+                         + f"- **{MERGE_CHECKOUT_FIELD}:** `{plan.main}`"),
     }
     result: list[str] = []
     merge_tests = False

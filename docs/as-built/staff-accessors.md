@@ -139,6 +139,32 @@ Several repository matches raise `StaffRefused` with the matching staff ids.
 Question writers resolve relative folders from the selected owner's document.
 Each checkout therefore uses the same question store.
 
+### Showrunner folders
+
+`session_staff.showrunner_folder(document)` runs Git once in the resolved parent of the staff document.
+It returns the Git top level or raises `production_doc.Refusal`.
+The showrunner folder follows a staff document move.
+`production_session_directory(document)` uses that folder for a legacy production.
+For an enrolled production, the session uses the main checkout that `Repository` and `Merge checkout` identify.
+The production reader selects the separate integration worktree by `Merge branch` in the same Git repository.
+Resolve the relative `Log` from the document's Git top level.
+Worktree migration reads the old field for archived records.
+
+The folder change updates these files.
+
+- `commands/showrunner/style_report.md`, `commands/showrunner/units.md`
+- `docs/as-built/showrunner-automation.md`, `docs/as-built/staff-accessors.md`, `docs/plans/builds-production.md`, `docs/plans/natedev-production.md`, `docs/plans/sdlc-production.md`, `docs/production_format.md`
+- `scripts/agents/test_shutdown.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/agents/test_stop_resume.py`
+- `scripts/astra/test_design_roles.py`
+- `scripts/bevy_upgrade/cli_test_support.py`, `scripts/bevy_upgrade/test_pins.py`, `scripts/bevy_upgrade/test_upgrade_record.py`, `scripts/bevy_upgrade/test_upgrade_report.py`
+- `scripts/direct/phase_table.py`, `scripts/direct/test_phase_table.py`, `scripts/direct/test_progress_history.py`
+- `scripts/lint/test_origin_deletion_guard.py`
+- `scripts/message/test_notifier.py`, `scripts/message/test_roster.py`
+- `scripts/production/add_showrunner.py`, `scripts/production/add_showrunner_test_support.py`, `scripts/production/add_unit.py`, `scripts/production/add_unit_test_support.py`, `scripts/production/bind_staff_test_support.py`, `scripts/production/change_review.py`, `scripts/production/gate_test_support.py`, `scripts/production/merge_checkpoint_test_support.py`, `scripts/production/production_admission.py`, `scripts/production/production_doc.py`, `scripts/production/production_lifecycle.py`, `scripts/production/production_lifecycle_test_support.py`, `scripts/production/promote_showrunner.py`, `scripts/production/rename_test_support.py`, `scripts/production/session_staff.py`, `scripts/production/staff_test_support.py`, `scripts/production/test_add_showrunner.py`, `scripts/production/test_add_unit.py`, `scripts/production/test_change_review.py`, `scripts/production/test_ci_points.py`, `scripts/production/test_demote_showrunner.py`, `scripts/production/test_footer_counts.py`, `scripts/production/test_gate_promotion.py`, `scripts/production/test_log_backup.py`, `scripts/production/test_merge_checkpoint.py`, `scripts/production/test_merge_checkpoint_batch.py`, `scripts/production/test_merge_checkpoint_promotion.py`, `scripts/production/test_production_doc.py`, `scripts/production/test_production_lifecycle.py`, `scripts/production/test_promote_showrunner.py`, `scripts/production/test_prune_phase_notes.py`, `scripts/production/test_session_staff.py`, `scripts/production/test_style_units.py`, `scripts/production/test_tidy_wrapped.py`, `scripts/production/test_unit_phases.py`, `scripts/production/test_waiting.py`, `scripts/production/transfer_unit_test_support.py`, `scripts/production/update_registration_test_support.py`
+- `scripts/review_links/change_page.py`, `scripts/review_links/test_branch_page.py`, `scripts/review_links/test_change_page.py`, `scripts/review_links/test_list_page.py`, `scripts/review_links/test_review_submissions.py`, `scripts/review_links/test_serve.py`
+- `scripts/style/add_style.py`, `scripts/style/ledger_test_support.py`, `scripts/style/style_config.py`, `scripts/style/style_plan_test_support.py`, `scripts/style/test_add_style.py`, `scripts/style/test_coverage_report.py`, `scripts/style/test_standing_checkpoint.py`, `scripts/style/test_style_config.py`, `scripts/style/test_style_proposals.py`, `scripts/style/test_style_sync.py`
+- `scripts/worktree/test_worktrees.py`, `scripts/worktree/worktrees.py`
+
 ## Accessor table
 
 The write functions are `ensure`, `ensure_worker`, `move`, `rename`, `retire`, and `retire_pending`.

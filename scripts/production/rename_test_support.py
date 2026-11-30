@@ -586,7 +586,7 @@ class ProductionRenameFixture(StaffTestCase):
         return "\n".join([
             "# Production — old", "", "> **Status: PRODUCTION — running.**", "",
             "## Production Context", "", "- **Merge branch:** `old`",
-            f"- **Showrunner checkout:** `{self.checkout}`", "- **Log:** `production.log`", "",
+            "- **Log:** `production.log`", "",
             "## Production rules", "", "History mentions old and stays unchanged.", "",
         ])
 

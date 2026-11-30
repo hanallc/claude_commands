@@ -128,8 +128,6 @@ def producer_rows(root: Path, documents: dict[str, Path], lists: dict[Path, str]
     for name, doc in documents.items():
         runners[name] = fixture_member("showrunner", name=name, doc=staff.LiveDoc(remote.local_machine(), doc))
         text = doc.read_text() if doc.exists() else f"# {name}\n"
-        if "**Showrunner checkout:**" not in text:
-            text += f"\n- **Showrunner checkout:** `{root}`\n"
         if "**Change review:**" not in text:
             text += f"- **Change review:** `{next(iter(lists))}`\n"
         _ = doc.write_text(text)
@@ -247,7 +245,7 @@ class ProducerFixture(unittest.TestCase):
         _ = self.git("push", "origin", "main")
         self.unit = self.branch_unit("new", "unit", "old-branch", "old-plan.md")
         _ = self.doc.write_text(f"# Top\n- **Repository:** `{self.repo}`\n- **Merge branch:** `main`\n"
-            + f"- **Showrunner checkout:** `{self.repo}`\n- **Change review:** `{self.listing}`\n")
+            + f"- **Change review:** `{self.listing}`\n")
 
     def fixture_paths(self) -> None:
         """Set the paths that the fixture build moves, after a copy restores the fixture."""
@@ -2168,7 +2166,7 @@ class ReadyListTests(ProducerFixture):
     def test_a_child_without_a_list_uses_the_root_list_and_keeps_its_credit(self) -> None:
         child_doc = self.root / "child.md"
         _ = child_doc.write_text(f"# Child\n- **Repository:** `{self.repo}`\n"
-            + f"- **Showrunner checkout:** `{self.repo}`\n- **Merge branch:** `child-integration`\n")
+            + "- **Merge branch:** `child-integration`\n")
         child_unit = recorded_unit("child", "child-unit", self.root / "child-unit", child_doc, plan="child-unit.md")
         _ = recorded_showrunner("child", child_doc, parent="top")
         _ = self.enterContext(mock.patch.object(showrunners, "timer_docs", return_value={"top": self.doc, "child": child_doc}))
@@ -2185,7 +2183,7 @@ class ReadyListTests(ProducerFixture):
         units: dict[str, staff.StaffRow] = {}
         child_doc = self.root / "child.md"
         _ = child_doc.write_text(f"# Child\n- **Repository:** `{self.repo}`\n"
-            + f"- **Showrunner checkout:** `{self.repo}`\n- **Merge branch:** `child-integration`\n"
+            + "- **Merge branch:** `child-integration`\n"
             + f"- **Change review:** `{self.listing}`\n")
         units["praxis"] = recorded_unit("child", "praxis", self.root / "praxis", child_doc, plan="praxis.md")
         units["top"] = recorded_showrunner("top", self.doc)
@@ -2525,7 +2523,7 @@ class ReadyListTests(ProducerFixture):
         other_doc = self.root / "other.md"
         other_list = self.root / "change-review - other.md"
         _ = other_doc.write_text(f"# Other\n- **Repository:** `{self.repo}`\n"
-            + f"- **Showrunner checkout:** `{self.repo}`\n- **Merge branch:** `other-integration`\n"
+            + "- **Merge branch:** `other-integration`\n"
             + f"- **Change review:** `{other_list}`\n")
         _ = recorded_unit("other", "foreign", self.root / "foreign", other_doc, plan="foreign.md")
         root_doc = self.root / "root.md"
@@ -2570,7 +2568,7 @@ class ReadyListTests(ProducerFixture):
         _ = self.git("merge", "--no-ff", "other-integration", "-m", "Merge imported checkpoints into integration")
         child_doc = self.root / "child.md"
         _ = child_doc.write_text(f"# Child\n- **Repository:** `{self.repo}`\n"
-            + f"- **Showrunner checkout:** `{self.repo}`\n- **Merge branch:** `child-integration`\n- **Kind:** style\n")
+            + "- **Merge branch:** `child-integration`\n- **Kind:** style\n")
         child_unit = recorded_unit("child", "child-unit", self.root / "child-unit", child_doc, plan="child-unit.md")
         child = recorded_showrunner("child", child_doc, parent="top")
         _ = self.git("checkout", "-b", "child-unit")
@@ -4482,8 +4480,8 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         _ = self.enterContext(isolated_staff_file(self.repo.parent / "staff.json", {}))
         self.enterContext(mock.patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(self.path.parent)}))
         source, _, _ = origin_commits(self.repo.parent)
-        production = self.repo.parent / "production.md"
-        _ = production.write_text(f"# Scan fixture\n- **Showrunner checkout:** `{source}`\n"
+        production = source / "production.md"
+        _ = production.write_text("# Scan fixture\n"
                                   + f"- **Change review:** `{self.path}`\n")
         _ = fixture_member("showrunner", name="commit-scan", doc=staff.LiveDoc(remote.local_machine(), production))
         for name in names:
@@ -4539,8 +4537,9 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
 
     def test_merge_publication_warns_once_and_the_next_add_commits_all_rows(self) -> None:
         arguments = self.ready_arguments(rows_per_merge=3)
-        production = production_doc.ProductionDocument(self.repo.parent / "production.md", "commit-scan", "main",
-                                                        Path(arguments[2]), self.repo.parent / "log", ZoneInfo("UTC"))
+        checkout = Path(arguments[2])
+        production = production_doc.ProductionDocument(checkout / "production.md", "commit-scan", "main",
+                                                        checkout, self.repo.parent / "log", ZoneInfo("UTC"))
         before = self.git("rev-parse", "HEAD")
         output, warnings = io.StringIO(), io.StringIO()
         with self.hold_vault_lock() as release:

@@ -397,8 +397,9 @@ def _enroll_legacy_bootstrap(style: StyleProduction, standing: NoStyleProduction
     elif live_log.exists():
         raise Refusal(f"{live_log}: conflicts with the missing legacy style log")
 
-    index = next(index for index, line in enumerate(lines) if line.startswith("- **Showrunner checkout:**"))
-    newline = "\r\n" if lines[index].endswith("\r\n") else "\n"
+    branch_index = next(index for index, line in enumerate(lines) if line.startswith("- **Merge branch:**"))
+    index = branch_index + 1
+    newline = "\r\n" if lines[branch_index].endswith("\r\n") else "\n"
     lines.insert(index, f"- **{MERGE_CHECKOUT_FIELD}:** {style.repository}{newline}")
     repository_line = f"- **Repository:** {style.repository}{newline}"
     for repository_index, line in enumerate(lines):
@@ -420,7 +421,6 @@ def _production_text(style: StyleProduction) -> str:
         f"- **Merge branch:** {style.merge_branch}",
         "- **Kind:** style",
         f"- **Branch point:** {style.branch_point}",
-        f"- **Showrunner checkout:** {style.checkout}",
         f"- **{MERGE_CHECKOUT_FIELD}:** {style.repository}",
         f"- **Log:** {style.log}",
         f"- **Proposals:** {style.proposals}",

@@ -52,7 +52,7 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.production("demo")
         _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `demo-log.md`\n")
+                                + "- **Log:** `demo-log.md`\n")
         owner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
         current = staff.native_id(fixture_runtime_id("renamed-showrunner-current"))
         _ = staff.update_current_session(owner.current_session, current)
@@ -73,7 +73,7 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         document = self.root / "different-production.md"
         _ = document.write_text("# New production\n")
         _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `demo-log.md`\n")
+                                + "- **Log:** `demo-log.md`\n")
         child = read_new_production(document, "demo")
         self.assertIsNone(staff.initial_snapshot().by_path("demo"))
         identity = fixture_runtime_id("fresh-Claude-showrunner")

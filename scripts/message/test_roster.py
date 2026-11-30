@@ -398,14 +398,12 @@ class RosterTests(unittest.TestCase):
                             status="ready", updated=2)
 
     def _build_complete_roster(self) -> None:
-        runner_cwd = self.home / "projects" / "runner"
         director_cwd = self.home / "projects" / "unit-one"
         self.production_doc = self.root / "alpha-production.md"
         _ = self.production_doc.write_text("\n".join((
             "- **User zone:** America/New_York",
             "- **Merge branch:** main",
             "- **Log:** log.md",
-            f"- **Showrunner checkout:** {runner_cwd}",
         )), encoding="utf-8")
         _ = recorded_unit("alpha", "unit-one", director_cwd, self.production_doc, plan="docs/plan.md")
         self._write_showrunner_timer()
@@ -3145,7 +3143,7 @@ class CodexHolderLabelsTests(unittest.TestCase):
             "--session native agent list": {"code": 0, "stdout": '{"ok": true, "result": {"agents": []}}'},
         }))
         doc = self.root / "production.md"
-        write_text_atomic(doc, f"# builds\n- **Merge branch:** main\n- **Log:** log.md\n- **Showrunner checkout:** {self.root}\n")
+        write_text_atomic(doc, "# builds\n- **Merge branch:** main\n- **Log:** log.md\n")
         _ = recorded_showrunner("builds", doc)
         timer = notifier / "showrunner-builds"
         timer.mkdir()

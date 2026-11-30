@@ -72,7 +72,7 @@ class NativeClaudeUnitTests(StaffTestCase):
         native = fixture_runtime_id("pending-opening-rerun")
         document = self.production("demo")
         _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `demo-log.md`\n")
+                                + "- **Log:** `demo-log.md`\n")
         production = read_production("demo")
         request = add_unit.UnitLaunch(production=production, branch="demo-alpha", worktree=self.root,
             plan=add_unit.PlanGiven(Path("plan.md")), port=add_unit.OmittedCell(),
@@ -206,7 +206,7 @@ class NativeClaudeUnitTests(StaffTestCase):
     def test_resume_uses_the_renamed_native_owner_for_arguments_and_tab(self) -> None:
         document = self.production("demo")
         _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `demo-log.md`\n")
+                                + "- **Log:** `demo-log.md`\n")
         runner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
         owner = fixture_member("unit", name="saved-name", parent=runner.id)
         current = staff.native_id(fixture_runtime_id("renamed-unit-current"))
@@ -252,7 +252,7 @@ class NativeClaudeUnitTests(StaffTestCase):
     def test_fresh_unit_uses_the_observed_claude_id_before_its_opening_prompt(self) -> None:
         document = self.production("demo")
         _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `demo-log.md`\n")
+                                + "- **Log:** `demo-log.md`\n")
         runner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
         production = read_production(runner.name)
         folder = self.root / "fresh"

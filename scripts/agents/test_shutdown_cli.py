@@ -1172,8 +1172,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.worktree = self.root / "alpha-wt"
         self.doc = self.checkout / "alpha-production.md"
         _ = self.doc.write_text(
-            "# Production\n\n- **Merge branch:** main\n"
-            + f"- **Showrunner checkout:** {self.checkout}\n- **Log:** log.md\n",
+            "# Production\n\n- **Merge branch:** main\n- **Log:** log.md\n",
             encoding="utf-8")
         _ = git(self.checkout, "add", "-A")
         _ = git(self.checkout, "commit", "-q", "-m", "production")
@@ -2288,8 +2287,7 @@ class ResumeUnitTests(ShutdownRepositoryFixture):
             _ = git(self.checkout, "config", *setting)
         self.worktree = self.root / "alpha-wt"
         self.doc = self.checkout / "alpha-production.md"
-        _ = self.doc.write_text("# Production\n\n- **Merge branch:** main\n"
-                                + f"- **Showrunner checkout:** {self.checkout}\n- **Log:** log.md\n", encoding="utf-8")
+        _ = self.doc.write_text("# Production\n\n- **Merge branch:** main\n- **Log:** log.md\n", encoding="utf-8")
         _ = git(self.checkout, "add", "-A")
         _ = git(self.checkout, "commit", "-q", "-m", "production")
         _ = git(self.checkout, "push", "-q", "origin", "main")
@@ -3417,11 +3415,9 @@ class ProductionRenameTests(support.ProductionRenameFixture):
             with excludes.open("a", encoding="utf-8") as output:
                 for path in (source, log):
                     _ = output.write(f"\n/{path.relative_to(self.checkout).as_posix()}\n")
-            self.write(source, legacy.read_text().replace(
-                f"- **Showrunner checkout:** `{self.checkout}`",
-                f"- **Showrunner checkout:** `{integration}`\n"
-                + f"- **Repository:** `{self.checkout}`\n"
-                + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`"))
+            self.write(source, legacy.read_text()
+                       + f"- **Repository:** `{self.checkout}`\n"
+                       + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`\n")
             if form == "migrated":
                 production_admission.record_verified_move(read_production(owner), source)
             owner = staff.set_doc(owner.id, staff.LiveDoc(machine, source))
@@ -4691,7 +4687,6 @@ class UnitRenameTests(UnitRenameFixture):
                         self.write(document, document.read_text() + "\n".join((
                             "", "## Production Context", "",
                             f"- **Merge branch:** `{final_branch}`",
-                            f"- **Showrunner checkout:** `{destination}`",
                             "- **Log:** `production.log`", "",
                         )))
                         content = document.read_bytes()

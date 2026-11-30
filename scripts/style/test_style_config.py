@@ -54,7 +54,7 @@ class StyleConfigTests(unittest.TestCase):
     def document(self, kind: str = "style", table: str = "") -> None:
         _ = self.doc.write_text(
             f"# Production\n- **Kind:** {kind}\n- **Merge branch:** integration/main\n" +
-            f"- **Showrunner checkout:** {self.repo}\n- **Branch point:** refs/heads/product/main\n" + table)
+            "- **Branch point:** refs/heads/product/main\n" + table)
 
     def read(self) -> StyleRepositoryConfig:
         return style_config.read_config(self.doc)

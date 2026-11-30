@@ -98,7 +98,7 @@ class EnrolledProductionShutdownTests(StaffTestCase):
         peer = self.root / "peer"
         _ = self.git("clone", "-qb", "collision", str(origin), str(peer))
         other_doc = peer / "other-production.md"
-        _ = other_doc.write_text(f"- **Merge branch:** collision\n- **Showrunner checkout:** `{peer}`\n")
+        _ = other_doc.write_text("- **Merge branch:** collision\n")
         _ = fixture_member("showrunner", name="other", doc=staff.LiveDoc(remote.local_machine(), other_doc))
         for target, branch, kept, keep_origin in (
             (self.integration, "integration", True, True),

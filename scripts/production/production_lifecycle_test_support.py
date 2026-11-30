@@ -245,7 +245,6 @@ class LifecycleFixture(unittest.TestCase):
             f"> **Status: PRODUCTION — {status}.** Example production.",
             "", "## Production Context", "",
             "- **Merge branch:** `production`",
-            f"- **Showrunner checkout:** `{self.checkout}`",
             "- **Log:** `production.log`",
             "- **User zone:** America/Los_Angeles",
             "- **Updates:** every 15 minutes",

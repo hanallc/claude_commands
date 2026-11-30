@@ -361,7 +361,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.unit = self.root / "alpha"
         self.other = self.root / "beta"
         self.promote = self.root / "installed"
-        self.doc = self.root / "tool-based-ui-production.md"
+        self.doc = self.checkout / "tool-based-ui-production.md"
         self.log = self.checkout / "production.log"
         self.bin = self.root / "bin"
         self.state = self.root / "stub-state"
@@ -391,6 +391,8 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.checkout.mkdir()
         _ = self.git("init", "--bare", str(self.origin), cwd=self.root)
         _ = self.git("init", "-b", "main", cwd=self.checkout)
+        with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+            _ = stream.write(f"\n/{self.doc.name}\n")
         _ = self.git("config", "user.name", "Checkpoint Test", cwd=self.checkout)
         _ = self.git("config", "user.email", "checkpoint@example.invalid", cwd=self.checkout)
         _ = self.git("remote", "add", "origin", str(self.origin), cwd=self.checkout)
@@ -466,7 +468,6 @@ class MergeCheckpointFixture(unittest.TestCase):
             f"- **Repository:** `{self.checkout}`",
             "- **Merge branch:** `production`",
             *([f"- **Change review:** `{change_review}`"] if change_review else []),
-            f"- **Showrunner checkout:** `{self.checkout}`",
             "- **Showrunner session:** test-showrunner",
             "- **Log:** `production.log`",
             "- **User zone:** America/Los_Angeles",
@@ -814,7 +815,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         doc = self.root / "example-style-production.md"
         _ = doc.write_text("\n".join([
             "# Style production", "- **Kind:** style", "- **Branch point:** production",
-            "- **Merge branch:** alpha-branch", f"- **Showrunner checkout:** {self.unit}",
+            "- **Merge branch:** alpha-branch",
             "- **Log:** style.log", "",
         ]))
         _ = (self.state / "child-parent").write_text(parent)

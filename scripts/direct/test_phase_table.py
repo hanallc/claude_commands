@@ -223,7 +223,6 @@ class PhaseTableTests(unittest.TestCase):
                 "## Production Context",
                 "",
                 "- **Merge branch:** main",
-                f"- **Showrunner checkout:** {self.working_dir}",
                 "- **Log:** docs/show.log",
                 "- **User zone:** UTC",
             ),
@@ -237,8 +236,8 @@ class PhaseTableTests(unittest.TestCase):
         *rows: tuple[str, str, Path],
         checkout: Path | None = None,
     ) -> Path:
-        path = self.working_dir / "docs" / "different-document.md"
-        checkout_path = checkout or self.working_dir
+        path = (checkout or self.working_dir) / "docs" / "different-document.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(
             plan_text(
                 "# Production — show",
@@ -246,7 +245,6 @@ class PhaseTableTests(unittest.TestCase):
                 "## Production Context",
                 "",
                 "- **Merge branch:** main",
-                f"- **Showrunner checkout:** {checkout_path}",
                 "- **Log:** docs/show.log",
                 "- **User zone:** America/Los_Angeles",
             ),
@@ -2656,7 +2654,7 @@ class PhaseTableTests(unittest.TestCase):
             ),
         )
         showrunner_checkout = self.root / "showrunner-checkout"
-        showrunner_checkout.mkdir()
+        _ = subprocess.run(["git", "init", "-q", str(showrunner_checkout)], check=True, capture_output=True)
         production = self.write_units_production(
             ("worker", "docs/unit-plan.md commentary", worktree),
             checkout=showrunner_checkout,
@@ -3544,7 +3542,6 @@ class PhaseTableTests(unittest.TestCase):
                 "## Production Context",
                 "",
                 "- **Merge branch:** main",
-                f"- **Showrunner checkout:** {self.working_dir}",
                 "- **Log:** docs/other.log",
                 "- **User zone:** UTC",
             ),

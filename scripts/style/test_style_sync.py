@@ -297,7 +297,7 @@ class StyleSyncTests(unittest.TestCase):
         _ = self.git("worktree", "add", "-q", "--detach", str(self.style))
         self.doc.parent.mkdir(parents=True)
         _ = self.doc.write_text(f"# Style\n- **Kind:** style\n- **Branch point:** {branch}\n" +
-                                f"- **Merge branch:** style/main\n- **Showrunner checkout:** {self.style}\n")
+                                "- **Merge branch:** style/main\n")
         write_style_units(self.doc)
         owner = next(row for row in staff.snapshot().find(kind="showrunner") if row.name == "sample-style")
         assert isinstance(owner.doc, staff.LiveDoc)
@@ -307,7 +307,7 @@ class StyleSyncTests(unittest.TestCase):
     def direct_production(self) -> None:
         self.doc = self.repo / ".fixture-style-production.md"
         _ = self.doc.write_text(
-            f"# Production\n- **Kind:** product\n- **Merge branch:** main\n- **Showrunner checkout:** {self.repo}\n")
+            "# Production\n- **Kind:** product\n- **Merge branch:** main\n")
         assignments = (StyleUnitAssignment("names", ("names", "values")),
                        StyleUnitAssignment("types", ("types", "modules")))
         write_style_units(self.doc, assignments)
@@ -789,8 +789,7 @@ class StyleSyncTests(unittest.TestCase):
                 if retired:
                     doc = self.repo / "retired-production.md"
                     _ = doc.write_text(
-                        f"# Production\n- **Kind:** product\n- **Merge branch:** main\n"
-                        + f"- **Showrunner checkout:** {self.repo}\n")
+                        "# Production\n- **Kind:** product\n- **Merge branch:** main\n")
                     write_style_units(doc, (StyleUnitAssignment(
                         "sample (retired 2026-11-09)", ("names", "values", "types", "modules"), 0),))
                     _ = recorded_showrunner("sample-parent", doc)

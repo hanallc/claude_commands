@@ -178,7 +178,7 @@ class RegistrationFixture(unittest.TestCase):
         (self.root / "issues").mkdir()
         _ = self.doc.write_text("\n".join((
             "# Production — example", "", "## Production Context", "",
-            "- **Merge branch:** `production`", f"- **Showrunner checkout:** `{self.checkout}`",
+            "- **Merge branch:** `production`",
             "- **Log:** `production.log`",
             "- **User zone:** America/Los_Angeles", "- **Updates:** every 15 minutes",
             f"- **Proposals:** `{self.root / 'issues'}`", "",

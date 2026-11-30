@@ -267,7 +267,6 @@ class AddStyleTests(unittest.TestCase):
             f"# Production — {name}", "", "## Production Context", "",
             f"- **Repository:** `{self.repo}`",
             f"- **Merge branch:** `{branch}`",
-            f"- **Showrunner checkout:** `{self.repo}`",
             f"- **Log:** docs/{name}-log.md",
             "- **Merge tests:** `sample`, `support` — packages tested on every merge",
         ]
@@ -1035,7 +1034,7 @@ class AddStyleTests(unittest.TestCase):
         _ = doc.write_text("\n".join([
             "# Legacy style production", "", "## Production Context", "",
             f"- **Repository:** {self.repo}", "- **Kind:** style", "- **Branch point:** main",
-            "- **Merge branch:** style/main", f"- **Showrunner checkout:** {checkout}",
+            "- **Merge branch:** style/main",
             "- **Log:** docs/custom-style-log.md", f"- **Proposals:** {self.root / 'parent-issues'}",
             "- **Pilot units:** sample-style-custom", "- **Custom field:** Keep this field.", "",
             "## Style units", "", "| Unit | Families | Open tickets |", "| --- | --- | --- |",
@@ -1060,7 +1059,8 @@ class AddStyleTests(unittest.TestCase):
                          (self.repo, checkout, "style/main", live_log))
         self.assertEqual(live_log.read_bytes(), before[log])
         self.assertEqual(self.doc.read_text(), legacy.read_text().replace(
-            "- **Showrunner checkout:**", f"- **{MERGE_CHECKOUT_FIELD}:** {self.repo}\n- **Showrunner checkout:**"))
+            "- **Merge branch:** style/main\n",
+            f"- **Merge branch:** style/main\n- **{MERGE_CHECKOUT_FIELD}:** {self.repo}\n"))
         self.assertEqual(style_config.read_config(self.doc).assignments,
                          (style_config.StyleUnitAssignment("sample-style-custom", add_style.FAMILIES, 2),))
         self.assertFalse(any(row.name == "sample-style" for row in staff.snapshot().find(kind="showrunner")))

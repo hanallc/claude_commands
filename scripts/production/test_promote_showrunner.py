@@ -62,10 +62,9 @@ def setUpModule() -> None:
     unittest.enterModuleContext(mock.patch.dict(os.environ, {"USER_ZONE": "America/Los_Angeles"}))
 
 
-def doc_text(checkout: Path) -> str:
+def doc_text() -> str:
     return ("# Production\n\n"
             + "- **Merge branch:** main\n"
-            + f"- **Showrunner checkout:** {checkout}\n"
             + "- **Log:** log.md\n")
 
 
@@ -273,7 +272,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         _ = self.staff.production("parent")
         parent = repo(self.root / "parent")
         self.parent_doc = parent / "parent-production.md"
-        _ = self.parent_doc.write_text(doc_text(parent))
+        _ = self.parent_doc.write_text(doc_text())
         _ = (parent / "log.md").write_text("log\n")
         commit_all(parent)
         self.worktree = repo(self.root / "demo")
@@ -660,7 +659,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
                 self.assert_nothing_stopped()
 
     def write_child_doc(self, path: Path) -> None:
-        write_text_atomic(path, doc_text(self.child_integration).replace("**Merge branch:** main", "**Merge branch:** child")
+        write_text_atomic(path, doc_text().replace("**Merge branch:** main", "**Merge branch:** child")
                           + f"- **Repository:** {self.worktree}\n- **{MERGE_CHECKOUT_FIELD}:** {self.worktree}\n")
         with (self.worktree / ".git/info/exclude").open("a", encoding="utf-8") as excluded:
             _ = excluded.write(f"\n/{path.relative_to(self.worktree).as_posix()}\n/log.md\n")
@@ -690,12 +689,12 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.write_child_doc(first)
         for ignored in (".git/ignored.md", "target/ignored.md", "docs/incomplete-production.md"):
             write_text_atomic(self.worktree / ignored,
-                "- **Showrunner checkout:** invalid\n" if "incomplete" in ignored else doc_text(self.worktree))
+                "# Incomplete production\n" if "incomplete" in ignored else doc_text())
         second = self.worktree / "other.md"
         for count in (1, 2):
             with self.subTest(documents=count):
                 if count == 2:
-                    write_text_atomic(second, doc_text(self.worktree))
+                    write_text_atomic(second, doc_text())
                 commit_all(self.worktree)
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
                     code = promote_showrunner.main(["demo", "--model", "opus", "--effort", "high", "--check"])
@@ -722,7 +721,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         _ = unit_config.write(self.worktree, config)
         for another_document in (False, True):
             if another_document:
-                write_text_atomic(self.worktree / "other-production.md", doc_text(self.worktree))
+                write_text_atomic(self.worktree / "other-production.md", doc_text())
                 commit_all(self.worktree)
             with (self.subTest(another_document=another_document),
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):

@@ -570,7 +570,11 @@ def _registered_branch_protection(row: staff.StaffRow) -> ProtectedOriginBranche
         if isinstance(optional_field(lines, MERGE_CHECKOUT_FIELD), FieldPresent):
             raise ProductionPathsError("the enrolled document has no Merge branch")
         branches: set[str] = set()
-        for path in sorted(_legacy_checkout_paths(row, host)):
+        try:
+            checkouts = _legacy_checkout_paths(row, host)
+        except Refusal as error:
+            raise ProductionPathsError(f"no Merge branch and no checkout with an attached HEAD: {error}") from error
+        for path in sorted(checkouts):
             if isinstance(host, remote.MachineAlias):
                 head = _remote_protection_command(host, "git", "-C", str(path), "symbolic-ref", "--quiet", "HEAD")
                 if head.returncode not in (0, 1):

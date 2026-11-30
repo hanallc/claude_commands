@@ -366,7 +366,7 @@ class AddShowrunnerFixture(unittest.TestCase):
                 fields = [f"- **Repository:** `{main}`", f"- **{MERGE_CHECKOUT_FIELD}:** `{main}`"]
             _ = path.write_text("\n".join([
                 f"# {production_name}", "", f"- **Merge branch:** `{production_name}`",
-                f"- **Showrunner checkout:** `{checkout}`", *fields,
+                *fields,
                 f"- **Log:** `{log}`", "- **User zone:** America/Los_Angeles",
                 "- **Updates:** every 15 minutes", ""]),
                 encoding="utf-8")

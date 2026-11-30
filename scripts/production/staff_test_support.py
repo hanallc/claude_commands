@@ -1196,7 +1196,6 @@ class StaffTestCase(unittest.TestCase):
         repository = fixture.doc.parents[1]
         text = fixture.doc.read_text().replace("# Production\n", "# Production\n"
                             + f"- **Repository:** `{repository}`\n"
-                            + f"- **Showrunner checkout:** `{repository}`\n"
                             + "- **Merge branch:** `merge-from-git`\n"
                             + "- **Log:** `production.log`\n")
         _ = fixture.doc.write_text(text)

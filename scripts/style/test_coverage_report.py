@@ -196,7 +196,7 @@ class CoverageReportTests(unittest.TestCase):
         doc = self.repo / ".fixture-tool-based-ui-production.md"
         doc.parent.mkdir(parents=True, exist_ok=True)
         _ = doc.write_text(f"# Style production\n- **Kind:** style\n- **Branch point:** main\n"
-                           + f"- **Merge branch:** style/main\n- **Showrunner checkout:** {self.repo}\n")
+                           + "- **Merge branch:** style/main\n")
         assignments = tuple(style_config.StyleUnitAssignment(
             next((unit for unit in units if unit == family or unit.endswith("-" + family)), f"sample-style-{family}"),
             (family,)) for family in cast(tuple[rules.Family, ...], ("names", "types", "values", "modules")))

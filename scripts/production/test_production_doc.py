@@ -16,11 +16,11 @@ from scripts.lib.user_zone import user_zone
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 
 
-def enrolled_document(doc: Path, main: Path, integration: Path, branch: str, *, log: str = "production.log") -> None:
+def enrolled_document(doc: Path, main: Path, _integration: Path, branch: str, *, log: str = "production.log") -> None:
     doc.parent.mkdir(parents=True, exist_ok=True)
     _ = doc.write_text(
         f"- **{MERGE_CHECKOUT_FIELD}:** `{main}`\n"
-        + f"- **Repository:** `{main}`\n- **Showrunner checkout:** `{integration}`\n"
+        + f"- **Repository:** `{main}`\n"
         + f"- **Merge branch:** `{branch}`\n- **Log:** `{log}`\n")
 
 
@@ -43,8 +43,7 @@ class ProductionDocumentTests(StaffTestCase):
         document = self.root / "different-production.md"
         _ = document.write_text("# New production\n")
         with document.open("a") as stream:
-            _ = stream.write(f"\n- **Merge branch:** `main`\n"
-                             + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `log.md`\n")
+            _ = stream.write("\n- **Merge branch:** `main`\n- **Log:** `log.md`\n")
         production = production_doc.read_new_production(document, "new-showrunner")
         self.assertEqual((production.name, production.doc, production.checkout, production.log),
                          ("new-showrunner", document, self.root, self.root / "log.md"))
@@ -53,8 +52,7 @@ class ProductionDocumentTests(StaffTestCase):
     def test_existing_document_uses_the_same_fields_with_its_staff_name(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"
-        _ = document.write_text(f"- **Merge branch:** `release`\n"
-                                + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `nested/log.md`\n")
+        _ = document.write_text("- **Merge branch:** `release`\n- **Log:** `nested/log.md`\n")
         row = fixture_member("showrunner", name="retained-name", doc=staff.LiveDoc("natedev", document))
         expected = production_doc.Production(document, row.name, "release", self.root,
                                              self.root / "nested/log.md", user_zone(), row)
@@ -65,13 +63,22 @@ class ProductionDocumentTests(StaffTestCase):
     def test_both_readers_refuse_an_absolute_log_path(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"
-        _ = document.write_text(f"- **Merge branch:** `main`\n"
-                                + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `/outside/log.md`\n")
+        _ = document.write_text("- **Merge branch:** `main`\n- **Log:** `/outside/log.md`\n")
         row = fixture_member("showrunner", name="retained-name", doc=staff.LiveDoc("natedev", document))
         with self.assertRaisesRegex(production_doc.Refusal, "Log must be relative"):
             _ = production_doc.read_new_production(document, row.name)
         with self.assertRaisesRegex(production_doc.Refusal, "Log must be relative"):
             _ = production_doc.read_production(row.name, staff.snapshot())
+
+    def test_old_checkout_field_does_not_select_the_showrunner_folder(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
+        document = self.root / "old-production.md"
+        _ = document.write_text(f"- **Showrunner checkout:** `{self.root / 'old-folder'}`\n"
+                                + "- **Merge branch:** `main`\n- **Log:** `production.log`\n")
+        row = fixture_member("showrunner", name="old", doc=staff.LiveDoc("natedev", document))
+        production = production_doc.read_production(row)
+        self.assertEqual((production.checkout, production.log), (self.root, self.root / "production.log"))
+        self.assertEqual(session_staff.production_session_directory(document), self.root)
 
     def test_enrolled_documents_share_main_and_keep_distinct_live_paths(self) -> None:
         repository = self.root / "main"

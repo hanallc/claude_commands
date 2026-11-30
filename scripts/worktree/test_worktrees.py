@@ -615,17 +615,21 @@ class WorktreeLifecycleTests(unittest.TestCase):
             "path": str(link), "kind": "old link", "owner": "none", "fix": shlex.join(["rm", str(link)]), "left": 0,
         })
 
-    def test_next_flat_reports_the_move_for_a_showrunner_document(self) -> None:
-        self.next_flat_fixture()
-        folder = self.add_linked_tree(self.repository, self.trees / "old production", "legacy-production")
-        doc = folder / "docs/production.md"
-        _ = doc.write_text(f"# Fixture production\n- **Showrunner checkout:** `{folder}`\n")
+    def bind_showrunner_document(self, doc: Path) -> staff.StaffRow:
         staff_file = Path(self.environment["STAFF_FILE"])
         snapshot = staff.StaffSnapshot.decode(staff_file.read_text())
         showrunner = next(row for row in snapshot.rows if row.kind == "showrunner")
         updated = replace(showrunner, doc=staff.LiveDoc(host_name(), doc))
         _ = staff_file.write_text(replace(snapshot, rows=tuple(
             updated if row == showrunner else row for row in snapshot.rows)).encode())
+        return updated
+
+    def test_next_flat_reports_the_move_for_a_showrunner_document(self) -> None:
+        self.next_flat_fixture()
+        folder = self.add_linked_tree(self.repository, self.trees / "old production", "legacy-production")
+        doc = folder / "docs/production.md"
+        _ = doc.write_text("# Fixture production\n")
+        showrunner = self.bind_showrunner_document(doc)
         destination = self.trees / "origin/fixture-production/worktree"
         fix = shlex.join([str(self.home / ".claude/scripts/lib/py"),
                           str(self.home / ".claude/scripts/production/unit_move.py"),
@@ -643,13 +647,8 @@ class WorktreeLifecycleTests(unittest.TestCase):
         archive_doc.parent.mkdir(parents=True)
         _ = archive_doc.write_text(f"- **Showrunner checkout:** `{archived}`\n")
         doc = checkout / "docs/production.md"
-        _ = doc.write_text(f"- **Showrunner checkout:** `{checkout}`\n")
-        staff_file = Path(self.environment["STAFF_FILE"])
-        snapshot = staff.StaffSnapshot.decode(staff_file.read_text())
-        showrunner = next(row for row in snapshot.rows if row.kind == "showrunner")
-        updated = replace(showrunner, doc=staff.LiveDoc(host_name(), doc))
-        _ = staff_file.write_text(replace(snapshot, rows=tuple(
-            updated if row == showrunner else row for row in snapshot.rows)).encode())
+        _ = doc.write_text("# Fixture production\n")
+        showrunner = self.bind_showrunner_document(doc)
         python = str(self.home / ".claude/scripts/lib/py")
         destination = self.trees / "origin/fixture-production/worktree"
         move_runner = shlex.join([python, str(self.home / ".claude/scripts/production/unit_move.py"),
@@ -2682,8 +2681,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
         with patch.dict(os.environ, self.environment, clear=True):
             journal = worktrees._open_move(move)  # pyright: ignore[reportPrivateUsage]
             record = worktrees.move_file(old)
-        doc = self.merge_tree / "docs/production.md"
-        _ = doc.write_text(f"- **Showrunner checkout:** `{old}`\n")
+        doc = old / "docs/production.md"
+        _ = doc.write_text("# Fixture production\n")
+        _ = self.bind_showrunner_document(doc)
 
         command = self.migration_command("--all")
         for flags in (["--dry-run"], []):
@@ -3582,7 +3582,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
             worktrees.write_move(replace(journal, destination=worktrees.FolderIdentity.read(journal.staging)))
             _ = old.rename(journal.backup)
         doc = self.merge_tree / "docs/production.md"
-        _ = doc.write_text(f"- **Showrunner checkout:** `{old}`\n")
+        _ = doc.write_text(f"")
 
         result = self.command(self.root, self.migration_command("--all"))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -3960,8 +3960,9 @@ class WorktreeLifecycleTests(unittest.TestCase):
         for old, branch, _ in names:
             _ = self.add_linked_tree(main, self.trees / old, branch)
         production = self.add_linked_tree(main, self.trees / "claude-fixture-unit-showrunner", "integration-copy")
-        doc = self.merge_tree / "docs/production.md"
-        _ = doc.write_text(f"- **Showrunner checkout:** `{production}`\n- **Formerly:** `old-fixture-unit`\n")
+        doc = production / "docs/production.md"
+        _ = doc.write_text("- **Formerly:** `old-fixture-unit`\n")
+        _ = self.bind_showrunner_document(doc)
         harness = self.add_linked_tree(main, main / ".claude/worktrees/fixture-unit", "harness")
         gate = self.add_linked_tree(main, self.root / "build/claude/scratch/gate-fixture-unit", "gate")
         repo_unit = self.add_linked_tree(main, self.trees / "origin-other", "repo-unit")

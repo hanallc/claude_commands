@@ -157,9 +157,8 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 checkpoint = self.checkpoint(path, content)
                 live_doc = self.checkout / "docs/plans/example-production-live.md"
                 self.write(self.checkout, str(live_doc.relative_to(self.checkout)), self.doc.read_text().replace(
-                    f"- **Showrunner checkout:** `{self.checkout}`",
-                    f"- **Showrunner checkout:** `{integration}`\n- **Merge checkout:** `{self.checkout}`").replace(
-                        "- **Log:** `production.log`", "- **Log:** `live/ledger`"))
+                    "- **Log:** `production.log`", "- **Log:** `live/ledger`")
+                    + f"- **Merge checkout:** `{self.checkout}`\n")
                 self.write(self.checkout, "live/ledger", "live bytes\n")
                 with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
                     _ = exclude.write("\n/live/ledger\n")
@@ -549,10 +548,12 @@ raise SystemExit(1 if (state / "red").exists() else 0)
                 self.bind_fixture(self.root)
                 parent = self.root / "cargo-liner"
                 parent_origin = self.root / "cargo-liner.git"
-                parent_doc = self.root / "cargo-liner-production.md"
+                parent_doc = parent / "cargo-liner-production.md"
                 parent.mkdir()
                 _ = self.git("init", "--bare", str(parent_origin), cwd=self.root)
                 _ = self.git("init", "-b", "production", cwd=parent)
+                with (parent / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+                    _ = stream.write(f"\n/{parent_doc.name}\n")
                 _ = self.git("commit", "--allow-empty", "-m", "Parent repository", cwd=parent)
                 _ = self.git("remote", "add", "origin", str(parent_origin), cwd=parent)
                 _ = self.git("push", "origin", "production", "production:main", cwd=parent)
@@ -563,9 +564,7 @@ raise SystemExit(1 if (state / "red").exists() else 0)
                 _ = self.git("push", "-u", "origin", repo_branch, cwd=destination)
                 destination_before = self.git("rev-parse", "HEAD", cwd=destination)
                 doc = self.doc.read_text()
-                repo_text = doc.replace(f"Showrunner checkout:** `{self.checkout}`",
-                                        f"Showrunner checkout:** `{destination}`")
-                repo_text = repo_text.replace("Merge branch:** `production`", f"Merge branch:** `{repo_branch}`")
+                repo_text = doc.replace("Merge branch:** `production`", f"Merge branch:** `{repo_branch}`")
                 parent_text = doc.replace(str(self.checkout), str(parent))
                 if outcome == "wrong branch":
                     _ = self.git("checkout", "-b", "wrong-branch", cwd=destination)
@@ -597,10 +596,13 @@ if "-E" not in args:
                     parent_text += f"- **Change review:** `{review_dir / 'change-review - cargo-liner.md'}`\n"
                     if outcome == "promotion":
                         repo_text += f"- **Change review:** `{review_dir / 'change-review - sdlc.md'}`\n"
+                self.doc = destination / self.doc.name
                 _ = self.doc.write_text(repo_text)
                 _ = parent_doc.write_text(parent_text)
                 parent_row = recorded_showrunner("cargo-liner", parent_doc)
-                _ = staff.rename(showrunners.owner_for("example").id, "sdlc")
+                owner = showrunners.owner_for("example")
+                _ = staff.set_doc(owner.id, staff.LiveDoc(local_machine(), self.doc))
+                _ = staff.rename(owner.id, "sdlc")
                 alpha = unit_membership("sdlc", "alpha")
                 _ = staff.move(alpha.id, staff.ReportsTo(parent_row.id))
                 if outcome == "overlap":
@@ -1003,7 +1005,7 @@ raise SystemExit(1)
                     _ = staff.ensure("producer", name="dwight", runtime_id=fixture_runtime_id("dwight"),
                                      worktree=staff.PresentWorktree(local_machine(), self.root / "producer-folder"))
                 if outcome == "merge-branch":
-                    doc = self.root / "other-production.md"
+                    doc = self.checkout / "other-production.md"
                     _ = doc.write_text("- **Merge branch:** alpha-phase\n")
                     _ = recorded_showrunner("other", doc)
                 if outcome == "unresolved production":
@@ -1018,13 +1020,15 @@ raise SystemExit(1)
                     live = self.checkout / "docs/plans/other-production-live.md"
                     self.write(self.checkout, str(live.relative_to(self.checkout)),
                                f"- **Repository:** `{self.checkout}`\n- **Merge branch:** `alpha-phase`\n"
-                               + f"- **Merge checkout:** `{self.checkout}`\n- **Showrunner checkout:** `{other}`\n"
+                               + f"- **Merge checkout:** `{self.checkout}`\n"
                                + "- **Log:** `other.log`\n")
                     _ = recorded_showrunner("other", live)
                     target = self.root / "integration"
                     _ = self.git("worktree", "add", str(target), "production")
-                    _ = self.doc.write_text(self.doc.read_text().replace(
-                        f"- **Showrunner checkout:** `{self.checkout}`", f"- **Showrunner checkout:** `{target}`"))
+                    source = self.doc
+                    self.doc = target / source.name
+                    _ = self.doc.write_text(source.read_text())
+                    _ = staff.set_doc(showrunners.owner_for("example").id, staff.LiveDoc(local_machine(), self.doc))
                     promote = self.checkout
                 if outcome == "moved":
                     self.executable(self.checkout / ".git/hooks/pre-push", "#!/bin/sh\n"

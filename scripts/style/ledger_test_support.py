@@ -119,12 +119,12 @@ def style_staff_fixture(root: Path, repo: Path,
         document = repo / ".fixture-style-production.md"
         alias = repo / ".git/style-production.md"
         if not alias.is_symlink():
-            alias.symlink_to(document)
+            alias.symlink_to(Path("..") / document.name)
         excludes = repo / ".git/info/exclude"
         with excludes.open("a", encoding="utf-8") as stream:
             _ = stream.write(f"\n/{document.name}\n")
         _ = document.write_text("# Style production\n- **Kind:** style\n- **Branch point:** main\n" +
-                                f"- **Merge branch:** main\n- **Showrunner checkout:** {repo}\n")
+                                "- **Merge branch:** main\n")
         write_style_units(document, assignments)
         template = _staff_records.get(assignments)
         if template is None:
