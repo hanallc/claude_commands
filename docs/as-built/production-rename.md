@@ -21,8 +21,8 @@ Without these options, the command checks the document file name and merge branc
 It replaces whole name parts bounded by the start, the end, `-`, `_`, or `.`.
 A match prints the suggested document path, branch, and command. Exit 3 means the command made no changes.
 Without a match, the command renames the showrunner and keeps both names.
-Use `--keep-doc-branch` to keep both names. The command refuses this flag with either move option.
-Run the suggestion on the document's machine.
+Run the printed command on the document's machine after the user confirms with `yes`.
+On `no`, stop without changes.
 The target document must remain inside the current Git checkout.
 The command reads the current branch from the checkout that holds a legacy document.
 For an enrolled document, it reads the merge branch from the production document and checks the integration checkout.

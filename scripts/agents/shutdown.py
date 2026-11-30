@@ -26,7 +26,7 @@ def _usage() -> str:
   agents resume --production SHOWRUNNER
   agents clone NAME NEW_NAME
   agents retire NAME [--to PRODUCER]
-  agents rename OLD NEW [--keep-doc-branch | [--to-doc PATH] [--to-branch NAME]]
+  agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]
   agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]
   agents reboot [--dry-run]
   agents restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here]
@@ -141,7 +141,6 @@ class CommandLine(argparse.Namespace):
     new: str = ""
     to_doc: str | None = None
     to_branch: str | None = None
-    keep_doc_branch: bool = False
     target: str = ""
     producer: str = ""
     model: str = ""
@@ -811,7 +810,6 @@ def main(argv: list[str] | None = None) -> int:
     _ = command.add_argument("new")
     _ = command.add_argument("--to-doc")
     _ = command.add_argument("--to-branch")
-    _ = command.add_argument("--keep-doc-branch", action="store_true", help="keep the showrunner document path and branch")
     command = commands.add_parser("move", description="Move Claude sessions to <claudeN>.")
     _ = command.add_argument("session", metavar="SESSION_OR_GROUP")
     _ = command.add_argument("target", metavar="ACCOUNT")
@@ -926,18 +924,14 @@ def main(argv: list[str] | None = None) -> int:
                                         options.who, options.account or "")
             return int(isinstance(result, remote_control.Failed))
         if options.command == "rename":
-            if options.keep_doc_branch and (options.to_doc is not None or options.to_branch is not None):
-                raise ValueError("--keep-doc-branch cannot be used with --to-doc or --to-branch")
             if (producer_lifecycle.pending_rename(options.old)
                     or producer_lifecycle.pending_admission(options.old)
                     or producer_lifecycle.lookup(options.old, staff.initial_snapshot()) is not None):
-                if options.keep_doc_branch:
-                    raise ValueError("--keep-doc-branch is only for showrunners")
                 if options.to_doc or options.to_branch:
                     raise ValueError("producer rename keeps the document folder and has no branch option")
                 return producer_lifecycle.rename(options.old, options.new, rename_repair_displays)
             return rename_named_member(options.old, options.new, to_doc=options.to_doc or "",
-                                       to_branch=options.to_branch or "", keep_doc_branch=options.keep_doc_branch)
+                                       to_branch=options.to_branch or "")
         if options.command == "retire":
             if (producer_lifecycle.pending_admission(options.session)
                     or producer_lifecycle.lookup(options.session, staff.initial_snapshot()) is not None):
@@ -2186,10 +2180,9 @@ class RenamePlan:
 
 
 class RenameConfirmationRequired(Exception):
-    def __init__(self, document: Path, branch: str) -> None:
-        super().__init__(str(document), branch)
-        self.document: Path = document
-        self.branch: str = branch
+    def __init__(self, targets: tuple[tuple[str, str, str], ...]) -> None:
+        super().__init__(targets)
+        self.targets: tuple[tuple[str, str, str], ...] = targets
 
 
 def rename_member(old: str, new: str, record: staff.StaffSnapshot) -> staff.StaffRow:
@@ -2257,7 +2250,7 @@ def _require_rename_confirmation(row: staff.StaffRow, name: str) -> None:
     if row.name == name or isinstance(doc, staff.DocUnfilled):
         return
     if doc.machine != remote.local_machine():
-        raise RenameRefused(f"{row.name}: run rename on {doc.machine} or use --keep-doc-branch")
+        raise RenameRefused(f"{row.name}: run rename on {doc.machine}")
     source = production_admission.canonical_document_path(doc.path)
     part = re.compile(rf"(^|[-_.]){re.escape(row.name)}(?=$|[-_.])")
     filename = part.sub(lambda match: match[1] + name, source.name)
@@ -2272,17 +2265,17 @@ def _require_rename_confirmation(row: staff.StaffRow, name: str) -> None:
     if filename == source.name and target_branch == branch:
         return
     if not branch:
-        raise RenameRefused(f"{source}: no current branch. Use --keep-doc-branch to keep the document path.")
-    raise RenameConfirmationRequired(source.with_name(filename), target_branch)
+        raise RenameRefused(f"{source}: no current branch. Check out the document branch and run rename again.")
+    raise RenameConfirmationRequired((
+        ("document", "--to-doc", str(source.with_name(filename))),
+        ("branch", "--to-branch", target_branch),
+    ))
 
 
-def rename_plan(old: str, new: str, *, to_doc: str = "", to_branch: str = "",
-                keep_doc_branch: bool = False) -> RenamePlan:
+def rename_plan(old: str, new: str, *, to_doc: str = "", to_branch: str = "") -> RenamePlan:
     """Read the row and any explicit move without changing files."""
     record = staff.snapshot()
     row = rename_member(old, new, record)
-    if keep_doc_branch and row.kind != "showrunner":
-        raise RenameRefused("--keep-doc-branch is only for showrunners")
     if row.kind == "worker":
         staff.validate_name(row.kind, new)
         return RenamePlan(row, new, KeepDocBranch())
@@ -2316,8 +2309,7 @@ def rename_plan(old: str, new: str, *, to_doc: str = "", to_branch: str = "",
            for other in record.find(kind="showrunner")):
         raise staff.StaffRefused(f"{new}: a showrunner already has this name")
     if not to_doc and not to_branch:
-        if not keep_doc_branch:
-            _require_rename_confirmation(row, new)
+        _require_rename_confirmation(row, new)
         return RenamePlan(row, new, KeepDocBranch())
     doc = row.doc
     if isinstance(doc, staff.DocUnfilled):
@@ -2594,10 +2586,9 @@ def rename_repair_displays(row: staff.StaffRow) -> bool:
     return changed
 
 
-def rename_apply(old: str, new: str, *, to_doc: str = "", to_branch: str = "",
-                 keep_doc_branch: bool = False) -> RenamePlan:
+def rename_apply(old: str, new: str, *, to_doc: str = "", to_branch: str = "") -> RenamePlan:
     """Rename worker panes before the owner, then repair the other displays."""
-    request = rename_plan(old, new, to_doc=to_doc, to_branch=to_branch, keep_doc_branch=keep_doc_branch)
+    request = rename_plan(old, new, to_doc=to_doc, to_branch=to_branch)
     if request.member.kind == "unit":
         return rename_apply_unit(request)
     with staff.operation():
@@ -2778,16 +2769,16 @@ def rename_send_notice(recipient: str, key: str, text: str) -> None:
         raise RuntimeError(lines[0] if lines else "rename message has no confirmed send result")
 
 
-def rename_named_member(old: str, new: str, *, to_doc: str = "", to_branch: str = "",
-                        keep_doc_branch: bool = False) -> int:
+def rename_named_member(old: str, new: str, *, to_doc: str = "", to_branch: str = "") -> int:
     def run() -> int:
         try:
-            _ = rename_apply(old, new, to_doc=to_doc, to_branch=to_branch, keep_doc_branch=keep_doc_branch)
+            _ = rename_apply(old, new, to_doc=to_doc, to_branch=to_branch)
         except RenameConfirmationRequired as suggestion:
-            print(f"Suggested document {suggestion.document}")
-            print(f"Suggested branch {suggestion.branch}")
-            print("agents rename " + shlex.join([old, new, "--to-doc", str(suggestion.document),
-                                                 "--to-branch", suggestion.branch]))
+            arguments = [old, new]
+            for label, option, value in suggestion.targets:
+                print(f"Suggested {label} {value}")
+                arguments.extend((option, value))
+            print("agents rename " + shlex.join(arguments))
             return 3
         except worker_lifecycle.OperationDeadlineExpired as error:
             print(f"rename: anomaly: {error}", file=sys.stderr)

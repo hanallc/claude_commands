@@ -3586,15 +3586,6 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         self.assertEqual(staff.by_id(row.id), row)
         self.assertEqual(self.file_versions(), before)
 
-    def test_showrunner_rename_keep_flag_refuses_explicit_targets(self) -> None:
-        before = self.file_versions()
-        for flag, value in (("--to-doc", str(self.new_doc)), ("--to-branch", NEW), ("--to-doc", "")):
-            with self.subTest(flag=flag, value=value):
-                result = self.run_command(OLD, NEW, "--keep-doc-branch", flag, value)
-                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertIn("--keep-doc-branch cannot be used with --to-doc or --to-branch", result.stderr)
-                self.assertEqual(self.file_versions(), before)
-
     def test_showrunner_rename_carries_the_list_and_its_next_number(self) -> None:
         self.check_review_list_rename("move")
 
@@ -3620,7 +3611,8 @@ class ProductionRenameTests(support.ProductionRenameFixture):
                 _ = target.write_text(change_review.skeleton(target, self.doc, change_review.today()).replace(
                     "\n\n## Reviewed", "\n| C1 | Joined change | 2026-11-01 | Read it |\n\n## Reviewed"))
             _ = self.doc.write_text(self.doc.read_text() + f"\n- **Change review:** `{source}`\n")
-            self.assert_success(self.run_command(OLD, NEW, "--keep-doc-branch", **environment))
+            self.assert_success(self.run_command(OLD, NEW, "--to-doc", str(self.doc), "--to-branch", OLD,
+                                                 **environment))
             self.assertFalse(source.exists())
             if action == "absent":
                 self.assertEqual(list(folder.iterdir()), [])
@@ -3827,7 +3819,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         displays.pane = displays.tab = displays.workspace = OLD
         with (displays.installed(), mock.patch.object(sessions, "running_session", return_value=True),
               mock.patch.object(session_records, "running_session", return_value=True)):
-            self.assert_success(self.run_command(OLD, NEW, "--keep-doc-branch"))
+            self.assert_success(self.run_command(OLD, NEW, "--to-doc", str(self.doc), "--to-branch", branch))
         self.assertEqual(staff.by_id(row.id), replace(row, name=NEW))
         self.assertEqual((displays.pane, displays.tab, displays.workspace), (NEW,) * 3)
         self.assertEqual(json.loads(path.read_text())["name"], NEW)
@@ -3883,7 +3875,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         displays = support.RenameDisplays(row)
         displays.pane = displays.tab = displays.workspace = OLD
         with displays.installed():
-            self.assert_success(self.run_command(OLD, NEW, "--keep-doc-branch"))
+            self.assert_success(self.run_command(OLD, NEW, "--to-doc", str(self.doc), "--to-branch", OLD))
             before = self.file_versions()
             commands = list(displays.commands)
             result = self.run_rename()
@@ -3925,7 +3917,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
                  for path in (listed, pin, aggregate, watch, lock, job, run)}
         displays = support.RenameDisplays(row)
         with displays.installed():
-            self.assert_success(self.run_command(OLD, NEW, "--keep-doc-branch"))
+            self.assert_success(self.run_command(OLD, NEW, "--to-doc", str(self.doc), "--to-branch", OLD))
         self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in fixed}, fixed)
         self.assertEqual(json.loads(pin.read_text()), question)
         self.assertEqual(json.loads(aggregate.read_text()), {"current": "C1", "source": "change-old"})
@@ -3979,9 +3971,8 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         document = self.doc.read_bytes()
         requests: list[shutdown.RenamePlan] = []
 
-        def read_plan(old: str, new: str, *, to_doc: str = "", to_branch: str = "",
-                      keep_doc_branch: bool = False) -> shutdown.RenamePlan:
-            request = plan(old, new, to_doc=to_doc, to_branch=to_branch, keep_doc_branch=keep_doc_branch)
+        def read_plan(old: str, new: str, *, to_doc: str = "", to_branch: str = "") -> shutdown.RenamePlan:
+            request = plan(old, new, to_doc=to_doc, to_branch=to_branch)
             requests.append(request)
             return request
 
@@ -4020,7 +4011,9 @@ class ProductionRenameBranchTests(support.ProductionRenameFixture):
         self.assertEqual(suggestion.returncode, 3, suggestion.stdout + suggestion.stderr)
         self.assertIn(f"Suggested document {self.new_doc}\n", suggestion.stdout)
         self.assertIn("Suggested branch merge-main\n", suggestion.stdout)
-        self.assert_success(self.run_command(OLD, NEW, "--keep-doc-branch"))
+        owner = next(row for row in staff.find(kind="showrunner") if row.name == OLD)
+        _ = staff.rename(owner.id, "legacy")
+        self.assert_success(self.run_command("legacy", NEW))
         self.assertEqual(self.git("branch", "--show-current"), "merge-main")
         self.assertEqual(self.git("for-each-ref", "--format=%(refname)", f"refs/heads/{NEW}"), "")
         self.assertEqual(self.git("ls-remote", "origin", f"refs/heads/{NEW}"), "")
@@ -4036,7 +4029,9 @@ class ProductionRenameBranchTests(support.ProductionRenameFixture):
 class ProductionRenameRerunTests(ProductionRenameFixture):
     def test_rename_rerun(self) -> None:
         self.env.update(GIT_AUTHOR_DATE="2026-10-29T12:00:00Z", GIT_COMMITTER_DATE="2026-10-29T12:00:00Z")
-        rename = (OLD, NEW, "--keep-doc-branch")
+        owner = next(row for row in staff.find(kind="showrunner") if row.name == OLD)
+        _ = staff.rename(owner.id, "legacy")
+        rename = ("legacy", NEW)
         with saved_fixture(self.root) as restore:
             self.assert_success(self.run_command(*rename))
             expected = self.outcome()
