@@ -661,6 +661,7 @@ class QueueMoveTests(unittest.TestCase):
                     "move-beside-copy", second.row_id, line.revision, wire.QueueDrop(first.row_id, "before")))
                 assert isinstance(moved, wire.QueueMoved)
                 # The kept place stays after the step it followed, as a waiting step does (List 835).
+                self.assertEqual(moved.line.members, (fixed, replace(second, kept_before=0), first))
                 self.assertEqual([member.row_id for member in moved.line.order()],
                                  [fixed.row_id, second.row_id, first.row_id, "kept:4242-99"])
                 confirmed = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
