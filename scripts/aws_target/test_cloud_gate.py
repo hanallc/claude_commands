@@ -6703,6 +6703,7 @@ print('200', end='')
         with (PlacementFixture() as fixture, ExitStack() as attempt_lock, redirect_stderr(StringIO()),
               mock.patch.dict(os.environ, {'AWS_TARGET_CONFIG': str(self.settings)}),
               mock.patch.object(store, 'host_name', return_value=fixture.server.host),
+              mock.patch.object(fixture.server, '_dispatch_settlement_probe', return_value=None),
               mock.patch.object(cloud_gate, 'run', side_effect=partial(cloud_gate.run, service=service)),
               mock.patch.object(process_stop, 'read_user_unit', side_effect=active_unit) as read_unit,
               mock.patch.object(process_stop, 'subprocess', SimpleNamespace(
