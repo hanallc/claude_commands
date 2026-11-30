@@ -1515,6 +1515,57 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         for enabled, disabled in (("claude1", "claude2"), ("codex2", "codex1")):
             self.assertLess(order.index(labels.index(enabled)), order.index(labels.index(disabled)))
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required to check the Accounts table width.")
+    def test_the_accounts_table_shows_the_credit_switches_at_desktop_width(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        _ = write_config_fixture(conf.path("review_links"), "accounts_quota_warning_percent=10\n")
+        reading = sort_reading()
+        claude2, claude1, claude3, codex1, codex2 = reading.rows
+        credits = agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED,
+                                                 balance_usd=1200.2, spent_usd=40, limit_usd=2000)
+        rows = (replace(claude2, fable_left_percent=100, claude_credit_use=agent_accounts.CreditsOn(),
+                        claude_credits=credits),
+                claude1, claude3, codex1,
+                replace(codex2, weekly_left_percent=0, credit_read_at=AT, credits=1100))
+        history = run_out.AccountReadingHistory({}, {
+            "codex2": [run_out.CreditReading(AT - timedelta(minutes=age), 1200)
+                       for age in range(60, 0, -10)],
+        })
+        with (patch.object(accounts, "read_status",
+                           return_value=replace(reading, rows=rows, zone=ZoneInfo("America/New_York"))),
+              patch.object(run_out, "read_account_history", return_value=history)):
+            page = accounts_page.page()
+        self.assertIn(b">100.0 credits</td>", page)
+        probe = b"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const table=document.querySelector('.accounts-table'),scroll=table.parentElement;
+ const switches=[...table.querySelectorAll('.credit-switch')];
+ const enabled=table.querySelector('[data-account-sort=enabled]');
+ const resize=async width=>{
+  frameElement.style.width=width+'px';
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ };
+ try{
+  enabled.click();
+  for(const width of [1196,1440,1920]){
+   await resize(width);
+   const bounds=scroll.getBoundingClientRect();
+   check(scroll.scrollWidth===scroll.clientWidth,width+': the Accounts table fits');
+   check(switches.length===5 && switches.every(button=>button.getBoundingClientRect().right<=bounds.right),
+    width+': each account switch is visible');
+   check(enabled.querySelector('.sort-arrow').getBoundingClientRect().right<=bounds.right,
+    width+': the enabled sort arrow is visible');
+  }
+  await resize(390);
+  check(scroll.scrollWidth>scroll.clientWidth && getComputedStyle(scroll).overflowX==='auto',
+   'the Accounts table scrolls inside its card on a phone');
+  check(document.documentElement.scrollWidth<=innerWidth,'the page fits the phone');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe + b"</body>")), [[]])
+
     def test_claude_credit_cells_show_the_provider_state_amounts_and_read_time(self) -> None:
         stale_after = timedelta(minutes=17)
         _ = write_config_fixture(conf.path("accounts"), f"usage_stale_minutes={stale_after // timedelta(minutes=1)}\n")

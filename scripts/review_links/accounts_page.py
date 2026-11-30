@@ -1549,6 +1549,12 @@ th[aria-sort]:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 left:calc(100% + var(--sort-arrow-gap));transform:translateY(-50%);width:var(--table-font-size);text-align:center;visibility:hidden}
 th.right .sort-arrow{left:auto;right:calc(100% + var(--sort-arrow-gap))}
 th[aria-sort=ascending] .sort-arrow,th[aria-sort=descending] .sort-arrow{visibility:visible}
+@media(min-width:1124px){
+ .card[data-sort-table=accounts]{width:max-content;max-width:calc(100% + (100vw - 1124px) / 2)}
+ .accounts-table{--column-gap:.85rem}
+ .accounts-table td:nth-last-child(2){white-space:normal}
+ .accounts-table .sort-arrow{--sort-arrow-gap:1px;width:auto;font-size:.75rem}
+}
 .left{text-align:left}.right{text-align:right}
 tbody tr td{border-top:1px solid var(--line)}
 .roles-table tbody tr[data-summary] td{border-top:1px solid var(--ink-3)}
