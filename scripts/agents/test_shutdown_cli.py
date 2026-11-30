@@ -545,6 +545,8 @@ def write_pinned_fixture_setting(path: Path, overrides: str = "") -> int:
         return 0
     lines = content.splitlines()
     for assignment in overrides.splitlines():
+        if not assignment.strip() or assignment.lstrip().startswith("#"):
+            continue
         key, _, _ = assignment.partition("=")
         index = next(index for index, line in enumerate(lines) if line.startswith(key + "="))
         lines[index] = assignment
@@ -1360,13 +1362,9 @@ class RetireUnitTests(ShutdownRepositoryFixture):
                   mock.patch.object(subprocess, "run", side_effect=request)):
                 return remove(row, origin)
 
-        environment: dict[str, str] = {}
         if short_timeout:
-            config = self.root / "short-staff.conf"
-            write_text_atomic(config, SHUTDOWN_FIXTURE_SETTINGS["staff"].replace("remote_seconds=20", "remote_seconds=10"))
-            environment["STAFF_CONFIG"] = str(config)
-        with (mock.patch.dict(os.environ, environment),
-              mock.patch.object(staff, "remove_retired_unit", side_effect=remove_through_authority)):
+            _ = write_pinned_fixture_setting(conf.path("staff"), "remote_seconds=10")
+        with mock.patch.object(staff, "remove_retired_unit", side_effect=remove_through_authority):
             code, output = self.retire("--remove-record")
         if not scenario.startswith("caller "):
             return code, output
