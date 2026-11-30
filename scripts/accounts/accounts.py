@@ -1748,6 +1748,8 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
 
 
 def _exec_bare(tool: Literal["claude", "codex"], arguments: list[str]) -> int:
+    override = os.environ.get(f"{tool.upper()}_BIN", "")
+    program = _launch_program(tool, os.environ, override=override) if override else ""
     environment = launch_shell_environment(Path.cwd())
     for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_REMOTE_MEMORY_DIR", "CODEX_HOME",
                  "STAFF_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
@@ -1755,12 +1757,12 @@ def _exec_bare(tool: Literal["claude", "codex"], arguments: list[str]) -> int:
             environment[name] = os.environ[name]
         else:
             _ = environment.pop(name, None)
-    return _exec_agent(tool, _launch_program(tool, environment), arguments, models_registry.agent_environment(environment))
+    return _exec_agent(tool, program or _launch_program(tool, environment), arguments, models_registry.agent_environment(environment))
 
 
-def _launch_program(tool: Literal["claude", "codex"], environment: dict[str, str]) -> str:
+def _launch_program(tool: Literal["claude", "codex"], environment: Mapping[str, str], *, override: str = "") -> str:
     try:
-        return resolve_program(tool, environment=environment)
+        return resolve_program(tool, environment=environment, override=override)
     except OSError as error:
         raise AccountsError(f"accounts: could not start {tool}: {error}") from error
 
