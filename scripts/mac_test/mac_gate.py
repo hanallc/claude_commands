@@ -49,6 +49,8 @@ ATTEMPT_PATTERN = rf'{ATTEMPT_PREFIX}[A-Za-z0-9_]+'
 CHECKOUT_TASK_PREFIX = 'gate:'
 RESULT_PREFIX = 'mac_gate_result='
 CLEANUP_ERROR_PREFIX = 'mac_gate_cleanup_error='
+# Preparation prints this line when the queue places the run. The time limit starts then, not in the queue wait.
+STARTED_PREFIX = 'mac_gate_started='
 QUEUE_COMMAND = (sys.executable, str(Path(__file__).with_name('mac_queue_run.py')))
 MAC_TIME_LIMIT_S = 3600
 HDIUTIL_TIMEOUT_S = 20
@@ -538,6 +540,7 @@ def lifecycle(phase: str, argv_file: Path, folder: Path, full: str) -> int:
     source_attempt = attempt_name(folder)
     attempt_file = argv_file.with_suffix('.json.attempt')
     if phase == 'prepare':
+        print(f'{STARTED_PREFIX}{folder.name}', flush=True)
         remote_attempt = f'{source_attempt}_{uuid4().hex}'
         write_text_atomic(attempt_file, remote_attempt)
     else:
@@ -750,12 +753,15 @@ def run_remote(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limi
             guest_status = cleanup.enter_context(tempfile.TemporaryFile())
             status_fd = guest_status.fileno()
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       text=True, encoding='utf-8', errors='replace', start_new_session=True,
+                                       start_new_session=True,
                                        env={**os.environ, MAC_GATE_EXIT_STATUS_FD: str(status_fd)},
                                        pass_fds=(caller, status_fd))
             with process:
                 try:
-                    output, _ = process.communicate(timeout=MAC_TIME_LIMIT_S)
+                    output = read_queue_output(process, folder)
+                except subprocess.TimeoutExpired as expired:
+                    keep_queue_output((cast(bytes | None, expired.output) or b'') + stop_queue_call(process))
+                    raise
                 except BaseException:
                     with suppress(ProcessLookupError):
                         process_group.send_process_group(process.pid, signal.SIGKILL)
@@ -767,9 +773,11 @@ def run_remote(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limi
             cleanup_error = queue_cleanup_error(lines, folder)
             _ = guest_status.seek(0)
             if was_cancelled or (status and not (cleanup_error and guest_status.read() == b'0\n')):
+                keep_queue_output(output)
                 return queue_failure(lines, folder, status, cancelled=was_cancelled)
             results = [line.removeprefix(RESULT_PREFIX) for line in lines if line.startswith(RESULT_PREFIX)]
             if len(results) != 1:
+                keep_queue_output(output)
                 if status:
                     return queue_failure(lines, folder, status, cancelled=False)
                 return 'The Mac returned no unique gate result'
@@ -778,9 +786,57 @@ def run_remote(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limi
             cloud_gate.validate_run_modules(run, request)
             return MacGateResult(row, run, cleanup_error)
     except subprocess.TimeoutExpired:
-        return f'The Mac queue call exceeded {MAC_TIME_LIMIT_S:g} seconds'
+        return f'The Mac run exceeded {MAC_TIME_LIMIT_S:g} seconds after it started'
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, GateRefused, GraphError, copies.CopyError, scratch.ScratchError) as error:
         return f'The Mac gate could not finish: {error}'
+
+
+def read_queue_output(process: subprocess.Popen[bytes], folder: Path) -> str:
+    """Read the queue call to its end. The time limit starts at the started line, so the queue wait is free."""
+    assert process.stdout is not None
+    output = process.stdout.fileno()
+    started = f'{STARTED_PREFIX}{folder.name}'.encode()
+    readiness = select.poll()
+    readiness.register(output, select.POLLIN)
+    received = bytearray()
+    searched = 0
+    deadline: float | None = None
+    while True:
+        if deadline is None:
+            end = received.rfind(b'\n')
+            if end >= searched:
+                if started in bytes(received[searched:end]).split(b'\n'):
+                    deadline = time.monotonic() + MAC_TIME_LIMIT_S
+                searched = end + 1
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not readiness.poll(remaining * 1000):
+                raise subprocess.TimeoutExpired(process.args, MAC_TIME_LIMIT_S, output=bytes(received))
+        chunk = os.read(output, 65536)
+        if not chunk:
+            break
+        received += chunk
+    _ = process.wait(timeout=None if deadline is None else max(deadline - time.monotonic(), 0))
+    return received.decode('utf-8', errors='replace')
+
+
+def stop_queue_call(process: subprocess.Popen[bytes]) -> bytes:
+    """Stop the queue call as a cancel does, so it runs its cleanup, removes its receipts and returns its place."""
+    with suppress(ProcessLookupError):
+        process.send_signal(signal.SIGINT)
+    try:
+        rest, _ = process.communicate(timeout=MAC_TIME_LIMIT_S)
+    except BaseException:
+        with suppress(ProcessLookupError):
+            process_group.send_process_group(process.pid, signal.SIGKILL)
+        raise
+    return rest
+
+
+def keep_queue_output(output: str | bytes) -> None:
+    """Write the full output of a failed Mac run to stderr, which the caller's run log keeps."""
+    text = output.decode('utf-8', errors='replace') if isinstance(output, bytes) else output
+    print(f'Mac queue output:\n{text}', end='' if text.endswith('\n') else '\n', file=sys.stderr, flush=True)
 
 
 def queue_cleanup_error(lines: list[str], folder: Path) -> str:

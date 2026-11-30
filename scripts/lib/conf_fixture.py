@@ -806,8 +806,8 @@ TEST_CONFIG_DEFAULTS = {
     "test_times.conf": (
         "module_cost_stage_timeout_s=60\n"
         "module_cost_leftover_s=2\n"
-        "top_checkout=~/worktrees/claude-natedev-builds\n"
-        "top_aws_checkout=/var/lib/gate-trial/repo\n"
+        "slowest.claude_commands.showrunner=builds\n"
+        "slowest.claude_commands.aws_checkout=/var/lib/gate-trial/repo\n"
         "coverage_leaf_programs=git\n"
     ),
     "user_zone.conf": (

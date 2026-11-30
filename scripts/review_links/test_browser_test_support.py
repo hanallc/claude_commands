@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +10,8 @@ from typing import cast
 from unittest.mock import patch
 
 from scripts.review_links import browser_test_support
+
+DEV_SHM = "/dev/shm/"
 
 
 class StartRefused(Exception):
@@ -33,6 +36,47 @@ class SharedBrowserEnvironmentTests(unittest.TestCase):
         self.assertNotEqual(process_cache, cache)
         self.assertEqual([(environment.get("XDG_CACHE_HOME"), environment["TEST_BROWSER_VALUE"]) for environment in environments],
                          [(process_cache, "kept")] * 2)
+
+
+
+def dev_shm_files(group: int) -> set[str]:
+    """Name the files directly in DEV_SHM that the processes of one group map or hold open.
+
+    A gate TMPDIR can be under DEV_SHM. Files in that TMPDIR are not shared memory files.
+    """
+    paths: set[str] = set()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            if int((entry / "stat").read_text().rsplit(") ", 1)[1].split()[2]) != group:
+                continue
+            paths.update(line.split(maxsplit=5)[5] for line in (entry / "maps").read_text().splitlines()
+                         if f" {DEV_SHM}" in line)
+            paths.update(os.readlink(descriptor) for descriptor in (entry / "fd").iterdir())
+        except (OSError, IndexError, ValueError):
+            continue
+    files = {path.removesuffix(" (deleted)") for path in paths}
+    return {file for file in files if file.startswith(DEV_SHM) and "/" not in file.removeprefix(DEV_SHM)}
+
+
+@unittest.skipUnless(shutil.which("google-chrome") and Path("/proc/self/maps").exists(), "The test needs Chrome on Linux")
+class ChromeSharedMemoryTests(unittest.TestCase):
+    def test_test_chrome_writes_no_shared_memory_file_to_dev_shm(self) -> None:
+        # A shared memory file stays when Chrome stops before it unlinks the file. A file Chrome never makes cannot stay.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            chrome = browser_test_support.Chrome(root)
+            try:
+                fixture = dev_shm_files(chrome.process.pid)
+            finally:
+                chrome.close()
+            page = browser_test_support.PageChrome("google-chrome", ())
+            try:
+                shared = dev_shm_files(page.process.pid)
+            finally:
+                page.close()
+        self.assertEqual((fixture, shared), (set(), set()))
 
 
 if __name__ == "__main__":

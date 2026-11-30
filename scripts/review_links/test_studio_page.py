@@ -74,9 +74,11 @@ class StudioPageTests(unittest.TestCase):
         self.assertTrue(markup.startswith('<div class="studio-tabs"><div class="record-filter-row" role="group"'
                                           + ' aria-label="Producer" data-filter-row="producer">'))
         self.assertEqual([(value, count) for value, count, _ in tab_parts(markup)],
-                         [("all", "3"), (f"staff:{GHOST}", "1"), (f"staff:{BOB.id}", "0"),
-                          (f"staff:{DWIGHT.id}", "2"), (f"staff:{MORTY.id}", "0")])
+                         [("all", "3"), (f"staff:{BOB.id}", "0"), (f"staff:{DWIGHT.id}", "2"),
+                          (f"staff:{MORTY.id}", "0"), (f"staff:{GHOST}", "1")])
         self.assertIn('<span class="studio-name">dwight</span>', markup)
+        self.assertEqual(tab_parts(markup)[-1][2].rsplit('<span class="studio-name">', 1)[1],
+                         f'{staff.NAME_UNAVAILABLE}</span>', "A producer with no staff row shows a name, never the id.")
         self.assertNotIn(BRAIN.id, markup)
         self.assertNotIn(SHOWRUNNER.id, markup)
 

@@ -152,7 +152,7 @@ from scripts.herdr import herdr_types, message_proof as _message_proof
 from scripts.lib import process_group
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
 from scripts.production import session_staff, staff, unit_lookup, unit_names
-from scripts.lib import agent_program, conf, file_lock, process_start
+from scripts.lib import agent_program, conf, file_lock, process_start, session_folder
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_bytes_atomic
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
@@ -3795,6 +3795,10 @@ def resolve_recipient(
             _print_roster_problems(to, problems, observed, membership)
 
 
+class ClaudeFolderDescriptors(TypedDict, total=False):
+    pass_fds: tuple[int, ...]
+
+
 def run(command: list[str], stdin: str, timeout: float, env: dict[str, str] | None = None,
         cwd: Path | None = None) -> tuple[int | None, str, str]:
     """Run command; (exit code or None on timeout, stdout, stderr).
@@ -3803,8 +3807,12 @@ def run(command: list[str], stdin: str, timeout: float, env: dict[str, str] | No
     supervisor's group, whose whole-job deadline also stops descendants.
     """
     grace = kill_grace()
+    inherited: ClaudeFolderDescriptors = {}
+    if isinstance(env, session_folder.ClaudeLaunchEnvironment) and env.pass_fds:
+        inherited["pass_fds"] = env.pass_fds
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, env=env, cwd=cwd, start_new_session=os.environ.get("SEND_REPEAT_NOTICE_JOB") != "1") as process:
+                          text=True, env=env, cwd=cwd, start_new_session=os.environ.get("SEND_REPEAT_NOTICE_JOB") != "1",
+                          **inherited) as process:
         try:
             out, err = process.communicate(stdin, timeout=timeout)
             return process.returncode, out, err
@@ -4651,13 +4659,16 @@ def relay(message: Message, timeout: float) -> Result:
     # `claude setup-token` token, encrypted behind gpg-agent, stands in for it.
     try:
         token_made = mac_fallback_token.prepare_child(env)
+        launch = session_folder.claude_launch(command[1:])
+        command = [command[0], *launch.arguments]
         relay_env = models_registry.agent_environment(env)
     except mac_fallback_token.TokenDecryptFailed:
         return Result("queued", f"gpg-agent is cold on {machine()}: run github-warmup there")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return Result("failed", f"cannot prepare the relay: {error}")
     command = [str(Path(__file__).resolve().parents[1] / "lib/py"), "-c", RELAY_EXEC, str(STATE / "relay_senders"), message.sender, *command]
-    observed = _bound_relay(message, timeout, command, relay_env, attempt)
+    with session_folder.prepare_launch(launch, relay_env, Path.home()) as folder:
+        observed = _bound_relay(message, timeout, command, folder, attempt)
     if isinstance(observed, unit_lookup.ClaudeSocketAbsent):
         return ConfirmedSocketMiss("queued", observed.reason)
     if isinstance(observed, unit_lookup.SocketUnavailable):
