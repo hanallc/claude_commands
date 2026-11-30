@@ -343,18 +343,17 @@ class RetryAfterAvailability:
     reason: str
 
 
-def confirmed_guest_run(assignment: placement.PlacementAssignment,
-                        evidence: execution_identity.ExecutionEvidence) -> records.ConfirmedGuestRun | None:
+def confirms_guest_run(assignment: placement.PlacementAssignment,
+                       evidence: execution_identity.ExecutionEvidence) -> bool:
     """Use execution evidence that matches the assigned guest and attempt."""
     destination = assignment.destination
     if (destination.target != "mac-linux" or destination.provider != "ssh"
             or not assignment.attempt or not isinstance(evidence, execution_identity.ObservedExecution)):
-        return None
+        return False
     identity = evidence.identity
-    matches = (identity.host == destination.host and identity.pid > 0 and bool(identity.start_time)
-               if isinstance(identity, execution_identity.ProcessExecution)
-               else (identity.target, identity.attempt) == (destination.target, assignment.attempt))
-    return {"target": destination.target, "attempt": assignment.attempt} if matches else None
+    return (identity.host == destination.host and identity.pid > 0 and bool(identity.start_time)
+            if isinstance(identity, execution_identity.ProcessExecution)
+            else (identity.target, identity.attempt) == (destination.target, assignment.attempt))
 
 
 @dataclass(frozen=True)
@@ -4709,6 +4708,7 @@ class AdmissionServer:
         remote: list[records.RunningStep] = []
         # The build runs whose current step runs on another machine (List 718).
         remote_runs: set[tuple[int, str]] = set()
+        now = self.clock.now()
         for key, saved in self.assignments.items():
             assignment = saved.assignment
             report = saved.terminal_report
@@ -4736,32 +4736,45 @@ class AdmissionServer:
                 continue
             identity = request.identity
             guest = assignment.destination.target == "mac-linux"
+            permission = saved.permission
             consumed = (current and self.current_assignments.get(assignment.episode) == key
-                        and isinstance(saved.permission, placement.PermissionConsumed))
-            confirmed = confirmed_guest_run(assignment, evidence) if consumed else None
-            if (consumed and assignment.destination.target == "mac-linux"
-                    and isinstance(saved.confirmed_guest_start, records.ConfirmedGuestStart)):
-                confirmed = records.ConfirmedGuestRun(target=assignment.destination.target, attempt=assignment.attempt)
+                        and isinstance(permission, placement.PermissionConsumed))
+            consumed_at = permission.consumed_at if isinstance(permission, placement.PermissionConsumed) else 0
             local = request.local
             # The guest gate and the AWS gate publish their module counter beside the placement sidecar.
             scaler = assignment.destination.provider == "scaler"
             sidecar = (Path(local.sidecar) if (guest or scaler) and consumed
                        and isinstance(local, wire.LocalAdmissionContext) and local.sidecar else None)
             counter = progress.read_counter(sidecar) if sidecar is not None else progress.NoCounter()
-            use = remote_use.read(sidecar) if sidecar is not None else remote_use.NOT_READ
+            reported_vcpus: int | records.GuestCpuCountUnavailable = records.GuestCpuCountUnavailable()
+            if sidecar is None:
+                use = remote_use.NOT_READ
+            elif guest:
+                use, reported_vcpus = records.read_guest_use(sidecar, assignment.attempt, consumed_at=consumed_at)
+            else:
+                use = remote_use.read(sidecar)
             if isinstance(request.run, wire.RunIdentity):
                 remote_runs.add((request.run.pid, request.run.start_time))
+            confirmed = None
+            if consumed and guest and (isinstance(saved.confirmed_guest_start, records.ConfirmedGuestStart)
+                                       or confirms_guest_run(assignment, evidence)):
+                attempt = assignment.attempt
+                memory = (records.read_guest_memory(sidecar, attempt, now) if sidecar is not None
+                          else records.GuestMemoryUnavailable())
+                vcpus = (records.read_guest_cpu_count(sidecar, attempt) if sidecar is not None
+                         else records.GuestCpuCountUnavailable())
+                confirmed = records.ConfirmedGuest(attempt, memory, vcpus if isinstance(vcpus, int) else reported_vcpus)
             pid: int | records.PidNotRecorded = records.PidNotRecorded()
             if isinstance(evidence, execution_identity.ObservedExecution) and isinstance(evidence.identity, execution_identity.ProcessExecution):
                 pid = evidence.identity.pid
             remote.append(records.RunningStep(identity.session_id, identity.name, identity.step or request.profile.step,
                 identity.folder or request.profile.worktree, 0, records.RemoteMemoryUnavailable("remote memory is unavailable"),
-                pid=pid, started_at=saved.permission.consumed_at if isinstance(saved.permission, placement.PermissionConsumed) else 0,
+                pid=pid, started_at=consumed_at,
                 unit=identity.unit, project=gate.step_project(request.profile.repo), execution=evidence,
                 assignment_host=assignment.destination.host, verify=identity.verify,
                 assignment_target=assignment.destination.target if guest or identity.gate_targets is not None else "",
                 placement_candidates=saved.placement_candidates or self._placement_candidate_reading(request),
-                confirmed_guest_run=confirmed, counter=counter, remote_use=use,
+                confirmed_guest=confirmed, counter=counter, remote_use=use,
                 route=request.route if guest or identity.gate_targets is not None else records.DIRECT_CARGO,
                 job=identity.job if guest or identity.gate_targets is not None else GATE_JOB_NOT_RECORDED,
                 gate_targets=identity.gate_targets,
@@ -8246,7 +8259,7 @@ done
             confirmed = (current
                          and isinstance(saved.state, placement.CurrentAssignment)
                          and isinstance(saved.permission, placement.PermissionConsumed)
-                         and confirmed_guest_run(assignment, evidence) is not None)
+                         and confirms_guest_run(assignment, evidence))
             if (isinstance(evidence, execution_identity.ObservedExecution)
                     and isinstance(evidence.identity, execution_identity.GuestExecution)):
                 if confirmed:
