@@ -2026,31 +2026,26 @@ def _stop_exhausted_codex_accounts(state: State, readings: CodexAlertPassReading
         lookup()
 
 
-def _claude_at_weekly_zero(usage: usage_store.StoredUsage, now: datetime, stale_after: timedelta) -> bool:
-    reading = refusals.usage_reading_with_age("claude", usage, now, stale_after)
-    return (isinstance(reading, refusals.FreshReading) and reading.weekly.left == 0
-            and isinstance(reading.weekly.reset, refusals.KnownReset)
-            and reading.weekly.reset.at - run_out.WEEK <= reading.weekly.at <= now < reading.weekly.reset.at)
-
-
 def _stop_exhausted_claude_accounts(notes: list[AgentNote], selection: ClaudeAccountsInUse,
                                     clock: Callable[[], datetime]) -> list[str]:
     if not role_map.is_role_map_host():
         return []
-    off: dict[str, str] = {}
+    off: dict[str, tuple[str, agent_accounts.CreditsOff]] = {}
     for note in notes:
         label = note_file.parse_account_label(note.label)
         if (isinstance(label, note_file.NumberedAccountLabel) and label.tool == "claude"
-                and isinstance(agent_accounts.claude_credits_setting(label.label), agent_accounts.CreditsOff)
+                and isinstance(credits := agent_accounts.claude_credits_setting(label.label), agent_accounts.CreditsOff)
                 and (login := note.get("login"))):
-            off[login.casefold()] = label.label
+            off[login.casefold()] = (label.label, credits)
     if not off:
         return []
     stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
     usage = usage_store.load()
     now = clock()
-    exhausted = {login: label for login, label in off.items()
-                 if _claude_at_weekly_zero(usage.get(login, {}), now, stale_after)}
+    exhausted = {login: label for login, (label, credits) in off.items()
+                 if isinstance(refusals.claude_weekly_credit_block(credits,
+                     refusals.usage_reading_with_age("claude", usage.get(login, {}), now, stale_after), now),
+                     refusals.KnownReset)}
     if not exhausted:
         return []
 
@@ -2136,10 +2131,11 @@ def _claude_move_protection(busy_groups: set[role_map.ClaudeGroup]) -> ClaudeMov
 def _claude_stop_is_due(owner: agent_accounts.NumberedAccount, now: datetime, stale_after: timedelta) -> bool:
     from scripts.accounts import accounts
 
-    if (not isinstance(agent_accounts.claude_credits_setting(owner.label), agent_accounts.CreditsOff)
-            or accounts.account_identity(owner.home) != owner):
+    credits = agent_accounts.claude_credits_setting(owner.label)
+    if isinstance(credits, agent_accounts.CreditsOn) or accounts.account_identity(owner.home) != owner:
         return False
-    return _claude_at_weekly_zero(usage_store.load().get(owner.login.casefold(), {}), now, stale_after)
+    reading = refusals.stored_reading_with_age("claude", owner.login, now, stale_after)
+    return isinstance(refusals.claude_weekly_credit_block(credits, reading, now), refusals.KnownReset)
 
 
 def _worker_cleanup_target(row: staff.StaffRow, record: staff.StaffSnapshot, scanned: dict[str, list[str]],

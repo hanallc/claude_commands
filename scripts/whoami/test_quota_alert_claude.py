@@ -249,17 +249,24 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
                 stop.assert_not_called()
 
     def test_claude_stop_requires_a_current_zero_reading(self) -> None:
-        stale_after = conf.read("accounts").whole("usage_stale_minutes")
-        old = self.now - timedelta(minutes=stale_after + 1)
+        old = self.now - timedelta(minutes=11)
         note, owner, selection = self.claude_zero_fixture("none", at=old)
+        _ = write_config_fixture(conf.path("accounts"), "usage_stale_minutes=10\n")
         for at, reset, left in ((old, self.now + timedelta(days=1), 0),
                                 (self.now, self.now, 0),
+                                (self.now, self.now + timedelta(days=8), 0),
                                 (self.now, self.now + timedelta(days=1), 1)):
             with self.subTest(at=at, reset=reset, left=left):
                 usage_store.save([Report("Claude", email=owner.login, quotas=[Quota("Weekly", 100 - left, reset)])], at)
                 with mock.patch.object(codex_hard_stop, "stop_live") as stop:
                     _ = self.alert([note], self.now, selection=selection)
                 stop.assert_not_called()
+        usage_store.save([Report("Claude", email=owner.login, quotas=[Quota("Weekly", 100,
+            self.now + timedelta(days=1))])], self.now)
+        with mock.patch.object(quota_alert, "_stop_account", return_value=True) as stop:
+            _ = self.alert([note], self.now, selection=selection)
+        stop.assert_called_once()
+        self.assertEqual(cast(object, stop.call_args.args[1]), owner)
 
     def test_claude_reminder_pushes_once_at_two_percent_without_session_repeat_or_restore(self) -> None:
         _ = conf.path("showrunners").write_text(conf.path("showrunners").read_text().replace("threshold_percent=1", "threshold_percent=2"))

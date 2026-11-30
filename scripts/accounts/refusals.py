@@ -14,7 +14,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 
 
 from scripts.lib import conf, models_registry, registry_rows
-from scripts.whoami import usage_store  # noqa: E402
+from scripts.whoami import agent_accounts, run_out, usage_store  # noqa: E402
 
 @dataclass(frozen=True)
 class KnownReset:
@@ -56,6 +56,23 @@ class StaleReading:
 @dataclass(frozen=True)
 class NoReading:
     pass
+
+
+@dataclass(frozen=True)
+class NoClaudeWeeklyCreditBlock:
+    """The weekly reading and credit setting do not require refusal."""
+
+
+def claude_weekly_credit_block(
+    credits: agent_accounts.CreditUseSetting, reading: FreshReading | StaleReading | NoReading, now: datetime,
+) -> KnownReset | NoClaudeWeeklyCreditBlock:
+    """Return the reset for a current, exhausted weekly window with credits off."""
+    if isinstance(credits, agent_accounts.CreditsOff) and isinstance(reading, FreshReading):
+        weekly = reading.weekly
+        reset = weekly.reset
+        if weekly.left == 0 and isinstance(reset, KnownReset) and reset.at - run_out.WEEK <= weekly.at <= now < reset.at:
+            return reset
+    return NoClaudeWeeklyCreditBlock()
 
 
 def _reading_window(window: usage_store.StoredWindow) -> ReadingWindow:

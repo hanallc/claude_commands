@@ -51,6 +51,9 @@ The expiry template requires current approval before sending.
 Claude sends no weekly session alert, 30-minute repeat, showrunner relay, `Quota restored:` notice or instruction to start no new work. `/quota_ack` and its acknowledgement state are removed. `/quota_refresh` still refreshes readings when the user reports a reset; routing restoration is recorded in the moves journal without a session notice. A scheduled move consumes its entry when its group selection is recorded, keeps the usual safe shutdown/showrunner notices, and sends no phone alert.
 
 When `claude_credit_accounts` excludes an account, the quota pass checks its current weekly reading.
+Numbered account launch preparation uses the same weekly check as the stop.
+The launch and its preview report a refusal with the reset in the user zone.
+A stale or missing reading permits launch preparation. Credit use on also permits launch preparation.
 A zero reading for a known future reset triggers the prepared move check for its groups on natedev.
 The move keeps the configured order, hold, and target checks.
 The stop runs on natedev only.

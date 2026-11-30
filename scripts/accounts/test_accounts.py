@@ -2317,6 +2317,76 @@ class AccountsTests(unittest.TestCase):
             self.assertIn("claude3 has no sign-in on this machine", result.reason)
             usage.assert_not_called()
 
+    def seed_claude_credit_check(self, *, setting: str = "none", age_minutes: int = 0,
+                                 weekly: float = 0, five_hour: float = 100) -> tuple[datetime, datetime]:
+        self.login_directory("claude3", "credit-check@example.invalid")
+        _ = write_config_fixture(conf.path("accounts"),
+            f"claude_credit_accounts={setting}\nusage_stale_minutes=10\n"
+            + "login_probe_directory=/tmp\nlogin_probe_timeout_seconds=120\n")
+        now = datetime.now(timezone.utc)
+        at = (now - timedelta(minutes=age_minutes)).isoformat()
+        reset = now + timedelta(days=2)
+        with usage_store.read_lock():
+            usage_store.write({"credit-check@example.invalid": usage_store.StoredUsage(
+                weekly=usage_store.StoredWindow(left=weekly, at=at, resets=reset.isoformat()),
+                five_hour=usage_store.StoredWindow(left=five_hour, at=at, resets=(now + timedelta(hours=2)).isoformat()),
+                credits=usage_store.StoredCredits(balance="10", at=at),
+            )})
+        return now, reset
+
+    def test_move_target_refuses_fresh_zero_with_credit_use_off_and_a_positive_balance(self) -> None:
+        for weekly, five_hour, window in ((0, 100, "weekly"), (100, 0, "5-hour")):
+            with self.subTest(window=window):
+                now, _ = self.seed_claude_credit_check(weekly=weekly, five_hour=five_hour)
+                result = accounts.check_move_target("claude3", now)
+                assert isinstance(result, accounts.MoveRefused)
+                self.assertIn("claude3", result.reason)
+                self.assertIn(window, result.reason)
+                self.assertIsInstance(accounts.pick("claude", now), accounts.NoAccountWithRoom)
+
+    def test_move_target_accepts_fresh_zero_with_credit_use_on_and_a_positive_balance(self) -> None:
+        for weekly, five_hour in ((0, 100), (100, 0)):
+            with self.subTest(weekly=weekly, five_hour=five_hour):
+                now, _ = self.seed_claude_credit_check(setting="claude3", weekly=weekly, five_hour=five_hour)
+                self.assertEqual(accounts.check_move_target("claude3", now),
+                    accounts.MoveTargetReady(accounts.NamedAccount("claude3", accounts.account_dir("claude3"))))
+
+    def test_exec_refuses_fresh_weekly_zero_with_credit_use_off(self) -> None:
+        _, reset = self.seed_claude_credit_check()
+        local = reset.astimezone(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d %H:%M %z")
+        reason = "accounts: claude3 has credit use off and no weekly usage left. " + f"Weekly usage resets at {local}."
+        with patch.object(accounts, "launch_shell_environment") as shell:
+            for arguments in (("claude3",), ("claude3", "-p", "hello"), ("--probe", "claude3", "-p", "hello")):
+                with self.subTest(arguments=arguments):
+                    self.assertEqual(self.run_cli("exec", *arguments), (2, "", reason + "\n"))
+        shell.assert_not_called()
+
+    def test_group_launch_and_preview_return_the_weekly_credit_refusal(self) -> None:
+        _ = self.seed_claude_credit_check()
+        selected = accounts.NamedAccount("claude3", accounts.account_dir("claude3"))
+        preview = accounts.prepared_account_preview("claude3", resume=True)
+        assert isinstance(preview, accounts.AccountRefused)
+        with (patch.object(accounts, "role_account", return_value=selected),
+              patch.object(accounts, "_repair_shared_links") as repair):
+            self.assertEqual(accounts.prepared_account("unit", resume=False), preview)
+            with self.assertRaises(accounts.AccountsError) as refused:
+                _ = accounts.account_for_group_launch("unit", resume=True)
+        self.assertEqual(str(refused.exception), preview.reason)
+        repair.assert_not_called()
+
+    def test_launch_allows_stale_weekly_zero_with_credit_use_off(self) -> None:
+        _ = self.seed_claude_credit_check(age_minutes=11)
+        self.assertIsInstance(accounts.prepared_account("claude3", resume=False), accounts.PreparedAccount)
+
+    def test_launch_allows_no_weekly_reading_with_credit_use_off(self) -> None:
+        _ = self.seed_claude_credit_check()
+        usage_store.store_file().unlink()
+        self.assertIsInstance(accounts.prepared_account("claude3", resume=False), accounts.PreparedAccount)
+
+    def test_launch_allows_fresh_weekly_zero_with_credit_use_on(self) -> None:
+        _ = self.seed_claude_credit_check(setting="claude3")
+        self.assertIsInstance(accounts.prepared_account("claude3", resume=False), accounts.PreparedAccount)
+
     def test_prepared_account_named_ready_returns_only_launch_changes_without_exec(self) -> None:
         self.login_directory("claude2", "main@example.invalid", default=True)
         self.login_directory("claude3", "unit@example.invalid")
@@ -7276,6 +7346,15 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
             self.assertEqual(accounts.renew_login("claude2"),
                              accounts.LoginRenewalFailed("usage still shows no login token"))
+
+    def test_login_renewal_reports_the_probes_weekly_credit_refusal(self) -> None:
+        _ = self.seed_claude_credit_check()
+        code, _, reason = self.run_cli("exec", "--probe", "claude3", "-p", "hello")
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], code, b"private output", b"private detail\n" + reason.encode())) as probe:
+            self.assertEqual(accounts.renew_login("claude3"), accounts.LoginRenewalFailed(reason.rstrip("\n")))
+        probe.assert_called_once()
+        self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_missing_login_token_has_an_actionable_cause_in_table_and_json_on_both_machines(self) -> None:

@@ -1494,8 +1494,15 @@ class PreparedAccount:
 
 @dataclass(frozen=True)
 class AccountRefused:
-    """The launch account could not be resolved."""
+    """The account cannot start the requested launch."""
     reason: str
+
+
+_CLAUDE_WEEKLY_CREDIT_REASON = " has credit use off and no weekly usage left. Weekly usage resets at "
+_CLAUDE_WEEKLY_CREDIT_LINE = re.compile(
+    rb"accounts: claude[1-9][0-9]*" + re.escape(_CLAUDE_WEEKLY_CREDIT_REASON.encode("ascii"))
+    + rb"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} [+-][0-9]{4}\.",
+)
 
 
 def prepared_account(label: str, *, resume: bool) -> PreparedAccount | AccountRefused:
@@ -1520,6 +1527,16 @@ def _prepared_account(label: str, *, resume: bool, repair: bool) -> PreparedAcco
             selected = NamedAccount(parsed.label, account_dir(parsed.label))
     except AccountsError as error:
         return AccountRefused(str(error))
+    identity = account_identity(selected.dir)
+    if isinstance(identity, agent_accounts.NumberedAccount):
+        credits = agent_accounts.claude_credits_setting(identity.label)
+        if isinstance(credits, agent_accounts.CreditsOff):
+            now = datetime.now(timezone.utc)
+            reading = refusals.stored_reading("claude", identity.login, now)
+            reset = refusals.claude_weekly_credit_block(credits, reading, now)
+            if isinstance(reset, KnownReset):
+                reset_at = reset.at.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M %z")
+                return AccountRefused(f"accounts: {identity.label}{_CLAUDE_WEEKLY_CREDIT_REASON}{reset_at}.")
     if repair:
         for problem in _repair_shared_links(selected.dir, main_config_dir().absolute(), SHARED, ALWAYS_LINKED):
             account_anomaly(problem)
@@ -1690,8 +1707,11 @@ def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAcco
     except OSError:
         return LoginRenewalFailed("probe could not start")
     if probe.returncode != 0:
-        # The exec wrapper uses status 2 when it cannot find the program.
+        # The exec wrapper prints its refusal last. Accept only the quota line.
         if probe.returncode == 2:
+            line = (probe.stderr or b"").rstrip(b"\r\n").rsplit(b"\n", 1)[-1].rstrip(b"\r")
+            if _CLAUDE_WEEKLY_CREDIT_LINE.fullmatch(line):
+                return LoginRenewalFailed(line.decode("ascii"))
             try:
                 _ = resolve_program("claude")
             except FileNotFoundError as error:
@@ -3570,11 +3590,14 @@ def check_move_target(target: str, now: datetime, *, repair: bool = True, accoun
         return identity
     reading = refusals.stored_reading("claude", identity.login, now)
     if isinstance(reading, FreshReading):
+        setting = agent_accounts.claude_credits_setting(destination.label)
         try:
             credits = float(reading.credits or "0")
         except ValueError:
             credits = 0.0
-        if reading.credits != "unlimited" and (not math.isfinite(credits) or credits <= 0):
+        if isinstance(setting, agent_accounts.CreditsOff) or (
+            reading.credits != "unlimited" and (not math.isfinite(credits) or credits <= 0)
+        ):
             for name, window in (("weekly", reading.weekly), ("5-hour", reading.five_hour)):
                 if isinstance(window, ReadingWindow) and window.left <= 0:
                     reset = (window.reset.at.astimezone(user_zone()).strftime("%a %-I:%M %p")
