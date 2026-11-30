@@ -682,7 +682,9 @@ class ShutdownRepositoryFixture(unittest.TestCase):
         builder.root = root
         with mock.patch.dict(os.environ, {"HOME": str(root)}):
             builder.build_repository()
-        return root.rename(root.with_name("snapshot"))
+        snapshot = root.with_name("snapshot")
+        _ = root.rename(snapshot)
+        return snapshot
 
     def bind_repository(self) -> None:
         self.checkout = self.root / "checkout"
