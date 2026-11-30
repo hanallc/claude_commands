@@ -44,7 +44,7 @@ from scripts.build_queue.admission_wire import CloudGroup, NoCloudGroup, NO_CLOU
 from scripts.build_queue.placement import Available as Available, Unavailable as Unavailable
 from scripts.lib import cancellation, git_index, process_stop
 from scripts.build_targets import target_config
-from scripts.buildlog import store
+from scripts.buildlog import index as buildlog_index, store
 from scripts.lib import conf
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.lib.process_start import process_start, Started, Unreadable
@@ -695,6 +695,18 @@ def gate_startup_seconds(directory: Path, now: float, window_seconds: int) -> fl
     return median(seconds) if seconds else GateStartupUnmeasured()
 
 
+def recorded_module_seconds(modules: Sequence[str]) -> dict[str, float]:
+    """Read each module's median wall time from earlier AWS gate runs, so the box starts the slowest module first.
+
+    No readable record gives an empty map, and the box then starts the modules in name order.
+    """
+    try:
+        with closing(sqlite3.connect(buildlog_index.read_only_path_uri(buildlog_index.index_path()), uri=True)) as connection:
+            return gate_record.module_seconds(connection, modules, store.CLOUD_GATE_PLACE)
+    except (OSError, sqlite3.Error):
+        return {}
+
+
 @final
 class GateWorker:
     """Own one durable launch, result transfer, and confirmed termination."""
@@ -1208,6 +1220,8 @@ class GateWorker:
                 links['source'] = url('GET', ledger.text(request, 'source_key'))
             if request.get('task') == 'paired':
                 links['paired'] = 'true'
+            if (folder / 'module_seconds.json').is_file():
+                links['module_seconds'] = url('GET', 'requests/' + ledger.text(request, 'attempt') + '.module_seconds.json')
             policy = read_settings(self.settings_path)
             tags = [{'Key': 'GateDeployment', 'Value': ledger.text(deployment, 'deployment_id')},
                     {'Key': 'Workload', 'Value': 'cloud-claude-gate'}, {'Key': 'Name', 'Value': 'cloud-claude-gate'}, {'Key': 'GateAttempt', 'Value': ledger.text(request, 'attempt')},
@@ -1359,6 +1373,10 @@ class GateWorker:
                     self.upload(bucket, ledger.text(request, 'source_key'), folder / 'source.bundle')
                 self.upload(bucket, 'requests/' + attempt + '.json', folder / 'request.json')
                 self.upload(bucket, 'requests/' + attempt + '.guest.py', guest)
+                if seconds := recorded_module_seconds(cast(list[str], request['modules'])):
+                    timings = folder / 'module_seconds.json'
+                    _ = timings.write_text(json.dumps(seconds, sort_keys=True))
+                    self.upload(bucket, 'requests/' + attempt + '.module_seconds.json', timings)
         return self.launch(folder, request, deployment)
 
     def execute(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> dict[str, object]:
