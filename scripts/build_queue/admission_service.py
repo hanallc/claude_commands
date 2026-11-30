@@ -50,6 +50,7 @@ from scripts.build_queue import admission_code
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import ci_job_start
+from scripts.build_queue import named_machines
 from scripts.build_queue import placement
 from scripts.build_queue import step_estimator
 from scripts.build_queue import progress_profile as progress
@@ -2726,7 +2727,8 @@ class AdmissionServer:
                  host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] | None = None,
                  trace_policy: memory_trace.MemoryTracePolicy | memory_trace.TracesOff = memory_trace.TRACES_DISABLED,
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
-                 scaler_reader: ScalerReader | None = None) -> None:
+                 scaler_reader: ScalerReader | None = None,
+                 caller_role: Callable[[int], named_machines.CallerRole] | None = None) -> None:
         from scripts.mac_test import offload
 
         state_dir = state_dir.resolve()
@@ -2740,6 +2742,9 @@ class AdmissionServer:
         self.job_start_reader: Callable[[wire.Owner], records.CiJobStart] = (job_start_reader if job_start_reader is not None
             else lambda owner: ci_job_start.read_queue_job_start(owner.pid, owner.start_time, proc.path))
         self.fault: Callable[[str], None] = fault
+        # List 845: a request that names machines needs a showrunner session on the peer's process chain.
+        self.caller_role: Callable[[int], named_machines.CallerRole] = (caller_role if caller_role is not None
+            else lambda pid: named_machines.local_caller_role(pid, proc.path))
         self.socket_path: Path = socket_path if socket_path is not None else wire.admission_socket_path()
         self.waiters: dict[str, WaitingAdmission] = {}
         self.verify_run_slots: dict[str, VerifyRunSlot] = {}
@@ -8312,6 +8317,14 @@ done
             self._publish_replies(self._project_replies(self._queue_order()))
         return [self._placement_status(assignment, check_lifetime=False)]
 
+    def _named_machine_refusal(self, request: wire.Request, connection: Connection | NoConnection) -> str:
+        """Refuse named machines unless the peer's process chain proves a showrunner session."""
+        if isinstance(connection, NoConnection) or not (machines := named_machines.requested_machines(request)):
+            return ""
+        pid, _, _ = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        role = self.caller_role(pid)
+        return named_machines.refusal(machines, role) if isinstance(role, named_machines.NotShowrunner) else ""
+
     def _authorize(self, request: wire.Request, uid: int) -> str:
         if isinstance(request, (status_wire.PlacementStatusRequest, status_wire.ParentGateTargets)):
             return ""
@@ -8523,7 +8536,7 @@ done
     def _handle_request(self, request: wire.Request, connection: Connection | NoConnection
                         ) -> list[wire.Reply]:
         uid = peer_uid(connection)
-        refusal = self._authorize(request, uid)
+        refusal = self._authorize(request, uid) or self._named_machine_refusal(request, connection)
         if refusal:
             return [wire.Refused(refusal)]
         if isinstance(request, status_wire.PlacementStatusRequest):

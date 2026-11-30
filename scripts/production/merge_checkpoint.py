@@ -2541,8 +2541,9 @@ def run_batch_probes(red: BatchRed, commits: Sequence[str]) -> tuple[subprocess.
                 locks = (*outer, *(fd for fd in copies.COMMAND_LOCKS.get() if fd not in before))
                 command = checkpoint_gate.batch_module_command(red.red[0], checkout, tree)
                 assert command is not None
-                targets = checkpoint_gate.checkpoint_gate_targets(command, tree)
-                submitted = checkpoint_gate.gate_step_command(command, tree, targets, locks)
+                # Stop the batch here when no configured target can run the probe; gate-step selects the same targets.
+                _ = checkpoint_gate.checkpoint_gate_targets(command, tree)
+                submitted = checkpoint_gate.gate_step_command(command, tree, locks)
                 probes.append((commit, checkpoint_gate.CheckpointTestStep("batch module probe", command, tree),
                                checkpoint_gate.GateStepLaunch(submitted, tree, locks, dict(os.environ))))
             results = checkpoint_gate.run_gate_step_commands([launch for _, _, launch in probes])
