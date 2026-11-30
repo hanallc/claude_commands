@@ -177,7 +177,7 @@ class CodexHardStopTests(unittest.TestCase):
             ProcessLifetime(pid, "fixture-start"), pid)) for pid in report.killed])
         close.assert_called_once_with()
 
-    def test_mac_rechecks_the_request_deadline_before_each_signal(self) -> None:
+    def test_mac_rechecks_the_request_channel_before_each_signal(self) -> None:
         root = self.enterContext(isolated_hard_stop())
         shutdown = root / "shutdown.conf"
         _ = shutdown.write_text("# whole: 1..\nkill_grace_seconds=2\n")
@@ -189,18 +189,22 @@ class CodexHardStopTests(unittest.TestCase):
         reader = mock.Mock(pids=mock.Mock(return_value=pids), identity=mock.Mock(side_effect=targets.__getitem__),
                            executable=mock.Mock(return_value="/opt/claude"),
                            arguments=mock.Mock(return_value=payload), exits=mock.Mock(return_value={pids[0]}))
-        kill = mock.Mock()
-        reader.kill = kill
-        deadline = codex_hard_stop.MacStopSignalDeadline(50)
-        seconds = iter((49.0, 50.0))
-        clock = SimpleNamespace(time=seconds.__next__, monotonic=time.monotonic)
-        with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
-              mock.patch.object(codex_hard_stop, "MacClaudeProcesses", return_value=reader),
-              mock.patch.object(conf, "read", return_value=conf.read(shutdown)),
-              mock.patch.object(agent_program, "installed_claude_script",
-                                return_value=agent_program.ClaudeScriptUnavailable.NO_INSTALLED_SCRIPT),
-              mock.patch.object(codex_hard_stop, "time", clock)):
-            report = codex_hard_stop.stop_live(home, agent="claude", mac_signal_deadline=deadline)
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        os.set_blocking(read, False)
+        with os.fdopen(write, "wb") as sender:
+            def close_after_signal(_target: codex_hard_stop.MacSignalTarget) -> None:
+                sender.close()
+
+            kill = mock.Mock(side_effect=close_after_signal)
+            reader.kill = kill
+            with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
+                  mock.patch.object(codex_hard_stop, "MacClaudeProcesses", return_value=reader),
+                  mock.patch.object(agent_program, "installed_claude_script",
+                                    return_value=agent_program.ClaudeScriptUnavailable.NO_INSTALLED_SCRIPT),
+                  mock.patch.object(conf, "read", return_value=conf.read(shutdown))):
+                report = codex_hard_stop.stop_live(home, agent="claude",
+                    mac_request_channel=codex_hard_stop.MacStopRequestChannel(read))
         kill.assert_called_once_with(targets[pids[0]])
         self.assertEqual(report.killed, pids[:1])
         self.assertEqual([failure.pid for failure in report.failures], [pids[1]])

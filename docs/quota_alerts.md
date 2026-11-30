@@ -53,8 +53,11 @@ Claude sends no weekly session alert, 30-minute repeat, showrunner relay, `Quota
 When `claude_credit_accounts` excludes an account, the quota pass checks its current weekly reading.
 A zero reading for a known future reset triggers the prepared move check for its groups on natedev.
 The move keeps the configured order, hold, and target checks.
-natedev decides which processes can stop on both machines.
-It stops verified Claude processes on the exhausted account unless a move covers them.
+natedev uses Accounts stored status to read the Mac's saved weekly readings by login.
+It uses the newest fresh reading for both the prepared move check and the stop decision.
+When observation times match, a reading above zero prevents a stop.
+If the Mac usage read fails, natedev uses its local readings and defers Mac stops.
+natedev stops verified Claude processes on the exhausted account unless a move covers them.
 natedev stops its local processes first.
 It sends the Mac the account home and the protected sessions through the account command transport.
 A committed selection away from the exhausted account protects the Mac members of that group.
@@ -65,8 +68,8 @@ It skips processes with an authentication, provider, or network override.
 It uses the same variable names as the Mac token relay, including `CLAUDE_CODE_USE_FOUNDRY`.
 It checks only whether each variable is present.
 
-natedev holds the group selection claims during the stop requests.
-If the SSH reply is lost, natedev holds the claims until the request expires.
+natedev holds the group selection claims until the SSH process for the request exits.
+At the local time limit, natedev ends and reaps SSH before it releases the claims.
 If a group move holds its lock, the pass defers that group's members.
 If the staff record is unreadable, the pass reports the failure once and defers processes with uncertain move coverage.
 natedev checks the credit policy again before each stop request.
@@ -78,7 +81,7 @@ For Node-based Claude, the Mac resolves the script path in the process arguments
 That path must match the installed Claude Code script from the Mac PATH.
 The Mac checks the start time and signals the verified PID version.
 The local pass records the process lifetimes before it sends SIGKILL.
-The Mac checks the request deadline before each signal.
+Before each signal, the Mac checks its SSH input for EOF without a wait.
 natedev logs each reported signal.
 The Mac uses kqueue to confirm each exit.
 natedev retains unresolved local lifetimes for a later pass.

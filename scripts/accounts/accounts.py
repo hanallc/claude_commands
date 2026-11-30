@@ -531,6 +531,7 @@ class CommandLine(argparse.Namespace):
     direction: McpDirection = "off"
     counts_lock: int = -1
     claude_stop_request: str = ""
+    claude_weekly_logins: Sequence[str] = ()
     move_log: Path = Path()
 
 
@@ -4465,6 +4466,50 @@ def claude_status_labels_on_both_machines() -> frozenset[str]:
     return local | labels
 
 
+def _stored_claude_weekly(logins: Collection[str]) -> dict[str, usage_store.StoredUsage]:
+    stored = usage_store.load()
+    readings: dict[str, usage_store.StoredUsage] = {}
+    for login in logins:
+        key = usage_store.key("Claude", login)
+        if "weekly" in (usage := stored.get(key, {})):
+            readings[key] = {"weekly": usage["weekly"]}
+            if "weekly_fable" in usage:
+                readings[key]["weekly_fable"] = usage["weekly_fable"]
+    return readings
+
+
+def _decode_mac_weekly_window(window: object) -> usage_store.StoredWindow:
+    if not isinstance(window, dict):
+        raise ValueError("invalid Mac Claude weekly window")
+    fields = cast(dict[str, object], window)
+    left, at, resets = fields.get("left"), fields.get("at"), fields.get("resets")
+    if (not isinstance(left, (int, float)) or isinstance(left, bool) or not 0 <= left <= 100
+            or not isinstance(at, str) or _stored_time(at) is None
+            or not isinstance(resets, str) or (resets and _stored_time(resets) is None)):
+        raise ValueError("invalid Mac Claude weekly window")
+    return {"left": left, "at": at, "resets": resets}
+
+
+def read_mac_claude_weekly(logins: Collection[str]) -> dict[str, usage_store.StoredUsage]:
+    """Read the Mac's saved weekly windows for the requested logins."""
+    requested = frozenset(usage_store.key("Claude", login) for login in logins)
+    if not requested:
+        return {}
+    command = ("status", "--stored", "--json", *(f"--claude-weekly-login={login}" for login in sorted(requested)))
+    value = cast(object, json.loads(role_map.ssh_role_map(command, machine="mac")))
+    if not isinstance(value, dict):
+        raise ValueError("invalid Mac Claude usage reply")
+    readings: dict[str, usage_store.StoredUsage] = {}
+    for login, usage in cast(dict[str, object], value).items():
+        if login not in requested or not isinstance(usage, dict):
+            raise ValueError("invalid Mac Claude usage reply")
+        fields = cast(dict[str, object], usage)
+        readings[login] = {"weekly": _decode_mac_weekly_window(fields.get("weekly"))}
+        if "weekly_fable" in fields:
+            readings[login]["weekly_fable"] = _decode_mac_weekly_window(fields["weekly_fable"])
+    return readings
+
+
 def account_statuses() -> list[AccountStatus]:
     """Inspect numbered folders and show noted accounts not yet set up."""
     statuses: list[AccountStatus] = []
@@ -8022,7 +8067,7 @@ def _parser() -> argparse.ArgumentParser:
     _ = next_hold.add_argument("next_position", type=position)
     _ = next_hold.add_argument("hold_mode", type=next_moves.parse_hold_mode)
     _ = next_hold.add_argument("--expect", dest="next_expect", nargs=2, default=[], metavar=("PERCENT", "TARGET"))
-    parser.set_defaults(action="status", as_json=False, stored=False)
+    parser.set_defaults(action="status", as_json=False, stored=False, claude_weekly_logins=())
     _ = parser.add_argument("--detail", action="store_true")
     for action in ("setup", "check"):
         command = commands.add_parser(action)
@@ -8037,6 +8082,7 @@ def _parser() -> argparse.ArgumentParser:
     status = commands.add_parser("status")
     _ = status.add_argument("--json", dest="as_json", action="store_true")
     _ = status.add_argument("--stored", action="store_true")
+    _ = status.add_argument("--claude-weekly-login", dest="claude_weekly_logins", action="append", default=[], help=argparse.SUPPRESS)
     _ = status.add_argument("--detail", action="store_true", default=argparse.SUPPRESS)
     placer = commands.add_parser("placement")
     _ = placer.add_argument("--explain", action="store_true")
@@ -8103,6 +8149,8 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
     options = cast(CommandLine, parser.parse_args(argv))
     if options.as_json and options.detail:
         parser.error("--json and --detail cannot be used together")
+    if options.action == "status" and options.claude_weekly_logins and not (options.stored and options.as_json):
+        parser.error("--claude-weekly-login requires --stored and --json")
     if hasattr(options, "label"):
         options.label = note_file.canonical_label(options.label)
     try:
@@ -8111,7 +8159,7 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
 
             try:
                 request = codex_hard_stop.MacClaudeStopRequest.decode(options.claude_stop_request)
-                print(json.dumps(asdict(codex_hard_stop.run_mac_claude_stop(request))))
+                print(json.dumps(asdict(codex_hard_stop.run_mac_claude_stop(request, sys.stdin.fileno()))))
             except (OSError, ValueError) as error:
                 raise AccountsError(f"accounts: Mac Claude stop: {error}") from error
             return 0
@@ -8284,6 +8332,9 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 print(problem)
             return 1 if problems else 0
         if options.action == "status":
+            if options.claude_weekly_logins:
+                print(json.dumps(_stored_claude_weekly(options.claude_weekly_logins)))
+                return 0
             source: UsageSource = StoredUsageOnly() if options.stored else RefreshStaleUsage()
             diagnostics = StatusDiagnostics()
             diagnostic_scope = _status_diagnostics.set(diagnostics)

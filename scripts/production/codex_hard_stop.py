@@ -14,7 +14,7 @@ import sys
 import time
 from collections.abc import Callable
 from contextlib import ExitStack, closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast, final
@@ -48,17 +48,27 @@ class StopWithoutMoveGuard(Enum):
     REQUESTED = "the caller does not check Claude move coverage"
 
 
-class StopWithoutSignalDeadline(Enum):
-    LOCAL = "a local stop has no transport deadline"
+class StopWithoutRequestChannel(Enum):
+    LOCAL = "a local stop has no request channel"
 
 
-@dataclass(frozen=True)
-class MacStopSignalDeadline:
-    at: float
+@dataclass
+class MacStopRequestChannel:
+    descriptor: int
+    _revoked: bool = field(default=False, init=False)
 
-    def verify_current(self) -> None:
-        if time.time() >= self.at:
-            raise PermissionError("the Mac stop request expired")
+    def verify_open(self) -> None:
+        """The channel can close between this check and the signal."""
+        if not self._revoked:
+            try:
+                _ = os.read(self.descriptor, 1)
+            except BlockingIOError:
+                return
+            except OSError:
+                self._revoked = True
+                raise
+            self._revoked = True
+        raise PermissionError("the Mac stop request channel closed")
 
 
 class WorkerCleanupTarget(TypedDict):
@@ -351,11 +361,11 @@ def stop_live(home: Path, *,
               move_guard: Callable[[AccountProcess], bool] | StopWithoutMoveGuard = StopWithoutMoveGuard.REQUESTED,
               before_signal: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED,
               after_signals: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED,
-              mac_signal_deadline: MacStopSignalDeadline | StopWithoutSignalDeadline = StopWithoutSignalDeadline.LOCAL
+              mac_request_channel: MacStopRequestChannel | StopWithoutRequestChannel = StopWithoutRequestChannel.LOCAL
               ) -> HardStopReport:
     """Verify account processes, send SIGKILL, and check their exits."""
     if sys.platform == "darwin" and agent == "claude":
-        return _stop_mac_claude(home, move_guard, before_signal, after_signals, mac_signal_deadline)
+        return _stop_mac_claude(home, move_guard, before_signal, after_signals, mac_request_channel)
     if not supported():
         raise HardStopUnsupported("the host does not support Linux pidfd stop")
     root = proc_root()
@@ -569,7 +579,7 @@ def _mac_claude_match(payload: bytes, executable: str, target: MacSignalTarget,
 def _stop_mac_claude(home: Path, move_guard: Callable[[AccountProcess], bool] | StopWithoutMoveGuard,
                      before_signal: AccountCleanupStep | StopWithoutCleanup,
                      after_signals: AccountCleanupStep | StopWithoutCleanup,
-                     signal_deadline: MacStopSignalDeadline | StopWithoutSignalDeadline) -> HardStopReport:
+                     request_channel: MacStopRequestChannel | StopWithoutRequestChannel) -> HardStopReport:
     account = _account_directory(home)
     grace = conf.read("shutdown").whole("kill_grace_seconds")
     reader = MacClaudeProcesses()
@@ -613,8 +623,8 @@ def _stop_mac_claude(home: Path, move_guard: Callable[[AccountProcess], bool] | 
                 raise PermissionError("the macOS process arguments changed before the signal") from error
             if isinstance(verified, ProcessNotEligible):
                 raise PermissionError("the macOS process no longer matches the account and agent")
-            if isinstance(signal_deadline, MacStopSignalDeadline):
-                signal_deadline.verify_current()
+            if isinstance(request_channel, MacStopRequestChannel):
+                request_channel.verify_open()
             reader.kill(target)
 
         report = _signal_matches(tuple(checked), signal_match, before_signal, after_signals)
@@ -660,27 +670,24 @@ class MacClaudeStopRequest:
     home_name: str
     login: str
     protection: ClaudeMoveProtection
-    signal_deadline: MacStopSignalDeadline
 
     def encode(self) -> str:
         return json.dumps({"home": self.home_name, "login": self.login,
                            "protected_sessions": sorted(self.protection.sessions),
-                           "staff_coverage_unverified": self.protection.staff_coverage_unverified,
-                           "signal_before": self.signal_deadline.at})
+                           "staff_coverage_unverified": self.protection.staff_coverage_unverified})
 
     @classmethod
     def decode(cls, text: str) -> MacClaudeStopRequest:
         fields = _mac_stop_object(cast(object, json.loads(text)))
+        if "signal_before" in fields:
+            raise ValueError("the Mac stop request uses a clock deadline")
         home, login = fields.get("home"), fields.get("login")
         sessions, unknown = fields.get("protected_sessions"), fields.get("staff_coverage_unverified")
-        deadline = fields.get("signal_before")
         if (not isinstance(home, str) or not re.fullmatch(r"\.claude[0-9]*", home)
                 or not isinstance(login, str) or not login or not isinstance(unknown, bool)
-                or not isinstance(sessions, list) or not all(isinstance(item, str) for item in cast(list[object], sessions))
-                or not isinstance(deadline, (float, int)) or isinstance(deadline, bool) or not math.isfinite(deadline)):
+                or not isinstance(sessions, list) or not all(isinstance(item, str) for item in cast(list[object], sessions))):
             raise ValueError("invalid Mac Claude stop request")
-        return cls(home, login, ClaudeMoveProtection(frozenset(cast(list[str], sessions)), unknown),
-                   MacStopSignalDeadline(deadline))
+        return cls(home, login, ClaudeMoveProtection(frozenset(cast(list[str], sessions)), unknown))
 
 
 def _mac_stop_object(value: object) -> dict[str, object]:
@@ -689,13 +696,15 @@ def _mac_stop_object(value: object) -> dict[str, object]:
     return cast(dict[str, object], value)
 
 
-def run_mac_claude_stop(request: MacClaudeStopRequest) -> HardStopReport:
+def run_mac_claude_stop(request: MacClaudeStopRequest, stdin: int) -> HardStopReport:
     """Check one home and apply the stop authorized by natedev."""
     from scripts.whoami import agent_accounts
 
     if sys.platform != "darwin":
         raise OSError("the Claude stop command requires macOS")
-    request.signal_deadline.verify_current()
+    os.set_blocking(stdin, False)
+    channel = MacStopRequestChannel(stdin)
+    channel.verify_open()
     home = Path.home() / request.home_name
     try:
         _ = home.stat()
@@ -715,7 +724,7 @@ def run_mac_claude_stop(request: MacClaudeStopRequest) -> HardStopReport:
     report = HardStopReport((), ())
     if same_login():
         report = stop_live(home, agent="claude", move_guard=request.protection.protects,
-            before_signal=verify_home_before_signal, mac_signal_deadline=request.signal_deadline)
+            before_signal=verify_home_before_signal, mac_request_channel=channel)
     return report
 
 
