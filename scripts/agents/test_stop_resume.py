@@ -28,7 +28,7 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from enum import Enum
-from functools import partial
+from functools import cache, partial
 from hashlib import sha256
 from pathlib import Path
 from threading import Barrier, Lock, local
@@ -46,6 +46,7 @@ from scripts.agents import (member_account, producer_creation, producer_transfer
 from scripts.lib import (agent_program, atomic_file, autocompact, conf, lock_holder, models_registry, operation_deadline,
                          process_start, process_stop, unit_runs)
 from scripts.lib.transcript_test_support import compressed_copy
+from scripts.lib.fixture_test_support import FixtureConfiguration
 from scripts.herdr import worker_panes
 from scripts.agents.stop_results import ClaudeStartState, StopResult, shutdown_state_root
 
@@ -76,6 +77,8 @@ SAVE_PANE_RECORD = pane_record.save
 WRITE_PANE_RECORD = pane_record.write
 SEED_PANE_RECORDS = pane_record.seed
 SEND_MOVE_PUSH = stop_resume._send_move_push  # pyright: ignore[reportPrivateUsage]
+WRITE_CONFIG_FIXTURE = write_config_fixture
+WRITE_MACHINE_CONFIG = write_machine_config
 
 
 class ProducerAdmissionWorld:
@@ -238,6 +241,27 @@ def confirmed_fixture_move(result: stop_resume.ClaudeUp, _requester: str, _why: 
 
 class ResumeClock(local):
     elapsed: float = 0.0
+
+
+def write_stop_resume_configuration(configuration: Path) -> None:
+    for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
+        _ = write_config_fixture(configuration / source.name)
+    write_machine_config(configuration)
+    _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
+    _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\nstop_grace_seconds=2\n")
+    _ = write_registry(configuration / "models.conf", {"producers": {
+        "alpha": "claude:opus:max", "renamed-alpha": "claude:opus:max",
+        "TEST-account-home": "claude:opus:max", "row-name": "claude:opus:max",
+        "own-codex": "codex:gpt-test:high"}})
+
+
+@cache
+def stop_resume_configuration() -> FixtureConfiguration:
+    """Prepare the common configuration once for the private test folders."""
+    with tempfile.TemporaryDirectory() as folder:
+        configuration = Path(folder)
+        write_stop_resume_configuration(configuration)
+        return FixtureConfiguration.capture(configuration)
 
 
 class WorkerResumeTests(unittest.TestCase):
@@ -2908,15 +2932,10 @@ class StopResumeTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         configuration = self.root / "configuration"
-        for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
-            _ = write_config_fixture(configuration / source.name)
-        write_machine_config(configuration)
-        _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
-        _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\nstop_grace_seconds=2\n")
-        _ = write_registry(configuration / "models.conf", {"producers": {
-            "alpha": "claude:opus:max", "renamed-alpha": "claude:opus:max",
-            "TEST-account-home": "claude:opus:max", "row-name": "claude:opus:max",
-            "own-codex": "codex:gpt-test:high"}})
+        if write_config_fixture is WRITE_CONFIG_FIXTURE and write_machine_config is WRITE_MACHINE_CONFIG:
+            stop_resume_configuration().copy_to(configuration)
+        else:
+            write_stop_resume_configuration(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration)})))
         _ = self.enterContext(redirect_stderr(io.StringIO()))

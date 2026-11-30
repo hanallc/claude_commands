@@ -1,6 +1,7 @@
 """Exercise both showrunner guard fronts with private staff and checkout fixtures."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -18,6 +19,7 @@ from unittest.mock import patch
 from scripts.agents import remote
 from scripts.copies import shell_syntax
 from scripts.hooks import showrunner_guard
+from scripts.lib.fork_test_support import forked_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
@@ -173,7 +175,6 @@ DRIVER = """
 import json, runpy, signal, sys, time
 from pathlib import Path
 from scripts.hooks import showrunner_guard as guard
-from scripts.production import production_doc
 
 front, fixtures, fault = sys.argv[1:]
 paths = json.loads(fixtures)
@@ -206,6 +207,7 @@ def policy(enrolled, operations):
 
 if front in ("dispatch", "dispatch with refusal", "dispatch post"):
     from scripts.hooks import hook_dispatch
+    from scripts.production import production_doc
     production_doc.LegacyProduction = guard.NotEnrolled
     production_doc.EnrolledPaths = guard.EnrolledPaths
     production_doc.resolve_production_paths = resolve
@@ -246,6 +248,7 @@ if fault == "branch deadline":
     signal.setitimer(signal.ITIMER_REAL, guard.policy_timeout())
 raise SystemExit(main(**dependencies))
 """
+FRONT_DRIVER = compile(DRIVER, "<showrunner guard fixture>", "exec")
 
 
 def json_object(value: object) -> dict[str, object]:
@@ -275,8 +278,13 @@ class GuardFixture(unittest.TestCase):
     project: Path = Path()
     transcript: Path = Path()
 
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.started_fronts: set[str] = set()
+
     @override
     def setUp(self) -> None:
+        self.started_fronts.clear()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.home = self.root / "home"
         self.main = self.home / ".claude"
@@ -333,7 +341,18 @@ class GuardFixture(unittest.TestCase):
             "transcript_path": str(self.transcript), "hook_event_name": "PreToolUse",
             "tool_name": tool, "tool_input": tool_input,
         }
-        return self.run_fixture(["-c", DRIVER, front, json.dumps(self.fixtures), fault], payload)
+        arguments = [front, json.dumps(self.fixtures), fault]
+        if fault or front.startswith("dispatch") or front not in self.started_fronts:
+            self.started_fronts.add(front)
+            return self.run_fixture(["-c", DRIVER, *arguments], payload)
+
+        payload_text = json.dumps(payload)
+
+        def run_case() -> None:
+            sys.stdin = io.StringIO(payload_text)
+            exec(FRONT_DRIVER, {"__name__": "__main__"})
+
+        return forked_main(run_case, ["-c", *arguments], self.environment, self.root, timeout=TEST_HANG_GUARD_SECS)
 
     def run_fixture(self, args: list[str], payload: Mapping[str, object] | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, *args], input=json.dumps(payload), text=True,

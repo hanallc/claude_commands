@@ -40,6 +40,7 @@ from scripts.copies import copies
 from scripts.lib import atomic_file, build_folders, conf, process_group, process_start, scratch
 from scripts.lib import build_copies_test_support
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.python_startup.sitecustomize import DATACLASS_CODE_ROOT_ENV, startup_pythonpath
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -1212,6 +1213,12 @@ FIXTURE_CLAIM = claim_state.ClaimIdentity(mac_test.MAC_LINUX_CLAIM_ID_PREFIX + '
 class MacLinuxRouteTests(unittest.TestCase):
     bootstrap_cache: ClassVar[Path]
     dataclass_cache: ClassVar[Path]
+    repository_template: ClassVar[Path]
+    git_environment: ClassVar[dict[str, str]] = {
+        'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
+        'GIT_AUTHOR_NAME': 'Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.test',
+        'GIT_COMMITTER_NAME': 'Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.test',
+    }
     root: Path = Path()
     guest_home: Path = Path()
     trace: Path = Path()
@@ -1242,6 +1249,49 @@ class MacLinuxRouteTests(unittest.TestCase):
              + 'from scripts.production import gate_modules, gate_routes\n'
              + 'from scripts.test_times import gate_record\n',
              str(CHECKOUT)], check=True, timeout=20)
+        cls.repository_template = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='mac-linux-repo-')))
+        cls.prepare_repository_template()
+
+    @classmethod
+    def prepare_repository_template(cls) -> None:
+        repo = cls.repository_template
+        with patch.dict(os.environ, cls.git_environment):
+            _ = cls.git_at(repo, 'init', '-q', '--initial-branch=main')
+            _ = (repo / 'history.txt').write_text('old source\n', encoding='utf-8')
+            _ = cls.git_at(repo, 'add', '.')
+            _ = cls.git_at(repo, 'commit', '-qm', 'base')
+            _ = cls.git_at(repo, 'remote', 'add', 'origin', 'https://example.test/claude_commands.git')
+            for folder in ('config', 'scripts/lib', 'scripts/production', 'scripts/fixture', 'scripts/build_targets'):
+                (repo / folder).mkdir(parents=True)
+            _ = (repo / 'scripts/production/gate.py').write_text(GATE_FIXTURE, encoding='utf-8')
+            for module in ('test_first.py', 'test_second.py'):
+                (repo / 'scripts/fixture' / module).touch()
+            package_root = shlex.quote(str(CHECKOUT))
+            cache_option = shlex.quote(f'pycache_prefix={cls.bootstrap_cache}')
+            python = shlex.quote(sys.executable)
+            shim = """#!/usr/bin/env bash
+candidate="$PWD"
+options=()
+if [[ "$1" == "-X" ]]; then
+    options=("$1" "$2")
+    shift 2
+fi
+"""
+            # Run module commands directly. Only the guest entry points need the fixture bootstrap.
+            shim += ('if [[ "$FIXTURE_GUEST_RESULT" == candidate-rerun-limit ]]; then\n'
+                     + '    case "$1" in\n'
+                     + f'        -c|*/scripts/test_times/module_run.py) exec {python} -B "$@" ;;\n'
+                     + '    esac\n'
+                     + 'fi\n')
+            cls.executable(repo / 'scripts/lib/py', shim
+                            # Use the startup hook and a private dataclass code cache for the fixture guest.
+                            + f'cd {package_root}\nexport PYTHONPATH={shlex.quote(startup_pythonpath(""))}:{package_root}\n'
+                            + 'unset CLAUDE_DISABLE_DATACLASS_CODE_CACHE\n'
+                            + f'export {DATACLASS_CODE_ROOT_ENV}={shlex.quote(str(cls.dataclass_cache))}\n'
+                            + f'exec {python} -B "${{options[@]}}" -X {cache_option}'
+                            + f' -c {shlex.quote(GUEST_BOOTSTRAP)} "$candidate" "$@"\n')
+            _ = shutil.copyfile(Path(mac_linux.__file__), repo / mac_linux.RUNNER_PATH)
+            # Each test writes its guest build roots, then commits the main checkout.
 
     def test_route_build_roots_stay_inside_the_fixture(self) -> None:
         config = self.root / 'config/build_folders.conf'
@@ -1263,7 +1313,7 @@ class MacLinuxRouteTests(unittest.TestCase):
         self.trace = self.root / 'ssh.log'
         self.trace.touch()
         self.repo = self.root / 'repository'
-        self.repo.mkdir()
+        _ = shutil.copytree(self.repository_template, self.repo)
         account = pwd.getpwuid(os.getuid()).pw_name
         binaries = self.root / 'bin'
         binaries.mkdir()
@@ -1271,9 +1321,9 @@ class MacLinuxRouteTests(unittest.TestCase):
         _ = guest_hop.write_text(SSH_FIXTURE, encoding='utf-8')
         self.executable(binaries / 'ssh', SSH_MAC_HOP.replace('__PYTHON__', shlex.quote(sys.executable))
                         .replace('__GUEST_HOP__', shlex.quote(str(guest_hop))))
-        self.executable(binaries / 'bwrap', f'#!{sys.executable} -B\n' + BWRAP_FIXTURE)
+        write_stdlib_tool(binaries / 'bwrap', BWRAP_FIXTURE)
         (binaries / 'chromium').symlink_to(sys.executable)
-        self.executable(binaries / 'basedpyright', f'#!{sys.executable} -B\n' + TYPE_CHECK_FIXTURE)
+        write_stdlib_tool(binaries / 'basedpyright', TYPE_CHECK_FIXTURE)
         (binaries / 'uv').symlink_to(sys.executable)
         # The real dbus-run-session starts a bus daemon for each gate; test_valid_guest_reply_uses_completed_run_once
         # keeps the real one.
@@ -1317,9 +1367,7 @@ class MacLinuxRouteTests(unittest.TestCase):
             'BUILDLOG_UNIT': 'caller', 'FIXTURE_EXPECTED_UNIT': 'caller',
             'GH_TOKEN': 'fixture-token', 'SSH_AUTH_SOCK': str(self.root / 'agent.sock'),
             'XDG_CONFIG_HOME': str(self.root / 'outside-config'),
-            'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
-            'GIT_AUTHOR_NAME': 'Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.test',
-            'GIT_COMMITTER_NAME': 'Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.test',
+            **self.git_environment,
             'ADMISSION_SOCKET': str(self.root / 'no-queue.sock'),
         })))
         self.consumed = ()
@@ -1340,46 +1388,11 @@ class MacLinuxRouteTests(unittest.TestCase):
             return wire.DispatchStatus(request.assignment, state, placement.PermissionConsumed(1.0))
 
         _ = self.enterContext(patch.object(mac_linux, 'send_guest_execution', report))
-        _ = self.git('init', '-q', '--initial-branch=main')
-        _ = (self.repo / 'history.txt').write_text('old source\n', encoding='utf-8')
-        _ = self.git('add', '.')
-        _ = self.git('commit', '-qm', 'base')
-        _ = self.git('remote', 'add', 'origin', 'https://example.test/claude_commands.git')
-        for folder in ('config', 'scripts/lib', 'scripts/production', 'scripts/fixture', 'scripts/build_targets'):
-            (self.repo / folder).mkdir(parents=True)
         build_copies_test_support.write_private_build_roots(config / 'build_folders.conf', self.root,
                                                             conf.local_host_key_name())
         guest_config = self.repo / 'config/build_folders.conf'
         _ = shutil.copyfile(config / 'build_folders.conf', guest_config)
         write_private_build_roots(guest_config, Path('~/build'))
-        _ = (self.repo / 'scripts/production/gate.py').write_text(GATE_FIXTURE, encoding='utf-8')
-        for module in ('test_first.py', 'test_second.py'):
-            (self.repo / 'scripts/fixture' / module).touch()
-        package_root = shlex.quote(str(CHECKOUT))
-        cache_option = shlex.quote(f'pycache_prefix={self.bootstrap_cache}')
-        python = shlex.quote(sys.executable)
-        shim = """#!/usr/bin/env bash
-candidate="$PWD"
-options=()
-if [[ "$1" == "-X" ]]; then
-    options=("$1" "$2")
-    shift 2
-fi
-"""
-        # Run module commands directly. Only the guest entry points need the fixture bootstrap.
-        shim += ('if [[ "$FIXTURE_GUEST_RESULT" == candidate-rerun-limit ]]; then\n'
-                 + '    case "$1" in\n'
-                 + f'        -c|*/scripts/test_times/module_run.py) exec {python} -B "$@" ;;\n'
-                 + '    esac\n'
-                 + 'fi\n')
-        self.executable(self.repo / 'scripts/lib/py', shim
-                        # Use the startup hook and a private dataclass code cache for the fixture guest.
-                        + f'cd {package_root}\nexport PYTHONPATH={shlex.quote(startup_pythonpath(""))}:{package_root}\n'
-                        + 'unset CLAUDE_DISABLE_DATACLASS_CODE_CACHE\n'
-                        + f'export {DATACLASS_CODE_ROOT_ENV}={shlex.quote(str(self.dataclass_cache))}\n'
-                        + f'exec {python} -B "${{options[@]}}" -X {cache_option}'
-                        + f' -c {shlex.quote(GUEST_BOOTSTRAP)} "$candidate" "$@"\n')
-        _ = shutil.copyfile(Path(mac_linux.__file__), self.repo / mac_linux.RUNNER_PATH)
         _ = self.git('add', '.')
         _ = self.git('commit', '-qm', 'main checkout')
         _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')

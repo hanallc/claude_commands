@@ -47,6 +47,7 @@ from scripts.lib import (
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.conf import UseConfiguredValue
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.git_test_support import fixture_git_environment as shared_fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.unit_runs_test_support import bind_private_run_roots
@@ -573,6 +574,7 @@ def fixture_git_environment() -> dict[str, str]:
 
 
 def setUpModule() -> None:
+    unittest.addModuleCleanup(ShutdownRepositoryFixture.available_snapshots.clear)
     unittest.enterModuleContext(foreign_hostname())
     unittest.enterModuleContext(mock.patch.dict(os.environ, {"USER_ZONE": "America/New_York"}))
     isolate_state_home()
@@ -664,29 +666,25 @@ class ShutdownStaffFixture(StaffTestCase):
 
 
 class ShutdownRepositoryFixture(unittest.TestCase):
-    repository_root: ClassVar[Path]
-    repository_snapshot: ClassVar[Path]
-    snapshot_available: ClassVar[bool] = False
+    available_snapshots: ClassVar[dict[type[ShutdownRepositoryFixture], list[Path]]] = {}
     root: Path = Path()
     checkout: Path = Path()
     worktree: Path = Path()
     doc: Path = Path()
 
     @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        folder = cls.enterClassContext(tempfile.TemporaryDirectory(prefix="shutdown-repository-"))
-        cls.repository_root = Path(folder).resolve() / "case"
-        cls.repository_snapshot = cls.repository_root.with_name("snapshot")
-        cls.repository_root.mkdir()
+    def create_snapshot(cls) -> Path:
+        folder = tempfile.TemporaryDirectory(prefix="shutdown-repository-")
+        unittest.addModuleCleanup(folder.cleanup)
+        root = Path(folder.name).resolve() / "case"
+        root.mkdir()
         builder = cls()
-        builder.root = cls.repository_root
-        with mock.patch.dict(os.environ, {"HOME": str(builder.root)}):
+        builder.root = root
+        with mock.patch.dict(os.environ, {"HOME": str(root)}):
             builder.build_repository()
-        _ = shutil.copytree(cls.repository_root, cls.repository_snapshot)
-        shutil.rmtree(cls.repository_root)
-        cls.snapshot_available = True
-        cls.addClassCleanup(setattr, cls, "snapshot_available", False)
+        snapshot = root.with_name("snapshot")
+        _ = root.rename(snapshot)
+        return snapshot
 
     def bind_repository(self) -> None:
         self.checkout = self.root / "checkout"
@@ -695,18 +693,20 @@ class ShutdownRepositoryFixture(unittest.TestCase):
 
     def restore_repository(self) -> None:
         cls = type(self)
-        if cls.snapshot_available:
-            cls.snapshot_available = False
-            self.addCleanup(setattr, cls, "snapshot_available", True)
-            self.root = cls.repository_root
-            self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
-            _ = shutil.copytree(cls.repository_snapshot, self.root)
-            self.bind_repository()
-        else:
-            # Nested fixtures need separate roots to preserve the outer repository.
-            self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-            with mock.patch.dict(os.environ, {"HOME": str(self.root)}):
-                self.build_repository()
+        available = self.available_snapshots.setdefault(cls, [])
+        snapshot = available.pop() if available else cls.create_snapshot()
+        # The Git links refer to this path.
+        root = snapshot.with_name("case")
+
+        def release() -> None:
+            if root.exists():
+                shutil.rmtree(root)
+            available.append(snapshot)
+
+        self.addCleanup(release)
+        self.root = root
+        _ = shutil.copytree(snapshot, root)
+        self.bind_repository()
 
     def build_repository(self) -> None:
         raise NotImplementedError
@@ -1536,6 +1536,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
 
     @override
     def setUp(self) -> None:
+        _ = self.enterContext(fsync_skipped())
         _ = self.enterContext(fake_cargo_output_roots(children=True))
         self.staff = ShutdownStaffFixture()
         self.staff.setUp()
@@ -2639,6 +2640,7 @@ class ResumeUnitTests(ShutdownRepositoryFixture):
 
     @override
     def setUp(self) -> None:
+        _ = self.enterContext(fsync_skipped())
         self.staff = ShutdownStaffFixture()
         self.staff.setUp()
         self.addCleanup(self.staff.doCleanups)
