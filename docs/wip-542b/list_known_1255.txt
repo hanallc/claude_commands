@@ -791,7 +791,6 @@
 /dev/shm/staff-test-accounts-dgqs9o2z
 /dev/shm/staff-test-accounts-mam70gzr
 /dev/shm/staff-test-accounts-uedysgaw
-/dev/shm/test-runs
 /dev/shm/verify-43d-parent.nui2za
 /dev/shm/verify-hold-seed-053p9ezt
 /dev/shm/verify-hold-seed-17xp0k1u
