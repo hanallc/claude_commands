@@ -96,7 +96,7 @@ The command finds the old checkout from the production document path in staff.
 
 1. Stop the native session through the shared restart code.
 2. Disable the timers that match the showrunner by name or target.
-3. Rename the Claude transcript folder to the project name for the new checkout.
+3. Rename the Claude transcript and session temp folders to the project name for the new checkout.
 4. Prepare to rebind the admission receipt if it exists.
 5. Move the linked checkout with Git.
 6. Publish the new document path through `staff.set_doc`.
@@ -109,7 +109,7 @@ The command preserves the files and links in the showrunner state folder.
 The command preserves the timer configuration.
 The shared restart code finds the launch folder from the document path in staff.
 The old checkout path is absent after a successful move.
-On failure, the command restores the checkout, transcript folder, and records.
+On failure, the command restores the checkout, project folders, and records.
 The command then resumes the session in the old folder.
 The command reports the records it restores.
 
