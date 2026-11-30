@@ -500,7 +500,7 @@ class WorkerCommandTests(unittest.TestCase):
         _ = self.enterContext(patch.object(unit_runs, "RUN_ROOT", self.run_dir.parent))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"SCRATCH_ROOT": str(self.fixture.root / "scratch")})))
         director = self.fixture.parent
-        transcript = Path(os.environ["CODEX_HOME"]) / "sessions" / f"{director.current_session}.jsonl"
+        transcript = Path.home() / ".codex" / "sessions" / f"{director.current_session}.jsonl"
         atomic_file.write_text_atomic(transcript, json.dumps({"type": "turn_context", "payload": {
             "model": "fixture", "effort": "high"}}) + "\n")
         self.prompt = self.run_dir / "prompt.md"
