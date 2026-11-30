@@ -42,7 +42,7 @@ from scripts.production.production_admission import require_admission
 from scripts.production import change_routing, delivery_state, showrunners, session_staff, showrunner_tree, staff, unit_lookup
 from scripts.production.proposals_folder import issues_folder
 from scripts.production.store_owner import showrunner_id
-from scripts.production import record_store
+from scripts.production import production_log, record_store
 from scripts.production.record_store import has_line_break, state_root
 from scripts.production.issues import Issue, frontmatter, issue_text_header
 from scripts.lib import urgency
@@ -2698,41 +2698,31 @@ def reply(production: QuestionScope, words: str | ByQuestionKey, text: str, *,
 
 
 def state_block(production: Production, state: ShowrunnerState, timestamp: str) -> str:
-    from scripts.production.merge_checkpoint import merged_checkpoints
-
-    judgments = {unit.unit: unit for unit in state.units}
-    unit_lines: list[str] = []
-    record = staff.snapshot()
-    checkpoints = {entry.unit: entry for entry in merged_checkpoints(production, record=record)}
-    for row in record.find(kind="unit", parent=production.owner.id):
-        name = row.name
-        judgment = judgments.get(row.id)
-        entry = checkpoints.get(name)
-        last = f"phase {entry.phase} ({entry.commit[:7]})" if entry is not None else "none"
-        phase = judgment.phase if judgment is not None else "not stated"
-        wait = judgment.wait if judgment is not None else "not stated"
-        unit_lines.append(f"{name}: {phase}; last merged {last}; waits on {wait}")
-    held_lines = ", ".join(state.merges_held)
     open_lines = ", ".join(item.reference_text if isinstance(item, SentOutstandingQuestion) else item.text
                            for item in read_open_items(outstanding_path(production), production=production))
-    return "\n".join([f"### STATE {timestamp}", *unit_lines, f"Merges accepted but held: {held_lines or 'none'}",
-                      f"Open for the user: {open_lines or 'none'}", f"Next: {'; '.join(state.owed) or 'none'}", ""])
+    fields = (", ".join(state.merges_held), open_lines, "; ".join(state.owed))
+    return production_log.format_state(f"### STATE {timestamp}", fields)
 
 
-def append_log(production: Production, event: str, path: Path | None, before_compaction: bool) -> None:
-    if "\n" in event or not event.strip():
+def append_log(production: Production, event: str, path: Path | None, before_compaction: bool, *,
+               check_length: bool = False) -> None:
+    timestamp = production_time(production, datetime.now(production.zone).isoformat())
+    line = f"- {timestamp}: {event}"
+    empty = not event.strip()
+    if check_length:
+        limit = conf.read_or_repository("production", missing_keys_from_repository=True).whole("log_event_max_chars")
+        if empty or has_line_break(event) or len(line) > limit:
+            raise RegistrationFailure("log", f"Use one line of at most {limit} characters for one event. "
+                                      + "Include the time and the actor. The command adds the time.")
+    elif empty or "\n" in event:
         raise RegistrationFailure("log", "event must be one nonempty line")
     state = judgment_state(path, "log")
-    timestamp = production_time(production, datetime.now(production.zone).isoformat())
-    previous = production.log.read_text(encoding="utf-8") if production.log.exists() else ""
-    count = sum(bool(re.match(r"^- \d\d:\d\d \S+: ", line)) for line in previous.split("\n")) + 1
-    block = state_block(production, state, timestamp) if count % 10 == 0 or before_compaction else ""
-    production.log.parent.mkdir(parents=True, exist_ok=True)
-    with production.log.open("a", encoding="utf-8") as output:
-        _ = output.write(f"- {timestamp}: {event}\n")
-        if block:
-            _ = output.write(block)
-    report("log", "ok", f"event {count}" + (" with STATE" if block else ""))
+
+    def refresh(count: int) -> str:
+        return state_block(production, state, timestamp) if count % 10 == 0 or before_compaction else ""
+
+    count, refreshed = production_log.append_lines(production.log, (line,), refresh_state=refresh)
+    report("log", "ok", f"event {count}" + (" with STATE" if refreshed else ""))
 
 
 def record_question_history(outstanding: Path, items: list[OutstandingItem], now: datetime, *, withdrawn: bool = False) -> None:
@@ -2972,8 +2962,8 @@ def main() -> int:
     for action in ("prompt", "delivery"):
         delivery = commands.add_parser(action)
         _ = delivery.add_argument("--owner", required=True)
-    for action in ("register", "time", "log", "questions", "open", "next", "mark-important", "ask", "answer", "withdraw",
-                   "reply", "questions-table", "migrate-questions"):
+    for action in ("register", "time", "log", "log-compact", "questions", "open", "next", "mark-important",
+                   "ask", "answer", "withdraw", "reply", "questions-table", "migrate-questions"):
         subcommand = commands.add_parser(action, description=ASK_DESCRIPTION if action == "ask" else None)
         _ = subcommand.add_argument("--production", type=str,
                                     required=action not in ("ask", "answer", "withdraw", "questions-table"))
@@ -3082,6 +3072,9 @@ def main() -> int:
         if action == "register":
             register(production)
             return 0
+        if action == "log-compact":
+            print(f"Log backup {production_log.compact(production.log)}")
+            return 0
         if action == "questions":
             questions(production, cast(Path | None, args.state), identities=identities)
             for line in adopt_moved_state(production):
@@ -3092,7 +3085,8 @@ def main() -> int:
         if action == "time":
             report("time", "ok", production_time(production, cast(str, args.stamp)))
         elif action == "log":
-            append_log(production, cast(str, args.event), cast(Path | None, args.state), cast(bool, args.before_compaction))
+            append_log(production, cast(str, args.event), cast(Path | None, args.state),
+                       cast(bool, args.before_compaction), check_length=True)
         elif action == "open":
             open_items(production)
         elif action == "next":

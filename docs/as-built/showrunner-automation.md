@@ -913,10 +913,14 @@ New answers mark the navigation entry until the user visits the page.
 - `time <ISO or HH:MM>` prints `time: ok — HH:MM <zone>` in the user's zone, never UTC.
 
 - `log "<event>" [--state <file>] [--before-compaction]` appends the event with the user-zone time.
-  Every tenth event and each explicit compaction log also writes a STATE block.
-  The block lists staff units with their phase, last merge, and wait.
-  Missing judgment fields show `not stated`.
-  It also records held merges, open user items, and the state's current `next` list.
+  Each line names one event and its actor. `production.log_event_max_chars` limits the full line.
+  The default is 200 characters in `config/production.conf`.
+  A multiple of ten events or `--before-compaction` makes `log` replace the final STATE block.
+  The block shows held merges, open user items and next actions.
+- Code writers use the same lock and keep their event text. Each event goes before STATE.
+- `log-compact --production <name>` saves and prints a copy at `<log>.before-764`.
+  It keeps all event lines and moves the three fields from the latest STATE block to the end.
+  The first append to a legacy log saves the same backup before it removes old STATE blocks.
 - **Compaction hooks**: `scripts/hooks/showrunner-compaction.py` acts only for a session named by a production update timer (`showrunners.production_of`). On SessionStart `compact` or `resume`, it names `/showrunner:produce <doc> resume`, unless the resuming prompt already runs it. The command prints the current `next` list from the state file. The showrunner acts on that list first. PreCompact writes no state block. A showrunner can still run `log --before-compaction` by hand. Compaction runs by itself during work. The per-call context message is off in `config/context_usage.conf`. With `message = on`, the hook uses its existing thresholds and showrunner text.
 
 - `questions [--state <file>]` applies the state's `open_for_user` items.
@@ -1395,6 +1399,7 @@ Each subcommand takes `--production`.
 A unit uses its Unit value or its current session name.
 `units_from_doc` reads `unit_lookup.doc_units` and the lookup.
 `search` and `agenda` skip retired units.
+`agenda` uses the latest unfinished phase from each unit's progress history.
 `named_unit` (`scratch-test`, `eta-request`) refuses a retired unit as `unknown unit <name>`.
 
 ### Status and stall watch

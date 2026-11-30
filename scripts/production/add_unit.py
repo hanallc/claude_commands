@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, cast, override
 
-from scripts.production import staff, unit_lookup, staff_sources, unit_config, session_staff
+from scripts.production import production_log, staff, unit_lookup, staff_sources, unit_config, session_staff
 from scripts.herdr import herdr_types
 from scripts.herdr import pane_launch
 from scripts.herdr import herdr
@@ -1131,8 +1131,7 @@ def record(request: UnitLaunch) -> None:
     if production.log.exists() and any(log_line in line for line in production.log.read_text(encoding="utf-8").splitlines()):
         return
     stamp = datetime.now(production.zone).strftime("%H:%M %Z")
-    with production.log.open("a", encoding="utf-8") as log:
-        _ = log.write(f"- {stamp}: {log_line}\n")
+    _ = production_log.append_lines(production.log, (f"- {stamp}: {log_line}",))
 
 
 def account_for_launch(request: RequestedUnitLaunch, target: str = "", config_dir: str = "",
