@@ -56,7 +56,10 @@ buildlog query "SELECT module, module_started_at, module_ended_at FROM gate_modu
 
 `show.py top` ranks live gate modules by median CPU time.
 It keeps passed, unrestarted attempts from the selected host, checkout and time window.
-Each module uses one attempt per run, up to `top_runs`.
+It reads the checkout from the staff showrunner named by `slowest.claude_commands.showrunner`.
+For `--host aws`, it uses the checkout in `slowest.claude_commands.aws_checkout`.
+The age limit comes from `slowest.nextest.max_age_days`.
+Each module uses one attempt per run, up to `slowest.claude_commands.runs`.
 The commit time of the merge base with `origin/main` orders the runs.
 The newest start time breaks ties.
 Runs with unknown commit times fill any remaining places.
@@ -560,7 +563,7 @@ This record changes no selection and refuses no run.
 ### Gate time limits from history
 
 The targeted time limit reads all selected module keys in one SQLite statement.
-For each key, it takes up to `top_runs` positive wall times from passing attempts without a hold restart.
+For each key, it takes up to `slowest.claude_commands.runs` positive wall times from passing attempts without a hold restart.
 The parent run must pass on the same vCPU count, without an abort or a reused selection.
 The module index orders samples by run start, run ID, and attempt, newest first.
 The indexer copies the run start into each module row.
