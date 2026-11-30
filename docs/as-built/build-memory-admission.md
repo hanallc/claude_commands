@@ -266,6 +266,9 @@ A whole-Mac scope overlaps every repository scope on the same target.
 Placement, status, and replay use the same assignment state.
 An eligible request can take over a kept Mac claim for cleanup while the abandoned start stays current.
 A normal step can take the place of a live speculative copy that can give way.
+An older Mac waiter's busy reading expires after its own `probe_timeout_s` plus `waiting_pass_seconds`.
+When both waiters want the same destination, an earlier or equal free reading from another key cannot grant the younger waiter during the hold.
+A strictly newer free reading for the same destination can advance the older waiter.
 
 A missing or stale `mac-linux` reading returns `EvidenceNeeded`.
 Placement waits before it considers any later candidate.

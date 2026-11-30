@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import subprocess
 from threading import Event
+import time
 from typing import cast, override
 from unittest import mock
 import unittest
@@ -226,7 +227,8 @@ class LedgerTests(CostFixture):
         self.assertEqual((costs.daily.usd, costs.monthly.usd), (Decimal('1.18'), Decimal('10.09')))
         scope = run_cost.SpotHoursScope(('m7a.4xlarge',), {'us-east-2': ('m7a.4xlarge',)})
         hours = run_cost.day_hours_checks(self.book, datetime.fromtimestamp(today, UTC),
-            datetime.fromtimestamp(today + 86400, UTC), 'us-east-2', 'm7a.8xlarge', scope, Decimal(1))
+            datetime.fromtimestamp(today + 86400, UTC), 'us-east-2', 'm7a.8xlarge', scope, Decimal(1),
+            settlement=config.read_settings(self.settings))
         self.assertEqual(sum((row.hana_reserved_hours for row in hours.values()), Decimal(0)), Decimal(0))
 
     def test_run_related_usage_stays_on_run_days_and_unknown_usage_stays_on_idle_days(self) -> None:
@@ -278,7 +280,8 @@ class LedgerTests(CostFixture):
                 self.assertEqual((accrued.cost, accrued.reserves, accrued.limit_count),
                                  (Decimal(2), Decimal(0), Decimal(5)))
                 hours = run_cost.day_hours_checks(self.book, datetime.fromtimestamp(self.start, UTC),
-                    datetime.fromtimestamp(self.start + 86400, UTC), 'us-east-2', 'm7a.8xlarge', scope, Decimal(1))
+                    datetime.fromtimestamp(self.start + 86400, UTC), 'us-east-2', 'm7a.8xlarge', scope, Decimal(1),
+                    settlement=config.read_settings(self.settings))
                 self.assertEqual(sum((row.hana_reserved_hours for row in hours.values()), Decimal(0)), Decimal(1))
 
     def test_legacy_start_cancellation_keeps_the_base_exposure(self) -> None:
@@ -307,7 +310,8 @@ class LedgerTests(CostFixture):
         self.assertEqual((costs.daily.usd, costs.monthly.usd), (Decimal(2), Decimal(2)))
         scope = run_cost.SpotHoursScope(('m7a.4xlarge',), {'us-east-2': ('m7a.4xlarge',)})
         hours = run_cost.day_hours_checks(self.book, datetime.fromtimestamp(self.start, UTC),
-            datetime.fromtimestamp(self.start + 86400, UTC), 'us-east-2', 'm7a.8xlarge', scope, Decimal(1))
+            datetime.fromtimestamp(self.start + 86400, UTC), 'us-east-2', 'm7a.8xlarge', scope, Decimal(1),
+            settlement=config.read_settings(self.settings))
         self.assertEqual(sum((row.hana_reserved_hours for row in hours.values()), Decimal(0)), Decimal(1))
 
     def test_active_builder_at_utc_midnight_keeps_the_base_estimate(self) -> None:
@@ -454,6 +458,26 @@ class LedgerTests(CostFixture):
         del row['at']
         _ = self.book.path.write_text(json.dumps(document))
         self.assertEqual(self.book.read_snapshot().gate_quota_refusals, [])
+
+    def test_quota_refusal_requires_a_finite_send_after_the_latest_refusal(self) -> None:
+        pool = ledger.SpotQuotaPool('us-west-2', ledger.SpotQuotaClass.STANDARD)
+        for case, refusal_times, sent_at in (
+            ('older write', (102, 100), self.start + 101),
+            ('NaN', (102,), float('nan')),
+            ('positive infinity', (102,), float('inf')),
+            ('negative infinity', (102,), float('-inf')),
+        ):
+            with self.subTest(case=case):
+                with self.book.transaction() as evidence:
+                    evidence.gate_reservations.append(ledger.GateReservation(
+                        case, self.start, self.start + 1200, Decimal('.8'), Decimal('.02'),
+                        instance_type='m7a.8xlarge', region=pool.region))
+                for seconds in refusal_times:
+                    self.book.record_gate_quota_refusal(pool, self.start + seconds)
+                with mock.patch.object(time, 'time', return_value=self.start + 103):
+                    self.book.resolve_gate(case, ledger.GateRunning('fixture'), launch_sent_at=sent_at)
+                refusal, = self.book.read_snapshot().gate_quota_refusals
+                self.assertEqual((refusal.pool, refusal.at), (pool, self.start + 102))
 
     def observe(self, at: int, state: ledger.InstanceState) -> None:
         self.book.observe(ledger.InstanceObservation(at, state, "fake DescribeInstances"))

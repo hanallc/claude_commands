@@ -456,7 +456,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
             repo = Path(directory)
             write_memory_config(repo / "build_admission.conf", **{"program_first_peak_gib.gate": "4"})
             _ = (repo / "build_targets.conf").write_text(
-                "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+                "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
 
             def place(request: wire.PlacementRequest, _reason: str) -> wire.Assignment:
                 destination, = (item.destination for item in request.constraints.candidates)
@@ -889,7 +890,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
             repo = Path(directory)
             write_memory_config(repo / 'build_admission.conf', **{'program_first_peak_gib.gate': '4'})
             _ = (repo / 'build_targets.conf').write_text(
-                'targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n')
+                'targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n'
+                + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
 
             def place(request: wire.PlacementRequest, _reason: str) -> wire.Assignment:
                 destination, = (item.destination for item in request.constraints.candidates)

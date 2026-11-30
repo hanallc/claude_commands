@@ -510,7 +510,8 @@ class CopyOrderTests(unittest.TestCase):
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         _ = (Path(environment["CONF_DIR"]) / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         tip = copies.commit_at(self.source, "HEAD")
         manifest = self.source / "Cargo.toml"
         _ = manifest.write_text(manifest.read_text().replace('name = "sample"', 'name = "renamed"'))

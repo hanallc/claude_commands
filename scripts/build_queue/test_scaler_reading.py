@@ -65,7 +65,7 @@ class ScalerChildTests(unittest.TestCase):
         from unittest import mock
 
         from scripts.aws_target import ledger
-        from scripts.aws_target.ledger_test_support import install_aws_fixture_settings, numeric_settings
+        from scripts.aws_target.ledger_test_support import account_fixture_path, install_aws_fixture_settings, numeric_settings
         from scripts.build_queue.scaler_reading import aws_gate_spending
         from scripts.lint.memory_test_support import config_environment
 
@@ -75,15 +75,14 @@ class ScalerChildTests(unittest.TestCase):
             settings = root / 'aws_target.conf'
             install_aws_fixture_settings(root)
             numeric_settings(settings, {'daily_limit_usd': '1', 'limit_reserve_usd': '0'})
+            account = account_fixture_path(root)
+            account.parent.mkdir(parents=True)
+            _ = account.write_bytes(settings.read_bytes())
             book = ledger.CostLedger(root / 'aws')
             book.record_inventory(ledger.ResourceInventory(now - 3600, (), 'fixture', builder_removed=True))
             book.observe(ledger.InstanceObservation(now - 3600, 'terminated', 'fixture'))
-            # The account settings live under HOME; the child process reads the same private file.
-            home = root / 'home'
-            (home / '.claude').mkdir(parents=True)
-            (home / '.claude/config').symlink_to(root, target_is_directory=True)
             with mock.patch.dict(os.environ, {
-                    **config_environment(root), 'HOME': str(home), 'BUILD_TARGETS_STATE_DIR': str(root)}):
+                    **config_environment(root), 'HOME': str(root), 'BUILD_TARGETS_STATE_DIR': str(root)}):
                 child = ScalerChild(__name__)
                 try:
                     expected = aws_gate_spending((), now)

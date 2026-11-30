@@ -3159,7 +3159,8 @@ class LocalHoldPlacementTests(unittest.TestCase):
                         "keep": [] if key == "second" and holds == "blocking-second" else keep,
                     }))
                 _ = (fixture.root / "build_targets.conf").write_text(
-                    "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+                    "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                    + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
                 write_process(fixture.proc.path, os.getpid(), start="1")
                 write_process(fixture.proc.path, 110, start="1100")
                 destination = placement.PlacementDestination("local", "natedev", fixture.server.host, WholeMacScope())
@@ -3298,7 +3299,8 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 "release_eta": "unknown", "keep": [{"pid": 110, "start_time": "1100"}],
             }))
             _ = (fixture.root / "build_targets.conf").write_text(
-                "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+                "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
             for pid, parent in ((110, 1), (111, 110), (120, 1), (121, 120)):
                 write_process(fixture.proc.path, pid, parent=parent, start=str(pid * 10))
                 _ = (fixture.proc.path / str(pid) / "comm").write_text(
