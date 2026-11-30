@@ -262,30 +262,15 @@ Three test files use less AWS CPU, about 28 CPU s together (normalized by contro
 
 ### Phase 6 — Build log index: one parse per repeated folder and build command  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** `buildlog/test_mac_report.py` and `buildlog/test_report.py` use less AWS CPU through a product change in `scripts/buildlog/index.py` that keeps its behavior.
-
-**Spec:**
-1. `index.folder_name` and `index.build_keys` run once per record of an index update. The `test_mac_report` growth test makes 45,578 `build_keys` calls (1.49 s in a profile); the `test_report` growth test imports 67,607 rows. Repeated inputs repeat the same work.
-2. Reuse the result for a repeated input. Bound the saved results. Add no config key.
-3. Each caller gets the same value as before. A cached value must be one no caller can change.
-4. Change no test file unless a test must name the cache. Each test and each assertion stays.
-5. Profile both growth tests before and after: `test_mac_report_cli_work_grows_near_linearly_at_the_log_size` (`buildlog/test_mac_report.py:692`) and `test_report_cli_work_grows_near_linearly_at_the_live_index_size` (`buildlog/test_report.py:129`). Give the calls, the time in the two functions and the test CPU.
-6. Builds approved this change at 05:05 EST, on the count that only these two modules index a large log (05:09 EST: "go as planned").
-7. `parse.command_words` runs on each call, before the cache lookup: it reads the current directory for `env -C` and `--chdir`. Cache the Cargo normalization by the tuple of parsed words. `folder_name` checks for a nonempty string before the lookup; any other input still gives `None` (SQL `NULL`).
+Nothing changed. Two private LRU caches for `folder_name` and `build_keys` in `scripts/buildlog/index.py` gained +2.27 CPU s over 8 modules on AWS (control ratio 0.999), under the 3 CPU s bar. The change is reverted, and `index.py` is the same as before the phase.
 
 **Files:**
-- `scripts/buildlog/index.py` — queue
+- `scripts/buildlog/index.py` — unchanged
 
-**Workers:** 1 writer — `queue`, as impl. This phase is not a round: it overrides the 11 writers of the plan header.
+**Gotchas:**
+- cProfile adds cost to each small call. A profile cut of 21.6 s to 11.2 s became about 1 CPU s on AWS, where `test_mac_report.py` costs 13 CPU s. Size a lever by the AWS module cost first.
+- A cache that a `ContextVar` holds for one update loop adds a layer. A bounded `lru_cache` on a private pure function gives the same reuse.
 
-**State:** none.
-
-**Constraints from prior phases:**
-- bob rejected a List row cache in record_store.py (04:33 EST): "13-14 CPU s do not justify a new cache and two keys in production code". This cache adds no key; its AWS pair decides if it stays (3 CPU s bar).
-- Resources keeps the origin detector lever (builds, 05:09 EST).
-
-**Acceptance gate:** the named single tests in `buildlog/test_mac_report.py`, `buildlog/test_report.py` and `buildlog/test_index.py` pass. `basedpyright` on `scripts/buildlog/index.py` prints `0 errors, 0 warnings, 0 notes`. Then the Round flow `--affected` run on the tip is green. One AWS pair: before `a2d40ac21e`, after the phase tip.
-- Users: the three files above; `buildlog/test_record.py`, `buildlog/test_launch_recording.py`, `buildlog/test_memory_window.py` and `buildlog/test_disk.py` (each runs `index.update()` or its helpers); `review_links/test_answer_sources.py`, whose change is the Phase 5 F002 repair cost, reported apart from the index gain.
-- Controls: the six Round flow controls with no index use: `build_queue/test_head_stall.py`, `hooks/test_brp_launch_gate.py`, `lib/test_hang_guard.py`, `message/test_postmaster.py`, `production/test_staff.py`, `whoami/test_codex_alert_accounts.py`.
+**Ruled out:** LRU caches for `folder_name` and `build_keys` in `scripts/buildlog/index.py` (+2.27 CPU s over 8 modules).
