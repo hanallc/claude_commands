@@ -35,7 +35,6 @@ from scripts.production import showrunners
 from scripts.style import style_ledger
 from scripts.style import rules as rule_catalog
 from scripts.style import style_config
-from scripts.style import style_plan
 from scripts.style.lint_dir import VERIFIER_FILE, LintCompleted, LintPreparationFailed, OwnerRecord, git, lint_prefix
 from scripts.style.unit_files import changed_files
 from scripts.lib.process_failure import failure_detail
@@ -209,6 +208,8 @@ def own_handoff(repo: Path, tip: str, style_branch: str, unit: str = "") -> int:
     sync = direct_route(repo, unit)
     comparison_branch = sync.branch.name if isinstance(sync, DirectUnitSync) else style_branch
     if isinstance(sync, DirectUnitSync):
+        from scripts.style import style_plan
+
         style_branch = sync.route.receiving_branch
         worktree = sync.worktree.resolve()
         with style_ledger.publication_lock(worktree), style_ledger.open_ledger(repo) as ledger:
