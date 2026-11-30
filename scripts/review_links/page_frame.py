@@ -1620,10 +1620,8 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,.
  request.hold=hold;
  let undo=false;
  if(!request.closed && seconds>0){
-  const shown=showSendUndo(request,seconds,receiver,{resumable,filedReceipt,onExpiry:()=>{
-   undoExpired=true;
-   request.releaseDueAt=Math.min(request.releaseDueAt,releaseGraceEndsAt());
-  }});
+  // The countdown is an animation clock, which can end before the wall clock; the release wait keeps the wall time.
+  const shown=showSendUndo(request,seconds,receiver,{resumable,filedReceipt,onExpiry:()=>{undoExpired=true;}});
   onHold?.();
   undo=await shown;
  }
@@ -1639,7 +1637,8 @@ async function readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds
   const releaseDueAt=request?.releaseDueAt ?? (releaseGraceEndsAt()+configuredUndoSeconds*1000);
   const remainingReleaseMs=request?.closed ? 0 : Math.max(0,Math.ceil(releaseDueAt-performance.now()));
   // Read at once if Undo was uncertain or the hold had no Undo time.
-  if(undoExpired && remainingReleaseMs>0) await pause(remainingReleaseMs);
+  // A timer can end up to a clock step early, so the wait repeats until the clock passes the release time.
+  if(undoExpired) for(let left=remainingReleaseMs;left>0;left=Math.ceil(releaseDueAt-performance.now())) await pause(left);
   signal=AbortSignal.timeout(requestTimeoutSeconds*1000+(undoExpired ? 0 : remainingReleaseMs));
  }
  try{
