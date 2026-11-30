@@ -81,9 +81,12 @@ class FakeMac:
         self.others: dict[str, str] = {"claude1": "one@example.invalid"}
         self.files: new_account.FilesReport = new_account.FilesReport(
             missing_settings=[["permissions.allow", "fixture"]], nightly=False, color=False, note=False, command=False)
+        self.kinds: list[new_account.Kind] = []
 
     def report(self, kind: new_account.Kind, account: new_account.NewAccount) -> new_account.Report:
-        del account
+        self.kinds.append(kind)
+        if kind == "folder":
+            return new_account.FoldersReport(problems=[f"{account.folder} is missing"])
         if kind == "folders":
             return new_account.FoldersReport(problems=[])
         if kind == "login":
@@ -190,16 +193,17 @@ class NewAccountTests(unittest.TestCase):
                               color=cast(new_account.FilesReport, here)["color"])
         return "committed and pushed"
 
-    def commit_nixos(self, message: str, paths: list[Path]) -> str:
+    def commit_nixos(self, message: str, repository: Path, paths: list[Path]) -> str:
+        self.assertTrue(repository.is_dir())
         self.nixos_commits.append((message, paths))
         return "committed and pushed"
 
-    def wizard(self, label: str, login: str | None = None) -> tuple[int, str]:
+    def wizard(self, label: str, login: str | None = None, *, dry_run: bool = False) -> tuple[int, str]:
         tool = "codex" if label.startswith("codex") else "claude"
         effects = new_account.Effects(ask=self.ask, say=self.said.append, run=self.run_command,
                                       here=new_account.local_report, mac=self.mac.report,
                                       publish=self.publish, commit_nixos=self.commit_nixos)
-        code = new_account.run_wizard(new_account.Wizard(new_account.parse_account(tool, label), login, effects))
+        code = new_account.run_wizard(new_account.Wizard(new_account.parse_account(tool, label), login, effects, dry_run=dry_run))
         return code, "\n".join(self.said)
 
     def mac_logs_in(self) -> None:
@@ -292,6 +296,22 @@ class NewAccountTests(unittest.TestCase):
                           + '      claude4 = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py exec claude4";\n', text)
             self.assertIn('exec workers";\n      "new-account" = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/new_account.py";\n', text)
         self.assertNotIn("one@example.invalid", out)
+
+    def test_dry_run_reads_both_machines_and_asks_logs_in_and_writes_nothing(self) -> None:
+        self.log_in("claude1", "one@example.invalid")
+
+        code, out = self.wizard("claude4", dry_run=True)
+
+        self.assertEqual(code, 0, out)
+        self.assertIn("·   1  Folders       would make ~/.claude4 on natedev and the Mac", out)
+        self.assertIn("·   3  Log in        would run `env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR=", out)
+        self.assertIn("·   7  Settings      would ask y/N for", out)
+        self.assertIn("+ sandbox.filesystem.allowWrite   ~/.claude4", out)
+        self.assertIn('claude4 = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py exec claude4";', out)
+        self.assertTrue(out.endswith("Dry run: no question, no login and no write. Run new-account claude4 to add it."))
+        self.assertEqual((self.ran, self.published, self.nixos_commits), ([], [], []))
+        self.assertFalse((self.home / ".claude4").exists())
+        self.assertNotIn("folders", self.mac.kinds)
 
     def test_rerun_continues_at_the_first_open_step_without_repeating_done_steps(self) -> None:
         self.answers = [("", None), ("", None), ("", self.mac_logs_in), ("n", None)]
@@ -601,6 +621,58 @@ class ShellModuleTests(unittest.TestCase):
                 self.assertEqual(new_account.nixos_repository(), system_repository)
                 (system_repository / new_account.SHELL_MODULES[1]).unlink()
                 self.assertEqual(new_account.nixos_repository(), home / "nixos")
+
+
+
+class NixosCommitTests(unittest.TestCase):
+    """commit_nixos against a scratch repository and a scratch bare origin."""
+
+    def git(self, repository: Path, *args: str) -> str:
+        done = subprocess.run(["git", "-C", str(repository), *args], capture_output=True, text=True, check=True)
+        return done.stdout.strip()
+
+    def repository(self, root: Path) -> tuple[Path, Path]:
+        repository, origin, hooks = root / "nixos", root / "origin.git", root / "hooks"
+        hooks.mkdir()
+        _ = subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+        _ = subprocess.run(["git", "init", "-q", "-b", "main", str(repository)], check=True)
+        for key, value in (("user.name", "fixture"), ("user.email", "fixture@example.invalid"),
+                           ("commit.gpgsign", "false"), ("core.hooksPath", str(hooks))):
+            _ = self.git(repository, "config", key, value)
+        module = repository / new_account.SHELL_MODULES[0]
+        module.parent.mkdir(parents=True)
+        _ = module.write_text("# fixture\n", encoding="utf-8")
+        _ = self.git(repository, "add", ".")
+        _ = self.git(repository, "commit", "-q", "-m", "fixture")
+        _ = self.git(repository, "remote", "add", "origin", str(origin))
+        _ = self.git(repository, "push", "-q", "origin", "main")
+        return repository, module
+
+    def test_a_failed_push_stops_and_the_rerun_pushes_the_kept_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repository, module = self.repository(root)
+            _ = self.git(repository, "remote", "set-url", "origin", str(root / "missing.git"))
+            _ = module.write_text("# fixture\nalias\n", encoding="utf-8")
+            message = f"{new_account.NIXOS_SUBJECT}claude8 account command"
+            with self.assertRaises(new_account.WizardStop) as stop:
+                _ = new_account.commit_nixos(message, repository, [module])
+            self.assertIn("nixos push:", str(stop.exception))
+            self.assertIn("github-warmup", str(stop.exception))
+            _ = self.git(repository, "remote", "set-url", "origin", str(root / "origin.git"))
+            self.assertEqual(new_account.commit_nixos(message, repository, []), "committed and pushed")
+            self.assertEqual(self.git(repository, "rev-parse", "HEAD"), self.git(root / "origin.git", "rev-parse", "main"))
+            self.assertEqual(new_account.commit_nixos(message, repository, []), "origin has it")
+
+    def test_another_unpushed_commit_stops_before_any_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repository, module = self.repository(Path(temporary))
+            _ = self.git(repository, "commit", "-q", "--allow-empty", "-m", "other work")
+            _ = module.write_text("# fixture\nalias\n", encoding="utf-8")
+            with self.assertRaises(new_account.WizardStop) as stop:
+                _ = new_account.commit_nixos(f"{new_account.NIXOS_SUBJECT}claude8 account command", repository, [module])
+            self.assertIn("1 other commit", str(stop.exception))
+            self.assertEqual(self.git(repository, "log", "-1", "--format=%s"), "other work")
 
 
 if __name__ == "__main__":

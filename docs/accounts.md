@@ -522,8 +522,10 @@ new-account codex3 <login>
 ```
 
 Before the `new-account` command exists, run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/new_account.py claude8`.
-The wizard reads the Mac over ssh with `new_account.py local <folders|login|files> <label>`.
+The wizard reads the Mac over ssh with `new_account.py local <folders|folder|login|files> <label>`.
 Each step reads its state from the machines, so a rerun continues at the first open step.
+`new-account --dry-run claude8` reads both machines and shows what each open step would do. It asks nothing, starts no login and writes nothing.
+A failed commit or push stops the run with the reason; when the GitHub keys are cold, run `github-warmup`, then run the wizard again. The rerun pushes the kept commit.
 
 A Claude account has 10 steps:
 

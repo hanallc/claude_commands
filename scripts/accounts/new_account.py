@@ -348,7 +348,7 @@ def add_aliases(text: str, account: NewAccount) -> str | None:
 
 def alias_live(name: str) -> bool:
     """Whether a new interactive zsh on this machine knows the command."""
-    limit = conf.read("accounts").whole("new_account_ssh_seconds")
+    limit = conf.read("accounts").whole("new_account.ssh_seconds")
     try:
         found = subprocess.run(["zsh", "-ic", f"whence -w {shlex.quote(name)}"], capture_output=True,
                                text=True, timeout=limit, check=False, stdin=subprocess.DEVNULL)
@@ -377,7 +377,7 @@ class FilesReport(TypedDict):
 
 
 Report = FoldersReport | LoginReport | FilesReport
-Kind = Literal["folders", "login", "files"]
+Kind = Literal["folders", "folder", "login", "files"]
 
 
 def other_logins(account: NewAccount) -> dict[str, str]:
@@ -395,6 +395,9 @@ def other_logins(account: NewAccount) -> dict[str, str]:
 def local_report(kind: Kind, account: NewAccount) -> Report:
     if kind == "folders":
         return FoldersReport(problems=accounts.setup(account.label))
+    if kind == "folder":
+        exists = (accounts.accounts_home() / f".{account.label}").is_dir()
+        return FoldersReport(problems=[] if exists else [f"{account.folder} is missing"])
     if kind == "login":
         identity = home_login(account)
         return LoginReport(login=identity.login if isinstance(identity, HomeLogin) else None,
@@ -410,8 +413,8 @@ def local_report(kind: Kind, account: NewAccount) -> Report:
 
 def mac_report(kind: Kind, account: NewAccount) -> Report:
     """Run `local` on the Mac; a failure stops the wizard with the reason."""
-    key = "new_account_codex_setup_seconds" if (kind, account.tool) == ("folders", "codex") else "new_account_ssh_seconds"
-    limit = CommandTimeLimit(conf.read("accounts").whole(key))
+    limit = CommandTimeLimit(conf.read("accounts").whole("new_account.codex_setup_seconds")
+                             if (kind, account.tool) == ("folders", "codex") else conf.read("accounts").whole("new_account.ssh_seconds"))
     done = main_publish.ssh(f"{SCRIPT} local {kind} {account.label}", ssh_program="ssh", time_limit=limit)
     if isinstance(done, str) or done.returncode:
         reason = done if isinstance(done, str) else main_publish.first_line(done)
@@ -440,6 +443,7 @@ class WizardStep:
     title: str
     check: Callable[[], Done | None]
     act: Callable[[], Done | Open]
+    would: Callable[[], str]
 
 
 @dataclass(frozen=True)
@@ -451,7 +455,11 @@ class Effects:
     here: Callable[[Kind, NewAccount], Report]
     mac: Callable[[Kind, NewAccount], Report]
     publish: Callable[[str, Callable[[], list[Path]]], str]
-    commit_nixos: Callable[[str, list[Path]], str]
+    commit_nixos: Callable[[str, Path, list[Path]], str]
+
+
+NIXOS_SUBJECT = "feat(shell): add the "
+COLD_KEYS = "if the GitHub keys are cold, run github-warmup first"
 
 
 def publish_main(message: str, write: Callable[[], list[Path]]) -> str:
@@ -467,7 +475,7 @@ def publish_main(message: str, write: Callable[[], list[Path]]) -> str:
             raise main_publish.Refusal(f"git commit: {main_publish.first_line(committed)}")
     pushed, detail = main_publish.push(checkout)
     if not pushed:
-        raise main_publish.Refusal(detail)
+        raise main_publish.Refusal(f"{detail}; {COLD_KEYS}")
     pulled = main_publish.pull_mac(checkout, ssh_program="ssh")
     if isinstance(pulled, main_publish.MacPullFailed):
         main_publish.queue_pull_only(COMMAND, pulled.reason)
@@ -475,17 +483,37 @@ def publish_main(message: str, write: Callable[[], list[Path]]) -> str:
     return "committed and pushed"
 
 
-def commit_nixos(message: str, paths: list[Path]) -> str:
-    """Commit the shell modules in the nixos checkout and push main."""
-    repository = paths[0].parents[2]
-    committed = subprocess.run(["git", "-C", str(repository), "commit", "-q", "--only", "-m", message, "--",
-                                *map(str, paths)], capture_output=True, text=True, check=False)
-    if committed.returncode:
-        raise WizardStop(f"nixos commit: {main_publish.first_line(committed)}")
-    pushed = subprocess.run(["git", "-C", str(repository), "push", "-q", "origin", "HEAD:main"],
-                            capture_output=True, text=True, check=False)
+def _nixos_git(repository: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", "-C", str(repository), *args], capture_output=True, text=True, check=False)
+
+
+def _unpushed_nixos(repository: Path) -> list[str]:
+    """Subjects on nixos main that origin does not have; stop when one is not a new-account commit."""
+    listed = _nixos_git(repository, "log", "--format=%s", "origin/main..HEAD")
+    if listed.returncode:
+        raise WizardStop(f"nixos: {main_publish.first_line(listed)}")
+    subjects = listed.stdout.splitlines()
+    others = [subject for subject in subjects if not subject.startswith(NIXOS_SUBJECT)]
+    if others:
+        raise WizardStop(f"nixos main holds {len(others)} other commit(s) that origin does not have; push them by hand")
+    return subjects
+
+
+def commit_nixos(message: str, repository: Path, paths: list[Path]) -> str:
+    """Commit the changed shell modules on nixos main, then push each new-account commit that origin lacks."""
+    branch = _nixos_git(repository, "branch", "--show-current").stdout.strip()
+    if branch != "main":
+        raise WizardStop(f"nixos: {repository} is on {branch or 'no branch'}, not main")
+    _ = _unpushed_nixos(repository)
+    if paths:
+        committed = _nixos_git(repository, "commit", "-q", "--only", "-m", message, "--", *map(str, paths))
+        if committed.returncode:
+            raise WizardStop(f"nixos commit: {main_publish.first_line(committed)}")
+    if not _unpushed_nixos(repository):
+        return "origin has it"
+    pushed = _nixos_git(repository, "push", "-q", "origin", "HEAD:main")
     if pushed.returncode:
-        raise WizardStop(f"nixos push: {main_publish.first_line(pushed)}")
+        raise WizardStop(f"nixos push: {main_publish.first_line(pushed)}; {COLD_KEYS}")
     return "committed and pushed"
 
 
@@ -513,6 +541,7 @@ class Wizard:
     account: NewAccount
     given_login: str | None
     effects: Effects
+    dry_run: bool = False
 
     def say(self, text: str) -> None:
         for line in text.splitlines():
@@ -554,13 +583,31 @@ class Wizard:
 
     # 1 Folders
     def folders_check(self) -> Done | None:
-        here = cast(FoldersReport, self.effects.here("folders", self.account))["problems"]
-        if here:
-            raise WizardStop("natedev: " + "; ".join(here))
-        mac = cast(FoldersReport, self.effects.mac("folders", self.account))["problems"]
-        if mac:
-            raise WizardStop("Mac: " + "; ".join(mac))
+        if self.dry_run:
+            missing = [report("folder", self.account) for report in (self.effects.here, self.effects.mac)]
+            return None if any(cast(FoldersReport, report)["problems"] for report in missing) else Done(
+                f"{self.account.folder} is on natedev and the Mac")
+        for where, report in (("natedev", self.effects.here), ("Mac", self.effects.mac)):
+            problems = cast(FoldersReport, report("folders", self.account))["problems"]
+            if problems:
+                raise WizardStop(f"{where}: " + "; ".join(problems))
         return Done(f"{self.account.folder} made on natedev and the Mac")
+
+    def folders_would(self) -> str:
+        setup = " and set up its Codex home" if self.account.tool == "codex" else ""
+        return f"make {self.account.folder}{setup} on natedev and the Mac"
+
+    def settings_would(self) -> str:
+        missing = cast(FilesReport, self.effects.here("files", self.account))["missing_settings"]
+        lines = "\n".join(f"+ {where:<31} {entry}" for where, entry in missing)
+        return f"ask y/N for {len(missing)} settings.json lines, then commit, push and pull the Mac\n{lines}"
+
+    def nixos_would(self) -> str:
+        repository = nixos_repository()
+        texts = [(repository / module).read_text(encoding="utf-8") for module in SHELL_MODULES] if repository else []
+        lines = "\n".join(f"+ {alias_line(name, command).strip()}" for name, command in wanted_aliases(self.account)
+                          if not texts or not all(_alias_defined(text, name) for text in texts))
+        return f"ask y/N for the nixos lines, commit and push nixos, then ask for a rebuild on each machine\n{lines}"
 
     # Claude 2 and 3: the browser and the login on natedev
     def here_login_check(self) -> Done | None:
@@ -688,8 +735,13 @@ class Wizard:
             lines = "\n".join(alias_line(name, command) for name, command in wanted_aliases(self.account))
             return Open(f"no alias of this kind to follow in the shell modules; add by hand:\n{lines}")
         changed = [module for module in modules if changes[module] != texts[module]]
+        message = f"{NIXOS_SUBJECT}{self.account.label} account command"
         if not changed:
-            self.say("nixos: no file change.")
+            try:
+                result = self.effects.commit_nixos(message, repository, [])
+            except WizardStop as error:
+                return Open(str(error))
+            self.say(f"nixos: the lines are in place; {result}.")
             return None
         self.say(f"nixos: add to {', '.join(str(module.relative_to(repository)) for module in changed)}:")
         self.say("\n".join(f"+ {alias_line(name, command).strip()}" for name, command in wanted_aliases(self.account)
@@ -699,7 +751,7 @@ class Wizard:
         for module in changed:
             _ = module.write_text(cast(str, changes[module]), encoding="utf-8")
         try:
-            _ = self.effects.commit_nixos(f"feat(shell): add the {self.account.label} account command", changed)
+            _ = self.effects.commit_nixos(message, repository, changed)
         except WizardStop as error:
             return Open(str(error))
         return None
@@ -733,13 +785,16 @@ class Wizard:
         return self.final_check() or Open(f"{self.account.label} is not ready yet; Hana console, Accounts shows why")
 
     def steps(self) -> list[WizardStep]:
-        login = WizardStep("Log in", self.here_login_check, self.here_login_act)
-        note = WizardStep("Account note", self.note_check, self.note_act)
-        mac_login = WizardStep("Log in", self.mac_login_check, self.mac_login_act)
-        rebuild = WizardStep("Rebuild", self.command_check, self.rebuild_act)
-        check = WizardStep("Check", self.final_check, self.final_act)
+        here_login_text = f"run `{' '.join(self.login_command())}` on natedev"
+        mac_login_text = f"show `{self.mac_login_command()}` for a Mac terminal, then wait for Enter"
+        login = WizardStep("Log in", self.here_login_check, self.here_login_act, lambda: here_login_text)
+        note = WizardStep("Account note", self.note_check, self.note_act,
+                          lambda: f"write {note_path(self.account).name} with {self.given_login or 'the new login'}")
+        mac_login = WizardStep("Log in", self.mac_login_check, self.mac_login_act, lambda: mac_login_text)
+        rebuild = WizardStep("Rebuild", self.command_check, self.rebuild_act, self.nixos_would)
+        check = WizardStep("Check", self.final_check, self.final_act, lambda: "check the account on both machines")
         # folders_check builds the folders; it stops the run with the problems it cannot repair.
-        folders = WizardStep("Folders", self.folders_check, lambda: Open("folders"))
+        folders = WizardStep("Folders", self.folders_check, lambda: Open("folders"), self.folders_would)
         if self.account.tool == "codex":
             def codex_login_act() -> Done | Open:
                 _ = self.here_browser_act()
@@ -748,15 +803,18 @@ class Wizard:
             def codex_mac_login_act() -> Done | Open:
                 _ = self.mac_browser_act()
                 return self.mac_login_act()
-            return [note, folders, WizardStep("Log in", self.here_login_check, codex_login_act),
-                    WizardStep("Log in", self.mac_login_check, codex_mac_login_act), rebuild, check]
+            return [note, folders, WizardStep("Log in", self.here_login_check, codex_login_act, lambda: here_login_text),
+                    WizardStep("Log in", self.mac_login_check, codex_mac_login_act, lambda: mac_login_text), rebuild, check]
+        browser = f"ask you to sign in to {self.site()} as the new account in your browser on "
         here_browser = WizardStep("Browser", lambda: self.here_login_check() and Done(
-            f"natedev: signed in to {self.site()} as the new account"), self.here_browser_act)
+            f"natedev: signed in to {self.site()} as the new account"), self.here_browser_act, lambda: browser + "natedev")
         mac_browser = WizardStep("Browser", lambda: self.mac_login_check() and Done(
-            f"Mac: signed in to {self.site()} as {self.expected_login()}"), self.mac_browser_act)
+            f"Mac: signed in to {self.site()} as {self.expected_login()}"), self.mac_browser_act, lambda: browser + "the Mac")
         return [folders, here_browser, login, note, mac_browser, mac_login,
-                WizardStep("Settings", self.settings_check, self.settings_act),
-                WizardStep("Config", self.config_check, self.config_act), rebuild, check]
+                WizardStep("Settings", self.settings_check, self.settings_act, self.settings_would),
+                WizardStep("Config", self.config_check, self.config_act,
+                           lambda: "add the nightly review rule and the footer color, then commit, push and pull the Mac"),
+                rebuild, check]
 
 
 def row(mark: str, number: int, title: str, text: str) -> str:
@@ -772,6 +830,8 @@ def run_wizard(wizard: Wizard) -> int:
     title = f"  New account: {account.label} ({tool})"
     say(f"{title}{'natedev and the Mac':>{91 - len(title)}}")
     say("  " + "─" * 89)
+    if wizard.dry_run:
+        return dry_run(wizard, steps)
     for number, step in enumerate(steps, 1):
         try:
             done = step.check()
@@ -791,10 +851,27 @@ def run_wizard(wizard: Wizard) -> int:
     return 0
 
 
+def dry_run(wizard: Wizard, steps: list[WizardStep]) -> int:
+    """Run each check on both machines and say what each open step would do; ask, log in and write nothing."""
+    say = wizard.effects.say
+    for number, step in enumerate(steps, 1):
+        try:
+            done = step.check()
+        except WizardStop as stop:
+            say(row("!", number, step.title, str(stop)))
+            continue
+        if done is not None:
+            say(row("✓", number, step.title, done.text))
+        else:
+            say(row("·", number, step.title, "would " + step.would()))
+    say(f"  Dry run: no question, no login and no write. Run {COMMAND} {wizard.account.label} to add it.")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if argv[:1] == ["local"]:
         parser = argparse.ArgumentParser(prog="new_account.py local")
-        _ = parser.add_argument("kind", choices=("folders", "login", "files"))
+        _ = parser.add_argument("kind", choices=("folders", "folder", "login", "files"))
         _ = parser.add_argument("label")
         options = parser.parse_args(argv[1:])
         parsed = note_file.parse_account_label(cast(str, options.label))
@@ -806,6 +883,9 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog=COMMAND, description="Add a Claude or Codex account on natedev and the Mac.")
     _ = parser.add_argument("name", help="claudeN, or codexN with its login")
     _ = parser.add_argument("login", nargs="?")
+    _ = parser.add_argument("--dry-run", action="store_true", help="read both machines and show each step; change nothing")
+    dry = "--dry-run" in argv
+    argv = [argument for argument in argv if argument != "--dry-run"]
     given_tool = argv[0] if argv[:1] in (["claude"], ["codex"]) and len(argv) > 1 else None
     options = parser.parse_args(argv[1:] if given_tool else argv)
     try:
@@ -815,10 +895,10 @@ def main(argv: list[str]) -> int:
     except accounts.AccountsError as error:
         print(error, file=sys.stderr)
         return 2
-    if sys.platform == "darwin" or not sys.stdin.isatty():
+    if sys.platform == "darwin" or not (dry or sys.stdin.isatty()):
         print(f"{COMMAND}: run it in a terminal on natedev; it drives the Mac over ssh.", file=sys.stderr)
         return 2
-    return run_wizard(Wizard(account, cast(str | None, options.login), terminal_effects()))
+    return run_wizard(Wizard(account, cast(str | None, options.login), terminal_effects(), dry_run=dry))
 
 
 if __name__ == "__main__":
