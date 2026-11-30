@@ -38,6 +38,7 @@ from uuid import uuid4
 from scripts.lib import atomic_file, conf
 
 if TYPE_CHECKING:
+    from scripts.message import session_records
     from scripts.production import staff
 
 ROOT_ENV = "SESSION_TEMP_ROOT"
@@ -293,6 +294,40 @@ def _sync_moved_record(folder: Path) -> None:
     atomic_file.sync_folder(folder.parent)
 
 
+def _session_runs(session_id: str, registry: session_records.RegistryRead | None = None, *,
+                  deadline: float = math.inf) -> bool:
+    """Unknown liveness counts as running: a shared folder is worse than a new name."""
+    from scripts.message import session_records
+
+    state = session_records.session_liveness(session_id, registry, deadline=deadline)
+    return not isinstance(state, session_records.SessionNotLive)
+
+
+def _reserve_indexed_running_sessions(root: Path) -> None:
+    """Reserve the indexed name of a running session whose legacy folder lost its record before the scan."""
+    from scripts.message import session_records
+
+    try:
+        with os.scandir(root / INDEX) as entries:
+            links = [entry.name for entry in entries if entry.is_symlink() and SESSION_ID.fullmatch(entry.name)]
+    except FileNotFoundError:
+        return
+    registry: session_records.RegistryRead | None = None
+    for session_id in links:
+        try:
+            name = os.readlink(root / INDEX / session_id)
+        except OSError:
+            continue
+        folder = root / name
+        if (name.startswith(".") or Path(name).name != name
+                or _read_record_at(record_path(folder)) is not FolderRecordRead.ABSENT
+                or _read_record_at(folder / LEGACY_RECORD) is not FolderRecordRead.ABSENT):
+            continue
+        registry = session_records.read_registry() if registry is None else registry
+        if _session_runs(session_id, registry):
+            write_record(folder, FolderRecord(owner=session_id, session_id=session_id))
+
+
 def _move_legacy_records(root: Path) -> None:
     """Move legacy records once per root. Hold the root lock."""
     if (root / HOLDS / LEGACY_RECORDS_MOVED).is_file():
@@ -320,6 +355,7 @@ def _move_legacy_records(root: Path) -> None:
                 complete = False
     if not complete:
         return
+    _reserve_indexed_running_sessions(root)
     holds = _open_holds(root, create=True)
     try:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -392,8 +428,14 @@ def _claim_allowed(folder: Path, claimant: FolderRecord, hold: int | FolderHold,
     if _staff_owned(record) and (not _staff_owned(claimant) or claimant["owner"] != record["owner"]):
         return False
     if not current or hold is FolderHold.ABSENT or selection is FolderSelection.SESSION_MOVE:
-        return record["session_id"] == claimant["session_id"]
+        return record["session_id"] == claimant["session_id"] or (
+            current and hold is FolderHold.ABSENT and _reservation_ended(folder, record))
     return True
+
+
+def _reservation_ended(folder: Path, record: FolderRecord) -> bool:
+    """A record without a lock file (a mover or cutover reservation) ends with its folder and its session."""
+    return not os.path.lexists(folder) and not _session_runs(record["session_id"])
 
 
 def select_folder(root: Path, base: str, claimant: FolderRecord, *,
@@ -406,6 +448,12 @@ def select_folder(root: Path, base: str, claimant: FolderRecord, *,
         if _claim_allowed(folder, claimant, hold, selection):
             return folder
     raise AssertionError("folder candidates ended")
+
+
+def _recorded_session_runs(folder: Path, deadline: float) -> bool:
+    """A background session runs without its folder lock, so the registry decides."""
+    record = read_record(folder)
+    return record is not None and _session_runs(record["session_id"], deadline=deadline)
 
 
 def _save_folder(root: Path, folder: Path, record: FolderRecord) -> None:
@@ -556,7 +604,7 @@ def _prepare_launch(root: Path, launch: ClaudeLaunch, environment: dict[str, str
         for folder in _launch_candidates(root, resolved_member, session_id, cwd, environment, deadline):
             _check_selection_deadline(deadline)
             hold = _take_hold(folder, create=False)
-            if not _claim_allowed(folder, claimant, hold):
+            if not _claim_allowed(folder, claimant, hold) or _recorded_session_runs(folder, deadline):
                 if isinstance(hold, int):
                     os.close(hold)
                 continue

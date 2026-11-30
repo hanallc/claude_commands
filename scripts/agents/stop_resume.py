@@ -188,6 +188,8 @@ def _reserve_producer_pane(request: ProducerFirstStart, kind: Literal["claude", 
     prepared = herdr.prepare_agent_environment(str(request.folder), environment)
     if isinstance(prepared, nix_env.Refused):
         raise OSError(str(prepared))
+    if kind == "codex":
+        prepared = herdr.codex_environment(prepared)
     pane = client.open_tab(workspace, request.name, str(request.folder), prepared.env)
     row = client.pane_row(pane)
     if isinstance(row, herdr.NoPane):
@@ -639,7 +641,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                 arguments = models_registry.claude_arguments(arguments,
                     configuration.environment(herdr.agent_base_environment(
                         account_reader.named_account_environment(pending.home), herdr.NO_ENVIRONMENT_REMOVALS)))
-            client.run_in_pane(pending.pane, ["eval", herdr.agent_alias_script(kind) + shell_setup], terminal=pending.terminal)
+            client.run_in_pane(pending.pane, ["eval", herdr.agent_alias_script(kind, {}) + shell_setup], terminal=pending.terminal)
             folder_member = (session_folder.Member(str(member.id), member.name) if isinstance(member, staff.StaffRow)
                              else session_folder.FolderOwner.UNSTAFFED)
             outcome = herdr.start_agent(client.session, pending.pane, kind,
