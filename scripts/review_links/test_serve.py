@@ -12924,6 +12924,74 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertNotEqual(second.body, first.body)
             read.assert_called_once()
 
+    def test_studio_checks_the_full_snapshot_after_one_card_is_published(self) -> None:
+        case = self.review_fixture(changes=2)
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        current = cache.get()
+        members = staff.snapshot()
+        self.assertIs(cache.linked_records(fresh_for=members), current.records)
+        first, second = 'page-owner/C1', 'page-owner/C2'
+        listing = case.fixture.review_list
+        saved = change_review.save_verdict(listing, 'C2', 'works', case.fixture.production)
+        self.assertIsInstance(saved, change_review.VerdictSaved)
+        fresh, _ = cache.publish_record(current, first, members=members)
+        self.assertIs(fresh.records[second], current.records[second])
+        self.assertIs(cache.linked_records(fresh_for=members), list_page.LinkedReviewRead.FROM_DISK)
+
+    def test_studio_does_not_cache_a_projection_after_a_list_row_read_fails(self) -> None:
+        case = self.review_fixture(changes=1)
+        members = staff.snapshot()
+        keeper = fixture_member('producer', name='morty').id
+        _ = the_list.add(keeper, 'Read the linked review', owner=the_list.UnassignedOwner.NATE,
+                         source='nate', changes={})
+        cache = list_page.LinkedReviewCache()
+        with patch.object(the_list, 'load', side_effect=OSError('The List row is temporarily unavailable.')):
+            self.assertIn('page-owner/C1', cache.read(case.root, members))
+        self.assertIs(cache.projection, list_page.LinkedReviewRead.FROM_DISK)
+        self.assertIn('page-owner/C1', cache.read(case.root, members))
+        self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+
+    def test_studio_refreshes_links_after_the_question_folder_symlink_changes(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        members = staff.snapshot()
+        owner = case.fixture.showrunner_id
+        directory = case.fixture.temporary / 'question-stores'
+        directory.mkdir()
+        first = record_store.default_question_folder(owner).rename(directory / 'first')
+        second = directory / 'second'
+        second.mkdir()
+        link = directory / 'configured'
+        link.symlink_to(first, target_is_directory=True)
+        document = case.fixture.production
+        _ = document.write_text(document.read_text() + f'- **Proposals:** `{link}`\n')
+        cache = list_page.LinkedReviewCache()
+        self.assertIn(key, cache.read(case.root, members))
+        self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+        link.unlink()
+        link.symlink_to(second, target_is_directory=True)
+        self.assertNotIn(key, cache.read(case.root, members))
+
+    def test_exact_investigation_read_tracks_only_its_reply_proof(self) -> None:
+        from scripts.review_links.test_review_submissions import request
+
+        case = self.review_fixture()
+        owner = fixture_member('producer', name='proof-owner').id
+        saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, recipient=owner))
+        other = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, 'other', recipient=owner))
+        proof = reply_proofs.path_for(saved.details.proof_identity(saved.id))
+        other_proof = reply_proofs.path_for(other.details.proof_identity(other.id))
+        self.assertTrue(other_proof.is_file())
+        members = staff.snapshot()
+        native = investigation.read_review_record(saved.path)
+        item = review_items.investigation_item(native, members, saved.path)
+        sources = review_items.ReviewSourceStamps()
+        with patch.object(Path, 'iterdir', autospec=True, side_effect=Path.iterdir) as entries:
+            _ = review_items.read_current(case.root, item, members, include_filed=True, sources=sources)
+            self.assertNotIn(call(reply_proofs.folder()), entries.call_args_list)
+        self.assertEqual(sources.before_read[proof], record_store.file_stamp(proof))
+        self.assertNotIn(other_proof, sources.before_read)
+
     def test_list_returns_counts_when_the_linked_change_list_is_malformed(self) -> None:
         case = self.review_fixture(changes=1)
         owner = fixture_member("producer", name="morty").id

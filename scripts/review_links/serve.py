@@ -4228,14 +4228,28 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
 
 class ConsoleReviewSnapshotCache(review_page.ReviewSnapshotCache):
+    _partial_read_at: float | None = None
+
+    @override
+    def publish_item(self, current: review_page.ReviewSnapshot, key: str,
+                     item: review_items.ReviewItem | review_page.ReviewRecordNotPublished,
+                     members: staff.StaffSnapshot, *, stamps: Mapping[Path, record_store.FileStamp] | None = None,
+                     replaced_key: str = '') -> review_page.ReviewSnapshot:
+        with self._condition:
+            # Each card update keeps the full read's timestamp but can replace a shared file's stamp.
+            self._partial_read_at = current.read_at
+        return super().publish_item(current, key, item, members, stamps=stamps, replaced_key=replaced_key)
+
     def linked_records(self, *, fresh_for: staff.StaffSnapshot | None = None) -> list_page.ImmediateReviewRecords:
         """Return the published records without waiting for a build."""
         with self._condition:
             snapshot = self._snapshot
+            partial_read_at = self._partial_read_at
         if isinstance(snapshot, review_page.SnapshotUnavailable):
             return list_page.LinkedReviewRead.FROM_DISK
         if fresh_for is not None and (
-                snapshot.members != fresh_for or snapshot.zone != user_zone()
+                snapshot.read_at == partial_read_at or snapshot.notices
+                or snapshot.members != fresh_for or snapshot.zone != user_zone()
                 or not list_page.review_sources_current(snapshot.source_stamps)):
             return list_page.LinkedReviewRead.FROM_DISK
         return snapshot.records

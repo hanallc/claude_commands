@@ -959,6 +959,8 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 folder = update_registration.question_folder(document, members)
                 if isinstance(folder, update_registration.QuestionFolder):
                     current = (folder.path,)
+                    if sources is not None:
+                        sources.extend(current)
         with guard_source(location, sources, skip=(FileNotFoundError,)):
             for folder in record_store.known_folders(record_store.RecordKind.QUESTION, identity, current,
                                                      document=document, strict=sources is not None, sources=sources):
@@ -1014,10 +1016,6 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                         selection: ReviewSelection = ALL_RECORDS, zone: ZoneInfo | None = None) -> list[ReviewItem]:
     zone = zone or user_zone()
     root = investigation.state_root()
-    if isinstance(sources, ReviewSourceStamps):
-        proofs = reply_proofs.folder()
-        with guard_source(proofs, sources):
-            sources.extend(source_paths(proofs, '*.json', sources=sources))
     selected = owners
     with guard_source(root, sources):
         if isinstance(selection, ExactReviewRecord):
@@ -1040,9 +1038,19 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                 with guard_source(path, sources, skip=(FileNotFoundError, investigation.InvestigationError)):
                     if not path.is_file():
                         continue
-                    if ReviewState.DONE not in states:
-                        header = issue_store.frontmatter(path, sources=sources, keys=frozenset({'state'}))
-                        if header.get('state') == [investigation.InvestigationState.READ]:
+                    if isinstance(sources, ReviewSourceStamps):
+                        with path.open(encoding='utf-8', newline='\n') as stream:
+                            header = issue_store.numbered_header_fields(issue_store.read_numbered_header(stream))
+                        if (ReviewState.DONE not in states
+                                and header['state'].text == investigation.InvestigationState.READ):
+                            continue
+                        if (encoded := header.get('review_submission')) is not None:
+                            submission = new_item_dialog.decode_submission(encoded.text)
+                            if isinstance(submission, new_item_dialog.ReviewSubmission):
+                                sources.append(reply_proofs.path_for(submission.proof_identity(header['id'].text)))
+                    elif ReviewState.DONE not in states:
+                        fields = issue_store.frontmatter(path, sources=sources, keys=frozenset({'state'}))
+                        if fields.get('state') == [investigation.InvestigationState.READ]:
                             continue
                     record = investigation.read_review_record(path)
                     if record.owner != identity or investigation_type(record) not in kinds:
