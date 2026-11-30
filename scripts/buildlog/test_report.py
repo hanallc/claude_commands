@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import shutil
 import subprocess
 import tempfile
 import time
@@ -141,48 +140,53 @@ class ReportSpeedTests(unittest.TestCase):
                 time.tzset()
                 midnight = datetime.combine(datetime.now().date(), datetime.min.time()).astimezone(UTC)
                 path = root / "natedev" / "timing.jsonl"
-                remaining = Path(temporary) / "remaining.jsonl"
+                quarter_path = Path(temporary) / "quarter.jsonl"
                 path.parent.mkdir(parents=True)
-                # Keep every fourth call and step, and all holds, in the first index.
-                with path.open("wb") as quarter, remaining.open("wb") as rest:
+                timestamps: list[tuple[str, str]] = []
+                # Write both fixtures in one pass. Keep the quarter log outside the index root.
+                with path.open("wb") as full_log, quarter_path.open("wb") as quarter_log:
                     for number in range(call_count):
                         at = midnight + timedelta(seconds=number * 2)
-                        stamp = at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-                        record = call(f"call-{number}", started_at=stamp,
-                                      ended_at=(at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+                        started_at = at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                        ended_at = (at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+                        timestamps.append((started_at, ended_at))
+                        record = call(f"call-{number}", started_at=started_at, ended_at=ended_at,
                                       wall_s=1, package=f"package-{number % 20}",
                                       unit_session=f"session-{number % 20}", worker="writer",
                                       target="natedev", hold_wait_s=0.4 if number % 100 == 0 else 0,
                                       token_wait_s=0, build_s=1)
                         if number % 100 == 0:
                             record.update(mac="passed", mac_reason="", mac_s=1)
-                        output = rest if number % stride else quarter
-                        _ = output.write(encode(record))
+                        row = encode(record)
+                        _ = full_log.write(row)
+                        if number % stride == 0:
+                            _ = quarter_log.write(row)
                     for number in range(step_count):
                         call_number = number % call_count
-                        at = midnight + timedelta(seconds=call_number * 2)
-                        output = rest if number % stride else quarter
-                        _ = output.write(encode(step(
+                        started_at, ended_at = timestamps[call_number]
+                        row = encode(step(
                             f"step-{number}", call_id=f"call-{call_number}",
-                            started_at=at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-                            ended_at=(at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+                            started_at=started_at, ended_at=ended_at,
                             caller="verify", step=report.KIND_ORDER[number % len(report.KIND_ORDER)],
                             tree_key=f"tree-{call_number // 100}", duration_s=1, finished_s=0.5,
                             crates_compiled=1, mem_wait_s=0, tests_flaky=0,
                             mem_stall_some_s=0.2 if number % 100 == 0 else 0,
-                        )))
+                        ))
+                        _ = full_log.write(row)
+                        if number % stride == 0:
+                            _ = quarter_log.write(row)
                     hold_rows = timed_hold_events(midnight, datetime.now(UTC))
                     for hold_row in hold_rows:
-                        _ = quarter.write(encode(hold_row))
+                        row = encode(hold_row)
+                        _ = full_log.write(row)
+                        _ = quarter_log.write(row)
                 quarter_size = len(range(0, call_count, stride)) + len(range(0, step_count, stride)) + len(hold_rows)
                 full_size = call_count + step_count + len(hold_rows)
-                quarter_indexed = index.update()
-                quarter_runs = [measure_cli_work("report", environment, quarter_size) for _ in range(3)]
-                # Append the remaining rows so the index reads each row once.
-                with remaining.open("rb") as source, path.open("ab") as output:
-                    shutil.copyfileobj(source, output)
-                self.assertEqual(quarter_indexed + index.update(), full_size)
+                self.assertEqual(index.update(), full_size)
                 full_runs = [measure_cli_work("report", environment, full_size) for _ in range(3)]
+                _ = quarter_path.replace(path)
+                _ = index.reindex()
+                quarter_runs = [measure_cli_work("report", environment, quarter_size) for _ in range(3)]
                 for size, measurements in ((quarter_size, quarter_runs), (full_size, full_runs)):
                     for measured in measurements:
                         result = measured.result
