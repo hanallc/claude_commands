@@ -5877,8 +5877,8 @@ class ListQuestionRouting:
     def receiver(self, keeper: staff.StaffId, producer: staff.StaffId) -> ListQuestionReceiver:
         return self.name_recipient(self._recipient(keeper, producer))
 
-    def followup_receiver(self, owner: staff.StaffId) -> ListQuestionReceiver:
-        return replace(self.name_recipient(owner), followup=True)
+    def followup_receiver(self, keeper: staff.StaffId, producer: staff.StaffId) -> ListQuestionReceiver:
+        return replace(self.receiver(keeper, producer), followup=True)
 
     def name_recipient(self, recipient: staff.StaffId | question_record.KeeperForUnavailableProducer
                        ) -> ListQuestionReceiver:
@@ -5962,7 +5962,7 @@ def ask_question(keeper: staff.StaffId, identity: str, request: PageRequest,
                 raise question_record.AnswerRefused("The question has no owner for your words.")
             if seen is not ReadCurrentUpdate.CURRENT and unread_update(item) != seen:
                 raise question_record.AnswerRefused("The question changed. Check it again before sending.")
-            current = routing.followup_receiver(item.owner)
+            current = routing.followup_receiver(keeper, item.producer)
         else:
             current = routing.receiver(keeper, item.producer)
         receiver = current if prepared is ListQuestionRoute.CURRENT else replace(prepared, followup=followup)
@@ -6298,9 +6298,10 @@ def _cli_item_id(text: str) -> str:
     return f"L{text}" if text.isascii() and text.isdecimal() else text
 
 
-def _send_assignment_notice(recipient: staff.StaffRow, text: str) -> None:
+def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: bool = False) -> None:
+    """An urgent notice passes the recipient's review hold at once."""
     command = session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
-                                     "--from", "morty", "--text", text)
+                                     "--from", "morty", "--text", text, *(("--urgent",) if urgent else ()))
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     if send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True):
         return

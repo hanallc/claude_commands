@@ -1616,6 +1616,7 @@ Parked includes items with an active park, no unread answer, and no open Go requ
 Needs me includes each item with an unread answer or an open Go request.
 It also includes each unparked item with an unread delivery release.
 Producer answering includes other unparked items with an open question.
+It also includes question items with an open follow-up.
 The Producer selection limits which items the chip shows and counts.
 Producer answering uses the Show value `producer-answering`.
 Saved links with `waiting-answer` or `morty-answering` select Producer answering.
@@ -2557,11 +2558,15 @@ A link to another number leaves the reserved destination in use.
 The fallback preserves the route for recovery if the keeper returns before the claim.
 The pending delivery marker remains if row verification or fallback saving fails.
 A reply to the native question or a Studio follow-up changes the item from **Working** to **Answered**.
-An unread reply puts a question item under **Answers** in every state, including **Closed** and **Waiting for nate**.
+An open follow-up in **Working** keeps the item under **Producer answering** until it gets a reply.
+An unread reply puts a question item with no open follow-up under **Answers**.
+This includes question items in **Closed** or **Waiting for nate**.
 Only **Mark read** clears a reply mark.
 The reply mark stays when Nate answers the original question or the asker closes it.
 The **Answers** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
+**Ask a follow-up** names the item producer when available and the record keeper otherwise.
+The follow-up uses the recipient on the button.
 **Mark read** saves any words beside the button for delivery to the question owner.
 It closes Nate's own question with “Read by nate” or returns a question to Nate to **Working**.
 When the action closes the question, its tooltip says “Mark read closes this question.”

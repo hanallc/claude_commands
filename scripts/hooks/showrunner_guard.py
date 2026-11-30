@@ -1644,6 +1644,7 @@ class CodexRegistration(TypedDict):
     codex_home: str
     event: GuardEvent
     tool: str
+    matcher: str
     command: str
 
 
@@ -1694,15 +1695,6 @@ def _registrations(path: Path, checkout: Path, event: GuardEvent, script: str,
                 yield RegisteredGuard(matcher, command, handler.get("timeout"))
 
 
-def _matched_tools(matcher: str, tools: frozenset[str]) -> set[str]:
-    if matcher in ("", "*"):
-        return set(tools)
-    try:
-        return {tool for tool in tools if re.fullmatch(matcher, tool)}
-    except re.error:
-        return set()
-
-
 def _longer_timeout(timeout: object, policy_seconds: float) -> bool:
     return (isinstance(timeout, (float, int)) and not isinstance(timeout, bool)
             and math.isfinite(timeout) and timeout > policy_seconds)
@@ -1715,7 +1707,7 @@ def _claude_registrations(
     entries: list[ClaudeRegistration] = []
     argument = "pre_tool_use" if event == "PreToolUse" else "post_tool_use"
     for registration in _registrations(settings, checkout, event, "hook_dispatch.py", (argument,)):
-        tools = _matched_tools(registration.matcher, CLAUDE_TOOLS)
+        tools = showrunner_guard_writes.matched_tools(registration.matcher, CLAUDE_TOOLS)
         if not tools:
             continue
         covered.update(tools)
@@ -1740,7 +1732,7 @@ def _codex_registrations(
         covered: set[str] = set()
         prefix = "pre" if event == "PreToolUse" else "post"
         for registration in _registrations(path, checkout, event, f"{prefix}-tool-use-showrunner-guard-codex.py"):
-            tools = _matched_tools(registration.matcher, CODEX_TOOLS)
+            tools = showrunner_guard_writes.matched_tools(registration.matcher, CODEX_TOOLS)
             if not tools:
                 continue
             covered.update(tools)
@@ -1750,7 +1742,8 @@ def _codex_registrations(
                                 + f"for {', '.join(sorted(tools))}")
                 continue
             registrations.append((event, registration.matcher, registration.command, timeout))
-            entries.extend({"codex_home": str(home), "event": event, "tool": tool, "command": registration.command}
+            entries.extend({"codex_home": str(home), "event": event, "tool": tool,
+                            "matcher": registration.matcher, "command": registration.command}
                            for tool in sorted(tools))
         if missing := CODEX_TOOLS - covered:
             problems.append(f"{path}: missing Codex {event} guard for {', '.join(sorted(missing))}")

@@ -12,6 +12,8 @@ Studio reuses each producer's availability check for `list.producer_availability
 A session change requires a new check.
 Ask checks live availability before it saves a new question.
 It uses the producer when available and the List keeper otherwise.
+Ask a follow-up uses the same route and names its recipient on the button.
+An open follow-up puts the item under Producer answering.
 
 The producer starts work in Working.
 After testing, the producer sets Repaired and records one line on how to check the result.

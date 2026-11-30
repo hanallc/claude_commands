@@ -847,9 +847,10 @@ OWNER_OPTIONS_PROBE = r"""
    const saved = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
    send.click();
    await saved;
+   check(Object.keys(posted ?? {}).sort().join() === 'kind,page,page_recipient,recipient_id,request_id,token,words',
+         'Scheduled Send has exactly the fields for a selected recipient.');
    check(posted?.recipient_id === alternate.value && posted.words === words.value &&
-         posted.page_recipient === 'selected' && !('capture_key' in posted),
-         'Scheduled sends the selected owner and words without capture fields.');
+         posted.page_recipient === 'selected', 'Scheduled sends the selected recipient and words.');
    check(/^s1-[0-9a-f]{32}$/.test(posted?.request_id), 'Changing the kind to Scheduled creates a Scheduled draft ID.');
    check(!hidden(dialog.querySelector('[data-saved-controls]')) && scheduledInput.checked &&
          dialog.querySelector('#new-item-saved').textContent.includes('Saved List item 12.') &&
@@ -982,6 +983,13 @@ RESTORED_SEND_PROBE = r"""
      later.click();
     }
    } else if (!failures.length) {
+    if (kind === 'scheduled') {
+     const key = 'console.new-item.submitted';
+     const draft = JSON.parse(sessionStorage.getItem(key));
+     draft.payload.evidence = {kind:'none'};
+     draft.payload.images = [];
+     sessionStorage.setItem(key, JSON.stringify(draft));
+    }
     sessionStorage.setItem('test-restored-send', JSON.stringify(posted));
     location.reload();
     return;
