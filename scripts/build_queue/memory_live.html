@@ -3558,6 +3558,7 @@ function killView(row, item, outside) {
   if (!status) return {text: "", button: Boolean(offer), title: offer ? "" : unavailable};
   if (status.stop === "Stop unconfirmed") {
     const reason = status.reason || status.stop;
+    if (offer && reason === unavailable) return {text: "Last Kill refused", button: true, title: ""};
     return {text: outside ? `Not stopped: ${reason}` : reason, button: Boolean(outside && offer), title: ""};
   }
   if (status.stop !== "Stopped") return {text: status.stop, button: false, title: ""};

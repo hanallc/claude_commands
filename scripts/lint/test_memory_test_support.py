@@ -11,8 +11,8 @@ import unittest
 from unittest import mock
 
 from scripts.lib import build_folders, conf, conf_fixture
-from scripts.lint import memory_test_support
 from scripts.lib.registry_rows import registry_path
+from scripts.lint import memory_test_support
 from scripts.lint.memory_test_support import (
     ADMISSION_CONFIG_FIXTURE, ConfigFixtureRefused, FixtureConfigValues, commit_config_fixture, config_environment,
     copy_config_file_fixture, copy_config_fixture, write_config_fixture,
@@ -30,6 +30,7 @@ class ConfigFixtureTests(unittest.TestCase):
                 self.assertFalse(fixture_environment.get("MODELS_CONFIG_FILE"))
                 self.assertEqual(registry_path(fixture_environment), folder / "models.conf")
                 self.assertEqual(os.environ["MODELS_CONFIG_FILE"], caller_registry)
+
     def test_copy_omits_an_unpinned_word(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

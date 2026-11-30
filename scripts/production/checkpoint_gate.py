@@ -27,7 +27,7 @@ from scripts.lib.cargo_target_config import cargo_home_folder, cargo_workspace_m
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.step_report import report as report
 from scripts.message import session_send
-from scripts.production import showrunners, staff
+from scripts.production import production_log, showrunners, staff
 from scripts.production.production_doc import ProductionDocument
 
 TREE_CHANGED_STATUS = 77
@@ -535,9 +535,7 @@ def run_test_steps(production: ProductionDocument, steps: Sequence[CheckpointTes
         if test_passed(result) and (alone or package in flakes):
             note = (f"known flaky tests {', '.join(sorted(tests))}: red in {name}, green alone" if alone
                     else f"known flake {package}: red in batch, green alone")
-            production.log.parent.mkdir(parents=True, exist_ok=True)
-            with production.log.open("a", encoding="utf-8") as ledger:
-                _ = ledger.write(f"- {datetime.now(production.zone):%H:%M %Z}: {note}\n")
+            _ = production_log.append_lines(production.log, (f"- {datetime.now(production.zone):%H:%M %Z}: {note}",))
         else:
             # The rerun decides which names stay red; the first run names them when the rerun names none.
             names = red_names(command, result.stdout + result.stderr) or first_names

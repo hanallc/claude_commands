@@ -135,15 +135,17 @@ class TidyWrappedTests(unittest.TestCase):
             return invoke_cli(tidy_wrapped, lambda: tidy_wrapped.main(arguments), arguments, env, Path.cwd())
 
     def review_wrap_fixture(self) -> tuple[Path, staff.StaffRow, staff.StaffRow]:
+        checkout = self.root / "checkout"
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "review_links.conf")
         environment = {**source_environment(self.root / "sources"), "SHOWRUNNER_STATE_DIR": str(self.state),
                        "REVIEW_LINKS_ROOT": str(self.root / "review")}
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
         _ = self.enterContext(isolated_source_readers())
-        fields = f"\n- **Merge branch:** main\n- **Showrunner checkout:** `{self.root}`\n- **Log:** log.md\n"
-        parent_doc = self.write(self.root / "parent.md", production("running") + fields)
+        fields = "\n- **Merge branch:** main\n- **Log:** log.md\n"
+        parent_doc = self.write(checkout / "parent.md", production("running") + fields)
         parent = fixture_member("showrunner", name="parent", doc=staff.LiveDoc(remote.local_machine(), parent_doc))
-        child_doc = self.write(self.root / "child.md", production("running") + fields)
+        child_doc = self.write(checkout / "child.md", production("running") + fields)
         child = fixture_member("showrunner", name="child", parent=parent.id,
                                doc=staff.LiveDoc(remote.local_machine(), child_doc))
         return child_doc, child, parent

@@ -37,7 +37,7 @@ from scripts.buildlog import record as build_record, store as build_store
 from scripts.copies import copies
 from scripts.lib import build_folders, git_merge_tree
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
-from scripts.production import behavior_check, change_review, checkpoint_gate, land_runs, promotion
+from scripts.production import behavior_check, change_review, checkpoint_gate, land_runs, production_log, promotion
 from scripts.worktree import worktree_records, worktrees
 from scripts.lib import land_main, mac_wake, main_publish, main_push_lock, origin_deletion, scratch, waiting_rows
 from scripts.production.showrunners import owner_for
@@ -1649,6 +1649,8 @@ def promote_targets(destinations: production_doc.NoPromotion | production_doc.Pr
         published = promotion.publish_legacy_main(source, tip, install)
     else:
         published = promotion.publish(approval, source, branch, tip, install)
+    # The merge gate run of this exact commit counts for main red results only now that the push succeeded.
+    gate.record_pushed_main(source, published.sha)
     if not local_only:
         finish_promotion_targets(destinations, source=source, label=label, result=published)
     return published
@@ -1716,12 +1718,10 @@ def record(request: MergeRequest, merge_head: str, tests_green: str) -> None:
                        "the showrunner will repair the review record and rerun")
         if result.stdout.startswith("kept "):
             detail = result.stdout.strip() + "; " + detail
-    parent.log.parent.mkdir(parents=True, exist_ok=True)
-    with parent.log.open("a", encoding="utf-8") as log:
-        suffix = "; promoted" if isinstance(request.promotion, production_doc.PromoteTo) else ""
-        _ = log.write(f"- {datetime.now(parent.zone):%H:%M %Z}: {request.unit.name} phase {request.phase} "
-                      + f"({request.commit}) merged as {merge_head}; "
-                      + ("gate after push" if request.bump else f"{tests_green} green") + f"; pushed{suffix}\n")
+    suffix = "; promoted" if isinstance(request.promotion, production_doc.PromoteTo) else ""
+    entry = (f"- {datetime.now(parent.zone):%H:%M %Z}: {recorded}"
+             + ("gate after push" if request.bump else f"{tests_green} green") + f"; pushed{suffix}")
+    _ = production_log.append_lines(parent.log, (entry,))
     checkpoint_gate.report("record", "ok", detail)
 
 
@@ -3017,9 +3017,7 @@ def record_handoff_completion(request: ChildHandoffRequest, merge_head: str, tip
     log = request.production.log
     if log.exists() and entry in log.read_text(encoding="utf-8"):
         return
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("a", encoding="utf-8") as output:
-        _ = output.write(f"- {datetime.now(request.production.zone):%H:%M %Z}: {entry}\n")
+    _ = production_log.append_lines(log, (f"- {datetime.now(request.production.zone):%H:%M %Z}: {entry}",))
 
 
 def run_handoff(request: ChildHandoffRequest) -> int:

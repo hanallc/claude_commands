@@ -153,9 +153,9 @@ class UnitTransferFixture(StaffTestCase):
                    + shlex.join(["zsh", "/scripts/production_check.sh",
                                  fixture_runtime_id("showrunner::demo")]) + "\n")
 
-    def production_doc(self, production_name: str, checkout: Path) -> str:
+    def production_doc(self, production_name: str, _checkout: Path) -> str:
         return "\n".join(["# Production — " + production_name, "", "## Production Context", "",
-                          f"- **Merge branch:** `{production_name}`", f"- **Showrunner checkout:** `{checkout}`",
+                          f"- **Merge branch:** `{production_name}`",
                           "- **Log:** `production.log`", "", "## Production rules", "", "Rules.", ""])
 
     def write(self, path: Path, content: str) -> None:

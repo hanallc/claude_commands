@@ -2236,8 +2236,15 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(self.tick(START + 3600).returncode, 0)
         self.assertEqual(self.sent(), [])
 
-    def test_missing_watch_override_uses_the_packaged_status_patterns(self) -> None:
-        self.environment["STALL_WATCH_CONFIG"] = str(self.root / "missing-watch.conf")
+    def test_missing_watch_status_patterns_recover_from_committed_config(self) -> None:
+        git_environment = fixture_git_environment(self.root)
+        _ = subprocess.run(["git", "-C", str(self.root), "init", "-q"], env=git_environment, check=True,
+                           capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = commit_repository(self.root, "Save the watch configuration", "stall_watch.conf", env=git_environment)
+        configuration = self.root / "stall_watch.conf"
+        missing = ("paused_status_pattern=", "external_wait_pattern=", "external_owner_pattern=")
+        _ = configuration.write_text("".join(
+            line for line in configuration.read_text().splitlines(keepends=True) if not line.startswith(missing)))
         status = "holding: paused until the showrunner says resume"
         with mock.patch.dict(os.environ, self.environment):
             self.assertTrue(stall_watch.status_defers_bump(status, (), ()))

@@ -22,6 +22,7 @@ import tomllib
 from typing import BinaryIO, cast, final, override
 import unittest
 from unittest import mock
+from uuid import UUID
 
 from scripts.aws_target import cloud_gate, gpu_size_trial as trial, ledger
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, largest_gate_vcpus
@@ -442,6 +443,40 @@ elif name == 'cargo':
                 self.assertEqual(trial.comparison(same, candidate), verdict)
                 self.assertEqual(trial.comparison(flaky, candidate), 'inconclusive')
         self.assertEqual(trial.comparison(incomplete, same), 'incomplete')
+
+    def test_nextest_service_supplies_the_user_runtime_directory(self) -> None:
+        request = trial.HanaGpuNextestRequest(('--test', 'fixture'), ('g6.2xlarge',))
+        trial_id = 'a' * 32
+        manifest = trial.ValidatedTrialManifest(
+            {'trial': trial_id, 'hana_nextest': {
+                'arguments': list(request.arguments), 'instance_types': list(request.instance_types)}},
+            trial.ValidatedManifestIdentity(trial_id, '', (0, 0, 0, 0, 0)))
+        with (mock.patch.dict(os.environ),
+              mock.patch.object(trial, 'uuid4', return_value=UUID(hex=trial_id)),
+              mock.patch.object(trial, 'prepare_locked'),
+              mock.patch.object(trial, 'validate_prepared', return_value=manifest),
+              mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 7)) as start):
+            _ = os.environ.pop('XDG_RUNTIME_DIR', None)
+            with self.assertRaisesRegex(ValueError, 'The Hana GPU worker exited with status 7 and has no result'):
+                _ = trial.run_nextest(self.root, 'a' * 40, request)
+        environment = cast(dict[str, str], start.call_args.kwargs.get('env', {}))
+        self.assertEqual(environment.get('XDG_RUNTIME_DIR'), f'/run/user/{os.getuid()}')
+        start.assert_called_once_with(mock.ANY, stdout=sys.stderr, env=mock.ANY)
+        command = cast(list[str], start.call_args.args[0])
+        self.assertEqual(command[:2], ['systemd-run', '--user'])
+        self.assertIn('--unit=' + trial.gpu_service_name(trial_id), command)
+
+    def test_assigned_gpu_stop_supplies_the_user_runtime_directory(self) -> None:
+        trial_id = 'a' * 32
+        with (mock.patch.dict(os.environ),
+              mock.patch.object(trial, 'assigned_gpu_cleanup_pending', return_value=True),
+              mock.patch.object(trial, 'assigned_gpu_cleanup_confirmed', return_value=False),
+              mock.patch.object(subprocess, 'call', return_value=7) as stop):
+            _ = os.environ.pop('XDG_RUNTIME_DIR', None)
+            self.assertEqual(trial.stop_assigned_gpu_service(trial_id), 7)
+        environment = cast(dict[str, str], stop.call_args.kwargs.get('env', {}))
+        self.assertEqual(environment.get('XDG_RUNTIME_DIR'), f'/run/user/{os.getuid()}')
+        stop.assert_called_once_with(['systemctl', '--user', 'stop', trial.gpu_service_name(trial_id)], env=mock.ANY)
 
     def test_nextest_worker_exit_without_manifest_keeps_the_exit_reason(self) -> None:
         request = trial.HanaGpuNextestRequest(('--test', 'fixture'), ('g6.2xlarge',))
@@ -2436,15 +2471,14 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         cleanup, = [word.removeprefix('--property=ExecStopPost=') for word in command
                     if word.startswith('--property=ExecStopPost=')]
 
-        def stop(arguments: Sequence[str]) -> subprocess.CompletedProcess[bytes]:
+        def stop(arguments: Sequence[str], **_options: object) -> int:
             self.assertEqual(list(arguments), ['systemctl', '--user', 'stop', trial.gpu_service_name(claim)])
             self.fake.unconfirmed = False
-            status = trial.online_main(shlex.split(cleanup)[3:])
-            return subprocess.CompletedProcess(arguments, status)
+            return trial.online_main(shlex.split(cleanup)[3:])
 
         with (mock.patch.object(trial, 'assigned_gpu_cleanup_pending', return_value=True),
                 mock.patch.object(trial, 'AwsCli', return_value=self.worker.gates.api),
-                mock.patch.object(subprocess, 'run', new=stop)):
+                mock.patch.object(subprocess, 'call', new=stop)):
             self.assertEqual(trial.stop_assigned_gpu_service(claim), 0)
         self.assertTrue(all(state == 'terminated' for state in self.fake.instances.values()))
         self.assertEqual(trial.read_json(trial.cleanup_receipt(self.folder)), {'trial': claim})

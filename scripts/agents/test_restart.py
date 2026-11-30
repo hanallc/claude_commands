@@ -33,7 +33,7 @@ from typing import Literal, cast, override
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 from unittest.mock import Mock, call, patch
 
@@ -43,7 +43,7 @@ from scripts.message import sessions, session_records
 from scripts.agents import restart, shutdown
 from scripts.agents.unit_staff_test_support import unit_host
 from scripts.production import fake_unit_host, session_staff, staff, worker, worker_admission
-from scripts.production import test_worker
+from scripts.production import test_holds, test_worker
 from scripts.accounts import accounts
 from scripts.whoami import agent_accounts, note_file, quota_state
 from scripts.whoami.account import Account, UnknownAccountName
@@ -69,6 +69,9 @@ CODEX_CONVERSATIONS = herdr.codex_conversations
 NATIVE_PROCESS = herdr.native_process
 HERDR_RESULT = herdr.Herdr.result
 READ_PANES = herdr.Herdr.panes
+READ_NATIVE_SESSION = herdr.Herdr.native_session
+READ_TAB_SESSIONS = herdr.Herdr.tab_sessions
+PREPARE_SESSION_ENVIRONMENT = herdr.prepare_session_environment
 
 
 READ_CONFIG = conf.read
@@ -801,6 +804,7 @@ class MixedRestartTests(ShutdownTestCase):
                 Path(__file__).resolve().parents[1].joinpath("lib/test_models_registry.conf").read_text())
         directory = staff.PresentWorktree(remote.local_machine(), root)
         doc = root / "production.md"
+        _ = subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
         write_text_atomic(doc, "# Fixture\n")
         show = fixture_member("showrunner", name="mixed-show", doc=staff.LiveDoc(remote.local_machine(), doc))
         (root / "other").mkdir()
@@ -4792,19 +4796,68 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         from scripts.production import worker
 
         _owner, child, record = self.owner_and_worker()
-        shutdown_record.save([str(child.id)])
-        for dry_run, saved, action in ((True, [str(child.id)], "would leave"), (False, [], "removed from")):
-            with (self.subTest(dry_run=dry_run),
-                  patch.object(staff, "initial_snapshot", return_value=record),
-                  patch.object(worker, "not_restored", return_value=worker.NotRestored("Codex worker in no-worker mode")),
-                  patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([])),
-                  patch.object(restart, "start_row") as start,
-                  redirect_stderr(io.StringIO()) as errors):
-                self.assertEqual(restart.restart(dry_run=dry_run), 0)
+        for dry_run, active_hold, action in ((True, False, "would leave"), (False, False, "removed from"),
+                                              (False, True, "")):
+            with self.subTest(dry_run=dry_run, active_hold=active_hold):
+                if active_hold:
+                    self.assert_restart_retains_held_worker()
+                    continue
+                shutdown_record.save([str(child.id)])
+                with (patch.object(staff, "initial_snapshot", return_value=record),
+                      patch.object(worker, "not_restored", return_value=worker.NotRestored("Codex worker in no-worker mode")),
+                      patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([])),
+                      patch.object(restart, "start_row") as start,
+                      redirect_stderr(io.StringIO()) as errors):
+                    self.assertEqual(restart.restart(dry_run=dry_run), 0)
+                    self.assertEqual(shutdown_record.read(), [str(child.id)] if dry_run else [])
+                    start.assert_not_called()
+                    self.assertIn(f"{child.name}: restart anomaly: Codex worker in no-worker mode; {action} the restart record\n",
+                                  errors.getvalue())
+
+    def assert_restart_retains_held_worker(self) -> None:
+        with ExitStack() as cleanup:
+            case = set_up_fixture(cleanup.callback, test_worker.WorkerCommandTests("runTest"))
+            _ = cleanup.enter_context(patch.object(herdr, "prepare_session_environment", new=PREPARE_SESSION_ENVIRONMENT))
+            _ = cleanup.enter_context(patch.object(staff, "initial_snapshot", side_effect=staff.snapshot))
+            world = case.fixture.world
+            _ = cleanup.enter_context(patch.object(world, "panes", new=MethodType(READ_PANES, world)))
+            _ = cleanup.enter_context(patch.object(world, "native_session", new=MethodType(READ_NATIVE_SESSION, world)))
+            _ = cleanup.enter_context(patch.object(world, "tab_sessions", new=MethodType(READ_TAB_SESSIONS, world)))
+
+            def launch(name: str, destination: herdr.SplitPane | herdr.ExistingPane,
+                       prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
+                       opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout: int, *, agent: str,
+                       agent_name: str, codex: herdr.CodexConversations) -> herdr.AgentLaunched:
+                del codex
+                return world.launch(name, destination, prepared, kind, arguments, opening, timeout,
+                                    agent=agent, agent_name=agent_name)
+
+            _ = cleanup.enter_context(patch.object(herdr, "launch_prepared_agent", side_effect=launch))
+            world.locations["w1:p0"]["agent_session"] = {"value": case.fixture.parent.current_session}
+            row = case.fixture.worker("impl", family="codex")
+            world.add(row, "w1:p1", family="codex", live=False)
+            _ = progress_history.begin_dispatch(case.run_dir, slot=row.name, phase="8", role="impl",
+                worker_name=row.name, worker_id=row.id, launcher_command=["assign.sh"],
+                prompt=case.prompt, kind="impl", lens="")
+            saved = [str(row.id)]
+            shutdown_record.save(saved)
+            until = datetime.now(timezone.utc) + timedelta(hours=1)
+            added = test_holds.add_fixture_hold("workers", case.prompt, until)
+            self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+            before = len(world.launches)
+            with (patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(restart.restart(), 0)
                 self.assertEqual(shutdown_record.read(), saved)
-                start.assert_not_called()
-                self.assertIn(f"{child.name}: restart anomaly: Codex worker in no-worker mode; {action} the restart record\n",
-                              errors.getvalue())
+                self.assertEqual(len(world.launches), before)
+                self.assertIn(test_holds.WORKER_HOLD_QUOTE, output.getvalue() + errors.getvalue())
+
+                ended = test_holds.end_fixture_hold(added.stdout.strip(), case.prompt)
+                self.assertEqual(ended.returncode, 0, ended.stdout + ended.stderr)
+                self.assertEqual(restart.restart(), 0)
+            self.assertEqual(shutdown_record.read(), [], output.getvalue() + errors.getvalue())
+            self.assertEqual(len(world.launches), before + 1)
+            self.assertIn(row.current_session, world.requests[-1][1])
 
     def test_stop_all_saves_each_row_before_stop_and_starts_nothing(self) -> None:
         def stop(identity: str, *, deadline: float = math.inf,
