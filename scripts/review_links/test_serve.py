@@ -14073,12 +14073,22 @@ addEventListener('DOMContentLoaded', async () => {
                                     "action": "not works", "words": words, "until": ""})
                 with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
                       patch.object(change_page, "send_to_staff", return_value=None) as send):
-                    self.assertEqual(self.post(studio_page.PAGE_PATH, fields)[0], 200)
                     code, body = self.post(studio_page.PAGE_PATH, fields)
                     self.assertEqual(code, 200)
-                    result = cast(list_page.SavedActionState, json.loads(body))
-                    self.assertEqual(result.get("not_fixed_receipt"), {"request": request, "state": "delivered"})
-                    self.assertIn("<p>Not fixed</p>", result.get("detail_html", ""))
+                    result = cast(dict[str, object], json.loads(body))
+                    self.assertEqual(result.get("not_fixed_receipt"), {"request": request, "state": "accepted"})
+                    self.assertTrue(result["delivery_pending"])
+                    self.assertIn("<p>Not fixed</p>", cast(str, result.get("detail_html", "")))
+                    query = urlencode({"item-state": repaired.id, "keeper": keeper.id,
+                                       "not-fixed-request": request, "delivery": result["delivery"]})
+                    delivery = self.request(f"{studio_page.PAGE_PATH}?{query}")
+                    self.assertEqual(delivery.status, 200)
+                    receipt = cast(dict[str, object], json.loads(delivery.body))
+                    self.assertEqual(receipt["not_fixed_receipt"], {"request": request, "state": "delivered"})
+                    self.assertFalse(receipt["delivery_pending"])
+                    code, repeated = self.post(studio_page.PAGE_PATH, fields)
+                    self.assertEqual(code, 200)
+                    self.assertEqual(json.loads(repeated)["not_fixed_receipt"], receipt["not_fixed_receipt"])
                     notice = f"Studio: Not fixed for item {number}"
                     self.assertCountEqual([(sent.args[0], sent.args[2]) for sent in send.call_args_list],
                                           [(producer.id, notice), (owner.id, notice)])
@@ -14113,7 +14123,14 @@ addEventListener('DOMContentLoaded', async () => {
                                       "action": "not works", "words": words, "until": ""})
                     code, reply = self.post(list_page.PAGE_PATH, body)
                     self.assertEqual(code, 200, reply)
-                    self.assertEqual(json.loads(reply)["not_fixed_receipt"], {"request": request, "state": "delivered"})
+                    result = cast(dict[str, object], json.loads(reply))
+                    self.assertEqual(result["not_fixed_receipt"], {"request": request, "state": "accepted"})
+                    query = urlencode({"item-state": identity, "keeper": keeper.id,
+                                       "not-fixed-request": request, "delivery": result["delivery"]})
+                    delivery = self.request(f"{list_page.PAGE_PATH}?{query}")
+                    self.assertEqual(delivery.status, 200)
+                    self.assertEqual(json.loads(delivery.body)["not_fixed_receipt"],
+                                     {"request": request, "state": "delivered"})
                     saved = the_list.load(keeper.id, identity)
                     self.assertEqual((saved.state, saved.next_step), (the_list.ItemState.WORKING, ""))
                     self.assertEqual(the_list.feedback_requests(saved)[request].words, "")

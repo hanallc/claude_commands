@@ -48,7 +48,7 @@ from scripts.production import change_routing, change_review, investigation, rec
 from scripts.review_links import accounts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, placement_disk, question_record, reply_tokens, review_actions, review_link, review_submissions, send_hold, settings_page, staff_names, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import version_notice
+from scripts.review_links import record_table, version_notice
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -3760,6 +3760,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             (keeper,) = fields.get("keeper", [])
             (park_request,) = fields.get("park-request", [""])
             (not_fixed_request,) = fields.get("not-fixed-request", [""])
+            delivery = fields.get("delivery", [""])[0] if not_fixed_request else ""
+            if delivery:
+                server.await_item_delivery(delivery, follow_window=True)
+            delivery_pending = bool(delivery) and server.item_delivery_pending(delivery)
             tag_removal: list_page.TagRemoval | list_page.NoTagRemoval = list_page.NoTagRemoval.CHECK_CURRENT_TAGS
             if "tag-removal-request" in fields:
                 (request,) = fields["tag-removal-request"]
@@ -3779,7 +3783,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             if park_request and current["item_state"] == the_list.ItemState.CLOSED:
                 server.clear_staff_snapshot()
-            self.json_response(200, current)
+            self.json_response(200, {**current, "delivery_pending": delivery_pending} if delivery else current)
 
     def list_post(self) -> None:
         """Save a List item action before the shared sender starts."""
@@ -3894,7 +3898,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             reply["words_receipt"] = True
         if current is not None and isinstance(original, list_page.ListUnparkSubmission):
             reply["unpark_outcome"] = original.response_outcome(current).value
-        if self.headers.get(send_hold.REPLAY_HEADER) == "1" or repair_feedback:
+        if repair_feedback and isinstance(delivery, list_page.ListFeedbackDelivery):
+            receipt = current.get("not_fixed_receipt") if current is not None else None
+            if receipt is not None and receipt["state"] == list_page.NotFixedReceiptState.DELIVERED:
+                reply["delivery_pending"] = False
+                self.json_response(200, reply)
+                return
+            reply["not_fixed_receipt"] = list_page.NotFixedReceipt(
+                request=delivery.request, state=list_page.NotFixedReceiptState.ACCEPTED)
+        if self.headers.get(send_hold.REPLAY_HEADER) == "1" and not repair_feedback:
             try:
                 outcome = list_page.deliver_with_outcome(original)
             except OSError as error:
@@ -3903,11 +3915,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if action not in ("read", "question"):
                 reply.update(held_delivery_result(outcome, not pending))
             reply["delivery_pending"] = False
-            if repair_feedback and isinstance(delivery, list_page.ListFeedbackDelivery):
-                receipt_state = (list_page.NotFixedReceiptState.DELIVERED
-                                 if isinstance(outcome, change_page.DeliveryConfirmed)
-                                 else list_page.NotFixedReceiptState.ACCEPTED)
-                reply["not_fixed_receipt"] = list_page.NotFixedReceipt(request=delivery.request, state=receipt_state)
             more = isinstance(submission, list_page.ListActionWithWords) and submission.words != delivery
             with server.item_delivery(more) as check:
                 if check:
@@ -4596,12 +4603,16 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 print(f"review-links Studio notice {delivery.identity}: {error}", file=sys.stderr)
                 with self._item_delivery_lock:
                     self._studio_notice_retries.add(delivery)
-    def await_item_delivery(self, check: str) -> None:
-        """Allow a words receipt to report the result of the first send."""
+    def await_item_delivery(self, check: str, *, follow_window: bool = False) -> None:
+        """Wait for delivery before reading a receipt."""
         with self._item_delivery_lock:
             done = self._item_deliveries.get(check)
         if done is not None:
-            _ = done.wait(conf.read("review_links").whole("page_request_timeout_seconds"))
+            settings = conf.read("review_links")
+            seconds = settings.whole("page_request_timeout_seconds")
+            if follow_window:
+                seconds += record_table.delivery_window_seconds(settings)
+            _ = done.wait(seconds)
 
     def list_review_records(self) -> list_page.ImmediateReviewRecords:
         cache = self.review_cache

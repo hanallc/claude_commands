@@ -1540,7 +1540,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   });
  });
 }
-async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,...init}={},receiver,onHold,holdId){
+async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,...init}={},receiver,onHold,holdId,onUndoExpiry){
  const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
  const headers=new Headers(init.headers);headers.set('X-Undo-Hold','1');
  const body=String(init.body ?? '');
@@ -1574,6 +1574,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,.
   const shown=showSendUndo(request,seconds,receiver,{resumable,filedReceipt,onExpiry:()=>{
    undoExpired=true;
    request.releaseDueAt=Math.min(request.releaseDueAt,releaseGraceEndsAt());
+   onUndoExpiry?.();
   }});
   onHold?.();
   undo=await shown;
@@ -1664,7 +1665,7 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function holdCard(card,changed,{hideDuringUndo=true}={}){
+function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoExpiry=false}={}){
  let held=false,motion;
  function setHeld(value){
   if(held===value) return false;
@@ -1680,7 +1681,8 @@ function holdCard(card,changed,{hideDuringUndo=true}={}){
   return true;
  }
  return {
-  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id),
+  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
+   releaseAtUndoExpiry ? ()=>setHeld(false) : undefined),
   restore:()=>setHeld(false),
  };
 }

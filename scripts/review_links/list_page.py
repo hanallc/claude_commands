@@ -2323,6 +2323,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     try:
         item = changed_item if changed_item is not None else the_list.load(keeper, identity)
         state = action_state(keeper, item, status=status, review_records=review_records,
+                             not_fixed_request=request if action == the_list.ReportVerdict.NOT_FIXED else "",
                              include_detail=not (edits_tags or edits_links or edits_title), top_priority=top_priority,
                              include_top_band=action == "top" and delivery is not RefusedPriorityWords.NOT_SAVED)
         if edits_tags:
@@ -4209,6 +4210,16 @@ const repairRequests=(()=>{
    drafts.set(key,{...draft,words:''});
   return clearDraft;
  }
+ const receiptState=(result,id)=>result?.not_fixed_receipt?.request===id ? result.not_fixed_receipt.state : '';
+ function deliveryResult(key,id,result){
+  const delivered=receiptState(result,id)==='delivered' && !result.send_failure && !result.delivery_pending;
+  return {result,delivered,clearDraft:delivered && complete(key,id,true)};
+ }
+ async function followDelivery(key,id,read){
+  active.add(key);
+  try{return deliveryResult(key,id,await read());}
+  finally{active.delete(key);}
+ }
  function begin(key,body,receiver,draft){
   const existing=stored(key);
   const draftFields={words:draft.words,until:draft.until,stamp:draft.stamp};
@@ -4223,17 +4234,15 @@ const repairRequests=(()=>{
   active.add(key);
   let holdId=record.hold,undoEndsRequest=record.undoEndsRequest,accepted=record.accepted;
   const body=new URLSearchParams(record.payload.body);
-  const receiptState=result=>result?.not_fixed_receipt?.request===id ? result.not_fixed_receipt.state : '';
   function accept(){
    if(!accepted){update(key,id,{accepted:true});accepted=true;}
   }
   async function reply(response){
    const result=await response.json().catch(()=>null);
-   const state=receiptState(result);
+   const state=receiptState(result,id);
    if(response.ok && (state==='accepted' || state==='delivered')){
     accept();
-    const delivered=state==='delivered' && !result.send_failure && !result.delivery_pending;
-    return {result,delivered,clearDraft:delivered && complete(key,id,true)};
+    return deliveryResult(key,id,result);
    }
    const refused=response.headers?.get('X-Send-Hold')==='refused' ||
     response.status>=400 && response.status<500 && result?.reason && !listHoldMissing(response,result);
@@ -4260,7 +4269,7 @@ const repairRequests=(()=>{
     const query=new URLSearchParams({'item-state':body.get('id'),keeper:body.get('keeper'),'not-fixed-request':id});
     const current=await fetch(url+'?'+query,{cache:'no-store',signal:listRequestSignal()})
      .then(response=>response.ok ? response.json() : null).catch(()=>null);
-    const state=receiptState(current);
+    const state=receiptState(current,id);
     if(state==='delivered'){
      return {result:current,delivered:true,clearDraft:complete(key,id,true)};
     }
@@ -4284,7 +4293,7 @@ const repairRequests=(()=>{
    throw error;
   }finally{active.delete(key);}
  }
- return {get:key=>records.get(key),sending:key=>active.has(key),begin,rememberDraft,send};
+ return {get:key=>records.get(key),sending:key=>active.has(key),begin,rememberDraft,send,followDelivery};
 })();
 const unparkMessages={
  cleared:'Unparked',
@@ -5439,7 +5448,7 @@ function bindFeedbackForm(form,view=tableView){
    let removeConfirmedClosed=false;
    let refreshQuestionUpdate=false;
    let refreshListToken=false;
-   let repairDelivered=false;
+   let repairDelivered=false,pendingRepairDelivery;
    const clearsUnread=action==='read' || usesWords && (!asksQuestion || item.dataset.questionItem===undefined);
    const unreadBefore=item.dataset.unread,wasVisible=!item.hidden;
    const releasesLink=action==='read' || parks || scheduleWrite || rejectsRepair ||
@@ -5463,7 +5472,8 @@ function bindFeedbackForm(form,view=tableView){
     return view.startAction(item,{redraw:!changesPriority});
    };
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
-   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!versionHost});
+   const hold=holdCard(item,hidden=>{if(hidden || rejectsRepair) view.applyAction();},
+    {hideDuringUndo:!versionHost,releaseAtUndoExpiry:rejectsRepair});
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
     const unparked=result.unpark_outcome==='cleared';
@@ -5471,6 +5481,30 @@ function bindFeedbackForm(form,view=tableView){
     const label='Item #'+item.dataset.number;
     const hiddenMessage=unparked ? label+' unparked.' : label+': '+message+'.';
     view.showActionResult(item,submission,label,{kind:'success',message,hiddenMessage});
+   };
+   const showRepairDelivery=(row,resultView,result,delivered)=>{
+    const message=delivered ? 'sent to '+repair.payload.receiver+(result.unread==='true' ? '; update remains unread' : '') :
+     result.delivery_pending ? 'Saved. Delivery is pending.' :
+     !result.not_fixed_receipt ? 'Saved. Delivery status is unavailable.' :
+     result.send_failure || 'The sender has not confirmed delivery.';
+    const kind=delivered || result.delivery_pending || !result.not_fixed_receipt ? 'success' : 'failure';
+    resultView.showActionResult(row,submission,'Item #'+row.dataset.number,{kind,message});
+   };
+   const followRepairDelivery=async check=>{
+    const repairData=new URLSearchParams(repair.payload.body);
+    function currentCard(){
+     const card=activeListCard?.item?.dataset.key===key ? activeListCard : null;
+     return {row:card?.item ?? rowIn(content,key),resultView:card?.view ?? tableView};
+    }
+    const sync=()=>recordDetails(currentCard().row)?.querySelector('[data-feedback-form]')?.syncRepair?.();
+    const pending=repairRequests.followDelivery(key,repair.payload.request,
+     ()=>checkActionWords(item,submission,repairData,{check,notFixed:true}));
+    sync();
+    const outcome=await pending.catch(()=>({result:{},delivered:false,clearDraft:false}));
+    if(outcome.clearDraft) clearSentDraftFields(repair.payload.stamp,repair.payload.words);
+    sync();
+    const {row,resultView}=currentCard();
+    if(latestRequest() && row) showRepairDelivery(row,resultView,outcome.result,outcome.delivered);
    };
    const reportReadFailure=error=>{
     const body=new URLSearchParams({row:key,keeper:data.get('keeper'),id:data.get('id'),
@@ -5513,6 +5547,7 @@ function bindFeedbackForm(form,view=tableView){
      if(outcome.refusal){refused=true;throw new Error(outcome.refusal);}
      if(outcome.error) throw new Error(outcome.error);
      repairDelivered=outcome.delivered;
+     if(outcome.result.delivery_pending) pendingRepairDelivery=outcome.result.delivery;
      saved=true;
      stale=!currentRequest();
      if(outcome.clearDraft) clearSentDraftFields(repair.payload.stamp,repair.payload.words);
@@ -5627,7 +5662,7 @@ function bindFeedbackForm(form,view=tableView){
      });
      return;
     }
-    view.startDeliveryWindow(request,result);
+    if(!rejectsRepair) view.startDeliveryWindow(request,result);
     let revision=result.detail_revision,text=result.detail_html ?? result.waiting_details_html;
     if(typeof text!=='string' && ('delivery_pending' in result || revision || result.detail_unavailable)){
      const response=await fetch(location.pathname,{cache:'no-store',signal:listRequestSignal()});
@@ -5655,13 +5690,11 @@ function bindFeedbackForm(form,view=tableView){
      }
      if(action==='unpark'){
       showUnparkResult(result);
-     }else if(action==='tell' || rejectsRepair){
-      const recipient=repair?.payload.receiver ?? receiver;
-      const deliveryFailed=rejectsRepair && !repairDelivered;
-      const message=(deliveryFailed && (result.send_failure || 'The sender has not confirmed delivery.')) ||
-       ('sent to '+recipient+(result.unread==='true' ? '; update remains unread' : ''));
-      const kind=deliveryFailed ? 'failure' : 'success';
-      view.showActionResult(item,submission,'Item #'+item.dataset.number,{kind,message});
+     }else if(rejectsRepair){
+      showRepairDelivery(item,view,result,repairDelivered);
+     }else if(action==='tell'){
+      const message='sent to '+receiver+(result.unread==='true' ? '; update remains unread' : '');
+      view.showActionResult(item,submission,'Item #'+item.dataset.number,{kind:'success',message});
      }else view.applyAction();
      if(wasVisible && item.hidden && view.opened.has(key)){
       const focus=document.activeElement;
@@ -5836,6 +5869,7 @@ function bindFeedbackForm(form,view=tableView){
     refreshAfterListSave(latestRequest() && (refreshListToken || refreshQuestionUpdate || changesPriority || action==='remove' || stale || Boolean(view.deliveryRequest()) ||
       (saved && (changesParking || item.dataset.waitingForAnswer!=='true')) ||
       (!saved && (refused && asksQuestion || !refused && (parkingReceipt || action==='remove')))));
+    if(pendingRepairDelivery) void followRepairDelivery(pendingRepairDelivery);
    }
   };
   form.submitFollowupAfterUpdate=()=>{
@@ -5951,7 +5985,7 @@ async function restoreSavedWordsRetries(item,source){
   readingSavedWords.delete(key);
  }
 }
-async function checkActionWords(item,submission,data,{path=actionPath,go=false,check,unknown=false,retry=false,
+async function checkActionWords(item,submission,data,{path=actionPath,go=false,check,unknown=false,retry=false,notFixed=false,
  priority=data.get('action')==='top'}={}){
  const key=item.dataset.key,identity=data.get(go ? 'ask' : 'request');
  const previousRecords=unresolvedActionWords.get(key) ?? new Map();
@@ -5968,6 +6002,11 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   if(priority && retry) request.set('priority-words','1');
   if(check) request.set('delivery',check);
   options={...options,method:'POST',body:request};
+ }else if(notFixed){
+  const query=new URLSearchParams({'item-state':data.get('id'),keeper:data.get('keeper'),'not-fixed-request':identity,delivery:check});
+  path+='?'+query;
+  const seconds=Number(content.dataset.deliveryWindowSeconds)+2*listRequestSeconds();
+  options={cache:'no-store',signal:AbortSignal.timeout(seconds*1000)};
  }else{
   const query=new URLSearchParams({'item-state':data.get('id'),'words-status':'1'});
   for(const field of ['keeper','id','request','token']) query.set(field,data.get(field));
@@ -5983,12 +6022,14 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
    throw new Error('The saved words status is unavailable.');
   result=payload;
   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+  if(notFixed) return result;
   if(priority && response.status!==200) throw new Error('The priority result is unavailable.');
   if(!Object.hasOwn(result,'words_receipt')){
    if(checking) throw new Error('The saved words status is unavailable.');
    return;
   }
  }catch(failure){error=failure.message;}
+ if(notFixed) return {};
  const records=unresolvedActionWords.get(key) ?? new Map();
  if(checking && records.get(identity)!==checking) return;
  readingSavedWords.get(key)?.add(identity);

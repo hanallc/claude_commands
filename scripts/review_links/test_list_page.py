@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -13789,6 +13789,68 @@ window.fetch=async(_url,options)=>{
         sent = [call.args[0] for call in send.call_args_list if "Two choices are still missing." in call.args[2]]
         self.assertCountEqual(sent, [OWNER.id, DWIGHT.id])
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_not_fixed_shows_working_before_delivery(self) -> None:
+        item = self.file_repaired_report("Fix the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        owner_receipt: Future[None] = Future()
+        producer_receipt: Future[None] = Future()
+
+        def send(recipient: staff.StaffId, _sender: str, message: str, **_options: object) -> None:
+            if "Not fixed for item" not in message:
+                return
+            if recipient == OWNER.id:
+                timer = threading.Timer(30, owner_receipt.set_result, args=(None,))
+                timer.daemon = True
+                timer.start()
+                owner_receipt.result(timeout=35)
+            elif recipient == DWIGHT.id:
+                producer_receipt.set_result(None)
+
+        selector = f'[data-number="{item.number}"]'
+        row = f"document.querySelector({json.dumps(selector)})"
+        with (patch.object(change_page, "send_to_staff", side_effect=send),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_click(f'{row}.querySelector(".list-toggle")')
+            result = self.studio_evaluate(f'''(async()=>{{
+ const item=()=>{row};
+ const button=recordDetails(item()).querySelector('[value="not works"]');
+ const undo=()=>Boolean(document.querySelector("[data-send-undo] button"));
+ const held=()=>item().hasAttribute("data-send-held");
+ let duringUndo,afterUndo;
+ const observer=new MutationObserver(()=>{{
+  if(undo()) duringUndo=held();
+  else if(duringUndo!==undefined && afterUndo===undefined) afterUndo=held();
+ }});
+ observer.observe(document.body,{{subtree:true,childList:true,attributes:true,attributeFilter:["data-send-held"]}});
+ button.click();
+ await new Promise(resolve=>setTimeout(resolve,12000));
+ observer.disconnect();
+ const working=document.querySelector("#filter-show-working");
+ const all=[item().dataset.state,Boolean(item().getClientRects().length),undo(),
+            held(),working.dataset.filterCount];
+ working.click();
+ const inWorking=Boolean(item().getClientRects().length);
+ document.querySelector("#filter-show-needs-me").click();
+ const inNeedsMe=Boolean(item().getClientRects().length);
+ document.querySelector("#filter-show-all").click();
+ if(!recordIsOpen(item()) && item().getClientRects().length) item().querySelector(".list-toggle").click();
+ return [all,inWorking,inNeedsMe,duringUndo,afterUndo];
+}})()''')
+            at_twelve = not owner_receipt.done()
+            pending = self.studio_evaluate(f'''(async()=>{{
+ await new Promise(resolve=>setTimeout(resolve,16000));
+ return recordDetails({row}).querySelector("[data-send-status]")?.textContent;
+}})()''')
+            at_twenty_eight = not owner_receipt.done()
+            owner_receipt.result(timeout=36)
+            producer_receipt.result(timeout=5)
+            self.assertEqual(result, [["Working", True, False, False, "1"], True, False, True, False])
+            self.assertTrue(at_twelve and at_twenty_eight)
+            self.assertEqual(pending, "Saved. Delivery is pending.")
+            self.studio_wait(f'recordDetails({row}).querySelector("[data-send-status]")?.textContent.startsWith("sent to ")')
+
     def test_repair_and_not_fixed_keep_links_in_the_open_item(self) -> None:
         repair_url = "https://example.test/repair"
         feedback_url = "https://example.test/feedback"
@@ -14023,7 +14085,9 @@ window.fetch=async(_url,options)=>{
   throw new Error('Both lost responses must refer to the same hold.');
  button.click();
  await settled();
- return {posts:postedHolds.length,state:result?.not_fixed_receipt?.state ?? 'no result'};
+ const current=document.querySelector('[data-number="ITEM_NUMBER"]');
+ const stored=Object.keys(sessionStorage).some(key=>key.includes('/list-not-fixed-v1/'));
+ return {posts:postedHolds.length,receipt:result?.not_fixed_receipt?.state,state:current.dataset.state,stored};
 })()
 """.replace("ITEM_NUMBER", str(item.number)).replace("UNDO_SECONDS", str(undo_seconds))
         script = script.replace("WAIT_SECONDS", str(wait_seconds))
@@ -14043,7 +14107,7 @@ window.fetch=async(_url,options)=>{
                                        "returnByValue": True}, chrome.session)
                 self.assertNotIn("exceptionDetails", reply)
                 self.assertEqual(cast(dict[str, object], reply["result"])["value"],
-                                 {"posts": 2, "state": "delivered"})
+                                 {"posts": 2, "receipt": "accepted", "state": "Working", "stored": False})
             finally:
                 chrome.navigate("about:blank")
                 server.shutdown()
@@ -14271,9 +14335,10 @@ window.fetch=async(_url,options)=>{
  const edit=value=>{words().value=value;words().dispatchEvent(new (win().Event)('input'));};
  const click=async({loseResult=false}={})=>{
   const view=win(),target=form(),button=target.querySelector('[value="not works"]'),actual=view.fetch;
-  let result;
+  let result,delivery;
   view.fetch=async(url,options)=>{
    const response=await actual.call(view,url,options);
+   const query=new URL(url,view.location.href).searchParams;
    if(String(url).startsWith('/send-hold/') && !options?.method){
     holdReads.push(url);
     if(loseResult && response.status===200){
@@ -14281,13 +14346,19 @@ window.fetch=async(_url,options)=>{
      return Response.json(result.fields,{status:result.status});
     }
    }else if(options?.method==='POST') result={status:response.status,fields:await response.clone().json()};
+   else if(query.has('not-fixed-request') && query.has('delivery')) delivery=await response.clone().json();
    return response;
   };
   try{
    check(!button.disabled && button.getClientRects().length,'Not fixed is available on the card.');
    button.click();
-   await until(()=>result && !target.dataset.sending,'Not fixed did not finish.');
-   return result;
+   await until(()=>{
+    if(!result || target.dataset.sending) return false;
+    if(!result.fields.delivery_pending) return true;
+    const current=form()?.querySelector('[value="not works"]');
+    return delivery && current && (!current.disabled || !current.getClientRects().length);
+   },'Not fixed did not finish.');
+   return {...result,delivery};
   }finally{view.fetch=actual;}
  };
  try{
@@ -14297,7 +14368,10 @@ window.fetch=async(_url,options)=>{
   if(loseHoldResult){
    check(first.status===503 && holdReads.length===1,'The first held result is lost.');
   }else{
-   check(first.status===200 && first.fields.send_failure && receipt?.state==='accepted','The first send saves without delivery.');
+   check(first.status===200 && first.fields.delivery_pending && receipt?.state==='accepted',
+    'The first response confirms the save while delivery is pending.');
+   check(first.delivery?.not_fixed_receipt?.state==='accepted' && !first.delivery.delivery_pending,
+    'The first delivery attempt ends without confirmation.');
    check(row().dataset.state==='Working' && words().value===SUBMITTED_WORDS,'Working keeps the submitted words.');
   }
   edit('');
@@ -14316,7 +14390,7 @@ window.fetch=async(_url,options)=>{
   check(words().value===expectedDraft,'Reload restores only unsent draft words.');
   const beforeRefresh=win().document.querySelector('[data-list]');
   const resumed=await click();
-  check(resumed.status===200 && resumed.fields.not_fixed_receipt?.state==='delivered',
+  check(resumed.status===200 && resumed.delivery?.not_fixed_receipt?.state==='delivered',
    'The original request confirms delivery after reload.');
   if(loseHoldResult) check(holdReads.length===2 && holdReads[0]===holdReads[1],'The retry reads the original hold.');
   else check(resumed.fields.not_fixed_receipt.request===receipt?.request,'The delivery receipt names the original request.');
