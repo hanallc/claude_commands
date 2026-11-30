@@ -600,7 +600,8 @@ pin_verify_scripts() {
         return 0
     fi
     trap 'finish_verify_script_pin' EXIT
-    if (verify_scripts_git -C "$repo" archive "$commit" scripts | tar -xf - -C "$VERIFY_OWNED_PIN") 2>/dev/null &&
+    # Use local timestamps so a future commit date does not trigger a helper reload.
+    if (verify_scripts_git -C "$repo" archive "$commit" scripts | tar -mxf - -C "$VERIFY_OWNED_PIN") 2>/dev/null &&
             [[ -x "$VERIFY_OWNED_PIN/scripts/direct/verify.sh" && -x "$VERIFY_OWNED_PIN/scripts/lib/py" ]] &&
             : > "$VERIFY_OWNED_PIN/.sweep-lock" &&
             printf '%s\0%s\0' "$repo" "$commit" > "$VERIFY_OWNED_PIN/.verify-source"; then
