@@ -693,7 +693,7 @@ class Snapshot(Enum):
 
 def inspect_cleanup_tree(checked: CheckedCleanup,
                          entries: dict[Path, CleanupEntry] | Snapshot = Snapshot.PREVIEW, *,
-                         mode: CleanupMode = CleanupMode.STANDARD) -> CleanupTree:
+                         mode: CleanupMode = CleanupMode.STANDARD, root_ctime: int | None = None) -> CleanupTree:
     """Measure the tree and record each entry without following links."""
     fingerprint = hashlib.sha256()
     gate = checked.bounds.is_gate_child(checked.path)
@@ -726,7 +726,8 @@ def inspect_cleanup_tree(checked: CheckedCleanup,
             elif (not gate_issue and not stat.S_ISDIR(stamp.mode)
                   and path.parts[-3:] == ("objects", "info", "alternates")):
                 gate_issue = GATE_ALTERNATES
-        evidence = json.dumps((str(path.relative_to(checked.path)), stamp)).encode()
+        evidence_stamp = stamp._replace(changed_ns=root_ctime) if root_ctime is not None and path == checked.path else stamp
+        evidence = json.dumps((str(path.relative_to(checked.path)), evidence_stamp)).encode()
         fingerprint.update(evidence)
         in_git = path.is_relative_to(dot_git)
         if not in_git and not isinstance(source_fingerprint, NoSourceFingerprint):

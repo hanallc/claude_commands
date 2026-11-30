@@ -295,16 +295,28 @@ def _config_bytes(path: Path) -> bytes:
             raise ConfigRefused(f"{path}: expected a regular configuration file")
         data = file.read()
         after = path.lstat()
-        if before != after or before.st_ctime_ns != after.st_ctime_ns or len(data) != before.st_size:
+        if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                or len(data) != before.st_size):
             raise ConfigRefused(f"{path}: configuration changed during the read")
         return data
 
 
-def has_saved_source(unit: StaffId, worktree: Path) -> bool:
-    live = worktree / ".unit.toml"
-    saved = parse(_config_bytes(parked_path(unit)).decode("utf-8"))
-    return (isinstance(saved.retired, RetiredSession)
-            and _config_bytes(live) == _config_bytes(_parked_source(unit)))
+def has_saved_source(unit: StaffId, worktree: Path, *, permit_legacy: bool = False) -> bool:
+    live, parked, raw = worktree / ".unit.toml", parked_path(unit), _parked_source(unit)
+    saved = parse(_config_bytes(parked).decode("utf-8"))
+    if not isinstance(saved.retired, RetiredSession):
+        return False
+    if permit_legacy and not os.path.lexists(raw):
+        _check_pair(live, parked, parse(_config_bytes(live).decode("utf-8")), saved)
+        return True
+    return _checked_parked_bytes(raw, parked, saved) == _config_bytes(live)
+
+
+def _checked_parked_bytes(raw: Path, parked: Path, saved: UnitConfig) -> bytes:
+    data = _config_bytes(raw)
+    _check_pair(raw, parked, parse(data.decode("utf-8")), saved)
+    return data
 
 
 def _string(fields: dict[str, object], key: str) -> str:
@@ -610,6 +622,12 @@ def park_retirement(unit: StaffId, worktree: Path, retired: RetiredSession) -> N
         raw = _parked_source(unit)
         data = _config_bytes(source)
         config = parse(data.decode("utf-8"))
+        parked = parked_path(unit)
+        if os.path.lexists(parked):
+            saved = parse(_config_bytes(parked).decode("utf-8"))
+            _check_pair(source, parked, config, saved)
+            if saved.retired != retired:
+                raise ConfigRefused(f"{parked}: retirement facts changed")
         git_exclude.require_untracked_ignored(worktree, ".unit.toml")
         if os.path.lexists(raw):
             if _config_bytes(raw) != data:
@@ -635,8 +653,7 @@ def restore(unit: StaffId, worktree: Path) -> None:
         if not os.path.lexists(raw):
             _ = write(worktree, replace(saved, retired=NoRetiredSession()))
             return
-        data = _config_bytes(raw)
-        _check_pair(raw, saved_path, parse(data.decode("utf-8")), saved)
+        data = _checked_parked_bytes(raw, saved_path, saved)
         if isinstance(live, UnitConfig) and _config_bytes(live_path) != data:
             raise ConfigRefused(f"{live_path}: configuration differs from the saved bytes")
         git_exclude.ensure_excluded(worktree, "/.unit.toml")

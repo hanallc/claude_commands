@@ -2969,12 +2969,7 @@ def _retain_retired(rows: list[StaffRow], row: StaffRow) -> bool:
     if any(child.kind == "worker" and child.parent == ReportsTo(row.id) for child in rows):
         return False
     if row.kind == "unit":
-        if isinstance(row.worktree, WorktreeUnfilled):
-            print(f"staff: keeping {row.id}: worktree is unfilled", file=sys.stderr)
-            return False
-        changed = replace(row, worktree=_keep_location_fields(
-            row.worktree if isinstance(row.worktree, RemovedWorktree) else
-            RemovedWorktree(row.worktree.machine, row.worktree.path), row.worktree))
+        return isinstance(row.worktree, RemovedWorktree)
     elif row.kind == "showrunner":
         if any(child.kind == "unit" and child.parent == ReportsTo(row.id)
                and not isinstance(child.worktree, RemovedWorktree) for child in rows):
