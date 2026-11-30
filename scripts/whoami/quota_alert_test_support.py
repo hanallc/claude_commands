@@ -153,6 +153,13 @@ def fixture_configuration(root: Path) -> dict[str, str]:
     return environment
 
 
+def write_quota_cli_fixture(path: Path) -> None:
+    """Supply model rows for both CLI families in quota tests."""
+    _ = write_config_fixture(path,
+        "merge_branch.codex.model=gpt-6-sol:high\ninteractive.codex.model=gpt-6-sol:high\n"
+        + "merge_branch.claude.model=sonnet:high\ninteractive.claude.model=opus:max\n")
+
+
 def select_fixture_registry(test: unittest.TestCase, root: Path) -> Path:
     """Select the fixture registry for both Python and shell readers."""
     _ = cast(object, test.enterContext(mock.patch.dict(os.environ, fixture_configuration(root))))
@@ -231,8 +238,7 @@ faults_to=natedev
 always=natedev
 """))
         _ = write_registry(self.root / "config/models.conf", base_text=REGISTRY)
-        _ = write_config_fixture(self.root / "config/cli.conf",
-            "merge_branch.codex.model=gpt-6-sol:high\ninteractive.codex.model=gpt-6-sol:high")
+        write_quota_cli_fixture(self.root / "config/cli.conf")
         (self.root / "catalog synced").touch()
 
     @staticmethod
@@ -466,8 +472,7 @@ faults_to=director
 always=director
 """))
         _ = write_registry(registry, base_text=REGISTRY)
-        _ = write_config_fixture(registry.with_name("cli.conf"),
-            "merge_branch.codex.model=gpt-6-sol:high\ninteractive.codex.model=gpt-6-sol:high")
+        write_quota_cli_fixture(registry.with_name("cli.conf"))
         _ = self.enterContext(mock.patch.object(quota_alert, "STATE", self.root / "alerts.json"))
         _ = self.enterContext(mock.patch.object(os, "uname", return_value=os.uname_result(
             ("Linux", "natedev", "fixture", "fixture", "x86_64"))))

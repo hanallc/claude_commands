@@ -541,7 +541,8 @@ class StopResumeTests(unittest.TestCase):
 
                         def change_registry(section: str, name: str,
                                             family: Literal["claude", "codex", "assigned"] = "assigned", *,
-                                            configuration: models_registry.LaunchModelConfiguration | None = None
+                                            configuration: models_registry.LaunchModelConfiguration
+                                            | models_registry.FreshLaunchConfiguration = models_registry.FRESH_LAUNCH_CONFIGURATION
                                             ) -> models_registry.LaunchSettings:
                             selected = launch_settings(section, name, family, configuration=configuration)
                             _ = write_registry(registry, {"producers": {name: "codex:gpt-test:high"},

@@ -169,7 +169,7 @@ def _editable_change(change: WaitingChange) -> ExistingSetting | NewModelColor |
     if not cli_tier_key(stem, key):
         if change.action == SaveAction.INHERIT:
             raise conf.Unusable(f"{stem}.{key}: this setting cannot inherit")
-        return editable_setting(stem, key, value)
+        return editable_setting(stem, key, value, accepted=False)
     source = conf.path(stem)
     settings = conf.settings(source.read_text(encoding="utf-8"))
     model_key = key.removesuffix(".service_tier") + ".model"
