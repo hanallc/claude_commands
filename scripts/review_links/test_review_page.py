@@ -2044,8 +2044,8 @@ function installCardTransport(view){
         created = cache.create_submission(replace(request, evidence=evidence))
         self.assertEqual(created.saved.details.evidence, evidence)
         card = cache.get().body(created.key)
-        self.assertIn(b'Page data', card)
-        self.assertIn(b'Open &lt;1&gt;', card)
+        self.assertNotIn(b'<h3>Page data</h3>', card)
+        self.assertNotIn(b'Open &lt;1&gt;', card)
         answered = change_page.answer_item(created.saved.key, 'The display is correct.', created.saved.reply_token, self.status)
         self.assertTrue(answered)
         self.assertNotIn(created.key, {item.key for item in review_items.read_open(self.root)})
@@ -2063,7 +2063,7 @@ function installCardTransport(view){
                          (the_list.ReportKind.INVESTIGATION, created.key, request.words))
         self.assertEqual(record.answer, 'The display is correct.')
 
-    def test_bug_card_shows_captured_page_state_and_screenshot(self) -> None:
+    def test_bug_card_shows_the_screenshot_without_page_details_or_data(self) -> None:
         owner = self.ready_submission_recipient()
         _ = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.review.owner={owner.id}\n")
@@ -2082,11 +2082,9 @@ function installCardTransport(view){
         snapshot = review_page.build_snapshot(self.root)
         self.assertEqual(snapshot.records[created.key].state, review_items.ReviewState.WAITING)
         card = snapshot.body(created.key).decode()
-        self.assertIn('<details><summary>Page details</summary><dl class="page-state">', card)
-        self.assertIn('<dt>Page</dt><dd>Review</dd>', card)
-        self.assertIn('<dt>Filters</dt><dd>Type All · State Open · Owner &lt;builds&gt;</dd>', card)
-        self.assertIn('<dt>Render time</dt><dd>2.40 s</dd><dt>Errors</dt><dd>1 error line</dd>', card)
-        self.assertIn('</dl></details><figure><a data-image-zoom href="', card)
+        self.assertNotIn('<h3>Page data</h3>', card)
+        self.assertNotIn('<summary>Page details</summary>', card)
+        self.assertIn('<figure><a data-image-zoom href="', card)
         self.assertIn(f'id={review_submissions.PAGE_SCREENSHOT.id}" loading="lazy" alt="Screenshot of Review"', card)
         self.assertIn('<figcaption>Screenshot of Review</figcaption>', card)
 

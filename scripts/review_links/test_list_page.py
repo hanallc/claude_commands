@@ -66,6 +66,18 @@ OTHER = staff.StaffRow(staff.StaffId("f5636030-6745-4ff4-aeda-4c2773d18da8"), "s
 DWIGHT = staff.StaffRow(staff.StaffId("920b0a64-6eee-479e-8c07-e03e4dcd4ef6"), "producer", "dwight", staff.StaffRoot(),
                         current_session=staff.StaffId("920b0a64-6eee-479e-8c07-e03e4dcd4ef6"))
 NOW = datetime(2026, 11, 16, 18, tzinfo=UTC)
+CHIP_AFTER_ANSWER = {
+    the_list.ItemState.NEW: list_page.ListChip.WORKING,
+    the_list.ItemState.WORKING: list_page.ListChip.WORKING,
+    the_list.ItemState.ANSWERED: list_page.ListChip.ANSWERS,
+    the_list.ItemState.SCHEDULED: list_page.ListChip.SCHEDULED,
+    the_list.ItemState.BLOCKED: list_page.ListChip.BLOCKED,
+    the_list.ItemState.WAITING_FOR_NATE: list_page.ListChip.NEEDS_ME,
+    the_list.ItemState.REPAIRED: list_page.ListChip.NEEDS_ME,
+    the_list.ItemState.DELIVERED: list_page.ListChip.NEEDS_ME,
+    the_list.ItemState.DONE: list_page.ListChip.ALL,
+    the_list.ItemState.PAUSED: list_page.ListChip.BLOCKED,
+}
 # Use the natedev font for the layout checks on each machine.
 LAYOUT_PROOF_FONT = '<style>html:root,body .page-owner{font-family:"Noto Sans",system-ui,sans-serif}</style>'
 
@@ -1297,8 +1309,8 @@ if(example.filterOn){
         row = '<div class="record-filter-row" role="group" aria-label="Producer" data-filter-row="producer">'
         self.assertEqual(studio.count(row), 1)
         self.assertIn('<div data-page-top-controls><div class="studio-tabs">' + row, studio)
-        controls = ('<div data-page-top-controls>', '<div class="studio-tabs">', '<div data-record-filters>',
-                    'data-filter-row="owner"', '<div class="record-filter-words">', 'data-filter-row="show"',
+        controls = ('<div data-page-top-controls>', '<div class="studio-tabs">', '<div class="studio-search">',
+                    '<div class="record-filter-words">', '<div data-record-filters>', 'data-filter-row="owner"', 'data-filter-row="show"',
                     '<div class="list-top-bands">')
         positions = [studio.index(control) for control in controls]
         self.assertEqual(positions, sorted(positions))
@@ -1331,21 +1343,25 @@ if(example.filterOn){
   const heading=find('.list-table thead'), row=find('[data-number="20"] .list-row');
   const tabs=[...top.querySelectorAll('.studio-tabs button')];
   const band=find('.list-top-bands'),filters=find('[data-record-filters]');
+  const search=find('#list-search');
   const scrolling=['#filter-owner-all','#list-search','#filter-show-all'].map(find);
-  check(tabs.length>0 && filters.matches('.page-top ~ [data-record-filters]') && filters.nextElementSibling===band &&
-   scrolling.every(control=>filters.contains(control)),
-   'The picture tabs freeze. The scrolling filters precede the Top priority card.');
+  check(tabs.length>0 && filters.nextElementSibling===band &&
+   scrolling.every(control=>!top.contains(control)),
+   'The picture tabs are the only filters in the frozen top.');
   for(const width of [1440,390]){
    frameElement.style.width=width+'px';
    scrollTo({top:0,behavior:'instant'});
    await paint();
+   check(hit(search),width+' px: Search accepts pointer input.');
    const first=box(row).top,headerStart=box(heading).top;
+   const searchStart=box(search).top;
    for(const scroll of [700,980]){
     scrollTo({top:scroll,behavior:'instant'});
     await paint();
     check(innerWidth===width && scrollY===scroll && Math.abs(box(row).top-first+scroll)<1,
      width+' px: the table rows scroll under the frame.');
-    check(Math.abs(box(heading).top-headerStart+scroll)<1 && scrolling.every(control=>box(control).bottom<0),
+    check(Math.abs(box(heading).top-headerStart+scroll)<1 && Math.abs(box(search).top-searchStart+scroll)<1 &&
+     scrolling.every(control=>box(control).bottom<0),
      width+' px: the other filters and the table header scroll with the rows.');
     check(width===1440 ? tabs.every(hit) : tabs.every(tab=>box(tab).bottom<0) && hit(title),
      width+' px: the desktop keeps the picture tabs in view. The phone keeps only the title.');
@@ -4527,7 +4543,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  check(second.dataset.sending && status(second).hidden,'The older Bug does not change the pending request.');
  reply(Response.json({reason:'The second save was refused.'},{status:409}));
  await paint();
- check(status(second).textContent==='Not saved: The second save was refused.','The newer refusal stays visible.');
+ check(status(second).textContent==='Not saved: The second save was refused. Your words were not sent.',
+  'The newer refusal stays visible.');
  check(second.elements.words.value==='Second words.','The newer refusal keeps its words.');
  close();
  const third=linked();
@@ -4540,7 +4557,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  await paint();
  reports[1].reply(Response.json({outcome:'saved',words_saved:true}));
  await paint();
- check(status(fourth).textContent==='Not saved: The fourth save was refused.',
+ check(status(fourth).textContent==='Not saved: The fourth save was refused. Your words were not sent.',
   'The older save receipt leaves the newer refusal visible.');
 """)
 
@@ -4821,7 +4838,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
   finishPost({reason:'The question changed. Check it again before marking it read.'});
   await flush();
   if(pageReads) await replaced;
-  check(!detail().querySelector('[data-send-status]').textContent,'The stale read shows no refusal.');
+  check(detail().querySelector('[data-send-status]').textContent.includes('Your words were not sent.'),
+   'The stale read shows that the words were not sent.');
  }else await refresh(ANSWERED);
  const offered=toast();
  if(secondUpdate){
@@ -6451,7 +6469,7 @@ frame.addEventListener('load',async()=>{
                     self.assertIn(f"<p>{status}</p>", left)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_report_page_details_open_separately_from_the_screenshot(self) -> None:
+    def test_browser_report_shows_the_screenshot_without_page_details_or_data(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
 
         words = "The menu hides choices."
@@ -6461,7 +6479,7 @@ frame.addEventListener('load',async()=>{
             0.25, ("One menu option is missing.",), (), "Show All", True, "The List")
         request = new_item_dialog.NewItemRequest(
             f"r1-{uuid4().hex}-bug-{MORTY.id}", new_item_dialog.SubmissionKind.BUG, MORTY.id,
-            words, new_item_dialog.NoEvidence(), page_state=state)
+            words, new_item_dialog.PageDataEvidence("The List", (("A saved menu choice",),)), page_state=state)
         saved = review_submissions.submit(
             request, screenshot=new_item_dialog.PageScreenshot(base64.b64decode(PNG), viewport))
         native = saved.record
@@ -6472,21 +6490,19 @@ frame.addEventListener('load',async()=>{
                                  unit="", source="nate")
         self.browser_action_sequence(r"""
  const box=recordDetails(row).querySelector('[data-submission-page-state]');
- const details=box.querySelector('details'),summary=details.querySelector('summary');
- const table=details.querySelector('dl'),thumbnail=box.querySelector('figure img');
- check(!details.open && summary.textContent==='Page details' && box.innerText.includes('Screenshot of The List') &&
-  !box.innerText.includes('Show All') && thumbnail.getClientRects().length,
-  'Page details start closed and the picture stays visible.');
+ const detail=recordDetails(row),thumbnail=box.querySelector('figure img');
+ const headings=[...detail.querySelectorAll('h3, summary')].map(heading=>heading.textContent);
+ check(!headings.includes('Page details') && !headings.includes('Page data') &&
+  !detail.textContent.includes('A saved menu choice'),
+  'The report hides the saved page details and data.');
+ check(box.innerText.includes('Screenshot of The List') && thumbnail.getClientRects().length,
+  'The report shows the screenshot.');
  const style=getComputedStyle(box);
  check(style.paddingBlockStart==='12px' && style.paddingInlineStart==='14px' && style.marginBlockStart==='12px',
   'The report card has padding and space above it.');
- summary.click();
- check(details.open && table.innerText.includes('Show All') && table.innerText.includes('0.25 s'),
-  'The disclosure shows the saved page details.');
- summary.click();
  thumbnail.click();
  const zoom=document.querySelector('[data-image-zoom-dialog]');
- check(zoom.open && zoom.querySelector('img').src===thumbnail.src && !details.open,
+ check(zoom.open && zoom.querySelector('img').src===thumbnail.src,
   'The picture opens the shared zoom with the original attachment.');
 """, add_item=False, window_size=(1440, 1000))
 
@@ -12076,6 +12092,90 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         read = without_scripts(list_page.render(root, include_counts=False, status=reopened).decode())
         self.assertRegex(read, r'data-filter-value="needs-me"[^>]*data-filter-count="0"')
 
+    def test_list_chip_open_question_state_matrix(self) -> None:
+        self.assertEqual(set(CHIP_AFTER_ANSWER), set(the_list.ItemState) - {the_list.ItemState.CLOSED})
+        for state, expected in CHIP_AFTER_ANSWER.items():
+            with self.subTest(state=state):
+                native = state is the_list.ItemState.ANSWERED
+                self.assertIs(list_page.list_chip(state, parked=False, open_question=True, question_item=native),
+                              list_page.ListChip.PRODUCER_ANSWERING)
+                self.assertIs(list_page.list_chip(state, parked=False, open_question=False, question_item=native),
+                              expected)
+        self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False, open_question=True),
+                      list_page.ListChip.ALL)
+        for state in (the_list.ItemState.WORKING, the_list.ItemState.REPAIRED):
+            with self.subTest(parked_state=state):
+                self.assertIs(list_page.list_chip(state, parked=True, open_question=True), list_page.ListChip.PARKED)
+                self.assertIs(list_page.list_chip(state, parked=True, open_question=True, unread_answer=True),
+                              list_page.ListChip.NEEDS_ME)
+                self.assertIs(list_page.list_chip(state, parked=True, open_question=True, open_ask=True),
+                              list_page.ListChip.NEEDS_ME)
+        self.assertIs(list_page.list_chip(the_list.ItemState.WORKING, parked=True, open_question=True,
+                                         open_followup=True, question_item=True), list_page.ListChip.PARKED)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_list_chip_open_question_state_matrix(self) -> None:
+        base = self.add("Check the question chip")
+        question = question_record.Question("Q1", NOW.isoformat(), "Does the check pass?", recipient=MORTY.id)
+        answered = replace(question, answer=question_record.Answer("The check passed.", NOW.isoformat()))
+        states = [(state, False, chip) for state, chip in CHIP_AFTER_ANSWER.items()]
+        states.extend(((the_list.ItemState.WORKING, True, list_page.ListChip.PARKED),
+                       (the_list.ItemState.REPAIRED, True, list_page.ListChip.NEEDS_ME)))
+        rows: list[list_page.ListRecord] = []
+        expected: dict[list_page.ListChip, list[int]] = {chip: [] for chip in list_page.ListChip}
+        pending: list[int] = []
+        for state, parked, after_answer in states:
+            item = replace(base, state=state, unread_since=the_list.NoTimestamp.UNSET)
+            if parked:
+                item = replace(item, parked_until=NOW + timedelta(days=1))
+            if state is the_list.ItemState.SCHEDULED:
+                item = replace(item, schedule=the_list.ScheduledRun(NOW + timedelta(days=1), "Run the check."))
+            if state is the_list.ItemState.REPAIRED:
+                item = replace(item, report=the_list.ListReport(the_list.ReportKind.BUG, "L999", "The gate failed."))
+            if state is the_list.ItemState.ANSWERED:
+                item = replace(item, native_question=the_list.NativeQuestionItem(
+                    the_list.QuestionItemKind.FROM_NATE, "submission/question/chip-matrix"))
+            before_answer = list_page.ListChip.PARKED if parked else list_page.ListChip.PRODUCER_ANSWERING
+            pending.append(len(rows) + 1)
+            for saved, chip in ((question, before_answer), (answered, after_answer)):
+                number = len(rows) + 1
+                rows.append(list_page.ListRecord(MORTY.id, replace(item, number=number, questions=(saved,))))
+                expected[list_page.ListChip.ALL].append(number)
+                if chip is not list_page.ListChip.ALL:
+                    expected[chip].append(number)
+        closed = replace(base, number=len(rows) + 1, state=the_list.ItemState.CLOSED, closed=NOW,
+                         closing_words="The work is complete.", questions=(question,))
+        rows.append(list_page.ListRecord(MORTY.id, closed))
+        with (patch.object(list_page, "records", return_value=rows),
+              patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
+            markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        for chip, numbers in expected.items():
+            self.assertRegex(markup, rf'data-filter-value="{chip}"[^>]*data-filter-count="{len(numbers)}"')
+        probe = r'''<script>
+const [expected,pending]=MATRIX;
+const failures=[];
+const chip=name=>document.querySelector('#filter-show-'+name);
+for(const [name,numbers] of Object.entries(expected)){
+ const button=chip(name);
+ button.click();
+ const visible=[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>Number(row.dataset.number));
+ if(visible.sort((a,b)=>a-b).join()!==numbers.join() || Number(button.dataset.filterCount)!==numbers.length)
+  failures.push(name+' has the wrong rows or count.');
+}
+chip('all').click();
+for(const row of document.querySelectorAll('[data-list-item]')){
+ const note=row.querySelector('[data-open-question-note]');
+ const shown=note?.getClientRects().length && note.textContent==='Producer answering';
+ if(Boolean(shown)!==pending.includes(Number(row.dataset.number)))
+  failures.push('Item '+row.dataset.number+' has the wrong question note.');
+}
+const result=document.createElement('p');
+result.id='probe-results';
+result.textContent=JSON.stringify(failures);
+document.body.append(result);
+</script>'''.replace('MATRIX', json.dumps((expected, pending)))
+        self.browser_actions(markup, "", probe)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_moves_a_saved_question_to_producer_answering(self) -> None:
         _ = self.add("Only this row matches the search", the_list.ItemState.WAITING_FOR_NATE, number=1)
@@ -13511,7 +13611,7 @@ window.fetch=async(_url,options)=>{
         save_action = list_page.save_action
 
         def save(request_root: Path, body: str, status: change_page.DeliveryStatus | None = None, *,
-                 review_records: list_page.ImmediateReviewRecords, include_detail: bool,
+                 review_records: list_page.ImmediateReviewRecords, include_detail: bool, accepted_hold: bool,
                  top_priority: list_page.TopPriority) -> tuple[list_page.ListActionSubmission, list_page.SavedActionState | None]:
             fields = parse_qs(body, keep_blank_values=True)
             if fields["action"] == ["not works"]:
@@ -13519,7 +13619,7 @@ window.fetch=async(_url,options)=>{
                 if scenario == "temporary failure" and len(posted) == 2:
                     raise OSError("The List is temporarily unavailable.")
             return save_action(request_root, body, status, review_records=review_records,
-                               include_detail=include_detail, top_priority=top_priority)
+                               include_detail=include_detail, accepted_hold=accepted_hold, top_priority=top_priority)
 
         def send(recipient: staff.StaffId, _sender: str, message: str, *,
                  key: str, **_options: bool) -> Literal["pending", "skipped"] | None:
@@ -13690,7 +13790,8 @@ window.fetch=async(_url,options)=>{
  check(shown().length===1 && !row.getClientRects().length && all.dataset.filterCount==='1',
   'The held question removes its item from the List and the chip count.');
  toast().getAnimations()[0].finish();
- await changed(()=>notice.textContent==='Not saved: The question failed.','The row did not report the failure.');
+ await changed(()=>notice.textContent==='Not saved: The question failed. Your words were not sent.',
+  'The row did not report the failure.');
  await changed(()=>row.getClientRects().length,'The failed question did not return.');
  check(order()===before && recordIsOpen(row) && words.value===text && all.dataset.filterCount==='2',
   'Failure restores the open item, its draft, and the chip count.');
@@ -13700,6 +13801,37 @@ window.fetch=async(_url,options)=>{
                 _ = the_list.update(MORTY.id, item.id, {"producer": producer.id}, source="morty")
                 with patch.object(session_pane, "session_place"):
                     self.browser_action_sequence(steps, add_item=False, window_size=(500, 900))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_list_refused_held_ask_shows_unsent_words_and_keeps_the_draft(self) -> None:
+        self.browser_action_sequence(r'''
+ const notice=form.querySelector('[data-send-status]');
+ const failure='the List token does not match this page';
+ const draft='Which check passed?';
+ const words=form.elements.words;
+ const changed=async(test,message)=>{
+  const end=performance.now()+4000;
+  while(!test()){
+   if(performance.now()>end) throw new Error(message);
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ window.fetch=async(url,options={})=>{
+  if(String(url).startsWith('/send-hold/')) return Response.json({reason:failure},{status:400});
+  if(options.method!=='POST') throw new Error('Fixture refresh refused');
+  requests.push(new URLSearchParams(options.body));
+  return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
+ };
+ words.value=draft;words.dispatchEvent(new Event('input'));
+ submit('question');
+ const toast=()=>document.querySelector('[data-send-undo]:has(button)');
+ await changed(toast,'The Undo toast did not show.');
+ toast().getAnimations()[0].finish();
+ await changed(()=>notice.getClientRects().length && !notice.hidden,'The refusal did not appear.');
+ check(notice.getClientRects().length && notice.textContent.includes('Your words were not sent.'),
+  'The open card shows that the words were not sent.');
+ check(recordIsOpen(row) && words.value===draft,'The open card keeps the words.');
+''', window_size=(500, 900))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_ask_shows_saved_and_keeps_the_named_recipient(self) -> None:
@@ -16664,8 +16796,15 @@ const producerBounds=()=>rows[1].getBoundingClientRect();
 const wordsBounds=()=>document.getElementById('list-search').getBoundingClientRect();
 const producerBox=producerBounds(),words=wordsBounds();
 check(innerWidth===VIEWPORT_WIDTH,'The page uses the requested viewport width.');
-check(words.top>=producerBox.bottom && words.top>=rows[0].getBoundingClientRect().bottom &&
- words.bottom<=rows[2].getBoundingClientRect().top,'Search sits below Owner and above Show.');
+check(words.bottom<=rows[0].getBoundingClientRect().top,'Search is above Owner.');
+if(innerWidth>640){
+ check(words.left>=producerBox.right &&
+  Math.abs(words.top+words.bottom-producerBox.top-producerBox.bottom)<=2,
+  'Search is centered at the right of the picture tabs.');
+}else{
+ check(words.top>=producerBox.bottom && Math.abs(words.left-producerBox.left)<=1,
+  'Search takes the full width below the picture tabs on a phone.');
+}
 const allChips=rows.slice(0,2).map(row=>row.querySelector('[data-filter-value="all"]'));
 const staffChips=rows.slice(0,2).map(row=>row.querySelector('[data-filter-value="staff:all"]'));
 const chipText=chip=>chip?.querySelector('.studio-name') ? chip.querySelector('.studio-name').textContent+' '+chip.querySelector('b').textContent : chip?.textContent;
@@ -16692,6 +16831,7 @@ check(matchesAllStaff() && staffChips.every(chip=>chip.getAttribute('aria-presse
 if(innerWidth===1440){
  const tabs=rows[1].querySelector('div');
  tabs.append(...Array.from({length:16},()=>document.createElement('button')));
+ dispatchEvent(new Event('resize'));
  const bounds=producerBounds();
  check([...tabs.children].every(tab=>{
   const box=tab.getBoundingClientRect();
@@ -17036,7 +17176,7 @@ try{
  await refused;
  check(reads.length===4 && refreshed.isConnected,'A refused row save makes no List request after the event.');
  check(refreshed.dataset.unread==='true' && refusedForm.elements.words.value==='Keep my draft' &&
-       refusedForm.querySelector('[data-send-status]').textContent==='Not saved: The row save was refused.',
+       refusedForm.querySelector('[data-send-status]').textContent==='Not saved: The row save was refused. Your words were not sent.',
        'A refusal restores the unread state and shows the reason beside the draft.');
  realFeedback=true;lostReplies=2;
  const tellRow=rows().find(row=>row.dataset.number==='105');tellRow.querySelector('.list-toggle').click();
