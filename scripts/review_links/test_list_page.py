@@ -10705,19 +10705,19 @@ window.fetch=(url,options)=>{
                 closed = the_list.load(MORTY.id, item.id)
                 self.assertEqual(closed.state, the_list.ItemState.CLOSED)
                 reason = words if words.strip() else ""
-                self.assertEqual(closed.closing_words, reason or "Removed by nate on the Studio.")
+                self.assertEqual(closed.closing_words, reason or "Closed by nate on the Studio.")
                 self.assertEqual(sum(isinstance(entry.what, the_list.FieldChange) and entry.what.action == "Closed"
                                      for entry in closed.log), 1)
                 send.assert_not_called()
                 list_page.deliver(delivery)
-                expected = f"Studio: nate removed item {item.number}." + (f"\n\n{reason}" if reason else "")
+                expected = f"Studio: nate closed item {item.number}." + (f"\n\n{reason}" if reason else "")
                 self.assertEqual((send.call_args.args[0], send.call_args.args[2]), (MORTY.id, expected))
                 saved = the_list.load(MORTY.id, item.id)
                 if reason:
                     log = list_page.item_log(list_page.ListRecord(MORTY.id, saved), NOW, staff_names.read(), frozenset())
                     escaped = "Keep &lt;this&gt; &amp; that."
                     self.assertIn(f"<dt>Closing words</dt><dd><p>{escaped}</p>", log.markup)
-                    self.assertIn(f"<p>Studio: nate removed item {item.number}.</p><p> {escaped}</p>", log.markup)
+                    self.assertIn(f"<p>Studio: nate closed item {item.number}.</p><p> {escaped}</p>", log.markup)
                     self.assertNotIn("<this>", log.markup)
                 list_page.deliver(list_page.submit(root, urlencode(fields)))
                 send.assert_called_once()
@@ -11120,7 +11120,7 @@ window.fetch=async(_path,options={})=>{
             skipped = the_list.load(MORTY.id, item.id).schedule
             assert isinstance(skipped, the_list.ScheduledSeries)
             self.assertEqual(skipped.exceptions, (the_list.RunException(
-                2, the_list.SkippedRun("Removed by nate on the Studio.")),))
+                2, the_list.SkippedRun("Closed by nate on the Studio.")),))
             other = self.fields(saved, "remove", scope="this", run="3")["request"]
             for request, expected in ((remove["request"], True), (create["request"], False), (other, False)):
                 with self.subTest(request=request):
@@ -19013,7 +19013,7 @@ async function until(condition,message){
             for action, extra, words in (
                     ("park", {"until": "2026-12-03"}, "Studio: nate parked item 106 until 2026-12-03."),
                     ("tell", {"words": "Explain this simply.\nKeep these words."}, "Explain this simply.\nKeep these words."),
-                    ("remove", {}, "Studio: nate removed item 106.")):
+                    ("remove", {}, "Studio: nate closed item 106.")):
                 with self.subTest(action=action):
                     fields = self.fields(item, action, **extra)
                     delivery = list_page.submit(root, urlencode(fields))
@@ -19509,7 +19509,7 @@ window.fetch=async(_path,options={})=>{
             tries = conf.read("review_links").whole("delivery_tries")
             self.assertEqual(send.call_count, tries + 1)
             self.assertIn("List feedback needs attention", cast(str, send.call_args.args[2]))
-            self.assertIn("nate removed item 1", cast(str, send.call_args.args[2]))
+            self.assertIn("nate closed item 1", cast(str, send.call_args.args[2]))
             self.assertEqual(send.call_args.args[0], OWNER.id)
             list_page.recover_pending(self.root / "reviews")
             list_page.deliver(delivery)

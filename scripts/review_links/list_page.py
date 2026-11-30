@@ -929,7 +929,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                        + schedule_fields(entry, schedule, members, key, zone) + '</template>')
     recipient_name = owner_name(members, feedback_recipient(entry.item))
     words_label = html.escape(f"Your words for {recipient_name} about this item", quote=True)
-    remove = ('<button name="action" value="remove">Remove</button>'
+    remove = ('<button name="action" value="remove">Close</button>'
               if entry.item.question_kind is the_list.NoQuestionItem.ORDINARY else '')
     repair = ''
     if isinstance(entry.item.report, the_list.ListReport):
@@ -2784,7 +2784,7 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         target = f"run {submitted.run_number} of item {item.number}" if one_run else f"item {item.number}"
         saved_words = submitted.receipt_words(action, words) if submitted.scope else words
         recipient = prefix.recipient if item.state is the_list.ItemState.SCHEDULED else the_list.LegacyFeedbackRecipient.KEEPER
-        message = f"Studio: nate removed {target}." + (f"\n\n{words}" if words else "")
+        message = f"Studio: nate closed {target}." + (f"\n\n{words}" if words else "")
         receipt = the_list.remove_receipt(item, request)
         if receipt is not the_list.NoPageRequest.ABSENT:
             message = receipt.words
@@ -2793,7 +2793,7 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
             if legacy_words == receipt.form_words:
                 saved_words = legacy_words
         notice = the_list.PageItemNotice(request, message, "remove", saved_words, recipient=recipient)
-        changed = the_list.close(keeper, identity, words or "Removed by nate on the Studio.", source=the_list.PAGE_SOURCE,
+        changed = the_list.close(keeper, identity, words or "Closed by nate on the Studio.", source=the_list.PAGE_SOURCE,
                                  notice=notice, schedule_scope=submitted.scope, expected_schedule=expected)
     elif action == "park":
         if until != the_list.ParkUntilDelivered.DELIVERED and the_list.ISO_TIME.fullmatch(until) is None:
@@ -5611,7 +5611,7 @@ function customRepeat(parent,start,rule,zone){
 }
 function chooseScheduleScope(parent,{number,canEditFollowing,removing,parking,changingRule}){
  const dialog=listScheduleDialog('list-repeat-scope',parent);
- if(removing) dialog.querySelector('h3').textContent='Remove the repeated item';
+ if(removing) dialog.querySelector('h3').textContent='Close the repeated item';
  const thisRun=dialog.querySelector('[data-scope-this] input');
  const following=dialog.querySelector('[data-scope-following] input');
  const all=dialog.querySelector('[value=all]');
