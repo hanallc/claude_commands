@@ -57,6 +57,12 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 #price-table .region-quota { width: 1%; color: var(--ink); font-weight: 600;
   background: color-mix(in srgb, var(--accent) 12%, var(--card)); }
 #price-table .spot-status { margin-left: 6px; color: var(--ink-3); }
+/* A click on a column header sorts the rows; a second click reverses them. */
+#price-table th[aria-sort] { cursor: pointer; }
+#price-table th[aria-sort]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+#price-table th[aria-sort="ascending"]::before, #price-table th[aria-sort="descending"]::before {
+  content: "▲"; margin-inline-end: 3px; font-size: 0.7rem; }
+#price-table th[aria-sort="descending"]::before { content: "▼"; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 10px 0 0; font-size: 0.82rem; color: var(--ink-2); }
 .swatch { display: inline-block; width: 30px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
 .swatch.scale { background: linear-gradient(to right, var(--scale-low), var(--scale-mid), var(--scale-high));
@@ -185,6 +191,7 @@ function readAwsPage(page) {
 }
 let data = readAwsPage(document);
 const REGIONS_KEY = "aws-prices-regions";
+const SORT_KEY = "aws-prices-sort";
 const NOTHING_SHOWN = "Nothing to show in the chosen regions.";
 const NO_REGION = "No region chosen.";
 const NOT_SOLD = "Not sold here";
@@ -401,12 +408,64 @@ function scopeCosts() {
   return data.runs.find(entry => entry.scope === scope) || data.runs[0];
 }
 
-function priceHeader(row, name, unit, className) {
+function priceHeader(row, name, unit, className, sortColumn) {
   const cell = element("th", name, className);
+  if (sortColumn) {
+    cell.tabIndex = 0;
+    cell.setAttribute("aria-sort", priceSort.column !== sortColumn ? "none" : priceSort.reverse ? "descending" : "ascending");
+    const choose = () => {
+      priceSort = {column: sortColumn, reverse: priceSort.column === sortColumn && !priceSort.reverse};
+      remember(SORT_KEY, JSON.stringify(priceSort));
+      updatePriceFilters();
+    };
+    cell.addEventListener("click", choose);
+    cell.addEventListener("keydown", event => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      choose();
+    });
+  }
   if (unit) cell.append(" ", element("small", unit));
   cell.scope = "col";
   row.appendChild(cell);
   return cell;
+}
+
+// The sorted column; with no column, the rows keep the configured region order.
+function savedSort() {
+  try {
+    const saved = JSON.parse(remembered(SORT_KEY) || "null");
+    if (saved && typeof saved.column === "string" && typeof saved.reverse === "boolean") return saved;
+  } catch (error) { /* The rows keep the region order. */ }
+  return {column: "", reverse: false};
+}
+let priceSort = savedSort();
+
+// The number at the start of a cell, or null for a cell with no number, such as "—" or "not sold".
+function leadingNumber(text) {
+  const number = String(text ?? "").match(/^[0-9]+(?:\.[0-9]+)?(?= |$)/)?.[0];
+  return number === undefined ? null : Number(number);
+}
+
+// "3 days", "5 hours" and "less than 1 hour" sort as hours.
+function ageHours(text) {
+  if (text === "less than 1 hour") return 0;
+  const [, count, unit] = String(text ?? "").match(/^([0-9]+) (day|hour)s?$/) ?? [];
+  return count === undefined ? null : Number(count) * (unit === "day" ? 24 : 1);
+}
+
+// Sort the region rows by one column. Rows with no value stay last in both directions.
+function sortedRows(rows, value) {
+  const keyed = rows.map((row, position) => ({row, position, key: value(row)}));
+  const direction = priceSort.reverse ? -1 : 1;
+  keyed.sort((left, right) => {
+    if (left.key === null || right.key === null) {
+      return left.key === right.key ? left.position - right.position : left.key === null ? 1 : -1;
+    }
+    const order = typeof left.key === "number" ? left.key - right.key : left.key.localeCompare(right.key);
+    return order * direction || left.position - right.position;
+  });
+  return keyed.map(({row}) => row);
 }
 
 function costViewLabel() {
@@ -448,22 +507,35 @@ function pricesAndQuotas(quota, spot, sources, rows, requests) {
   const grouped = sources.length > 1;
   const detail = grouped ? head.insertRow() : top;
   if (grouped) detail.className = "measures";
-  priceHeader(top, "region", "", "").rowSpan = grouped ? 2 : 1;
-  priceHeader(top, quota.headers[1], "vCPUs", "n edge region-quota").rowSpan = grouped ? 2 : 1;
-  priceHeader(top, "wanted", "", "n").rowSpan = grouped ? 2 : 1;
-  priceHeader(top, "request", "", "").rowSpan = grouped ? 2 : 1;
-  priceHeader(top, "request age", "", "n").rowSpan = grouped ? 2 : 1;
-  for (const header of typeHeaders) {
+  // Each sortable column: its key and the value of a region row.
+  const regionOf = index => quota.rows[index][0];
+  const values = new Map([
+    ["region", regionOf],
+    ["quota", index => leadingNumber(quota.rows[index][1])],
+    ["wanted", index => leadingNumber(requests[regionOf(index)]?.wanted)],
+    ["request", index => requests[regionOf(index)]?.request ?? null],
+    ["request age", index => ageHours(requests[regionOf(index)]?.age)],
+  ]);
+  for (const [key] of values) {
+    const className = {region: "", quota: "n edge region-quota", request: ""}[key] ?? "n";
+    const name = key === "quota" ? quota.headers[1] : key;
+    priceHeader(top, name, key === "quota" ? "vCPUs" : "", className, key).rowSpan = grouped ? 2 : 1;
+  }
+  typeHeaders.forEach((header, offset) => {
+    const type = offset + 2;
+    sources.forEach(({key, table}) => values.set(`${key} ${header}`,
+      index => leadingNumber(table.rows[index][table === quota ? type : type - 1])));
     const [name, vcpus] = header.split(" (");
     if (grouped) {
-      const type = priceHeader(top, name, "(" + vcpus, "edge type-group");
-      type.colSpan = sources.length;
-      type.scope = "colgroup";
-      sources.forEach(({label, unit}, index) => priceHeader(detail, label, unit, index ? "n" : "n edge"));
-    } else priceHeader(top, header, sources[0].unit, "n edge");
-  }
+      const group = priceHeader(top, name, "(" + vcpus, "edge type-group");
+      group.colSpan = sources.length;
+      group.scope = "colgroup";
+      sources.forEach(({key, label, unit}, index) => priceHeader(detail, label, unit, index ? "n" : "n edge", `${key} ${header}`));
+    } else priceHeader(top, header, sources[0].unit, "n edge", `${sources[0].key} ${header}`);
+  });
+  const value = values.get(priceSort.column);
   const body = grid.createTBody();
-  for (const index of rows) {
+  for (const index of value ? sortedRows(rows, value) : rows) {
     const row = body.insertRow();
     const region = quota.rows[index][0];
     const name = row.appendChild(element("td", region));
@@ -509,7 +581,7 @@ function drawPrices() {
       const marks = key === "quota" ? undefined : {
         ...scaleCells(table, {columns: columns.slice(1), rows}), notSold: new Set(table.not_sold.map(String))
       };
-      return {table, label, unit, marks};
+      return {key, table, label, unit, marks};
     });
   const regionRows = new Map(quota.rows.map(([region], index) => [region, index]));
   const visibleRegions = new Set(data.regions.filter(region => shown.has(region) && regionRows.has(region)));

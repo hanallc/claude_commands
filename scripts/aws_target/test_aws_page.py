@@ -422,6 +422,24 @@ class AwsCombinedTableTests(PageCostFixture):
         assert marker is not None, 'The browser must finish the table checks.'
         self.assertEqual(unescape(marker[1]), 'passed')
 
+    def test_a_column_header_sorts_the_price_rows_and_a_second_click_reverses_them(self) -> None:
+        self.run_browser_checks('?show=spot', """
+    const order = () => [...document.querySelectorAll("#price-table tbody tr")].map(row => row.cells[0].firstChild.textContent).join("|");
+    const header = text => [...document.querySelectorAll("#price-table thead th")]
+      .find(cell => cell.textContent.startsWith(text));
+    check(order() === "us-east-1|us-east-2|eu-west-1", "No sort keeps the region order");
+    check(header("m7a.8xlarge").getAttribute("aria-sort") === "none", "An unsorted column");
+    header("m7a.8xlarge").click();
+    check(order() === "us-east-2|us-east-1|eu-west-1", "Cheapest first; the region with no price is last");
+    check(header("m7a.8xlarge").getAttribute("aria-sort") === "ascending", "The sorted column");
+    header("m7a.8xlarge").click();
+    check(order() === "us-east-1|us-east-2|eu-west-1", "Dearest first; the region with no price stays last");
+    check(header("m7a.8xlarge").getAttribute("aria-sort") === "descending", "The reversed column");
+    header("region").dispatchEvent(new KeyboardEvent("keydown", {key: "Enter"}));
+    check(order() === "eu-west-1|us-east-1|us-east-2", "Enter sorts the regions by name");
+    check(header("m7a.8xlarge").getAttribute("aria-sort") === "none", "One sorted column at a time");
+""")
+
     def test_disabled_cloud_gates_replace_the_launch_status(self) -> None:
         self.configure_gate('enabled=off')
         self.run_browser_checks('', """
