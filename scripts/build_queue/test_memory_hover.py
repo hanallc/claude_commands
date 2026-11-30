@@ -1405,6 +1405,33 @@ document.querySelector('#result').textContent = JSON.stringify({
                     "tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [row]}))
                 self.assertEqual(hover[1], "Showrunner  fixture-production\n" + expected + "Uses  1.0 GiB")
 
+    def test_a_run_that_lost_machines_shows_the_time_on_each_machine_and_the_total(self) -> None:
+        # The user, 11-30 (List 875): "we should show the runtime on each machine and the total".
+        run = {"name": "fixture nextest", "unit": "fixture", "showrunner": "fixture-production", "used": 1,
+               "reserved": 0, "counted": 1, "queued": True, "keep_text": "", "started_at": 100, "machine": "claude-aws"}
+        lost = {"started_at": 100, "ended_at": 220, "ended_text": "13:02 EST", "aws_ended": True}
+        failed = {"started_at": 220, "ended_at": 0, "ended_text": "", "aws_ended": False}
+        current = {"started_at": 280, "ended_at": 0, "ended_text": "", "aws_ended": False}
+        expression = """[tooltipRows('row:fixture-run-0', data).filter(row => /^Machine|^Waiting for|^Total$/.test(row.label)
+          || row.kind === 'long').map(row => [row.label, row.value, row.kind]),
+          [durationMinutes(2), durationMinutes(1), durationMinutes(5)]]"""
+        def expected(lost_known: bool, forms: list[str]) -> list[list[str]]:
+            two, one, five = forms[0], forms[1], forms[2]
+            first = [f"{two}, ended by AWS at 13:02 EST" if lost_known else "time unknown, failed"]
+            waiting = [["Waiting for machines", one, "field"]] if lost_known else []
+            return [["Machine 1", *first, "machine-run"], ["Machine 2", f"{two}, running", "machine-run"], *waiting,
+                    ["Total", five, "sum" if lost_known else "field"],
+                    ["", "The run continued with the tests that had not passed", "long"]]
+
+        for runs, lost_known in (([lost, current], True), ([failed, current], False)):
+            with self.subTest(runs=runs):
+                rows, forms = cast(tuple[list[list[str]], list[str]], self.page_expression(
+                    expression, {"read_at": 400, "walk": [{**run, "machine_runs": runs}]}))
+                self.assertEqual(rows, expected(lost_known, forms))
+        hover = cast(list[str], self.page_expression("tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [run]}))
+        self.assertNotIn("Machine 1", hover[1])
+        self.assertNotIn("The run continued", hover[1])
+
     def test_cloud_hover_uses_the_table_stage_and_shows_location_and_progress(self) -> None:
         for stage, counter, expected in (
             ("testing", progress.ProgressCounter("modules", 852, 852), "Testing  852 of 852 modules"),

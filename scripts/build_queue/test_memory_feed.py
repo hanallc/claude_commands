@@ -1804,6 +1804,25 @@ process.stdout.write($("leftover-rows").innerHTML);
                                   pid if isinstance(pid, int) else None, row.get("aws_region")), shown)
                 # The Reading age of an AWS row is the time of its newest box memory reading.
                 self.assertEqual(row.get("read_at"), now if shown[1] is not None else None)
+                self.assertNotIn("machine_runs", row)
+        # The user, 11-30 (List 875): a run that lost a machine lists each machine, oldest first.
+        spot = remote_use.SpotRetry((remote_use.LostMachine(now - 1440, now - 720, True),
+                                     remote_use.LostMachine(now - 700, 0.0, False)), now - 480)
+        running = (replace(step, remote_use=remote_use.RemoteUse(16, admission_records.GIB, 4242, now, spot=spot)),)
+        explained = (admission_records.ExplainedRunningStep(running[0], admission_records.AdmissionTimeNotRecorded(),
+            0, 0, 0, owner="scaler-run"),)
+        reading = replace(base, view=replace(base.view, running=running),
+                          explanation=replace(base.explanation, running=explained))
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+              mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, ())),
+              mock.patch.object(memory_feed, "mac_build_units", return_value={})):
+            page = memory_feed.reading()
+        (row,) = (row for row in page["walk"] if row.get("scaler_run"))
+        runs = cast(list[memory_feed.MachineRun], row.get("machine_runs"))
+        self.assertEqual([(run["started_at"], run["ended_at"], run["aws_ended"]) for run in runs],
+                         [(now - 1440, now - 720, True), (now - 700, 0.0, False), (now - 480, 0, False)])
+        self.assertRegex(runs[0]["ended_text"], r"^\d\d:\d\d [A-Z]{2,4}$")
+        self.assertEqual([run["ended_text"] for run in runs[1:]], ["", ""])
 
     def test_guest_memory_uses_the_mac_fields_outside_the_queue_cap(self) -> None:
         baseline = self.guest_gate_page()
