@@ -402,7 +402,7 @@ A statusline counts child of `assignment.py` loads 335 modules (128 repo modules
 - `lib/test_conf.py` patches `TEST_CONFIG_DEFAULTS`, so the merge key holds the defaults text, not the file name.
 - cProfile showed 10.1 s in `config_lines` for `review_links/test_review_page.py`; AWS shows about 1.3 s. A profile of millions of small calls overstates the AWS gain.
 
-### Phase 14 — Round 13: the live state walker reads names and calls with less work  · status: todo
+### Phase 14 — Round 13: the live state walker reads names and calls with less work  · status: closed
 
 #### Work Order
 
@@ -425,3 +425,9 @@ A statusline counts child of `assignment.py` loads 335 modules (128 repo modules
 - builds 12:34 EST: after List 845 is on main, builds runs the pair. Send builds the module, the two shas and the controls.
 
 **Acceptance gate:** a parity check of the old and new walker on every node of every repo test file gives the same `dotted`, `target` and `calls_in` results, and the old and new `violations` and `findings` of the repository are the same. The module's 35 tests pass. `basedpyright` on the changed file prints `0 errors, 0 warnings, 0 notes`. An AWS pair (`--targets claude-aws` on both sides, run by builds) on `lib/test_live_state_tests.py` plus 20 controls shows a gain of 3 CPU s or more with a control ratio near 1.0. The Round flow `--affected` run on the tip is green.
+
+#### Result
+
+Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a51339d97c14fe887ae8acf5cfedd8b 34.35 CPU s, after gate-7026a38a13364c3f93197685c1418452 33.55 CPU s, 20 controls ratio 1.002). The change (1994a0a535) is reverted. The parity check was clean: 959 files, 7,219,539 nodes, the same findings.
+
+**Gotcha:** the cProfile showed about 40 s in `dotted` and `calls_in`; on AWS it was 0.8 s. Small-call walker work in a profile overstates the AWS gain far more than 7 times.
