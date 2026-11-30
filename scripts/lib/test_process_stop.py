@@ -54,6 +54,16 @@ class StopFixture:
 
 @unittest.skipUnless(process_stop.supported(), "pidfd stop needs Linux")
 class ProcessStopTests(unittest.TestCase):
+    def test_publish_run_slice_removes_a_lock_opened_after_prune(self) -> None:
+        with TemporaryDirectory() as folder:
+            record = Path(folder) / "pruned.json"
+            scope = process_stop.ScopeUnit("builds-detached-fixture.slice", "step.scope")
+            with (patch.object(process_stop, "command_slice") as identify,
+                  self.assertRaises(FileNotFoundError)):
+                process_stop.publish_run_slice(record, scope)
+            identify.assert_not_called()
+            self.assertEqual(list(record.parent.iterdir()), [])
+
     def test_a_reused_pid_is_never_signaled(self) -> None:
         with TemporaryDirectory() as folder:
             proc = Path(folder)

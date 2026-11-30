@@ -117,6 +117,21 @@ def deliver_in_fixture(path: Path) -> int:
     return detached_runs.main(["deliver", str(path)])
 
 
+@contextlib.contextmanager
+def stub_fixture_deferred_delivery() -> Generator[None]:
+    """Keep deferred delivery children from using the fixture files during cleanup."""
+    popen = cast(Callable[..., object], subprocess.Popen)
+    deferred_delivery = [str(Path(detached_runs.__file__).resolve()), "deliver-deferred"]
+
+    def spawn(args: object, *positional: object, **options: object) -> object:
+        if isinstance(args, list) and args[1:3] == deferred_delivery:
+            return SimpleNamespace(wait=lambda: 0)
+        return popen(args, *positional, **options)
+
+    with patch.object(subprocess, "Popen", new=spawn):
+        yield
+
+
 def append_transcript_message(path: Path, role: str, content: str, *, sidechain: bool = False) -> None:
     entry: dict[str, object] = {"type": role, "message": {"role": role, "content": content}}
     if sidechain:
@@ -184,6 +199,7 @@ class DetachedRunsTests(unittest.TestCase):
         _ = self.stack.enter_context(patch.object(send, "deliver_worker_text", side_effect=deliver_fixture))
         _ = self.stack.enter_context(patch.object(detached_runs, "deliver_in_fresh_process",
                                                  side_effect=deliver_in_fixture))
+        self.stack.enter_context(stub_fixture_deferred_delivery())
 
     def record_worker(self, name: str, thread_id: str) -> staff.StaffRow:
         codex_home = self.root / "codex-home"
@@ -335,11 +351,11 @@ class DetachedRunsTests(unittest.TestCase):
     def supervisor_spawns(self) -> Generator[MagicMock]:
         """Fake supervisor starts and keep other subprocess calls real."""
         popen = MagicMock(return_value=SimpleNamespace(pid=4321))
-        real_popen = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
+        real_popen = cast("Callable[..., subprocess.Popen[bytes]]", subprocess.Popen)
 
         def spawn(arguments: list[str], **options: object) -> subprocess.Popen[bytes]:
             if "supervise" in arguments:
-                return cast(subprocess.Popen[bytes], popen(arguments, **options))
+                return cast("subprocess.Popen[bytes]", popen(arguments, **options))
             return real_popen(arguments, **options)
 
         with patch.object(subprocess, "Popen", side_effect=spawn):
@@ -496,7 +512,7 @@ class DetachedRunsTests(unittest.TestCase):
             + "detached_runs.deliver_in_fresh_process = lambda path: detached_runs.main(['deliver', str(path)])\n"
             + "raise SystemExit(detached_runs.main(sys.argv[2:]))\n")
         launcher.chmod(0o700)
-        start_process = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
+        start_process = cast("Callable[..., subprocess.Popen[bytes]]", subprocess.Popen)
         supervisors: list[subprocess.Popen[bytes]] = []
 
         def launch(arguments: list[str], **options: object) -> subprocess.Popen[bytes]:
@@ -610,6 +626,36 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
         self.assertEqual(self.sent, [])
+
+    def test_start_refuses_read_only_reviewers_before_writing(self) -> None:
+        roles: tuple[staff.WorkerRole, ...] = ("review", "astra-reviewer")
+        for role in roles:
+            reviewer = staff.set_worker_role(self.worker_id, staff.KnownWorkerRole(role))
+            with (self.subTest(role=role),
+                  patch.dict(os.environ, {"CODEX_THREAD_ID": reviewer.current_session, "UNIT_TEAM_ROLE": "impl"}),
+                  patch.object(Path, "mkdir") as mkdir,
+                  patch.object(worker_panes, "worker_id_lock") as lock,
+                  self.supervisor_spawns() as spawn,
+                  contextlib.redirect_stdout(io.StringIO()) as output,
+                  contextlib.redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(detached_runs.main(["start", "--", "true"]), 2)
+                mkdir.assert_not_called()
+                lock.assert_not_called()
+                spawn.assert_not_called()
+                self.assertFalse((self.session / detached_runs.DETACHED_RUNS_DIR).exists())
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(errors.getvalue(), f"detached_runs: {reviewer.name} is a read-only worker. "
+                                 + "Send run work to a worker with write access.\n")
+
+    def test_start_records_a_run_for_a_worker_with_write_access(self) -> None:
+        writer = staff.set_worker_role(self.worker_id, staff.KnownWorkerRole("impl"))
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": writer.current_session, "UNIT_TEAM_ROLE": "review"}):
+            spawn, output = self.start(["true"])
+        spawn.assert_called_once()
+        path, = (self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
+        record = worker_lifecycle.read_json_object(path)
+        self.assertEqual((record["staff_id"], record["command"], record["status"]), (writer.id, ["true"], "running"))
+        self.assertIn(path.stem, output)
 
     def test_start_detaches_a_supervisor_and_records_the_run(self) -> None:
         popen = MagicMock(return_value=SimpleNamespace(pid=4321))
@@ -869,6 +915,238 @@ class DetachedRunsTests(unittest.TestCase):
         for name in (f"{run_id}.log", f"{run_id}.record.lock", f".{run_id}.delivery.lock"):
             _ = (path.parent / name).write_text("output", encoding="utf-8")
         return path
+
+    @contextlib.contextmanager
+    def prune_before_run_lock(self, path: Path, lock: Path) -> Generator[None]:
+        open_path = Path.open
+        pruned = False
+
+        def open_after_prune(target: Path, mode: str = "r", buffering: int = -1, encoding: str | None = None,
+                             errors: str | None = None, newline: str | None = None) -> IO[str] | IO[bytes]:
+            nonlocal pruned
+            if target == lock and not pruned:
+                pruned = True
+                self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+            return cast(IO[str] | IO[bytes], open_path(target, mode, buffering, encoding, errors, newline))
+
+        with patch.object(Path, "open", new=open_after_prune):
+            yield
+        self.assertTrue(pruned)
+
+    def test_deferred_delivery_removes_a_retry_lock_opened_after_prune(self) -> None:
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                path = self.finished_run("late-retry", pid=DEAD_PID)
+                lock = path.with_name(f".{path.stem}.retry.lock")
+
+                def read_pruned_record(record: Path) -> None:
+                    self.assertEqual(record, path)
+                    self.assertFalse(record.exists())
+                    if replaced:
+                        lock.unlink()
+                        _ = lock.write_text("replacement", encoding="utf-8")
+
+                with (self.prune_before_run_lock(path, lock),
+                      patch.object(detached_runs, "_read_record_if_present", new=read_pruned_record)):
+                    self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), 0)
+                if replaced:
+                    self.assertEqual(lock.read_text(encoding="utf-8"), "replacement")
+                else:
+                    self.assertEqual(self.run_files(path.stem), [])
+        missing = self.session / "absent" / "late-retry.json"
+        self.assertEqual(detached_runs.main(["deliver-deferred", str(missing)]), 0)
+
+    def test_deferred_delivery_reopens_a_lock_removed_during_cleanup(self) -> None:
+        for replace_after_unlink in (False, True):
+            with self.subTest(replace_after_unlink=replace_after_unlink):
+                path = self.finished_run("retry-during-cleanup", pid=DEAD_PID)
+                lock = path.with_name(f".{path.stem}.retry.lock")
+                unlink = Path.unlink
+                flock = fcntl.flock
+                cleanup_interrupted = False
+                replacement_unlinked = False
+                checked = False
+
+                def flock_after_unlink(descriptor: int | IO[str], operation: int) -> None:
+                    nonlocal replacement_unlinked
+                    if not replacement_unlinked:
+                        replacement_unlinked = True
+                        unlink(lock)
+                        if replace_after_unlink:
+                            lock.touch()
+                    flock(descriptor, operation)
+
+                def read_under_current_lock(record: Path) -> None:
+                    nonlocal checked
+                    checked = True
+                    self.assertEqual(record, path)
+                    self.assertFalse(record.exists())
+                    self.assertTrue(lock.exists(), "The opener used an unlinked lock.")
+                    with lock.open("r") as current, self.assertRaises(BlockingIOError):
+                        flock(current, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                def interrupt_cleanup(target: Path, missing_ok: bool = False) -> None:
+                    nonlocal cleanup_interrupted
+                    if target != lock or missing_ok or cleanup_interrupted:
+                        unlink(target, missing_ok=missing_ok)
+                        return
+                    cleanup_interrupted = True
+                    # Prune removes the checked file. A second opener creates its replacement.
+                    unlink(lock)
+                    with (patch.object(fcntl, "flock", new=flock_after_unlink),
+                          patch.object(detached_runs, "_read_record_if_present", new=read_under_current_lock)):
+                        self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), 0)
+
+                with self.prune_before_run_lock(path, lock), patch.object(Path, "unlink", new=interrupt_cleanup):
+                    self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), 0)
+                self.assertTrue(checked)
+                self.assertEqual(self.run_files(path.stem), [])
+
+    def test_delivery_removes_a_transport_lock_opened_after_prune(self) -> None:
+        path = self.finished_run("late-transport")
+        lock = path.with_name(f".{path.stem}.transport.lock")
+        with self.prune_before_run_lock(path, lock), self.assertRaisesRegex(SystemExit, "is not a run record"):
+            _ = deliver_in_fixture(path)
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_delivery_removes_a_delivery_lock_opened_after_prune(self) -> None:
+        path = self.finished_run("late-delivery")
+        lock = path.with_name(f".{path.stem}.delivery.lock")
+        with self.prune_before_run_lock(path, lock), self.assertRaisesRegex(SystemExit, "is not a run record"):
+            _ = deliver_in_fixture(path)
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_park_removes_claim_locks_opened_after_prune(self) -> None:
+        path = self.finished_run("late-park")
+        lock = path.with_name(f".{path.stem}.delivery.lock")
+        with self.prune_before_run_lock(path, lock), detached_runs.guard_worker_park(self.session, (path.stem,)) as guarded:
+            self.assertTrue(guarded)
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_blocked_notice_removes_its_lock_when_prune_wins(self) -> None:
+        path = self.finished_run("late-blocked-notice")
+        lock = path.with_name(f".{path.stem}.blocked-notice.lock")
+        send_notice = detached_runs._send_blocked_worker_notice  # pyright: ignore[reportPrivateUsage]
+        relay = send.BlockedWorkerResult("fixture blocked", lambda _text, _key: self.fail("The notice was sent."))
+        with self.prune_before_run_lock(path, lock), self.assertRaisesRegex(SystemExit, "is not a run record"):
+            send_notice(path, relay)
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_finish_removes_a_completion_lock_opened_after_prune(self) -> None:
+        path = self.finished_run("late-completion", stop_pass_requested=True)
+        lock = path.with_suffix(".completion.lock")
+        with self.prune_before_run_lock(path, lock), self.assertRaisesRegex(SystemExit, "is not a run record"):
+            _ = deliver_in_fixture(path)
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_delivery_removes_a_record_lock_opened_after_prune(self) -> None:
+        path = self.finished_run("late-record")
+        lock = path.with_suffix(".record.lock")
+        with self.prune_before_run_lock(path, lock), self.assertRaisesRegex(SystemExit, "is not a run record"):
+            _ = deliver_in_fixture(path)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_delivery_removes_a_scope_stop_lock_opened_after_prune(self) -> None:
+        path, _cgroups, _events = self.record_populated_slice()
+        self.update_record(path, status="finished")
+        lock = path.with_suffix(".scope-stop.lock")
+        with (patch.object(process_stop, "slice_has_ended", return_value=True),
+              self.prune_before_run_lock(path, lock), self.assertRaisesRegex(SystemExit, "is not a run record")):
+            _ = deliver_in_fixture(path)
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_prune_removes_the_record_before_its_retry_lock(self) -> None:
+        path = self.finished_run("retry-during-prune", pid=DEAD_PID)
+        lock = path.with_name(f".{path.stem}.retry.lock")
+        lock.touch()
+        unlink = Path.unlink
+        removed = False
+
+        def deliver_after_unlink(target: Path, missing_ok: bool = False) -> None:
+            nonlocal removed
+            unlink(target, missing_ok=missing_ok)
+            if target == lock and not removed:
+                removed = True
+                self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), 0)
+
+        with (patch.object(Path, "unlink", new=deliver_after_unlink),
+              patch.object(detached_runs, "_continue_orphan_result")):
+            self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+        self.assertTrue(removed)
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_prune_cannot_replace_a_lock_after_the_cleaner_checks_its_inode(self) -> None:
+        path = self.finished_run("prune-during-cleanup")
+        lock = path.with_name(f".{path.stem}.retry.lock")
+        record_removed, resume_prune = Event(), Event()
+        cleaner = current_thread()
+        unlink = Path.unlink
+        guard = LauncherHangGuard("prune during run lock cleanup")
+        interleaved = False
+
+        def interleave_prune(target: Path, missing_ok: bool = False) -> None:
+            nonlocal interleaved
+            if target == path:
+                unlink(target, missing_ok=missing_ok)
+                record_removed.set()
+                self.assertTrue(resume_prune.wait(timeout=guard.remaining()))
+                return
+            if target != lock or current_thread() is not cleaner or interleaved:
+                unlink(target, missing_ok=missing_ok)
+                return
+            interleaved = True
+            resume_prune.set()
+            self.assertEqual(pruned.result(timeout=guard.remaining()), [path.stem])
+            with process_stop.run_file_lock(path, lock, blocking=False) as replacement:
+                unlink(target, missing_ok=missing_ok)
+                if replacement:
+                    with process_stop.run_file_lock(path, lock, blocking=False) as third:
+                        self.assertFalse(third, "Two openers hold different inodes for the same lock.")
+
+        with ThreadPoolExecutor(max_workers=1) as executor, patch.object(Path, "unlink", new=interleave_prune):
+            try:
+                with process_stop.run_file_lock(path, lock):
+                    pruned = executor.submit(detached_runs.prune_finished, path.parent)
+                    self.assertTrue(record_removed.wait(timeout=guard.remaining()))
+            finally:
+                resume_prune.set()
+        self.assertEqual(pruned.result(), [path.stem])
+        self.assertTrue(interleaved)
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_prune_leaves_a_held_lock_for_its_holder_to_remove(self) -> None:
+        path = self.finished_run("prune-held-lock")
+        lock = path.with_name(f".{path.stem}.delivery.lock")
+        with process_stop.run_file_lock(path, lock, create=False) as held:
+            self.assertTrue(held)
+            identity = lock.stat()
+            self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+            self.assertEqual(self.run_files(path.stem), [lock.name])
+            self.assertTrue(os.path.samestat(identity, lock.stat()))
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_run_lock_cleans_up_when_prune_removes_the_record_during_release(self) -> None:
+        path = self.finished_run("prune-during-release")
+        lock = path.with_name(f".{path.stem}.delivery.lock")
+        exists = Path.exists
+        pruned = False
+
+        def prune_after_record_check(target: Path) -> bool:
+            nonlocal pruned
+            present = exists(target)
+            if target == path and not pruned:
+                pruned = True
+                self.assertTrue(present)
+                self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+                self.assertTrue(lock.is_file())
+            return present
+
+        with patch.object(Path, "exists", new=prune_after_record_check):
+            with process_stop.run_file_lock(path, lock):
+                self.assertTrue(path.is_file())
+        self.assertTrue(pruned)
+        self.assertEqual(self.run_files(path.stem), [])
 
     def set_pass(self, status: str, started_at: float) -> None:
         """Give the worker a pass in the run state."""
@@ -3314,24 +3592,6 @@ sys.exit(status)
                 self.assertIn(f"{path} is not a run record", errors.getvalue())
                 self.assertEqual(path.read_bytes(), original)
 
-        with self.subTest(update="delivery after prune"):
-            path = self.finished_run("pruned-before-delivery-write")
-            record_lock = detached_runs.record_lock
-
-            @contextlib.contextmanager
-            def prune_then_lock(path: Path) -> Generator[None]:
-                with patch.object(detached_runs, "record_lock", record_lock):
-                    self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
-                with record_lock(path):
-                    yield
-
-            with (patch.object(detached_runs, "record_lock", side_effect=prune_then_lock),
-                  self.assertRaisesRegex(SystemExit, "is not a run record")):
-                _ = deliver_in_fixture(path)
-            self.assertEqual(self.sent, [])
-            self.assertFalse(path.exists())
-            self.assertFalse(path.with_suffix(".log").exists())
-
     def test_command_receives_the_recorded_staff_owner_without_a_session_environment(self) -> None:
         command = [sys.executable, "-c", "import os; print(os.environ['BUILDLOG_OWNER_STAFF_ID'])"]
         path = self.record(command)
@@ -3985,16 +4245,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.fixture = set_up_fixture(self.addCleanup, pane_support.WorkerPaneTests())
-        popen = cast(Callable[..., object], subprocess.Popen)
-        deferred_delivery = [str(Path(detached_runs.__file__).resolve()), "deliver-deferred"]
-
-        def spawn(args: object, *positional: object, **options: object) -> object:
-            if isinstance(args, list) and args[1:3] == deferred_delivery:
-                # A fresh process cannot use the in-process pane and sender fixtures.
-                return SimpleNamespace(wait=lambda: 0)
-            return popen(args, *positional, **options)
-
-        _ = self.enterContext(patch.object(subprocess, "Popen", new=spawn))
+        self.enterContext(stub_fixture_deferred_delivery())
         self.inputs = []
         self.notices = []
         self.defer_transcript = False
@@ -4874,21 +5125,28 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(len(alerts), 1)
 
     def test_fixture_does_not_start_a_deferred_delivery_child(self) -> None:
-        with contextlib.ExitStack() as contexts:
-            spawn = contexts.enter_context(patch.object(subprocess, "Popen", wraps=subprocess.Popen))
-            case = set_up_fixture(contexts.callback, PaneRunDeliveryTests("runTest"))
-            worker = case.fixture.worker()
-            record = case.record(worker, "late-delivery")
-            path = Path(record["log"]).with_suffix(".json")
-            record.update(status="finished", pid=DEAD_PID, exit_code=0,
-                          delivery=detached_runs.WORKER_READINESS_PENDING)
-            write_text_atomic(path, json.dumps(record))
+        for fixture in (PaneRunDeliveryTests("runTest"), DetachedRunsTests("runTest")):
+            with self.subTest(fixture=type(fixture).__name__), contextlib.ExitStack() as contexts:
+                spawn = contexts.enter_context(patch.object(subprocess, "Popen", wraps=subprocess.Popen))
+                case = set_up_fixture(contexts.callback, fixture)
+                if isinstance(case, PaneRunDeliveryTests):
+                    worker = case.fixture.worker()
+                    run, identity = case.run_dir, worker.id
+                    record = case.record(worker, "late-delivery")
+                    path = Path(record["log"]).with_suffix(".json")
+                    record.update(status="finished", pid=DEAD_PID, exit_code=0,
+                                  delivery=detached_runs.WORKER_READINESS_PENDING)
+                    write_text_atomic(path, json.dumps(record))
+                else:
+                    run, identity = case.session, case.worker_id
+                    _ = case.finished_run("late-delivery", pid=DEAD_PID,
+                                          delivery=detached_runs.WORKER_READINESS_PENDING)
 
-            spawn.reset_mock()
-            # Record a launch on the old fixture without starting a child.
-            spawn.return_value = SimpleNamespace(wait=lambda: 0)
-            detached_runs.resume_pending_worker_results(case.run_dir, worker.id)
-            spawn.assert_not_called()
+                spawn.reset_mock()
+                # Record a launch without starting a child if the fixture does not block it.
+                spawn.return_value = SimpleNamespace(wait=lambda: 0)
+                detached_runs.resume_pending_worker_results(run, identity)
+                spawn.assert_not_called()
 
     def test_hook_recovers_done_after_a_result_from_an_earlier_pass(self) -> None:
         for delivery in ("confirmed", "running marker", "quoted in another dispatch", "later ordinary reply"):
@@ -7415,6 +7673,49 @@ class PaneRunDeliveryTests(unittest.TestCase):
         saved = worker_lifecycle.read_json_object(path)
         self.assertIs(saved["push_alert_attempted"], True)
         self.assertNotIn("push_alert_delivery", saved)
+
+    def test_unusable_result_config_ends_delivery_retry(self) -> None:
+        row = self.fixture.worker()
+        self.fixture.world.add(row, "w1:p1")
+        self.fixture.world.locations["w1:p1"]["agent_status"] = "idle"
+        record = self.record(row)
+        path = Path(record["log"]).with_suffix(".json")
+        record.update(status="finished", pid=DEAD_PID, exit_code=0, pane_dispatch_id="",
+                      delivery="deferred: worker is working")
+        write_text_atomic(path, json.dumps(record))
+        settings = conf.path("detached_runs")
+        _ = write_config_fixture(settings, "result_line_chars=bad\n")
+
+        with (patch.object(time, "sleep", side_effect=[None, AssertionError("delivery retried")]) as delay,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), os.EX_CONFIG)
+
+        delay.assert_called_once_with(5)
+        diagnostics = [line for line in errors.getvalue().splitlines() if not line.startswith("warning: ")]
+        self.assertEqual(len(diagnostics), 1, errors.getvalue())
+        (diagnostic,) = diagnostics
+        self.assertTrue(diagnostic.startswith(f"detached_runs: {settings}: result_line_chars"), diagnostic)
+        self.assertIn("no usable committed value", diagnostic)
+        self.assertEqual(self.inputs, [])
+
+    def test_supervisor_keeps_the_result_after_unusable_delivery_config(self) -> None:
+        record = self.record(self.fixture.parent)
+        path = Path(record["log"]).with_suffix(".json")
+        settings = conf.path("detached_runs")
+        _ = write_config_fixture(settings, "result_line_chars=bad\n")
+
+        with (patch.object(detached_runs, "_run", return_value=7),
+              patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_in_fresh_process),
+              patch.object(time, "sleep", side_effect=AssertionError("delivery retried")),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), os.EX_CONFIG)
+
+        diagnostics = [line for line in errors.getvalue().splitlines() if not line.startswith("warning: ")]
+        self.assertEqual(len(diagnostics), 1, errors.getvalue())
+        self.assertIn(f"detached_runs: {settings}: result_line_chars", diagnostics[0])
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertEqual(saved["exit_code"], 7)
+        self.assertNotIn("delivery", saved)
 
     def test_alert_retry_reports_each_lookup_failure_once(self) -> None:
         row = self.fixture.worker()

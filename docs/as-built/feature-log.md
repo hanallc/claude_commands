@@ -33,7 +33,7 @@ Every call is `~/.claude/scripts/lib/py ~/.claude/scripts/feature_log/feature_lo
 
 | Project | Repo | Crates | Published | Checkouts |
 | --- | --- | --- | --- | --- |
-| `hana` | `hanallc/hana` | 27 package names from `~/rust/hana` and `~/rust/hana_catalyst` | `hana_clerestory`, `hana_kana`, `hana_lagrange`, `hana_liminal`, `hana_rigging`, `hana_rubric` | `~/rust/hana`, `~/rust/hana_catalyst` |
+| `hana` | `hanallc/hana` | 27 package names | `hana_clerestory`, `hana_kana`, `hana_lagrange`, `hana_liminal`, `hana_rigging`, `hana_rubric` | The Hana main checkout and the Hana showrunner folder from staff |
 | `natedev` | `hanallc/nixos` | none | none | `/etc/nixos` |
 | `cargo-liner` | `natepiano/cargo-liner` | `cargo-berth`, `cargo-berth-test-support`, `cargo-handler`, `cargo-mend`, `cargo-port`, `cargo-tile`, `tui_pane` | `cargo-mend`, `cargo-port`, `cargo-tile`, `tui_pane` | `~/rust/cargo-liner` |
 | `bevy_brp` | `natepiano/bevy_brp` | `bevy_brp_extras`, `bevy_brp_mcp`, `bevy_brp_mcp_macros`, `bevy_brp_test_apps`, `test-app-a`, `test-app-b` | `bevy_brp_extras`, `bevy_brp_mcp`, `bevy_brp_mcp_macros` | `~/rust/bevy_brp` |
@@ -305,7 +305,7 @@ Both review functions return the output lines and raise `FeatureLogError` on a r
 
 | Project | Step | Runs when | Outcome |
 | --- | --- | --- | --- |
-| hana | `<ChangeReviewFeatureLog/>`, then `<CloseChangeReview/>` | `merge_checkpoint.py` accepts a merge in `~/rust/hana` or `~/rust/hana_catalyst`; later, the user's change-review verdict | `propose` at merge; `add`/`supersede --review` when the verdict begins `works` or `fine` after optional `okay`/`ok` and a row id (`c17`), ignoring case and later words; `drop` on any other start |
+| hana | `<ChangeReviewFeatureLog/>`, then `<CloseChangeReview/>` | `merge_checkpoint.py` accepts a merge for Hana. The user then gives a change review verdict. | `propose` at merge. Use `add` or `supersede --review` for `works` or `fine` after an optional `okay` or `ok` and a row ID. Use `drop` for other verdicts. |
 | claude | the same two steps | `merge_checkpoint.py` accepts a merge in a `~/.claude` worktree (build-followups); later, the user's change-review verdict | the same, with rows qualified by the production's list: `propose --review build-followups/C<n> --project claude`, then `add --review build-followups/C<n>` or `drop --review build-followups/C<n> --verdict …` |
 | cargo-liner, bevy_brp, obsidian_knife, nateroids | `<FeatureLogCloseOut/>` in `/validate_and_push` | the commit is on the default branch and all watched CI is green; also after `push_pr_branch_and_merge.sh` | `add`, `supersede`, or `none — <reason>` in the summary's `Feature log:` line |
 | natedev | `/etc/nixos/README.md` step 6 | `rebuild` succeeded and the activated revision (last line of `~/.local/state/rebuild/generations.log`, without `-dirty`) is on `origin/main` | `add --project natedev`, `supersede`, or `feature log: none — <reason>` |
@@ -353,7 +353,11 @@ class BackfillSourceRecord(TypedDict):
 | `merge` | `git log --first-parent --merges` | sha |
 | `commit` | `git log --no-merges` | sha |
 
-Hana reads documents at `~/rust/hana_catalyst` `init/catalyst`, every merge of `~/rust/hana` `main`, and the `init/catalyst` merges after `origin/main`. natedev's tag sits in the `commits` pool. Changelog globs match component by component (`crates/*/CHANGELOG.md` for cargo-liner; three named files for bevy_brp). A file record's date is the last commit touching the file at the tip. A merge or commit sha seen in two sources keeps its first record; any other duplicate id refuses `collect`.
+The Hana staff document identifies the showrunner folder. Git in that folder supplies its current branch and the repository's main checkout.
+Hana reads documents and merges after `origin/main` from the showrunner branch. It reads all merges on `main` from the main checkout.
+natedev's tag belongs to the `commits` pool. Changelog globs match one path component at a time.
+A file record uses the date of the last commit that changed the file at the tip.
+If two sources contain a merge or commit SHA, `collect` keeps its first record. Other duplicate IDs cause a refusal.
 
 | Verb | Behavior |
 | --- | --- |
@@ -368,7 +372,7 @@ Exits: `0` success; `1` from `status` while any selected record is undisposed; `
 
 Rules the backfill followed, which bind any correction:
 
-- The frozen ref decides which records exist. The audit ref, the tip of the accepted branch (hana: `hana_catalyst` `init/catalyst`; the others `main`), decides what is true now.
+- The frozen ref decides which records exist. The tip of the accepted branch supplies the current evidence. For Hana, Git in the showrunner folder supplies the branch. Other projects use `main`.
 - `represented`: the record has its own note. `combined`: another note covers it. `internal`: no user-visible result. `not-current`: the behavior is gone at the audit ref. `unresolved`: the sources cannot support a true summary, date and check.
 - A note's link is the accepting commit: the earliest first-parent commit on the accepted line that descends from the introducing commit, or that commit itself when it is on the line. A link is valid only when `git rev-list --first-parent <audit ref>` contains it. The script checks only the repo and the 40-hex form.
 - A historical `crate@version` is set only when exactly one existing changelog bullet maps to the note. No old changelog is rewritten.

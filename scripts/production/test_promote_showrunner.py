@@ -665,8 +665,8 @@ class PromoteShowrunnerTests(unittest.TestCase):
                 self.assert_nothing_stopped()
 
     def write_child_doc(self, path: Path) -> None:
-        write_text_atomic(path, doc_text().replace("**Merge branch:** main", "**Merge branch:** child")
-                          + f"- **Repository:** {self.worktree}\n- **{MERGE_CHECKOUT_FIELD}:** {self.worktree}\n")
+        write_text_atomic(path, doc_text().replace("- **Merge branch:** main\n", "")
+                          + f"- **{MERGE_CHECKOUT_FIELD}:** {self.child_integration}\n")
         with (self.worktree / ".git/info/exclude").open("a", encoding="utf-8") as excluded:
             _ = excluded.write(f"\n/{path.relative_to(self.worktree).as_posix()}\n/log.md\n")
 
