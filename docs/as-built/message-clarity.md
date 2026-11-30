@@ -63,7 +63,7 @@ Only the owner's `end --finish` removes the shared record. The owner saves the d
 Each session has an item count for the statusline.
 Joined sessions apply the count after `join`, `next`, and `record`.
 
-### Producer message batches
+### Producer and showrunner message batches
 
 `send.py` saves normal messages to staff members with the producer role.
 `KEPT` confirms storage.
@@ -73,7 +73,15 @@ The delay starts at the first saved message or nate's last typed input in the pr
 Prompts from peers leave the release time unchanged.
 The same timing applies during an ad hoc review.
 
-A transient systemd user timer runs `send.py release-producer-batch STAFF_ID`.
+A staff member with the showrunner role gets a group only while nate types in its tab.
+A normal message waits when nate's last typed input there is less than `producer_batch_minutes` old.
+Its group goes out `producer_batch_minutes` after that input; a saved message does not move the time.
+With no recent input, a message to a showrunner goes at once.
+An urgent message goes at once with any saved group.
+`review_hold.batch_wait()` names the rule for each role: `GROUP` for a producer, `WHILE_TYPING` for a showrunner.
+The batch state saves the rule in its `wait` field.
+
+A transient systemd user timer runs `send.py release-producer-batch STAFF_ID` for both roles.
 An early timer schedules the current release time when necessary.
 After a timer start fails, a send or typed input can release a due group.
 The session-start hook also requests release of a due group.
