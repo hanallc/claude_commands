@@ -1684,7 +1684,7 @@ if(example.filterOn){
                                              open_number=494, window_size=(width, 900))
 
     @contextmanager
-    def studio_title_browser(self) -> Generator[_Chrome]:
+    def studio_title_server(self) -> Generator[str]:
         config = self.root / "config" / "review_links.conf"
         _ = config.write_text(config.read_text().replace("undo_seconds=0", "undo_seconds=10"))
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -1692,15 +1692,23 @@ if(example.filterOn){
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             try:
-                browser = self.chrome()
-                _ = browser.command("Emulation.setDeviceMetricsOverride", {
-                    "width": 1440, "height": 1000, "deviceScaleFactor": 1, "mobile": False,
-                }, browser.session)
-                _ = browser.command("Emulation.setEmulatedMedia", {
-                    "features": [{"name": "prefers-color-scheme", "value": "dark"}],
-                }, browser.session)
-                browser.navigate(f"http://127.0.0.1:{server.server_port}{studio_page.PAGE_PATH}")
-                _ = self.title_eval(browser, """
+                yield f"http://127.0.0.1:{server.server_port}{studio_page.PAGE_PATH}"
+            finally:
+                server.shutdown()
+                thread.join(TEST_HANG_GUARD_SECS)
+
+    @contextmanager
+    def studio_title_browser(self) -> Generator[_Chrome]:
+        with self.studio_title_server() as page:
+            browser = self.chrome()
+            _ = browser.command("Emulation.setDeviceMetricsOverride", {
+                "width": 1440, "height": 1000, "deviceScaleFactor": 1, "mobile": False,
+            }, browser.session)
+            _ = browser.command("Emulation.setEmulatedMedia", {
+                "features": [{"name": "prefers-color-scheme", "value": "dark"}],
+            }, browser.session)
+            browser.navigate(page)
+            _ = self.title_eval(browser, """
 window.titleRow=number=>document.querySelector('[data-list-item][data-number="'+number+'"]');
 window.titleText=number=>titleRow(number).querySelector('[data-label="Item"] strong').textContent;
 window.titleWait=ready=>new Promise((resolve,reject)=>{
@@ -1710,10 +1718,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
  observer.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});check();
 });
 """)
-                yield browser
-            finally:
-                server.shutdown()
-                thread.join(TEST_HANG_GUARD_SECS)
+            yield browser
 
     def title_eval(self, browser: _Chrome, expression: str) -> object:
         reply = browser.command("Runtime.evaluate", {
@@ -1730,19 +1735,6 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
         _ = browser.command("Input.dispatchKeyEvent", pressed, browser.session)
         _ = browser.command("Input.dispatchKeyEvent", {**fields, "type": "keyUp"}, browser.session)
 
-    def capture_title_proof(self, browser: _Chrome, name: str) -> None:
-        output = os.environ.get("LIST_TITLE_PROOF")
-        if not output:
-            return
-        clip = self.title_eval(browser, """
-(() => {
- const box=titleRow(1).querySelector('[data-label="Item"]').getBoundingClientRect();
- return {x:box.left+scrollX,y:box.top+scrollY,width:box.width,height:box.height,scale:1};
-})()
-""")
-        result = browser.command("Page.captureScreenshot", {"format": "png", "clip": clip}, browser.session)
-        _ = (Path(output) / name).write_bytes(base64.b64decode(cast(str, result["data"])))
-
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_title_pencil_and_escape(self) -> None:
         item = self.add("Review the Studio title", number=1)
@@ -1752,8 +1744,13 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
         with self.studio_title_browser() as browser:
             self.assertIs(self.title_eval(browser, "!titleRow(1).querySelector('[data-edit-title]')"), True)
             _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
-            self.assertEqual(self.title_eval(browser,
-                "titleRow(1).querySelector('[data-edit-title] svg').getBoundingClientRect().width"), 15)
+            self.assertEqual(self.title_eval(browser, """
+(() => {
+ const pencil=titleRow(1).querySelector('[data-edit-title]'),style=getComputedStyle(pencil);
+ return [pencil.querySelector('svg').getBoundingClientRect().width,style.borderWidth,style.outlineStyle,
+         style.backgroundColor];
+})()
+"""), [15, "0px", "none", "rgba(0, 0, 0, 0)"])
             _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
             _ = browser.command("Input.insertText", {"text": "Discard this edit"}, browser.session)
             self.title_key(browser, "Escape")
@@ -1761,6 +1758,11 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
  recordIsOpen(titleRow(1)) && titleRow(1).querySelector('[data-title-editor]').hidden &&
  document.activeElement===titleRow(1).querySelector('[data-edit-title]')
 """), True)
+            self.assertEqual(self.title_eval(browser, "titleText(1)"), item.title)
+            _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
+            _ = browser.command("Input.insertText", {"text": "Discard this edit with Cancel"}, browser.session)
+            _ = self.title_eval(browser, "titleRow(1).querySelector('[data-cancel-title]').click()")
+            self.assertIs(self.title_eval(browser, "titleRow(1).querySelector('[data-title-editor]').hidden"), True)
             self.assertEqual(self.title_eval(browser, "titleText(1)"), item.title)
             _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
             self.assertIs(self.title_eval(browser, """
@@ -1785,19 +1787,29 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
             _ = self.title_eval(browser, """
  titleRow(1).querySelector('.list-toggle').click();
  titleRow(1).querySelector('[data-edit-title]').click();
+ titleRow(1).querySelector('[name="title"]').value='';
 """)
-            _ = browser.command("Input.insertText", {"text": revised}, browser.session)
-            self.capture_title_proof(browser, "proof_edit.png")
             self.title_key(browser, "Enter")
-            _ = self.title_eval(browser, "titleWait(()=>titleRow(1).querySelector('[data-title-undo] button'))")
+            self.assertEqual(self.title_eval(browser,
+                "titleRow(1).querySelector('[data-title-error]:not([hidden])')?.textContent"), "Enter a title.")
+            self.assertEqual(the_list.load(MORTY.id, item.id), item)
+            _ = browser.command("Input.insertText", {"text": revised}, browser.session)
+            self.title_key(browser, "Enter")
+            undo = "document.querySelector('[aria-label=\"Undo title change\"]')"
+            _ = self.title_eval(browser, f"titleWait(()=>{undo})")
             self.assertEqual(self.title_eval(browser, "titleText(1)"), revised)
-            self.assertEqual(self.title_eval(browser, "titleRow(1).querySelector('.list-tag-notice').getAnimations().length"), 1)
-            self.capture_title_proof(browser, "proof_saved.png")
+            self.assertEqual(self.title_eval(browser, f"""
+(() => {{
+ const notice={undo}.parentElement;
+ return [notice.parentElement.id,getComputedStyle(notice.parentElement).position,
+         notice.classList.contains('list-action-notice'),notice.getAnimations()[0].effect.getKeyframes().at(-1).opacity];
+}})()
+"""), ["list-tag-notices", "fixed", True, "0"])
             saved = the_list.load(MORTY.id, item.id)
             self.assertEqual(saved.title, revised)
             self.assertEqual(saved.log[-1].source, "nate")
             self.assertEqual(saved.log[-1].what, the_list.FieldChange("Updated", {"title": revised}))
-            _ = self.title_eval(browser, "titleRow(1).querySelector('[data-title-undo] button').click()")
+            _ = self.title_eval(browser, f"{undo}.click()")
             _ = self.title_eval(browser, """
  titleWait(()=>titleText(1)==='Review Studio labels' &&
                !document.querySelector('[aria-label="Undo title change"]'))
@@ -1830,10 +1842,11 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
  const button=links().querySelector('[data-unlink-item="667"]');
  button.click();
  check(lines().length===2 && heading()==='Linked items · 0 of 2 closed','Unlink hides the line at once.');
- const notice=()=>document.querySelector('.list-unlink-notice');
+ const notice=()=>document.querySelector('.list-action-notice');
  await wait(notice);
  check(!links().querySelector('[data-unlink-item="667"]'),'The saved removal removes the line.');
- check(notice().querySelector('span').textContent==='Unlinked #667.' && notice().getAnimations().length===1,
+ check(notice().querySelector('span').textContent==='Unlinked #667.' && notice().getAnimations().length===1 &&
+       notice().parentElement.id==='list-tag-notices',
        'The notice names the item and fades.');
  notice().querySelector('button').click();
  await wait(()=>links().querySelector('[data-unlink-item="667"]') && !notice());

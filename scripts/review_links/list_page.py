@@ -1600,10 +1600,10 @@ def title_controls(entry: ListRecord, secret: str, row_id: str) -> str:
     return ('<template data-list-title-template><div data-title-controls>'
             f'<span data-title-line><button type="button" data-edit-title id="edit-title-{row_id}"'
             f' aria-label="Edit title" title="Edit title">{TITLE_PENCIL}</button></span>'
-            f'<form data-title-editor data-request="{html.escape(request, quote=True)}" data-token="{token}" hidden>'
+            f'<form data-title-editor data-request="{html.escape(request, quote=True)}" data-token="{token}" novalidate hidden>'
             '<input type="text" name="title" aria-label="Item title" required>'
             '<button type="submit">Save</button><button type="button" data-cancel-title>Cancel</button></form>'
-            '<p data-title-error role="status" hidden></p><div data-title-undo aria-live="polite"></div>'
+            '<p data-title-error role="status" hidden></p>'
             '</div></template>')
 
 
@@ -3312,9 +3312,8 @@ margin:0 0 0 4px;padding:2px;border:0;border-radius:4px;background:none;color:va
 font:inherit;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px}
 [data-title-editor] button{margin:0}
 [data-title-error]{margin:4px 0;color:var(--error);font-size:13px}
-[data-title-undo]:not(:empty){margin-top:4px}
-.list-unlink-notice{min-height:44px;padding:6px 8px}
-.list-unlink-notice button{margin:0}
+.list-action-notice{min-height:44px;padding:6px 8px}
+.list-action-notice button{margin:0}
 """
 
 STYLE = (record_table.STYLE + record_table.DATE_TIME_STYLE + '<style>' + TAG_STYLE + review_page.QUESTION_COLOR_RULE
@@ -3792,26 +3791,24 @@ function updateListTags(item,tags,keepFocus){
 function placeUndoNotices(){
  const active=tableView.openItem;
  const slot=active && !active.hidden ? listTagEditor(active)?.querySelector('[data-tag-undo-slot]') : null;
- const overlay=activeListCard?.item;
- for(const [notice,{key,linked,title}] of undoItems){
-  const titleItem=overlay?.dataset.key===key ? overlay : active?.dataset.key===key && !active.hidden ? active : null;
-  const place=title ? titleItem?.querySelector('[data-title-undo]') || undoNotices : linked
+ for(const [notice,{key,fixed}] of undoItems){
+  const place=fixed
    ? (activeListCard?.item?.dataset.key===key ? reviewDialog.querySelector('[data-list-card-undo]') : undoNotices)
    : (slot && active.dataset.key===key ? slot : undoNotices);
   if(notice.parentNode!==place) place.append(notice);
  }
 }
-function offerListUndo({key,linked=false,title=false,text,ariaLabel,restore,failure}){
+function offerListUndo({key,fixed=false,text,ariaLabel,restore,failure}){
  const duration=Number(content.dataset.tagUndoSeconds)*1000;
  if(!duration) return;
  const notice=document.createElement('div'),label=document.createElement('span'),button=document.createElement('button');
  notice.className='list-tag-notice';
- if(linked) notice.classList.add('list-unlink-notice');
+ if(fixed) notice.classList.add('list-action-notice');
  label.textContent=text;
  button.type='button';button.textContent='Undo';
  button.setAttribute('aria-label',ariaLabel);
  notice.append(label,button);
- undoItems.set(notice,{key,linked,title});
+ undoItems.set(notice,{key,fixed});
  placeUndoNotices();
  const fade=notice.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],{duration,fill:'forwards'});
  const remove=()=>{undoItems.delete(notice);notice.remove();publishVersionCardIdle();};
@@ -6552,7 +6549,7 @@ async function submitTitleEditor(form){
   const saved=await saveListTitle(key,form.dataset,before,title);
   resetTitleEditor(form,true);
   tableView.apply();
-  if(saved===title) offerListUndo({key,title:true,text:'Title changed.',ariaLabel:'Undo title change',
+  if(saved===title) offerListUndo({key,fixed:true,text:'Title changed.',ariaLabel:'Undo title change',
    restore:async()=>{
     try{
      const restored=await saveListTitle(key,form.dataset,title,before);
@@ -6636,7 +6633,7 @@ async function unlinkListItem(button){
   line.hidden=false;section.hidden=false;heading.textContent=previous;
   error.textContent=message;error.hidden=false;
  });
- if(saved) offerListUndo({key,linked:true,text:'Unlinked #'+number+'.',ariaLabel:'Undo unlink of #'+number,
+ if(saved) offerListUndo({key,fixed:true,text:'Unlinked #'+number+'.',ariaLabel:'Undo unlink of #'+number,
   restore:()=>saveLinkedItem(key,signed,'undo-unlink-item',request,freshListRequest(signed.request)),
   failure:'Could not restore #'+number+'.'});
 }
