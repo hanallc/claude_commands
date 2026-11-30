@@ -32,6 +32,7 @@ builds, 00:22 EST: "Plan approved; start /unit:direct. Your three calls stand: 1
 ## Delegation Context
 
 - **Project:** `~/.claude` — the scripts, commands and config that run the user's productions. This plan lowers the AWS CPU of one full test run to the Nov 19 value or less.
+- **Project started:** 2026-11-30T05:28:52.635+00:00
 - **Stack:** Python 3.13, standard library (`unittest`); shell scripts; `.conf` files read through `scripts/lib/conf.py`.
 - **Layout:** `scripts/<folder>/test_*.py` — the test modules; `scripts/<folder>/*_test_support.py`, `*fixture*.py` — their support files. The groups below give each file one owner slot.
 - **Key files:**
@@ -136,6 +137,8 @@ Read each commit with `git show <hash>` before you change its file. A reverted c
 8. Report for each file: the cause, the change, the test count before and after (count `def test_` and subTest cases), the named checks with their results, and each product change you think pays (with its cause). Make no product change.
 
 The shared slot: find one per-test cost in `lint/memory_test_support.py` (192 users), `production/staff_test_support.py` (220), `production/cli_fixture.py` (72) and `lib/test_hang_guard.py` (336). Change the one with the largest computed gain (cost per test × users). Name 10 user modules that no other slot changes this round; the director measures them. If no shared cost exists, report that, then take lib/test_source_scans.py.
+
+The browser slot also takes one support lever (builds, 00:29 EST, from a report study): `browser_test_support.py:464` clears cookies, storage, caches and history of the whole Firefox profile before each page. Limit the clear to the origins of each ordinary probe. Keep a fresh tab for each probe. Keep the full clear for tests that check history, cache or cross-origin behavior. Prove isolation: list the origins each changed probe visits, including iframes and redirects. Run each affected test alone, and run the callers in reverse order. The director measures the gain with an AWS pair.
 
 **Files:**
 - `scripts/review_links/test_serve.py`, `scripts/review_links/test_review_page.py` — browser
