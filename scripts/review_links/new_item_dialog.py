@@ -1090,7 +1090,6 @@ _SPARKLES = """<!-- @license lucide-static v0.468.0 - ISC -->
 
 KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
          (SubmissionKind.QUESTION, "Question", "circle-help"),
-         ("feedback", "Feedback", "message-circle-question"),
          (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
          (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
          ("enhancement", "Enhancement", "sparkles"),
@@ -2699,11 +2698,10 @@ function bindDraft(dialog, fresh = false) {
   if (pending) return pending;
   const type = form.elements.kind.value, recipient = recipientChips.querySelector('input:checked');
   if (!recipient) throw new Error('Select a recipient.');
-  const kind = type === 'feedback' ? 'investigation' : type;
+  const kind = type;
   const payload = {request_id: ensureDraftId(), kind, recipient_id: recipient.value, words: words.value,
                    ...(ownerPage && {page: ownerPage, page_recipient: assignees ? 'producer' : 'selected'}),
-                   ...(assignees && {assignee_id: selectedAssignee}),
-                   ...(type === 'feedback' && {notice: {kind: type}})};
+                   ...(assignees && {assignee_id: selectedAssignee})};
   if (kind === 'scheduled') return payload;
   if (includesPageCapture() && hasCaptureSpace() && pageCapture.status === 'preparing') {
    await pageCapture.ready;
