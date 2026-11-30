@@ -390,6 +390,12 @@ def run_case(fixture: Fixture, case: str, variant: str) -> None:
             expect_restored_capture(fixture, collision=variant == "collision")
         case "hold-reused":
             expect_reused_checkout_path(fixture)
+        case "wrong-registration-plan":
+            expect_hold_with_wrong_registration(fixture)
+        case "move-without-record":
+            expect_header_without_move_record(fixture)
+        case "version-three":
+            expect_version_three_hold(fixture)
         case "allocation-collision":
             expect_allocation_collision(fixture, variant)
         case "fresh-origin":
@@ -697,6 +703,87 @@ def expect_checkout_hold(fixture: Fixture) -> None:
     assert not hold.parent.exists()
     assert journal_lines(journal) == (*moved, "hold removed")
     fixture.verify_survivors()
+
+
+def expect_hold_with_wrong_registration(fixture: Fixture) -> None:
+    tree = fixture.tree
+    backup = fixture.root / "saved-registration"
+    _ = shutil.copytree(tree.entry, backup)
+    hold = held_checkout(fixture)
+    _ = backup.rename(tree.entry)
+    journal = purge_journal(tree)
+    wrong = tree.entry.with_name("absent-registration")
+    events: list[object] = []
+    for event in journal_lines(journal):
+        value = cast(list[object], event) if isinstance(event, list) else event
+        match value:
+            case {"version": 5}:
+                header = cast(dict[str, object], event).copy()
+                _ = header.pop("registration", None)
+                events.append(header)
+            case ["plan", dict()]:
+                fields = cast(dict[str, object], cast(list[object], value)[1])
+                events.append(["plan", {**fields, "registration": str(wrong)}])
+            case ["capture", str(original), str(capture)] if Path(original).is_relative_to(tree.entry):
+                path = wrong / Path(original).relative_to(tree.entry)
+                captured = Path(capture)
+                if captured.is_relative_to(tree.entry):
+                    captured = wrong / captured.relative_to(tree.entry)
+                events.append(["capture", str(path), str(captured.with_name(path.name))])
+            case ["removed", str(original)] if Path(original).is_relative_to(tree.entry):
+                events.append(["removed", str(wrong / Path(original).relative_to(tree.entry))])
+            case _:
+                events.append(cast(object, event))
+    damaged = "".join(json.dumps(event) + "\n" for event in events)
+    _ = journal.write_text(damaged)
+    before = contents(hold)
+    report = sweep_holds()
+    assert hold.is_dir() and contents(hold) == before, report
+    assert "the held checkout names another Git registration" in report, report
+    assert tree.entry.is_dir() and journal.read_text() == damaged, report
+
+
+def expect_header_without_move_record(fixture: Fixture) -> None:
+    tree = fixture.tree
+    key = "1" * 64
+    ticket = key[:32]
+    identity = removal_guard.identity(tree.checkout.lstat())
+    record = worktree_records.record_with_generation(tree.record, key, identity)
+    worktrees.write_record(record)
+    folder = worktree_records.state_folder().parent / "purges"
+    folder.mkdir()
+    journal = folder / f"{key}-{ticket}.json"
+    header = {"version": 5, "record": key, "ticket": ticket, "original": str(tree.checkout.with_name("absent")),
+              "branch": record.branch, "repo": record.repo, "identity": identity}
+    saved = json.dumps(header) + "\n"
+    _ = journal.write_text(saved)
+    with fixture.staff_path("unit"):
+        result = purge.purge_finished_worktree(record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+    assert isinstance(result, purge.WorktreePurgePending), result
+    assert tree.checkout.is_dir() and tree.output.is_dir() and tree.entry.is_dir(), result
+    assert journal.read_text() == saved, result
+
+
+def expect_version_three_hold(fixture: Fixture) -> None:
+    hold = held_checkout(fixture)
+    journal = purge_journal(fixture.tree)
+    header, plan, *events = journal_lines(journal)
+    saved = cast(dict[str, object], header)
+    fields = cast(dict[str, object], cast(list[object], plan)[1])
+    old_events: list[object] = []
+    for event in events:
+        match event:
+            case ["capture", str(original), str(capture)]:
+                old_events.append([original, capture])
+            case ["removed", str(original)]:
+                old_events.append([original, None])
+            case _:
+                old_events.append(event)
+    _ = journal.write_text("".join(json.dumps(event) + "\n" for event in (
+        {**saved, **fields, "version": 3}, *old_events)))
+    report = sweep_holds()
+    assert "Removed the held checkout" in report and not hold.exists(), report
+    assert journal_lines(journal)[-1] == "hold removed"
 
 
 def expect_process_keeps_hold(fixture: Fixture, variant: str) -> None:
@@ -1612,6 +1699,15 @@ class PurgeWorktreeSandboxTests(unittest.TestCase):
 
     def test_uses_advertised_main_when_local_tracking_ref_is_stale(self) -> None:
         self.prove("fresh-origin")
+
+    def test_damaged_plan_keeps_hold_when_git_still_registers_checkout(self) -> None:
+        self.prove("wrong-registration-plan")
+
+    def test_header_only_retry_requires_a_move_record(self) -> None:
+        self.prove("move-without-record")
+
+    def test_version_three_removal_events_resume_the_hold(self) -> None:
+        self.prove("version-three")
 
     def test_preserves_local_files_in_uninitialized_submodule(self) -> None:
         self.prove("submodule")

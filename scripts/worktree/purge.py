@@ -32,9 +32,8 @@ from scripts.production import production_doc, staff, staff_sources, unit_config
 from scripts.worktree import worktrees
 from scripts.worktree.worktree_records import (
     PolicyUnavailable as PolicyUnavailable, PurgeMode as PurgeMode, purge_policy as purge_policy,
-    WorktreeGenerationRecord, checkout_record_with_generation, decode_record_with_generation, read_record_with_generation,
-    record_with_generation,
-    registered_checkout,
+    FolderIdentity, GenerationLocation, WorktreeGenerationRecord, checkout_record_with_generation,
+    decode_record_with_generation, prove_checkout_identity, read_record_with_generation, record_with_generation,
 )
 from scripts.worktree.worktree_records import MakeStage, RecordedWorktreeOutput, WorktreeRecord, state_folder
 
@@ -176,6 +175,21 @@ def _purge_folder() -> Path:
 
 
 _JOURNAL_LOCKED: ContextVar[bool] = ContextVar("purge_journal_locked", default=False)
+_REMOTE_RETIREMENT: ContextVar[bool] = ContextVar("purge_remote_retirement", default=False)
+
+
+@contextmanager
+def remote_retirement() -> Generator[None]:
+    """Allow a receiver to publish retirement on the staff authority."""
+    token = _REMOTE_RETIREMENT.set(True)
+    try:
+        yield
+    finally:
+        _REMOTE_RETIREMENT.reset(token)
+
+
+def can_publish_retirement() -> bool:
+    return staff.is_owner() or _REMOTE_RETIREMENT.get()
 
 
 @contextmanager
@@ -330,6 +344,7 @@ class CheckoutGeneration:
     repo: Path
     ticket: str
     identity: removal_guard.Identity | None
+    registration: Path | None = None
 
     def held_folder(self) -> Path:
         return self.original.with_name(f".removal-{self.ticket}") / self.original.name
@@ -351,12 +366,15 @@ class RetirementEvidence:
 @dataclass(frozen=True)
 class _Transaction:
     generation: CheckoutGeneration
+    version: int
     purge: _Pending | None = None
     retirement: RetirementEvidence | None = None
     successor: str = ""
     initial: CheckoutGeneration | None = None
     staff_published: bool = False
-    version: int = 5
+
+
+_WRITE_VERSION = 5
 
 
 def _saved_path(value: str) -> Path:
@@ -461,17 +479,24 @@ def _generation_header(path: Path, value: object) -> _Transaction:
                 if (re.fullmatch(r"[0-9a-f]{64}-[0-9a-f]{32}", path.stem)
                         and path.stem == f"{key}-{ticket}" and branch and "\0" not in branch):
                     checkout = _saved_path(original)
-                    if fields["version"] == 3:
+                    if version == 3:
                         registration = fields.get("registration")
                         if not isinstance(registration, str) or len(Path(registration).parents) < 3:
                             raise _Damaged("invalid saved registration path")
-                        owner = CheckoutGeneration(key, checkout, branch, Path(registration).parents[2], ticket, None)
-                        return _Transaction(owner, _decode_plan(path, owner, cast(object, fields)))
+                        entry = _saved_path(registration)
+                        owner = CheckoutGeneration(key, checkout, branch, entry.parents[2], ticket, None, entry)
+                        plan = _decode_plan(path, owner, fields)
+                        if plan.checkout is not None:
+                            owner = replace(owner, identity=plan.checkout.identity)
+                        return _Transaction(owner, version, plan)
                     repo, identity = fields.get("repo"), fields.get("identity")
-                    if isinstance(repo, str) and (identity is not None or version < 5):
+                    registration = fields.get("registration")
+                    if (isinstance(repo, str) and (identity is not None or version < 5)
+                            and (registration is None or isinstance(registration, str))):
                         return _Transaction(CheckoutGeneration(
                             key, checkout, branch, _saved_path(repo), ticket,
-                            _saved_identity(path, identity) if identity is not None else None), version=version)
+                            _saved_identity(path, identity) if identity is not None else None,
+                            _saved_path(registration) if registration is not None else None), version)
             case _:
                 pass
     raise _Damaged(f"{path}: invalid checkout generation")
@@ -506,10 +531,13 @@ def _transition(path: Path, state: _Transaction, event: object) -> _Transaction:
                 plan is None and branch and not state.successor):
             location = _saved_path(checkout)
             identity = _saved_identity(path, [device, inode])
-            if _saved_path(repo) != owner.repo or (owner.original == location and owner.identity not in (None, identity)):
+            repository = _saved_path(repo)
+            if (owner.original == location
+                    and (owner.repo != repository or owner.identity not in (None, identity))):
                 raise _Damaged("the verified move changes the bound checkout or repository")
             return replace(state, initial=state.initial or owner, generation=replace(
-                owner, original=location, branch=branch, identity=identity))
+                owner, original=location, repo=repository, branch=branch, identity=identity,
+                registration=owner.registration if owner.repo == repository else None))
         case ["retire", str(unit), str(session), str(config), str(date), str(pane_session),
               str(pane_id), str(pane_terminal)] if evidence is None and unit and session and not state.successor:
             return replace(state, retirement=RetirementEvidence(
@@ -614,6 +642,7 @@ def _validate_targets(state: _Transaction, *, successor: CheckoutGeneration | No
     plan, owner = state.purge, state.generation
     if plan is None or not plan.registration_removed:
         return
+    _ = _prove_generation(state, registration_removed=True, successor=successor is not None)
     successor_key = successor.record if successor is not None else ""
     for path, proof in ((owner.original, plan.checkout), (plan.assigned_output, plan.output),
                         (plan.registration, plan.entry)):
@@ -671,7 +700,9 @@ def _purge_event(state: _Transaction, pending: _Pending, event: object) -> _Pend
 
 
 def _write_generation(path: Path, generation: CheckoutGeneration) -> None:
-    fields = {**asdict(generation), "version": 5, "original": str(generation.original), "repo": str(generation.repo)}
+    fields = {**asdict(generation), "version": _WRITE_VERSION, "original": str(generation.original),
+              "repo": str(generation.repo),
+              "registration": str(generation.registration) if generation.registration is not None else None}
     _write_journal(path, fields, create=True)
 
 
@@ -1430,6 +1461,7 @@ def _finish(record: WorktreeRecord, pending_path: Path, state: _Transaction, che
             sync_folder(parent)
     if not pending.registration_removed:
         raise _Damaged("the purge targets have no completion record")
+    _ = _prove_generation(state, registration_removed=True)
     claim_file = _claim_file(output, root)
     names = tuple(path for path in (*_sidecar_names(checkout), *_sidecar_names(output), claim_file)
                   if path not in _transient_sidecars(leases))
@@ -1573,8 +1605,8 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
                 state = _read_transaction(journal)
             if state is None:
                 raise _Damaged("the checkout generation is unavailable")
-            _verify_generation(state.generation, _checkout_generation(
-                _record_key(record), checkout, repo, record.branch), planned=state.purge is not None)
+            _ = _prove_generation(state, _checkout_generation(_record_key(record), checkout, repo, record.branch),
+                                  registration_removed=state.purge is not None and state.purge.registration_removed)
             pending = state.purge
             if state.successor or pending is not None and pending.assigned_output != output:
                 raise _Damaged("the purge transaction names a different assignment or has a successor")
@@ -1775,13 +1807,18 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
         final = _Findings()
         staff_path = staff.record_path().absolute()
         hold = BlockingIOError(f"staff lock held: {staff_path}.lock")
-        try:
-            staff_fd = stack.enter_context(build_folder_lock.hold_named_lock(
-                staff_path, Path("/"), mode=fcntl.LOCK_SH, create=True, busy=hold, changed=hold))
-        except BlockingIOError as error:
-            raise _InUse(str(error)) from error
-        if staff_fd is not None:
-            fds.append(staff_fd)
+        if staff.is_owner():
+            try:
+                staff_fd = stack.enter_context(build_folder_lock.hold_named_lock(
+                    staff_path, Path("/"), mode=fcntl.LOCK_SH, create=True, busy=hold, changed=hold))
+            except BlockingIOError as error:
+                raise _InUse(str(error)) from error
+            if staff_fd is not None:
+                fds.append(staff_fd)
+        elif not isinstance(reason, UnitRetirement) or not _REMOTE_RETIREMENT.get():
+            raise _InUse("the publication requires the local staff authority")
+        elif isinstance(lock := staff.worktree_write_lock_status(), staff.StaffWorktreeWriteLockHeld):
+            raise _InUse(f"staff lock held: {lock.lock}")
         current_owner = _staff_findings(record, layout, reason, paths, final)
         if current is not None:
             _git_locks(current, final)
@@ -1836,6 +1873,9 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
             transaction = _write_pending(pending_path, transaction, proposed)
             pending = transaction.purge
         assert pending is not None
+        _ = _prove_generation(transaction, registration_removed=(
+            pending.registration_removed or pending.registration in pending.captures
+            and not _present(pending.registration)))
         for original, capture in tuple(pending.captures.items()):
             if original in pending.completed:
                 continue
@@ -2259,7 +2299,7 @@ def _read_retirement(row: staff.StaffRow, *,
             owner = CheckoutGeneration("", location.path, branch, Path(repo), "", None)
             evidence = RetirementEvidence(str(row.id), session, config, date, pane_session, pane_id, pane_terminal,
                                           removed=isinstance(location, staff.RemovedWorktree))
-            return RetirementReceipt(path, _Transaction(owner, retirement=evidence), legacy=True)
+            return RetirementReceipt(path, _Transaction(owner, 0, retirement=evidence), legacy=True)
         case _:
             raise _Unsafe(f"{path}: unreadable or contradictory retirement receipt")
 
@@ -2299,16 +2339,31 @@ def _generation_path(owner: CheckoutGeneration) -> Path:
     return _pending_file(owner.record) or _purge_folder() / f"{owner.record}-{owner.ticket}.json"
 
 
-def _verify_generation(saved: CheckoutGeneration, current: CheckoutGeneration, *, planned: bool = False) -> None:
-    if ((saved.record, saved.original, saved.branch, saved.repo)
-            != (current.record, current.original, current.branch, current.repo)
-            or saved.identity != current.identity and not (planned and current.identity is None)):
-        raise _Unsafe(f"{current.original}: the checkout generation changed")
+def _generation_location(owner: CheckoutGeneration) -> GenerationLocation:
+    return GenerationLocation(owner.original, owner.repo,
+                              FolderIdentity(*owner.identity) if owner.identity is not None else None,
+                              owner.registration)
 
 
-def _former_generation_path(former: Path, current: Path) -> bool:
-    return (former == current or not _present(former)
-            or former.is_symlink() and former.resolve(strict=True) == current)
+def _prove_generation(state: _Transaction, current: CheckoutGeneration | None = None, *,
+                      registration_removed: bool = False, successor: bool = False) -> Path | None:
+    owner, plan = state.generation, state.purge
+    target = current if current is not None else owner
+    if target.record != owner.record or (plan is not None and
+            (target.original, target.repo, target.branch) != (owner.original, owner.repo, owner.branch)):
+        raise _Damaged("the checkout does not match the saved generation")
+    if target.identity is None and plan is not None:
+        target = replace(target, identity=owner.identity)
+    if plan is not None:
+        if owner.registration not in (None, plan.registration):
+            raise _Damaged("the plan names another checkout registration")
+        target = replace(target, registration=plan.registration)
+        if plan.registration in plan.captures and not _present(plan.registration):
+            registration_removed = True
+    return prove_checkout_identity(owner.record, _generation_location(state.initial or owner),
+                                   _generation_location(target), branch=target.branch,
+                                   held=owner.held_folder() if plan is not None and plan.hold is not None else None,
+                                   registration_removed=registration_removed, successor=successor)
 
 
 def _bind_record(record: WorktreeRecord, *, state: _Transaction | None = None) -> tuple[
@@ -2323,14 +2378,23 @@ def _bind_record(record: WorktreeRecord, *, state: _Transaction | None = None) -
         raise _Damaged("the checkout has a successor")
     if checkout_record_with_generation(checkout) != record:
         raise _Damaged(f"{checkout}: the worktree record changed")
+    if state is None and current.identity is None:
+        raise _Damaged(f"{checkout}: the first generation binding requires the live checkout")
+    if state is not None:
+        if current.identity is None and state.purge is None:
+            raise _Damaged(f"{checkout}: the checkout generation is absent")
+        registration = _prove_generation(state, current,
+            registration_removed=state.purge is not None and state.purge.registration_removed)
+    else:
+        location = _generation_location(current)
+        registration = prove_checkout_identity(key, location, location, branch=current.branch)
+    current = replace(current, registration=registration)
     if not isinstance(record, WorktreeGenerationRecord):
         if (state is None and (_present(_end_file(record)) or current.identity is None)
                 and (not isinstance(record.layout, RecordedWorktreeOutput)
                      or worktrees.assigned_output_identity(checkout, record.layout.output) is None
                      or current.identity is None)):
             raise _Damaged(f"{checkout}: cannot prove adoption of the checkout generation")
-        if state is not None:
-            _verify_generation(state.generation, current, planned=state.purge is not None)
         record = record_with_generation(record, key, state.generation.identity if state is not None else current.identity)
         worktrees.write_record(record)
     if current.identity is not None and record.checkout_identity not in (None, current.identity):
@@ -2340,22 +2404,16 @@ def _bind_record(record: WorktreeRecord, *, state: _Transaction | None = None) -
         record = replace(record, checkout_identity=current.identity)
         worktrees.write_record(record)
     if state is None:
-        if current.identity is None:
-            raise _Damaged(f"{checkout}: the first generation binding requires the live checkout")
         _sync_evidence(worktrees.record_file(checkout))
         _write_generation(path, current)
-        state = _Transaction(current)
+        state = _Transaction(current, _WRITE_VERSION)
     elif (state.generation.original, state.generation.repo, state.generation.branch, state.generation.identity) != (
             current.original, current.repo, current.branch, current.identity) and current.identity is not None:
-        if (state.purge is not None or record.checkout_identity != current.identity
-                or state.generation.original == checkout and state.generation.identity not in (None, current.identity)
-                or state.generation.repo != repo or not _former_generation_path(state.generation.original, checkout)
-                or not registered_checkout(checkout, repo, record.branch)):
+        if state.purge is not None or record.checkout_identity != current.identity:
             raise _Damaged(f"{checkout}: cannot prove the generation move")
         _sync_evidence(worktrees.record_file(checkout))
         state = _append(path, state, ["verified move", str(checkout), str(repo), record.branch, current.identity])
     else:
-        _verify_generation(state.generation, current, planned=state.purge is not None)
         _sync_evidence(worktrees.record_file(checkout))
     return record, path, state
 
@@ -2382,7 +2440,8 @@ def _begin_retirement(row: staff.StaffRow, repo: Path, branch: str, evidence: Re
             state = _read_transaction(path) if path is not None else None
             if path is None or state is None or state.purge is None or _present(location.path):
                 raise _Damaged(f"{location.path}: the saved retirement generation is unavailable")
-            _verify_generation(state.generation, _checkout_generation(key, location.path, repo, branch), planned=True)
+            _ = _prove_generation(state, _checkout_generation(key, location.path, repo, branch),
+                                  registration_removed=state.purge.registration_removed)
         else:
             if (Path(record.repo) != repo or record.branch != branch
                     or key and (_record_key(record) != key or _pending_file(key) is None)):
@@ -2394,6 +2453,7 @@ def _begin_retirement(row: staff.StaffRow, repo: Path, branch: str, evidence: Re
         if state.successor:
             raise _Unsafe(f"{path}: the checkout has a successor")
         _save_retirement_start(path, state, evidence)
+        _ = _prove_generation(state, registration_removed=state.purge is not None and state.purge.registration_removed)
         return staff.set_worktree_with_generation(row.id, staff.worktree_with_generation(location, key),
                                                   expected=location, expected_session=row.current_session)
 
@@ -2407,6 +2467,22 @@ def _save_retirement_start(path: Path, state: _Transaction, evidence: Retirement
                                   evidence.pane_session, evidence.pane_id, evidence.pane_terminal])
     elif (saved.unit, saved.session) != (evidence.unit, evidence.session):
         raise _Unsafe(f"{path}: retirement belongs to another unit or session")
+
+
+def restore_successor(row: staff.StaffRow, record: WorktreeRecord, restore_config: Callable[[], None]) -> staff.StaffRow:
+    """Restore the staff row while the checkout generation stays locked."""
+    with staff.row_operation(str(row.id)), _journal_transaction():
+        key = record_successor(row, record)
+        restore_config()
+        checkout = Path(record.path)
+        current = checkout_record_with_generation(checkout)
+        journal = _pending_file(key)
+        state = _read_transaction(journal) if journal is not None else None
+        if current is None or _record_key(current) != key or state is None:
+            raise _Damaged(f"{checkout}: the successor generation is unavailable")
+        _ = _prove_generation(state)
+        location = staff.worktree_with_generation(staff.PresentWorktree(remote.local_machine(), checkout), key)
+        return staff.restore_unit_with_generation(row.id, location)
 
 
 def record_successor(row: staff.StaffRow, record: WorktreeRecord) -> str:
@@ -2438,6 +2514,8 @@ def record_successor(row: staff.StaffRow, record: WorktreeRecord) -> str:
             _ = staff.set_worktree_with_generation(row.id, location, expected=location,
                                                    expected_session=row.current_session)
         if not isinstance(record, WorktreeGenerationRecord):
+            location_proof = _generation_location(owner)
+            _ = prove_checkout_identity(key, location_proof, location_proof, branch=owner.branch)
             record = record_with_generation(record, key, owner.identity)
             worktrees.write_record(record)
         _, _, target = _bind_record(record)
@@ -2532,12 +2610,14 @@ def _cleanup_stamp(stream: BinaryIO) -> list[int | str]:
 class _CleanupIntent:
     file: list[int | str]
     generations: tuple[str, ...]
+    receipt: str = ""
 
 
 def _decode_cleanup(stream: BinaryIO) -> _CleanupIntent:
     value = cast(object, json.load(stream))
-    if isinstance(value, list) and len(cast(list[object], value)) == 2:
-        stamp, keys = cast(list[object], value)
+    if isinstance(value, list) and len(parts := cast(list[object], value)) in (2, 3):
+        stamp, keys = parts[:2]
+        receipt = parts[2] if len(parts) == 3 else ""
         match stamp:
             case [int(device), int(inode), str(digest)] if (
                     type(device) is int and type(inode) is int and min(device, inode) >= 0
@@ -2547,8 +2627,8 @@ def _decode_cleanup(stream: BinaryIO) -> _CleanupIntent:
                     if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{64}", key):
                         raise _Damaged("invalid cleanup generation")
                     generations.append(key)
-                if tuple(generations) == tuple(sorted(set(generations))):
-                    return _CleanupIntent([device, inode, digest], tuple(generations))
+                if isinstance(receipt, str) and tuple(generations) == tuple(sorted(set(generations))):
+                    return _CleanupIntent([device, inode, digest], tuple(generations), receipt)
             case _:
                 pass
     raise _Damaged("invalid evidence cleanup intent")
@@ -2567,27 +2647,38 @@ def _consume_evidence(path: Path, *, retry_only: bool = False, generations: tupl
             if path.parent.is_dir():
                 _sync_state_folders(path.parent)
             return
-        intent = _CleanupIntent(stamp, generations)
+        data = (_read_journal(path, lambda stream: stream.read().decode())
+                if path.parent == _publication_folder() else "")
+        if data is None:
+            raise _Damaged(f"{path}: the receipt disappeared before cleanup")
+        intent = _CleanupIntent(stamp, generations, data)
     if path.parent == _end_folder():
         journal = _pending_file(path.stem)
         state = _read_transaction(journal) if journal is not None else None
         if (state is None or state.purge is None or not state.purge.done
-                or state.retirement is not None and not state.staff_published or intent.generations):
+                or state.retirement is not None and not state.staff_published or intent.generations or intent.receipt):
             raise _Damaged(f"{path}: the end record has no completed generation")
     elif path.parent == _publication_folder():
         if not intent.generations:
             raise _Damaged(f"{path}: the receipt cleanup has no generations")
-        for key in intent.generations:
-            journal = _pending_file(key)
-            if journal is None or _read_transaction(journal) is None:
-                raise _Damaged(f"{path}: the receipt cleanup generation is unavailable")
         rows = _publication_rows(path)
-        if rows is not None and _publication_generations(rows) != intent.generations:
+        if intent.receipt:
+            data = intent.receipt.encode()
+            if hashlib.sha256(data).hexdigest() != intent.file[2]:
+                raise _Damaged(f"{path}: the saved receipt differs from the cleanup stamp")
+            saved = _decode_publication_rows(path, data)
+            if rows is not None and rows != saved:
+                raise _Damaged(f"{path}: the receipt changed after cleanup started")
+            rows = saved
+        if rows is None or _publication_generations(rows) != intent.generations:
             raise _Damaged(f"{path}: the receipt cleanup generations changed")
-    elif intent.generations:
+        for key, _, destination, tip, unit, source in sorted(rows):
+            _publication_covered(_end_folder() / f"{key}.json", PublishedCheckpoint(destination, tip, unit, source))
+    elif intent.generations or intent.receipt:
         raise _Damaged(f"{path}: the legacy receipt has unexpected generations")
     if start:
-        _publish_evidence(intent_path, json.dumps([intent.file, intent.generations]) + "\n")
+        fields = [intent.file, intent.generations, intent.receipt] if intent.receipt else [intent.file, intent.generations]
+        _publish_evidence(intent_path, json.dumps(fields) + "\n")
     actual = _read_journal(path, _cleanup_stamp)
     if actual is not None:
         if actual != intent.file:
@@ -2654,7 +2745,7 @@ def _retry_retirement(record: WorktreeRecord, reason: UnitRetirement) -> staff.S
 
 
 def _prepare_end_retirement(owner: staff.StaffRow, record: WorktreeRecord) -> staff.StaffRow:
-    if not staff.is_owner():
+    if not can_publish_retirement():
         raise _InUse(f"the local purge cannot hold the staff lock on {staff.OWNER_MACHINE}")
     _ = _prove_stopped(staff.authority_snapshot(), owner)
     if isinstance(lock := staff.worktree_write_lock_status(), staff.StaffWorktreeWriteLockHeld):
@@ -2720,29 +2811,29 @@ def _publication_folder() -> Path:
 type _PublicationRow = tuple[str, str, str, str, str, str]
 
 
-def _publication_rows(receipt: Path) -> set[_PublicationRow] | None:
-    def decode(stream: BinaryIO) -> set[_PublicationRow]:
-        data = stream.read()
-        decoded = cast(object, json.loads(data))
-        if (receipt.stem.rsplit("-", 1)[-1] != hashlib.sha256(data).hexdigest()
-                or not isinstance(decoded, list) or not decoded):
-            raise _Damaged(f"{receipt}: invalid publication receipt")
-        rows: set[_PublicationRow] = set()
-        values = cast(list[object], decoded)
-        for row in values:
-            match row:
-                case [str(key), str(checkout), str(destination), str(tip), str(unit), str(source)] if (
-                        re.fullmatch(r"[a-f0-9]{64}", key) and _oid(tip) and _oid(source)
-                        and destination and "\0" not in destination):
-                    _ = _saved_path(checkout)
-                    rows.add((key, checkout, destination, tip, unit, source))
-                case _:
-                    raise _Damaged(f"{receipt}: invalid publication source")
-        if len(rows) != len(values):
-            raise _Damaged(f"{receipt}: duplicate publication source")
-        return rows
+def _decode_publication_rows(receipt: Path, data: bytes) -> set[_PublicationRow]:
+    decoded = cast(object, json.loads(data))
+    if (receipt.stem.rsplit("-", 1)[-1] != hashlib.sha256(data).hexdigest()
+            or not isinstance(decoded, list) or not decoded):
+        raise _Damaged(f"{receipt}: invalid publication receipt")
+    rows: set[_PublicationRow] = set()
+    values = cast(list[object], decoded)
+    for row in values:
+        match row:
+            case [str(key), str(checkout), str(destination), str(tip), str(unit), str(source)] if (
+                    re.fullmatch(r"[a-f0-9]{64}", key) and _oid(tip) and _oid(source)
+                    and destination and "\0" not in destination):
+                _ = _saved_path(checkout)
+                rows.add((key, checkout, destination, tip, unit, source))
+            case _:
+                raise _Damaged(f"{receipt}: invalid publication source")
+    if len(rows) != len(values):
+        raise _Damaged(f"{receipt}: duplicate publication source")
+    return rows
 
-    return _read_journal(receipt, decode)
+
+def _publication_rows(receipt: Path) -> set[_PublicationRow] | None:
+    return _read_journal(receipt, lambda stream: _decode_publication_rows(receipt, stream.read()))
 
 
 def _save_publication(candidates: dict[Path, _PendingEnd]) -> Path | None:
@@ -2752,9 +2843,15 @@ def _save_publication(candidates: dict[Path, _PendingEnd]) -> Path | None:
             reason, record = candidate.reason, candidate.record
             assert isinstance(reason, PublishedCheckpoint)
             try:
-                current = checkout_record_with_generation(Path(record.path))
-                if current is None or _record_key(current) != _record_key(record):
+                current = _find_generation(_record_key(record), Path(record.path))
+                if current is None:
                     raise _Damaged("the publication no longer names the same generation")
+                if current.path != record.path and isinstance(record, WorktreeGenerationRecord):
+                    owner = replace(_checkout_generation(record.generation, Path(record.path), Path(record.repo),
+                                                         record.branch), identity=record.checkout_identity)
+                    target = _checkout_generation(record.generation, Path(current.path), Path(current.repo), current.branch)
+                    _ = prove_checkout_identity(record.generation, _generation_location(owner),
+                                                _generation_location(target), branch=current.branch)
                 current, _, state = _bind_record(current)
                 if state.purge is not None or not _contains(Path(current.repo), f"refs/heads/{current.branch}", reason.source):
                     raise _Damaged("the live generation does not contain the published source")
@@ -2811,22 +2908,31 @@ def _transfer_publication(path: Path, checkout: Path, reason: PublishedCheckpoin
         return
     record = _find_generation(key, checkout)
     if record is None:
-        if state is None:
-            raise _Damaged("the publication generation is unavailable")
-        covered = _read_end(path)
-        if covered.reason != reason or (covered.record.path, covered.record.branch, covered.record.repo) != (
-                str(state.generation.original), state.generation.branch, str(state.generation.repo)):
-            raise _Damaged("the end record does not cover this publication")
+        _publication_covered(path, reason)
         return
     if isinstance(record, WorktreeGenerationRecord) and state is None:
         raise _Damaged("the publication generation is unavailable")
     record, _, _ = _bind_record(record, state=state)
-    saved = _save_end(path, _PendingEnd(record, reason, saved_at))
-    if saved.reason == reason:
+    _ = _save_end(path, _PendingEnd(record, reason, saved_at))
+    _publication_covered(path, reason)
+
+
+def _publication_covered(path: Path, reason: PublishedCheckpoint) -> None:
+    journal = _pending_file(path.stem)
+    state = _read_transaction(journal) if journal is not None else None
+    if state is None:
+        raise _Damaged("the publication generation is unavailable")
+    if state.purge is not None and state.purge.done:
         return
-    if isinstance(saved.reason, PublishedCheckpoint) and saved.reason.source == reason.source and (
-            saved.reason.destination in (reason.destination, "main")
-            and _contains(Path(record.repo), saved.reason.tip, reason.source)):
+    saved = _read_end(path)
+    owner = state.generation
+    if ((_record_key(saved.record), saved.record.path, saved.record.repo, saved.record.branch)
+            != (owner.record, str(owner.original), str(owner.repo), owner.branch)):
+        raise _Damaged("the end record names another checkout generation")
+    _ = _prove_generation(state, registration_removed=state.purge is not None and state.purge.registration_removed)
+    if (isinstance(saved.reason, PublishedCheckpoint) and saved.reason.source == reason.source
+            and saved.reason.destination in (reason.destination, "main")
+            and _contains(owner.repo, saved.reason.tip, reason.source)):
         return
     raise _Damaged("the end record is incomparable with this publication")
 
@@ -2947,14 +3053,18 @@ def end_finished_worktrees(event: EndEvent, *, policy: PurgeMode | PolicyUnavail
         unused_days = (conf.read_or_repository("build_folders").whole("folders.unused_days")
                        if isinstance(event, Nightly) and mode is PurgeMode.REMOVE else 0)
         repo = None if isinstance(event, Nightly) else worktrees.main_checkout(event.repo)
-        new = _new_ends(repo, event) if repo is not None and not isinstance(event, Nightly) else {}
+        if mode is PurgeMode.REMOVE and isinstance(event, CheckpointPublication) and repo is not None:
+            with _journal_transaction():
+                new = _new_ends(repo, event)
+                receipt = _save_publication(new)
+            if receipt is not None:
+                _replay_publication(receipt)
+        else:
+            new = _new_ends(repo, event) if repo is not None and not isinstance(event, Nightly) else {}
         if mode is PurgeMode.REMOVE:
             if isinstance(event, Nightly):
                 _retry_evidence_cleanup()
                 for receipt in sorted(_publication_folder().glob("*.json")):
-                    _replay_publication(receipt)
-            elif isinstance(event, CheckpointPublication):
-                if (receipt := _save_publication(new)) is not None:
                     _replay_publication(receipt)
         if isinstance(event, Nightly) or isinstance(event, CheckpointPublication) and event.reason.destination == "main":
             candidates = _pending_ends(repo)
@@ -3017,8 +3127,10 @@ def _record_legacy_main(repo: Path, tip: str) -> None:
     repo = worktrees.main_checkout(repo)
     event = CheckpointPublication(repo, PublishedCheckpoint("main", tip), tuple(sources),
                                   os.environ["WORKTREE_PURGE_PREVIOUS"])
-    if (receipt := _save_publication(_new_ends(repo, event))) is not None:
-        _ = _replay_publication(receipt)
+    with _journal_transaction():
+        receipt = _save_publication(_new_ends(repo, event))
+    if receipt is not None:
+        _replay_publication(receipt)
 
 
 def main() -> int:

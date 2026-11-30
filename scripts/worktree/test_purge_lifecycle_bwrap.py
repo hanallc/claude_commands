@@ -466,7 +466,7 @@ def prove_first_remote_park(fixture: LifecycleFixture) -> None:
     assert (held / ".unit.toml").read_bytes() == expected
     restored = fixture.root / "first-remote-restored"
     _ = git(fixture.main, "worktree", "add", "--detach", str(restored), fixture.tip)
-    unit_config.restore(owner.id, restored)
+    unit_config.restore_with_purge(owner.id, restored)
     assert (restored / ".unit.toml").read_bytes() == expected
 
 

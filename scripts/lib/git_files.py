@@ -216,6 +216,18 @@ def at(toplevel: Path, *, on_link: Callable[[Path], None] | None = None) -> Chec
     return Checkout(toplevel.resolve(), git_dir.path, common_dir.path, git_dir.status, common_dir.status)
 
 
+def saved_worktree_registration(folder: Path, checkout: Path) -> Path:
+    """Read a held checkout's Git pointer after Git removes its registration."""
+    pointer = folder / ".git"
+    if not stat.S_ISREG(pointer.lstat().st_mode):
+        raise UnreadableGitFiles(pointer, "expected a regular file")
+    text = _read_entry(pointer).strip()
+    location = text.removeprefix("gitdir:").strip()
+    if not text.startswith("gitdir:") or not location:
+        raise UnreadableGitFiles(pointer, "expected a gitdir: line")
+    return Path(os.path.normpath(checkout / location))
+
+
 def locate(folder: Path, *, on_link: Callable[[Path], None] | None = None) -> Checkout:
     """Find the checkout that holds the folder, as `git -C <folder>` finds it."""
     if on_link is not None:

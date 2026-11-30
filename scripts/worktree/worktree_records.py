@@ -11,7 +11,7 @@ import re
 import stat
 import subprocess
 from collections.abc import Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from dataclasses import field
 from enum import Enum
 from pathlib import Path
@@ -175,6 +175,7 @@ class MoveJournal:
     stage: MoveStage = MoveStage.PLANNED
     record_source: Path | MoveRecordKey = MoveRecordKey.FROM_FORMER_PATH
     require_branch: bool = False
+    generation_members: tuple[tuple[Path, FolderIdentity, FolderIdentity], ...] = ()
 
     @property
     def source_key(self) -> Path:
@@ -209,13 +210,29 @@ def read_move(path: Path) -> MoveJournal:
     require_branch = fields.get("require_branch", False)
     if not isinstance(require_branch, bool):
         raise ValueError(f"{path}: invalid move branch requirement")
+    members: list[tuple[Path, FolderIdentity, FolderIdentity]] = []
+    values = fields.get("generation_members", [])
+    match values:
+        case list():
+            for value in cast(list[object], values):
+                match value:
+                    case [str(member), [int(a), int(b)], [int(c), int(d)]] if (
+                            all(type(item) is int and item >= 0 for item in (a, b, c, d))):
+                        members.append((Path(member), FolderIdentity(a, b), FolderIdentity(c, d)))
+                    case _:
+                        raise ValueError(f"{path}: invalid checkout move identity")
+        case _:
+            raise ValueError(f"{path}: invalid checkout move identities")
     journal = MoveJournal(
         move, FolderIdentity(*cast(tuple[int, int], fields["source"])),
         FolderIdentity(*cast(tuple[int, int], fields["destination"])), cast(str, fields["copy_tag"]),
         Path(cast(str, fields["git_entry"])), tuple(Path(item) for item in cast(list[str], fields["clone_members"])),
         MoveStage.RELOCATED if fields["stage"] == "linked" else MoveStage(fields["stage"]),
         Path(record_source) if isinstance(record_source, str) else MoveRecordKey.FROM_FORMER_PATH,
-        require_branch=require_branch)
+        require_branch=require_branch, generation_members=tuple(members))
+    names = {member for member, _, _ in members}
+    if len(names) != len(members) or not names <= set(journal.clone_members):
+        raise ValueError(f"{path}: invalid checkout move members")
     if path != move_file(journal.source_key) or not re.fullmatch(r"[0-9a-f]{32}|", journal.copy_tag):
         raise ValueError(f"{path}: invalid move record")
     return journal
@@ -223,7 +240,7 @@ def read_move(path: Path) -> MoveJournal:
 
 def write_move(journal: MoveJournal) -> None:
     move = journal.move
-    fields = {
+    fields: dict[str, object] = {
         "old": str(move.old), "new": str(move.new), "repo": move.repo, "unit": move.unit,
         "short_name": move.short_name, "output": move.output.value, "copy_tag": journal.copy_tag,
         "source": (journal.source.device, journal.source.inode),
@@ -233,6 +250,9 @@ def write_move(journal: MoveJournal) -> None:
     }
     if isinstance(journal.record_source, Path):
         fields["record_source"] = str(journal.record_source)
+    if journal.generation_members:
+        fields["generation_members"] = [(str(member), (before.device, before.inode), (after.device, after.inode))
+                                        for member, before, after in journal.generation_members]
     write_text_atomic(move_file(journal.source_key), json.dumps(fields, indent=2) + "\n")
 
 
@@ -241,6 +261,105 @@ def existing_move(path: Path) -> MoveJournal | None:
         return read_move(move_file(path))
     except FileNotFoundError:
         return None
+
+
+@dataclass(frozen=True)
+class GenerationLocation:
+    path: Path
+    repo: Path
+    identity: FolderIdentity | None
+    registration: Path | None = None
+
+
+def prove_checkout_identity(key: str, original: GenerationLocation, current: GenerationLocation, *,
+                            branch: str = "", held: Path | None = None,
+                            registration_removed: bool = False, successor: bool = False,
+                            moves: tuple[MoveJournal, ...] = ()) -> Path | None:
+    """Prove the checkout and Git registration under the move lock."""
+    if not re.fullmatch(r"[0-9a-f]{64}", key):
+        raise ValueError("invalid checkout generation")
+    location = original
+    repo_identity: FolderIdentity | None = None
+    visited: set[Path] = set()
+    while location.path != current.path:
+        if location.path in visited or location.identity is None:
+            raise ValueError(f"{location.path}: the checkout move chain is invalid")
+        visited.add(location.path)
+        for former in (location.path, *location.path.parents):
+            move = next((item for item in moves if item.move.old == former), None) or existing_move(former)
+            if move is not None and (former == location.path or location.path in move.clone_members):
+                break
+        else:
+            raise ValueError(f"{location.path}: the checkout move record is missing")
+        if move.stage is MoveStage.PLANNED or move.move.old != former:
+            raise ValueError(f"{former}: the checkout move is incomplete")
+        old, new = move.move.old, move.move.new
+        target = new / location.path.relative_to(old)
+        if os.path.lexists(location.path) and (
+                location.path.resolve() == location.path or location.path.resolve() != target.resolve()):
+            raise ValueError(f"{location.path}: the former checkout path is occupied")
+        if location.path == old:
+            if location.identity != move.source or move.git_entry == Path(".git"):
+                raise ValueError(f"{old}: the checkout move names another identity")
+            if location.registration not in (None, move.git_entry):
+                raise ValueError(f"{old}: the checkout move names another registration")
+            location = replace(location, path=target, identity=move.destination, registration=move.git_entry)
+        else:
+            if (move.git_entry != Path(".git") or location.repo != old
+                    or repo_identity not in (None, move.source)):
+                raise ValueError(f"{old}: the move does not include the checkout repository")
+            repo_identity = move.destination
+            identity = location.identity
+            if move.copy_tag:
+                saved = next(((before, after) for member, before, after in move.generation_members
+                              if member == location.path), None)
+                if saved is None or saved[0] != identity:
+                    raise ValueError(f"{location.path}: the copied checkout has no verified move identity")
+                identity = saved[1]
+            registration = location.registration
+            if registration is not None:
+                registration = new / registration.relative_to(old)
+            location = GenerationLocation(target, new, identity, registration)
+    if location.repo != current.repo or repo_identity is not None and not repo_identity.matches(current.repo):
+        raise ValueError(f"{current.path}: the checkout repository changed")
+    if location.identity not in (None, current.identity):
+        raise ValueError(f"{current.path}: the checkout identity changed")
+    if (location.registration is not None and current.registration is not None
+            and location.registration != current.registration):
+        raise ValueError(f"{current.path}: the checkout registration changed")
+    registration = current.registration or location.registration
+    listing = git(current.repo, "worktree", "list", "--porcelain", "-z", check=False)
+    if listing.returncode:
+        raise ValueError(f"{current.repo}: cannot read Git registrations. {failure_detail(listing)}")
+    matches = listing.stdout.split("\0").count(f"worktree {current.path}")
+    if held is not None and os.path.lexists(held):
+        if current.identity is None or not current.identity.matches(held):
+            raise ValueError(f"{held}: the held checkout identity changed")
+        if git_files.saved_worktree_registration(held, current.path) != registration:
+            raise ValueError(f"{held}: the held checkout names another Git registration")
+    if registration_removed:
+        if (matches or os.path.lexists(current.path)) and not successor:
+            raise ValueError(f"{current.path}: Git or the filesystem still names the original checkout")
+        return registration
+    if os.path.lexists(current.path):
+        if current.identity is None or not current.identity.matches(current.path):
+            raise ValueError(f"{current.path}: the checkout identity changed")
+        entry = git_files.at(current.path)
+        if entry.common_dir != current.repo / ".git" or entry.git_dir.parent != entry.common_dir / "worktrees":
+            raise ValueError(f"{current.path}: the checkout repository changed")
+        if registration is not None and entry.git_dir != registration:
+            raise ValueError(f"{current.path}: the checkout registration changed")
+        registration = entry.git_dir
+    if (matches != 1 or registration is None
+            or registration.parent != current.repo / ".git/worktrees"
+            or registration.resolve(strict=True) != registration
+            or (registration / "gitdir").is_symlink()
+            or (registration / (registration / "gitdir").read_text().strip()).resolve() != current.path / ".git"
+            or branch and git_files.head(git_files.at(current.path) if os.path.lexists(current.path)
+                else git_files.Checkout(current.path, registration, current.repo / ".git",
+                                        registration.lstat(), (current.repo / ".git").lstat())) != git_files.OnBranch(branch)):
+        raise ValueError(f"{current.path}: Git does not prove the checkout registration")
+    return registration
 
 
 def moved_launch_folder(folder: Path) -> Path:

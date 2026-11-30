@@ -1709,7 +1709,8 @@ def unit_local_command() -> int:
                 result["code"] = int(bool(max(_result_code(stopped), int(bool(reasons)))))
             elif fields["action"] in ("purge-retire", "purge-retire-complete"):
                 try:
-                    _remote_purge_retirement(fields, row, location, record, cast(PurgeUnitOutcome, result))
+                    with staff.row_operation(str(row.id)), purge.remote_retirement():
+                        _remote_purge_retirement(fields, row, location, record, cast(PurgeUnitOutcome, result))
                 except worktrees.Refused as error:
                     raise ValueError(str(error)) from error
             elif fields["action"] == "retire-complete":
@@ -2120,7 +2121,7 @@ def retire_unit(unit: RetiringUnit, *, record: staff.StaffSnapshot,
     event = purge.Retirement(unit.production.checkout, purge.UnitRetirement(row.id), unit.worktree)
     if isinstance(location, staff.WorktreeUnfilled) or not unit_machine_is_local(location.machine):
         return RetirementPending(unit.branch, "the worktree is not on this machine")
-    if not staff.is_owner() or staff.authority_snapshot().by_id(row.id) != row:
+    if not purge.can_publish_retirement() or staff.authority_snapshot().by_id(row.id) != row:
         return RetirementPending(unit.branch, "cannot verify the current worktree on the staff owner")
 
     try:
@@ -2582,10 +2583,7 @@ def _prepare_purge_recovery(unit: PurgeUnitRecovery, member: staff.StaffRow) -> 
     successor = worktree_records.checkout_record_with_generation(unit.worktree)
     if successor is None:
         raise RecoveryRefused(f"{unit.worktree}: the successor generation is unavailable")
-    location = staff.worktree_with_generation(staff.PresentWorktree(remote.local_machine(), unit.worktree),
-                                              purge.record_successor(member, successor))
-    unit_config.restore_with_purge(member.id, unit.worktree)
-    return staff.restore_unit_with_generation(member.id, location)
+    return purge.restore_successor(member, successor, lambda: unit_config.restore_with_purge(member.id, unit.worktree))
 
 
 def named_staff_unit(name: str, record: staff.StaffSnapshot) -> staff.StaffRow:
@@ -2605,19 +2603,27 @@ def unit_production_name(row: staff.StaffRow, record: staff.StaffSnapshot) -> st
 
 
 def retire_named_unit(name: str) -> int:
-    def apply() -> int:
+    def apply(*, allow_remote: bool = False) -> int:
         try:
             settings = conf.read("production")
             record = staff.snapshot()
             row = named_staff_unit(name, record)
+            location = row.worktree
+            if (allow_remote and not isinstance(location, staff.WorktreeUnfilled)
+                    and not unit_machine_is_local(location.machine)
+                    and purge.purge_policy() is purge.PurgeMode.REMOVE):
+                unit = retirement_find_unit(unit_production_name(row, record), str(row.id), record=record)
+                return _retirement_retire_with_purge(unit, record=record)
+            if allow_remote:
+                with staff.operation():
+                    return apply()
             unit = retirement_find_unit(unit_production_name(row, record), str(row.id), record=record)
             return retirement_retire(unit, settings=settings, record=record)
         except (RetirementRefused, Refusal, ValueError, OSError, admission_records.CopyError, conf.Unusable,
                 unit_config.ConfigRefused, subprocess.SubprocessError) as error:
             print(f"retire: {error}")
             return 1
-    with staff.operation():
-        return staff.cli_result(apply)
+    return staff.cli_result(lambda: apply(allow_remote=True))
 
 
 def recover_named_unit(name: str, *,
