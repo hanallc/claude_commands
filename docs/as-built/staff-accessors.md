@@ -118,9 +118,11 @@ Its [admission boundary](long-lived-workers.md#staff-identity-and-admission) pub
 The comparison includes the machine and path when present.
 A row lock protects one member during a worker change.
 The process that takes the lock records its PID and command in the lock file.
+It records its start time when the process read succeeds.
 The process clears its record before it releases the lock.
 A joined child leaves that record intact.
 The busy-row error includes the PID and command when it can read the record.
+`reviewer_startup` serializes reviewer starts for one caller and limits the wait for the caller's row.
 `staff.child_environment` removes inherited row-lock proofs and the staff ID before an agent starts.
 It also removes the [operation configuration](agent-registry.md#agent-environment-boundary).
 Staff lock and remote waits read `operation_lock_seconds` and `remote_seconds` from `config/staff.conf` at use.
@@ -164,6 +166,7 @@ The shared pane launch builder uses `set_home`.
 | `docs/production_format.md` | read | staff.py get (shell) |
 | `scripts/accounts/accounts.py` | read | local_snapshot |
 | `scripts/accounts/move_test_support.py` | read | StaffId (fixture type) |
+| `scripts/accounts/moves.py` | read | native_id checks a saved move member reference |
 | `scripts/accounts/pane_moves.py` | read | local_snapshot, WorkerName.parse |
 | `scripts/accounts/refusal_watch.py` | read | initial_snapshot |
 | `scripts/accounts/session_state.py` | read | StaffRow, Exited, Paused |
@@ -267,7 +270,6 @@ The shared pane launch builder uses `set_home`.
 | `scripts/message/unit_labels.py` | read | active, snapshot, local_snapshot, OpenRun |
 | `scripts/nightly_review/candidates.py` | read | snapshot, caller_identity, by_current_session |
 | `scripts/nightly_review/nightly_review.py` | read | active, snapshot |
-| `scripts/nix_env/heal.py` | read | initial_snapshot |
 | `scripts/production/add_showrunner.py` | write | by_id, cli_result, initial_snapshot, native_id, operation, update_current_session, set_home |
 | `scripts/production/add_showrunner_test_support.py` | read | staff.json path |
 | `scripts/production/add_unit.py` | write | cli_result, ensure, initial_snapshot, native_id, operation, row_operation, set_worktree |
@@ -351,6 +353,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/worker.py` | write | backend, snapshot, runtime_id, row_operation, retire |
 | `scripts/production/worker_admission.py` | write | by_current_session, ensure_worker, native_id, runtime_id, snapshot, update_current_session |
 | `scripts/production/worker_capacity.py` | read | snapshot, local_snapshot, WorkerName.parse, CodexBackend; staff writes go through restart.stop_row and worker_panes.close |
+| `scripts/review_links/accounts_page.py` | read | local_snapshot, by_id, native_id and row_activity show the retry button only for a free failed move member |
 | `scripts/production/worker_compaction_fixture.py` | read | snapshot; StaffId, StaffRow, StaffSnapshot and WorkerName types |
 | `scripts/review_links/branch_page.py` | read | snapshot, worktree_machine, by_id, by_current_session, caller_identity; session_staff.RowResolver reads branches and production docs |
 | `scripts/review_links/answer_sources.py` | read | snapshot and StaffSnapshot identify the owners of Review and List records. |

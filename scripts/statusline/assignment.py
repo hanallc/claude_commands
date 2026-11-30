@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from scripts.production import staff
 
 NO_READ_DEADLINE = 2**63 - 1
-REVIEW_COUNTS_VERSION = "review-counts=5"
+REVIEW_CACHE_FORMAT = "review-cache=2"
 
 
 class RenderSources:
@@ -194,14 +194,14 @@ def state_directory() -> Path:
 
 
 def cached_review_row(cache: Path, source: str, sources: RenderSources, *, allow_stale: bool = False) -> str | None:
-    """Read a Review row from the current count version."""
+    """Read a Review row with the current format tag."""
     try:
         with cache.open(encoding="utf-8") as stored:
             observed = os.fstat(stored.fileno())
             lines = stored.read().splitlines()
     except (OSError, UnicodeError):
         return None
-    if len(lines) < 3 or lines[-1] != REVIEW_COUNTS_VERSION:
+    if len(lines) < 3 or lines[-1] != REVIEW_CACHE_FORMAT:
         return None
     if allow_stale:
         return lines[0]
@@ -301,10 +301,11 @@ class ActionFields:
 
 
 def read_actions(*, remote: bool) -> RenderRead[ActionFields]:
+    from scripts.lib import conf
     from scripts.statusline import rebuild_row
 
     sources = RenderSources()
-    config = rebuild_row.DEFAULT_CONFIG
+    config = conf.path("statusline")
     actions_count, waiting_rebuilds = "unavailable", ""
     refresh_due, deadline = False, 0
     try:
@@ -398,20 +399,22 @@ def render_status(*, remote: bool) -> None:
     adhoc = read_adhoc(session_id)
     actions = read_actions(remote=remote)
     if actions.value.refresh_due:
+        from scripts.lib import conf
         from scripts.statusline import rebuild_row
 
         try:
             _ = subprocess.Popen(
-                [sys.executable, "-I", str(Path(rebuild_row.__file__).resolve()), "refresh", "--config", str(rebuild_row.DEFAULT_CONFIG)],
+                [sys.executable, "-I", str(Path(rebuild_row.__file__).resolve()), "refresh",
+                 "--config", str(conf.path("statusline"))],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
         except OSError:
             pass
     if cacheable:
-        from scripts.lib import user_zone
+        from scripts.lib import conf
 
-        sources.watch(Path(user_zone.CONF))
+        sources.watch(conf.path("user_zone"))
     counts = read_counts(members.value, session_id)
     fields = dict(assignment=label, role=role, counts=counts.value, branch=branch.value,
                   adhoc=adhoc.value, for_you=actions.value.other_count, rebuild=actions.value.waiting_rebuilds)
