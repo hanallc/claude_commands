@@ -6109,7 +6109,7 @@ addEventListener('DOMContentLoaded', async () => {
             started = time.monotonic()
             try:
                 result = run_process_group(
-                    ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--no-first-run",
+                    ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--no-first-run",
                      f"--user-data-dir={profile}", f"--window-size={size}", f"--screenshot={output}", command[-1]],
                     timeout=timeout,
                 )

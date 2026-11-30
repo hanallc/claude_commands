@@ -106,8 +106,7 @@ class _ChromeCommandError(RuntimeError):
 class Chrome(Browser):
     """Keep one fixture tab and close the extra tabs after each test."""
 
-    def __init__(self, root: Path, *, disable_dev_shm: bool = False) -> None:
-        """Start Chrome; disable_dev_shm keeps its shared memory files out of /dev/shm."""
+    def __init__(self, root: Path) -> None:
         self.root: Path = root
         self.pending: bytearray = bytearray()
         self.loaded: set[tuple[str, str]] = set()
@@ -121,7 +120,8 @@ class Chrome(Browser):
             process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
                  "google-chrome", "--headless", "--no-sandbox", "--disable-gpu",
-                 *(["--disable-dev-shm-usage"] if disable_dev_shm else []), "--disable-background-networking",
+                 # A Chrome stopped before it unlinks a /dev/shm file leaves that file. TMPDIR goes with the test.
+                 "--disable-dev-shm-usage", "--disable-background-networking",
                  "--no-first-run", "--allow-file-access-from-files", "--remote-debugging-pipe",
                  f"--user-data-dir={root / 'chrome'}", "about:blank"], log, os.environ)
         super().__init__(process, sockets)
@@ -585,7 +585,7 @@ class PageChrome(Browser):
             # Chrome reads commands on fd 3 and writes replies on fd 4.
             process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "page-chrome", chrome, "--headless", "--no-sandbox",
-                 "--disable-gpu", "--disable-background-networking", *arguments, "--remote-debugging-pipe",
+                 "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", *arguments, "--remote-debugging-pipe",
                  f"--user-data-dir={self.root / 'profile'}", "about:blank"], log, shared_browser_environment())
         super().__init__(process, sockets)
         self.pending: bytearray = bytearray()
