@@ -1653,7 +1653,7 @@ function awsUnitNote(day, unitStart) {
 
 function awsRunTime(seconds) {
   const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60;
-  return [hours && `${hours} h`, minutes && `${minutes} min`, `${seconds % 60} s`].filter(Boolean).join(" ");
+  return [hours && `${hours}h`, minutes && `${minutes}m`, `${seconds % 60}s`].filter(Boolean).join(" ");
 }
 
 function awsTable(headers, rows, numeric) {
@@ -2140,27 +2140,6 @@ function stepTooltip(key, data) {
     if (['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
     if (row.order_note) rows.push(field('Order', row.order_note));
     if (row.job_start) rows.push(field('Job start', row.job_start));
-    if (row.kind !== 'cloud' && row.why !== 'target') {
-      const reading = data.waitReadings.get(row);
-      const {head, earlier} = reading;
-      if (head) {
-        const {cap, builds} = data.memory;
-        rows.push(...groupRows([field('Queue cap', cap.text), field('− Builds', builds.text),
-          field('− Build reserved', data.reserves.build.covered.text),
-          ...earlier.map(([label, amount]) => field(label, amount.text)), field(head.label, reading.free.text, 'sum')]));
-      }
-      const need = [field('Needs', reading.need.text)];
-      // Only the next step shows the memory it can use.
-      if (row.first_in_line) {
-        if (!head) {
-          need.push(field('Free', data.memory.room.text));
-          if (reading.difference > 0) need.push(field('− Held elsewhere', reading.adjustment.text));
-          if (reading.difference < 0) need.push(field('+ Released', reading.adjustment.text));
-        }
-        if (reading.shortage.bytes > 0) need.push(field('Short by', reading.shortage.text));
-      }
-      rows.push(...groupRows(need));
-    }
   } else {
     rows.push(...(placed ? placedFields : runningLocation), ...namedTargets, ...runningReasons);
     if (row.kind === 'cloud') {
@@ -2358,12 +2337,15 @@ function reserveDescription(description, reserve) {
 function ago(then, now) {
   return durationMinutes((now - then) / 60);
 }
+// The user, 11-30 (List 882): durations read 30s, 16m, 1h 10m or 2d 3h; queue_view.duration_text matches.
 function durationMinutes(minutes) {
-  const m = Math.max(0, Math.round(minutes));
-  if (m < 1) return "<1 min";
-  if (m < 60) return `${m} min`;
+  const seconds = Math.max(0, Math.round(minutes * 60));
+  if (seconds < 60) return `${seconds}s`;
+  const m = Math.round(seconds / 60);
+  if (m < 60) return `${m}m`;
   const h = Math.floor(m / 60);
-  return h < 24 ? `${h} h ${m % 60} min` : `${Math.floor(h / 24)} d ${h % 24} h`;
+  const [whole, part] = h < 24 ? [`${h}h`, m % 60 && `${m % 60}m`] : [`${Math.floor(h / 24)}d`, h % 24 && `${h % 24}h`];
+  return part ? `${whole} ${part}` : whole;
 }
 // Put the tooltip above the pointer, or below it near the top, and keep it inside the window.
 function placeTipAt(tip, x, y, fit, anchor) {
@@ -2455,7 +2437,7 @@ const programMemoryMarkup = new WeakMap();
 const programChartWidth = () => globalThis.matchMedia?.('(min-width: 900px)')?.matches === true ? 552 : 344;
 // The plot ends 106 px before the chart's right edge; the reserve and peak labels use that space.
 const programPlotRight = width => width - 106;
-function programSeconds(ms) { return `${Math.round(ms / 1000)} s`; }
+function programSeconds(ms) { return durationMinutes(ms / 60000); }
 function programSwatch(series) { return `<span class="program-swatch ${series}" aria-hidden="true"></span>`; }
 function programValues(live, past, amounts, hanaDuration = null) {
   const last = live.segments.at(-1)?.at(-1);
@@ -2530,7 +2512,7 @@ function programMemoryPhase(name, live, past, reserve, bands, hanaDuration, memo
   return `<dd class="program-memory group"><section class="program-phase">
     <div class="program-heading"><h2>${name}</h2></div>
     ${programPhaseChart(name, live, past, amounts.reserve, bands, axisEnd, scale, memoryMax, amounts.peak, width)}
-    <div class="program-times" style="width: ${(programPlotRight(width) / width * 100).toFixed(2)}%"><span>0 s</span><span>time</span><span>${programSeconds(axisEnd)}</span></div>
+    <div class="program-times" style="width: ${(programPlotRight(width) / width * 100).toFixed(2)}%"><span>0s</span><span>time</span><span>${programSeconds(axisEnd)}</span></div>
   </section></dd>` + tipCellsHtml(rows);
 }
 function programMemoryHtml(memory, amounts) {
@@ -2979,7 +2961,7 @@ function outsideQueueKey(row) { return `outside:${row.pid}:${row.start_time}`; }
 function validOutsideQueuePid(pid) { return Number.isInteger(pid) && pid > 1 && pid <= 2147483647; }
 function outsideQueueAge(row) {
   if (!Number.isFinite(row.age_seconds) || row.age_seconds < 0) return "—";
-  return row.age_seconds < 60 ? `${Math.floor(row.age_seconds)} s` : durationMinutes(row.age_seconds / 60);
+  return durationMinutes(Math.floor(row.age_seconds) / 60);
 }
 function outsideQueueCpu(row) { return row.current_cpu == null ? "—" : `${row.current_cpu.toFixed(0)}%`; }
 function outsideQueueTotal(row) { return `${row.cpu_seconds.toFixed(0)} s`; }
