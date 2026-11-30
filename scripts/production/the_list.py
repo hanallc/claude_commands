@@ -5670,8 +5670,8 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                    read_linked_answers: Callable[[ListItem], bool] | None = None) -> ListEdit:
     """Return the result and the item read under the write lock.
 
-    A List page Mark read on an item that waits for nate moves it to Working.
-    The same write saves a notice that asks the item's producer for the next step.
+    Mark read of an unread answer keeps the state of an ordinary item.
+    With no unread answer, a page read of the item's wait sets Working and saves a next-step notice.
     """
     def edit(item: ListItem, moment: datetime) -> ListItem:
         question = question_item(item) is not NoQuestionItem.ORDINARY
@@ -5693,8 +5693,9 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
             return _move_question(item, QuestionMove.READ, state, moment, source, closing_words="Read by nate")
         if changed:
             return item
+        unread_answers = unread_answer_ids(item)
         read = _clear_unread(item)
-        if not isinstance(page_request, PageRequest) or not _waits_for_nate(item, moment):
+        if unread_answers or not isinstance(page_request, PageRequest) or not _waits_for_nate(item, moment):
             return read
         return _start_working(read, moment, source)
     return _change(keeper, identity, edit, MarkedRead(), source, unread=False, page_action=page_request,
