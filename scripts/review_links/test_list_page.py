@@ -1867,6 +1867,41 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
             narrow = cast(dict[str, object], self.title_eval(browser, reach))
             self.assertIs(narrow["inCell"], True, narrow)
 
+    def title_mouse(self, browser: _Chrome, kind: str, point: list[float]) -> None:
+        _ = browser.command("Input.dispatchMouseEvent", {
+            "type": kind, "x": point[0], "y": point[1], "button": "left", "buttons": 0 if kind == "mouseReleased" else 1,
+            "clickCount": 0 if kind == "mouseMoved" else 1,
+        }, browser.session)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_title_drag_past_the_box_keeps_the_item_open(self) -> None:
+        item = self.add("Select this Studio title with a drag", number=1)
+        points = """
+(() => {
+ const row=titleRow(1),input=row.querySelector('[data-title-editor] input').getBoundingClientRect();
+ const state=row.querySelector('[data-label="State"]').getBoundingClientRect();
+ return {box:[input.left+8,input.top+input.height/2],out:[state.left+state.width/2,input.top+input.height/2],
+         row:[state.left+state.width/2,state.top+8]};
+})()
+"""
+        with self.studio_title_browser() as browser:
+            _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
+            _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
+            at = cast(dict[str, list[float]], self.title_eval(browser, points))
+            # A first click puts the cursor in the box; a press on the selected title would drag the text instead.
+            self.title_mouse(browser, "mousePressed", at["box"])
+            self.title_mouse(browser, "mouseReleased", at["box"])
+            self.title_mouse(browser, "mousePressed", at["box"])
+            self.title_mouse(browser, "mouseMoved", at["out"])
+            self.title_mouse(browser, "mouseReleased", at["out"])
+            self.assertIs(self.title_eval(browser, """
+ recordIsOpen(titleRow(1)) && !titleRow(1).querySelector('[data-title-editor]').hidden
+"""), True)
+            self.title_mouse(browser, "mousePressed", at["row"])
+            self.title_mouse(browser, "mouseReleased", at["row"])
+            self.assertIs(self.title_eval(browser, "!recordIsOpen(titleRow(1))"), True)
+        self.assertEqual(the_list.load(MORTY.id, item.id), item)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_saves_title_and_undo_restores_it(self) -> None:
         _ = self.studio_avatars(MORTY.id)
