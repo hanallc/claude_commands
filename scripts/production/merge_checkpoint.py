@@ -16,7 +16,6 @@ except FileNotFoundError:
 import argparse
 import bisect
 import fcntl
-import json
 import os
 import re
 import shlex
@@ -43,7 +42,7 @@ from scripts.lib import land_main, mac_wake, main_publish, main_push_lock, origi
 from scripts.production.showrunners import owner_for
 from scripts.production.production_doc import Production, ProductionDocument, Refusal, cell_value, production_field, read_production
 
-from scripts.direct import progress_history  # noqa: E402
+from scripts.direct import phase_reservation, progress_history  # noqa: E402
 from scripts.production import gate, production_doc, session_staff, staff, unit_config, unit_lookup, unit_names  # noqa: E402
 from scripts.agents import remote  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -531,10 +530,19 @@ def checkpoint_work_branch(request: MergeRequest, *, already_merged: bool) -> st
         if already_merged:
             return ""
 
-        phase_tree = build_folders.worktree_path(build_folders.repo_word(checkout), request.unit.name,
-                                                 f"p{request.phase}")
+        row = request.staff_record.by_id(request.unit.staff_id) if request.staff_record is not None else None
+        override = None
+        if row is not None and isinstance(row.run, staff.OpenRun):
+            directory = phase_reservation.phase_directory(row.run.path, request.phase)
+            override = phase_reservation.phase_worktree_override(directory)
+        if override is not None:
+            trees = (override,)
+        else:
+            phase_tree = build_folders.worktree_path(build_folders.repo_word(checkout), request.unit.name,
+                                                     f"p{request.phase}")
+            trees = (phase_tree, request.unit.worktree)
         repo = worktree_records.main_checkout(checkout)
-        for tree in (phase_tree, request.unit.worktree):
+        for tree in trees:
             record = worktree_records.checkout_record(tree)
             if (record is None or record.stage is not worktree_records.MakeStage.DONE
                     or record.owner != request.unit.name or Path(record.repo).resolve() != repo):
@@ -556,30 +564,6 @@ def checkpoint_work_branch(request: MergeRequest, *, already_merged: bool) -> st
     return ""
 
 
-def staff_worktree_keep_reason(path: Path, branch: str) -> str:
-    record = worktree_records.checkout_record(path)
-    if record is not None and record.branch == branch:
-        return "uses this unit branch"
-    if rebasing := merged_branch.rebase_worktree(partial(git, path), branch):
-        return f"has a worktree rebasing this branch at {rebasing}"
-    return ""
-
-
-def peer_worktree_keep_reason(location: staff.PresentWorktree, branch: str) -> str:
-    code = ("import json,sys; from pathlib import Path; "
-            "from scripts.production.merge_checkpoint import staff_worktree_keep_reason; "
-            "print(json.dumps(staff_worktree_keep_reason(Path(sys.argv[1]), sys.argv[2])))")
-    command = '~/.claude/scripts/lib/py -B -c ' + shlex.join((code, str(location.path), branch))
-    result = subprocess.run(["ssh", "-o", "BatchMode=yes", location.machine, command],
-                            capture_output=True, text=True, check=False, timeout=remote.STANDARD_TIME_LIMIT["seconds"])
-    if result.returncode:
-        raise OSError(f"{location.path}: cannot check the worktree on {location.machine}: {failure_detail(result)}")
-    reason = cast(object, json.loads(result.stdout))
-    if not isinstance(reason, str):
-        raise ValueError(f"{location.path}: invalid worktree check from {location.machine}")
-    return reason
-
-
 def branch_keep_reason(checkout: Path, branch: str) -> str:
     """Check staff and Git for worktrees that use the branch."""
     record = staff.authority_snapshot()
@@ -592,14 +576,10 @@ def branch_keep_reason(checkout: Path, branch: str) -> str:
                 return f"{row.name}: owner branch is unreadable"
             if owner_branch.name == branch:
                 return f"{row.name} has a present worktree on this branch"
-            if row.worktree.machine == remote.local_machine():
-                reason = staff_worktree_keep_reason(row.worktree.path, branch)
-            elif row.worktree.machine == remote.other_machine():
-                reason = peer_worktree_keep_reason(row.worktree, branch)
-            else:
-                return f"{row.name}: cannot check the worktree on {row.worktree.machine}"
-            if reason:
-                return f"{row.name} {reason}"
+            if row.kind == "unit" and row.worktree.machine == remote.local_machine():
+                saved = worktree_records.checkout_record(row.worktree.path)
+                if saved is not None and saved.branch == branch:
+                    return f"{row.name} uses this unit branch"
         if (row.kind == "unit" and isinstance(row.worktree, staff.RemovedWorktree)
                 and isinstance(row.worktree.branch, staff.ParkedBranch) and row.worktree.branch.value == branch):
             return f"{row.name} uses this unit branch"
@@ -612,7 +592,7 @@ def branch_keep_reason(checkout: Path, branch: str) -> str:
 
 
 def delete_landed_branch(request: MergeRequest, branch: str, published: CheckpointPublication, pushed_tip: str) -> None:
-    """Remove the local and origin refs after main contains both tips."""
+    """Remove refs whose tips contain the checkpoint and are on main."""
     if isinstance(published, promotion.PublishedMain):
         main_publication = published.sha
     elif promotion.is_main_branch(request.production.merge_branch):
@@ -646,6 +626,11 @@ def delete_landed_branch(request: MergeRequest, branch: str, published: Checkpoi
             keep(", ".join(f"cannot read {source} tip: {reason}" for source, reason in failures))
             return
         if not (commits := tips.commits()):
+            return
+        replacements = [source for source, tip in commits
+                        if not merged_branch.is_ancestor(run, request.commit, tip)]
+        if replacements:
+            keep(f"the submitted checkpoint is absent from the branch ({', '.join(replacements)})")
             return
         main = merged_branch.origin_tip(run, "refs/heads/main", origin)
         if not main:
