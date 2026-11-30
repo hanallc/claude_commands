@@ -279,6 +279,11 @@ class MergeGateLedgerTests(MergeGateFixture):
         self.write(self.checkout / "scripts/test_times/module_run.py", LEDGER_RUNNER)
 
     @override
+    def install_tool_runtime(self) -> None:
+        # The gate fixture installs the tool fakes in tools/bin.
+        self.bin.parent.mkdir()
+
+    @override
     def bind_fixture(self, root: Path) -> None:
         super().bind_fixture(root)
         self.environment["GATE_PYTHON"] = sys.executable

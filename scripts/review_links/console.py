@@ -514,7 +514,7 @@ function createForYouNotifier(openCard){
    article.querySelector('strong').textContent=item.title;
    article.querySelector('[data-entry-rebuild]').hidden=item.kind!=='rebuild';
    article.querySelector('[data-entry-action]').hidden=item.kind==='rebuild';
-   article.querySelector('[data-entry-machine]').textContent=item.machine+' · '+item.requested_by;
+   article.querySelector('[data-entry-machine]').textContent=[item.machine,item.requested_by].filter(Boolean).join(' · ');
    article.querySelector('code').textContent=item.command;
    article.querySelector('a').href=actionURL(item.href).href;
    return article;

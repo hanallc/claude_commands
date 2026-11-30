@@ -4082,11 +4082,11 @@ send.deliver_worker_text = fake_sender
                     }
                     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="supervisor-race") as executor, \
                          patch.dict(os.environ, hold_paths), \
-                         patch.object(build_hold, "natedev_holds", return_value=build_hold.NatedevHolds((holder,))), \
+                         patch.object(build_hold, "home_holds", return_value=build_hold.HomeHolds((holder,))), \
                          patch.object(detached_runs, "record_lock", side_effect=observe_record_lock), \
                          patch.object(fcntl, "flock", side_effect=observe_flock), \
                          patch.object(build_hold, "process_start_time", side_effect=reuse_at_recheck), \
-                         patch.object(build_hold, "natedev_holds", return_value=build_hold.NatedevHolds((holder,))), \
+                         patch.object(build_hold, "home_holds", return_value=build_hold.HomeHolds((holder,))), \
                          patch.object(hold_enforcer, "record_build"), patch.object(hold_enforcer, "set_stop_status"), \
                          patch.object(detached_runs, "scope_prefix", return_value=prefix), \
                          patch.object(detached_runs, "_run", side_effect=[1, 0] if prefix else [0]) as run_command:
