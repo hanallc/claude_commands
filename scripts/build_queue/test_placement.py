@@ -5050,6 +5050,12 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 destination = first.constraints.candidates[0].destination
                 _ = publish_candidate(fixture, first, placement.TemporaryExclusion("busy"))
                 reply, = fixture.server.handle_request(first)
+                if not first.identity.name:
+                    # A client older than the identity field names no source, so the queue refuses it.
+                    self.assertEqual(reply, wire.Refused(
+                        "Refused: this request names no source. The session id 'submitting-session' resolves to "
+                        + "no staff row and no session name. Run it from a named session, or set CLAUDE_SESSION_NAME."))
+                    continue
                 self.assertIsInstance(reply, wire.PlacementWait)
                 # A land changes the candidate policy, and the newer client sends its command kind.
                 later = replace(first, constraints=replace(first.constraints, command_kind="test", candidates=(
