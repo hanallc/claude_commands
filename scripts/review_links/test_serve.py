@@ -11902,7 +11902,7 @@ addEventListener('DOMContentLoaded', async () => {
         body = urlencode({"keeper": keeper.id, "id": item.id, "request": prefix, "token": token,
                           "action": "remove", "words": "", "until": ""})
         page = list_page.render(self.root, include_counts=False)
-        self.assertNotIn(b'<button name="action" value="remove">Close</button>', page)
+        self.assertNotIn(b'<button name="action" value="remove">Close item</button>', page)
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             code, response = self.post(studio_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
         self.assertEqual(code, 400, response)

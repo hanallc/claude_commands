@@ -633,11 +633,18 @@ Parking stores a time or a delivery condition and keeps the current item state.
 The List ends a delivery park automatically when the producer sets the item state to Delivered.
 
 Only `the_list.py deliver --id L<N> --how --where --proof` and the Studio **Works** button move an item to Delivered.
-`deliver` writes a fixed status, one line each: `Done.`, `How:`, `Where:`, `When: Live since <time>.` and `Proof:`.
-The script takes the time from the clock. It sets the next step to `Nothing is open.`
+`deliver` writes a fixed status, one line each: `Done.`, `How:`, `Where:`, `When: Delivered <time>.` and `Proof:`.
+The script takes the time from the clock. It sets the next step to `Nothing is open.` and the ETA to `Delivered`.
+The Studio **Works** status says `When: Live since <time>`, with the time the item became Repaired.
+An item that went Delivered without the fixed status gets it once from `deliver --proof`.
+That When line gives the time of the first log entry that set Delivered.
 Without `--proof`, the item stays Working, and the status starts with `Live, not proved yet.`
 `add` and `update` refuse `--state Delivered`.
 `update` refuses a new latest status or next step on a Delivered item, and `deliver` refuses a second delivery.
+`the_list.py not-fixed --id L<N> --words --reason` records nate's Not fixed said outside the Studio.
+It accepts only a Delivered or Repaired report item and sets it to Working.
+It writes the Studio button's state change under the producer's name, never as nate's click.
+The latest status becomes `Not fixed: "<words>" <reason>`, and a Delivered ETA becomes `No time yet`.
 To change a Delivered item, move it to another state first.
 A producer runs `deliver` only on items it produces.
 The Studio shows the fixed status first in the left panel, with a green Done mark, in place of the latest status.

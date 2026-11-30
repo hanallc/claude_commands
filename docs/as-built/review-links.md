@@ -2247,8 +2247,8 @@ If a sender stopped after it wrote the send marker, recovery reuses the same mes
 A closed item or a question that has an answer requires no send.
 The server clears that claim without a failure notice.
 If the server cannot start the send for another reason, it clears the claim and logs the error.
-The Close button closes the item through `the_list.close` with source `the_list.PAGE_SOURCE`.
-Close sits at the left edge of the open row above the four-line text box.
+The Close item button closes the item through `the_list.close` with source `the_list.PAGE_SOURCE`.
+Close item sits at the left edge of the open row above the four-line text box.
 Studio cancels native submission of its feedback forms before the script binds.
 The script blocks clicks in hidden rows and collapsed details.
 Close saves the exact text from the box as closing words and adds it after the closing line in the notice.
