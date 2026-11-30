@@ -1826,19 +1826,19 @@ class TagRemoval:
     request: str
     tag: the_list.Tag
 
-    def source_prefix(self) -> str:
+    def source_prefix(self, source: str = the_list.PAGE_SOURCE) -> str:
         fingerprint = hashlib.sha256(json.dumps((self.request, self.tag.text)).encode()).hexdigest()
-        return f"{the_list.PAGE_SOURCE} tag removal {fingerprint}."
+        return f"{source} tag removal {fingerprint}."
 
     def recover_removed_tags(self, item: the_list.ListItem) -> list[str]:
         if self.tag in item.tags:
             return []
-        prefix = self.source_prefix()
+        prefixes = tuple(self.source_prefix(source) for source in the_list.PAGE_SOURCES)
         for entry in reversed(item.log):
             if isinstance(entry.what, the_list.TagsChanged):
                 if self.tag in entry.what.tags:
                     break
-                if entry.source.startswith(prefix):
+                if entry.source.startswith(prefixes):
                     return [self.tag.text]
         return []
 
@@ -2059,7 +2059,7 @@ def _submit_ask(keeper: staff.StaffId, identity: str, request: the_list.PageRequ
     with exclusive(the_list.folder(keeper) / f".{identity}.ask.lock"):
         item = the_list.load(keeper, identity)
         receipt = next((entry.what for entry in item.log
-                        if entry.source == the_list.PAGE_SOURCE and isinstance(entry.what, the_list.QuestionRequestReceipt)
+                        if the_list.is_page_source(entry.source) and isinstance(entry.what, the_list.QuestionRequestReceipt)
                         and entry.what.request.request == request.request), None)
         if receipt is None:
             return the_list.ask_question(keeper, identity, request, status, shown=shown, seen=seen)
