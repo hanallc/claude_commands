@@ -485,14 +485,14 @@ def run_admission_sender(command: list[str], *, message: str, timeout: float) ->
     return subprocess.CompletedProcess(command, result.status, result.stdout, result.stderr)
 
 
-def send_admission_alert(recipient: str, message: str) -> bool:
+def send_admission_alert(recipient: str, message: str, *, once_key: str = "") -> bool:
     """Send an alert outside the admission pass."""
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
 
     try:
         settings = conf.read("lint")
-        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings)
+        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings, once_key=once_key)
         result = run_admission_sender(command, message=message,
                                       timeout=send_budget.seconds(settings.number("sweep_sender_timeout_seconds")))
         if result.returncode in (send_result.EXIT["sent"], send_result.EXIT["queued"]):
