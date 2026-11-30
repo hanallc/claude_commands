@@ -368,7 +368,7 @@ The ten Chrome tests of `review_links/test_serve.py` share one fixture Chrome in
 
 **Ruled out:** a shared Firefox for the version notice tests: three tests patch `Firefox` and check its close and exit watch.
 
-### Phase 12 — Round 11: the statusline counts path loads only the modules it runs  · status: todo
+### Phase 12 — Round 11: the statusline counts path loads only the modules it runs  · status: done
 
 #### Work Order
 
