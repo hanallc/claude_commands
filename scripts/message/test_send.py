@@ -1294,9 +1294,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         fake_ssh = binaries / "ssh"
         _ = fake_ssh.write_text(
             f"#!{sys.executable}\n"
-            + "import json, os, sys\n"
+            + "import base64, gzip, json, os, sys\n"
             + "with open(os.environ['SSH_RECORD'], 'a') as log: log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-            + "print(os.environ['SSH_SNAPSHOT'])\n",
+            + "print(base64.b64encode(gzip.compress(os.environ['SSH_SNAPSHOT'].encode())).decode() if '--gzip' in sys.argv[-1] else os.environ['SSH_SNAPSHOT'])\n",
             encoding="utf-8",
         )
         fake_ssh.chmod(0o755)
@@ -8640,10 +8640,10 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         ssh = binaries / "ssh"
         _ = ssh.write_text(
             f"#!{sys.executable}\n"
-            + "import json, os, sys\n"
+            + "import base64, gzip, json, os, sys\n"
             + "with open(os.environ['SSH_RECORD'], 'a') as log: log.write(json.dumps({'args': sys.argv[1:], 'stdin': sys.stdin.read()}) + '\\n')\n"
             + "if 'roster.py' in sys.argv[-1]:\n"
-            + "    print(os.environ['SSH_SNAPSHOT'])\n"
+            + "    print(base64.b64encode(gzip.compress(os.environ['SSH_SNAPSHOT'].encode())).decode() if '--gzip' in sys.argv[-1] else os.environ['SSH_SNAPSHOT'])\n"
             + "    raise SystemExit(int(os.environ.get('SSH_ROSTER_STATUS', '0')))\n"
             + "print(os.environ.get('SSH_SEND_RESULT', 'SENT: fixture recipient'))\n"
             + "raise SystemExit(int(os.environ.get('SSH_SEND_STATUS', '0')))\n",

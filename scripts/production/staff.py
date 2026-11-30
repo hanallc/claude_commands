@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, IO, Literal, NewType, Protocol, Self, TypeVar, cast, override
 from uuid import UUID, uuid4
 
-from scripts.lib import git_files
+from scripts.lib import git_files, ssh_text
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 
 # The status line imports this module on each refresh. Defer imports for other paths.
@@ -2117,8 +2117,14 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
         raise StaffUnreadable(f"{machine} not reached" if done.returncode == 255 or not reason else reason)
     if done.stderr:
         print(done.stderr, end="", file=sys.stderr)
+    reply = done.stdout
+    if "--gzip" in arguments:
+        try:
+            reply = ssh_text.unpack(reply)
+        except ValueError as error:
+            raise StaffUnreadable(f"{machine}: {error}") from error
     try:
-        return _decode(done.stdout)
+        return _decode(reply)
     except StaffUnreadable as error:
         if removes_retired_unit:
             raise RetiredUnitRemovalUnconfirmed() from error
@@ -2234,7 +2240,7 @@ def mirror_authority_snapshot() -> StaffSnapshot:
 
 
 def _authority_snapshot_over_ssh() -> StaffSnapshot:
-    value = _remote(["show", "--snapshot"])
+    value = _remote(["show", "--snapshot", "--gzip"])
     if not isinstance(value, dict):
         raise StaffUnreadable("staff snapshot must be an object")
     return replace(_snapshot_value(cast(dict[str, object], value)), production=True)
@@ -4184,6 +4190,7 @@ class _Arguments:
     parent: str | None = None
     json: bool = False
     snapshot: bool = False
+    gzip: bool = False
     live: bool = False
     row_write: bool = False
     worker_row: bool = False
@@ -4245,6 +4252,7 @@ def _parser() -> argparse.ArgumentParser:
     _ = show.add_argument("--live", action="store_true", help="show live member identities")
     _ = show.add_argument("--under", help="parent staff id or path")
     _ = show.add_argument("--snapshot", action="store_true", help=argparse.SUPPRESS)
+    _ = show.add_argument("--gzip", action="store_true", help=argparse.SUPPRESS)
     get = verbs.add_parser("get", help="find a member by id, names path or worktree path")
     _ = get.add_argument("target")
     add = verbs.add_parser("ensure", help=argparse.SUPPRESS)
@@ -4605,8 +4613,8 @@ def _main(arguments: _Arguments) -> int:
             live_command = cast(Callable[[], int], import_module("scripts.production.staff_sources").cli_live)
             return live_command()
         if arguments.snapshot:
-            record = snapshot()
-            print(record.encode())
+            record = snapshot().encode()
+            print(ssh_text.pack(record) if arguments.gzip else record)
             return 0
         rows = _all_rows()
         paths = _paths(rows)
