@@ -62,7 +62,7 @@ from scripts.build_queue import admission_wire, kill_action, memory_feed, memory
 from scripts.for_you.action import ActionStore
 from scripts.message import send_result, session_send
 from scripts.review_links.test_page_question import question_outcome
-from scripts.review_links.browser_test_support import Chrome, Firefox
+from scripts.review_links.browser_test_support import Chrome, Firefox, browser_stall_text
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
     list_exchange,
@@ -6099,23 +6099,35 @@ addEventListener('DOMContentLoaded', async () => {
         </style><button autofocus>First</button>
         <button id="focused" data-capture-focus="visible">Second</button>"""
 
+        stalls: list[str] = []
+
         def capture_in_active_browser(command: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
             # Chrome keeps the page active in screenshot mode. Firefox does not.
             profile = command[command.index("--profile") + 1]
             size = command[command.index("--window-size") + 1]
             output = command[command.index("--screenshot") + 1]
-            return run_process_group(
-                ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--no-first-run",
-                 f"--user-data-dir={profile}", f"--window-size={size}", f"--screenshot={output}", command[-1]],
-                timeout=timeout,
-            )
+            started = time.monotonic()
+            try:
+                result = run_process_group(
+                    ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--no-first-run",
+                     f"--user-data-dir={profile}", f"--window-size={size}", f"--screenshot={output}", command[-1]],
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                stalls.append(browser_stall_text("Chrome --screenshot did not finish", "--screenshot",
+                                                 time.monotonic() - started, f"Chrome alive at the {timeout:g} s limit"))
+                raise
+            if result.returncode != 0:
+                stalls.append(browser_stall_text("Chrome --screenshot failed", "--screenshot",
+                                                 time.monotonic() - started, f"Chrome exited {result.returncode}"))
+            return result
 
         self.server.verified_tailscale_address = "127.0.0.1"
         with (patch.object(shutil, "which", side_effect=fake_firefox),
               patch.object(serve, "run_process_group", side_effect=capture_in_active_browser)):
             key = self.start_page_capture(document=document)
             image = self.page_capture_preview(key)
-        self.assertEqual((image.status, image.content_type), (200, "image/png"))
+        self.assertEqual((image.status, image.content_type), (200, "image/png"), "; ".join(stalls))
         pixel = subprocess.run(
             ["magick", "-", "-alpha", "on", "-format", "%[hex:p{98,110}]", "info:"],
             input=image.body, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS,

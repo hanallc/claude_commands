@@ -45,6 +45,24 @@ def start_pipe_chrome(command: list[str], log: BinaryIO, environment: Mapping[st
     return process, sockets
 
 
+def pressure_text() -> str:
+    """Return the machine's memory and CPU pressure lines, for a browser stall message."""
+    lines: list[str] = []
+    for kind in ("memory", "cpu"):
+        try:
+            text = Path(f"/proc/pressure/{kind}").read_text(encoding="utf-8")
+        except OSError:
+            lines.append(f"{kind} pressure unavailable")
+            continue
+        lines.extend(f"{kind} {line}" for line in text.splitlines())
+    return "; ".join(lines)
+
+
+def browser_stall_text(problem: str, method: str, waited: float, process_state: str) -> str:
+    """Name what the browser was doing when it stopped answering, so a red names its trigger."""
+    return f"{problem} (last command {method}, waited {waited:.1f} s, {process_state}; {pressure_text()})"
+
+
 class _Browser:
     def __init__(self, process: subprocess.Popen[bytes], sockets: ShortSocketDirectory | None = None) -> None:
         self.process: subprocess.Popen[bytes] = process
@@ -87,6 +105,8 @@ class Chrome(_Browser):
         self.loaded: set[tuple[str, str]] = set()
         self.origins: set[str] = set()
         self.sequence: int = 0
+        self.last_method: str = "none"
+        self.last_started: float = time.monotonic()
         self.blank: bool = True
         self.session_storage_written: bool = False
         with (root / "chrome.log").open("wb") as log:
@@ -156,13 +176,19 @@ class Chrome(_Browser):
             self.loaded.clear()
             self.session_storage_written = False
 
+    def stall_text(self) -> str:
+        returncode = self.process.poll()
+        state = (f"Chrome pid {self.process.pid} alive" if returncode is None
+                 else f"Chrome pid {self.process.pid} exited {returncode}")
+        return browser_stall_text("Chrome did not answer", self.last_method, time.monotonic() - self.last_started, state)
+
     def read(self, deadline: float) -> dict[str, object]:
         reader = self.process.stdout
         assert reader is not None
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("Chrome did not answer")
+                raise TimeoutError(self.stall_text())
             end = self.pending.find(b"\0")
             if end >= 0:
                 reply = cast(dict[str, object], json.loads(self.pending[:end]))
@@ -182,10 +208,10 @@ class Chrome(_Browser):
                     if not storage["storageId"]["isLocalStorage"]:
                         self.session_storage_written = True
                 if time.monotonic() >= deadline:
-                    raise TimeoutError("Chrome did not answer")
+                    raise TimeoutError(self.stall_text())
                 return reply
             if not select.select([reader], [], [], remaining)[0]:
-                raise TimeoutError("Chrome did not answer")
+                raise TimeoutError(self.stall_text())
             chunk = os.read(reader.fileno(), 65536)
             if not chunk:
                 raise RuntimeError((self.root / "chrome.log").read_text(errors="replace"))
@@ -194,6 +220,7 @@ class Chrome(_Browser):
     def command(self, method: str, parameters: dict[str, object], session: str = "", *,
                 timeout: float = 20) -> dict[str, object]:
         self.sequence += 1
+        self.last_method, self.last_started = method, time.monotonic()
         request: dict[str, object] = {"id": self.sequence, "method": method, "params": parameters}
         if session:
             request["sessionId"] = session
