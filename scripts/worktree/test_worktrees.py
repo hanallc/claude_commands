@@ -241,17 +241,18 @@ NEW_INTERPRETER_PROC_DIR = tmp_sweep.PROC_DIR
 
 def forked_worktrees(arguments: list[str], folder: Path, environment: dict[str, str],
                      timeout: float) -> subprocess.CompletedProcess[str]:
-    """Run `python3 worktrees.py ...` in a forked child instead of a new interpreter.
+    """Run worktrees.main in a child with the script's startup settings."""
+    no_bytecode = arguments[:1] == ["-B"]
+    argv = arguments[1:] if no_bytecode else arguments
 
-    The child gets the process folder of a new interpreter and the changes of the script's own start.
-    """
     def prepare() -> None:
         tmp_sweep.PROC_DIR = NEW_INTERPRETER_PROC_DIR
-        if "--dry-run" in arguments:
+        if no_bytecode or "--dry-run" in argv:
             sys.dont_write_bytecode = True
+        if "--dry-run" in argv:
             _ = os.environ.pop("CONF_READ_LOG", None)
 
-    return forked_main(worktrees.main, arguments, environment, folder, timeout=timeout, prepare=prepare)
+    return forked_main(worktrees.main, argv, environment, folder, timeout=timeout, prepare=prepare)
 
 
 class SessionTempMoveTests(unittest.TestCase):
@@ -478,7 +479,8 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.state = self.root / "worktrees-state"
         template = type(self).template
         if template is not None:
-            _ = shutil.copytree(template, self.root, symlinks=True)
+            # Copy the helper files, Git metadata, and links in one command.
+            _ = subprocess.run(["cp", "-a", "--", str(template), str(self.root)], check=True)
             self.base = type(self).template_base
         else:
             self.root.mkdir()
@@ -4545,7 +4547,11 @@ raise SystemExit(2)
                     _ = source_rc.write_bytes(b"export FIXTURE=modified\n" if name == "different" else original)
                 _ = log.write_text("")
                 command = [sys.executable, "-B", str(WORKTREES), "make", "origin", "demo", name]
-                result = self.command(self.repository, command)
+                # Check the script start in the equal case. The other cases check the direnv behavior.
+                if name == "equal":
+                    result = self.command(self.repository, command)
+                else:
+                    result = forked_worktrees(command[1:], self.repository, self.environment, timeout=20)
                 if name in {"source-symlink", "checkout-symlink"}:
                     _ = self.git(source, "restore", source_rc.name)
                 tree = self.trees / "origin/demo" / name

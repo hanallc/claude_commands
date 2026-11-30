@@ -1082,7 +1082,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
                 lineage = (build_targets.read_caller_lineage(admission.proc.path, owner.pid, owner.start_time)
                            if isinstance(owner, placement.SubmittingOwner)
                            else build_targets.UnavailableCallerLineage("the local caller identity is unavailable"))
-                blocking = build_targets.hold_waited_on(build_hold.natedev_holds(directory), key.session, directory, lineage)
+                blocking = build_targets.hold_waited_on(build_hold.home_holds(directory), key.session, directory, lineage)
                 if not isinstance(blocking, build_targets.NoBlockingHold):
                     eligibility = placement.TemporaryExclusion("blocked")
             else:
@@ -1105,7 +1105,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
                     directory = Path(self.environment["BUILD_HOLD_DIR"])
                     request = admission.server.host_requests[key]
                     lineage = build_targets.read_caller_lineage(admission.proc.path, request.owner.pid, request.owner.start_time)
-                    holding = build_targets.hold_waited_on(build_hold.natedev_holds(directory), key.session, directory, lineage)
+                    holding = build_targets.hold_waited_on(build_hold.home_holds(directory), key.session, directory, lineage)
                     allow_runner_refusal = ((self.runner_state / gate).exists()
                         and not isinstance(holding, build_targets.NoBlockingHold)
                         and self.placement_policy.get("TEST_RUNNER_BUSY_REASON") != "blocked")

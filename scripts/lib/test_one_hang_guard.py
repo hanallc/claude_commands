@@ -8,6 +8,8 @@ import tempfile
 from typing import final
 import unittest
 
+from scripts.lib.source_scan_test_support import module_nodes
+
 
 def names_a_hang_guard(source: str) -> bool:
     return "TEST_HANG_GUARD_SECS" in source or "LauncherHangGuard" in source
@@ -43,7 +45,7 @@ def file_violations(relative: Path, tree: ast.Module) -> list[str]:
                     + "import it from scripts/lib/test_hang_guard.py"
                 )
             module_scope.extend(ast.iter_child_nodes(statement))
-    for node in ast.walk(tree):
+    for node in module_nodes(tree):
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             if relative != Path("scripts/lib/test_hang_guard.py") and any(

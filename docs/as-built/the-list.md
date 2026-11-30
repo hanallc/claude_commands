@@ -48,6 +48,8 @@ The item in the `Item` cell records the user's verdict words in its log.
 An item with a report for another source keeps that report.
 A report for the same row stays on its original item.
 When a join moves a change row, it updates the review key used for its reports and verdicts.
+It also updates the keys in each "Linked reviews" and "Unlinked reviews" log event.
+Plain log notes keep their old text.
 Each report keeps its original evidence key in storage.
 If a join drops a duplicate row, it uses the holder of the retained row's original key.
 If the retained row's original key has no holder, the joined row has no holder.

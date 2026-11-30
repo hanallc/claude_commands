@@ -404,12 +404,12 @@ def report_parent_gate_targets(parent: client.OuterReservation) -> Generator[Non
 def _gate_request(command: Sequence[str], source: Path, targets: placement.GateTargets,
                   owner: wire.Owner, position: CopyQueuePosition, run: wire.RunIdentity,
                   sidecar: Path) -> wire.PlacementRequest:
-    from scripts.build_targets.gate_targets import natedev_only_flag, natedev_only_reason, scaler_candidate
+    from scripts.build_targets.gate_targets import natedev_only_flag, home_only_reason, scaler_candidate
 
     arguments = tuple(command)
     flag = natedev_only_flag(arguments)
     if flag is not None:
-        reason = natedev_only_reason(flag)
+        reason = home_only_reason(flag)
         if "natedev" not in targets.names:
             raise FirstStepRefused(reason)
         targets = targets.restrict(("natedev",), reason)
