@@ -304,6 +304,8 @@ If the target spends paid credits, the title says so.
 The pane move stops the live agent before it resumes the conversation.
 The request records `cause: credits off`, separately from provider refusal.
 Without room, or after a failed move, the pass routes Codex assignments to Claude.
+A row whose function has no Claude set stays on Codex and starts no switch.
+The Claude workers route file gets a write only when its stored values change.
 The pass checks every Codex account at weekly zero with credits off.
 The quota pass takes the workers move run lock without waiting.
 It skips the stop if the move holds the lock.
