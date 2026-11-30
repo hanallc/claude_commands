@@ -431,10 +431,11 @@ For an absent worktree, `merged_branch.py` checks the local tip and the tip at e
 Git must prove that each existing tip is an ancestor of main.
 If a tip fails the check, the report names the branch and the record stays for a retry.
 Origin deletion uses a lease on the checked tip at the push URL.
-Local deletion uses `update-ref -d` with the checked local tip.
-After deletion, the step removes the branch config and the worktree record.
-It uses the lock that `make` uses to check the record revision and unlink the record.
-If the record changed, the step keeps it and reports the change.
+The step checks remote branch use and deletes from origin outside the lock that `make` uses.
+It holds that lock while it checks local branch use and the record revision.
+It keeps the local branch and the record if the lock is held or a check fails.
+Under the same hold, it deletes the checked local tip with `update-ref -d`.
+It then removes the branch config and the worktree record.
 The main checkout is the first entry from `git worktree list`.
 
 `/worktree_delete` skips confirmation when `worktrees.py cleanup <path>` proves that deletion preserves all work.

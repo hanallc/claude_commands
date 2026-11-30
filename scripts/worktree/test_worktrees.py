@@ -5341,19 +5341,19 @@ raise SystemExit(2)
         self.assert_ended(tree, branch)
 
     def test_absent_worktree_keeps_a_unit_branch_and_plan_only_commits(self) -> None:
-        for case in ("parked unit", "remote unit", "plan-only", "push-only tip", "replacement record"):
+        for case in ("parked unit", "remote unit", "plan-only", "push-only tip", "replacement record", "concurrent make"):
             with self.subTest(case=case):
                 if case != "parked unit":
                     self.setUp()
                 tree, branch = self.trees / "work", "work"
                 self.make(tree, branch)
-                _ = self.commit(tree, "code.txt", "landed work\n")
+                tip = self.commit(tree, "code.txt", "landed work\n")
                 self.publish(tree, branch)
                 self.land(branch)
                 _ = self.git(self.merge_tree, "push", "origin", "integration:main")
-                if case == "replacement record":
+                if case in ("replacement record", "concurrent make"):
                     _ = self.git(self.repository, "worktree", "remove", str(tree))
-                    self.check_replaced_worktree_record(tree, branch)
+                    self.check_worktree_change_before_cleanup(tree, branch, tip, reopen=case == "concurrent make")
                     continue
                 push_origin: Path | None = None
                 push_tip = ""
@@ -5405,24 +5405,37 @@ raise SystemExit(2)
                 if push_origin is not None:
                     self.assertEqual(self.git(push_origin, "rev-parse", f"refs/heads/{branch}"), push_tip)
 
-    def check_replaced_worktree_record(self, tree: Path, branch: str) -> None:
-        run_git = worktrees.git
+    def check_worktree_change_before_cleanup(self, tree: Path, branch: str, tip: str, *, reopen: bool) -> None:
+        lock = worktrees.move_lock
+        other = tree.with_name("reopened")
         with patch.dict(os.environ, self.environment, clear=True):
-            replacement = replace(worktrees.read_record(self.record_path(tree)), owner="replacement")
+            prior = worktrees.read_record(self.record_path(tree))
+            replacement = replace(prior, owner="replacement")
 
-            def git(repo: Path, *arguments: str, check: bool = True,
-                    input_text: str | None = None) -> subprocess.CompletedProcess[str]:
-                result = run_git(repo, *arguments, check=check, input_text=input_text)
-                if arguments[:5] == ("--no-replace-objects", "update-ref", "--no-deref", "-d", f"refs/heads/{branch}"):
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    with worktrees.move_lock():
+            @contextmanager
+            def lock_for_cleanup() -> Generator[None]:
+                if reopen:
+                    with patch.object(worktrees, "move_lock", lock):
+                        _ = worktrees.create_checkout(
+                            other, self.repository, build_folders.ExistingWorktreeBranch(branch),
+                            worktree_records.UnassignedOutput(), owner=prior.owner, merge_branch=prior.merge_branch)
+                else:
+                    with lock():
                         worktrees.write_record(replacement)
-                return result
+                with lock():
+                    yield
 
-            with patch.object(worktrees, "git", git):
+            with patch.object(worktrees, "move_lock", lock_for_cleanup):
                 result, = worktrees.end_landed(self.repository, "integration")
-            self.assertEqual(result, worktrees.Kept(tree, "the worktree record changed during cleanup"))
-            self.assertEqual(worktrees.read_record(self.record_path(tree)), replacement)
+            if reopen:
+                self.assertEqual(result, worktrees.Kept(tree, f"worktree {other} uses this branch"))
+                self.assertEqual(self.git(self.repository, "rev-parse", f"refs/heads/{branch}"), tip)
+                self.assertEqual(self.git(other, "symbolic-ref", "HEAD"), f"refs/heads/{branch}")
+                self.assertEqual(worktrees.read_record(self.record_path(tree)), prior)
+                self.assertEqual(worktrees.read_record(self.record_path(other)).branch, branch)
+            else:
+                self.assertEqual(result, worktrees.Kept(tree, "the worktree record changed during cleanup"))
+                self.assertEqual(worktrees.read_record(self.record_path(tree)), replacement)
 
 
 if __name__ == "__main__":

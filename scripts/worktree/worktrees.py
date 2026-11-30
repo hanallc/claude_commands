@@ -800,7 +800,8 @@ def remote_saved_branches(machine: str, paths: list[Path]) -> list[str]:
 
 
 def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapshot, *,
-                       retiring: staff.StaffId | None = None, removing: Path | None = None) -> str:
+                       retiring: staff.StaffId | None = None, removing: Path | None = None,
+                       local_only: bool = False) -> str:
     """Check staff and Git for worktrees that use the branch."""
     from scripts.agents import remote
     from scripts.production import session_staff, staff
@@ -808,19 +809,24 @@ def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapsho
     if branch == "main":
         return "main is long-lived"
     resolver = session_staff.RowResolver(snapshot)
+    local_machine = remote.local_machine()
     remote_units: dict[str, list[tuple[str, Path]]] = {}
     for row in snapshot.rows:
         if row.id == retiring:
             continue
         # A producer's worktree is its launch folder; it holds no branch of this repository.
         if row.kind != "producer" and isinstance(row.worktree, staff.PresentWorktree):
+            if local_only:
+                owner_tree = resolver.unit_worktree(row)
+                if isinstance(owner_tree, staff.PresentWorktree) and owner_tree.machine != local_machine:
+                    continue
             owner_branch = resolver.unit_branch(row)
             if not isinstance(owner_branch, session_staff.Branch):
                 return f"{row.name}: owner branch is unreadable"
             if owner_branch.name == branch:
                 return f"{row.name} has a present worktree on this branch"
             if row.kind == "unit":
-                if row.worktree.machine == remote.local_machine():
+                if row.worktree.machine == local_machine:
                     saved = checkout_record(row.worktree.path)
                     if saved is not None and saved.branch == branch:
                         return f"{row.name} uses this unit branch"
@@ -924,14 +930,17 @@ def end_absent_record(pending: PendingWorktreeEnd) -> Ended | Kept:
         return Kept(path, f"{branch}: {' '.join(str(error).splitlines())}")
     tips = evidence.branches
 
-    def protection() -> str:
+    def protection(snapshot: staff.StaffSnapshot, *, local_only: bool = False) -> str:
         if reason := pending.record_change():
             return reason
         if os.path.lexists(path) or path in worktree_branches(repo):
             return "the worktree returned during cleanup"
-        return origin_retention(ref) or branch_keep_reason(repo, branch, staff_record())
+        if not local_only and (reason := origin_retention(ref)):
+            return reason
+        return branch_keep_reason(repo, branch, snapshot, local_only=local_only)
 
-    if reason := protection():
+    snapshot = staff_record()
+    if reason := protection(snapshot):
         return Kept(path, reason)
     local = tips.local.commit if isinstance(tips.local, merged_branch.PresentTip) else ""
     if isinstance(evidence.push_tip, merged_branch.PresentTip):
@@ -941,17 +950,16 @@ def end_absent_record(pending: PendingWorktreeEnd) -> Ended | Kept:
                                           expected_push_url=evidence.push_url)
         if isinstance(deletion, origin_deletion.Kept):
             return Kept(path, " ".join(deletion.reason.splitlines()))
-        if reason := protection():
+        snapshot = staff_record()
+        if reason := protection(snapshot):
             return Kept(path, reason)
-    if local:
-        deletion = run("update-ref", "--no-deref", "-d", ref, local)
-        if deletion.returncode:
-            return Kept(path, "the local branch stays: " + " ".join(failure_detail(deletion).splitlines()))
     with move_lock():
-        if reason := pending.record_change():
+        if reason := protection(snapshot, local_only=True):
             return Kept(path, reason)
-        if os.path.lexists(path) or path in worktree_branches(repo):
-            return Kept(path, "the worktree returned during cleanup")
+        if local:
+            deletion = run("update-ref", "--no-deref", "-d", ref, local)
+            if deletion.returncode:
+                return Kept(path, "the local branch stays: " + " ".join(failure_detail(deletion).splitlines()))
         section = f"branch.{branch}"
         config = subprocess.run(["git", "-C", str(repo), "config", "--local", "--remove-section", section],
                                 capture_output=True, text=True, check=False, env={**os.environ, "LC_ALL": "C"})
