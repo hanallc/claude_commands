@@ -3490,7 +3490,7 @@ class ActionTest(unittest.TestCase):
         self.assertEqual((saved.reviews, saved.report), (("linus/C1",), report))
         self.assertEqual(the_list.load(KEEPER_ID, dropped).reviews, ("another/C2",))
 
-    def test_join_moves_the_report_key_with_its_row(self) -> None:
+    def test_join_moves_the_review_link_and_keeps_the_report_key(self) -> None:
         source = self.path.parent / "change-review - natedev.md"
         self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(source),
                                         "--change", "Manual change", "--check", "Read", "--see", "The result."),
@@ -3503,28 +3503,52 @@ class ActionTest(unittest.TestCase):
             _ = change_review.join_lists("natedev", "linus")
         moved = the_list.load(KEEPER_ID, item.id)
         self.assertEqual(moved.reviews, ("linus/C1",))
-        self.assertEqual(moved.report, replace(report, evidence_key="linus/C1"))
+        self.assertEqual(moved.report, report)
 
-    def test_join_refuses_to_give_two_reports_one_evidence_key(self) -> None:
+    def test_join_keeps_both_report_keys_when_the_rows_join(self) -> None:
         source = self.path.parent / "change-review - natedev.md"
         target = self.path.parent / "change-review - linus.md"
         _ = source.write_text(LIST)
         _ = target.write_text(LIST)
-        identities: list[str] = []
-        for key in ("natedev/C76", "linus/C76"):
-            report = the_list.ListReport(the_list.ReportKind.CHANGE, key, "Check the change.")
+        items: list[tuple[str, the_list.ListReport]] = []
+        for owner in ("natedev", "linus"):
+            report = the_list.ListReport(the_list.ReportKind.CHANGE, f"{owner}/C76", f"Check the change for {owner}.")
             filed = the_list.file_report(KEEPER_ID, report, "Report", owner=staff.StaffId(DEMO_ID),
                                          producer=KEEPER_ID, unit="", source="test")
-            identities.append(f"L{filed.number}")
+            items.append((f"L{filed.number}", report))
         paths = [source, target, *the_list.folder(KEEPER_ID).glob("L*.md")]
         before = [path.read_bytes() for path in paths]
         with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
-            for dry_run in (True, False):
-                with self.subTest(dry_run=dry_run):
-                    with self.assertRaisesRegex(ValueError, rf"linus/C76:.*{identities[0]}.*{identities[1]}"):
-                        _ = change_review.join_lists("natedev", "linus", dry_run=dry_run)
-                    self.assertEqual([path.read_bytes() for path in paths], before)
-        self.assertEqual(list(self.path.parent.glob("*.backup-*")), [])
+            _ = change_review.join_lists("natedev", "linus", dry_run=True)
+            self.assertEqual([path.read_bytes() for path in paths], before)
+            _ = change_review.join_lists("natedev", "linus")
+        self.assertFalse(source.exists())
+        for (identity, report), reviews in zip(items, (("linus/C76",), ())):
+            saved = the_list.load(KEEPER_ID, identity)
+            self.assertEqual((saved.report, saved.reviews), (report, reviews))
+
+    def test_join_skips_an_unreadable_unrelated_list_item(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        target = self.path.parent / "change-review - linus.md"
+        _ = source.write_text(LIST)
+        linked = the_list.add(KEEPER_ID, "Linked work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, linked.id, ("natedev/C76",), source="test")
+        linked_path = the_list.folder(KEEPER_ID) / f"{linked.id}.md"
+        original = linked_path.read_bytes()
+        broken = linked_path.with_name("L999.md")
+        _ = broken.write_bytes(b"\xff")
+
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = linked_path.write_bytes(original + b"\xff")
+            with self.assertRaisesRegex(the_list.IncompleteListScan, linked.id):
+                _ = change_review.join_lists("natedev", "linus")
+            _ = linked_path.write_bytes(original)
+            _ = change_review.join_lists("natedev", "linus")
+
+        self.assertFalse(source.exists())
+        self.assertTrue(target.exists())
+        self.assertEqual(the_list.load(KEEPER_ID, linked.id).reviews, ("linus/C76",))
+        self.assertEqual(broken.read_bytes(), b"\xff")
 
     def test_join_preserves_crlf_in_list_evidence(self) -> None:
         source = self.path.parent / "change-review - natedev.md"
@@ -3566,9 +3590,8 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(rows["Panels keep shields"], "C76")
         moved = f"linus/{rows['Different change']}"
         self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, (moved,))
-        self.assertEqual(the_list.load(KEEPER_ID, item.id).report, replace(report, evidence_key=moved))
-        self.assertEqual(the_list.load(KEEPER_ID, other_id).report,
-                         replace(other_report, evidence_key=f"linus/{rows['Different fonts']}"))
+        self.assertEqual(the_list.load(KEEPER_ID, item.id).report, report)
+        self.assertEqual(the_list.load(KEEPER_ID, other_id).report, other_report)
 
     def test_add_saves_retry_id_on_an_existing_reverse_link(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
@@ -3837,8 +3860,9 @@ class ActionTest(unittest.TestCase):
         first = the_list.link(KEEPER_ID, first.id, ("change-review/C76",), source="test")
         second = the_list.add(KEEPER_ID, "Commit request", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         repo, _, head = origin_commits(self.path.parent)
-        production = self.path.parent / "demo-production.md"
-        _ = production.write_text(f"- **Merge checkout:** `{repo}`\n")
+        production = repo / "demo-production.md"
+        _ = production.write_text("# Backfill production\n")
+        _ = fixture_member("showrunner", name="backfill", doc=staff.LiveDoc(remote.local_machine(), production))
         sha = self.reference_commit(repo, "Fonts redraw", f"List {second.number}", head)
         frontmatter = f'---\nproductions:\n  - "{production}"\n---\n'
         original = frontmatter + LIST.replace("Fonts redraw | 2026-10-14", f"Fonts redraw | 2026-10-14 · {sha}")

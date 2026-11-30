@@ -26,10 +26,12 @@ Review files a Change when the user sends feedback or returns the change to a te
 The native record keeps the reply and the source log.
 Standalone change review links file the same reports.
 Review files a **Does not work** report before it saves the verdict.
-If the `Item` cell has an item number, Review files the user's words on that item.
-If the `Item` cell is empty, Review looks for a report with the same source key or an open item with the review key.
-If neither exists, Review creates a List item for the report.
-A retry with an empty `Item` cell updates the Change report with the same source key.
+Review files on the item that holds the review key.
+If no item holds the key, Review uses the `Item` cell.
+If the cell is also empty, Review uses the report with the same source key or creates an item.
+When Review adds a report to an item, it keeps the New, Working, and Closed states.
+An item in any other state moves to Working.
+A retry updates the Change report with the same source key.
 If List filing fails, the user can submit the verdict again.
 The source key identifies one List report across retries.
 A change review row stores its primary List item number in its Item cell.
@@ -44,15 +46,13 @@ The saved Item can be Closed.
 The item in the `Item` cell records the user's verdict words in its log.
 An item with a report for another source keeps that report.
 A report for the same row stays on its original item.
-When a join moves a change row, it updates the review links and report evidence keys for the row.
-If the join drops a duplicate row, only the item in the retained row's `Item` cell keeps the review key.
-If the cell is empty, the item that held the retained row's original key keeps the review key.
-If no single item held that original key, the join removes the review key from all items.
-A join stops if it would give two reports the same evidence key.
+When a join moves a change row, it moves the review key and keeps the stored report evidence keys.
+If a join drops a duplicate row, it uses the holder of the retained row's original key.
+If the retained row's original key has no holder, the joined row has no holder.
+The join skips unreadable List records with no known link to the joined rows.
 The add request ID follows the row through a join.
-The List refuses to unlink the primary item from its change review row.
+The `unlink` command can remove the review key from the item in the `Item` cell.
 The backfill reports proposed item links without writing files.
-A change verdict never changes a List item's state.
 If the verdict save fails, the next attempt updates the report with the new verdict words.
 A failed validation shows the validator's words under **Validation result** in the List details.
 

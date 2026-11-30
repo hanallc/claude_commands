@@ -3172,13 +3172,13 @@ If `joined_rows` shows that the key moved, publication requires proof that the j
 If no link qualifies, publication creates an item and removes the key from the other items in the same List write.
 A second edit saves the item number. If filing or the edit fails, publication keeps the row and prints a warning.
 A verdict or withdrawal keeps the cell in Reviewed.
-A list join moves the primary item's review key with the row.
+A list join moves the review key on its holder and keeps the stored report evidence keys.
 `change_review.py backfill-items` reports the verdict and proposed List item from both tables without writing files.
 Backfill can use an exact alias from `joined_rows`.
 It can also propose one explicit `List <n>` reference from the subject or body of a commit that matches the row title.
 It skips List references in trailers.
 It proposes a new item when it finds conflicting references or no link.
-A change verdict never changes a List item's state.
+The `Does not work` verdict uses the normal List report state rules.
 Delivery records store fixed staff ids.
 Each send reads `staff.snapshot()` and sends to `session:<current_session>` from the saved staff row.
 An account move changes the next recipient address without changing the stored staff id.
