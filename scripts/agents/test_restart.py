@@ -800,6 +800,7 @@ class MixedRestartTests(ShutdownTestCase):
                 Path(__file__).resolve().parents[1].joinpath("lib/test_models_registry.conf").read_text())
         directory = staff.PresentWorktree(remote.local_machine(), root)
         doc = root / "production.md"
+        _ = subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
         write_text_atomic(doc, "# Fixture\n")
         show = fixture_member("showrunner", name="mixed-show", doc=staff.LiveDoc(remote.local_machine(), doc))
         (root / "other").mkdir()

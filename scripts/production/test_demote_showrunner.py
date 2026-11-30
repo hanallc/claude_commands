@@ -386,7 +386,11 @@ class DemoteShowrunnerTests(StaffTestCase):
         self.assertEqual(self.events, ["detach", "timer", "stop", "start", "place"])
 
     def test_name_only_without_a_plan_reports_one_refusal_line(self) -> None:
-        self.child_doc = self.checkout / "child.md"
+        self.child_doc = self.checkout / "child-production-live.md"
+        write_text_atomic(self.child_doc,
+                          self.document(self.child_branch) + f"- **{MERGE_CHECKOUT_FIELD}:** {self.checkout}\n")
+        with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as excluded:
+            _ = excluded.write(f"\n/{self.child_doc.name}\n")
         _ = staff.set_doc(self.child.id, staff.LiveDoc(remote.local_machine(), self.child_doc))
         with redirect_stderr(io.StringIO()) as errors:
             code = demote.main([self.child_name, "--check"])

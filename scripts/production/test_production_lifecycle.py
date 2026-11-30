@@ -1209,7 +1209,7 @@ esac
         self.running()
         self.production_doc("running", close_out="- Delete the cache")
         self.showrunner("kid", live=True)
-        child_doc = self.root / "kid-production.md"
+        child_doc = self.showrunner_doc("kid")
         self.write(child_doc, "# Production — kid\n\n- **Kind:** style\n")
         parent = self.reports_to("kid", "example")
         child = showrunners.Showrunner(
@@ -1856,7 +1856,7 @@ esac
         self.assertNotIn("notifier.sh", self.calls())
         self.assertIn("**Status: PRODUCTION — running.**", self.doc.read_text())
 
-        self.write(self.root / "kid-production.md", "# Kid\n\n- **Kind:** product\n")
+        self.write(self.showrunner_doc("kid"), "# Kid\n\n- **Kind:** product\n")
         explicit_product = self.run_lifecycle("wrap", "--no-ci")
         self.assert_step(explicit_product, "held")
         self.assertIn("children: held — kid still reports to example", explicit_product.stdout)

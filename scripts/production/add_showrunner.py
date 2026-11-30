@@ -41,7 +41,7 @@ from scripts.production.staff_sources import ensure_staff_showrunner as ensure_s
 
 from scripts.production import showrunners
 from scripts.production import showrunner_tree
-from scripts.production.production_doc import ProductionDocument, Refusal, read_new_production, read_production
+from scripts.production.production_doc import LegacyProduction, ProductionDocument, Refusal, read_new_production, read_production
 from scripts.herdr import herdr, pane_launch
 
 if TYPE_CHECKING:
@@ -295,7 +295,8 @@ def _main(argv: list[str]) -> int:
             from scripts.production.production_lifecycle import require_new_document
 
             require_new_document(child)
-        where = session_staff.production_session_directory(child.doc)
+        where = (cwd if cwd is not None and isinstance(child.merge_checkout, LegacyProduction)
+                 else session_staff.production_session_directory(child.doc))
         selected = account_for_launch(child, resume, cast(str, args.account), cast(str, args.config_dir))
         identity = ShowrunnerLaunch(resume or "", selected.dir, datetime.now(UTC))
         place: herdr.HerdrPlace | herdr.NotInHerdr = herdr.NotInHerdr()
