@@ -62,6 +62,16 @@ def protected_ref(ref: str) -> ProtectedRef | None:
     return ProtectedRef(reason) if reason else None
 
 
+def advertised_commits(output: str, ref: str) -> list[str]:
+    """Read commits advertised for the exact ref name."""
+    commits: list[str] = []
+    for line in output.split("\n"):
+        commit, _, name = line.partition("\t")
+        if name == ref:
+            commits.append(commit)
+    return commits
+
+
 def _git(repository: Path, timeout: float, *args: str, stable_locale: bool = False) -> subprocess.CompletedProcess[str]:
     command = ["git", "-C", str(repository), *args]
     environment = {**os.environ, "LC_ALL": "C"} if stable_locale else None
@@ -77,6 +87,11 @@ def _git(repository: Path, timeout: float, *args: str, stable_locale: bool = Fal
                     _ = child.wait()
             raise
         return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
+
+
+def _ref_is_absent(repository: Path, timeout: float, destination: str, ref: str) -> bool:
+    result = _git(repository, timeout, "ls-remote", "--exit-code", "--heads", "--", destination, ref)
+    return result.returncode in (0, 2) and not advertised_commits(result.stdout, ref)
 
 
 def delete(repository: Path, destination: str, ref: str, expected: str, *,
@@ -128,24 +143,21 @@ def _delete(repository: Path, destination: str, ref: str, expected: str, timeout
             target, _, status = fields.partition("\t")
             if flag == "!" and target in (f"(delete):{ref}", f":{ref}"):
                 rejections.add(status)
-        if distinguish_lease and rejections & {
-            "[remote rejected] (incorrect old value provided)",
-            "[remote rejected] (reference does not exist)",
-        }:
+        if distinguish_lease and "[remote rejected] (incorrect old value provided)" in rejections:
             return StaleLease(f"delete failed or branch moved; {failure_detail(pushed)}")
         stale = "[rejected] (stale info)" in rejections
         missing = "remote ref does not exist" in pushed.stderr
-        if stale or missing or (not distinguish_lease and "stale info" in pushed.stdout):
+        missing_during_push = distinguish_lease and "[remote rejected] (reference does not exist)" in rejections
+        if stale or missing or missing_during_push or (not distinguish_lease and "stale info" in pushed.stdout):
             if expected_push_url:
                 targets = [expected_push_url]
             else:
                 urls = _git(repository, timeout, "remote", "get-url", "--push", "--all", destination)
                 targets = urls.stdout.splitlines() if urls.returncode == 0 else [destination]
-            if targets and all(_git(repository, timeout, "ls-remote", "--exit-code", "--heads", "--", target, ref)
-                               .returncode == 2 for target in targets):
+            if targets and all(_ref_is_absent(repository, timeout, target, ref) for target in targets):
                 return Absent()
         detail = f"delete failed or branch moved; {failure_detail(pushed)}"
-        if distinguish_lease and stale:
+        if missing_during_push or (distinguish_lease and stale):
             return StaleLease(detail)
         return Kept(detail, RetentionCause.GIT_FAILURE)
     except (OSError, ValueError, subprocess.SubprocessError) as error:

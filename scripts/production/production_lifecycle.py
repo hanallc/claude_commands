@@ -546,8 +546,7 @@ def _wrap_origin_tip(production: Production, ref: str) -> str | staff.OriginBran
     if result.returncode == 2:
         return staff.OriginBranchAbsent()
     _ = good(result, "retire")
-    tips = [line.partition("\t")[0] for line in result.stdout.split("\n")
-            if line.partition("\t")[2] == ref]
+    tips = origin_deletion.advertised_commits(result.stdout, ref)
     if not tips:
         return staff.OriginBranchAbsent()
     if len(tips) != 1 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tips[0]):

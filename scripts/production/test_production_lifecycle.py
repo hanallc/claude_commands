@@ -1366,14 +1366,15 @@ esac
                           mock.patch.object(origin_deletion, "_git", side_effect=at_push)):
                         result = self.run_lifecycle("wrap", "--no-ci")
                     origin_tip = self.git("ls-remote", "--heads", "origin", ref)
-                    if change == "absent":
+                    if change in ("absent", "reference does not exist"):
                         self.assert_step(result, "ok")
                         self.assertEqual(origin_tip, "")
+                        self.assertFalse(self.alpha.exists())
+                        self.assertFalse(self.beta.exists())
+                        self.assertIn("PRODUCTION — wrapped", self.doc.read_text())
                         continue
                     expected = f"{advanced}\t{ref}"
-                    if change == "reference does not exist":
-                        expected = ""
-                    elif change == "other ref rejected":
+                    if change == "other ref rejected":
                         expected = f"{alpha}\t{ref}"
                     self.assertEqual(origin_tip, expected)
                     self.assertEqual(self.git("ls-remote", "--heads", "origin", "beta-branch"),
@@ -1396,8 +1397,35 @@ esac
                             self.assertIn("retirement is pending", result.stdout)
                             if change == "stale lease":
                                 self.assertIn("stale info", result.stdout)
-                            if change in ("incorrect old value provided", "reference does not exist"):
+                            if change == "incorrect old value provided":
                                 self.assertIn(change, result.stdout)
+
+    def test_wrap_completes_when_origin_ref_disappears_during_push(self) -> None:
+        self.running()
+        alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
+        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        ref = "refs/heads/alpha-branch"
+        suffix = f"refs/heads/archive/{ref}"
+        _ = self.git("update-ref", suffix, alpha, cwd=self.origin)
+        hook = self.origin / "hooks/pre-receive"
+        self.write(hook, "\n".join((
+            "#!/bin/sh",
+            "while read -r old new ref; do",
+            f'  if [ "$ref" = "{ref}" ]; then',
+            f'    [ "$old" = "{alpha}" ] || exit 1',
+            '    git update-ref -d "$ref" "$old" || exit 1',
+            "  fi",
+            "done",
+            "",
+        )))
+        hook.chmod(0o755)
+
+        result = self.run_lifecycle("wrap", "--no-ci")
+
+        self.assert_step(result, "ok")
+        self.assertEqual(self.git("ls-remote", "--heads", "origin", ref), f"{alpha}\t{suffix}")
+        self.assertFalse(self.alpha.exists())
+        self.assertIn("PRODUCTION — wrapped", self.doc.read_text())
 
     def test_wrap_keeps_unmerged_protected_ref_and_ignores_suffix_match(self) -> None:
         self.running()

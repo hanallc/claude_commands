@@ -1501,8 +1501,7 @@ def retired_origin_tip(run: git_merge_tree.GitRunner, ref: str) -> str | staff.O
     origin = run("ls-remote", "--exit-code", "--heads", "origin", ref)
     if origin.returncode not in (0, 2):
         raise OSError(retirement_failure(origin))
-    advertised = [line.partition("\t")[0] for line in origin.stdout.split("\n")
-                  if line.partition("\t")[2] == ref]
+    advertised = origin_deletion.advertised_commits(origin.stdout, ref)
     if not advertised:
         return staff.OriginBranchAbsent()
     if len(advertised) != 1 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", advertised[0]):
