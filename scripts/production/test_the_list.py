@@ -326,8 +326,8 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(list(the_list.log_field_changes(saved, include_tags=True))[-1], {"tags": (build, flow)})
         self.assertEqual(list(the_list.log_field_changes(saved))[-1], {})
 
-    def previous_list_reader(self) -> PreviousListReader:
-        revision = "9f48ce4ef2:scripts/production/the_list.py"
+    def previous_list_reader(self, commit: str = "9f48ce4ef2") -> PreviousListReader:
+        revision = f"{commit}:scripts/production/the_list.py"
         old_source = subprocess.check_output(
             ["git", "show", revision], cwd=Path(__file__).resolve().parents[2], text=True)
         module = ModuleType("scripts.production.previous_the_list")
@@ -3085,6 +3085,94 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual(self.command(command, item.id, "--review", identities[0], "--source", "morty"),
                     (1, "", f"the_list: {item.id}: reopen the Closed item before changing it\n"))
                 self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+
+    def test_change_verdict_report_moves_the_saved_item_to_working(self) -> None:
+        item = self.add(changes={"state": the_list.ItemState.WAITING_FOR_NATE})
+        key = "runner/C11"
+        for words in ("Check the margin.", "Check the left margin."):
+            with self.subTest(words=words):
+                report = the_list.ListReport(the_list.ReportKind.CHANGE, key, words)
+                destination = the_list.file_change_verdict_report(item.id, key, words, title=item.title)
+                self.assertEqual(destination, investigation.ListDestination(MORTY.id, item.number))
+                filed = the_list.load(MORTY.id, item.id)
+                self.assertEqual(filed.report, report)
+                self.assertEqual(filed.state, the_list.ItemState.WORKING)
+
+    def test_previous_reader_loads_the_exact_change_verdict_words(self) -> None:
+        previous = self.previous_list_reader("89975e5e99")
+        item = self.add()
+        key = "runner/C11"
+        single = "Check the margin."
+        multiple = single + "\r\n\nKeep the second paragraph."
+        for words, note in ((single, f"Does not work for {key}: {single}"),
+                            (multiple, f"Does not work (multiline) for {key}: {json.dumps(multiple)}")):
+            with self.subTest(words=words):
+                _ = the_list.file_change_verdict_report(item.id, key, words, title=item.title)
+
+                old_item = previous.load(MORTY.id, item.id)
+                self.assertEqual(old_item.log[-1].what, note)
+                verdict = the_list.load(MORTY.id, item.id).log[-1].what
+                assert isinstance(verdict, the_list.ChangeVerdict)
+                self.assertEqual((verdict.evidence_key, verdict.words), (key, words))
+
+    def test_repeat_change_link_skips_only_unrelated_damaged_items(self) -> None:
+        item = self.add()
+        unrelated = self.add()
+        key = "runner/C11"
+        linked = the_list.link(MORTY.id, item.id, (key,), source="test")
+        folder = the_list.folder(MORTY.id)
+        target = folder / f"{item.id}.md"
+        damaged = folder / f"{unrelated.id}.md"
+        before = target.read_bytes(), target.stat().st_mtime_ns
+        original = damaged.read_bytes()
+        _ = damaged.write_bytes(original + b"\xff")
+
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(the_list.link(MORTY.id, item.id, (key,), source="test"), linked)
+        self.assertEqual((target.read_bytes(), target.stat().st_mtime_ns), before)
+
+        keys = json.dumps(json.dumps([key])).encode()
+        _ = damaged.write_bytes(original.replace(b'reviews: "[]"', b"reviews: " + keys) + b"\xff")
+        with self.assertRaisesRegex(the_list.IncompleteListScan, unrelated.id):
+            _ = the_list.link(MORTY.id, item.id, (key,), source="test")
+        self.assertEqual((target.read_bytes(), target.stat().st_mtime_ns), before)
+
+    def test_change_verdict_keeps_the_legacy_pick_for_two_open_or_closed_holders(self) -> None:
+        for number, state in enumerate((the_list.ItemState.NEW, the_list.ItemState.CLOSED), start=11):
+            with self.subTest(state=state):
+                key = f"runner/C{number}"
+                first = self.add()
+                second = self.add()
+                _ = the_list.link(MORTY.id, first.id, (key,), source="test")
+                path = the_list.folder(MORTY.id) / f"{first.id}.md"
+                original = path.read_bytes()
+                _ = the_list.link(MORTY.id, second.id, (key,), source="test")
+                _ = path.write_bytes(original)
+                if state is the_list.ItemState.CLOSED:
+                    _ = the_list.close(MORTY.id, first.id, "Finished", source="test")
+                    _ = the_list.close(MORTY.id, second.id, "Finished", source="test")
+
+                words = "Check the margin."
+                destination = the_list.file_change_verdict_report(second.id, key, words, title=first.title)
+
+                self.assertEqual(destination, investigation.ListDestination(MORTY.id, first.number))
+                saved = the_list.load(MORTY.id, first.id)
+                self.assertEqual((saved.state, saved.reviews), (state, (key,)))
+                self.assertEqual(saved.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
+                self.assertEqual(the_list.load(MORTY.id, second.id).reviews, (key,))
+
+    def test_unlink_removes_the_primary_change_item_link(self) -> None:
+        item = self.add()
+        reviews = self.root / "change-review"
+        reviews.mkdir()
+        path = reviews / "change-review - runner.md"
+        _ = path.write_text("## To review\n\n| # | Change | Item |\n| --- | --- | --- |\n"
+                            + f"| C11 | Primary change | {item.id} |\n| C12 | Another change | L99 |\n")
+        keys = ("runner/C11", "runner/C12")
+        item = the_list.link(MORTY.id, item.id, keys, source="test")
+        with patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(reviews)}):
+            self.assertEqual(self.command("unlink", item.id, "--review-key", keys[0], "--source", "morty"), (0, "", ""))
+        self.assertEqual(the_list.load(MORTY.id, item.id).reviews, (keys[1],))
 
     def test_review_link_ignores_a_producer_directory(self) -> None:
         folder = self.root / "producer"
