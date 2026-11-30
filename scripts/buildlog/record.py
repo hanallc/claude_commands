@@ -135,7 +135,7 @@ def sync_config() -> dict[str, str]:
     from scripts.lib import conf
 
     source = ("build_targets" if os.environ.get("CONF_DIR")
-              else Path(__file__).resolve().parents[2] / "config/build_targets.conf")
+              else conf.repository_root() / "config/build_targets.conf")
     return conf.read(source).values()
 
 

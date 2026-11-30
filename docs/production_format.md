@@ -219,6 +219,9 @@ Retire records a removed worktree in staff and parks `.unit.toml` under the fixe
 It releases holds, reservations, and Mac claims.
 It stops worker agents and retains their rows, native conversations, and stopped panes for restore.
 `/agents resume NAME --retired` restores the worktree and resumes the director and its retained workers.
+
+`agents retire NAME --remove-record` removes the records for a retired unit.
+Removing a retired unit record also removes its worker rows.
 The showrunner asks the user yes or no before it runs `--retired`.
 
 A retired unit keeps its staff row. The status script, the waits and the stall watch
@@ -287,11 +290,21 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
 
    1. Run `git fetch origin`, then `git merge --no-ff origin/main` on the tip.
       Push the join commit. Do not fetch again before step 3.
-   2. Run the affected tests of the join through the queue, with no `--module`:
-      `~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo ~/.claude --commit <join> -- ./scripts/lib/py scripts/production/gate.py --affected`.
-      The selector finds each module that imports, embeds, copies or reads a
-      changed file. Do not choose the modules by hand. Single cases do not
-      replace this run.
+   2. Set `JOIN_COMMIT` to the join commit hash.
+      Start the affected tests as one detached run. Omit `--module`.
+
+      ```sh
+      ~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
+        --session-dir "${SESSION_DIR}" --kind python-tests --label "Checkpoint affected gate" -- \
+        ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+        --repo ~/.claude --commit "${JOIN_COMMIT}" -- \
+        ./scripts/lib/py scripts/production/gate.py --affected
+      ```
+
+      The selector finds each module that imports, embeds, copies or reads a changed file.
+      Do not choose the modules by hand. Single cases do not replace this run.
+      Resume at step 3 when the result message arrives.
+      See [Targeted tests](as-built/merge-gate-and-test-speed.md#targeted-tests).
    3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/fixture_conf_keys.py --repo ~/.claude --base origin/main --tip <join>`.
       It names each literal test fixture of a config file that lacks a key
       the row adds. Add the key to each named fixture.
