@@ -423,6 +423,55 @@ class AnswerSourceTests(unittest.TestCase):
             with self.subTest(answer=type(exchanges[1].answer).__name__, filing=filing):
                 self.assertIs(the_list.question_filing_state(exchanges, filing), state)
 
+    def partly_filed_staff_question(self, key: str) -> tuple[list_exchange.Exchange, ...]:
+        """File only the read follow-up of a closed staff question, as the old migrate did."""
+        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which runner?", START, ASKER.id, list_exchange.Nate.USER,
+            list_exchange.QuestionWithoutAnswer.CLOSED)
+        followup = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "What is the delta?", FIRST_REPLY, list_exchange.Nate.USER,
+            ASKER.id, list_exchange.ExchangeAnswer("Two minutes.", READ, list_exchange.AnswerRead.READ))
+        with the_list.lock_exchange_source(key) as source:
+            _ = the_list.file_exchanges(source, (followup,), followup.question, linked=the_list.NextNumber.AVAILABLE,
+                                        owner=ASKER.id, members=staff.snapshot())
+        return prompt, followup
+
+    def test_filing_a_closed_prompt_closes_a_working_question_to_nate(self) -> None:
+        key = "question/staff/partly-filed.md"
+        prompt, followup = self.partly_filed_staff_question(key)
+        item = the_list.load(KEEPER.id, "L1")
+        self.assertIs(item.state, the_list.ItemState.WORKING)
+        self.assertTrue(the_list.closed_question_left_working(replace(item, filed_exchanges=(
+            list_exchange.FiledExchange.from_exchange(prompt), *item.filed_exchanges))))
+        with the_list.lock_exchange_source(key) as source:
+            _ = the_list.file_exchanges(source, (prompt, followup), prompt.question, linked=the_list.NextNumber.AVAILABLE,
+                                        owner=ASKER.id, members=staff.snapshot())
+        closed = the_list.load(KEEPER.id, "L1")
+        self.assertIs(closed.state, the_list.ItemState.CLOSED)
+        self.assertFalse(the_list.closed_question_left_working(closed))
+
+    def test_move_open_closes_a_working_question_to_nate_with_a_closed_prompt(self) -> None:
+        key = self.native("left-working", {"since": FILED, "text": "Change the CI", "question": "Which runner?",
+            "followups": [{"followup": "What is the delta?", "reply": "Two minutes."}]}, status="closed")
+        inventory = answer_sources.read_exchanges(self.review, members=MEMBERS)
+        exchanges = tuple(exchange for exchange in inventory.exchanges if exchange.source_key == key)
+        followup = next(exchange for exchange in exchanges if exchange.exchange_id == "followup:1")
+        # Rebuild the old live path: the follow-up files alone, then the original question leaves the item Working.
+        with patch.object(the_list, "closed_question_left_working", return_value=False):
+            for group in ((followup,), exchanges):
+                with the_list.lock_exchange_source(key) as source:
+                    _ = the_list.file_exchanges(source, group, followup.question, linked=the_list.NextNumber.AVAILABLE,
+                                                owner=ASKER.id, members=MEMBERS)
+        self.assertIs(the_list.load(KEEPER.id, "L1").state, the_list.ItemState.WORKING)
+        self.assertEqual(self.move_open(apply=False), (0, f"questions to move: 1\n  {key} Change the CI\n"))
+        result, applied = self.move_open(apply=True)
+        self.assertEqual(result, 0)
+        self.assertIn(f"  {key} Change the CI -> {KEEPER.id}/L1", applied)
+        self.assertIs(the_list.load(KEEPER.id, "L1").state, the_list.ItemState.CLOSED)
+        before = self.files()
+        self.assertEqual(self.move_open(apply=True), (0, "questions to move: 0\n"))
+        self.assertEqual(self.files(), before)
+
     def test_linked_question_migrates_on_its_parked_row(self) -> None:
         key = self.native("linked", {"since": FILED, "text": "Select a plan", "question": "Which plan?"})
         item = the_list.add(KEEPER.id, "Review the plan", owner=OWNER.id, source="nate", changes={
@@ -3680,7 +3729,9 @@ class AnswerSourceTests(unittest.TestCase):
         hidden = visible = 0
         unknown_with_copy = unknown_without_copy = 0
         for number in range(1, 65):
-            with self.subTest(case=number):
+            case_state = self.state / f"case-{number}"
+            with (self.subTest(case=number),
+                  patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(case_state)})):
                 historical_tag = choices.choice(("", "historical"))
                 reply_tag = question_path.answer_log_id(historical_tag) if historical_tag and choices.choice((True, False)) else ""
                 log = (ReviewLog(START, "nate", "question: Which side?", historical_tag),
@@ -3794,6 +3845,37 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertGreater(visible, 0)
         self.assertGreater(unknown_with_copy, 0)
         self.assertGreater(unknown_without_copy, 0)
+
+        # File identical replies from different investigations in one List.
+        reply = (ReviewLog(FIRST_REPLY, OWNER.id, "Answer: East."),)
+        reports: dict[str, review_items.ReviewItem] = {}
+        for number in (2, 4):
+            key = self.legacy_report(number, reply, answer="East.",
+                                     kind=investigation.InvestigationKind.INVESTIGATION)
+            path = investigation.review_record_path(OWNER.id, f"I{number}")
+            record = investigation.read_review_record(path)
+            item = review_items.investigation_item(record, MEMBERS, path)
+            reports[key] = item
+            with patch.object(review_items, "read_current", return_value=item):
+                answer_sources.file_saved_review(item, MEMBERS)
+        rows = the_list.records(KEEPER.id)
+        self.assertCountEqual(
+            [(exchange.source_key, exchange.answerer, exchange.answer.text, exchange.answer.time)
+             for row in rows for exchange in row.filed_exchanges
+             if isinstance(exchange.answer, list_exchange.ExchangeAnswer)],
+            [(key, OWNER.id, "East.", FIRST_REPLY) for key in reports],
+        )
+        projected_reports = answer_sources.apply_review_handoffs(list(reports.values()), user_zone(), members=MEMBERS)
+        handoffs = {item.key: item.exchange_handoff for item in projected_reports}
+        for key in reports:
+            (row, exchange), = ((row, exchange) for row in rows for exchange in row.filed_exchanges
+                                 if exchange.source_key == key)
+            destination = investigation.ListDestination(KEEPER.id, row.number)
+            actual = the_list.confirmed_exchanges(key, destination, row.filed_exchanges)
+            self.assertEqual(actual, {exchange}, key)
+            handoff = handoffs[key]
+            hides_card = isinstance(handoff, review_items.FiledReviewExchange) and handoff.hides_card
+            self.assertTrue(hides_card, key)
 
     def test_shared_verifier_applies_conflicts_to_all_reply_proofs(self) -> None:
         tag = "Q1"

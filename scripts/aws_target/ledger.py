@@ -923,6 +923,10 @@ class LedgerUnavailable(ValueError):
     """Evidence cannot establish a safe spending decision."""
 
 
+class SpendingInputsChanged(LedgerUnavailable):
+    """A cost file changed while the spending check read it, so a new read gives the answer."""
+
+
 class LedgerLockBusy(LedgerUnavailable):
     """The cost ledger lock remained busy until the deadline."""
 
@@ -3366,7 +3370,7 @@ def _read_spending_bytes(path: Path, version: _SpendingFileVersion) -> bytes:
         content = stream.read()
         if _SpendingFileVersion.from_stat(os.fstat(stream.fileno())) == version:
             return content
-    raise LedgerUnavailable(f'{path.name} changed during the spending check')
+    raise SpendingInputsChanged(f'{path.name} changed during the spending check')
 
 
 @dataclass(frozen=True)
@@ -3604,6 +3608,8 @@ class GateSpendingReader:
                             hana_attempts=source.hana_attempts.copy(), gate_quota_refusals=source.gate_quota_refusals.copy())
             _read_hana_exclusions(state, self._book.directory)
             return GateSpendingSnapshot(state, saved.version, self._read_launch_history())
+        except SpendingInputsChanged:
+            raise
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             raise LedgerUnavailable(f"ledger evidence is unavailable: {error}") from error
 
@@ -3652,7 +3658,7 @@ class GateSpendingReader:
             if len(content) != version.size - start or after != version:
                 if keep_snapshot_on_append and saved is not None and start > 0 and after.grew_from(version):
                     return saved.history
-                raise LedgerUnavailable(f'{path.name} changed during the spending check')
+                raise SpendingInputsChanged(f'{path.name} changed during the spending check')
         current = _SpendingFileRead(version, prior.with_appended_rows(tuple(_ordinary_launch_rows(content.decode()))))
         if saved is None and len(versions) == 4:
             del versions[next(iter(versions))]
@@ -3710,7 +3716,7 @@ class GateSpendingReader:
                     launches.version if isinstance(launches, _SpendingFileRead) else launches)
                 or self._book.bill_paths() != tuple(self._charge_files)
                 or any(_spending_file_version(path) != saved.version for path, saved in self._charge_files.items())):
-            raise LedgerUnavailable('Cost files changed during the spending check')
+            raise SpendingInputsChanged('Cost files changed during the spending check')
 
 
 def spending_guard(settings_path: Path, directory: Path, purpose: SpendingPurpose = "admission", *,

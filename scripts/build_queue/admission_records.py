@@ -7,6 +7,7 @@ from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+import json
 import math
 import os
 import re
@@ -25,7 +26,7 @@ from scripts.build_queue import remote_use as remote
 from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, HAND_MADE, VERIFY_VERBS as VERIFY_VERBS,
     GateJobNotRecorded, NotVerifyCall as NotVerifyCall, StepJob, VerifyCall as VerifyCall,
     VerifyStep as VerifyStep, VerifyVerb as VerifyVerb)
-from scripts.build_queue.snapshot_codec import select_queue_name
+from scripts.build_queue.snapshot_codec import parse_snapshot_value, select_queue_name, snapshot_value
 from scripts.build_queue.scope_activity import (EmptyBuildScope, IdleService, LiveBuildRun, NoLiveBuildRun,
     NotServiceSlice, RunningServiceJob, ScopeProcesses, ServiceJobState)
 
@@ -34,6 +35,7 @@ from scripts.build_targets.target_config import LocalRequired, StepRoute
 from scripts.buildlog import parse
 from scripts.buildlog.store import host_name
 from scripts.lib import conf, copy_record
+from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.copy_record import COPY_ERROR_STATUS as COPY_ERROR_STATUS, CopyError as CopyError
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.process_stat import PROC_ROOT, process_fields
@@ -1207,7 +1209,7 @@ class EstimateExpired:
 
 
 @dataclass(frozen=True)
-class NatedevHeld:
+class HomeHeld:
     """A step waits for the release of a natedev hold."""
     holder: str
     purpose: str
@@ -1226,7 +1228,7 @@ class HeadAdmissionStatus:
 
 WaitReason = (StartSpacingWait | PressureUnavailable | EstimateExpired | NeedsMemory | BehindHead | GpuSlotWait
               | RunLimitWait | HeadAdmissionStatus | ReadyForAdmission | ReadingUnavailable | MemoryPressure | TokenWaitingWaiter
-              | NatedevHeld | BuildSpaceHold | placement.CargoFolderWait)
+              | HomeHeld | BuildSpaceHold | placement.CargoFolderWait)
 
 
 @dataclass(frozen=True)
@@ -1238,7 +1240,7 @@ class MachineChoiceWait:
 WaitingStepReason = WaitReason | MachineChoiceWait
 
 
-def held_text(wait: NatedevHeld) -> str:
+def held_text(wait: HomeHeld) -> str:
     if wait.holder and wait.purpose:
         return f"natedev is held by {wait.holder} for {wait.purpose}; waiting for release"
     return f"{wait.holder} holds natedev" if wait.holder else "natedev is held"
@@ -1356,11 +1358,121 @@ class WaitingStep:
     what: str = field(default="", kw_only=True)
 
 
-class ConfirmedGuestRun(TypedDict):
-    """Identify a confirmed Mac Linux attempt in a queue reading."""
+GUEST_MEMORY_INTERVAL_SECONDS = 5
+GUEST_MEMORY_MAX_AGE_SECONDS = 3 * GUEST_MEMORY_INTERVAL_SECONDS
 
-    target: Literal["mac-linux"]
+
+class GuestMemoryReport(TypedDict):
     attempt: str
+    resident_bytes: int
+
+
+class GuestMemorySample(GuestMemoryReport):
+    read_at: float
+
+
+@dataclass(frozen=True)
+class ConfirmedGuestMemory:
+    """Bind the reading to its confirmed guest attempt."""
+
+    attempt: str
+    resident_bytes: int
+    read_at: float
+
+
+@dataclass(frozen=True)
+class GuestMemoryUnavailable:
+    """There is no fresh memory reading for the confirmed guest attempt."""
+
+
+@dataclass(frozen=True)
+class GuestCpuCountUnavailable:
+    """There is no vCPU count for the confirmed guest attempt."""
+
+
+@dataclass(frozen=True)
+class ConfirmedGuest:
+    """Keep the confirmed attempt with its memory reading and vCPU count."""
+
+    attempt: str
+    memory: ConfirmedGuestMemory | GuestMemoryUnavailable = GuestMemoryUnavailable()
+    vcpus: int | GuestCpuCountUnavailable = GuestCpuCountUnavailable()
+
+    def __post_init__(self) -> None:
+        if isinstance(self.memory, ConfirmedGuestMemory) and self.memory.attempt != self.attempt:
+            raise ValueError("guest memory does not match the confirmed attempt")
+
+
+def parse_guest_memory_report(data: bytes | bytearray) -> GuestMemoryReport:
+    return cast(GuestMemoryReport, parse_snapshot_value(cast(object, json.loads(data)), GuestMemoryReport))
+
+
+def guest_memory_path(sidecar: Path) -> Path:
+    return progress.progress_path(sidecar, "guest-memory.json")
+
+
+def guest_memory_fresh(read_at: float, now: float) -> bool:
+    return 0 <= now - read_at < GUEST_MEMORY_MAX_AGE_SECONDS
+
+
+def read_guest_memory(sidecar: Path, attempt: str, now: float
+                      ) -> ConfirmedGuestMemory | GuestMemoryUnavailable:
+    try:
+        raw = cast(object, json.loads(guest_memory_path(sidecar).read_bytes()))
+        sample = cast(GuestMemorySample, parse_snapshot_value(raw, GuestMemorySample))
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+        return GuestMemoryUnavailable()
+    if (sample["attempt"] == attempt and sample["resident_bytes"] >= 0
+            and guest_memory_fresh(sample["read_at"], now)):
+        return ConfirmedGuestMemory(**sample)
+    return GuestMemoryUnavailable()
+
+
+class GuestCpuCount(TypedDict):
+    attempt: str
+    jobs: int
+
+
+def publish_guest_cpu_count(sidecar: Path, attempt: str, jobs: int) -> None:
+    record = GuestCpuCount(attempt=attempt, jobs=jobs)
+    atomic_sample(progress.progress_path(sidecar, "guest-cpus.json"), json.dumps(record))
+
+
+def read_guest_cpu_count(sidecar: Path, attempt: str) -> int | GuestCpuCountUnavailable:
+    try:
+        raw = cast(object, json.loads(progress.progress_path(sidecar, "guest-cpus.json").read_bytes()))
+        record = cast(GuestCpuCount, parse_snapshot_value(raw, GuestCpuCount))
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+        return GuestCpuCountUnavailable()
+    if record["attempt"] == attempt and record["jobs"] > 0:
+        return record["jobs"]
+    return GuestCpuCountUnavailable()
+
+
+def publish_guest_use(sidecar: Path, attempt: str, use: remote.RemoteUse) -> None:
+    """Record the attempt and the remote use in the same file."""
+    record = cast(dict[str, object], snapshot_value(use))
+    atomic_sample(remote.use_path(sidecar), json.dumps({**record, "attempt": attempt}, separators=(",", ":")))
+
+
+def read_guest_use(sidecar: Path, attempt: str, *, consumed_at: float
+                   ) -> tuple[remote.RemoteUse | remote.NoRemoteUse, int | GuestCpuCountUnavailable]:
+    """Read VM memory and recover vCPUs only from the same attempt."""
+    unknown = GuestCpuCountUnavailable()
+    try:
+        raw = cast(dict[str, object], json.loads(remote.use_path(sidecar).read_bytes()))
+        use = cast(remote.RemoteUse, parse_snapshot_value(raw, remote.RemoteUse))
+    except FileNotFoundError:
+        return remote.NoRemoteUse("the remote run has not reported its use"), unknown
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+        return remote.NoRemoteUse("the remote use record is unreadable"), unknown
+    if "attempt" not in raw:
+        if use.at < consumed_at:
+            return remote.NoRemoteUse("the remote use record predates the guest launch"), unknown
+        return use, unknown
+    if raw["attempt"] != attempt:
+        return remote.NoRemoteUse("the remote use record is for a different attempt"), unknown
+    return use, use.vcpus if isinstance(use.vcpus, int) and use.vcpus > 0 else unknown
 
 
 @dataclass(frozen=True)
@@ -1382,7 +1494,7 @@ class RunningStep:
     assignment_target: str = field(default="", kw_only=True)
     placement_candidates: tuple[placement.CandidateEligibility, ...] = field(default=(), kw_only=True)
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
-    confirmed_guest_run: ConfirmedGuestRun | None = field(default=None, kw_only=True)
+    confirmed_guest: ConfirmedGuest | None = field(default=None, kw_only=True)
     counter: progress.ProgressCounter | progress.NoCounter = field(default_factory=progress.NoCounter, kw_only=True)
     remote_use: remote.RemoteUse | remote.NoRemoteUse = field(default=remote.NOT_READ, kw_only=True)
     mac_placement: str = field(default="", kw_only=True)
@@ -2277,10 +2389,32 @@ class ActiveGate:
 ACTIVE_GATES: ContextVar[tuple[ActiveGate, ...]] = ContextVar("active_gate_checkouts", default=())
 
 
+class CopyAdmissionRefused(CopyError):
+    """The staff authority did not admit the copy owner."""
+
+
 def checked_owner(owner: str) -> str:
     if not OWNER.fullmatch(owner):
         raise CopyError(f"{owner!r}: owner must match [a-z0-9][a-z0-9_-]*")
     return owner
+
+
+def precheck_copy_owner(owner: str) -> None:
+    """Check current copy ownership without taking the staff slot."""
+    try:
+        staff.precheck_copy_owner(owner)
+    except (staff.StaffRefused, staff.StaffUnreadable) as error:
+        raise CopyAdmissionRefused(str(error)) from error
+
+
+@contextmanager
+def copy_owner_admission(owner: str) -> Generator[None]:
+    """Check ownership and keep any acquired staff slot through publication."""
+    try:
+        with staff.copy_owner_admission(owner):
+            yield
+    except (staff.StaffRefused, staff.StaffUnreadable) as error:
+        raise CopyAdmissionRefused(str(error)) from error
 
 
 def recorded_owner(source: Path, *,
@@ -2458,7 +2592,7 @@ def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> 
             return "estimate expired"
         case ReadingUnavailable():
             return reason.reason
-        case NatedevHeld():
+        case HomeHeld():
             return held_text(reason)
         case MemoryPressure():
             return "memory pressure"

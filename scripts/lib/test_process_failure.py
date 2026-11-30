@@ -8,6 +8,7 @@ from pathlib import Path
 import unittest
 
 from scripts.lib.process_failure import failure_detail
+from scripts.lib.source_scan_test_support import module_nodes
 
 
 STREAM_FALLBACK = re.compile(r"^([A-Za-z_][A-Za-z_0-9.]*)\.(stderr|stdout)\.strip\(\) or "
@@ -29,7 +30,7 @@ def starts_with_a_strip(node: ast.BoolOp) -> bool:
 def tree_stream_fallbacks(tree: ast.AST) -> list[int]:
     """Give the line of each failure expression that discards one captured stream for the other."""
     lines: list[int] = []
-    for node in ast.walk(tree):
+    for node in module_nodes(tree):
         if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) and starts_with_a_strip(node):
             matched = STREAM_FALLBACK.match(ast.unparse(node))
             if matched and matched[2] != matched[3]:

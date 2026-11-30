@@ -521,7 +521,7 @@ def stop_with_restart_notice(
         _ = register(recipient)
     with build_hold.release_lock() as held:
         if not any(active.key == holder.key and active.since == holder.since
-                   for active in build_hold.natedev_holds(build_hold.holder_directory()).in_force):
+                   for active in build_hold.home_holds(build_hold.holder_directory()).in_force):
             return False
         request_id = uuid.uuid4().hex if isinstance(entry, dict) else ""
         if request_id:
@@ -560,7 +560,7 @@ def stop_waiting_run(
     process = run.process
     identity = process.identity
     holder_directory = build_hold.holder_directory()
-    holders = build_hold.natedev_holds(holder_directory).in_force
+    holders = build_hold.home_holds(holder_directory).in_force
     if holder not in holders:
         return RunIdentityChanged(run)
 
@@ -592,7 +592,7 @@ def stop_waiting_run(
         return build_hold.process_start_time(identity.pid, proc_root) == identity.start_time
 
     def verify_gate(run: DetachedRun) -> bool:
-        if build_hold.natedev_holds(holder_directory).in_force != holders:
+        if build_hold.home_holds(holder_directory).in_force != holders:
             return False
         if not gate_is_current() or not supervisor_is_current(run) or kept(process) or kept(run.supervisor):
             return False
@@ -646,7 +646,7 @@ def clear_queued_runs(proc_root: Path) -> None:
     if isinstance(claims, build_hold.ClaimsUnreadable):
         print(f"claims unreadable; clear waits: {claims.reason}", file=sys.stderr)
         return
-    holders = build_hold.natedev_holds(build_hold.holder_directory()).in_force
+    holders = build_hold.home_holds(build_hold.holder_directory()).in_force
     stop_queued_runs(processes, holders, os.getuid(), os.getpid(), claims.identities, proc_root)
 
 
@@ -667,7 +667,7 @@ def stop_queued_runs(
             continue
         if before is not None and int(identity.start_time) >= before[decision.holder.key]:
             continue
-        current = build_hold.natedev_holds(build_hold.holder_directory()).in_force
+        current = build_hold.home_holds(build_hold.holder_directory()).in_force
         if current != tuple(holders):
             return
         result = stop_waiting_run(WaitingRun(decision.process, decision.owner), decision.holder, processes, proc_root,
@@ -1308,7 +1308,7 @@ def run(
         retry_after: dict[Path, datetime] = {}
         sent: set[Path] = set()
         while True:
-            holders = build_hold.natedev_holds(holder_directory).in_force
+            holders = build_hold.home_holds(holder_directory).in_force
             if not holders:
                 shutil.rmtree(directory / "overdue-notices", ignore_errors=True)
                 return 0
@@ -1332,7 +1332,7 @@ def run(
             for decision in decide_builds(processes, holders, uid, enforcer_pid, claimed):
                 if isinstance(decision, WouldStopBuild):
                     # Recheck the holder set in case a release or another hold followed the table read.
-                    current_holders = build_hold.natedev_holds(holder_directory).in_force
+                    current_holders = build_hold.home_holds(holder_directory).in_force
                     if not current_holders:
                         shutil.rmtree(directory / "overdue-notices", ignore_errors=True)
                         return 0
@@ -1356,7 +1356,7 @@ def decision_lines(decisions: Sequence[BuildDecision]) -> list[str]:
 
 
 def report(proc_root: Path, directory: Path, *, drain: bool = False) -> list[str]:
-    holders = build_hold.natedev_holds(directory).in_force
+    holders = build_hold.home_holds(directory).in_force
     lines = [f"kept by {holder.name}: pid {run.pid}, start {run.start_time}"
              for holder in holders for run in build_hold.live_kept_runs(holder, proc_root)]
     processes = read_processes(proc_root, os.getuid())
@@ -1370,7 +1370,7 @@ def report(proc_root: Path, directory: Path, *, drain: bool = False) -> list[str
 def scan(proc_root: Path, holder_directory: Path, uid: int, enforcer_pid: int,
          cgroup_root: Path = build_hold.SYSTEM_CGROUP_ROOT) -> None:
     began = time.monotonic()
-    holders = build_hold.natedev_holds(holder_directory).in_force
+    holders = build_hold.home_holds(holder_directory).in_force
     processes = read_processes(proc_root, uid, cgroup_root)
     claims = claimed_processes(proc_root) if holders else build_hold.LiveClaims(frozenset())
     if isinstance(claims, build_hold.ClaimsUnreadable):

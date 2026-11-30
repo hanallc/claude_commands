@@ -7500,11 +7500,18 @@ def _finish_run(args: argparse.Namespace) -> None:
         raise SystemExit(f"{session_dir}: run end remains pending. {result.reason}.")
 
 
+def _open_run_record() -> staff.StaffSnapshot:
+    """Read the retained record; a Mac tick then sends no staff read to natedev. end_run reads the authority."""
+    try:
+        return staff.local_snapshot()
+    except staff.StaffAbsent:
+        return staff.initial_snapshot()
+
+
 def _recover_run_ends(args: argparse.Namespace) -> None:
-    record = staff.initial_snapshot()
     root = pass_recorder.arg_string(args, "root")
-    runs = (unit_runs.run_folders(root) if root else
-            list(dict.fromkeys(row.run.path for row in record.rows if isinstance(row.run, staff.OpenRun))))
+    runs = (unit_runs.run_folders(root) if root else list(dict.fromkeys(
+        row.run.path for row in _open_run_record().rows if isinstance(row.run, staff.OpenRun))))
     for run in runs:
         try:
             _ = end_run(run, RetryRunEnd.RECOVER)
