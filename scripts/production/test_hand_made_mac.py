@@ -121,7 +121,7 @@ class MacAttemptTests(AttemptCase):
         self.assertEqual((status, self.output.getvalue()), (0, b"mac ran\n"))
         self.assertEqual(self.mac.copies, [(self.repo, "mac-host")])
         command = self.mac.commands[0]
-        self.assertEqual(command[:4], ["ssh", "-o", "BatchMode=yes", "mac-host"])
+        self.assertEqual(command[:-1], ["ssh", *eligibility.mac_ssh_options(), "mac-host"])
         for text in ("fixture-episode/attempt-mac", MIRROR, hashlib.sha256(SCRIPT.encode()).hexdigest(), "check.py"):
             self.assertIn(text, command[-1])
         self.assertEqual((self.line.closed, self.line.given_back, self.line.entered), ([("mac", 0, "")], [], []))
