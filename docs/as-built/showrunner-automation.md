@@ -22,8 +22,9 @@ The showrunner uses those results to decide the next action.
   `Production` holds `doc`, `name`, `merge_branch`, `checkout`, `log` and `zone`.
   It also retains the resolved staff row as `owner`.
   `ProductionDocument` holds an unbound document; `for_owner` produces a `Production`.
-  The reader takes `Merge branch`, `Showrunner checkout` and `Log` from that document.
-  `Log` must remain relative to the showrunner checkout.
+  The reader takes `Merge branch` and `Log` from that document.
+  `session_staff.showrunner_folder` reads the document's Git top level.
+  Resolve `Log` from that folder.
 
 Staff supplies unit membership, order, names, parents, and locations.
 Git supplies the current branch.
@@ -260,7 +261,7 @@ Removal tools protect both checkouts and their branches.
 Sync refuses incoming paths that overlap the live document, LOG, or notes.
 
 - **Origin ancestry:** The checkpoint must occur on an origin branch. The command fetches and checks the unit's Branch first. If necessary, it fetches all origin heads. Machine-readable fetch output identifies current origin refs. Stale tracking refs cannot certify a checkpoint. Neither ancestry checks nor worktree cleanup prune shared refs. This also applies when the checkout normally fetches one branch. The ancestry line names the containing branch. Without a containing branch, the result stays `commit is not on origin`. Scope, conflict checks, and merging use the submitted checkpoint hash. The overlap report checks other units' branches and dirty worktrees. It excludes the submitting unit. Push preparation, publication, batch preparation, and promotion fetch explicit refspecs before they read full origin ref names.
-- **Inputs:** The showrunner staff row supplies the production name and document path. Unit staff rows supply the worktrees. `.unit.toml` supplies each plan. The document supplies `Merge branch`, `Showrunner checkout`, `Log`, and `Merge tests`. It also supplies `Known flakes` and `Known flaky tests`. Flakes name packages. Flaky tests use the form `` `<path::test>`, `<path::test>` ``. `Push` selects `validate_and_push` by default, or `git`. `Promote` accepts `<checkout>[, mac <path>]`. Its type is `NoPromotion | PromoteTo(checkouts, MacCheckout | NoMac)`.
+- The showrunner staff row supplies the production name and document path. Git supplies the document's checkout. Unit staff rows supply the worktrees. `.unit.toml` supplies each plan. The document supplies `Merge branch`, `Log`, and `Merge tests`. It also supplies `Known flakes` and `Known flaky tests`. Flakes name packages. Flaky tests use the form `` `<path::test>`, `<path::test>` ``. `Push` selects `validate_and_push` by default, or `git`. `Promote` accepts `<checkout>[, mac <path>]`. Its type is `NoPromotion | PromoteTo(checkouts, MacCheckout | NoMac)`.
 
 - **Input rules.** A code checkpoint needs a `--review-trial` line and a one-line `--delivers`; a shrink refuses `--delivers`.
   [Review regime records](review-regime-trial.md) define the line.
@@ -1278,7 +1279,7 @@ An unstaffed session requires an explicit native id and an explicit unit name.
     A finished phase counts as merged through checkpoint ancestry, a successful result for its unit and phase, or a matching merge subject.
     A finished phase also counts as merged when main has a non-merge commit with the same author time and subject as its checkpoint.
     The board reads main's non-merge commits once per render and caches each unresolved checkpoint's identity check.
-    The production document's `Showrunner checkout` supplies the repository for main and carried-commit checks.
+    The Git checkout that contains the staff document supplies the repository for main and carried-commit checks.
     A named phase dependency uses its owning production's checkout.
     The board caches repository evidence and shares copied-checkpoint decisions with dependencies.
     Exact successful results and matching merge subjects resolve open checkpoints before additional Git checks.

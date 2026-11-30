@@ -263,6 +263,9 @@ class ProtectedDeletionTests(unittest.TestCase):
         _ = git(repo, "remote", "add", "origin", str(origin))
         _ = git(repo, "worktree", "add", "-qb", "integration", str(tree))
         _ = git(repo, "push", "-q", "origin", "main", "integration")
+        detached = self.root / "detached-production"
+        _ = git(self.root, "clone", "-q", str(origin), str(detached))
+        _ = git(detached, "switch", "--detach", "main")
         doc = repo / "fixture-production-live.md"
         enrolled_document(doc, repo, tree, "integration")
         local = staff_remote.local_machine()
@@ -317,16 +320,17 @@ class ProtectedDeletionTests(unittest.TestCase):
                 config = repo / ".git/config"
                 _ = restore.callback(config.write_bytes, config.read_bytes())
                 upstream = other_origin if case == "unrelated repository with the same origin ref" else origin
-                host = other_host if upstream == other_origin else local
+                host = other_host if upstream == other_origin or case == "unresolved enrolled registration" else local
                 location = staff.WrappedDoc(host, doc) if case == "wrapped registration" else staff.LiveDoc(host, doc)
                 _ = staff.set_doc(owner.id, location)
                 unresolved_id = ""
                 if case == "unresolved registration":
-                    unresolved = self.root / "unresolved.md"
+                    unresolved = detached / "production.md"
                     _ = unresolved.write_text("# Unresolved registration\n")
                     unresolved_id = str(fixture_member("showrunner", name="unresolved", doc=staff.LiveDoc(local, unresolved)).id)
-                    _ = staff.set_doc(owner.id, staff.WrappedDoc(local, self.root / "retained.md"))
-                    _ = (self.root / "retained.md").write_text("- **Merge branch:** retained\n")
+                    retained_doc = detached / "retained.md"
+                    _ = retained_doc.write_text("- **Merge branch:** retained\n")
+                    _ = staff.set_doc(owner.id, staff.WrappedDoc(local, retained_doc))
                 if case == "unresolved enrolled registration":
                     _ = doc.write_text("\n".join(line for line in doc.read_text().splitlines()
                                                 if "Merge branch" not in line))

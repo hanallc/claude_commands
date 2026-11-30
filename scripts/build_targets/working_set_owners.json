@@ -1,10 +1,5 @@
 {
   "generated_on": "2026-10-29",
-  "sources": [
-    "docs/plans/builds-production.md",
-    "docs/plans/linus-production.md",
-    "docs/plans/sdlc-production.md"
-  ],
   "rules": [
     {
       "path": "scripts/buildlog/mac_idle.py",

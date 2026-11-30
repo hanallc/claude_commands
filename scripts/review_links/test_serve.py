@@ -3673,8 +3673,7 @@ addEventListener('DOMContentLoaded', async () => {
                 original_images = (new_item_dialog.PastedImage("image/png", PNG),) if scenario == "native-recovery" else ()
                 later_owner = None
                 if scenario in ("transfer-two-reopen", "other-damaged-reopen"):
-                    other_doc = case.fixture.temporary / "other.md"
-                    _ = other_doc.write_text(case.fixture.production.read_text())
+                    other_doc = case.fixture.production_copy("other")
                     other = fixture_member("showrunner", name="other", doc=staff.LiveDoc(local_machine(), other_doc))
                     # Make the older item's marker sort first.
                     owner, later_owner = sorted((owner, other), key=lambda row: row.id)
@@ -3740,8 +3739,7 @@ addEventListener('DOMContentLoaded', async () => {
                     target = owner
                     transfer_at_lock = None
                     if scenario.startswith("transfer"):
-                        parent_doc = case.fixture.temporary / "successor.md"
-                        _ = parent_doc.write_text(case.fixture.production.read_text())
+                        parent_doc = case.fixture.production_copy("successor")
                         target = fixture_member("showrunner", name="successor",
                                                 doc=staff.LiveDoc(local_machine(), parent_doc))
                         transfer = prepare_transfer(sources, target)
@@ -8482,9 +8480,10 @@ addEventListener('DOMContentLoaded', async () => {
         vault = self.root.parent / "vault"
         issues = vault / "restored" / "notes"
         issues.mkdir(parents=True)
+        _ = subprocess.run(["git", "init", "-q", str(vault)], check=True, capture_output=True)
         doc = vault / "restored" / "production.md"
         _ = doc.write_text("# Restored\n> **Status: PRODUCTION — running.**\n\n"
-                           + f"- **Merge branch:** main\n- **Showrunner checkout:** `{vault}`\n"
+                           + "- **Merge branch:** main\n"
                            + f"- **Log:** log.md\n- **Proposals:** `{issues}`\n")
         owner = fixture_member("showrunner", name="restored-vault", doc=staff.LiveDoc(local_machine(), doc))
         producer = fixture_member("producer", name="restored-state")
@@ -8556,10 +8555,11 @@ addEventListener('DOMContentLoaded', async () => {
 
         vault = self.root.parent / "vault"
         vault.mkdir()
+        _ = subprocess.run(["git", "init", "-q", str(vault)], check=True, capture_output=True)
         folder = vault / "notes"
         document = vault / "production.md"
         _ = document.write_text("# Restored\n> **Status: PRODUCTION — running.**\n\n"
-                                + f"- **Merge branch:** main\n- **Showrunner checkout:** `{vault}`\n"
+                                + "- **Merge branch:** main\n"
                                 + f"- **Log:** log.md\n- **Proposals:** `{folder}`\n")
         owner = fixture_member("showrunner", name="ownerless-question", doc=staff.LiveDoc(local_machine(), document))
         members = staff.StaffSnapshot((owner,))
@@ -8597,9 +8597,11 @@ addEventListener('DOMContentLoaded', async () => {
     def test_server_moves_proofs_before_a_waiting_wrap(self) -> None:
         from scripts.review_links.test_review_submissions import request
 
-        parent_doc, child_doc = (self.root.parent / f"{role}.md" for role in ("parent", "child"))
+        checkout = self.root.parent / "checkout"
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
+        parent_doc, child_doc = (checkout / f"{role}.md" for role in ("parent", "child"))
         text = ("# Showrunner\n> **Status: PRODUCTION — running.**\n\n"
-                + f"- **Merge branch:** main\n- **Showrunner checkout:** `{self.root.parent}`\n- **Log:** log.md\n")
+                + "- **Merge branch:** main\n- **Log:** log.md\n")
         _ = parent_doc.write_text(text)
         _ = child_doc.write_text(text)
         parent = fixture_member("showrunner", name="wrap-parent", doc=staff.LiveDoc(local_machine(), parent_doc))
@@ -9155,8 +9157,7 @@ addEventListener('DOMContentLoaded', async () => {
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         key = 'page-owner/C1'
         form = case.card_body(cache.get(), key, 'works', 'The fixture passes.')
-        doc = case.fixture.temporary / 'destination.md'
-        _ = doc.write_text(case.fixture.production.read_text())
+        doc = case.fixture.production_copy("destination")
         new_owner = fixture_member('showrunner', name='destination', doc=staff.LiveDoc(local_machine(), doc))
         _ = staff.move(case.fixture.unit.id, staff.ReportsTo(new_owner.id))
         complete = threading.Event()

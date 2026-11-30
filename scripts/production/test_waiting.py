@@ -339,7 +339,7 @@ class WaitingTests(unittest.TestCase):
         self.write(self.doc, "\n".join((
             "# Production — example", "", "> **Status: PRODUCTION — running.** Example.",
             "", "## Production Context", "", "- **Merge branch:** `production`",
-            f"- **Showrunner checkout:** `{self.checkout}`", "- **Showrunner session:** showrunner-example",
+            "- **Showrunner session:** showrunner-example",
             "- **Log:** `production.log`", "- **User zone:** America/Los_Angeles",
             "- **Updates:** every 15 minutes", "",
             "", "## Production rules", "", "- Merge each phase and push the merge branch.", "",

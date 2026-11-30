@@ -3403,7 +3403,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         root = self.root / "reviews"
         doc = self.root / "sdlc.md"
         listing = self.root / f"{change_review.PREFIX}sdlc.md"
-        _ = doc.write_text(f'# Production\n- **Showrunner checkout:** `{self.root}`\n- **Change review:** `{listing}`\n')
+        _ = doc.write_text(f'# Production\n- **Change review:** `{listing}`\n')
         _ = listing.write_text(change_review.BODY.replace("\n## Reviewed",
             f"| C1 | Check the change | {NOW.date().isoformat()} | Read the result. |\n\n## Reviewed"))
         key = "sdlc/C1"
@@ -3471,9 +3471,11 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
     def linked_response_documents(self) -> tuple[bytes, bytes]:
         """Render the List and its linked Response from private records."""
         root = self.root / "reviews"
-        doc = self.root / "sdlc.md"
+        checkout = self.root / "checkout"
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
+        doc = checkout / "sdlc.md"
         _ = doc.write_text('# Production\n> **Status: PRODUCTION — running.**\n'
-                           + f'- **Showrunner checkout:** `{self.root}`\n- **Proposals:** `{self.root / "proposals"}`\n'
+                           + f'- **Proposals:** `{self.root / "proposals"}`\n'
                            + '- **Merge branch:** main\n- **Log:** progress.log\n')
         owner = replace(OWNER, doc=staff.LiveDoc(local_machine(), doc))
         members = staff.StaffSnapshot((MORTY, owner))
@@ -3702,7 +3704,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         root = self.root / "reviews"
         doc = self.root / "sdlc.md"
         listing = self.root / f"{change_review.PREFIX}sdlc.md"
-        _ = doc.write_text(f'# Production\n- **Showrunner checkout:** `{self.root}`\n- **Change review:** `{listing}`\n')
+        _ = doc.write_text(f'# Production\n- **Change review:** `{listing}`\n')
         now = datetime.now(UTC)
         title = "Check the complete title of a linked review that opens in the List with its own header and controls"
         instructions = "Open the linked change." + " Read each field before you answer." * 36
