@@ -17,8 +17,6 @@ from scripts.lib.session_paths import sessions_directory
 from scripts.message import session_records
 from scripts.production import staff
 
-# staff.runtime_id stops at the same depth: a longer chain is not one session's process tree.
-CHAIN_LIMIT = 32
 # Codex names its processes codex and codex-code-mode; a worker runs below them.
 CODEX_PROCESS_PREFIX = "codex"
 
@@ -93,7 +91,10 @@ def _session_id(sessions: Path, pid: int, start: str) -> str:
 def caller_role(pid: int, *, proc: Path, sessions: Path, member: MemberReader) -> CallerRole:
     """Walk up from the peer process to the first Claude session and read its staff kind."""
     current = pid
-    for _ in range(CHAIN_LIMIT):
+    seen: set[int] = set()
+    # The walk ends at init; the seen set stops a parent loop in an unreadable or changing tree.
+    while current > 1 and current not in seen:
+        seen.add(current)
         process = _process_stat(proc, current)
         if process is None:
             return NotShowrunner("a process that is gone or unreadable")
@@ -106,8 +107,6 @@ def caller_role(pid: int, *, proc: Path, sessions: Path, member: MemberReader) -
             if row.kind != "showrunner":
                 return NotShowrunner(f"the {row.kind} {row.name}")
             return ShowrunnerCaller(row.name)
-        if process.parent <= 1:
-            break
         current = process.parent
     return NotShowrunner("no Claude session on its process chain")
 
