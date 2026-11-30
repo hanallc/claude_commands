@@ -7457,13 +7457,17 @@ class PaneRunDeliveryTests(unittest.TestCase):
     def test_remote_staff_lookup_failure_precedes_the_result_checkpoint(self) -> None:
         record = self.record(self.fixture.parent, "remote-staff-lookup")
         path = Path(record["log"]).with_suffix(".json")
+        membership = staff.snapshot()
         error = f"{staff.OWNER_MACHINE} not reached"
+
         def fail_lookup(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             self.assertIn("show --snapshot", command[-1])
             self.assertNotIn("delivery", worker_lifecycle.read_json_object(path))
             return subprocess.CompletedProcess(command, 255, stdout="", stderr="connection lost")
 
-        with (patch.object(staff, "is_owner", return_value=False),
+        # Keep the fixture's local read separate from the remote staff read.
+        with (patch.object(staff, "local_snapshot", return_value=membership),
+              patch.object(staff, "is_owner", return_value=False),
               patch.object(subprocess, "run", side_effect=fail_lookup) as remote,
               patch.object(send, "send") as push):
             self.assertEqual(detached_runs.deliver(record, detached_runs.CompletedCommand(7)),

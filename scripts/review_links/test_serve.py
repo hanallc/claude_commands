@@ -7349,6 +7349,57 @@ addEventListener('DOMContentLoaded', async () => {
   check(wordsBox(504).value===words,'Closing the overlay keeps the Tell draft.');
 """), linked_items=True)
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
+    def test_browser_version_notice_tell_keeps_the_card_visible_during_undo(self) -> None:
+        with capture_sender("send_to_staff") as send:
+            _ = self.check_version_notice_browser(version_probe(br"""
+  const studio=()=>document.querySelector('iframe[data-console-page="studio"]');
+  const card=()=>document.querySelector('iframe[data-version-card]');
+  const toast=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
+  const frame=studio();
+  await until(()=>frame.contentDocument.readyState==='complete' &&
+   frame.contentDocument.querySelector('[data-number="504"]'),'The Studio did not open.');
+  const page=frame.contentDocument,win=frame.contentWindow;
+  const openRow=()=>page.querySelector('[data-number="504"]');
+  const visibleRows=()=>page.querySelectorAll('tbody[data-list-item]:not([hidden])');
+  const producer=CSS.escape('staff:'+openRow().dataset.producer);
+  page.querySelector('[data-filter-row="producer"] [data-filter-value="'+producer+'"]').click();
+  check(visibleRows().length===51,'The producer filter must show 51 items.');
+  const tell=(realm,item,words)=>{
+   const form=realm.recordDetails(item).querySelector('[data-feedback-form]');
+   form.elements.words.value=words;
+   form.elements.words.dispatchEvent(new realm.Event('input',{bubbles:true}));
+   form.querySelector('[value="tell"]:enabled').click();
+  };
+  openRow().querySelector('.list-toggle').click();
+  tell(win,openRow(),'Tell from the row.');
+  await until(toast,'Tell from the row did not show Undo.');
+  check(toast().previousElementSibling.textContent==='Sent to morty.','Tell from the row names the recipient.');
+  await until(()=>win.recordIsOpen(openRow()) &&
+   win.recordDetails(openRow()).textContent.includes('Tell from the row.'),'Tell did not save in the open row.');
+  await publish();
+  const link=()=>document.querySelector('a[data-version-item$="/L504"]');
+  await until(link,'The notice did not load.');
+  link().click();
+  const dialog=()=>card()?.contentDocument.querySelector('[data-version-list-dialog][open]');
+  const item=()=>dialog()?.querySelector('[data-number="504"]');
+  await until(item,'The notice item did not open.');
+  const list=item().closest('[data-list]');
+  tell(card().contentWindow,item(),'Tell from the notice.');
+  await until(toast,'Tell from the notice did not show Undo.');
+  const empty=()=>dialog()?.querySelector('[data-empty]:not([hidden])');
+  check(!empty() && item().getClientRects().length,'The notice must show its item during Undo.');
+  await until(()=>!list.isConnected && dialog()?.textContent.includes('Tell from the notice.'),
+   'The notice did not refresh after Tell.');
+  check(!empty() && item().getClientRects().length,'The notice must show its saved item.');
+  dialog().querySelector('[data-close]').click();
+  await until(()=>!card(),'Close did not dismiss the saved item.');
+  check(studio().contentDocument===page && visibleRows().length===51,'Close keeps the filtered Studio.');
+"""), undo_seconds=2, extra_items=49)
+        tells = [cast(str, call.args[2]) for call in send.call_args_list]
+        self.assertTrue(any(words.endswith("Tell from the row.") for words in tells))
+        self.assertTrue(any(words.endswith("Tell from the notice.") for words in tells))
+
     def test_version_notice_probe_closes_firefox_when_watcher_start_fails(self) -> None:
         handler = self.server.RequestHandlerClass
         failure = RuntimeError("The watcher did not start.")
@@ -7374,7 +7425,8 @@ addEventListener('DOMContentLoaded', async () => {
 
     def check_version_notice_browser(self, probe: bytes, *, allow_proof: bool = False, hold_review: bool = False,
                                      linked_items: bool = False, item_tag: the_list.Tag | None = None,
-                                     undo_seconds: int | None = None, setup: bytes = b"") -> tuple[version_notice.Notice, Path]:
+                                     undo_seconds: int | None = None, setup: bytes = b"",
+                                     extra_items: int = 0) -> tuple[version_notice.Notice, Path]:
         self.server.verified_tailscale_address = "127.0.0.1"
         case = self.review_fixture(changes=1)
         keeper = fixture_member("producer", name="morty")
@@ -7412,6 +7464,9 @@ addEventListener('DOMContentLoaded', async () => {
                 if linked_items:
                     _ = the_list.update(keeper.id, item.id, {"related_to": (492,)}, source="nate")
             changes.append(version_notice.Change(number, f"{keeper.id}/{item.id}", title))
+        for number in range(600, 600 + extra_items):
+            _ = the_list.add(keeper.id, f"Producer item {number}", owner=the_list.UnassignedOwner.NATE,
+                             source="nate", number=number, changes={})
         notice = version_notice.Notice("b" * 40, tuple(reversed(changes)))
         state = case.root / version_notice.FILE
         results: queue.Queue[list[str] | int] = queue.Queue()
