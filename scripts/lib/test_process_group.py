@@ -29,6 +29,7 @@ from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib import process_group
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.lib.shell_test_support import refusing_bash_startup, shell_functions
+from scripts.lib.source_scan_test_support import module_nodes
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment
 from scripts.message import darwin_test_processes as darwin
@@ -137,7 +138,7 @@ def group_signal_findings(path: Path, relative: Path, source: str, tree: ast.Mod
         tree = ast.parse(source, filename=str(path)) if tree is None else tree
         direct_names = {"killpg"}
         names: list[ast.Name] = []
-        for node in ast.walk(tree):
+        for node in module_nodes(tree):
             if isinstance(node, ast.ImportFrom):
                 for alias in node.names:
                     if alias.name == "killpg":

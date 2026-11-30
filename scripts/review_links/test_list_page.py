@@ -1801,6 +1801,58 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
             narrow = cast(dict[str, object], self.title_eval(browser, reach))
             self.assertIs(narrow["inCell"], True, narrow)
 
+    def title_mouse(self, browser: Chrome, kind: str, point: list[float]) -> None:
+        _ = browser.command("Input.dispatchMouseEvent", {
+            "type": kind, "x": point[0], "y": point[1], "button": "left", "buttons": 0 if kind == "mouseReleased" else 1,
+            "clickCount": 0 if kind == "mouseMoved" else 1,
+        }, browser.session)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_title_drag_selects_part_and_keeps_the_item_open(self) -> None:
+        item = self.add("Select this Studio title with a drag", number=1)
+        # Points at the caret before "Studio", before "title", and outside the box on the State cell.
+        points = """
+(() => {
+ const row=titleRow(1),field=row.querySelector('[data-title-editor] input'),input=field.getBoundingClientRect();
+ const state=row.querySelector('[data-label="State"]').getBoundingClientRect();
+ const ctx=document.createElement('canvas').getContext('2d');ctx.font=getComputedStyle(field).font;
+ const x=text=>input.left+parseFloat(getComputedStyle(field).paddingLeft)+ctx.measureText(text).width+1,y=input.top+input.height/2;
+ return {start:[x('Select this '),y],inside:[x('Select this Studio '),y],out:[state.left+state.width/2,y],
+         row:[state.left+state.width/2,state.top+8]};
+})()
+"""
+        selection = """
+(() => {
+ const field=titleRow(1).querySelector('[data-title-editor] input');
+ return {open:recordIsOpen(titleRow(1)) && !titleRow(1).querySelector('[data-title-editor]').hidden,
+         text:field ? field.value.slice(field.selectionStart,field.selectionEnd) : null};
+})()
+"""
+        with self.studio_title_browser() as browser:
+            _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
+            _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
+            at = cast(dict[str, list[float]], self.title_eval(browser, points))
+            self.assertEqual(self.title_eval(browser, """
+(() => {
+ const field=titleRow(1).querySelector('[data-title-editor] input');
+ return [document.activeElement===field,field.selectionStart,field.selectionEnd,field.value.length];
+})()
+"""), [True, 36, 36, 36])
+            for end, selected in (("inside", "Studio "), ("out", "Studio title with a drag")):
+                with self.subTest(end=end):
+                    # The first drag follows the pencil at once; a later one starts with a click off the selection.
+                    if end == "out":
+                        self.title_mouse(browser, "mousePressed", at["start"])
+                        self.title_mouse(browser, "mouseReleased", at["start"])
+                    self.title_mouse(browser, "mousePressed", at["start"])
+                    self.title_mouse(browser, "mouseMoved", at[end])
+                    self.title_mouse(browser, "mouseReleased", at[end])
+                    self.assertEqual(self.title_eval(browser, selection), {"open": True, "text": selected})
+            self.title_mouse(browser, "mousePressed", at["row"])
+            self.title_mouse(browser, "mouseReleased", at["row"])
+            self.assertIs(self.title_eval(browser, "!recordIsOpen(titleRow(1))"), True)
+        self.assertEqual(the_list.load(MORTY.id, item.id), item)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_saves_title_and_undo_restores_it(self) -> None:
         _ = self.studio_avatars(MORTY.id)
@@ -1846,7 +1898,10 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
                titleRow(1).querySelector('[data-edit-title]') &&
                recordDetails(titleRow(1)).querySelector('[data-feedback-form]'))
 """)
-                    _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
+                    _ = self.title_eval(browser, """
+ titleRow(1).querySelector('[data-edit-title]').click();
+ titleRow(1).querySelector('[name="title"]').select();
+""")
                     _ = browser.command("Input.insertText", {"text": revised}, browser.session)
                     _ = self.title_eval(browser, """
 (() => {
@@ -6246,7 +6301,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const show=value=>document.querySelector('[data-filter-row="show"] button[data-filter-value="'+value+'"]');
- for(const [chip,number,label] of [['questions',1,'Waiting for nate'],['working',2,'Working'],['answers',3,'Answered']]){
+ for(const [chip,number,label] of [['questions',1,'Waiting for nate'],['producer-answering',2,'Working'],['answers',3,'Answered']]){
   show(chip).click();await paint();
   check(row(number).querySelector('[data-label="State"] .list-state').textContent===label,'The row shows '+label+'.');
   check([1,2,3].filter(index=>!row(index).hidden).join()===String(number),'Only the matching item appears under '+chip+'.');
@@ -8866,6 +8921,22 @@ document.body.append(result);
             "latest_status": "The page reads the saved records.", "done_when": "The checks pass.",
             "evidence": evidence,
             "eta": the_list.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2))})
+
+    def test_text_search_skips_pasted_file_paths(self) -> None:
+        request = ('Enhancement: "/Users/n/Library/Application Support/CleanShot/media/media_0H5d749vtV/Shot 23.59.png"'
+                   " and ~/scratch/run749/log.txt - show the region in the tooltip; use /new_item for each")
+        item = the_list.add(MORTY.id, "Region in the tooltip", owner=OWNER.id, number=7, source="nate",
+                            changes={"state": the_list.ItemState.WORKING, "latest_status": request})
+        root = self.root / "reviews"
+
+        def shown(words: str) -> bool:
+            markup = list_page.render(root, include_counts=False, query=urlencode({"q": words})).decode()
+            row = re.search(rf'<tbody data-list-item data-key="[^"]+/{item.id}"([^>]+)>', markup)
+            assert row is not None
+            return not row[1].endswith(" hidden")
+
+        self.assertEqual({words: shown(words) for words in ("749", "cleanshot", "scratch", "show the region", "/new_item")},
+                         {"749": False, "cleanshot": False, "scratch": False, "show the region": True, "/new_item": True})
 
     def fixture_items(self) -> list[the_list.ListItem]:
         paused = self.add("Shared documentation structure", the_list.ItemState.PAUSED, number=41)

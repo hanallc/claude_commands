@@ -123,7 +123,7 @@ class Chrome(Browser):
                  # A Chrome stopped before it unlinks a shared memory file leaves that file. TMPDIR goes with the test.
                  "--disable-dev-shm-usage", "--disable-background-networking",
                  "--no-first-run", "--allow-file-access-from-files", "--remote-debugging-pipe",
-                 f"--user-data-dir={root / 'chrome'}", "about:blank"], log, os.environ)
+                 f"--user-data-dir={root / 'chrome'}", "about:blank"], log, shared_browser_environment())
         super().__init__(process, sockets)
         with self.stop_on_error():
             writer = process.stdin
@@ -311,8 +311,7 @@ class Firefox(Browser):
         profile = root / "firefox"
         profile.mkdir()
         _ = (profile / "user.js").write_text(
-            'user_pref("marionette.port", 0);\n'
-            + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
+            FIREFOX_TEST_PREFS + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
         with (root / "firefox.log").open("wb") as log:
             process = subprocess.Popen(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
@@ -491,6 +490,22 @@ class MarionetteFirefox(Browser):
     @contextmanager
     def page(self, destination: str, width: int, height: int, *, dark: bool = False,
              reduced_motion: bool = False) -> Generator[None]:
+        with self._page(destination, width, height, dark, reduced_motion, ""):
+            yield
+
+    @contextmanager
+    def single_origin_page(self, destination: str, width: int, height: int, *, dark: bool = False,
+                           reduced_motion: bool = False) -> Generator[None]:
+        """Open a clean tab for a probe whose requests stay on one loopback origin."""
+        url = urlsplit(destination)
+        if url.scheme != "http" or url.hostname != "127.0.0.1" or url.port is None:
+            raise ValueError(f"Expected a loopback probe with a port: {destination}")
+        with self._page(destination, width, height, dark, reduced_motion, f"http://127.0.0.1:{url.port}"):
+            yield
+
+    @contextmanager
+    def _page(self, destination: str, width: int, height: int, dark: bool, reduced_motion: bool,
+              probe_origin: str) -> Generator[None]:
         with self.stop_on_error():
             _ = self.command("Marionette:SetContext", {"value": "chrome"})
             cleared = cast(dict[str, object], self.command("WebDriver:ExecuteAsyncScript", {
@@ -501,10 +516,15 @@ Services.prefs.setIntPref("ui.prefersReducedMotion", arguments[1]);
 if (arguments[2]) Services.prefs.setIntPref("ui.useOverlayScrollbars", 1);
 else Services.prefs.clearUserPref("ui.useOverlayScrollbars");
 const flags = Ci.nsIClearDataService;
-Services.clearData.deleteData(
-    flags.CLEAR_COOKIES | flags.CLEAR_DOM_STORAGES | flags.CLEAR_ALL_CACHES | flags.CLEAR_HISTORY,
-    arguments[3]);
-""", "args": [int(dark), int(reduced_motion), int(width < FIREFOX_MIN_SHARED_WIDTH)],
+const data = flags.CLEAR_COOKIES | flags.CLEAR_DOM_STORAGES | flags.CLEAR_ALL_CACHES | flags.CLEAR_HISTORY;
+const origin = arguments[3], done = arguments[4];
+if (origin) {
+    const principal = Services.scriptSecurityManager.createContentPrincipalFromOrigin(origin);
+    Services.clearData.deleteDataFromPrincipal(principal, false, data, done);
+} else {
+    Services.clearData.deleteData(data, done);
+}
+""", "args": [int(dark), int(reduced_motion), int(width < FIREFOX_MIN_SHARED_WIDTH), probe_origin],
             }))
             if cleared["value"] != 0:
                 raise RuntimeError(f"Firefox could not clear profile data: {cleared['value']}")
@@ -686,6 +706,42 @@ def _close_page_chrome(key: tuple[str, ...], browser: PageChrome) -> None:
     browser.close()
     if _SharedPageChrome.browsers.get(key) is browser:
         del _SharedPageChrome.browsers[key]
+
+
+class _SharedChrome:
+    """Hold the fixture Chrome that the browser tests of this test module share."""
+
+    browser: Chrome | None = None
+
+
+def shared_chrome(case: unittest.TestCase) -> Chrome:
+    """Return the module's fixture Chrome; start it on first use and again after it stopped.
+
+    A Chrome start costs about 1 s of CPU. The cleanup of each test closes the extra tabs and clears cookies, cache,
+    storage and emulation, so a test sees no state of an earlier test.
+    """
+    browser = _SharedChrome.browser
+    if browser is not None and (browser.closed or group_leader_has_exited(browser.process)):
+        browser.close()
+        browser = None
+    if browser is None:
+        root = Path(tempfile.mkdtemp(prefix="fixture-chrome-"))
+        try:
+            browser = Chrome(root)
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+        unittest.addModuleCleanup(_close_shared_chrome, browser)
+        _SharedChrome.browser = browser
+    case.addCleanup(browser.close_test_pages)
+    return browser
+
+
+def _close_shared_chrome(browser: Chrome) -> None:
+    browser.close()
+    shutil.rmtree(browser.root, ignore_errors=True)
+    if _SharedChrome.browser is browser:
+        _SharedChrome.browser = None
 
 
 def firefox_until_complete(destination: str, complete: threading.Event, *,
@@ -1125,9 +1181,11 @@ window.fetch=async(url,options={})=>{
             thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
             thread.start()
             try:
-                case.assertTrue(firefox_until_complete(f'http://127.0.0.1:{server.server_port}/?page={identity}',
-                                                       complete, window_size=(1600, 900)),
-                                'Firefox did not post the status result.')
+                destination = f'http://127.0.0.1:{server.server_port}/?page={identity}'
+                browser = shared_firefox()
+                open_tab = browser.page if failed_markup else browser.single_origin_page
+                with open_tab(destination, 1600, 900):
+                    case.assertTrue(complete.wait(45), 'Firefox did not post the status result.')
             finally:
                 complete.set()
                 server.shutdown()

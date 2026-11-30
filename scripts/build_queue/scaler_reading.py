@@ -30,11 +30,12 @@ UNAVAILABLE_PROVIDER = "AWS availability is unavailable"
 SPENDING_UNAVAILABLE = "AWS spending evidence is unavailable."
 _PYTHON = Path(__file__).resolve().parents[1] / "lib" / "py"
 
-type Eligibility = placement.AllowedHost | placement.TemporaryExclusion
+type Eligibility = placement.AllowedHost | placement.TemporaryExclusion | placement.EvidenceNeeded
 
 
 class _Provider(Protocol):
-    def availability(self, *, mode: SuiteMode) -> placement.Available | placement.Unavailable: ...
+    def availability(self, *, mode: SuiteMode
+                     ) -> placement.Available | placement.Unavailable | placement.EvidenceNeeded: ...
 
 
 @dataclass(frozen=True)
@@ -60,7 +61,10 @@ class ScalerReadingFailed(Exception):
 
 def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int, *,
                       spending_reader: GateSpendingReader | None = None) -> Eligibility:
-    """Check one more AWS gate against the open bookings and the granted gates that their workers have yet to book."""
+    """Check one more AWS gate against the open bookings and the granted gates that their workers have yet to book.
+
+    A cost file that changes during the check gives no answer: the service starts a new check after one waiting pass.
+    """
     from scripts.aws_target import gate_dispatch, ledger as aws_ledger
     from scripts.aws_target.config import account_settings_path
     from scripts.build_targets import target_config
@@ -90,6 +94,8 @@ def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int, *,
                     continue
             evidence.gate_reservations.append(replace(offered, attempt=binding.claim.claim_id))
         reason = decide(account_settings_path(), offered)
+    except aws_ledger.SpendingInputsChanged as error:
+        return placement.EvidenceNeeded(str(error))
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
         return placement.TemporaryExclusion(f"{SPENDING_UNAVAILABLE} {error}")
     return placement.TemporaryExclusion(reason) if reason else placement.AllowedHost()
@@ -194,6 +200,8 @@ def _answer(provider: _Provider, request: _AvailabilityRequest | _SpendingReques
         return _Failure(str(error) or type(error).__name__)
     if isinstance(result, placement.Available):
         return placement.AllowedHost()
+    if isinstance(result, placement.EvidenceNeeded):
+        return result
     return placement.TemporaryExclusion(result.reason)
 
 
