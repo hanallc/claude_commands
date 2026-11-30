@@ -1199,12 +1199,54 @@ def _keeps_finished_result(record: Mapping[str, object], *, owner_gone: bool) ->
             or _confirmed_orphan_was_superseded(record))
 
 
+def _read_finished_result_ids(owner: staff.StaffRow, membership: staff.StaffSnapshot,
+                              delivered_ids: set[str]) -> set[str]:
+    """Find results with a later final reply in the owner's transcript."""
+    from scripts.agents import catch_up
+    from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START
+
+    read: set[str] = set()
+    awaiting_reply: set[str] = set()
+    try:
+        if owner.kind == "worker":
+            backend = membership.backends.get(owner.id, staff.BACKEND_UNAVAILABLE)
+            if isinstance(backend, staff.BackendUnavailable):
+                return read
+            source = worker_admission.transcript_source(owner, backend)
+        else:
+            source = catch_up.find_transcript(owner.current_session)
+        for entry in worker_admission.transcript_entries(source, set()):
+            if isinstance(entry, worker_admission.TornTranscriptRecord):
+                awaiting_reply.clear()
+            elif entry.startswith("assistant:\n"):
+                read.update(awaiting_reply)
+                awaiting_reply.clear()
+            elif entry.startswith("user:\n"):
+                body = entry.removeprefix("user:\n").strip()
+                if body.startswith(SCRIPT_ENVELOPE_START):
+                    if not body.endswith(SCRIPT_ENVELOPE_END):
+                        continue
+                    body = body.removeprefix(SCRIPT_ENVELOPE_START).removesuffix(SCRIPT_ENVELOPE_END)
+                _, _, result = ("\n" + body).partition("\nDetached run: ")
+                run_id, _, content = result.partition("\n")
+                if run_id in delivered_ids and content.strip():
+                    awaiting_reply.add(run_id)
+    except (catch_up.NoSavedTranscript, OSError, ValueError, subprocess.SubprocessError):
+        return set()
+    return read
+
+
+def _has_delivered_result(record: Mapping[str, object]) -> bool:
+    delivery = record.get("delivery")
+    return isinstance(delivery, str) and _result_delivery_accepted(delivery.removeprefix(INTERRUPTED_PASS_DELIVERY))
+
+
 def _prune_finished_locked(runs: Path) -> list[str]:
     """Delete settled finished runs while the caller holds the admission lock.
 
     Keep a worker result until the saved stage and reply prove completion.
     An accepted alert settles the result for a retired worker.
-    Keep another owner's result until that owner starts again.
+    Keep delivered results until the owner's transcript records a later reply.
     Keep stop notice evidence until the caller acknowledges the notice ID.
     """
     from scripts.build_hold.override_guard import SharedStateWriteRefused
@@ -1218,11 +1260,15 @@ def _prune_finished_locked(runs: Path) -> list[str]:
     records = [(path, raw) for path in sorted(runs.glob("*.json"))
                if (raw := worker_lifecycle.read_json_object(path)).get("run_id")]
     newest: dict[str, float] = {}
-    for _, raw in records:
+    delivered_ids: set[str] = set()
+    for path, raw in records:
         owner = str(raw.get("worker", ""))
         newest[owner] = max(newest.get(owner, 0.0), _number(raw.get("started_at"), 0.0))
+        if raw.get("status") == "finished" and _has_delivered_result(raw):
+            delivered_ids.add(path.stem)
     passes: dict[staff.StaffId, dict[str, object]] = {}
     settled: dict[staff.StaffId, bool] = {}
+    read_results: dict[staff.StaffId, set[str]] = {}
     removed: list[str] = []
     for path, raw in records:
         run_id = raw.get("run_id")
@@ -1252,11 +1298,23 @@ def _prune_finished_locked(runs: Path) -> list[str]:
                     continue
         elif (member is not None or not staff_id) and started >= newest[str(raw.get("worker", ""))]:
             continue
+        if run_id in delivered_ids and not owner_gone:
+            if member is None or membership is None:
+                continue
+            if member.id not in read_results:
+                read_results[member.id] = _read_finished_result_ids(member, membership, delivered_ids)
+            if run_id not in read_results[member.id]:
+                continue
         with record_lock(path):
             current = worker_lifecycle.read_json_object(path)
             if (current.get("run_id") != run_id or current.get("status") != "finished"
                     or current.get("staff_id", "") != staff_id or current.get("stop_notice_id")
                     or _keeps_finished_result(current, owner_gone=owner_gone)):
+                continue
+            # Delivery can change after the transcript check.
+            if (not owner_gone and _has_delivered_result(current)
+                    and (current.get("delivery") != raw.get("delivery")
+                         or current.get("delivered_at") != raw.get("delivered_at"))):
                 continue
             if _has_saved_cgroup(current) and not _command_has_ended(current, _integer(current.get("pid"))):
                 continue

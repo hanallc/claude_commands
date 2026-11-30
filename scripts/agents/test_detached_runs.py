@@ -116,6 +116,11 @@ def deliver_in_fixture(path: Path) -> int:
     return detached_runs.main(["deliver", str(path)])
 
 
+def append_transcript_message(path: Path, role: str, content: str) -> None:
+    entry = {"type": role, "message": {"role": role, "content": content}}
+    write_text_atomic(path, path.read_text() + json.dumps(entry) + "\n")
+
+
 class DetachedRunsTests(unittest.TestCase):
     root: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     session: Path  # pyright: ignore[reportUninitializedInstanceVariable]
@@ -664,7 +669,7 @@ class DetachedRunsTests(unittest.TestCase):
         path = worker_admission.transcript_source(row, observed)
         line = f"End your final reply with DONE {PASS_COMPLETION_ID}."
         entries = [{"type": "user", "message": {"role": "user", "content": text}}
-                 for text in (line, *(f"Detached run: {run_id}" for run_id in run_ids))]
+                 for text in (line, *(f"Detached run: {run_id}\nResult: PASS (exit 0)" for run_id in run_ids))]
         write_text_atomic(path, "".join(json.dumps(entry) + "\n" for entry in entries))
         progress_history.save_dispatch_delivery(self.session, "pass-1",
             pass_recorder.DispatchDelivery(line, PASS_COMPLETION_ID, str(self.session / "reply.md")))
@@ -673,8 +678,7 @@ class DetachedRunsTests(unittest.TestCase):
     def save_pass_receipt(self, *run_ids: str) -> None:
         path = self.save_pass_stage(*run_ids)
         reply = f"All checks are complete.\nDONE {PASS_COMPLETION_ID}"
-        entry = {"type": "assistant", "message": {"role": "assistant", "content": reply}}
-        write_text_atomic(path, path.read_text() + json.dumps(entry) + "\n")
+        append_transcript_message(path, "assistant", reply)
         write_text_atomic(self.session / "reply.md", reply + "\n")
 
     def run_files(self, run_id: str) -> list[str]:
@@ -997,6 +1001,46 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertTrue(path.exists())
         self.save_pass_receipt("later-result")
         self.assertEqual(detached_runs.prune_finished(path.parent), ["later-result"])
+
+    def assert_kept_until_result_reply(self, path: Path, transcript: Path) -> None:
+        append_transcript_message(transcript, "user", f"Detached run: {path.stem}-other\nResult: PASS (exit 0)")
+        append_transcript_message(transcript, "assistant", "I read the other result.")
+        self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        append_transcript_message(transcript, "user", script_prompt(f"Detached run: {path.stem}\nResult: PASS (exit 0)"))
+        self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        self.assertTrue(path.is_file())
+        self.assertTrue(path.with_suffix(".log").is_file())
+        append_transcript_message(transcript, "assistant", "I read the result.")
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_prune_keeps_an_unread_result_from_before_the_current_pass(self) -> None:
+        opened = time.time()
+        self.set_pass("active", opened)
+        transcript = self.save_pass_stage()
+        path = self.finished_run("older-result", started_at=opened - 1, delivery=f"sent: worker {WORKER} at w1:p1")
+        self.assert_kept_until_result_reply(path, transcript)
+
+    def test_prune_keeps_an_unread_worker_result_without_a_pass(self) -> None:
+        row = staff.local_snapshot().by_id(self.worker_id)
+        assert row is not None
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        path = self.finished_run("outside-pass", delivery="already delivered: outside-pass", pane_dispatch_id="")
+        self.assert_kept_until_result_reply(path, worker_admission.transcript_source(row, backend))
+
+    def test_prune_keeps_a_result_delivered_after_the_completed_pass_reply(self) -> None:
+        opened = time.time()
+        self.set_pass("completed", opened)
+        self.save_pass_receipt()
+        progress_history.save_hook_completion(self.session, "pass-1", progress_history.HookCompletion(
+            "completed", str(self.session / "reply.md"), pane_closed=True, finished=True))
+        row = staff.local_snapshot().by_id(self.worker_id)
+        assert row is not None
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        path = self.finished_run("late-result", started_at=opened + 1, delivery=f"sent: worker {WORKER} at w1:p1")
+        self.assert_kept_until_result_reply(path, worker_admission.transcript_source(row, backend))
 
     def test_prune_keeps_a_pending_push_without_a_completion_event(self) -> None:
         path = self.finished_run("pending-push", staff_id="retired-worker", completion_pending=False,
@@ -3559,10 +3603,18 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertIn("Result: PASS (exit 0)", self.notices[0][1])
         self.assertIn("Result: STOPPED (exit 143)", self.notices[1][1])
         _ = self.record(director, "later")
-        remaining = {path.stem for path in paths if path.exists()}
-        self.assertTrue(remaining)
-        self.assertEqual(set(detached_runs.prune_finished(self.run_dir / detached_runs.DETACHED_RUNS_DIR)), remaining)
-        self.assertTrue(all(not path.exists() for path in paths))
+        runs = self.run_dir / detached_runs.DETACHED_RUNS_DIR
+        self.assertEqual(detached_runs.prune_finished(runs), [])
+        self.assertTrue(all(path.is_file() and path.with_suffix(".log").is_file() for path in paths))
+        backend = staff.ClaudeBackend()
+        fixture_session(director.current_session, backend)
+        transcript = worker_admission.transcript_source(director, backend)
+        for _, message in self.notices:
+            append_transcript_message(transcript, "user", script_prompt(message))
+        self.assertEqual(detached_runs.prune_finished(runs), [])
+        append_transcript_message(transcript, "assistant", "I read both results.")
+        self.assertEqual(set(detached_runs.prune_finished(runs)), {path.stem for path in paths})
+        self.assertTrue(all(not path.exists() and not path.with_suffix(".log").exists() for path in paths))
 
     def test_a_showrunner_starts_a_new_session_and_hears_its_result_with_a_shared_name(self) -> None:
         showrunner, = staff.snapshot().find(kind="showrunner")
