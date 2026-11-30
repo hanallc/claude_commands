@@ -11,6 +11,7 @@ import shlex
 import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1004,8 +1005,7 @@ window.fetch=async (path,options={})=>{
         item = self.add("The first Send")
         fresh = list_page.render(root, include_counts=False).decode()
         setup = r"""<script>
-const savedKey=__KEY__,owner=__OWNER__,fresh=__FRESH__,sends=[];
-let pendingCapture=false;
+const savedKey=__KEY__,savedNumber=__NUMBER__,owner=__OWNER__,fresh=__FRESH__,sends=[],captures=[];
 window.setInterval=()=>0;
 window.fetch=async (path,options={})=>{
  if(path===location.pathname) return new Response(fresh);
@@ -1013,28 +1013,37 @@ window.fetch=async (path,options={})=>{
   return Response.json({token:'fixture',page_owner:owner,recipients:[{id:owner,name:'morty'}]});
  const payload=JSON.parse(options.body);
  if(payload.page_capture){
-  pendingCapture=true;
+  captures.push(payload.capture_key);
   return new Promise(()=>{});
  }
  sends.push(payload);
- if(sends.length<=2) throw new TypeError('The response was lost.');
- return Response.json({id:'Q1',key:'fixture-review-key'});
+ if(sends.length<=2) return Response.json({reason:'The save could not be confirmed.'},{status:503});
+ return Response.json({id:'Q1',key:'fixture-review-key',version:'fixture',list_number:savedNumber});
 };
 </script>""".replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)).replace(
-            "__OWNER__", json.dumps(MORTY.id)).replace("__FRESH__", json.dumps(fresh).replace("<", r"\u003c"))
+            "__NUMBER__", str(item.number)).replace("__OWNER__", json.dumps(MORTY.id)).replace(
+            "__FRESH__", json.dumps(fresh).replace("<", r"\u003c"))
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
- const until=(target,test)=>new Promise(resolve=>{
-  const observer=new MutationObserver(()=>{if(test()){observer.disconnect();resolve();}});
+ const until=(target,test,description)=>new Promise((resolve,reject)=>{
+  const done=()=>{
+   if(!test()) return;
+   clearTimeout(deadline);observer.disconnect();resolve();
+  };
+  const observer=new MutationObserver(done);
+  const deadline=setTimeout(()=>{
+   observer.disconnect();reject(new Error('Timed out waiting for '+description+'.'));
+  },10000);
   observer.observe(target,{subtree:true,childList:true,attributes:true});
-  if(test()){observer.disconnect();resolve();}
+  done();
  });
  const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve));
  try{
   const launcher=document.querySelector('[data-owner-new]');
   const dialog=document.querySelector('#review-new-item');
   const words=dialog.querySelector('textarea'),send=dialog.querySelector('[type="submit"]');
+  const cancel=dialog.querySelector('[data-cancel]');
   const type=value=>{
    words.value=value;
    words.dispatchEvent(new Event('input',{bubbles:true}));
@@ -1042,33 +1051,31 @@ window.fetch=async (path,options={})=>{
   scrollTo({top:480,behavior:'instant'});
   await frame();
   launcher.click();
-  await until(dialog,()=>dialog.querySelector('[name="recipient_id"]:checked'));
+  await until(dialog,()=>dialog.querySelector('[name="recipient_id"]:checked'),'the recipient');
   type('The first Send');
   check(!dialog.querySelector('[data-capture-slot]').hidden && !dialog.querySelector('[data-taking]').hidden &&
         !send.disabled,'Send is available while the screenshot is pending.');
-  send.click();
-  await until(dialog,()=>!dialog.querySelector('.new-item-error').hidden && !send.disabled);
-  dialog.querySelector('[data-later-draft]').click();
-  check(!words.readOnly && document.activeElement===words,'Edit a separate draft opens the words for editing.');
-  type('The words for a new Send');
-  dialog.querySelector('[data-later-draft]').click();
-  check(words.readOnly && words.value==='The first Send','Return to Retry restores the locked words.');
-  const address=location.href,top=scrollY;
-  check(top>0,'The List has scrolled before the retry.');
+  let address,top;
+  for(let attempt=1;attempt<=2;attempt++){
+   send.click();
+   await until(dialog,()=>dialog.open && !dialog.querySelector('.new-item-error').hidden && !send.disabled,
+               'Retry after send '+attempt);
+   check(sends.length===attempt && send.textContent==='Retry' && !cancel.hidden && !cancel.disabled &&
+         dialog.querySelector('[data-later-draft]').hidden && words.readOnly && words.value==='The first Send',
+         'A failed send offers only Retry and Cancel and locks the words.');
+   if(attempt===1){address=location.href;top=scrollY;}
+   else check(location.href===address && scrollY===top,'A failed retry keeps the List address and scroll position.');
+  }
+  check(top>0,'The List has scrolled before the last retry.');
   send.click();
   const row=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(savedKey)+'"]');
-  await until(document.body,()=>row() && !row().hidden);
-  await until(dialog,()=>!send.disabled);
+  await until(document.body,()=>row() && !row().hidden,'the saved row');
   await frame();
-  check(sends.length===3 && sends.every(send=>JSON.stringify(send)===JSON.stringify(sends[0])),
+  check(captures.length===1 && captures[0] && sends[0]?.capture_key===captures[0] &&
+        sends.length===3 && sends.every(send=>JSON.stringify(send)===JSON.stringify(sends[0])),
         'Both retries use the original draft and capture key.');
+  check(!dialog.open && !recordIsOpen(row()),'The save closes the dialog and keeps the row closed.');
   check(location.href===address && scrollY===top,'The refresh keeps the List address and scroll position.');
-  check(dialog.open && words.value==='The words for a new Send' && document.activeElement===send,
-        'The dialog keeps the edited words and focus.');
-  dialog.querySelector('[data-close]').click();
-  await frame();
-  check(!dialog.open && location.href===address && scrollY===top,
-        'Close keeps the List address and scroll position.');
  }catch(error){failures.push(String(error));}
  const result=document.createElement('p');result.id='probe-results';result.textContent=JSON.stringify(failures);
  document.body.append(result);
@@ -1314,7 +1321,6 @@ if(example.filterOn){
             (root / folder).mkdir(parents=True)
             for size in studio_page.SIZES:
                 _ = (root / folder / f"01-{size}.webp").write_bytes(b"RIFF")
-        _ = write_config_fixture(self.root / "config/review_links.conf", f"studio_avatar_root={root}\n")
         return root
 
     def test_script_version_includes_the_schedule_templates(self) -> None:
@@ -1600,6 +1606,8 @@ if(example.filterOn){
         anchors = parsed.findall('ul/li/a')
         self.assertTrue(all(anchor.attrib.get('aria-haspopup') == 'dialog' for anchor in anchors))
         numbers = (210, 406, 413, 414, 464, 467)
+        self.assertEqual([(button.attrib['aria-label'], button.text) for button in parsed.findall('ul/li/button')],
+                         [(f'Unlink #{number}', 'Unlink') for number in numbers])
         self.assertEqual([anchor.attrib['href'] for anchor in anchors], [
             list_page.item_link(MORTY.id, number) + ('&reveal=1' if number == 210 else '') for number in numbers
         ])
@@ -1737,6 +1745,237 @@ if(example.filterOn){
             with self.subTest(width=width):
                 self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial,
                                              open_number=494, window_size=(width, 900))
+
+    @contextmanager
+    def studio_title_server(self) -> Generator[str]:
+        config = self.root / "config" / "review_links.conf"
+        _ = config.write_text(config.read_text().replace("undo_seconds=0", "undo_seconds=10"))
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              started_review_server(("127.0.0.1", 0), self.root / "reviews") as server):
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            try:
+                yield f"http://127.0.0.1:{server.server_port}{studio_page.PAGE_PATH}"
+            finally:
+                server.shutdown()
+                thread.join(TEST_HANG_GUARD_SECS)
+
+    @contextmanager
+    def studio_title_browser(self) -> Generator[_Chrome]:
+        with self.studio_title_server() as page:
+            browser = self.chrome()
+            _ = browser.command("Emulation.setDeviceMetricsOverride", {
+                "width": 1440, "height": 1000, "deviceScaleFactor": 1, "mobile": False,
+            }, browser.session)
+            _ = browser.command("Emulation.setEmulatedMedia", {
+                "features": [{"name": "prefers-color-scheme", "value": "dark"}],
+            }, browser.session)
+            browser.navigate(page)
+            _ = self.title_eval(browser, """
+window.titleRow=number=>document.querySelector('[data-list-item][data-number="'+number+'"]');
+window.titleText=number=>titleRow(number).querySelector('[data-label="Item"] strong').textContent;
+window.titleWait=ready=>new Promise((resolve,reject)=>{
+ const observer=new MutationObserver(check);
+ const timer=setTimeout(()=>{observer.disconnect();reject(new Error('The title did not change.'));},6000);
+ function check(){if(ready()){observer.disconnect();clearTimeout(timer);resolve(true);}}
+ observer.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});check();
+});
+""")
+            yield browser
+
+    def title_eval(self, browser: _Chrome, expression: str) -> object:
+        reply = browser.command("Runtime.evaluate", {
+            "expression": expression, "awaitPromise": True, "returnByValue": True,
+        }, browser.session)
+        self.assertNotIn("exceptionDetails", reply, reply)
+        return cast(dict[str, object], reply["result"]).get("value")
+
+    def title_key(self, browser: _Chrome, key: Literal["Enter", "Escape"]) -> None:
+        fields = {"key": key, "code": key, "windowsVirtualKeyCode": 13 if key == "Enter" else 27}
+        pressed: dict[str, object] = {**fields, "type": "rawKeyDown"}
+        if key == "Enter":
+            pressed.update(type="keyDown", text="\r")
+        _ = browser.command("Input.dispatchKeyEvent", pressed, browser.session)
+        _ = browser.command("Input.dispatchKeyEvent", {**fields, "type": "keyUp"}, browser.session)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_title_pencil_and_escape(self) -> None:
+        item = self.add("Review the Studio title", number=1)
+        closed = self.add("A closed title", number=2)
+        _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
+        item = the_list.update(MORTY.id, item.id, {"related_to": (closed.number,)}, source="morty")
+        with self.studio_title_browser() as browser:
+            self.assertIs(self.title_eval(browser, "!titleRow(1).querySelector('[data-edit-title]')"), True)
+            _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
+            self.assertEqual(self.title_eval(browser, """
+(() => {
+ const pencil=titleRow(1).querySelector('[data-edit-title]'),style=getComputedStyle(pencil);
+ return [pencil.querySelector('svg').getBoundingClientRect().width,style.borderWidth,style.outlineStyle,
+         style.backgroundColor];
+})()
+"""), [15, "0px", "none", "rgba(0, 0, 0, 0)"])
+            _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
+            _ = browser.command("Input.insertText", {"text": "Discard this edit"}, browser.session)
+            self.title_key(browser, "Escape")
+            self.assertIs(self.title_eval(browser, """
+ recordIsOpen(titleRow(1)) && titleRow(1).querySelector('[data-title-editor]').hidden &&
+ document.activeElement===titleRow(1).querySelector('[data-edit-title]')
+"""), True)
+            self.assertEqual(self.title_eval(browser, "titleText(1)"), item.title)
+            _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
+            _ = browser.command("Input.insertText", {"text": "Discard this edit with Cancel"}, browser.session)
+            _ = self.title_eval(browser, "titleRow(1).querySelector('[data-cancel-title]').click()")
+            self.assertIs(self.title_eval(browser, "titleRow(1).querySelector('[data-title-editor]').hidden"), True)
+            self.assertEqual(self.title_eval(browser, "titleText(1)"), item.title)
+            _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
+            self.assertIs(self.title_eval(browser, """
+ !titleRow(1).querySelector('[data-edit-title]') &&
+ titleRow(1).querySelector('[data-label="Item"] > strong').textContent===titleText(1)
+"""), True)
+            _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
+            _ = self.title_eval(browser, "titleRow(1).querySelector('[data-list-linked-card]').click()")
+            self.assertIs(self.title_eval(browser, """
+ (() => {
+  const row=document.querySelector('[data-list-linked-overlay] [data-number="2"]');
+  return recordIsOpen(row) && !row.querySelector('[data-edit-title]');
+ })()
+"""), True)
+        self.assertEqual(the_list.load(MORTY.id, item.id), item)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_saves_title_and_undo_restores_it(self) -> None:
+        _ = self.studio_avatars(MORTY.id)
+        item = self.add("Review Studio labels", number=1)
+        revised = "Save Studio labels"
+        with self.studio_title_browser() as browser:
+            _ = self.title_eval(browser, f"""
+ document.querySelector('[data-filter-row="producer"] [data-filter-value="staff:{MORTY.id}"]').click();
+ titleRow(1).querySelector('.list-toggle').click();
+ titleRow(1).querySelector('[data-edit-title]').click();
+ titleRow(1).querySelector('[name="title"]').value='';
+""")
+            self.title_key(browser, "Enter")
+            self.assertEqual(self.title_eval(browser,
+                "titleRow(1).querySelector('[data-title-error]:not([hidden])')?.textContent"), "Enter a title.")
+            self.assertEqual(the_list.load(MORTY.id, item.id), item)
+            self.title_key(browser, "Escape")
+            undo = "document.querySelector('[aria-label=\"Undo title change\"]')"
+            for submit, action, label in (
+                ("Enter", "top", "Clear top priority"),
+                ("Save", "clear-top", "Make top priority"),
+            ):
+                with self.subTest(submit=submit, action=action):
+                    self.assertEqual(self.title_eval(browser, f"""
+(() => {{
+ const row=titleRow(1),toggle=row.querySelector('.list-toggle');
+ const button=row.querySelector('[data-feedback-form] button[value="{action}"]');
+ window.priorityPage=document.querySelector('[data-list]');
+ button.click();
+ const band=priorityPage.querySelector('[data-top-band="staff:{MORTY.id}"] .list-top-link');
+ const visibleBand=band ?? priorityPage.querySelector('[data-top-band="none"]');
+ const preview=[Boolean(row.querySelector('.list-top-mark')),button.textContent,
+  Boolean(visibleBand.getClientRects().length),band?.textContent ?? ''];
+ toggle.click();
+ preview.push(Boolean(row.querySelector('.list-top-mark')));
+ toggle.click();
+ return preview;
+}})()
+"""), [action == "top", label, True, f"#1 {item.title}" if action == "top" else "", action == "top"])
+                    _ = self.title_eval(browser, """
+ titleWait(()=>!priorityPage.isConnected && recordIsOpen(titleRow(1)) &&
+               titleRow(1).querySelector('[data-edit-title]'))
+""")
+                    _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
+                    _ = browser.command("Input.insertText", {"text": revised}, browser.session)
+                    _ = self.title_eval(browser, """
+(() => {
+ const header=titleRow(1).querySelector('.list-row');
+ window.savedTitleRow=null;
+ const observer=new MutationObserver(()=>{
+  const row=titleRow(1);
+  if(row.querySelector('.list-row')===header) return;
+  observer.disconnect();
+  const detail=row.querySelector('[data-detail]');
+  const transform=getComputedStyle(row.querySelector('.list-chevron')).transform;
+  const caret=new DOMMatrixReadOnly(transform==='none' ? undefined : transform);
+  window.savedTitleRow=[recordIsOpen(row),detail.getClientRects().length>0,caret.b];
+ });
+ observer.observe(document.body,{childList:true,subtree:true});
+})()
+""")
+                    if submit == "Enter":
+                        self.title_key(browser, "Enter")
+                    else:
+                        _ = self.title_eval(browser,
+                            "titleRow(1).querySelector('[data-title-editor] button[type=submit]').click()")
+                    _ = self.title_eval(browser, f"titleWait(()=>{undo} && savedTitleRow)")
+                    self.assertEqual(self.title_eval(browser, "titleText(1)"), revised)
+                    saved_row = self.title_eval(browser, "savedTitleRow")
+                    if submit == "Enter":
+                        self.assertEqual(self.title_eval(browser, """
+(() => {
+ const pencil=titleRow(1).querySelector('[data-edit-title]');
+ const style=getComputedStyle(pencil);
+ return [pencil.matches(':focus-visible'),style.outlineStyle,
+         parseFloat(style.outlineWidth)+parseFloat(style.outlineOffset)];
+})()
+"""), [True, "solid", 0])
+                    self.assertEqual(self.title_eval(browser, f"""
+(() => {{
+ const notice={undo}.parentElement;
+ return [notice.parentElement.id,getComputedStyle(notice.parentElement).position,
+         notice.classList.contains('list-action-notice'),notice.getAnimations()[0].effect.getKeyframes().at(-1).opacity];
+}})()
+"""), ["list-tag-notices", "fixed", True, "0"])
+                    saved = the_list.load(MORTY.id, item.id)
+                    self.assertEqual(saved.title, revised)
+                    self.assertEqual(saved.log[-1].source, "nate")
+                    self.assertEqual(saved.log[-1].what, the_list.FieldChange("Updated", {"title": revised}))
+                    _ = self.title_eval(browser, f"{undo}.click()")
+                    _ = self.title_eval(browser, """
+ titleWait(()=>titleText(1)==='Review Studio labels' &&
+               !document.querySelector('[aria-label="Undo title change"]'))
+""")
+                    self.assertEqual(saved_row, [True, True, 1])
+        restored = the_list.load(MORTY.id, item.id)
+        self.assertEqual(restored.title, item.title)
+        self.assertEqual(restored.log[-1].source, "nate")
+        self.assertEqual(restored.log[-1].what, the_list.FieldChange("Updated", {"title": item.title}))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_studio_unlinks_an_item_and_can_undo(self) -> None:
+        working = self.add("The phone message sends nate to the Go button on the List page", number=325)
+        closed = self.add("Go requests get their own place in the Studio", number=667)
+        other = self.add("The Studio shows a box Waiting for your Go on every filter", number=678)
+        source = self.add("Unlink a linked item", number=725, evidence="")
+        before = (working.number, closed.number, other.number)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": before}, source="morty")
+        _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
+
+        self.check_list_browser_actions(r'''
+ const links=()=>recordDetails(row()).querySelector('[data-linked-items]');
+ const lines=()=>[...links().querySelectorAll('li:not([hidden])')];
+ const heading=()=>links().querySelector('h3').textContent;
+ const center=element=>{const rect=element.getBoundingClientRect();return rect.top+rect.height/2;};
+ check(heading()==='Linked items · 1 of 3 closed','The heading counts all three links.');
+ for(const line of lines()){
+  const centers=[...line.children].map(center);
+  check(Math.max(...centers)-Math.min(...centers)<=1,'The link, state, and Unlink button share a vertical center.');
+ }
+ const button=links().querySelector('[data-unlink-item="667"]');
+ button.click();
+ check(lines().length===2 && heading()==='Linked items · 0 of 2 closed','Unlink hides the line at once.');
+ const notice=()=>document.querySelector('.list-action-notice');
+ await wait(notice);
+ check(!links().querySelector('[data-unlink-item="667"]'),'The saved removal removes the line.');
+ check(notice().querySelector('span').textContent==='Unlinked #667.' && notice().getAnimations().length===1 &&
+       notice().parentElement.id==='list-tag-notices',
+       'The notice names the item and fades.');
+ notice().querySelector('button').click();
+ await wait(()=>links().querySelector('[data-unlink-item="667"]') && !notice());
+ check(heading()==='Linked items · 1 of 3 closed','Undo restores the line and the heading.');
+''', open_number=source.number)
+        self.assertEqual(the_list.load(MORTY.id, source.id).related_to, before)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_snapshot_removes_the_last_link_after_an_action(self) -> None:
@@ -3335,6 +3574,17 @@ async function studioUntil(condition,message){
         self.assertEqual(the_list.load(MORTY.id, item.id).tags, (the_list.Tag("waiting tag"),))
 
     def check_list_tag_editor(self, steps: str) -> None:
+        self.check_list_browser_actions(r'''
+ const summary=()=>row().querySelector('.list-row');
+ const editor=()=>recordDetails(row()).querySelector('[data-tag-editor]');
+ const input=()=>editor().querySelector('[data-tag-input]');
+ const tags=()=>JSON.parse(row().dataset.tags ?? '[]');
+ const type=text=>{input().value=text;input().dispatchEvent(new Event('input',{bubbles:true}));};
+ const enter=text=>{type(text);input().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));};
+ input().focus();
+''' + steps, open_number=1)
+
+    def check_list_browser_actions(self, steps: str, *, open_number: int) -> None:
         root = self.root / "reviews"
         config = self.root / "config" / "review_links.conf"
         _ = config.write_text(config.read_text().replace("undo_seconds=0", "undo_seconds=10"))
@@ -3343,29 +3593,22 @@ async function studioUntil(condition,message){
         probe = r'''<script>
 (async()=>{
  const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
- const row=()=>document.querySelector('[data-list-item][data-number="1"]');
- const summary=()=>row().querySelector('.list-row');
- const editor=()=>recordDetails(row()).querySelector('[data-tag-editor]');
- const input=()=>editor().querySelector('[data-tag-input]');
- const tags=()=>JSON.parse(row().dataset.tags ?? '[]');
- const type=text=>{input().value=text;input().dispatchEvent(new Event('input',{bubbles:true}));};
- const enter=text=>{type(text);input().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));};
+ const row=()=>document.querySelector('[data-list-item][data-number="OPEN_NUMBER"]');
  const wait=ready=>new Promise((resolve,reject)=>{
   const observer=new MutationObserver(read);
-  const timer=setTimeout(()=>{observer.disconnect();reject(new Error('The tag edit did not finish. Tags: '+tags().join(', ')));},8000);
+  const timer=setTimeout(()=>{observer.disconnect();reject(new Error('The List edit did not finish.'));},8000);
   function read(){if(ready()){observer.disconnect();clearTimeout(timer);resolve();}}
   observer.observe(document.body,{attributes:true,childList:true,subtree:true,characterData:true});read();
  });
  try{
   row().querySelector('.list-toggle').click();
-  input().focus();
-''' + steps + '''
+'''.replace('OPEN_NUMBER', str(open_number)) + steps + '''
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>'''
 
-        class TagProbe(serve.ReviewLinksHandler):
+        class ListActionProbe(serve.ReviewLinksHandler):
             @override
             def send_head(self) -> BinaryIO | None:
                 if self.path == list_page.PAGE_PATH:
@@ -3383,7 +3626,7 @@ async function studioUntil(condition,message){
                 else:
                     super().do_POST()
 
-        with (patch.object(serve, "ReviewLinksHandler", TagProbe),
+        with (patch.object(serve, "ReviewLinksHandler", ListActionProbe),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               started_review_server(("127.0.0.1", 0), root) as server):
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -3498,7 +3741,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         root = self.root / "reviews"
         doc = self.root / "sdlc.md"
         listing = self.root / f"{change_review.PREFIX}sdlc.md"
-        _ = doc.write_text(f'# Production\n- **Showrunner checkout:** `{self.root}`\n- **Change review:** `{listing}`\n')
+        _ = doc.write_text(f'# Production\n- **Change review:** `{listing}`\n')
         _ = listing.write_text(change_review.BODY.replace("\n## Reviewed",
             f"| C1 | Check the change | {NOW.date().isoformat()} | Read the result. |\n\n## Reviewed"))
         key = "sdlc/C1"
@@ -3566,9 +3809,11 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
     def linked_response_documents(self) -> tuple[bytes, bytes]:
         """Render the List and its linked Response from private records."""
         root = self.root / "reviews"
-        doc = self.root / "sdlc.md"
+        checkout = self.root / "checkout"
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
+        doc = checkout / "sdlc.md"
         _ = doc.write_text('# Production\n> **Status: PRODUCTION — running.**\n'
-                           + f'- **Showrunner checkout:** `{self.root}`\n- **Proposals:** `{self.root / "proposals"}`\n'
+                           + f'- **Proposals:** `{self.root / "proposals"}`\n'
                            + '- **Merge branch:** main\n- **Log:** progress.log\n')
         owner = replace(OWNER, doc=staff.LiveDoc(local_machine(), doc))
         members = staff.StaffSnapshot((MORTY, owner))
@@ -3797,7 +4042,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         root = self.root / "reviews"
         doc = self.root / "sdlc.md"
         listing = self.root / f"{change_review.PREFIX}sdlc.md"
-        _ = doc.write_text(f'# Production\n- **Showrunner checkout:** `{self.root}`\n- **Change review:** `{listing}`\n')
+        _ = doc.write_text(f'# Production\n- **Change review:** `{listing}`\n')
         now = datetime.now(UTC)
         title = "Check the complete title of a linked review that opens in the List with its own header and controls"
         instructions = "Open the linked change." + " Read each field before you answer." * 36
@@ -5824,11 +6069,34 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  const summary=()=>row(ITEM_NUMBER)?.querySelector('[data-list-review-summary]');
  await until(()=>summary()?.textContent==='1 review for you' && summary().querySelector('a[data-list-review-card]'));
 """.replace("ITEM_NUMBER", str(number)))
-                    click(f"{row}.querySelector('[data-list-review-summary] a[data-list-review-card]')")
+                    link = f"{row}.querySelector('[data-list-review-summary] a[data-list-review-card]')"
+                    opened = False
+                    # A slow host can drop the first click, so try it again and name the page state.
+                    for _attempt in range(3):
+                        click(link)
+                        opened = evaluate(f"""new Promise(resolve=>{{
+ const end=Date.now()+5000;
+ (function wait(){{
+  if({dialog}.open && {dialog}.querySelector('iframe')) return resolve(true);
+  if(Date.now()>end) return resolve(false);
+  setTimeout(wait,25);
+ }})();
+}})""") is True
+                        if opened:
+                            break
+                        lost = evaluate(f"""(() => {{
+ const target={link},box=target?.getBoundingClientRect();
+ const hit=box && document.elementFromPoint(box.left+box.width/2,box.top+box.height/2);
+ return JSON.stringify({{ready:document.readyState,open:{dialog}.open,frames:{dialog}.querySelectorAll('iframe').length,
+  hit:hit?.outerHTML.slice(0,160),undo:document.querySelector('[data-send-undo]:not([hidden])')?.textContent}});
+}})()""")
+                        print(f"Review link click lost: {lost}", file=sys.stderr)
+                    self.assertTrue(opened, "The Review link did not open the card after three clicks.")
                     self.studio_review_check(r"""
  const form=()=>dialog.querySelector('iframe')?.contentDocument?.querySelector('[data-review-form]');
+ // A slow host can add the frame after the click returns.
+ for(let wait=0;!form()&&wait<400;wait++) await new Promise(resolve=>setTimeout(resolve,25));
  const frame=dialog.querySelector('iframe');
- if(!form()) await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
  check(dialog.open && form()?.querySelector('button[value="read"]'),'The card opens with Mark read.');
  const win=frame.contentWindow,request=win.fetch.bind(win),held=Promise.withResolvers();
  window.reviewCloseHold=held.promise;
@@ -7034,10 +7302,9 @@ document.body.append(result);
         config = self.root / "config"
         changes = self.root / "change-reviews"
         _ = shutil.copytree(self.browser_root / "config", config)
-        with (config / "review_links.conf").open("a") as settings:
-            _ = settings.write(f"studio_avatar_root={self.root / 'avatars'}\n")
-        _ = write_config_fixture(config / "console.conf", f"page.list.owner={MORTY.id}\n")
         _ = write_config_fixture(config / "statusline.conf", f"rebuild.cache={self.root / 'rebuild-cache'}\n")
+        _ = write_config_fixture(config / "review_links.conf", f"studio_avatar_root={self.root / 'avatars'}\n")
+        _ = write_config_fixture(config / "console.conf", f"page.list.owner={MORTY.id}\n")
         _ = (config / "change_review.conf").write_text(
             f"lists_directory={changes}\nreview_links_directory={self.root / 'reviews'}\n")
         environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
@@ -7877,7 +8144,7 @@ document.body.append(result);
         markup = list_page.render(root, status=status, include_counts=False).decode()
         controls = markup.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
         # A park at or after the answer reads the answer and puts item 21 in Parked.
-        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["21", "3", "0", "0", "2", "2", "2", "9", "2"])
+        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["21", "2", "0", "1", "2", "2", "2", "9", "2"])
         probe = '''<script>
 const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
 const chips=[...document.querySelectorAll('[data-filter-row="show"] button')];
@@ -7885,7 +8152,7 @@ const chip=name=>chips.find(button=>button.dataset.filterValue===name);
 const total=document.querySelector('[data-list-count]');
 const entries=[
  ['all',[1,2,3,4,5,6,7,9,10,11,12,13,14,15,17,18,19,20,21,22,23],[1,3,4,6,9,11,13,15,18,19,20,21,22]],
- ['needs-me',[4,5,20],[4,20]],['questions',[],[]],['answers',[],[]],['producer-answering',[17,19],[19]],['working',[1,2],[1]],['blocked',[3,7],[3]],
+ ['needs-me',[4,5],[4]],['questions',[],[]],['answers',[20],[20]],['producer-answering',[17,19],[19]],['working',[1,2],[1]],['blocked',[3,7],[3]],
  ['parked',[9,10,11,12,13,14,15,18,21],[9,11,13,15,18,21]],
  ['scheduled',[22,23],[22]],
 ];
@@ -7927,13 +8194,13 @@ check(!row(18).hidden && waitingPanel?.querySelector('[data-waiting-note]') &&
  waitingPanel.querySelector('[value="unpark"]').getClientRects().length &&
  !row(18).querySelector('[data-parked-note]').getClientRects().length,
  'The parked item shows one parking note, the waiting note, and Unpark in its panel.');
-chip('needs-me').click();
+chip('answers').click();
 expand(20);
 const answer=detail(20)?.querySelector('.list-panel [data-question="Q1"]');
 check(!row(20).hidden && row(20).querySelector('[aria-label="Unread update"]') &&
  answer?.textContent.includes('The gate passed.') && answer.querySelector('.question-unread') &&
  !detail(20).querySelector('[data-log-index="Q1-answered"]'),
- 'The answered item shows in Needs me with its unread answer in the panel.');
+ 'The answered item shows in Answers with its unread answer in the panel.');
 const result=document.createElement('p');result.id='probe-results';result.textContent=JSON.stringify(failures);
 document.body.append(result);
 </script>'''
@@ -8054,10 +8321,10 @@ document.body.append(result);
  const item=number=>document.querySelector('[data-number="'+number+'"]');
  const count=chip=>document.getElementById('filter-show-'+chip).dataset.filterCount;
  const states=PARK_STATES,choices=PARK_CHOICES;
- show('needs-me');
+ show('answers');
  for(const number of [1,2]){
   const row=item(number);
-  check(!row.hidden && row.querySelector('[data-new-answer]'),'Needs me shows the first answer.');
+  check(!row.hidden && row.querySelector('[data-new-answer]'),'Answers shows the first answer.');
   if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
   const form=recordDetails(row).querySelector('form');
   if(number===1) submit('park-until-delivered',form);
@@ -8065,7 +8332,7 @@ document.body.append(result);
   check(requests.at(-1).get('until')===choices[number-1],'The form posts the selected park.');
   finishPost(states[number-1]);await flush();
   check(row.hidden && !row.querySelector('[data-new-answer]'),'Park removes the answer mark and hides the row.');
-  check(count('needs-me')===String(2-number) && count('parked')===String(number),'Park updates both chip counts.');
+  check(count('answers')===String(2-number) && count('parked')===String(number),'Park updates both chip counts.');
  }
  show('parked');
  check(!item(1).hidden && !item(2).hidden,'Both parked items appear in Parked.');
@@ -12382,12 +12649,12 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertNotIn("Question not delivered.", body)
         self.assertNotIn('value="resend-', body)
         self.assertIn('data-unread-answer="true"', body)
-        self.assertRegex(body, r'data-filter-value="needs-me"[^>]*data-filter-count="1"')
+        self.assertRegex(body, r'data-filter-value="answers"[^>]*data-filter-count="1"')
         self.assertEqual(len(list_page.waiting_updates(console.NewsRequest(root))), 1)
         self.assertEqual(list_page.saved_action_state(MORTY.id, item.id, status=reopened)["unread"], "true")
         _ = the_list.mark_read(MORTY.id, item.id, source="nate")
         read = without_scripts(list_page.render(root, include_counts=False, status=reopened).decode())
-        self.assertRegex(read, r'data-filter-value="needs-me"[^>]*data-filter-count="0"')
+        self.assertRegex(read, r'data-filter-value="answers"[^>]*data-filter-count="0"')
 
     def test_list_chip_open_question_state_matrix(self) -> None:
         self.assertEqual(set(CHIP_AFTER_ANSWER), set(the_list.ItemState) - {the_list.ItemState.CLOSED})
@@ -12410,13 +12677,30 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertIs(list_page.list_chip(the_list.ItemState.WORKING, parked=True, open_question=True,
                                          open_followup=True, question_item=True), list_page.ListChip.PARKED)
 
+    def test_list_chip_unread_answer_on_an_ordinary_item(self) -> None:
+        state_chips = {**CHIP_AFTER_ANSWER, the_list.ItemState.ANSWERED: list_page.ListChip.NEEDS_ME}
+        for state, expected in state_chips.items():
+            with self.subTest(state=state):
+                self.assertIs(list_page.list_chip(state, parked=False, open_question=False, unread_answer=True),
+                              list_page.ListChip.ANSWERS)
+                self.assertIs(list_page.list_chip(state, parked=False, open_question=True, unread_answer=True),
+                              list_page.ListChip.ANSWERS)
+                self.assertIs(list_page.list_chip(state, parked=False, open_question=False, unread_answer=False),
+                              expected)
+        for state, chip in ((the_list.ItemState.REPAIRED, list_page.ListChip.NEEDS_ME),
+                            (the_list.ItemState.DELIVERED, list_page.ListChip.ALL)):
+            with self.subTest(report_state=state):
+                self.assertIs(list_page.list_chip(state, parked=False, open_question=False, report=True,
+                                                  unread_answer=True), list_page.ListChip.ANSWERS)
+                self.assertIs(list_page.list_chip(state, parked=False, open_question=False, report=True), chip)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_list_chip_open_question_state_matrix(self) -> None:
         base = self.add("Check the question chip")
         question = question_record.Question("Q1", NOW.isoformat(), "Does the check pass?", recipient=MORTY.id)
         answered = replace(question, answer=question_record.Answer("The check passed.", NOW.isoformat()))
-        states = [(state, False, chip) for state, chip in CHIP_AFTER_ANSWER.items()]
-        states.extend(((the_list.ItemState.WORKING, True, list_page.ListChip.PARKED),
+        states = [(state, False, list_page.ListChip.ANSWERS) for state in CHIP_AFTER_ANSWER]
+        states.extend(((the_list.ItemState.WORKING, True, list_page.ListChip.NEEDS_ME),
                        (the_list.ItemState.REPAIRED, True, list_page.ListChip.NEEDS_ME)))
         rows: list[list_page.ListRecord] = []
         expected: dict[list_page.ListChip, list[int]] = {chip: [] for chip in list_page.ListChip}
@@ -12436,7 +12720,11 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             pending.append(len(rows) + 1)
             for saved, chip in ((question, before_answer), (answered, after_answer)):
                 number = len(rows) + 1
-                rows.append(list_page.ListRecord(MORTY.id, replace(item, number=number, questions=(saved,))))
+                row = replace(item, number=number, questions=(saved,))
+                if saved.answer is not None:
+                    reply = the_list.ItemChange(NOW, the_list.QuestionAnswered(saved.question_id), MORTY.name)
+                    row = replace(row, unread_since=NOW, log=(*row.log, reply))
+                rows.append(list_page.ListRecord(MORTY.id, row))
                 expected[list_page.ListChip.ALL].append(number)
                 if chip is not list_page.ListChip.ALL:
                     expected[chip].append(number)
@@ -12446,8 +12734,10 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         with (patch.object(list_page, "records", return_value=rows),
               patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
             markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        controls = markup.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
         for chip, numbers in expected.items():
-            self.assertRegex(markup, rf'data-filter-value="{chip}"[^>]*data-filter-count="{len(numbers)}"')
+            self.assertEqual(re.findall(rf'data-filter-value="{chip}"[^>]*data-filter-count="(\d+)"', controls),
+                             [str(len(numbers))], chip)
         probe = r'''<script>
 const [expected,pending]=MATRIX;
 const failures=[];
@@ -13321,9 +13611,9 @@ window.fetch=async(_url,options)=>{
    recordDetails(answered).querySelector('[data-question="Q1"]')?.textContent.includes('The gate passed.'),
    'The refresh displays the answer and keeps the linked item open.');
   check(chip('working').getAttribute('aria-pressed')==='true' &&
-   chip('needs-me').dataset.filterCount==='1' && chip('producer-answering').dataset.filterCount==='0' &&
+   chip('answers').dataset.filterCount==='1' && chip('producer-answering').dataset.filterCount==='0' &&
    document.querySelector('[data-list-count]').textContent.startsWith('1 of 2'),
-   'The item counts in Needs me and stays outside the Working results.');
+   'The item counts in Answers and stays outside the Working results.');
   chip('working').click();
   check(linked(answered),'The selected filter keeps the link open.');
   await reload('answered');
@@ -13473,6 +13763,139 @@ window.fetch=async(_url,options)=>{
         _ = the_list.update(MORTY.id, identity, {"state": the_list.ItemState.WORKING}, source="dwight")
         return the_list.update(MORTY.id, identity, {"state": the_list.ItemState.REPAIRED, "next_step": instructions},
                                source="dwight")
+
+    def studio_evaluate(self, expression: str) -> object:
+        browser = self.chrome()
+        result = browser.command("Runtime.evaluate",
+            {"expression": expression, "awaitPromise": True, "returnByValue": True}, browser.session)
+        self.assertNotIn("exceptionDetails", result, result)
+        return cast(dict[str, object], result["result"]).get("value")
+
+    def studio_click(self, expression: str) -> None:
+        browser = self.chrome()
+        point = self.studio_evaluate("""(async()=>{
+ const end=performance.now()+3000;
+ while(performance.now()<end){
+  const button=BUTTON;
+  if(button && !button.disabled){
+   button.scrollIntoView({block:'center',behavior:'instant'});
+   const rect=button.getBoundingClientRect(),x=rect.x+rect.width/2,y=rect.y+rect.height/2;
+   if(button.contains(document.elementFromPoint(x,y))) return {x,y};
+  }
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+ }
+ throw new Error('The button did not become available.');
+})()""".replace("BUTTON", expression))
+        for event, buttons in (("mousePressed", 1), ("mouseReleased", 0)):
+            _ = browser.command("Input.dispatchMouseEvent",
+                {**cast(dict[str, object], point), "type": event, "button": "left", "buttons": buttons, "clickCount": 1},
+                browser.session)
+
+    def studio_wait(self, condition: str) -> None:
+        result = self.studio_evaluate("""(async()=>{
+ const end=performance.now()+8000;
+ while(!(CONDITION)){
+  if(performance.now()>end) return false;
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+ }
+ return true;
+})()""".replace("CONDITION", condition))
+        self.assertIs(result, True, condition)
+
+    def answer_studio_question(self, item: the_list.ListItem) -> None:
+        question, = the_list.load(MORTY.id, item.id).questions
+        recipient = staff.snapshot().by_id(question.recipient_id(MORTY.id))
+        assert recipient is not None
+        with (patch.object(staff, "caller_identity", return_value=recipient.current_session),
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--keeper", MORTY.id,
+                                            "--text", "The check passed."]), 0)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_ordinary_question_and_answer_move_between_studio_chips(self) -> None:
+        states = the_list.ItemState
+        repaired = self.file_repaired_report("Check the repaired menu")
+        items = {state: self.add(f"Check {state.value}", state)
+                 for state in (states.WORKING, states.WAITING_FOR_NATE, states.DELIVERED, states.BLOCKED)}
+        items[states.REPAIRED] = repaired
+        after_read = {states.WORKING: "working", states.WAITING_FOR_NATE: "working",
+                      states.REPAIRED: "needs-me", states.DELIVERED: "needs-me", states.BLOCKED: "blocked"}
+        with (patch.object(change_page, "send_question", return_value=question_outcome()) as send,
+              patch.object(change_page, "send_to_staff", return_value=None),
+              self.studio_review_server() as origin):
+            for state, item in items.items():
+                with self.subTest(state=state):
+                    self.open_studio_review_fixture(origin, "?show=all")
+                    row = f'document.querySelector(\'[data-number="{item.number}"]\')'
+                    form = f'recordDetails({row}).querySelector("[data-feedback-form]")'
+                    self.studio_click(f'{row}.querySelector(".list-toggle")')
+                    _ = self.studio_evaluate(f"""{form}.elements.words.value='Does the check pass?';
+ {form}.elements.words.dispatchEvent(new Event('input'));""")
+                    self.studio_click(f'{form}.querySelector(\'[value="question"]\')')
+                    waiting = 'document.querySelector("#filter-show-producer-answering")'
+                    self.studio_wait(f'{row}.dataset.waitingForAnswer==="true" && {waiting}.dataset.filterCount==="1"')
+                    self.studio_click(waiting)
+                    self.assertIs(self.studio_evaluate(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}'), True)
+
+                    self.answer_studio_question(item)
+                    _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+                    answers = 'document.querySelector("#filter-show-answers")'
+                    self.studio_wait(f'{answers}.dataset.filterCount==="1" && {waiting}.dataset.filterCount==="0"')
+                    self.studio_click(answers)
+                    self.assertIs(self.studio_evaluate(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}'), True)
+                    if not self.studio_evaluate(f'recordIsOpen({row})'):
+                        self.studio_click(f'{row}.querySelector(".list-toggle")')
+                    self.assertIs(self.studio_evaluate(f'{form}.closest(".list-panel").textContent.includes("The check passed.")'), True)
+                    self.studio_click(f'{form}.querySelector(\'[value="read"]\')')
+                    self.studio_wait(f'{row}.dataset.unreadAnswer==="false" && {answers}.dataset.filterCount==="0"')
+                    self.studio_click(f'document.querySelector("#filter-show-{after_read[state]}")')
+                    self.assertIs(self.studio_evaluate(f'!{row}.hidden'), True)
+                    saved = the_list.load(MORTY.id, item.id)
+                    self.assertIs(saved.state, states.WORKING if state is states.WAITING_FOR_NATE else state)
+                    self.assertFalse(the_list.unread_answer_ids(saved))
+        self.assertEqual(send.call_count, len(items))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_not_fixed_moves_the_repaired_row_to_working(self) -> None:
+        item = self.file_repaired_report("The menu hides two choices")
+        _ = self.add("Another item needs attention", the_list.ItemState.WAITING_FOR_NATE)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=2\n")
+        root = self.root / "reviews"
+        row = f'document.querySelector(\'[data-number="{item.number}"]\')'
+        form = f'recordDetails({row}).querySelector("[data-feedback-form]")'
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              patch.object(change_page, "send_to_staff", return_value=None) as send):
+            list_page.deliver(list_page.submit(root, urlencode(self.fields(item, "question", words="Does the menu fit?"))))
+            self.answer_studio_question(item)
+            with self.studio_review_server() as origin:
+                self.open_studio_review_fixture(origin, "?show=answers")
+                self.assertIs(self.studio_evaluate(f'!{row}.hidden'), True)
+                self.studio_click(f'{row}.querySelector(".list-toggle")')
+                self.studio_click(f'{form}.querySelector(\'[value="read"]\')')
+                self.studio_wait(f'{row}.dataset.unreadAnswer==="false" && {row}.hidden')
+                link = urlencode({"show": "needs-me", "item": f"{MORTY.id}/{item.id}", "reveal": "1"})
+                self.open_studio_review_fixture(origin, "?" + link)
+                self.assertIs(self.studio_evaluate(f'!{row}.hidden && recordIsOpen({row})'), True)
+                self.assertIs(self.studio_evaluate(f'!{form}.querySelector(\'[value="works"]\').disabled'), True)
+                _ = self.studio_evaluate(f"""{form}.elements.words.value='Two choices are still missing.';
+ {form}.elements.words.dispatchEvent(new Event('input'));""")
+                self.studio_click(f'{form}.querySelector(\'[value="not works"]\')')
+                self.studio_wait(f'!{row}.getClientRects().length && document.querySelector("[data-send-undo] button")')
+                self.studio_wait('!document.querySelector("[data-send-undo] button")')
+                self.studio_wait(f'!{row}.hasAttribute("data-send-held") && !{form}.dataset.sending')
+                position = f"""[{row}.dataset.state,{row}.hidden,
+ Boolean({row}.closest("[data-linked-item]")),
+ document.querySelector("#filter-show-working").dataset.filterCount]"""
+                after_save = self.studio_evaluate(position)
+                address = cast(str, self.studio_evaluate("location.href"))
+                self.chrome().navigate("about:blank")
+                self.chrome().navigate(address)
+                after_reload = self.studio_evaluate(position)
+                self.assertEqual((after_save, after_reload), (["Working", True, False, "1"],) * 2)
+                _ = self.studio_evaluate('document.querySelector("#filter-show-working").click()')
+                self.assertIs(self.studio_evaluate(f'!{row}.hidden && {row}.dataset.state==="Working"'), True)
+        sent = [call.args[0] for call in send.call_args_list if "Two choices are still missing." in call.args[2]]
+        self.assertCountEqual(sent, [OWNER.id, DWIGHT.id])
 
     def test_repair_and_not_fixed_keep_links_in_the_open_item(self) -> None:
         repair_url = "https://example.test/repair"
@@ -14524,7 +14947,7 @@ window.fetch=async(_url,options)=>{
 """, add_item=False, reduced_motion=True, in_frame=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_open_needs_me_answer_stays_unread_after_refresh(self) -> None:
+    def test_open_answer_stays_unread_after_refresh(self) -> None:
         root = self.root / "reviews"
         item = self.add("Check the result")
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
@@ -14537,7 +14960,7 @@ window.fetch=async(_url,options)=>{
         _ = the_list.update(MORTY.id, item.id, {"latest_status": "A newer update from morty."}, source="morty")
         refreshed = list_page.render(root, include_counts=False).decode()
         setup = r"""<script>
-history.replaceState(null,'','#show=needs-me');
+history.replaceState(null,'','#show=answers');
 const snapshot=SNAPSHOT,reads=[];
 window.fetch=async(_url,options)=>{
  if(options?.method==='POST'){
@@ -14563,13 +14986,13 @@ window.fetch=async(_url,options)=>{
   });
   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
   check(shown.isIntersecting && reads.length===0,'Opening a visible answer sends no read.');
-  const needsMe=()=>document.getElementById('filter-show-needs-me');
+  const answers=()=>document.getElementById('filter-show-answers');
   const count=()=>document.querySelector('[data-list-count]').textContent;
   const checkUnread=()=>{
    check(!row().hidden && recordIsOpen(row()) && detail().querySelector('.question-unread') &&
-    detail().querySelector('[value="read"]')?.textContent==='Mark read','Needs me keeps the open unread answer.');
-   check(needsMe().dataset.filterCount==='1' && count().startsWith('1 of 1 items shown · 1 need you'),
-    'The Needs me count and status agree with the visible row.');
+    detail().querySelector('[value="read"]')?.textContent==='Mark read','Answers keeps the open unread answer.');
+   check(answers().dataset.filterCount==='1' && count().startsWith('1 of 1 items shown · 0 need you'),
+    'The Answers count agrees with the visible row.');
   };
   checkUnread();
   const list=document.querySelector('[data-list]');
@@ -14741,11 +15164,11 @@ const change=async path=>{
   check(/(?:EST|EDT)$/.test(waitingQuestion?.querySelector('time[datetime]')?.textContent),
    'the waiting question shows the asked time in the user zone');
   await change('/answer');
-  await open('needs-me','','1');
+  await open('answers','','1');
   const unreadQuestion=recordDetails(row()).querySelector('.list-panel [data-question="Q1"]');
   check(!row().hidden && hasDot() && unreadQuestion?.textContent.includes('Which check passed?') &&
    unreadQuestion.textContent.includes('The gate passed.') && !row().querySelector('[data-open-question-note]'),
-   'Needs me shows the answer in the panel and clears the question note.');
+   'Answers shows the answer in the panel and clears the question note.');
   check(unreadQuestion?.querySelectorAll('time[datetime]').length===2 &&
    unreadQuestion.querySelector('.question-unread')?.textContent==='Unread',
    'the unread answer shows both times and the Unread mark');
@@ -14775,7 +15198,7 @@ const change=async path=>{
   check(recordIsOpen(row()) && nextQuestion(row()) && firstAnswer(row()),
    'a direct link shows both the waiting question and the first answer in the log');
   const {loggedAt}=await change('/second-answer');
-  await open('needs-me');
+  await open('answers');
   const original=row(), doc=frame.contentDocument,win=frame.contentWindow;
   const panelQuestion=recordDetails(original).querySelector('[data-question="Q2"]');
   const askedAt=Date.parse(panelQuestion.querySelector('time').dateTime);
@@ -14785,13 +15208,13 @@ const change=async path=>{
    if(options?.method==='POST') posts++;
    return fetchList(url,options);
   };
-  const checkNeedsMe=message=>{
+  const checkAnswers=message=>{
    const current=row(),currentDoc=frame.contentDocument;
    const detail=recordDetails(current),button=detail.querySelector('[value="read"]');
    check(!current.hidden && hasDot() && detail.querySelector('[data-question="Q2"] .question-unread') &&
     recordIsOpen(current) && button?.getClientRects().length && !button.disabled &&
-    currentDoc.getElementById('filter-show-needs-me').dataset.filterCount==='1' &&
-    currentDoc.querySelector('[data-list-count]').textContent==='1 of 2 items shown · 1 need you · 2 unread',message);
+    currentDoc.getElementById('filter-show-answers').dataset.filterCount==='1' &&
+    currentDoc.querySelector('[data-list-count]').textContent==='1 of 2 items shown · 0 need you · 2 unread',message);
   };
   original.querySelector('.list-toggle').click();
   const answer=panelQuestion.querySelector('p:last-child');
@@ -14800,22 +15223,22 @@ const change=async path=>{
    const observer=new win.IntersectionObserver(([entry])=>{observer.disconnect();resolve(entry.isIntersecting);});
    observer.observe(answer);
   }).then(visible=>check(visible,'The answer appears in the viewport.'));
-  checkNeedsMe('Opening the item keeps it unread in Needs me and shows Mark read.');
+  checkAnswers('Opening the item keeps it unread in Answers and shows Mark read.');
   doc.dispatchEvent(new win.Event('visibilitychange'));
   await new Promise(resolve=>win.requestAnimationFrame(()=>win.requestAnimationFrame(resolve)));
   check(row()===original,'The open row keeps its DOM during refresh.');
   check(posts===0,'Opening and refreshing the item sends no write.');
-  checkNeedsMe('Refresh keeps the item unread in Needs me and shows Mark read.');
+  checkAnswers('Refresh keeps the item unread in Answers and shows Mark read.');
   doc.getElementById('filter-show-all').click();
-  doc.getElementById('filter-show-needs-me').click();
-  checkNeedsMe('Changing the Show filter keeps the unread item in Needs me.');
-  await open('needs-me',key);
-  checkNeedsMe('Reloading the open item keeps it unread in Needs me.');
+  doc.getElementById('filter-show-answers').click();
+  checkAnswers('Changing the Show filter keeps the unread item in Answers.');
+  await open('answers',key);
+  checkAnswers('Reloading the open item keeps it unread in Answers.');
   check(await act('read')==='','Mark read saves without action status.');
   check(row().hidden && !hasDot() &&
-   frame.contentDocument.getElementById('filter-show-needs-me').dataset.filterCount==='0' &&
+   frame.contentDocument.getElementById('filter-show-answers').dataset.filterCount==='0' &&
    frame.contentDocument.querySelector('[data-list-count]').textContent==='0 of 2 items shown · 0 need you · 1 unread',
-   'Mark read removes the item from Needs me and updates the counts.');
+   'Mark read removes the item from Answers and updates the counts.');
   await open('working',key);
   check(recordDetails(row()).querySelector('[data-log-index="Q2-answered"]').textContent.includes('The next check passed.'),
    'Mark read moves the answer to the log.');

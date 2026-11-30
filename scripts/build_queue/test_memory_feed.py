@@ -300,7 +300,11 @@ def write_outside_detached_fixture(root: Path) -> Path:
     _ = (proc / str(pid) / "cmdline").write_text("/bin/python3\0/fixture/verify_cache_test.py\0")
     _ = (proc / str(pid) / "cgroup").write_text(f"0::/{scope.relative_to(root / 'cgroup')}\n")
     _ = (proc / str(pid) / "environ").write_text("BUILDLOG_OWNER_STAFF_ID=builds\0")
-    write_scope(scope, members=(pid,))
+    runner = 8113
+    write_process(proc, runner, parent=pid)
+    _ = (proc / str(runner) / "cmdline").write_text("/bin/python3\0-m\0unittest\0test_verify_cache\0")
+    _ = (proc / str(runner) / "cgroup").write_text(f"0::/{scope.relative_to(root / 'cgroup')}\n")
+    write_scope(scope, members=(pid, runner))
     _ = (scope / "cpu.stat").write_text("usage_usec 151500000\n")
     return scope
 
@@ -354,7 +358,7 @@ class MemoryFeedTests(unittest.TestCase):
         else:
             write_scope(agent, members=(8100, 8101, 8102, 8105))
         proc = self.root / "proc"
-        _ = (proc / "8102/cmdline").write_text("/bin/bash\0/fixture/verify.sh\0lint\0hana\0")
+        _ = (proc / "8102/cmdline").write_text("/bin/bash\0/fixture/verify.sh\0test\0hana\0")
         _ = (proc / "8105/cmdline").write_text("/bin/python3\0/fixture/scripts/mac_test/offload.py\0run\0")
         for pid in (8102, 8105):
             _ = (proc / str(pid) / "cgroup").write_text(f"0::/{scope.relative_to(self.root / 'cgroup')}\n")
@@ -480,8 +484,29 @@ class MemoryFeedTests(unittest.TestCase):
             self.assertFalse(any(pid == 8102 for pid, _ in cpu.samples))
 
     def test_outside_queue_table_excludes_published_waiters_and_reservations(self) -> None:
-        members = write_outside_queue_fixture(self.root)
+        commands = (
+            ("/bin/ugrep\0fixture", False),
+            ("/fixture/loop.sh", False),
+            ("/bin/python3\0-m\0unittest", True),
+            ("/bin/cargo\0--config\0fixture.toml\0test", True),
+            ("/bin/cargo-tile-real\0test", True),
+            ("/bin/python3\0/fixture/gate.py\0--promote-only\0--merge-branch\0fixture", False),
+            ("/bin/node\0--test", True),
+            ("/bin/cargo\0nextest\0list", False),
+            ("/bin/cargo-nextest\0nextest\0list", False),
+            ("/bin/cargo-nextest\0nextest\0run", True),
+            ("/bin/python3\0-X\0dev\0-m\0unittest", True),
+            ("/bin/node\0--require\0./fixture.cjs\0--import\0./fixture.mjs\0--test", True),
+            ("/bin/node\0--require\0./fixture.cjs\0script.js\0--test", False),
+        )
+        extra = tuple(range(8200, 8200 + len(commands)))
+        members = write_outside_queue_fixture(self.root, siblings=extra)
         set_outside_launcher(self.root)
+        for pid, (command, _) in zip(extra, commands, strict=True):
+            _ = (self.root / f"proc/{pid}/cmdline").write_text(command + "\0")
+        scope = self.root / "cgroup/user/app.slice/app-agents.slice/run-p8100.scope"
+        original_members = (8100, 8101, 8102, 8104, 8105, 8107)
+        write_scope(scope, members=original_members)
         reading = captured_reading()
         waiter: admission_records.Waiter = {"pid": 8105, "start_time": "8105", "need": 1, "since": 100}
         ranked = gate.rank_waiter(waiter, admission_records.NormalOrder())
@@ -512,6 +537,12 @@ class MemoryFeedTests(unittest.TestCase):
                 live.return_value = current
                 self.assertEqual(memory_feed.reading()["outside_queue"], [])
                 self.assertEqual(memory_feed.live_outside_kill_targets(), {})
+            write_scope(scope, members=(*original_members, *extra))
+            expected = [pid for pid, (_, is_test) in zip(extra, commands, strict=True) if is_test]
+            self.assertEqual([row["pid"] for row in memory_feed.reading()["outside_queue"]], expected)
+            test_targets = memory_feed.live_outside_kill_targets().values()
+            self.assertEqual({target.candidate.row_pid: target.route for target in test_targets},
+                             dict.fromkeys(expected, route))
 
     def test_outside_queue_reads_each_shared_ancestor_session_once(self) -> None:
         siblings = tuple(range(8200, 8212))
@@ -742,6 +773,13 @@ class MemoryFeedTests(unittest.TestCase):
             detached = next(row for row in rows if row["pid"] == 8112)
             self.assertEqual(detached["owner"], "")
             self.assertNotIn("kill_ref", detached)
+            before_exit = memory_feed.outside_process_table()
+            runner_stat = self.root / "proc/8113/stat"
+            process, fields = runner_stat.read_text().rsplit(") ", 1)
+            _ = runner_stat.write_text(f"{process}) Z{fields[1:]}")
+            with mock.patch.object(memory_feed, "outside_process_table", return_value=before_exit):
+                rows = memory_feed.outside_queue_processes(inputs, owners, for_table=True)
+            self.assertEqual([row["pid"] for row in rows], [8102])
 
     def test_outside_queue_scans_a_child_after_its_parent_leaves_the_scope(self) -> None:
         owners = memory_feed.FeedStaff(write_outside_queue_fixture(self.root, siblings=(8200,)))
@@ -5672,6 +5710,46 @@ const refresh = createPageRefresh(tick);
                 self.assertEqual(self.tool_split(), memory_feed.BuildToolRam(0, 0, 100 * 1024))
                 unit.unlink()
                 _ = scope.rename(self.root / name)
+
+    def test_detached_walk_skips_unpopulated_subtrees_without_a_memory_charge(self) -> None:
+        builds = self.root / "builds.slice"
+        detached = builds / "builds-detached.slice"
+        scope = detached / "detached-python-tests-20261117T192504-3473301-5b4c.scope"
+        empty = scope / "empty.slice"
+        populated = scope / "populated.scope"
+        missing = scope / "missing.scope"
+        unreadable = scope / "unreadable.scope"
+        retained = scope / "retained.slice"
+        write_scope(detached, anonymous=100)
+        write_scope(scope, members=(101,), anonymous=100)
+        write_scope(empty / "nested.scope")
+        write_scope(empty)
+        write_scope(populated, members=(102,), anonymous=25)
+        write_scope(missing, members=(103,), anonymous=15)
+        write_scope(unreadable, members=(104,), anonymous=5)
+        write_scope(retained / "nested.scope", anonymous=4)
+        write_scope(retained, anonymous=10)
+        for path in (empty, retained, retained / "nested.scope"):
+            _ = (path / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+        (missing / "cgroup.events").unlink()
+        read_text = Path.read_text
+
+        def read_events(path: Path) -> str:
+            if path == unreadable / "cgroup.events":
+                raise PermissionError(path)
+            return read_text(path)
+
+        with (mock.patch.object(Path, "read_text", autospec=True, side_effect=read_events),
+              mock.patch.object(memory_feed, "tool_group_children", wraps=memory_feed.tool_group_children) as children,
+              mock.patch.object(memory_feed, "tool_group_members", wraps=memory_feed.tool_group_members) as members):
+            shares = memory_feed.split_tool_groups(builds, set(), set(), set(), ())
+
+        self.assertEqual(shares, {path: memory_feed.ToolGroupRam(python_tests_bytes=amount) for path, amount in (
+            (scope, 45), (populated, 25), (missing, 15), (unreadable, 5), (retained, 6), (retained / "nested.scope", 4),
+        )})
+        for read in (children, members):
+            self.assertNotIn(mock.call(empty), read.call_args_list)
+            self.assertNotIn(mock.call(empty / "nested.scope"), read.call_args_list)
 
     def test_tool_group_split_names_both_byte_counts(self) -> None:
         builds = self.root / "builds.slice"

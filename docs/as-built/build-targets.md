@@ -627,6 +627,13 @@ Before deleting a linked worktree, the folder audit saves its source repositorie
 
 ## Verify commands and metadata
 
+On natedev, Verify copies the clean `scripts/` tree at one commit before it enters the queue.
+Local steps use that copy through cleanup and detached result delivery.
+This prevents an install from changing local helper arguments during a wait.
+Configuration stays live.
+Remote routes use their current scripts. The pin does not cover them yet.
+Help and saved-pass queries use the current scripts.
+
 Every command uses `verify.sh <command> [<package>] [flags]`.
 No package selects the whole workspace.
 
@@ -680,17 +687,20 @@ Call records use the package name or `workspace`.
 
 After help and saved-pass query exits, verify reads the Git top level.
 If the root has no `Cargo.toml`, Verify prints `verify.sh: <root> has no Cargo.toml; verify.sh checks Cargo repositories only` on stderr and exits 2.
-If the root has `scripts/copies/copies.py`, Verify also prints the command below on stderr.
+If the root has `scripts/copies/copies.py`, Verify also prints the `copies.py run` command on stderr.
 This refusal precedes environment setup and Cargo calls.
 
-Run affected tests from a `claude_commands` checkout through `copies.py run`.
-A direct `gate.py --affected` call prints the command with the Git worktree root and its current `HEAD` commit.
+A direct `gate.py --affected` call prints the `copies.py run` command with the Git worktree root and its current `HEAD`.
 The gate exits with status 1 before it requests placement.
 
+In a Claude session, use a detached run for the `claude_commands` affected gate.
+Set `RUN_FOLDER` as shown in [Targeted tests](merge-gate-and-test-speed.md#targeted-tests).
 Run this command from the worktree root.
 
 ```sh
-~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
+  --session-dir "${RUN_FOLDER}" --kind python-tests --label "Affected gate" -- \
+  ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
   --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected
 ```
 
@@ -698,7 +708,7 @@ Add `--module <module>` after `--affected` to select a module.
 Merge-line gates use `--tests-only`.
 
 The final run contract chooses the repository's unit gate when the root has no Cargo manifest.
-For `~/.claude`, run the affected gate with the prepared checkout from `copies.py run`.
+For `~/.claude` in a Claude session, use the detached affected gate above.
 No configuration maps repositories to unit gates.
 [Checkpoint documentation and final targets](rustdoc-once-and-final-targets.md) defines the Cargo doc and final behavior.
 
@@ -797,7 +807,7 @@ The existing `run()` tee captures `MEND_LOG`; an outer pipeline must not hide th
 This preserves the last cleanup output and avoids SIGPIPE status 141.
 The local stop path waits for the step leader.
 It does not prove that every stopped descendant has exited before verify releases its resources.
-[Pending verify work](../plans/natedev-verify-next.md) records that remaining limit.
+[Pending verify work](../plans/verify.md) records that remaining limit.
 Remote launch signals use `find_mac_runner_pid` and the rules in [Mac step offload](mac-test-offload.md).
 
 ## Cargo token ownership and wait holders

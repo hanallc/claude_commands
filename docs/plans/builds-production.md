@@ -7,7 +7,6 @@
 - **Source plans:** none yet. The user set up this production on 2026-10-29, via natedev: natedev's builds-unit becomes the builds showrunner and owns three units. /producer:to_production did not split it. Each unit records its plan in `.unit.toml`. The work starts from builds-unit's as-built docs, listed in its `.unit.toml`.
 - **Repository:** `/home/natepiano/.claude`
 - **Merge branch:** `builds` — every unit merges here; only the showrunner pushes it
-- **Showrunner checkout:** `/home/natepiano/worktrees/claude-natedev-builds` — the builds session's worktree, where `/showrunner:promote_showrunner` resumes it; it moves to `builds` right after the promotion (Launch order)
 - **Showrunner session:** builds
 - **Log:** `docs/plans/builds-log.md` — untracked: never added or committed (never `git add -A` or `-a`); one line per event
 - **Updates:** on demand (user, 2026-10-13: no timer unless asked); each update reports every unit in full

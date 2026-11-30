@@ -1267,12 +1267,11 @@ fi
                  + '    esac\n'
                  + 'fi\n')
         self.executable(self.repo / 'scripts/lib/py', shim
-                        # The startup hook gives each guest start the dataclass code cache, as scripts/lib/py does.
-                        # The guest run shell turns the cache off; the fixture guest uses a cache of this class.
+                        # Use the startup hook and a private dataclass code cache for the fixture guest.
                         + f'cd {package_root}\nexport PYTHONPATH={shlex.quote(startup_pythonpath(""))}:{package_root}\n'
                         + 'unset CLAUDE_DISABLE_DATACLASS_CODE_CACHE\n'
                         + f'export {DATACLASS_CODE_ROOT_ENV}={shlex.quote(str(self.dataclass_cache))}\n'
-                        + f'exec {shlex.quote(sys.executable)} -B "${{options[@]}}" -X {cache_option}'
+                        + f'exec {python} -B "${{options[@]}}" -X {cache_option}'
                         + f' -c {shlex.quote(GUEST_BOOTSTRAP)} "$candidate" "$@"\n')
         _ = shutil.copyfile(Path(mac_linux.__file__), self.repo / mac_linux.RUNNER_PATH)
         _ = self.git('add', '.')
@@ -2640,6 +2639,20 @@ fi
         self.assertEqual(result.stdout, b'reply\n')
         self.assertEqual(observed, list(records))
         self.assertEqual(progress_profile.read_counter(sidecar), progress_profile.ProgressCounter('modules', 2, 4))
+
+    def test_guest_module_records_reach_the_natedev_log_as_they_arrive(self) -> None:
+        records: tuple[object, ...] = ('Runner: 2 modules, whole machine, 8 CPUs', {'use': {'vcpus': 8, 'used': None, 'pid': 7}},
+                                       'first exit=0 seconds=0.1', 'second\nexit=1 seconds=0.2')
+        stream = '\n'.join(mac_linux.GUEST_PROGRESS + json.dumps(record) for record in records)
+        start = mac_linux.run_start_line('stream-attempt')
+        program = f'import sys; print({start!r}, file=sys.stderr); print({stream!r}); print("reply")'
+        log = io.StringIO()
+        with redirect_stdout(log):
+            result = self.run_guest_stream(program, self.root / 'placement.cgroup')
+        self.assertEqual(result.stdout, b'reply\n')
+        self.assertEqual(log.getvalue().splitlines(), [
+            'mac-linux: Runner: 2 modules, whole machine, 8 CPUs', 'mac-linux: first exit=0 seconds=0.1',
+            'mac-linux: second exit=1 seconds=0.2'])
 
     def test_stream_collects_the_report_timeout_before_returning(self) -> None:
         timeout = 0.2
@@ -4114,10 +4127,11 @@ with (patch.object(conf, 'read', read_config),
             dispatch.started = armed
             return subprocess.CompletedProcess([], 255, b'', broken_pipe)
 
-        def timeout_cleanup(command: tuple[str, ...], timeout: float) -> subprocess.CompletedProcess[str]:
+        def timeout_cleanup(command: tuple[str, ...], timeout: float, *,
+                            runner: mac_linux.GuestSshRunner | None = None) -> subprocess.CompletedProcess[str]:
             nonlocal now
             if 'prove_end ||' not in command[-1]:
-                return real_ssh(command, timeout)
+                return real_ssh(command, timeout, runner=runner)
             now += timeout
             raise subprocess.TimeoutExpired(command, timeout, stderr=broken_pipe + config_error)
 

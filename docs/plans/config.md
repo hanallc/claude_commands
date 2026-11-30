@@ -898,3 +898,13 @@ Proposal steps to plan phases: step 1 → Phases 1 and 3; step 2 → Phase 2; st
 **Files:** `scripts/lib/conf.py`, `scripts/production/worker.py`, `scripts/lib/test_conf.py` (`test_file_byte_count_rejects_an_oversized_host_value`)
 
 **Binds later work:** A key whose value goes to a file seek or read uses `conf.file_byte_count`.
+
+### Phase 30 — Join with main  · status: done
+
+#### As-built
+
+- The branch holds main through 61a7e8f690 in five joins: 6ff37ef49c, 0eb72eea5b, 8a3d939832, 6fe20a739f and 61a7e8f690. Each conflict kept main's behavior and reapplied the config moves, with no code default.
+- Fixes in the joins: `test_quota_alert_expiry.py` reads `conf.path("showrunners")` (b986020228); `config_form_exceptions_test_support.py` holds `InternalLiteral` rows for `MAX_SHELL_WORK`, `MAX_SYNTAX_DEPTH` and `MAX_SHELL_TARGET_SCOPES` (1484ef81f1); `test_showrunner_guard_proof.py` writes a `user_zone.conf` fixture (e3ad58bacc).
+- Green `--affected` tip f070bb8601, on main as 2eac105c10 (2026-11-30 00:40 EST).
+
+**Binds later work:** each main join keeps main's behavior and reapplies the config moves; check each rerere file against both parents.

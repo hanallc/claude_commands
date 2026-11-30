@@ -6,12 +6,14 @@ import json
 import os
 import select
 import signal
+import subprocess
 import unittest
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
+from types import SimpleNamespace
 from typing import cast
 from unittest import mock
 
@@ -31,7 +33,7 @@ from scripts.whoami import account
 from scripts.whoami import usage_store
 from scripts.whoami.account_test_support import create_claude_account
 from scripts.whoami.note_file import read_note
-from scripts.accounts import accounts, moves, next_moves
+from scripts.accounts import accounts, moves, next_moves, refusals, role_map
 from scripts.notify.user_action import ActionRequired
 from scripts.whoami.quota_alert_test_support import Notes
 
@@ -69,6 +71,13 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             Quota("Weekly", 100 - left, reset or self.now + timedelta(days=2))])], at or self.now)
         selection = ClaudeAccountsInUse(owner, True, (), frozenset({login}))
         return note, owner, selection
+
+    def linked_implicit_home(self, directory: Path, login: str) -> Path:
+        home = self.root / "alternate-home"
+        home.mkdir()
+        (home / ".claude").symlink_to(directory, target_is_directory=True)
+        _ = (home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": login}}))
+        return home
 
     def test_claude_weekly_zero_moves_with_the_prepared_entry(self) -> None:
         note, owner, selection = self.claude_zero_fixture("none")
@@ -153,6 +162,249 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             self.assertIn(f"quota-alert: sent SIGKILL to pid 2001 for {owner.label}.", log.getvalue())
         self.assertEqual(stopped, [51])
         self.assertEqual(self.broadcasts.stops, [])
+
+    def test_natedev_protects_mac_members_only_after_the_prepared_selection(self) -> None:
+        from scripts.accounts import refusal_watch
+
+        note, owner, _local_selection = self.claude_zero_fixture("none")
+        selection = ClaudeAccountsInUse(agent_accounts.UnreadableIdentity(self.root / ".claude", "fixture"),
+                                        False, (), frozenset())
+        target = "claude2"
+        create_claude_account(target, "target@example.invalid")
+        unit = staff.StaffRow(staff.StaffId("unit-row"), "unit", "unit", staff.STAFF_ROOT,
+                              current_session=staff.StaffId("unit-session"))
+        queued = next_moves.ClaudeGroupMove("fixture", "units", 0, next_moves.FixedHold(0), target, self.now)
+        next_moves.write_next_moves((queued,))
+
+        for prepared in (False, True):
+            _ = accounts.set_group_account("units", owner.label, why="fixture", now=self.now)
+            requests: list[codex_hard_stop.MacClaudeStopRequest] = []
+
+            def decide(_now: datetime, *, moved_groups: frozenset[role_map.ClaudeGroup],
+                       source_readings: Mapping[str, refusals.FreshReading]) -> list[str]:
+                self.assertNotIn("units", moved_groups)
+                self.assertEqual(source_readings[owner.label].weekly.left, 0)
+                if prepared:
+                    _ = accounts.set_group_account("units", target, why="fixture", now=self.now,
+                                                   origin=accounts.AutoOrigin())
+                return []
+
+            def mac(arguments: tuple[str, ...], *, machine: str, lease: role_map.RequestChannelLease) -> str:
+                self.assertEqual(machine, "mac")
+                self.assertGreater(lease.seconds, 0)
+                action, payload = arguments
+                self.assertEqual(action, "claude-stop-local")
+                requests.append(codex_hard_stop.MacClaudeStopRequest.decode(payload))
+                return '{"killed":[],"failures":[],"awaiting_exit":[],"unverified":[]}'
+
+            with (self.subTest(prepared=prepared),
+                  mock.patch.object(accounts, "is_mac_claude_stop_authority", return_value=True),
+                  mock.patch.object(refusal_watch, "run_auto_moves", side_effect=decide) as move,
+                  mock.patch.object(accounts, "read_mac_claude_weekly", return_value={}),
+                  mock.patch.object(role_map, "ssh_role_map", side_effect=mac),
+                  mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((unit,))),
+                  mock.patch.object(codex_hard_stop, "stop_live") as local_stop):
+                self.assertEqual(quota_alert.enforce_claude_credit_use([note], selection, clock=lambda: self.now), [])
+            move.assert_called_once()
+            local_stop.assert_not_called()
+            self.assertEqual([request.home_name for request in requests], [".claude3", ".claude"])
+            expected: frozenset[str] = frozenset((unit.id, unit.current_session)) if prepared else frozenset()
+            self.assertEqual([request.protection.sessions for request in requests], [expected, expected])
+            self.assertEqual([request.weekly_zero.login for request in requests], [owner.login, owner.login])
+
+    def test_mac_stop_holds_selection_claims_and_retries_after_no_reply(self) -> None:
+        note, owner, selection = self.claude_zero_fixture("none")
+        requests: list[str] = []
+        local_stop = mock.Mock(return_value=codex_hard_stop.HardStopReport((), ()))
+
+        def assert_claims() -> None:
+            for group in accounts.CLAUDE_GROUPS:
+                with self.assertRaises(accounts.GroupMoveBusy), accounts.claim_group_selection(group):
+                    self.fail("The selection claim was released before the Mac stop.")
+
+        def mac(arguments: tuple[str, ...], *, machine: str, lease: role_map.RequestChannelLease) -> str:
+            self.assertEqual(machine, "mac")
+            request = codex_hard_stop.MacClaudeStopRequest.decode(arguments[1])
+            requests.append(request.home_name)
+            self.assertEqual(local_stop.call_count, 1 if len(requests) == 1 else 2)
+            self.assertEqual(local_stop.call_args.args, (agent_accounts.claude_home_for_directory(owner.home),))
+            assert_claims()
+            if len(requests) == 1:
+                raise subprocess.TimeoutExpired("fixture Mac stop", lease.seconds)
+            return '{"killed":[],"failures":[],"awaiting_exit":[],"unverified":[]}'
+
+        with (mock.patch.object(accounts, "is_mac_claude_stop_authority", return_value=True),
+              mock.patch.object(accounts, "read_mac_claude_weekly", return_value={}),
+              mock.patch.object(role_map, "ssh_role_map", side_effect=mac),
+              mock.patch.object(codex_hard_stop, "stop_live", local_stop)):
+            self.assertEqual(quota_alert.enforce_claude_credit_use([note], selection, clock=lambda: self.now),
+                             ["quota-alert: claude3: Mac stop not confirmed for .claude3; retry next pass."])
+            self.assertEqual(quota_alert.enforce_claude_credit_use([note], selection, clock=lambda: self.now), [])
+        self.assertEqual(requests, [".claude3", ".claude3", ".claude"])
+        for group in accounts.CLAUDE_GROUPS:
+            with accounts.claim_group_selection(group):
+                pass
+
+    def test_mac_only_zero_drives_the_prepared_move_and_the_stop(self) -> None:
+        note, owner, selection = self.claude_zero_fixture("none")
+        alternate = self.linked_implicit_home(owner.home, owner.login)
+        target = "claude2"
+        target_login = "target@example.invalid"
+        create_claude_account(target, target_login)
+        target_home = accounts.account_dir(target)
+        _ = (target_home / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "fixture", "expiresAt": int((self.now + timedelta(days=1)).timestamp() * 1000)}}))
+        reset = (self.now + timedelta(days=2)).isoformat()
+        week = usage_store.StoredWindow(left=0, at=self.now.isoformat(), resets=reset)
+        usage_store.write({target_login: {"weekly": {**week, "left": 90}}})
+        _ = accounts.set_group_account("units", owner.label, why="fixture", now=self.now)
+        entry = next_moves.ClaudeGroupMove("fixture", "units", 0, next_moves.FixedHold(0), target, self.now)
+        next_moves.write_next_moves((entry,))
+        member = accounts.LiveGroupMember("fixture-session", "fixture", "units", owner.home)
+        unit = staff.StaffRow(staff.StaffId("unit-row"), "unit", member.name, staff.STAFF_ROOT,
+                              current_session=staff.StaffId(member.session_id))
+        requests: list[codex_hard_stop.MacClaudeStopRequest] = []
+
+        def mac(arguments: tuple[str, ...], *, machine: str, lease: role_map.RequestChannelLease) -> str:
+            self.assertEqual(machine, "mac")
+            self.assertEqual(lease.seconds, timedelta(days=2).total_seconds())
+            self.assertEqual(accounts.group_accounts().get("units"), target)
+            requests.append(codex_hard_stop.MacClaudeStopRequest.decode(arguments[1]))
+            return '{"killed":[],"failures":[],"awaiting_exit":[],"unverified":[]}'
+
+        with (isolated_hard_stop() as proc,
+              mock.patch.object(accounts, "is_mac_claude_stop_authority", return_value=True),
+              mock.patch.object(accounts, "read_mac_claude_weekly", return_value={owner.login: {"weekly": week}}),
+              mock.patch.object(role_map, "ssh_role_map", side_effect=mac),
+              mock.patch.object(accounts, "live_group_members", return_value={"units": [member]}),
+              mock.patch.object(accounts, "move_sessions", return_value=()) as move,
+              mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((unit,))),
+              mock.patch.object(codex_hard_stop, "stop_live", return_value=codex_hard_stop.HardStopReport((), ())) as local_stop):
+            _ = write_process(proc, 2001, 1, b"/opt/claude", b"HOME=" + os.fsencode(alternate))
+            log = quota_alert.enforce_claude_credit_use([note], selection, clock=lambda: self.now)
+        self.assertEqual(log, [f"units: auto: fixture; move from {owner.label} to {target}"])
+        move.assert_called_once()
+        self.assertEqual([call.args[0] for call in local_stop.call_args_list], [
+            agent_accounts.claude_home_for_directory(owner.home),
+            agent_accounts.ClaudeConfigHome(alternate / ".claude", agent_accounts.ClaudeConfigLayout.IMPLICIT),
+        ])
+        self.assertEqual([item.home_name for item in requests], [f".{owner.label}", ".claude"])
+        self.assertEqual([item.weekly_zero.observed_at for item in requests], [self.now] * 2)
+        self.assertEqual([item.protection.sessions for item in requests], [frozenset((unit.id, unit.current_session))] * 2)
+        self.assertNotIn(owner.login, usage_store.load())
+
+    def test_freshest_nonzero_on_either_machine_prevents_a_move_and_stop(self) -> None:
+        from scripts.accounts import refusal_watch
+
+        note, owner, selection = self.claude_zero_fixture("none")
+        _ = accounts.set_group_account("units", owner.label, why="fixture", now=self.now)
+        earlier = (self.now - timedelta(seconds=20)).isoformat()
+        latest = self.now.isoformat()
+        resets = (self.now + timedelta(days=2)).isoformat()
+        for local_at, local_left, mac_at, mac_left in (
+            (earlier, 0, latest, 25),
+            (latest, 25, earlier, 0),
+            (latest, 0, latest, 25),
+        ):
+            local_week = usage_store.StoredWindow(left=local_left, at=local_at, resets=resets)
+            mac_week = usage_store.StoredWindow(left=mac_left, at=mac_at, resets=resets)
+            usage_store.write({owner.login: {"weekly": local_week}})
+            with (self.subTest(local=local_week, mac=mac_week),
+                  mock.patch.object(accounts, "is_mac_claude_stop_authority", return_value=True),
+                  mock.patch.object(accounts, "read_mac_claude_weekly", return_value={owner.login: {"weekly": mac_week}}),
+                  mock.patch.object(refusal_watch, "run_auto_moves") as move,
+                  mock.patch.object(role_map, "ssh_role_map") as stop_mac,
+                  mock.patch.object(codex_hard_stop, "stop_live") as stop_local):
+                self.assertEqual(quota_alert.enforce_claude_credit_use([note], selection, clock=lambda: self.now), [])
+                move.assert_not_called()
+                stop_mac.assert_not_called()
+                stop_local.assert_not_called()
+
+    def test_failed_mac_usage_read_leaves_local_stops_enabled(self) -> None:
+        note, _owner, selection = self.claude_zero_fixture("none")
+        with (mock.patch.object(accounts, "is_mac_claude_stop_authority", return_value=True),
+              mock.patch.object(accounts, "read_mac_claude_weekly", side_effect=OSError("fixture offline")),
+              mock.patch.object(role_map, "ssh_role_map") as stop_mac,
+              mock.patch.object(codex_hard_stop, "stop_live", return_value=codex_hard_stop.HardStopReport((), ())) as stop_local):
+            self.assertEqual(quota_alert.enforce_claude_credit_use([note], selection, clock=lambda: self.now),
+                             ["quota-alert: Mac Claude usage unavailable; Mac stops deferred until the next pass."])
+        stop_mac.assert_not_called()
+        stop_local.assert_called_once()
+
+    def test_mac_has_no_local_claude_credit_decision_pass(self) -> None:
+        note, _owner, selection = self.claude_zero_fixture("none")
+        with (mock.patch.object(quota_alert, "sys", SimpleNamespace(platform="darwin")),
+              mock.patch.object(role_map, "is_role_map_host", return_value=False),
+              mock.patch.object(role_map, "ssh_role_map") as transport,
+              mock.patch.object(codex_hard_stop, "stop_live") as local_stop):
+            self.assertEqual(quota_alert.enforce_claude_credit_use([note], selection, clock=lambda: self.now), [])
+        transport.assert_not_called()
+        local_stop.assert_not_called()
+
+    def test_explicit_default_claude_folder_uses_its_own_sign_in_for_launch_and_stop(self) -> None:
+        note, owner, _ = self.claude_zero_fixture("claude2")
+        implicit_login = "implicit@example.invalid"
+        _ = self.note("claude2.md", "active", "100", login=implicit_login)
+        home = accounts.main_config_dir()
+        home.mkdir(exist_ok=True)
+        for config, login in ((home.parent / ".claude.json", implicit_login), (home / ".claude.json", owner.login)):
+            _ = config.write_text(json.dumps({"oauthAccount": {"emailAddress": login}}))
+        selection = ClaudeAccountsInUse(accounts.account_identity(home), True, (), frozenset())
+
+        with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(home)}),
+              mock.patch.object(accounts, "launch_shell_environment", return_value={}),
+              mock.patch.object(accounts, "_launch_program", return_value="/fixture/claude"),
+              mock.patch.object(accounts, "_exec_agent", return_value=0) as execute,
+              redirect_stderr(StringIO()) as errors):
+            self.assertEqual(accounts.main(["exec", "--bare", "claude"]), 2)
+            self.assertIn(f"{owner.label} has credit use off", errors.getvalue())
+            execute.assert_not_called()
+
+        @contextmanager
+        def pin(process: ProcessLifetime) -> Generator[int]:
+            yield process.pid
+
+        observer = mock.Mock(poll=mock.Mock(return_value=[(2001, select.POLLIN)]))
+        with (isolated_hard_stop() as proc,
+              mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
+              mock.patch.object(signal, "pidfd_send_signal", create=True) as send,
+              mock.patch.object(select, "poll", return_value=observer)):
+            _ = write_process(proc, 2001, 1, b"/opt/claude", b"CLAUDE_CONFIG_DIR=" + os.fsencode(home))
+            _ = write_process(proc, 2002, 1, b"/opt/claude", b"HOME=" + os.fsencode(home.parent))
+            _ = self.alert([note], self.now, selection=selection)
+        send.assert_called_once_with(2001, signal.SIGKILL)
+
+    def test_claude_weekly_zero_stops_linked_implicit_home_with_credits_off(self) -> None:
+        note, owner, _ = self.claude_zero_fixture("none")
+        alternate = self.linked_implicit_home(owner.home, owner.login)
+        selection = ClaudeAccountsInUse(accounts.account_identity(accounts.main_config_dir()), True, (), frozenset())
+        observer = mock.Mock(poll=mock.Mock(return_value=[(2001, select.POLLIN)]))
+        with (isolated_hard_stop() as proc,
+              mock.patch.object(codex_hard_stop, "pin_process", return_value=nullcontext(2001)) as pin,
+              mock.patch.object(signal, "pidfd_send_signal", create=True) as send,
+              mock.patch.object(select, "poll", return_value=observer)):
+            _ = write_process(proc, 2001, 1, b"/opt/claude", b"HOME=" + os.fsencode(alternate))
+            _ = self.alert([note], self.now, selection=selection)
+        pin.assert_called_once_with(ProcessLifetime(2001, "2001"))
+        send.assert_called_once_with(2001, signal.SIGKILL)
+
+    def test_claude_weekly_zero_spares_linked_implicit_home_with_credits_on(self) -> None:
+        note, owner, selection = self.claude_zero_fixture("claude2")
+        paid_login = "paid@example.invalid"
+        paid_note = self.note("claude2.md", "active", "0", login=paid_login)
+        usage_store.save([Report("Claude", email=paid_login, quotas=[Quota("Weekly", 100,
+            self.now + timedelta(days=2))])], self.now)
+        alternate = self.linked_implicit_home(owner.home, paid_login)
+        observer = mock.Mock(poll=mock.Mock(return_value=[(2001, select.POLLIN)]))
+        with (isolated_hard_stop() as proc,
+              mock.patch.object(codex_hard_stop, "pin_process", return_value=nullcontext(2001)) as pin,
+              mock.patch.object(signal, "pidfd_send_signal", create=True) as send,
+              mock.patch.object(select, "poll", return_value=observer)):
+            _ = write_process(proc, 2001, 1, b"/opt/claude", b"CLAUDE_CONFIG_DIR=" + os.fsencode(owner.home))
+            _ = write_process(proc, 2002, 1, b"/opt/claude", b"HOME=" + os.fsencode(alternate))
+            _ = self.alert([note, paid_note], self.now, selection=selection)
+        pin.assert_called_once_with(ProcessLifetime(2001, "2001"))
+        send.assert_called_once_with(2001, signal.SIGKILL)
 
     def test_busy_claude_group_defers_only_its_members_before_claims_are_published(self) -> None:
         note, owner, selection = self.claude_zero_fixture("none")
@@ -249,17 +501,28 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
                 stop.assert_not_called()
 
     def test_claude_stop_requires_a_current_zero_reading(self) -> None:
-        stale_after = conf.read("accounts").whole("usage_stale_minutes")
-        old = self.now - timedelta(minutes=stale_after + 1)
+        old = self.now - timedelta(minutes=11)
         note, owner, selection = self.claude_zero_fixture("none", at=old)
+        _ = write_config_fixture(conf.path("accounts"), "usage_stale_minutes=10\n")
         for at, reset, left in ((old, self.now + timedelta(days=1), 0),
                                 (self.now, self.now, 0),
+                                (self.now, self.now + timedelta(days=8), 0),
                                 (self.now, self.now + timedelta(days=1), 1)):
             with self.subTest(at=at, reset=reset, left=left):
                 usage_store.save([Report("Claude", email=owner.login, quotas=[Quota("Weekly", 100 - left, reset)])], at)
                 with mock.patch.object(codex_hard_stop, "stop_live") as stop:
                     _ = self.alert([note], self.now, selection=selection)
                 stop.assert_not_called()
+        usage_store.save([Report("Claude", email=owner.login, quotas=[Quota("Weekly", 100,
+            self.now + timedelta(days=1))])], self.now)
+        with isolated_hard_stop(), mock.patch.object(quota_alert, "_stop_claude_account", return_value=None) as stop:
+            _ = self.alert([note], self.now, selection=selection)
+        stop.assert_called_once()
+        target = cast(object, stop.call_args.args[1])
+        assert isinstance(target, quota_alert.ClaudeStopTarget)
+        self.assertEqual(target.config, agent_accounts.claude_home_for_directory(owner.home))
+        self.assertEqual(target.identity, owner)
+        self.assertEqual(target.evidence.source.weekly.at, self.now)
 
     def test_claude_reminder_pushes_once_at_two_percent_without_session_repeat_or_restore(self) -> None:
         _ = conf.path("showrunners").write_text(conf.path("showrunners").read_text().replace("threshold_percent=1", "threshold_percent=2"))
