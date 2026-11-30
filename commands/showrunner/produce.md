@@ -1171,7 +1171,7 @@ See `commands/agents.md` and `docs/accounts.md`.
 <Wrap>
 When every unit's final-gate and as-built checkpoints are merged:
 
-A unit whose `.unit.toml` plan is `permanent` (the nightly review) is outside that
+A unit whose `.unit.toml` plan is `permanent` is outside that
 condition: wrap neither waits on it nor retires its worktree or branch.
 
 1. Run a final <CIPoint/> and all <PromoteMain/> checks on its exact sha:
