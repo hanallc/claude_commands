@@ -56,7 +56,7 @@ from scripts.lib import urgency
 from scripts.worktree import worktree_records, worktrees
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
-from scripts.production.cli_fixture import invoke_cli
+from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 
 TIMER_DOCS = showrunners.timer_docs
 
@@ -3945,23 +3945,29 @@ class CommitTest(unittest.TestCase):
 
     repo: Path = Path()
     path: Path = Path()
+    seed: ClassVar[Path]
 
     def git(self, *arguments: str) -> str:
         return subprocess.run(["git", "-C", str(self.repo), *arguments], capture_output=True, text=True,
                               check=True).stdout.strip()
 
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        cls.seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        fixture = cls()
+        fixture.repo = cls.seed
+        _ = fixture.git("init", "-q", "-b", "main")
+        for key, value in (("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")):
+            _ = fixture.git("config", key, value)
+        _ = (fixture.repo / "note.md").write_text("note\n", encoding="utf-8")
+        _ = fixture.git("add", "note.md")
+        _ = fixture.git("commit", "-q", "-m", "note")
+
     @override
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.repo = Path(directory.name) / "vault"
-        self.repo.mkdir()
-        _ = self.git("init", "-q", "-b", "main")
-        for key, value in (("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")):
-            _ = self.git("config", key, value)
-        _ = (self.repo / "note.md").write_text("note\n", encoding="utf-8")
-        _ = self.git("add", "note.md")
-        _ = self.git("commit", "-q", "-m", "note")
+        self.repo = Path(self.enterContext(tempfile.TemporaryDirectory())) / "vault"
+        _ = shutil.copytree(self.seed, self.repo)
         self.path = self.repo / "change-review" / "change-review - hana.md"
 
     def last(self) -> tuple[str, list[str]]:
@@ -4075,14 +4081,12 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         _ = change_review.append_rows(self.path, pictured_changes([GRID]), date(2026, 11, 15), "", PRODUCTION,
                                       record=staff.snapshot())
         calls = self.repo.parent / "filter-calls"
-        script = self.repo.parent / "count-filter.py"
+        script = self.repo.parent / "count-filter.sh"
         _ = script.write_text(
-            "import pathlib, sys\n"
-            + f"with pathlib.Path({str(calls)!r}).open('a') as output:\n    output.write('filter\\n')\n"
-            + "sys.stdout.buffer.write(sys.stdin.buffer.read())\n",
+            f"printf 'filter\\n' >> {shlex.quote(str(calls))}\nexec cat\n",
             encoding="utf-8",
         )
-        _ = self.git("config", "filter.x.clean", shlex.join([sys.executable, str(script)]))
+        _ = self.git("config", "filter.x.clean", shlex.join(["/bin/sh", str(script)]))
         _ = (self.repo / ".gitattributes").write_text(
             "*.md filter=x\nchange-review/** -filter\n", encoding="utf-8",
         )
@@ -4092,10 +4096,12 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
             _ = (issues / f"issue-{index}.md").write_text("before\n", encoding="utf-8")
         _ = self.git("add", ".gitattributes", "issues")
         _ = self.git("commit", "-m", "Filtered issues")
+        entries = self.git("ls-tree", "-r", "--format=%(objectmode),%(objectname),%(path)", "HEAD", "--", "issues")
+        arguments = ["update-index"]
+        for entry in entries.splitlines():
+            arguments.extend(("--cacheinfo", entry))
+        _ = self.git(*arguments)
         for path in sorted(issues.iterdir()):
-            relative = path.relative_to(self.repo).as_posix()
-            blob = self.git("rev-parse", f"HEAD:{relative}")
-            _ = self.git("update-index", "--cacheinfo", f"100644,{blob},{relative}")
             _ = path.write_text("before\nuser edit\n", encoding="utf-8")
         _ = calls.write_text("", encoding="utf-8")
 
@@ -4654,6 +4660,7 @@ class ProductionMergeCommitsTest(unittest.TestCase):
     other_doc: Path = Path()
     previous: str = ""
     foreign: str = ""
+    seed: ClassVar[ImmutableGitSeed]
 
     def git(self, *arguments: str, cwd: Path | None = None) -> str:
         environment = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
@@ -4668,27 +4675,34 @@ class ProductionMergeCommitsTest(unittest.TestCase):
         _ = self.git("commit", "-q", "-m", message)
         return self.git("rev-parse", "HEAD")
 
+    @classmethod
     @override
-    def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        root = Path(directory.name)
+    def setUpClass(cls) -> None:
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
         origin, seed = root / "origin.git", root / "seed"
         seed.mkdir()
-        _ = self.git("init", "--bare", str(origin), cwd=root)
-        _ = self.git("init", "-q", "-b", "own-merge", cwd=seed)
-        self.repo = seed
-        self.previous = self.commit("base.py", "base")
-        _ = self.git("remote", "add", "origin", str(origin))
-        _ = self.git("push", "-q", "origin", "own-merge")
-        _ = self.git("clone", "-q", "-b", "own-merge", str(origin), str(root / "clone"), cwd=root)
+        fixture = cls()
+        _ = fixture.git("init", "--bare", str(origin), cwd=root)
+        _ = fixture.git("init", "-q", "-b", "own-merge", cwd=seed)
+        fixture.repo = seed
+        cls.previous = fixture.commit("base.py", "base")
+        _ = fixture.git("remote", "add", "origin", str(origin))
+        _ = fixture.git("push", "-q", "origin", "own-merge")
+        _ = fixture.git("clone", "-q", "-b", "own-merge", str(origin), str(root / "clone"), cwd=root)
+        fixture.repo = root / "clone"
+        _ = fixture.git("checkout", "-q", "-b", "unit")
+        _ = fixture.git("checkout", "-q", "-b", "other-merge")
+        cls.foreign = fixture.commit("foreign.py", "checkpoint(other): already reviewed in its production")
+        _ = fixture.git("push", "-q", "origin", "other-merge")
+        _ = fixture.git("checkout", "-q", "unit")
+        _ = fixture.git("merge", "-q", "--no-ff", "-m", "merge other production", "origin/other-merge")
+        cls.seed = ImmutableGitSeed(fixture.repo, origin)
+
+    @override
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.repo = root / "clone"
-        _ = self.git("checkout", "-q", "-b", "unit")
-        _ = self.git("checkout", "-q", "-b", "other-merge")
-        self.foreign = self.commit("foreign.py", "checkpoint(other): already reviewed in its production")
-        _ = self.git("push", "-q", "origin", "other-merge")
-        _ = self.git("checkout", "-q", "unit")
-        _ = self.git("merge", "-q", "--no-ff", "-m", "merge other production", "origin/other-merge")
+        self.seed.copy_to(self.repo, root / "origin.git")
         self.own_doc, self.other_doc = root / "own-production.md", root / "other-production.md"
         for doc, branch in ((self.own_doc, "own-merge"), (self.other_doc, "other-merge")):
             _ = doc.write_text(f"- **Repository:** `{self.repo}`\n- **Merge branch:** `{branch}`\n"
@@ -4802,6 +4816,7 @@ class RepositoryTest(unittest.TestCase):
 
     repo: Path = Path()
     previous: str = ""
+    seed: ClassVar[Path]
 
     def git(self, *arguments: str, day: str = "2026-10-15T12:00:00-04:00") -> str:
         environment = {**os.environ, "GIT_AUTHOR_DATE": day, "GIT_COMMITTER_DATE": day,
@@ -4816,20 +4831,26 @@ class RepositoryTest(unittest.TestCase):
         _ = self.git("commit", "-q", "-m", message, day=day)
         return self.git("rev-parse", "HEAD")
 
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        cls.seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        fixture = cls()
+        fixture.repo = cls.seed
+        _ = fixture.git("init", "-q", "-b", "merge")
+        cls.previous = fixture.commit("base.py", "checkpoint(u): base\n\nChange-Review: none — base")
+        _ = fixture.git("checkout", "-q", "-b", "unit")
+        _ = fixture.git("checkout", "-q", "merge")
+        _ = fixture.commit("other.py", "checkpoint(other): no trailer, merged into the unit")
+        _ = fixture.git("update-ref", "refs/remotes/origin/merge", "HEAD")
+        _ = fixture.git("checkout", "-q", "unit")
+        _ = fixture.git("merge", "-q", "--no-ff", "-m", "merge(u): origin/merge", "origin/merge")
+
     @override
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.repo = Path(directory.name)
+        self.repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = shutil.copytree(self.seed, self.repo, dirs_exist_ok=True)
         _ = self.enterContext(isolated_staff_file(self.repo / "staff.json", {}))
-        _ = self.git("init", "-q", "-b", "merge")
-        self.previous = self.commit("base.py", "checkpoint(u): base\n\nChange-Review: none — base")
-        _ = self.git("checkout", "-q", "-b", "unit")
-        _ = self.git("checkout", "-q", "merge")
-        _ = self.commit("other.py", "checkpoint(other): no trailer, merged into the unit")
-        _ = self.git("update-ref", "refs/remotes/origin/merge", "HEAD")
-        _ = self.git("checkout", "-q", "unit")
-        _ = self.git("merge", "-q", "--no-ff", "-m", "merge(u): origin/merge", "origin/merge")
 
     def test_the_image_cutoff_uses_committer_time_in_unit_and_merge_readers(self) -> None:
         stamps = (1794805199, 1794805200)

@@ -29,12 +29,13 @@ import socket
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import contextmanager, redirect_stderr
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from textwrap import indent
 from typing import ClassVar, cast, override
 from types import ModuleType
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from unittest.mock import patch
 
 from scripts.production import add_unit
@@ -75,6 +76,10 @@ script = sys.argv.pop(1)
 with private_process_registry(), patch.object(remote, 'local_machine', return_value='natedev'):
     runpy.run_path(script, run_name='__main__')
 """
+ADD_UNIT_LAUNCHER_CLI = """import os
+from scripts.production.add_unit_test_support import fixture_herdr_transport
+with fixture_herdr_transport(os.environ["HERDR_BIN"]):
+""" + indent(LINUX_LAUNCHER_CLI, "    ")
 
 
 def fixture_process_start(pid: int, *, allow_host: bool = True) -> str | None:
@@ -171,6 +176,44 @@ class CompletedAgentCLI(subprocess.CompletedProcess[str]):
     def communicate(self, timeout: float | None = None) -> tuple[str, str]:
         del timeout
         return self.stdout, self.stderr
+
+
+@contextmanager
+def fixture_herdr_transport(fake: str) -> Generator[None]:
+    """Run the fake Herdr command inside the process that calls it."""
+    checks = unittest.TestCase()
+    fake_module = ModuleType("add_unit_command_fake")
+    fake_module.__file__ = fake
+    exec(compile(Path(fake).read_text(), fake, "exec"), vars(fake_module))
+    fake_main = cast(Callable[[list[str]], int], fake_module.submitting_main)
+
+    def run_herdr(argv: list[str], timeout: float = 10.0, *,
+                  environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        if argv[0] != fake:
+            return REAL_HERDR_RUN_PROGRAM(argv, timeout, environment=environment)
+
+        def execute(command: list[str], *, capture_output: bool, text: bool, check: bool,
+                    timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            checks.assertTrue(capture_output and text)
+            checks.assertFalse(check)
+            checks.assertGreater(timeout, 0)
+            return invoke_cli(fake_module, lambda: fake_main(command[1:]), command[1:], env, Path.cwd())
+
+        # Keep the real Herdr environment filtering and command result handling.
+        with patch.object(subprocess, "run", execute):
+            return REAL_HERDR_RUN_PROGRAM(argv, timeout, environment=environment)
+
+    real_popen = cast(Callable[..., subprocess.Popen[str]], subprocess.Popen)
+
+    def spawn(argv: list[str], **options: object) -> subprocess.Popen[str] | CompletedAgentCLI:
+        if argv[0] != fake:
+            return real_popen(argv, **options)
+        environment = cast(dict[str, str], options["env"])
+        result = invoke_cli(fake_module, lambda: fake_main(argv[1:]), argv[1:], environment, Path.cwd())
+        return CompletedAgentCLI(argv, result.returncode, result.stdout, result.stderr)
+
+    with patch.object(herdr, "run_program", run_herdr), patch.object(subprocess, "Popen", spawn):
+        yield
 
 
 class RemoteControlDeadlineClock:
@@ -455,42 +498,9 @@ def submit_command(argv):
         _ = fake_path.write_text(source)
         fake_path.chmod(0o755)
         fake = str(fake_path)
-        fake_module = ModuleType("add_unit_command_fake")
-        fake_module.__file__ = fake
-        exec(compile(source, fake, "exec"), vars(fake_module))
-        fake_main = cast(Callable[[list[str]], int], fake_module.submitting_main)
-
-        def run_herdr(argv: list[str], timeout: float = 10.0, *,
-                      environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-            if argv[0] != fake:
-                return REAL_HERDR_RUN_PROGRAM(argv, timeout, environment=environment)
-
-            def execute(command: list[str], *, capture_output: bool, text: bool, check: bool,
-                        timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-                self.assertTrue(capture_output and text)
-                self.assertFalse(check)
-                self.assertGreater(timeout, 0)
-                return invoke_cli(fake_module, lambda: fake_main(command[1:]), command[1:],
-                                  env, Path.cwd())
-
-            # Keep herdr's real environment filtering and result/error handling;
-            # only replace the Python stand-in's process start with its entry point.
-            with patch.object(subprocess, "run", execute):
-                return REAL_HERDR_RUN_PROGRAM(argv, timeout, environment=environment)
-
-        _ = self.enterContext(patch.object(herdr, "run_program", run_herdr))
+        self.enterContext(fixture_herdr_transport(fake))
         if self.fixture_only_processes:
             _ = self.enterContext(patch.object(herdr, "session_socket_request", side_effect=self.socket_reply))
-        real_popen = cast(Callable[..., subprocess.Popen[str]], subprocess.Popen)
-
-        def spawn(argv: list[str], **options: object) -> subprocess.Popen[str] | CompletedAgentCLI:
-            if argv[0] != fake:
-                return real_popen(argv, **options)
-            environment = cast(dict[str, str], options["env"])
-            result = invoke_cli(fake_module, lambda: fake_main(argv[1:]), argv[1:], environment, Path.cwd())
-            return CompletedAgentCLI(argv, result.returncode, result.stdout, result.stderr)
-
-        _ = self.enterContext(patch.object(subprocess, "Popen", spawn))
         self.env.update({"HERDR_BIN": fake, "SYSTEMD_RUN": fake, "SYSTEMCTL": fake,
                          "HERDR_PROC": str(self.root / "proc"),
                          "FAKE_HERDR_LOG": str(self.state / "herdr.jsonl"),
@@ -708,7 +718,8 @@ def submit_command(argv):
         self.prepare_herdr_launch(*args)
         arguments = ["--production", self.production_name, *args]
         if subprocess_cli:
-            return subprocess.run([str(Path(__file__).resolve().parents[2] / "scripts/lib/py"), "-c", LINUX_LAUNCHER_CLI, str(SCRIPT), *arguments],
+            return subprocess.run([str(Path(__file__).resolve().parents[2] / "scripts/lib/py"), "-c",
+                                   ADD_UNIT_LAUNCHER_CLI, str(SCRIPT), *arguments],
                                   env=self.env, capture_output=True, text=True,
                                   timeout=timeout, check=False)
         return invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments,
