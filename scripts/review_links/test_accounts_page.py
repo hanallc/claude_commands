@@ -4,9 +4,12 @@ from scripts.lint.memory_test_support import copy_config_fixture, write_config_f
 
 from collections import Counter
 from collections.abc import Callable
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import fcntl
 import html
+from io import StringIO
 import json
 import os
 import re
@@ -24,12 +27,13 @@ from scripts.review_links.browser_test_support import assert_status_states, fire
 from scripts.accounts import accounts, moves, next_moves, role_activity, role_map
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents.test_support import write_machine_config
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf, live_settings, main_publish, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
-from scripts.review_links import accounts_page, console_theme, new_item_dialog, page_frame, serve
+from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
 from scripts.whoami import agent_accounts, quota_state, run_out, usage_store
 from scripts.whoami.account_test_support import create_claude_account, stored_room
+from scripts.whoami.credit_accounts_test_support import hold_credit_accounts
 
 AT = datetime(2026, 11, 15, 15, tzinfo=timezone.utc)
 ACCOUNT_SETTINGS = "next_move_percent=1\nusage_stale_minutes=10\n"
@@ -560,6 +564,73 @@ window.fetch=(url,options)=>options?.method==='POST'
         }.items():
             with self.subTest(key=key):
                 self.assertEqual(roles_order[key], order)
+
+    def test_the_enabled_column_shows_codex_credit_switches_and_claude_text(self) -> None:
+        readings = (status_row("claude1"), replace(status_row("codex1"), tool="codex"),
+                    replace(status_row("codex2"), tool="codex", use_credits=True),
+                    replace(status_row("~/.codex4"), tool="codex"))
+        markup = accounts_page.board(accounts.StatusReading(readings, (), (), timezone.utc, AT))
+        for label, state in (("codex1", "false"), ("codex2", "true")):
+            with self.subTest(label=label):
+                row = re.search(rf'<tr[^>]*data-account-row="{label}">(.+?)</tr>', markup, re.S)
+                assert row is not None
+                self.assertTrue(row[1].endswith(
+                    f'<td class="left"><button type="button" class="credit-switch" role="switch" aria-checked="{state}" '
+                    + f'aria-label="Credit use for {label}" data-credit-account="{label}"></button></td>'))
+        claude = re.search(r'<tr[^>]*data-account-row="claude1">(.+?)</tr>', markup, re.S)
+        assert claude is not None
+        self.assertTrue(claude[1].endswith('<td class="left"><span class="default"></span></td>'))
+        unnamed = re.search(r'<tr[^>]*data-account-row="~/\.codex4">(.+?)</tr>', markup, re.S)
+        assert unnamed is not None
+        self.assertTrue(unnamed[1].endswith('<td class="left"><span class="default"></span></td>'))
+        order = rendered_sort_orders(markup, "accounts")["enabled"]
+        self.assertLess(order.index(2), order.index(1))
+
+    def test_the_credit_switch_shows_pending_success_and_failure(self) -> None:
+        reading = sort_reading()
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.dict(os.environ, {"AGENT_NOTES_DIR": str(self.review_root.parent / "agents")})):
+            source = accounts_page.page().decode()
+        setup = r"""<script>
+const realFetch=window.fetch.bind(window), requests=[];
+window.fetch=(url,options)=>{
+ if(url!==location.pathname) return realFetch(url,options);
+ if(options?.method==='POST') return new Promise(reply=>{
+  requests.push({reply,form:Object.fromEntries(new URLSearchParams(options.body))});
+ });
+ return new Promise(()=>{});
+};
+</script>"""
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ try{
+  const off=document.querySelector('[data-credit-account=codex1]');
+  const on=document.querySelector('[data-credit-account=codex2]');
+  const status=document.querySelector('[data-color-save-error]');
+  off.focus();off.click();off.click();
+  check(off.disabled && off.getAttribute('aria-checked')==='true','the switch shows on and waits');
+  check(requests.length===1,'a disabled switch sends one request');
+  check(JSON.stringify(requests[0].form)===JSON.stringify({credit_account:'codex1',credit_use:'on'}),
+   'the request names the account and on');
+  on.click();
+  check(on.disabled && on.getAttribute('aria-checked')==='false','another switch shows off and waits');
+  check(JSON.stringify(requests[1].form)===JSON.stringify({credit_account:'codex2',credit_use:'off'}),
+   'the second request names the account and off');
+  requests[1].reply({ok:true,json:async()=>({state:'saved'})});await paint();
+  check(!on.disabled && on.getAttribute('aria-checked')==='false','success keeps the requested state');
+  requests[0].reply({ok:false,json:async()=>({reason:'fixture failure',credit_use:true})});await paint();
+  check(!off.disabled && off.getAttribute('aria-checked')==='true','failure shows the live state');
+  check(!status.hidden && status.textContent==='codex1: fixture failure','the page shows the save error');
+  off.click();
+  requests[2].reply({ok:false,json:async()=>({reason:'no live state'})});await paint();
+  check(!off.disabled && off.getAttribute('aria-checked')==='true','the switch keeps the previous state without a live state');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        page = source.replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     def test_shared_account_renders_one_details_row_and_one_added_role_row(self) -> None:
         rows = (
@@ -1901,7 +1972,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     self.assertIsInstance(accounts_page.save_color(key, value), accounts_page.Refused)
                     run.assert_not_called()
             for status, errors, expected in ((0, "", accounts_page.Saved()),
-                    (2, "first line\ntune: cannot publish\n", accounts_page.SaveFailed("tune: cannot publish")),
+                    (2, "first line\ntune:   cannot publish\n", accounts_page.SaveFailed("tune: cannot publish")),
                     (1, "", accounts_page.SaveFailed("Tune exited 1."))):
                 with self.subTest(status=status), patch.object(subprocess, "run",
                         return_value=subprocess.CompletedProcess((), status, "", errors)) as run:
@@ -1923,6 +1994,121 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             with patch.object(subprocess, "run", side_effect=OSError("runner unavailable")):
                 self.assertEqual(accounts_page.save_color("account.claude1", "#af875f"),
                                  accounts_page.SaveFailed("runner unavailable"))
+
+    def test_credit_use_save_sends_one_account_change_to_tune(self) -> None:
+        with (patch.object(accounts, "codex_status_labels", return_value=frozenset(("codex1", "codex2"))),
+              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess((), 0, "", "")) as run):
+            for label, on in (("codex1", "on"), ("codex2", "off")):
+                with self.subTest(label=label, state=on):
+                    self.assertEqual(accounts_page.save_credit_use(label, on), accounts_page.Saved())
+                    run.assert_called_once_with((*console_tune.TUNE, "accounts", "codex_credit_accounts", on,
+                        "--why", "The user switched credit use on the console Accounts page.",
+                        "--user-words", f"{label} credit use {on} with the switch on the console Accounts page",
+                        "--credit-use-for", label),
+                        capture_output=True, text=True, check=False)
+                    run.reset_mock()
+
+    def test_credit_use_stage_holds_the_journal_lock_from_read_to_write(self) -> None:
+        stem, key = "accounts", "codex_credit_accounts"
+        config = Path(os.environ["CONF_DIR"]) / "accounts.conf"
+        _ = config.write_text(f"{key}=codex2\n")
+        journal = live_settings.journal_path()
+        editable_line = conf.editable_line
+        calls: list[str] = []
+
+        def check_lock(action: str) -> None:
+            with journal.with_suffix(".lock").open("a") as probe:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            calls.append(action)
+
+        def read_locked(file: str | Path, field: str) -> tuple[int, str]:
+            check_lock("read")
+            return editable_line(file, field)
+
+        def write_locked(path: Path, value: str) -> None:
+            self.assertEqual(path, config)
+            check_lock("write")
+            atomic_file.write_text_atomic(path, value)
+
+        def describe(old: str, new: str) -> str:
+            return f"Change {old} to {new}."
+
+        with (patch.object(main_publish, "checkout_of", return_value=config.parent),
+              patch.object(waiting_rows.LockedJournal, "restore", autospec=True),
+              patch.object(conf, "editable_line", side_effect=read_locked),
+              patch.object(live_settings, "write_text_atomic", side_effect=write_locked),
+              patch.object(subprocess, "run", side_effect=AssertionError("Unexpected subprocess."))):
+            with self.assertRaisesRegex(conf.Unusable, "Use a codexN label"):
+                _ = live_settings.stage_credit_use("~/.codex4", True, describe=describe)
+            _ = live_settings.stage_save(live_settings.WaitingChange(stem, key, "codex3 codex2", "Session change."))
+            for order, label, enabled, expected in ((2, "codex1", True, "codex1 codex2 codex3"),
+                    (3, "codex2", False, "codex1 codex3"), (4, "codex3", False, "codex1"), (5, "codex1", False, "none")):
+                with self.subTest(label=label, enabled=enabled):
+                    self.assertEqual(live_settings.stage_credit_use(label, enabled, describe=describe),
+                                     live_settings.StagedCreditUse(expected, order))
+                    self.assertEqual(config.read_text(), f"{key}={expected}\n")
+            before = journal.read_bytes()
+            self.assertEqual(live_settings.stage_credit_use("codex1", False, describe=describe),
+                             live_settings.UnchangedSave())
+            self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual(calls, ["read", "write"] * 5 + ["read"])
+
+    def test_tune_publishes_the_staged_credit_list_and_skips_an_unchanged_list(self) -> None:
+        args = tune.RequestedValueChange(file="accounts", key="codex_credit_accounts", value="on",
+                                         credit_use_for="codex1", why="Fixture reason.", user_words="Fixture approval.")
+        with (patch.object(main_publish, "checkout_of", return_value=self.review_root.parent),
+              patch.object(live_settings, "stage_credit_use",
+                  side_effect=(live_settings.StagedCreditUse("codex1 codex2", 3), live_settings.UnchangedSave())) as stage,
+              patch.object(live_settings, "start_readers", return_value=[]),
+              patch.object(live_settings, "write_mac", return_value="Mac saved.") as mac,
+              patch.object(live_settings, "publish", return_value=[]) as publish,
+              patch.object(subprocess, "run", side_effect=AssertionError("Unexpected subprocess."))):
+            self.assertEqual(tune.change(args), 0)
+            self.assertEqual(tune.change(args), 0)
+        self.assertEqual([call.args for call in stage.call_args_list], [("codex1", True)] * 2)
+        mac.assert_called_once_with("accounts", "codex_credit_accounts", "codex1 codex2", order=3)
+        self.assertEqual(publish.call_count, 2)
+        publish.assert_called_with(self.review_root.parent, wait=True)
+
+    def test_unchanged_credit_use_retries_publication(self) -> None:
+        args = tune.RequestedValueChange(file="accounts", key="codex_credit_accounts", value="on",
+                                         credit_use_for="codex1", why="Fixture reason.", user_words="Fixture approval.")
+        with (patch.object(main_publish, "checkout_of", return_value=self.review_root.parent),
+              patch.object(live_settings, "stage_credit_use",
+                  side_effect=(live_settings.StagedCreditUse("codex1 codex2", 3), live_settings.UnchangedSave())),
+              patch.object(live_settings, "start_readers", return_value=[]) as readers,
+              patch.object(live_settings, "write_mac", return_value="Mac saved.") as mac,
+              patch.object(live_settings, "publish", side_effect=(OSError("Fixture failure."), [])) as publish,
+              patch.object(subprocess, "run", side_effect=AssertionError("Unexpected subprocess.")),
+              redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+            self.assertEqual(tune.change(args), 2)
+            self.assertEqual(tune.change(args), 0)
+        readers.assert_called_once_with("accounts")
+        mac.assert_called_once_with("accounts", "codex_credit_accounts", "codex1 codex2", order=3)
+        self.assertEqual(publish.call_count, 2)
+        publish.assert_called_with(self.review_root.parent, wait=True)
+
+    def test_credit_use_save_refuses_unnamed_and_other_invalid_accounts(self) -> None:
+        with (patch.object(accounts, "codex_status_labels", return_value=frozenset(("codex2", "~/.codex4"))),
+              patch.object(subprocess, "run") as run):
+            for label, on in (("~/.codex4", "on"), ("codex99", "on"), ("claude1", "on"), ("codex2", "yes"),
+                              ("codex 2", "on"), ("codex2 codex1", "on")):
+                with self.subTest(label=label, state=on):
+                    self.assertIsInstance(accounts_page.save_credit_use(label, on), accounts_page.Refused)
+            run.assert_not_called()
+
+    def test_credit_use_save_reports_on_when_tune_fails_after_the_live_write(self) -> None:
+        held = hold_credit_accounts(self, ())
+
+        def fail_after_change(*_args: object, **_options: object) -> subprocess.CompletedProcess[str]:
+            held.add("codex2")
+            return subprocess.CompletedProcess((), 2, "", "detail\ntune: fixture failure\n")
+
+        with (patch.object(accounts, "codex_status_labels", return_value=frozenset(("codex2",))),
+              patch.object(subprocess, "run", side_effect=fail_after_change)):
+            self.assertEqual(accounts_page.save_credit_use("codex2", "on"),
+                             accounts_page.CreditUseSaveFailed("tune: fixture failure", agent_accounts.CreditsOn()))
 
     def test_color_save_refuses_a_catalog_model_with_a_known_host_suffix(self) -> None:
         config = Path(os.environ["CONF_DIR"])

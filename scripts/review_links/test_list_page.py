@@ -65,6 +65,8 @@ OTHER = staff.StaffRow(staff.StaffId("f5636030-6745-4ff4-aeda-4c2773d18da8"), "s
 DWIGHT = staff.StaffRow(staff.StaffId("920b0a64-6eee-479e-8c07-e03e4dcd4ef6"), "producer", "dwight", staff.StaffRoot(),
                         current_session=staff.StaffId("920b0a64-6eee-479e-8c07-e03e4dcd4ef6"))
 NOW = datetime(2026, 11, 16, 18, tzinfo=UTC)
+# Use the natedev font for the layout checks on each machine.
+LAYOUT_PROOF_FONT = '<style>html:root,body .page-owner{font-family:"Noto Sans",system-ui,sans-serif}</style>'
 
 
 def without_scripts(markup: str) -> str:
@@ -620,7 +622,7 @@ document.body.append(result);
 </script>'''
         for width in (1440, 500):
             with self.subTest(width=width):
-                self.browser_actions(markup, "", probe, window_size=(width, 900))
+                self.browser_actions(markup, LAYOUT_PROOF_FONT, probe, window_size=(width, 900))
 
     def test_delivery_park_omits_the_overdue_check(self) -> None:
         item = self.add("Publish the reviewed change", number=123, next_check=NOW - timedelta(hours=1))
@@ -1065,7 +1067,7 @@ window.fetch=async (path,options={})=>{
         owner = replace(MORTY, name="cargo-liner")
         markup = page_frame.with_owner(list_page.render(self.root / "reviews", include_counts=False),
                                        "list", owner, staff.StaffSnapshot((owner,)), new_item_dialog.render)
-        setup = f"<script>Date.now=()=>{int(NOW.timestamp() * 1000)};</script>"
+        setup = LAYOUT_PROOF_FONT + f"<script>Date.now=()=>{int(NOW.timestamp() * 1000)};</script>"
         probe = """<script>
 (async()=>{
  const failures=[];
