@@ -3357,8 +3357,10 @@ Proof: the buildrules test checks rule 4 as a plain rule, and a real run that na
 
 Proof: fixture tests, and a run that named natedev and the Mac, with the Mac silent.
 
-### Phase macboot — A Mac claim whose run is proven ended is freed at once  · status: todo
+### Phase macboot — A Mac claim whose run is proven ended is freed at once  · status: closed (superseded)
 **From builds, 2026-11-22 11:22 EST (bob review, gap 2).** Rules touched (version 2): 5, 7, 17.
+
+**Closed 2026-11-30 07:50 EST by builds and bob: superseded.** Main does items 1 and 2 through L292 (6bc7dc3fb4, 70a9283f76, 370b71f5f0) and 7ac14a6e8b, and item 3 through `mac_queue_run.py` `blocking_run`, which checks the block for every run kind. Branch queue-macboot (f07f0ca6fb) stays; nothing is removed.
 
 1. A Mac claim with `cleanup_pending` and a dead holder reads busy (`admission_service.py:3740-3744`). Only the natedev watcher frees it, 15 min after its first idle reading once ssh works (`mac_test.py:1400`, `:1550`). nate's own cargo, rustc and nextest on the Mac count as activity and restart the 15 min. A reboot alone frees nothing.
 2. Free the claim as soon as the Mac proves that the claim's run ended: the Mac boot time is later than the claim start, or the claim's own process group is gone. Processes outside the claim do not count for it.
