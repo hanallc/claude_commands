@@ -1235,6 +1235,7 @@ The menu has three presets.
 A preset click calculates the deadline and hides the item at once.
 **Pick a date…** shows a calendar and a time field in the same menu.
 Review Later and List Park share the date and time picker in `record_table.py`.
+The shared menu and picker use the width of their contents up to the viewport limit.
 Later presets and date Save send words from the box to the record owner.
 Mark read on an Investigation or Bug sends words from the box to the record owner.
 If delivery fails, the card keeps the words and offers **Retry**.

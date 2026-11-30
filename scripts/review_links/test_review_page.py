@@ -11871,7 +11871,14 @@ Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
   row.querySelector('.list-toggle').click();
   const form=await readyReviewCard(row);
   form.querySelector('[data-later-toggle]').click();
+  const menu=form.querySelector('[data-later-menu]');
+  const originalWidth=menu.offsetWidth;
+  menu.querySelector('[data-later-preset="week"] small').textContent='Wednesday at 09:00';
+  check(menu.offsetWidth>originalWidth,'A longer preset makes Later wider.');
   form.querySelector('[data-later-choose]').click();
+  const bounds=menu.getBoundingClientRect();
+  check(bounds.left>=0 && bounds.right<=document.documentElement.clientWidth,
+   'The Later picker fits inside the viewport: '+JSON.stringify(bounds));
   const previous=form.querySelector('[data-later-month-step="-1"]');
   const grid=form.querySelector('[data-later-grid]');
   previous.focus();
@@ -11884,7 +11891,9 @@ Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         markup = source.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>')
-        self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
+        for width in (1440, 390):
+            with self.subTest(width=width):
+                self.assertEqual(self.firefox_probe_results(markup.encode(), width=width), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_later_time_displays_and_saves_24_hour_time(self) -> None:
