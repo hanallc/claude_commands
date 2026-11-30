@@ -48,7 +48,7 @@ from scripts.production import change_routing, change_review, investigation, rec
 from scripts.review_links import accounts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, placement_disk, question_record, reply_tokens, review_actions, review_link, review_submissions, send_hold, settings_page, staff_names, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import record_table, version_notice
+from scripts.review_links import version_notice
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -3760,14 +3760,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             (keeper,) = fields.get("keeper", [])
             (park_request,) = fields.get("park-request", [""])
             (not_fixed_request,) = fields.get("not-fixed-request", [""])
-            delivery = fields.get("delivery", [""])[0] if not_fixed_request else ""
-            delivery_fields = {}
-            if delivery:
-                server.await_item_delivery(delivery, follow_window=True)
-            if not_fixed_request:
-                prefix, retry = list_page.ListFormRequestPrefix.parse(not_fixed_request)
-                repair = list_page.ListFeedbackDelivery(staff.StaffId(keeper), identity, prefix.format() + retry)
-                delivery_fields = server.repair_delivery_status(repair, delivery)
             tag_removal: list_page.TagRemoval | list_page.NoTagRemoval = list_page.NoTagRemoval.CHECK_CURRENT_TAGS
             if "tag-removal-request" in fields:
                 (request,) = fields["tag-removal-request"]
@@ -3787,16 +3779,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             if park_request and current["item_state"] == the_list.ItemState.CLOSED:
                 server.clear_staff_snapshot()
-            receipt = current.get("not_fixed_receipt")
-            if receipt is None or receipt["state"] != list_page.NotFixedReceiptState.ACCEPTED:
-                delivery_fields = {}
-            self.json_response(200, {**current, **({"delivery_pending": False} if delivery else {}), **delivery_fields})
+            self.json_response(200, current)
 
     def list_post(self) -> None:
         """Save a List item action before the shared sender starts."""
         server = cast(ReviewLinksServer, self.server)
         replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
         commit = self.headers.get(send_hold.LIST_COMMIT_HEADER)
+        repair_hold = ""
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 100000:
@@ -3806,7 +3796,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 accepted = server.send_holds.take_list_commit(body, self.path, commit) if replay else None
                 if accepted is None:
                     raise ValueError("The List send does not match an accepted hold.")
-                body = accepted.decode("utf-8")
+                repair_hold, body = body, accepted.decode("utf-8")
         except ValueError as error:
             self.browser_failure(400, str(error), error)
             return
@@ -3816,16 +3806,45 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if separator and re.fullmatch(r"[0-9a-f]{32}", held_attempt):
                 body, attempt = original, held_attempt
         fields = parse_qs(body)
+        if (not replay and server.mode is ServerMode.LIVE
+                and fields.get("action") == [the_list.ReportVerdict.NOT_FIXED]
+                and self.headers.get(send_hold.REQUEST_HEADER)):
+            self.release_repair_hold(server, body)
+            return
         if fields.get("action") != ["read"] or server.mode is ServerMode.LIST_FIXTURE:
             attempt = ""
         with server.review_attempts.processing(attempt, from_hold=replay) as admission:
             if admission is not ReviewSaveAdmission.ACCEPTED:
                 self.review_attempt_reply(admission)
                 return
-            self.save_list_action(server, body, fields, attempt, accepted_hold=commit is not None)
+            self.save_list_action(server, body, fields, attempt, accepted_hold=commit is not None,
+                                  repair_hold=repair_hold)
+
+    def release_repair_hold(self, server: ReviewLinksServer, body: str) -> None:
+        """Record a Not fixed send that needs no Undo time."""
+        route = urlsplit(self.path)
+        request_ids = self.headers.get_all(send_hold.REQUEST_HEADER, [])
+        if not self.same_origin(required=True) or route.query:
+            self.hold_admission_refusal(route.path, 403, "Send from the console page.")
+            return
+        if len(request_ids) != 1 or not send_hold.valid_hold_id(request_ids[0]):
+            self.hold_admission_refusal(route.path, 400, "The send has no valid request ID.")
+            return
+        try:
+            with server.send_holds.answering():
+                held = server.send_holds.hold(
+                    route.path, dict(self.headers.items()), body.encode(), 0, request_id=request_ids[0],
+                    validate_list=lambda: list_page.validate_held_action(server.root, body))
+                self.json_response(202, held, hold=send_hold.HoldHeader.HELD)
+        except send_hold.HoldsStopped:
+            self.hold_admission_refusal(route.path, 503, "The console is restarting. Send again.")
+        except ValueError as error:
+            self.hold_admission_refusal(route.path, 400, str(error))
+        except OSError:
+            self.hold_admission_refusal(route.path, 503, "The server could not record the hold.")
 
     def save_list_action(self, server: ReviewLinksServer, body: str, fields: dict[str, list[str]],
-                         attempt: str, *, accepted_hold: bool) -> None:
+                         attempt: str, *, accepted_hold: bool, repair_hold: str) -> None:
         fixture = server.mode is ServerMode.LIST_FIXTURE
         action = fields.get("action", [""])[0]
         hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE
@@ -3905,20 +3924,21 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             reply["words_receipt"] = True
         if current is not None and isinstance(original, list_page.ListUnparkSubmission):
             reply["unpark_outcome"] = original.response_outcome(current).value
-        if repair_feedback and isinstance(delivery, list_page.ListFeedbackDelivery):
+        if repair_feedback and isinstance(delivery, list_page.RepairFeedbackDelivery):
             receipt = current.get("not_fixed_receipt") if current is not None else None
-            if receipt is not None and receipt["state"] == list_page.NotFixedReceiptState.DELIVERED:
-                reply["delivery_pending"] = False
-                self.json_response(200, reply)
-                return
-            reply["not_fixed_receipt"] = list_page.NotFixedReceipt(
-                request=delivery.request, state=list_page.NotFixedReceiptState.ACCEPTED)
-            with server.track_item_delivery(delivery) as (check, attempt_record):
-                try:
-                    self.json_response(200, {**reply, "delivery": check})
-                finally:
-                    if attempt_record is not None:
-                        attempt_record.outcome = server.deliver_list_notice(delivery)
+            receipt_state = list_page.NotFixedReceiptState.DELIVERED
+            if receipt is None or receipt["state"] != receipt_state:
+                reply["not_fixed_receipt"] = list_page.NotFixedReceipt(
+                    request=delivery.request, state=list_page.NotFixedReceiptState.ACCEPTED)
+                with server.show_saved_repair(repair_hold, reply):
+                    outcome = server.deliver_repair(delivery)
+                if not isinstance(outcome, change_page.DeliveryConfirmed):
+                    receipt_state = list_page.NotFixedReceiptState.ACCEPTED
+                if isinstance(outcome, change_page.FailedDelivery):
+                    reply.update(held_delivery_result(outcome))
+            reply["not_fixed_receipt"] = list_page.NotFixedReceipt(request=delivery.request, state=receipt_state)
+            reply["delivery_pending"] = False
+            self.json_response(200, reply)
             return
         if self.headers.get(send_hold.REPLAY_HEADER) == "1":
             try:
@@ -4332,9 +4352,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if refusal or not self.same_origin():
             self.json_response(403, {"reason": refusal or "Read the send from the console page."})
             return
-        result = server.send_holds.result(hold_id) if send_hold.valid_hold_id(hold_id) else send_hold.HoldState.MISSING
+        preview = self.headers.get(send_hold.REQUEST_HEADER) == hold_id
+        wait = 0.25 if preview else send_hold.RESULT_WAIT_SECONDS
+        result = server.send_holds.result(hold_id, wait=wait) if send_hold.valid_hold_id(hold_id) else send_hold.HoldState.MISSING
         if result is send_hold.HoldState.PENDING:
-            self.json_response(202, {"pending": True}, hold=send_hold.HoldHeader.PENDING)
+            saved = server.saved_repair(hold_id) if preview else {}
+            self.json_response(202, {"pending": True, **saved}, hold=send_hold.HoldHeader.PENDING)
         elif result is send_hold.HoldState.UNDONE:
             self.json_response(404, {"reason": "This send was undone.", "hold_state": result.value},
                                hold_outcome="undone")
@@ -4417,16 +4440,6 @@ class StaffSnapshotAttempt:
     result: staff.StaffSnapshot | staff.ReadStaffAuthority
 
 
-@dataclass
-class ItemDelivery:
-    """Track a send until it ends. Keep a repair refusal for status reads."""
-
-    repair: list_page.ListFeedbackDelivery | None
-    done: threading.Event = field(default_factory=threading.Event)
-    outcome: change_page.DeliveryOutcome | None = None
-    finished_at: float | None = None
-
-
 class ReviewLinksServer(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], root: Path, *, mode: ServerMode = ServerMode.LIVE,
                  initialize_review: bool = False) -> None:
@@ -4440,7 +4453,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._tailscale_address_lock: threading.Lock = threading.Lock()
         self.news_items: console.NewsItemCache = console.NewsItemCache(self.root)
         self.delivery_status: change_page.DeliveryStatus = change_page.DeliveryStatus(self.root)
-        self._item_deliveries: dict[str, ItemDelivery] = {}
+        self._item_deliveries: dict[str, threading.Event] = {}
+        self._repair_deliveries: dict[list_page.RepairFeedbackDelivery, Future[change_page.DeliveryOutcome]] = {}
+        self._saved_repairs: dict[str, dict[str, object]] = {}
         self._item_delivery_lock: threading.Lock = threading.Lock()
         self._studio_notice_retries: set[review_actions.StudioNoticeDelivery] = set()
         self.studio_notice_recovery: threading.Thread | None = None
@@ -4584,58 +4599,64 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if not pending:
             yield ''
             return
-        with self.track_item_delivery() as (check, _):
+        check = secrets.token_urlsafe()
+        done = threading.Event()
+        with self._item_delivery_lock:
+            self._item_deliveries[check] = done
+        try:
             yield check
-
-    def _pending_repair_check(self, repair: list_page.ListFeedbackDelivery) -> str:
-        return next((check for check, entry in self._item_deliveries.items()
-                     if entry.repair == repair and not entry.done.is_set()), "")
+        finally:
+            with self._item_delivery_lock:
+                done.set()
+                del self._item_deliveries[check]
 
     @contextmanager
-    def track_item_delivery(self, repair: list_page.ListFeedbackDelivery | None = None
-                            ) -> Generator[tuple[str, ItemDelivery | None]]:
-        """Share the active check when the same repair is submitted again."""
+    def show_saved_repair(self, hold_id: str, reply: dict[str, object]) -> Generator[None]:
+        """Publish the saved row only while the hold can report it as pending."""
+        if not hold_id:
+            yield
+            return
         with self._item_delivery_lock:
-            check = self._pending_repair_check(repair) if repair is not None else ""
-            attempt = None
-            if not check:
-                check = secrets.token_urlsafe()
-                attempt = self._item_deliveries[check] = ItemDelivery(repair)
+            self._saved_repairs[hold_id] = dict(reply)
         try:
-            yield check, attempt
+            yield
         finally:
-            if attempt is not None:
-                with self._item_delivery_lock:
-                    if isinstance(attempt.outcome, change_page.FailedDelivery):
-                        attempt.finished_at = time.monotonic()
-                    else:
-                        del self._item_deliveries[check]
-                    attempt.done.set()
+            with self._item_delivery_lock:
+                del self._saved_repairs[hold_id]
 
-    def repair_delivery_status(self, repair: list_page.ListFeedbackDelivery, check: str) -> dict[str, object]:
+    def saved_repair(self, hold_id: str) -> dict[str, object]:
         with self._item_delivery_lock:
-            check = check or self._pending_repair_check(repair)
-            attempt = self._item_deliveries.get(check)
-            if attempt is not None and attempt.repair == repair:
-                if not attempt.done.is_set():
-                    return {"delivery_pending": True, "delivery": check}
-                if isinstance(attempt.outcome, change_page.FailedDelivery):
-                    return held_delivery_result(attempt.outcome)
-        return {}
+            return self._saved_repairs.get(hold_id, {})
+
+    def deliver_repair(self, delivery: list_page.RepairFeedbackDelivery) -> change_page.DeliveryOutcome:
+        """Join an active send for the same saved verdict."""
+        result: Future[change_page.DeliveryOutcome] = Future()
+        with self._item_delivery_lock:
+            active = self._repair_deliveries.setdefault(delivery, result)
+        if active is not result:
+            return active.result()
+        try:
+            with self.send_holds.answering():
+                outcome = self._deliver_list_notice(delivery)
+            result.set_result(outcome)
+            return outcome
+        except BaseException as error:
+            result.set_exception(error)
+            raise
+        finally:
+            with self._item_delivery_lock:
+                del self._repair_deliveries[delivery]
 
     def item_delivery_pending(self, check: str) -> bool:
         with self._item_delivery_lock:
-            attempt = self._item_deliveries.get(check)
-            return attempt is not None and not attempt.done.is_set()
-
-    def expire_item_deliveries(self) -> None:
-        oldest = time.monotonic() - send_hold.RESULT_KEEP_SECONDS
-        with self._item_delivery_lock:
-            for check, attempt in tuple(self._item_deliveries.items()):
-                if attempt.finished_at is not None and attempt.finished_at < oldest:
-                    del self._item_deliveries[check]
+            return check in self._item_deliveries
 
     def deliver_list_notice(self, delivery: review_actions.ListFeedbackDelivery) -> change_page.DeliveryOutcome:
+        if isinstance(delivery, list_page.RepairFeedbackDelivery):
+            return self.deliver_repair(delivery)
+        return self._deliver_list_notice(delivery)
+
+    def _deliver_list_notice(self, delivery: review_actions.ListFeedbackDelivery) -> change_page.DeliveryOutcome:
         if isinstance(delivery, review_actions.StudioNoticeDelivery) and delivery.alert_status is not self.delivery_status:
             delivery = replace(delivery, alert_status=self.delivery_status)
         try:
@@ -4663,16 +4684,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 print(f"review-links Studio notice {delivery.identity}: {error}", file=sys.stderr)
                 with self._item_delivery_lock:
                     self._studio_notice_retries.add(delivery)
-    def await_item_delivery(self, check: str, *, follow_window: bool = False) -> None:
-        """Wait for delivery before reading a receipt."""
+    def await_item_delivery(self, check: str) -> None:
+        """Allow a words receipt to report the result of the first send."""
         with self._item_delivery_lock:
-            attempt = self._item_deliveries.get(check)
-        if attempt is not None and not attempt.done.is_set():
-            settings = conf.read("review_links")
-            seconds = settings.whole("page_request_timeout_seconds")
-            if follow_window:
-                seconds += record_table.delivery_window_seconds(settings)
-            _ = attempt.done.wait(seconds)
+            done = self._item_deliveries.get(check)
+        if done is not None:
+            _ = done.wait(conf.read("review_links").whole("page_request_timeout_seconds"))
 
     def list_review_records(self) -> list_page.ImmediateReviewRecords:
         cache = self.review_cache
@@ -4917,7 +4934,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 _ = sweep_snapshots(self.root, time.time())
                 self.page_captures.expire()
                 self.send_holds.expire()
-                self.expire_item_deliveries()
             except OSError as error:
                 print(f"review-links sweep: {error}", file=sys.stderr)
         if now >= self.next_code_check:
