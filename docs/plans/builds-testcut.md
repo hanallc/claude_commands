@@ -260,7 +260,7 @@ Three test files use less AWS CPU, about 28 CPU s together (normalized by contro
 
 **Ruled out:** 18 changes under 3 CPU s, reverted; reuse in `style/ledger_test_support.py` (broke a test, gain inside the noise); the queue origin detector lever (resources keeps it); a `copies/copy_guard.py` split; a List row cache in `production/record_store.py` (bob, 04:33 EST: "13-14 CPU s do not justify a new cache and two keys in production code").
 
-### Phase 6 — Build log index: one parse per repeated folder and build command  · status: todo
+### Phase 6 — Build log index: one parse per repeated folder and build command  · status: done
 
 #### Work Order
 
