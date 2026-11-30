@@ -8,7 +8,6 @@ import json
 import os
 import re
 import shlex
-import select
 import shutil
 import subprocess
 import sys
@@ -51,9 +50,8 @@ from scripts.review_links import (console, go_ledger, image_store, list_page, pa
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import (review_actions, review_events, review_items, review_link, review_page, review_submissions,
                                   search_fold, send_hold)
-from scripts.review_links.browser_test_support import (UNDO_ACTION_SCRIPT, Browser, MarionetteFirefox,
-                                                       assert_status_states, firefox_probe_results, shared_firefox,
-                                                       start_pipe_chrome)
+from scripts.review_links.browser_test_support import (UNDO_ACTION_SCRIPT, Chrome, MarionetteFirefox,
+                                                       assert_status_states, firefox_probe_results, shared_firefox)
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_change_page import BrowserForms
 from scripts.review_links.browser_test_support import newer_script_reload_results
@@ -198,207 +196,6 @@ async function checkReviewCardConflict(card,layout,check,advance){
 """
 
 
-class _ChromeCommandError(RuntimeError):
-    def __init__(self, method: str, error: dict[str, object]) -> None:
-        super().__init__(f"{method}: {error}")
-        self.error: dict[str, object] = error
-
-
-class _Chrome(Browser):
-    """Keep one fixture tab and close the extra tabs after each test."""
-
-    def __init__(self, root: Path) -> None:
-        self.root: Path = root
-        self.pending: bytearray = bytearray()
-        self.loaded: set[tuple[str, str]] = set()
-        self.origins: set[str] = set()
-        self.sequence: int = 0
-        self.blank: bool = True
-        self.session_storage_written: bool = False
-        with (root / "chrome.log").open("wb") as log:
-            process, sockets = start_pipe_chrome(
-                ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
-                 "google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking",
-                 "--no-first-run", "--allow-file-access-from-files", "--remote-debugging-pipe",
-                 f"--user-data-dir={root / 'chrome'}", "about:blank"], log, os.environ)
-        super().__init__(process, sockets)
-        with self.stop_on_error():
-            writer = process.stdin
-            assert writer is not None
-            os.set_blocking(writer.fileno(), False)
-            self.context: str = cast(str, self.command("Target.createBrowserContext", {})["browserContextId"])
-            self.target: str
-            self.session: str
-            self.open_fixture_tab()
-            # The fixture tab keeps Chrome open after the startup tab closes.
-            for tab in self.tabs():
-                if tab["targetId"] != self.target:
-                    self.close_tab(tab["targetId"])
-
-    def open_fixture_tab(self) -> None:
-        target = self.command("Target.createTarget", {"url": "about:blank", "browserContextId": self.context})
-        self.target = cast(str, target["targetId"])
-        self.session = cast(str, self.command("Target.attachToTarget",
-            {"targetId": self.target, "flatten": True})["sessionId"])
-        _ = self.command("Page.enable", {}, self.session)
-        _ = self.command("Page.setLifecycleEventsEnabled", {"enabled": True}, self.session)
-        _ = self.command("DOMStorage.enable", {}, self.session)
-        self.blank = True
-
-    def tabs(self) -> list[dict[str, str]]:
-        targets = cast(list[dict[str, str]], self.command("Target.getTargets", {})["targetInfos"])
-        return [target for target in targets if target["type"] == "page"]
-
-    def close_tab(self, target: str) -> None:
-        try:
-            _ = self.command("Target.closeTarget", {"targetId": target})
-        except _ChromeCommandError as error:
-            if error.error.get("code") != -32602 or error.error.get("message") != "No target with given id found":
-                raise
-
-    def close_test_pages(self) -> None:
-        if self.closed:
-            return
-        with self.stop_on_error():
-            for opened in self.tabs():
-                if opened["targetId"] != self.target:
-                    self.close_tab(opened["targetId"])
-            if not self.blank:
-                self.navigate("about:blank")
-            if self.session_storage_written:
-                # Closing the tab discards session storage for all its documents.
-                old_target = self.target
-                self.open_fixture_tab()
-                self.close_tab(old_target)
-            _ = self.command("Page.resetNavigationHistory", {}, self.session)
-            _ = self.command("Emulation.clearDeviceMetricsOverride", {}, self.session)
-            _ = self.command("Emulation.setEmulatedMedia", {"media": "", "features": []}, self.session)
-            _ = self.command("Network.clearBrowserCookies", {}, self.session)
-            _ = self.command("Network.clearBrowserCache", {}, self.session)
-            for origin in sorted(self.origins):
-                _ = self.command("Storage.clearDataForOrigin",
-                                 {"origin": origin, "storageTypes": "all"}, self.session)
-            self.origins.clear()
-            self.loaded.clear()
-            self.session_storage_written = False
-
-    def read(self, deadline: float) -> dict[str, object]:
-        reader = self.process.stdout
-        assert reader is not None
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Chrome did not answer")
-            end = self.pending.find(b"\0")
-            if end >= 0:
-                reply = cast(dict[str, object], json.loads(self.pending[:end]))
-                del self.pending[:end + 1]
-                method = reply.get("method")
-                if method == "Page.lifecycleEvent":
-                    lifecycle = cast(dict[str, str], reply["params"])
-                    if lifecycle["name"] == "DOMContentLoaded":
-                        self.loaded.add((cast(str, reply["sessionId"]), lifecycle["loaderId"]))
-                elif method == "Page.frameNavigated":
-                    navigation = cast(dict[str, dict[str, str]], reply["params"])
-                    origin = navigation["frame"]["securityOrigin"]
-                    if urlsplit(origin).scheme in {"http", "https", "file"}:
-                        self.origins.add(origin)
-                elif method in {"DOMStorage.domStorageItemAdded", "DOMStorage.domStorageItemUpdated"}:
-                    storage = cast(dict[str, dict[str, bool]], reply["params"])
-                    if not storage["storageId"]["isLocalStorage"]:
-                        self.session_storage_written = True
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Chrome did not answer")
-                return reply
-            if not select.select([reader], [], [], remaining)[0]:
-                raise TimeoutError("Chrome did not answer")
-            chunk = os.read(reader.fileno(), 65536)
-            if not chunk:
-                raise RuntimeError((self.root / "chrome.log").read_text(errors="replace"))
-            self.pending.extend(chunk)
-
-    def command(self, method: str, parameters: dict[str, object], session: str = "", *,
-                timeout: float = 20) -> dict[str, object]:
-        self.sequence += 1
-        request: dict[str, object] = {"id": self.sequence, "method": method, "params": parameters}
-        if session:
-            request["sessionId"] = session
-        writer = self.process.stdin
-        assert writer is not None
-        data = memoryview(json.dumps(request).encode() + b"\0")
-        deadline = time.monotonic() + timeout
-        while data:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([], [writer], [], remaining)[1] or time.monotonic() >= deadline:
-                raise TimeoutError(f"{method}: Chrome did not accept the command")
-            try:
-                written = os.write(writer.fileno(), data)
-            except BlockingIOError:
-                continue
-            data = data[written:]
-        while True:
-            reply = self.read(deadline)
-            if reply.get("id") == self.sequence:
-                if "error" in reply:
-                    raise _ChromeCommandError(method, cast(dict[str, object], reply["error"]))
-                return cast(dict[str, object], reply["result"])
-
-    def navigate(self, destination: str) -> None:
-        self.blank = False
-        self.loaded.clear()
-        navigation = self.command("Page.navigate", {"url": destination}, self.session)
-        if "errorText" in navigation:
-            raise RuntimeError(f"Page.navigate: {navigation['errorText']}")
-        load = (self.session, cast(str, navigation["loaderId"]))
-        deadline = time.monotonic() + 20
-        while load not in self.loaded:
-            _ = self.read(deadline)
-        self.blank = destination == "about:blank"
-
-    def dom(self, page: Path | str, marker: str, *, reduced_motion: bool,
-            window_size: tuple[int, int] | None, keep_storage: bool = False) -> subprocess.CompletedProcess[str]:
-        with self.stop_on_error():
-            session = self.session
-            if window_size is not None:
-                width, height = window_size
-                _ = self.command("Emulation.setDeviceMetricsOverride",
-                    {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False}, session)
-            else:
-                _ = self.command("Emulation.clearDeviceMetricsOverride", {}, session)
-            features = [{"name": "prefers-reduced-motion", "value": "reduce"}] if reduced_motion else []
-            _ = self.command("Emulation.setEmulatedMedia", {"features": features}, session)
-            destination = page.as_uri() if isinstance(page, Path) else page
-            # Evaluate the promise in the new document, after the navigation.
-            marker_literal = json.dumps(marker)
-            clear_storage = "" if keep_storage else (
-                "try { sessionStorage.clear(); localStorage.clear(); }"
-                "catch (error) { if (error.name !== 'SecurityError') throw error; }"
-            )
-            script = clear_storage + (
-                "globalThis.fixtureDOM = new Promise(resolve => {"
-                "const observer = new MutationObserver(() => {"
-                f"const result = document.getElementById({marker_literal});"
-                "if (result) { observer.disconnect(); resolve(document.documentElement.outerHTML); }"
-                "});"
-                "observer.observe(document, {childList: true, subtree: true});"
-                "});"
-            )
-            hook = self.command("Page.addScriptToEvaluateOnNewDocument", {"source": script}, session)
-            self.navigate(destination)
-            try:
-                response = self.command("Runtime.evaluate",
-                    {"expression": "globalThis.fixtureDOM", "awaitPromise": True, "returnByValue": True}, session,
-                    timeout=TEST_HANG_GUARD_SECS)
-            except TimeoutError as error:
-                raise TimeoutError(f"Chrome did not find {marker} in {destination}") from error
-            result = cast(dict[str, object], response["result"])
-            _ = self.command("Page.removeScriptToEvaluateOnNewDocument", {"identifier": hook["identifier"]}, session)
-            self.navigate("about:blank")
-            return subprocess.CompletedProcess(destination, 0, str(result.get("value", "")), "")
-
-
-
-
 # Tests run in name order, so a test that closes an idle shared browser makes the next user start a new one.
 # load_tests runs these tests where the close starts no new browser. Each close stays, so peak memory stays.
 _RUNS_FIRST: set[str] = set()
@@ -420,8 +217,8 @@ def closes_idle_chrome[**P](test: Callable[P, None]) -> Callable[P, None]:
 class ListPageTests(unittest.TestCase):
     root: Path = Path()
     browser_root: ClassVar[Path]
-    _chrome: ClassVar[_Chrome | None] = None
-    _test_chrome: _Chrome | None = None
+    _chrome: ClassVar[Chrome | None] = None
+    _test_chrome: Chrome | None = None
     _firefox: ClassVar[MarionetteFirefox | None] = None
     _card_fixture_lock: ClassVar[threading.Lock] = threading.Lock()
 
@@ -480,14 +277,14 @@ class ListPageTests(unittest.TestCase):
             return list_page.render(root, include_counts=include_counts, defer_counts=defer_counts,
                                     status=status, review_records=review_records, query=query)
 
-    def chrome(self) -> _Chrome:
+    def chrome(self) -> Chrome:
         cls = type(self)
         browser = cls._chrome
         if browser is None or browser.closed or group_leader_has_exited(browser.process):
             if browser is not None:
                 browser.close()
             root = Path(tempfile.mkdtemp(dir=cls.browser_root, prefix="chrome-"))
-            browser = _Chrome(root)
+            browser = Chrome(root)
             cls._chrome = browser
             cls.addClassCleanup(browser.close)
         if self._test_chrome is not browser:
@@ -505,10 +302,10 @@ class ListPageTests(unittest.TestCase):
             stop_process_group(process)
 
         close = Mock(side_effect=close_chrome)
-        browser = Mock(spec=_Chrome, process=process, closed=False, close=close)
-        replacement = Mock(spec=_Chrome)
+        browser = Mock(spec=Chrome, process=process, closed=False, close=close)
+        replacement = Mock(spec=Chrome)
         with (patch.object(type(self), "_chrome", browser),
-              patch(f"{__name__}._Chrome", return_value=replacement)):
+              patch(f"{__name__}.Chrome", return_value=replacement)):
             self.assertIs(self.chrome(), replacement)
 
         close.assert_called_once_with()
@@ -1892,7 +1689,7 @@ if(example.filterOn){
                 thread.join(TEST_HANG_GUARD_SECS)
 
     @contextmanager
-    def studio_title_browser(self) -> Generator[_Chrome]:
+    def studio_title_browser(self) -> Generator[Chrome]:
         with self.studio_title_server() as page:
             browser = self.chrome()
             _ = browser.command("Emulation.setDeviceMetricsOverride", {
@@ -1914,14 +1711,14 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
 """)
             yield browser
 
-    def title_eval(self, browser: _Chrome, expression: str) -> object:
+    def title_eval(self, browser: Chrome, expression: str) -> object:
         reply = browser.command("Runtime.evaluate", {
             "expression": expression, "awaitPromise": True, "returnByValue": True,
         }, browser.session)
         self.assertNotIn("exceptionDetails", reply, reply)
         return cast(dict[str, object], reply["result"]).get("value")
 
-    def title_key(self, browser: _Chrome, key: Literal["Enter", "Escape"]) -> None:
+    def title_key(self, browser: Chrome, key: Literal["Enter", "Escape"]) -> None:
         fields = {"key": key, "code": key, "windowsVirtualKeyCode": 13 if key == "Enter" else 27}
         pressed: dict[str, object] = {**fields, "type": "rawKeyDown"}
         if key == "Enter":
