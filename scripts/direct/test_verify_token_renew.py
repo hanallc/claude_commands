@@ -350,18 +350,20 @@ release_token
 
     def test_survivor_check_detects_a_step_after_its_wrapper_exits(self) -> None:
         board = self.root / "board"
-        process = self.start_owned_step(self.blocked_step_environment(board))
-        self.addCleanup(process.communicate, timeout=TEST_HANG_GUARD_SECS)
-        self.wait_for_running(self.root / "step-waiting", process)
-        step_group = self.owned_step_group(board)
-        self.started_groups.add(step_group)
-        with self.verified_step_cleanup(process.pid, step_group):
-            self.end_group(process.pid)
-            _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
-            self.assertEqual(self.live_group_processes(process.pid), [])
-            self.assertIn(int((self.root / "cargo-pid").read_text()), self.live_group_processes(step_group))
-            with self.assertRaisesRegex(AssertionError, "Live PIDs in the fixture sessions"):
-                self.assert_no_step_survivors(process.pid, step_group)
+        with ExitStack() as cleanup:
+            process = self.start_owned_step(self.blocked_step_environment(board))
+            _ = cleanup.callback(process.communicate, timeout=TEST_HANG_GUARD_SECS)
+            _ = cleanup.callback((self.root / "release").touch)
+            self.wait_for_running(self.root / "step-waiting", process)
+            step_group = self.owned_step_group(board)
+            self.started_groups.add(step_group)
+            with self.verified_step_cleanup(process.pid, step_group):
+                self.end_group(process.pid)
+                _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(self.live_group_processes(process.pid), [])
+                self.assertIn(int((self.root / "cargo-pid").read_text()), self.live_group_processes(step_group))
+                with self.assertRaisesRegex(AssertionError, "Live PIDs in the fixture sessions"):
+                    self.assert_no_step_survivors(process.pid, step_group)
 
 
 class LintInputIdentityTests(VerifyLintCacheFixture):
