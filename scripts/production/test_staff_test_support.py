@@ -13,11 +13,10 @@ import tempfile
 import textwrap
 import unittest
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from typing import TextIO, cast, final, override
 from unittest import mock
 
-from scripts.lib import process_group
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import staff
 
@@ -131,18 +130,19 @@ class SharedStaffOwnerTests(unittest.TestCase):
         command = [sys.executable, "-c", OWNER_PARENT, str(self.root), str(int(fork_child))]
         with subprocess.Popen(command, cwd=CHECKOUT, env=self.environment, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, text=True) as parent:
-            owner_pid = None
             try:
                 port, owner_pid, keeper_pid = map(int, self.parent_line(parent).split())
                 self.assertGreater(owner_pid, 1)
-                yield parent, port, owner_pid, keeper_pid
-            except BaseException:
-                if owner_pid is not None and owner_pid > 1:
-                    with suppress(ProcessLookupError):
-                        process_group.send_process_group(owner_pid, signal.SIGKILL)
-                raise
+                with watch_exit(owner_pid) as owner_exited:
+                    try:
+                        yield parent, port, owner_pid, keeper_pid
+                    finally:
+                        if parent.poll() is None:
+                            parent.kill()
+                            _ = parent.wait(timeout=OWNER_EXIT_SECONDS)
+                        self.assertTrue(owner_exited(OWNER_EXIT_SECONDS), "The staff owner survived its parent")
             finally:
-                if parent.returncode is None:
+                if parent.poll() is None:
                     parent.kill()
 
     @contextmanager

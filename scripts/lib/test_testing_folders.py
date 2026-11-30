@@ -210,7 +210,8 @@ class Bytecode(unittest.TestCase):
             with self.subTest(number=number):
                 stopped, folder, child, pid = self.start()
                 self.assertTrue(live_child.is_dir())
-                os.kill(pid, number)
+                self.assertEqual(pid, stopped.pid)
+                stopped.send_signal(number)
                 _ = stopped.communicate(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(stopped.returncode, -number)
                 self.assertTrue(child.is_dir())

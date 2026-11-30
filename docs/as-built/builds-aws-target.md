@@ -1506,6 +1506,12 @@ A G or VT type uses the G and VT quota. Other types use the Standard quota.
 The check uses quotas from the hourly snapshot within `price_max_age_seconds`.
 The worker prints `Cloud gate skips <type> in <region>` for a type above the median time limit.
 If that limit removes every variant, the gate refuses before launch.
+The median check uses past box times. The worker also checks the time left on this request.
+Before each launch send, it reserves the expected test time, measured startup time, AWS call timeout, and `result_margin_s`.
+The expected test time is the history stop limit divided by `gate_time_limit_factor`.
+The worker omits startup time when startup history is missing. It skips this check when the test history has no limit.
+A variant that passes the median check can still need more time than the request has left.
+The worker skips that variant and checks the next one. If an earlier send is uncertain, it keeps the booking for reconciliation.
 Within each group, variants with a current price come first, ranked by the expected USD per run.
 The user, 2026-11-14: "base our spot Requests on lowest price per run".
 If any variant has a current price, equal costs and unpriced variants follow the `instance_types` order, then input order.

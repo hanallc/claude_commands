@@ -8,7 +8,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import Literal, TextIO, cast
 
@@ -75,6 +75,7 @@ class NoLoginRequest:
 class LoginRequests:
     current: tuple[LoginEnd, ...]
     upcoming: ScheduledLoginRequest | NoLoginRequest
+    can_read_now: bool
 
 
 @dataclass(frozen=True)
@@ -122,6 +123,24 @@ class PeerLoginDates:
 @dataclass(frozen=True)
 class PeerReadFailed:
     reason: str
+
+
+@dataclass(frozen=True)
+class LoginDatesRead:
+    """The local and peer dates are saved."""
+
+
+@dataclass(frozen=True)
+class LoginReadOnOtherMachine:
+    machine: str
+
+
+class LoginReadExit(IntEnum):
+    SAVED = 0
+    FAILED = 1
+    WRONG_HOST = 2
+    PEER_FAILED = 3
+    BUSY = 4
 
 
 @dataclass(frozen=True)
@@ -405,9 +424,22 @@ def _save_incoming_copy(stdin: TextIO, local_host: str) -> ReminderCopyStatus:
 
 
 def main(argv: list[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
-    """Read the local login dates, then try to save the sending machine's state."""
+    """Read login dates for the timer or the Accounts page."""
+    if argv == ["read-now"]:
+        try:
+            result = read_now(datetime.now(timezone.utc))
+        except (OSError, ValueError, RuntimeError) as error:
+            print(type(error).__name__, file=stderr)
+            return LoginReadExit.FAILED
+        if isinstance(result, LoginDatesRead):
+            return LoginReadExit.SAVED
+        if isinstance(result, PeerReadFailed):
+            return LoginReadExit.PEER_FAILED
+        if isinstance(result, ScheduleBusy):
+            return LoginReadExit.BUSY
+        return LoginReadExit.WRONG_HOST
     if argv != ["exchange"]:
-        print("Usage: login_sittings exchange", file=stderr)
+        print("Usage: login_sittings exchange|read-now", file=stderr)
         return 2
     local_host = remote.local_machine()
     dates = local_dates(local_host)
@@ -454,7 +486,8 @@ def login_requests(reading: accounts.StatusReading, settings: conf.ConfigRead) -
     path = reminder_state_path()
     now = reading.checked_at
     local_ends = _status_dates(reading, remote.this_machine())
-    if local_host == policy.machine:
+    can_read_now = local_host == policy.machine
+    if can_read_now:
         state = load_state(path)
         dates = (*local_ends, *state.peer)
     else:
@@ -465,7 +498,7 @@ def login_requests(reading: accounts.StatusReading, settings: conf.ConfigRead) -
         (end for end in state.named if latest.get((end.machine, end.account), end) == end),
         key=lambda end: (end.at, end.account, end.machine)))
     upcoming = next_login_request(now, policy, state, dates) if current else NoLoginRequest()
-    return LoginRequests(current, upcoming)
+    return LoginRequests(current, upcoming, can_read_now)
 
 
 def reminder_push(ends: tuple[LoginEnd, ...]) -> push_texts.RenderedPush:
@@ -522,6 +555,49 @@ def run(now: datetime, *, configuration: conf.ConfigRead | conf.UseConfiguredVal
         return _run_claimed(now, policy, path, remote.this_machine(), peer_machine, read_local, read_peer, send, retire)
 
 
+def read_now(now: datetime, *,
+             configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
+             machine: Callable[[], str] = remote.local_machine,
+             peer_machine: Callable[[], str] = remote.other_machine,
+             read_local: Callable[[str], tuple[LoginEnd, ...]] = local_dates,
+             read_peer: Callable[[str, int, ReminderStateCopy], PeerLoginDates | PeerReadFailed] = peer_dates,
+             state_path: Path | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT
+             ) -> LoginDatesRead | PeerReadFailed | ScheduleBusy | LoginReadOnOtherMachine:
+    """Save current dates during a single manual pass."""
+    settings = conf.read("accounts") if isinstance(configuration, conf.UseConfiguredValue) else configuration
+    policy = SittingPolicy.read(settings)
+    if machine() != policy.machine:
+        return LoginReadOnOtherMachine(policy.machine)
+    path = reminder_state_path() if isinstance(state_path, conf.UseConfiguredValue) else state_path
+    with locked_history(path.with_suffix("")) as history:
+        if isinstance(history, ScheduleBusy):
+            return history
+        state = load_state(path)
+        peer = _read_peer_claimed(now, policy, path, state, peer_machine(), read_peer)
+        _read_local_claimed(now, path, state, remote.this_machine(), read_local)
+        return peer if isinstance(peer, PeerReadFailed) else LoginDatesRead()
+
+
+def _read_peer_claimed(now: datetime, policy: SittingPolicy, path: Path, state: ReminderState, peer_alias: str,
+                       read_peer: Callable[[str, int, ReminderStateCopy], PeerLoginDates | PeerReadFailed]
+                       ) -> PeerLoginDates | PeerReadFailed:
+    peer = read_peer(peer_alias, policy.peer_timeout, ReminderStateCopy(policy.machine, now, state))
+    state.peer_attempt = now
+    if isinstance(peer, PeerLoginDates):
+        state.peer = peer.ends
+        state.peer_read = now
+        _observe_dates(state, peer.ends, now)
+    save_state(path, state)
+    return peer
+
+
+def _read_local_claimed(now: datetime, path: Path, state: ReminderState, local_alias: str,
+                        read_local: Callable[[str], tuple[LoginEnd, ...]]) -> None:
+    state.local = read_local(local_alias)
+    _observe_dates(state, state.local, now)
+    save_state(path, state)
+
+
 def _run_claimed(now: datetime, policy: SittingPolicy, path: Path, local_alias: str,
                 peer_machine: Callable[[], str], read_local: Callable[[str], tuple[LoginEnd, ...]],
                 read_peer: Callable[[str, int, ReminderStateCopy], PeerLoginDates | PeerReadFailed],
@@ -533,21 +609,12 @@ def _run_claimed(now: datetime, policy: SittingPolicy, path: Path, local_alias: 
     try:
         if isinstance(state.peer_attempt, NoRecordedTime) or now - state.peer_attempt >= policy.peer_interval:
             peer_alias = peer_machine()
-            peer = read_peer(peer_alias, policy.peer_timeout, ReminderStateCopy(policy.machine, now, state))
-            state.peer_attempt = now
+            peer = _read_peer_claimed(now, policy, path, state, peer_alias, read_peer)
             if isinstance(peer, PeerReadFailed):
                 lines.append(f"login sittings: peer dates unavailable: {peer.reason}")
-            else:
-                state.peer = peer.ends
-                state.peer_read = now
-                _observe_dates(state, peer.ends, now)
-                if peer.copy_status is not ReminderCopyStatus.SAVED:
-                    lines.append(f"login sittings: {peer_alias} reminder copy {peer.copy_status.value}")
-            save_state(path, state)
-        local_ends = read_local(local_alias)
-        state.local = local_ends
-        _observe_dates(state, local_ends, now)
-        save_state(path, state)
+            elif peer.copy_status is not ReminderCopyStatus.SAVED:
+                lines.append(f"login sittings: {peer_alias} reminder copy {peer.copy_status.value}")
+        _read_local_claimed(now, path, state, local_alias, read_local)
     finally:
         # Use only saved observations, even if a read or save fails.
         state = load_state(path)
@@ -576,7 +643,7 @@ def _run_claimed(now: datetime, policy: SittingPolicy, path: Path, local_alias: 
         lines.append(f"login sittings: {batch.kind} reminder accepted")
         return True
 
-    dates = (*local_ends, *state.peer)
+    dates = (*state.local, *state.peer)
     request = next_login_request(now, policy, state, dates)
     sitting = _next_sitting(now, policy, state)
     if sitting <= now:

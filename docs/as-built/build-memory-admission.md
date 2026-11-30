@@ -395,7 +395,8 @@ The sweep also reads old six-character shell suffixes until 2026-12-03.
 `ExplicitBuildParent` retains an explicit parent.
 `SystemTemporaryParent` uses the short system parent for socket and index folders.
 `UnitRunParent` reads the current root from `unit_runs.run_roots()`.
-The gate checks `/dev/shm` before allocation and uses an explicit parent without a disk fallback.
+The gate checks the checkout’s `test-runs` parent before admission.
+The native Mac gate uses `/private/tmp` until it has a fixed build folder.
 
 Shell callers use these forms:
 
@@ -603,10 +604,16 @@ A waiting step's hover puts each field on its own line: the wait time, the reaso
 `can run on` is one line that names the targets that can take the step now.
 A local step shows `natedev or Mac`, `natedev only`, or `natedev only (Mac state unknown)`.
 `MacRoutes.fit()` in `target_availability.py` gives the Mac answer, and `memory_feed.local_runs_on()` makes the line.
-AWS runs only the ~/.claude test gate. A cloud gate shows `AWS (natedev only when AWS cannot start the gate)`.
-A step with a Mac Linux guest candidate names its placement candidates in `can run on`, from `memory_feed.gate_placement_notes()`.
-A candidate with a `FixedExclusion` is not named, because placement never uses it.
-When the guest has only a `FixedExclusion`, the line uses the route fit above.
+Claude gate rows show the reason for each excluded machine in the existing Because field.
+The feed reads the gate's target selection and the queue's eligibility for each candidate.
+The feed keeps a busy candidate in the waiting row and shows its reason.
+The feed omits candidates with a `FixedExclusion` from the list of machines.
+A running gate shows its actual machine in the Machine column.
+A named module gate that uses a parent reservation reports `GateTargets` from the gate process.
+The parent row shows natedev while the reporting socket is open.
+The Because field shows `the gate uses its parent reservation` for Mac Linux and AWS.
+The queue restores the parent's targets and reasons when the socket closes.
+The queue groups a wait for one remote gate target with that target.
 When memory holds the first step in line, its hover adds a `First in line` table.
 The table starts at free RAM and subtracts each term that is not zero: the safety net, swap coming back, build reserved, and RAM held for other waiting steps.
 It ends with free and the need.
@@ -963,9 +970,11 @@ A check peak without recorded arguments has unknown targets, so no check estimat
 A new peak joins its estimate when the buildlog index records its arguments.
 A filtered compile estimate (`filtered_history_peak`) takes the larger of two ranked anonymous peaks:
 the exact filter set's rows and the package's filtered rows.
-Indexed peaks times `ANON_SHARE` come next, exact filter first. Check or build compile peaks come last.
+It then tries indexed peaks and the package's check and build peaks.
+Without a package estimate, filtered nextest uses the highest ranked workspace peak from check, build, or nextest.
+For each step, it uses indexed peaks times `ANON_SHARE` when anonymous peaks are unavailable.
 A full-suite estimate does not cap a filtered compile estimate.
-The 1 GiB filtered floor applies when the repository has no usable compile history.
+The workspace estimate has a 1 GiB floor.
 Fresh nextest estimates retain `fresh_test_peak` and its 1 GiB floor.
 Freshness still requires both Cargo output roots to survive.
 
@@ -2980,7 +2989,15 @@ Waiter estimates reuse a selection only when package and filters match.
 `filtered_history_peak` uses the larger exact-filter and package-filtered anonymous p90.
 It then tries indexed exact-filter peaks, indexed package peaks, and package check/build compile peaks.
 Indexed peaks use `ANON_SHARE`.
-Without usable compile history, it uses `FILTERED_FLOOR`, which is 1 GiB.
+If no package estimate applies, filtered nextest uses the highest of the workspace's check, build, and nextest estimates.
+The fallback uses samples without a package selection or with a recorded `--workspace` argument.
+For filtered nextest, a compile sample with a known `--workspace` argument supplies only workspace history.
+For a compile sample without a stored package, the estimator uses the package from the indexed arguments.
+If neither source names a package, the compile sample supplies only workspace history for filtered nextest.
+The index matches the exact repository key across checkout names.
+An index row without a key must match the legacy checkout name.
+The repository fallback ranks each step separately and uses indexed peaks when that step has no anonymous peaks.
+The workspace fallback uses `FILTERED_FLOOR` when its estimate is below 1 GiB or it has no estimate.
 A full-suite estimate does not cap this compile estimate.
 The recorded package, filters, and scope take priority over values recovered from argv.
 
