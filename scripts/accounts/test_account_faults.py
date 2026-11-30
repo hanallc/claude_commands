@@ -116,6 +116,19 @@ class AccountFaultsTest(unittest.TestCase):
         tag = Fault(account_faults.fault_key(WARNING), "").tag
         self.assertEqual(self.watch((WARNING,), 10), [f"account faults: filed List 900 for {tag}"])
 
+    def test_the_view_shows_only_the_faults_of_the_last_pass_with_their_bug_numbers(self) -> None:
+        other = "* codex launch identity unread"
+        for minutes in (0, 10):
+            _ = self.watch((WARNING, other), minutes)
+        _ = self.watch((other,), 12)
+        rows = account_faults.active(HOLD, self.path)
+        self.assertEqual([(row.note, row.count, row.bug) for row in rows], [("codex launch identity unread", 3, 901)])
+        _ = self.watch((WARNING, "* mac status read timed out"), 14)
+        rows = account_faults.active(HOLD, self.path)
+        self.assertEqual([(row.machine, row.count, row.bug) for row in rows], [("natedev", 3, 900), ("Mac", 1, 0)])
+        self.assertEqual(rows[1].bug_at, AT + timedelta(minutes=24))
+        _ = self.watch((), 16)
+        self.assertEqual(account_faults.active(HOLD, self.path), [])
 
 
 class HandStepTest(unittest.TestCase):
@@ -132,6 +145,7 @@ class HandStepTest(unittest.TestCase):
         self.assertEqual(hand, ["signed out", "wrong login", "identity", "access", "note", "unnoted", "unreadable note"])
         self.assertFalse(accounts.is_hand_step(accounts.StatusProblem("claude3", "fixture", accounts.NoSeparateCause(),
                                                                       accounts.NoUserStep())))
+
 
 if __name__ == "__main__":
     _ = unittest.main()

@@ -1427,6 +1427,11 @@ Other status notes are faults; `scripts/accounts/account_faults.py` files them a
 The **Moves** card precedes the Accounts table only while a move is in progress.
 The heading has a **Moves** button with the Lucide `arrow-right-left` icon, after the owner name and before New item, as on the Builds page.
 The button opens the **Moves** dialog with the **Earlier moves** table, or "No earlier moves." when no batch has ended.
+An **Active faults** button with the Lucide `bug` icon follows Moves.
+Its dialog lists each fault of the last fault watch pass, oldest first: fault, machine, first, last, count and bug.
+A filed fault links to its List bug with the bug title and unit. A held fault shows the time of its bug if it stays.
+With no fault, the dialog shows "No active faults." The dialog reads only `account_faults.active()`.
+A page refresh replaces the Moves history and the faults body apart from the view.
 The card and the dialog read batch progress from `~/.local/state/accounts/move-progress/`.
 A progress record stores the initiator, cause, target, start time, and member order.
 Each member result keeps the requested account. An unknown account shows as moving in the Now line.

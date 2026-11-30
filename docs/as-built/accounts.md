@@ -1231,9 +1231,12 @@ Every other note is a fault. The Accounts page shows only the hand steps.
 The notes job uses its one stored-usage status read for the Roles samples and for `account_faults.run()`.
 Only natedev runs the fault watch, because the List lives there.
 `account_faults.fault_key()` keeps the words of a note and replaces each number with `#`.
-`~/.local/state/accounts/account_faults.json` holds each fault key with its first time, last time, read count and filed flag.
+`~/.local/state/accounts/account_faults.json` holds the time of the last pass (`checked`).
+It also holds each fault key with its first time, last time, read count, filed flag and bug number.
 A fault that goes away before `fault_bug.after_minutes` (`config/accounts.conf`, 10) leaves the file and makes no bug.
 A fault that stays makes one List bug: owner and producer brain, kept by morty, tag `fault:<10 hex of the key hash>`.
 Its evidence line is `<count> reads, first <time>, last <time>: <note>`. Each later read of the fault rewrites that line.
 A closed bug and the same fault again start a new hold. The new bug is related to the closed one.
 A note that names the Mac makes no fault while `mac_idle.mac_off_on_purpose()` is true.
+`account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.
+The page reads only this file and the List titles. It does not read the Mac setting.
