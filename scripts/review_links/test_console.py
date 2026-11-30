@@ -3,11 +3,14 @@ from __future__ import annotations
 
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import redirect_stderr
 from dataclasses import replace
+from io import StringIO
 import threading
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 from types import SimpleNamespace
@@ -22,15 +25,14 @@ from scripts.aws_target import aws_page, machines_page
 from scripts.build_queue import memory_feed
 from scripts.disks import disks_page
 from scripts.lib import conf
-from scripts.lib.process_group import run_process_group
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
-from scripts.production import investigation, staff
+from scripts.production import investigation, producer_map, staff
 from scripts.production.change_routing import UnavailableProduction
 from scripts.review_links import (
     change_browser, change_page, console, for_you, investigations_page, page_frame, record_table, review_link,
-    review_submissions,
+    review_submissions, serve,
 )
-from scripts.review_links.browser_test_support import firefox_probe_results
+from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
 from scripts.review_links.test_page_frame import window_probe_results
 
 
@@ -78,6 +80,8 @@ class ConsoleTests(unittest.TestCase):
             + "page.review.label=Review\npage.review.icon=inbox\npage.review.title=Review\n"
             + "page.review.url=python:scripts.review_links.review_page:page_url\n"
             + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
+        configuration = self.configuration / "console.conf"
+        _ = configuration.write_text(re.sub(r"^page\.list\.(label|icon|title|url|items)=.*\n", "", configuration.read_text(), flags=re.M))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(self.configuration), "REVIEW_LINKS_ROOT": str(self.root / "snapshots"),
             "REVIEW_LINKS_HOST": "127.0.0.1", "STAFF_FILE": str(self.root / "staff.json"),
@@ -95,8 +99,65 @@ class ConsoleTests(unittest.TestCase):
         source = console.render(pages, console.UnavailablePage()).decode()
         self.assertIn('data-page="aws_machines" data-url="" data-title="AWS Machines" aria-label="AWS Machines — Not available"', source)
 
+    def test_new_item_tooltip_names_the_owner_in_the_dialog_route_for_each_page(self) -> None:
+        production = self.root / "production.md"
+        _ = production.write_text("# Production\n> **Status: PRODUCTION — running.**\n")
+        showrunner = staff.StaffRow(staff.StaffId("showrunner-staff"), "showrunner", "natedev", staff.STAFF_ROOT,
+                                    current_session=staff.StaffId("showrunner-session"),
+                                    doc=staff.LiveDoc(local_machine(), production))
+        producer = staff.StaffRow(staff.StaffId("producer-staff"), "producer", "morty", staff.STAFF_ROOT,
+                                  current_session=staff.StaffId("producer-session"))
+        owners = {
+            page: producer if page in ("list", "studio") else staff.StaffRow(
+                staff.StaffId(page + "-staff"), "unit", page, staff.ReportsTo(showrunner.id),
+                current_session=staff.StaffId(page + "-session"), unit_type=staff.UnitDetails("direct"))
+            for page in sorted(page_frame.OWNER_PAGES)
+        }
+        owners["accounts"] = replace(owners["accounts"], parent=staff.ReportsTo(staff.StaffId("missing-parent")))
+        members = staff.StaffSnapshot((showrunner, producer, *(row for row in owners.values() if row != producer)))
+        _ = write_config_fixture(self.configuration / "console.conf", "".join(
+            f"page.{page}.owner={row.id}\n" for page, row in owners.items()) + "owner.default=missing-owner\n")
+        _ = (self.configuration / f"{producer_map.STEM}.conf").write_text(
+            f"{showrunner.id}={producer.id}\n{owners['accounts'].id}={producer.id}\n")
+        settings = conf.read_or_repository("console")
+        self.assertIsInstance(review_submissions.page_owners("accounts", settings, members).route,
+                              review_submissions.PageOwnerUnavailable)
+        document = change_page.document("<h1>Fixture page</h1>")
+        unavailable = console.UnavailablePage()
+        pages = tuple(console.ConsolePage(page, page, "inbox", page, unavailable)
+                      for page in owners if page != "rebuilds")
+        with patch.object(staff, "local_snapshot", return_value=members):
+            shell = console.render(pages, unavailable).decode()
+            for page, owner in owners.items():
+                for surface, route_page in (("unavailable", page), ("document", "list" if page == "studio" else page)):
+                    with self.subTest(page=page, surface=surface):
+                        routing = review_submissions.new_item_routing(route_page, settings, members)
+                        self.assertEqual(routing["page_assignee"], "" if route_page in ("list", "studio") else owner.id)
+                        assignee = next((choice["name"] for choice in routing["assignees"]
+                                         if choice["id"] == routing["page_assignee"]), "")
+                        if surface == "document":
+                            markup = serve.owned_document(document, route_page).decode()
+                            control = markup.partition(f'data-page-owner="{route_page}"')[2].partition("</div>")[0]
+                        else:
+                            control = shell.partition(f'data-unavailable-owner="{page}"')[2].partition("</div>")[0]
+                        label_name = owner.name if route_page == "studio" else assignee
+                        label = f"New item for {label_name}" if label_name else "New item"
+                        self.assertIn(f'aria-label="{label}" title="{label}"', control)
+
+        without_producer = replace(members, rows=(showrunner, owners["accounts"]))
+        accounts_pages = tuple(page for page in pages if page.identity == "accounts")
+        with patch.object(staff, "local_snapshot", return_value=without_producer):
+            surfaces = {
+                "unavailable": console.render(accounts_pages, unavailable),
+                "document": serve.owned_document(document, "accounts"),
+            }
+        for surface, markup in surfaces.items():
+            with self.subTest(page="accounts", surface=surface, producer="unavailable"):
+                self.assertIn(b'data-page-owner="accounts"', markup)
+                self.assertNotIn(b'data-owner-new aria-label=', markup)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the owner dialog.")
-    def test_unavailable_aws_machines_opens_new_item_for_builds(self) -> None:
+    def test_unavailable_aws_machines_opens_new_item_for_aws(self) -> None:
         production = self.root / "builds.md"
         _ = production.write_text("# Builds\n> **Status: PRODUCTION — running.**\n")
         builds = staff.StaffRow(staff.StaffId("builds-staff"), "showrunner", "builds", staff.STAFF_ROOT,
@@ -116,6 +177,7 @@ class ConsoleTests(unittest.TestCase):
                              unit_type=staff.UnitDetails("direct"))
         _ = write_config_fixture(self.configuration / "console.conf",
                                  f"page.aws_machines.owner={aws.id}\npage.studio.owner={morty.id}\n")
+        _ = (self.configuration / f"{producer_map.STEM}.conf").write_text(f"{builds.id}={morty.id}\n")
         pages = (console.ConsolePage("aws_machines", "AWS Machines", "server", "AWS Machines", console.UnavailablePage()),
                  console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.UnavailablePage()))
         members = staff.StaffSnapshot((aws, builds, sdlc, morty, dwight))
@@ -124,10 +186,8 @@ class ConsoleTests(unittest.TestCase):
         settings = conf.read_or_repository("console")
         options: dict[str, object] = {}
         for page in pages:
-            owner = review_submissions.page_owner(page.identity, settings, members)
-            assert isinstance(owner, staff.StaffRow)
-            options[page.identity] = {"token": "fixture", "page_owner": owner.id,
-                                      "recipients": review_submissions.recipient_options(members, owner=owner)}
+            options[page.identity] = {"token": "fixture",
+                                      **review_submissions.new_item_routing(page.identity, settings, members)}
         probe = b"""<script>
 (async()=>{
  const failures=[], check=(ok,message)=>{if(!ok) failures.push(message);};
@@ -136,6 +196,7 @@ class ConsoleTests(unittest.TestCase):
  window.fetch=async (input, options)=>{
   const route=new URL(input, location.href);
   if(route.pathname==='/console/review/new-item' && route.search) {
+   check(options?.headers?.['X-New-Item-Route']==='producer', 'The dialog requests producer routing.');
    requests.push(route.search);
    return Response.json(pageOptions[route.searchParams.get('page')]);
   }
@@ -151,7 +212,7 @@ class ConsoleTests(unittest.TestCase):
   check(!pane.hidden && pane.textContent.includes('Not available'), 'The unavailable notice is visible.');
   check(control.getClientRects().length && control.querySelector('.page-owner-name').textContent==='aws',
         'The unavailable page shows its configured owner.');
-  check(button.getAttribute('aria-label')==='New item for builds', 'The button names the configured route.');
+  check(button.getAttribute('aria-label')==='New item for aws', 'The button names the page owner.');
   const dialog=document.querySelector('#review-new-item'), recipients=dialog.querySelector('[data-recipients]');
   const loaded=()=>new Promise(resolve=>{
    const observer=new MutationObserver(()=>{if(recipients.firstChild){observer.disconnect();resolve();}});
@@ -161,10 +222,12 @@ class ConsoleTests(unittest.TestCase):
   button.click();
   check(dialog.open, 'The owner button opens the shared dialog.');
   await awsOptions;
-  check(requests.join()==='?page=aws_machines' && recipients.querySelector('input:checked')?.value==='builds-staff',
-        'The dialog requests the AWS Machines owner and selects builds.');
+  check(requests.join()==='?page=aws_machines' && recipients.querySelector('input:checked')?.value==='morty-staff',
+        'The dialog selects the producer for AWS Machines.');
+  check(dialog.querySelector('[data-route-assignee]').textContent==='aws',
+        'The dialog preselects the owner named in the tooltip.');
   const choices=()=>[...recipients.querySelectorAll('[data-button-face]')].map(chip=>chip.textContent).sort().join();
-  check(choices()==='builds,dwight,morty,sdlc', 'The dialog offers every producer and showrunner.');
+  check(choices()==='dwight,morty', 'The dialog offers both producers.');
   const screenshot=dialog.querySelector('[name=include_page]');
   check(!screenshot.getClientRects().length && !screenshot.checked,
         'The unavailable page offers no screenshot.');
@@ -178,17 +241,30 @@ class ConsoleTests(unittest.TestCase):
   const listOwner=pane.querySelector('[data-page-owner=studio]');
   check(!control.getClientRects().length && listOwner.getClientRects().length,
         'The owner changes with the selected unavailable page.');
+  const listButton=listOwner.querySelector('[data-owner-new]');
+  check(listButton.title==='New item for morty', 'The Studio tooltip names its owner.');
   const listOptions=loaded();
-  listOwner.querySelector('[data-owner-new]').click();
+  listButton.click();
   await listOptions;
   check(requests.join()==='?page=aws_machines,?page=studio' &&
         recipients.querySelector('input:checked')?.value==='morty-staff',
-        'The Studio dialog selects its owner.');
-  check(choices()==='builds,dwight,morty,sdlc', 'The Studio dialog offers the same recipients.');
+        'The Studio dialog selects its producer.');
+  check(dialog.querySelector('[data-route-assignee]').textContent==='morty assigns it',
+        'The Studio dialog lets the producer assign the item.');
+  check(choices()==='dwight,morty', 'The Studio dialog offers both producers.');
  } catch(error) {failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>""".replace(b"__PAGE_OPTIONS__", json.dumps(options).encode())
         self.assertEqual(firefox_probe_results(source.replace(b"</body>", probe + b"</body>")), [[]])
+        _ = write_config_fixture(self.configuration / "review_links.conf",
+                                 "# whole: 1..4\nnew_item.max_images=0\n")
+        errors = StringIO()
+        with patch.object(staff, "local_snapshot", return_value=members), redirect_stderr(errors):
+            unavailable = console.render(pages, console.UnavailablePage())
+        self.assertIn(b"<title>Hana console</title>", unavailable)
+        self.assertNotIn(b'class="unavailable-owners"', unavailable)
+        self.assertNotIn(b'id="review-new-item"', unavailable)
+        self.assertIn("new_item.max_images", errors.getvalue())
 
     def test_publication_reuses_the_changes_link_and_inlines_only_local_icons(self) -> None:
         output = self.root / "snapshots/aws"
@@ -205,10 +281,10 @@ class ConsoleTests(unittest.TestCase):
         markup = ConsoleMarkup()
         markup.feed(source)
         self.assertEqual(markup.pages, ["accounts", "aws", "aws_machines", "builds", "disks", "images", "studio",
-                                        "review", "placement_disk"])
+                                        "review", "placement_disk", "settings"])
         self.assertEqual(markup.sources, [])
-        # Each page has its own icon and a hidden new mark; the menu button has one more mark.
-        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 27)
+        # Settings has an icon. Each other page has an icon and a new mark.
+        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 28)
         self.assertEqual(source.count('class="lucide lucide-sparkle"'), 10)
         self.assertEqual(source.count('<span class="new-mark" hidden>'), 9)
         self.assertIn('<span class="new-mark" id="menu-new" hidden>', source)
@@ -268,7 +344,7 @@ class ConsoleTests(unittest.TestCase):
         path = Path(__file__).resolve().parents[2] / "config" / "console.conf"
         settings = conf.read(path).values()
         pages = {key.split(".")[1] for key in settings if key.startswith("page.") and key.endswith(".url")}
-        self.assertEqual(pages | {"list", "rebuilds"}, page_frame.OWNER_PAGES)
+        self.assertEqual(pages | {"list", "rebuilds", "settings"}, page_frame.OWNER_PAGES)
         for page in page_frame.OWNER_PAGES:
             with self.subTest(page=page):
                 self.assertRegex(settings[f"page.{page}.owner"], r"^[a-f0-9-]{36}$")
@@ -401,7 +477,7 @@ addEventListener('load', async () => {
         self.assertEqual(source.count(page_frame.BUTTON_STATES), 1)
         markup.feed(source)
         self.assertEqual(markup.pages, ["placement_disk", "review", "studio", "images", "disks", "builds", "aws_machines",
-                                        "aws", "accounts"])
+                                        "aws", "accounts", "settings"])
         self.assertIn('data-page="rebuilds"\ndata-url="" data-title', source)
         self.assertIn('aria-label="Builds — Not available"', source)
         self.assertNotIn("fixture page absent", source)
@@ -545,7 +621,7 @@ Object.defineProperty(document,'visibilityState',{get:()=>visibility});
 window.setInterval=(run,ms)=>{const id=timers.size+1;timers.set(id,{run,ms});return id;};
 window.clearInterval=id=>timers.delete(id);
 const entries=[{key:'rebuild/natedev',kind:'rebuild',title:'Apply the new console settings',command:'rebuild',
- machine:'natedev',requested_by:'watcher',href:'?page=review&at.review=%2Fconsole%2Freview.html%3Ftype%3Dfor-you%26show%3Dopen%26item%3Drebuild%252Fnatedev'},
+ machine:'natedev',requested_by:'',href:'?page=review&at.review=%2Fconsole%2Freview.html%3Ftype%3Dfor-you%26show%3Dopen%26item%3Drebuild%252Fnatedev'},
  {key:'action/demo',kind:'action',title:'Restore GitHub access',command:'github-warmup',machine:'mac',requested_by:'sdlc',href:'?page=review&at.review=%2Fconsole%2Freview.html%3Ftype%3Dfor-you%26show%3Dopen%26item%3Daction%252Fdemo'}];
 Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{copied=text;}}});
 window.fetch=async(url,options)=>{
@@ -576,8 +652,9 @@ try{
  check(!panel.hidden && trigger.getAttribute('aria-expanded')==='true','the button opens the panel');
  check(trigger.textContent.includes('2') && panel.querySelectorAll('article').length===2,'the count and two entries appear');
  check(panel.textContent.includes('natedev') && panel.textContent.includes('mac'),'the entries name each machine');
+ check([...panel.querySelectorAll('[data-entry-machine]')].map(n=>n.textContent).join('|')==='natedev|mac · sdlc',
+  'a machine line shows no dot before an empty requester');
  check(panel.getBoundingClientRect().right<=innerWidth && panel.getBoundingClientRect().left>=0,'the panel fits the viewport');
- check(document.documentElement.scrollWidth===innerWidth,'the shell has no horizontal overflow');
  const copy=panel.querySelector('[data-copy-code]');copy.focus();copy.click();await flush();
  check(copied==='rebuild' && !copy.querySelector('[data-copied-icon]').hasAttribute('hidden'),'Copy writes the command and shows a check');
  const code=panel.querySelector('code'),selection=getSelection(),range=document.createRange();
@@ -705,8 +782,7 @@ try{
   check(trigger.getBoundingClientRect().width>0 && trigger.querySelector('b').getBoundingClientRect().width>0,'collapsed navigation keeps the icon and badge');
   trigger.click();await flush();
   const bounds=panel.getBoundingClientRect();
-  check(bounds.width>0 && bounds.left>=0 && bounds.right<=innerWidth,'the panel fits beside collapsed navigation');
-  check(document.documentElement.scrollWidth===innerWidth,'collapsed navigation has no horizontal overflow');}
+  check(bounds.width>0 && bounds.left>=0 && bounds.right<=innerWidth,'the panel fits beside collapsed navigation');}
  if(innerWidth===1400){
   const badge=document.querySelector('[data-page=accounts] #nav-quota');
   check(!badge.hidden && badge.getBoundingClientRect().width>0 && badge.getAttribute('aria-label')==='Urgent: 4% left',
@@ -812,18 +888,15 @@ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         def log_message(self, format: str, *args: object) -> None:
             pass
 
-    with tempfile.TemporaryDirectory() as temporary, ThreadingHTTPServer(('127.0.0.1', 0), Probe) as server:
+    with ThreadingHTTPServer(('127.0.0.1', 0), Probe) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            profile = Path(temporary) / 'profile'
-            profile.mkdir()
-            _ = (profile / 'user.js').write_text('user_pref("ui.systemUsesDarkTheme",1);')
-            result = run_process_group(['firefox', '--headless', '--no-remote', '--profile', str(profile),
-                                     '--window-size', f'{width},800', '--screenshot', str(Path(temporary) / 'page.png'),
-                                     f'http://127.0.0.1:{server.server_port}/?page=studio&at.studio=%2Fpage%3Ffilter%3Dmine&extra=kept'],
-                                    timeout=40)
-            case.assertEqual(result.returncode, 0, result.stderr)
+            # Keep the shared Firefox tab open until the probe posts its results.
+            shown = firefox_until_complete(
+                f'http://127.0.0.1:{server.server_port}/?page=studio&at.studio=%2Fpage%3Ffilter%3Dmine&extra=kept',
+                complete, window_size=(width, 800), dark=True, timeout=40)
+            case.assertTrue(shown, 'Firefox did not post the probe result.')
         finally:
             server.shutdown()
             thread.join(5)

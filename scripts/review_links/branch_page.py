@@ -24,8 +24,8 @@ from scripts.direct import plan_history
 from scripts.agents import remote
 from scripts.lib import atomic_file, file_lock, origin_deletion, unit_runs
 from scripts.production import session_staff, staff
-from scripts.production.production_doc import Refusal, production_field
-from scripts.review_links import change_page, page_frame, review_link
+from scripts.production.production_doc import Refusal
+from scripts.review_links import change_page, console_theme, page_frame, review_link
 from scripts.review_links import staff_names
 
 MANIFEST = ".review-link-branches.json"
@@ -122,13 +122,6 @@ class PageSubmitted(ValueError):
 
 
 @dataclass(frozen=True)
-class FormerUnit:
-    name: str
-    worktree: Path
-    branch: str
-
-
-@dataclass(frozen=True)
 class LatestUnitBranch:
     started_at: float
     branch: str
@@ -153,7 +146,6 @@ class RepositoryScope:
                 worktree = Path(field.removeprefix("worktree "))
             elif field.startswith("branch refs/heads/"):
                 self.registered[worktree] = field.removeprefix("branch refs/heads/")
-        self.former_worktrees: set[Path] = set()
         self.matches: dict[Path, bool] = {}
 
     def contains(self, worktree: Path) -> bool:
@@ -166,7 +158,7 @@ class RepositoryScope:
             matches = (common.stdout.strip() == self.common
                        or (origin.returncode == 0 and origin.stdout.strip() == self.origin))
         else:
-            matches = worktree in self.registered or worktree in self.former_worktrees
+            matches = worktree in self.registered
         self.matches[worktree] = matches
         return matches
 
@@ -191,46 +183,11 @@ def history_roots() -> tuple[Path, ...]:
                                 state / unit_runs.FORMER_HISTORY_NAME)))
 
 
-def former_units(repository: Path, scope: RepositoryScope,
-                 live_documents: tuple[str, ...]) -> tuple[FormerUnit, ...]:
-    """Read former staff rows from the production documents' retained Units tables."""
-    found = git(repository, "grep", "-l", "^## Units", "refs/remotes/origin/main", "--", "docs/plans")
-    if found.returncode != 1:
-        found.check_returncode()
-    documents = (*(git_text(repository, "show", source) for source in found.stdout.splitlines()), *live_documents)
-    units: list[FormerUnit] = []
-    for document in documents:
-        lines = document.splitlines()
-        if not scope.contains(Path(production_field(lines, "Repository"))):
-            continue
-        in_units = False
-        columns: list[str] = []
-        for line in lines:
-            if line.startswith("## "):
-                in_units = line == "## Units"
-                columns = []
-            if not in_units or not line.startswith("|"):
-                continue
-            cells = [cell.strip().strip("`") for cell in line.strip().strip("|").split("|")]
-            if not columns:
-                columns = cells
-                continue
-            row = dict(zip(columns, cells))
-            name, tree, branch = (row.get(key, "") for key in ("Unit", "Worktree", "Branch"))
-            machine = row.get("Machine", remote.local_machine())
-            if (machine == "natedev" and name and branch and branch != "—"
-                    and tree.startswith("/")):
-                units.append(FormerUnit(name, Path(tree).resolve(), branch))
-    scope.former_worktrees.update(unit.worktree for unit in units)
-    return tuple(units)
-
-
-def recorded_branches(record: staff.StaffSnapshot, roots: tuple[Path, ...],
-                      resolver: session_staff.RowResolver, scope: RepositoryScope,
-                      former: tuple[FormerUnit, ...]) -> UnitBranchEvidence:
-    """Join run branches to current staff or to the former staff worktree."""
-    branches = {unit.branch: unit.name for unit in former if scope.contains(unit.worktree)}
-    by_worktree = {unit.worktree: unit for unit in former}
+def recorded_branches(roots: tuple[Path, ...], resolver: session_staff.RowResolver,
+                      scope: RepositoryScope, repository_owners: set[staff.StaffId]) -> UnitBranchEvidence:
+    """Join run branches and parked branches to staff units."""
+    record = resolver.record
+    branches: dict[str, str] = {}
     branch_started: dict[str, float] = {}
     latest: dict[staff.StaffId, LatestUnitBranch] = {}
     for root in roots:
@@ -243,19 +200,22 @@ def recorded_branches(record: staff.StaffSnapshot, roots: tuple[Path, ...],
             try:
                 owner = unit_runs.run_owner(event, record)
             except staff.StaffUnreadable:
-                owner = unit_runs.RunOwnerUnrecorded("the owner left staff")
+                continue
+            if isinstance(owner, unit_runs.RunOwnerUnrecorded):
+                continue
             branch = event.get("branch")
             if not isinstance(branch, str) or not branch:
                 continue
             stamp = event.get("run_started_at", event.get("timestamp_epoch", 0))
             started = float(stamp) if isinstance(stamp, (int, float)) else 0.0
-            if isinstance(owner, staff.StaffRow):
-                if owner.id not in latest or started > latest[owner.id].started_at:
-                    latest[owner.id] = LatestUnitBranch(started, branch)
+            if owner.id not in latest or started > latest[owner.id].started_at:
+                latest[owner.id] = LatestUnitBranch(started, branch)
+            if owner.kind != "unit" or staff.worktree_machine(owner) != "natedev":
+                continue
             directory = event.get("working_dir", event.get("worktree", ""))
             if isinstance(directory, str) and Path(directory).is_absolute():
                 worktree = Path(directory).resolve()
-            elif isinstance(owner, staff.StaffRow) and isinstance(owner.worktree, (staff.PresentWorktree, staff.RemovedWorktree)):
+            elif isinstance(owner.worktree, (staff.PresentWorktree, staff.RemovedWorktree)):
                 worktree = owner.worktree.path
             else:
                 continue
@@ -263,19 +223,19 @@ def recorded_branches(record: staff.StaffSnapshot, roots: tuple[Path, ...],
                 continue
             if branch in branch_started and started <= branch_started[branch]:
                 continue
-            if (isinstance(owner, staff.StaffRow) and owner.kind == "unit"
-                    and staff.worktree_machine(owner) == "natedev"):
-                branches[branch] = owner.name
-                branch_started[branch] = started
-            elif isinstance(owner, unit_runs.RunOwnerUnrecorded) and worktree in by_worktree:
-                branches[branch] = by_worktree[worktree].name
-                branch_started[branch] = started
+            branches[branch] = owner.name
+            branch_started[branch] = started
     for row in record.find(kind="unit"):
-        if (isinstance(row.worktree, staff.RemovedWorktree) and row.worktree.machine == "natedev"
-                and scope.contains(row.worktree.path)):
-            branch = resolver.unit_branch(row)
-            if isinstance(branch, session_staff.Branch):
-                branches[branch.name] = row.name
+        tree = resolver.unit_worktree(row)
+        if not isinstance(tree, staff.RemovedWorktree) or tree.machine != "natedev":
+            continue
+        branch = resolver.unit_branch(row)
+        if not isinstance(branch, session_staff.Branch):
+            continue
+        parent = record.parent_of(row)
+        if scope.contains(tree.path) or (not tree.path.exists() and parent is not None
+                                         and parent.id in repository_owners):
+            branches[branch.name] = row.name
     return UnitBranchEvidence(branches, latest)
 
 
@@ -320,27 +280,35 @@ def kept_branches() -> set[str]:
     return set(cast(list[str], value))
 
 
-def production_branches(resolver: session_staff.RowResolver, scope: RepositoryScope) -> tuple[set[str], tuple[str, ...]]:
-    """Read protected branches and enrolled unit tables from staff documents."""
+def production_branches(resolver: session_staff.RowResolver, scope: RepositoryScope) -> tuple[set[str], set[staff.StaffId]]:
+    """Read protected branches and find the repository's showrunners."""
     from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 
     protected: set[str] = {"main"}
-    live_documents: list[str] = []
-    for row in resolver.record.rows:
-        if row.kind != "showrunner" or not isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)):
+    repository_owners: set[staff.StaffId] = set()
+    for row in resolver.record.find(kind="showrunner"):
+        if not isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)):
             continue
         document = resolver.production_doc(row)
         if not isinstance(document, session_staff.ProductionDoc):
             raise ValueError(f"{row.name}: cannot read the production: {document.reason}")
-        protected.add(production_field(document.text.splitlines(), "Merge branch"))
-        if isinstance(row.doc, staff.LiveDoc) and row.doc.machine == remote.local_machine():
+        branch = resolver.merge_branch(row)
+        if isinstance(branch, session_staff.BranchUnreadable):
+            raise ValueError(f"{row.name}: cannot read the merge branch: {branch.reason}")
+        protected.add(branch.name)
+        if row.doc.machine != remote.local_machine():
+            continue
+        checkout = row.doc.path.parent
+        if isinstance(row.doc, staff.LiveDoc):
             try:
                 paths = resolve_production_paths(row.doc.path)
             except ProductionPathsError as error:
                 raise ValueError(str(error)) from error
-            if isinstance(paths, EnrolledPaths) and scope.contains(paths.integration):
-                live_documents.append(document.text)
-    return protected, tuple(live_documents)
+            if isinstance(paths, EnrolledPaths):
+                checkout = paths.integration
+        if scope.contains(checkout):
+            repository_owners.add(row.id)
+    return protected, repository_owners
 
 
 def list_branches(repository: Path, record: staff.StaffSnapshot,
@@ -349,9 +317,8 @@ def list_branches(repository: Path, record: staff.StaffSnapshot,
     _ = git_text(repository, "fetch", "--no-write-fetch-head", "-q", "origin")
     scope = RepositoryScope(repository)
     resolver = session_staff.RowResolver(record)
-    protected, live_documents = production_branches(resolver, scope)
-    former = former_units(repository, scope, live_documents)
-    recorded = recorded_branches(record, roots, resolver, scope, former)
+    protected, repository_owners = production_branches(resolver, scope)
+    recorded = recorded_branches(roots, resolver, scope, repository_owners)
     active_branches: dict[str, ActiveUnitBranch] = {}
     for row in record.rows:
         # A producer's worktree is its launch folder; it holds no branch of this repository.
@@ -541,12 +508,10 @@ Merged into main: {html.escape(row.merge[:12])} · {render_date(row.merge_date, 
     content += f'''<p>Clear each branch that you want to keep.</p>
 <form method="post"{action_attribute}><input type="hidden" name="token" value="{html.escape(page.token, quote=True)}">
 {"".join(unit_rows)}<h2>{unowned_heading}</h2>{"".join(unowned_rows)}<button{disabled}>Delete</button></form>'''
-    styles = b"""
-:root{--date-in-order:#166534;--date-out-of-order:#b91c1c}
-@media(prefers-color-scheme:dark){:root{--date-in-order:#86efac;--date-out-of-order:#fca5a5}}
-.date-in-order{color:var(--date-in-order)}
-.date-out-of-order{color:var(--date-out-of-order)}
-"""
+    styles = (console_theme.palette("--date-in-order:#166534;--date-out-of-order:#b91c1c",
+                                    "--date-in-order:#86efac;--date-out-of-order:#fca5a5",
+                                    "--date-in-order:#b9f8cf;--date-out-of-order:#ffc9c9")
+              + ".date-in-order{color:var(--date-in-order)}\n.date-out-of-order{color:var(--date-out-of-order)}\n").encode()
     return change_page.document(content, "Branches to delete").replace(b"</style>", styles + b"</style>", 1)
 
 

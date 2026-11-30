@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
+from importlib import import_module
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
@@ -29,7 +30,7 @@ from scripts.lib import atomic_file, conf
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production import (
-    investigation, issues, producer_map, proposal_issue, record_store, staff, unrouted_alert, update_registration,
+    investigation, issues, proposal_issue, record_store, staff, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
 from scripts.production.production_doc import WRAPPED, Refusal
@@ -41,7 +42,7 @@ from scripts.review_links import (
 from scripts.review_links.new_item_dialog import (
     KEY_PREFIX as KEY_PREFIX, NATIVE_ID_PREFIX, check_recipient_id,
     ScopedSubmissionKey, read_submission_key, require_request_binding, submission_key as submission_key,
-    IMAGE_FORMATS, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES, ImageReference, max_base64_size,
+    IMAGE_FORMATS, ImageReference, NewItemLimits, NoBugPageState,
     read_kind, read_request_id, read_words,
     ByRequestId, BuildCell as BuildCell, BuildStepEvidence as BuildStepEvidence, Evidence as Evidence,
     MemoryReading as MemoryReading,
@@ -368,10 +369,11 @@ type ListPreviewRequest = RequestedListPreview | NoRequestedListPreview
 
 @dataclass(frozen=True)
 class ListDraftSend:
-    """A List draft with fields to read for filing or retry comparison."""
+    """Read a List draft for filing or verify a retry against the saved item."""
 
     request_id: str
-    prepare: Callable[[], ListDraftFiling]
+    prepare: Callable[[NewItemLimits], ListDraftFiling]
+    check_first_send: Callable[[], None] = lambda: None
     preview: ListPreviewRequest = NoRequestedListPreview.ABSENT
 
 
@@ -386,26 +388,26 @@ class _ImageUpload:
         return hashlib.sha256(self.data).hexdigest()
 
 
-def _decode_images(images: tuple[PastedImage, ...]) -> tuple[_ImageUpload, ...]:
-    if len(images) > MAX_IMAGES:
-        raise SubmissionError(f"Paste up to {MAX_IMAGES} images.")
+def _decode_images(images: tuple[PastedImage, ...], limits: NewItemLimits) -> tuple[_ImageUpload, ...]:
+    if len(images) > limits.images:
+        raise SubmissionError(f"Paste up to {limits.images} images.")
     uploads: list[_ImageUpload] = []
     total = 0
     for image in images:
         extension = IMAGE_FORMATS.get(image.media_type)
         if extension is None:
             raise SubmissionError("Paste PNG, JPEG, GIF or WebP images.")
-        if len(image.base64_data) > max_base64_size():
-            raise SubmissionError("Each image must be at most 5 MiB.")
+        if len(image.base64_data) > limits.base64_image_chars:
+            raise SubmissionError(f"Each image must be at most {limits.image_bytes} bytes.")
         try:
             data = base64.b64decode(image.base64_data, validate=True)
         except (binascii.Error, ValueError):
             raise SubmissionError("The pasted image data is invalid.") from None
-        if not data or len(data) > MAX_IMAGE_BYTES:
-            raise SubmissionError("Each image must contain at most 5 MiB of image data.")
+        if not data or len(data) > limits.image_bytes:
+            raise SubmissionError(f"Each image must contain at most {limits.image_bytes} bytes of image data.")
         total += len(data)
-        if total > MAX_TOTAL_IMAGE_BYTES:
-            raise SubmissionError("The pasted images must total at most 12 MiB.")
+        if total > limits.total_image_bytes:
+            raise SubmissionError(f"The pasted images must total at most {limits.total_image_bytes} bytes.")
         reference = ImageReference(f"{len(uploads) + 1:012x}", f"image.{extension}")
         uploads.append(_ImageUpload(reference, extension, data))
     return tuple(uploads)
@@ -521,6 +523,7 @@ def _verify_saved_images(saved: NativeSubmissionDestination, record: NativeSubmi
     details = native_origin(record)
     if not isinstance(details, ReviewSubmission):
         raise OSError(f"Cannot read the native Review origin for {saved.id}.")
+    total_image_bytes = new_item_dialog.read_saved_item_limits().total_image_bytes
     images = image_folder(details)
     originals = dict(details.image_digests)
     candidates = {upload.reference: upload for upload in retry_uploads}
@@ -545,10 +548,10 @@ def _verify_saved_images(saved: NativeSubmissionDestination, record: NativeSubmi
         digest = originals.get(reference.id)
         try:
             with path.open("rb") as stream:
-                data = stream.read(MAX_TOTAL_IMAGE_BYTES + 1)
+                data = stream.read(total_image_bytes + 1)
         except FileNotFoundError:
             data = b""
-        if description is not None and 0 < len(data) <= MAX_TOTAL_IMAGE_BYTES:
+        if description is not None and 0 < len(data) <= total_image_bytes:
             if digest is not None:
                 if hashlib.sha256(data).hexdigest() == digest:
                     continue
@@ -1288,16 +1291,28 @@ class ListFilingRoute(TypedDict):
 
 
 @dataclass(frozen=True)
+class PendingProducerFiling:
+    """Keep the selected List owner and producer while the keeper is unavailable."""
+
+    owner: staff.StaffId
+    producer: staff.StaffId
+    unit: str
+    source: str
+
+
+@dataclass(frozen=True)
 class ListFilingUnavailable:
     """The List row has no producer that can take it."""
 
     reason: str
-    assignee: ListCommandAssignee | ListWindowAssignee = ListWindowAssignee.RECIPIENT
+    retry: ListCommandAssignee | ListWindowAssignee | PendingProducerFiling = ListWindowAssignee.RECIPIENT
 
 
 def _list_filing_producer(member: staff.StaffRow, members: staff.StaffSnapshot
                          ) -> staff.StaffRow | ListFilingUnavailable:
     """Use the nearest map row or producer on the owner chain without Git recovery."""
+    from scripts.production import producer_map
+
     config = conf.read(producer_map.STEM)
     if not isinstance(config.settings, dict) and config.settings.missing:
         repository = Path(__file__).resolve().parents[2] / "config" / f"{producer_map.STEM}.conf"
@@ -1332,6 +1347,8 @@ def _list_filing_producer(member: staff.StaffRow, members: staff.StaffSnapshot
 
 def _plan_list_filing(assignee: ListCommandAssignee | ListWindowAssignee, recipient: staff.StaffRow,
                       members: staff.StaffSnapshot) -> ListFilingRoute | ListFilingUnavailable:
+    from scripts.production import producer_map
+
     keeper = record_store.list_keeper(conf.read_or_repository("console"), members)
     if keeper is None:
         return ListFilingUnavailable("The List has no active producer.", assignee)
@@ -1345,7 +1362,7 @@ def _plan_list_filing(assignee: ListCommandAssignee | ListWindowAssignee, recipi
         source = "nate via /new_item"
     producer = _list_filing_producer(member, members)
     if isinstance(producer, ListFilingUnavailable):
-        return replace(producer, assignee=assignee)
+        return replace(producer, retry=assignee)
     route = ListFilingRoute(keeper=keeper.id, owner=recipient.id, producer=producer.id, unit="", source=source)
     if member.kind == "unit":
         route["unit_id"] = member.id
@@ -1355,6 +1372,8 @@ def _plan_list_filing(assignee: ListCommandAssignee | ListWindowAssignee, recipi
 def assigned_member(assignment: new_item_dialog.Assignment, recipient: staff.StaffRow,
                     members: staff.StaffSnapshot) -> staff.StaffRow:
     """Resolve the assignee from the selected producer route."""
+    from scripts.production import producer_map
+
     if isinstance(assignment, new_item_dialog.ProducerAssigns) or assignment.id == recipient.id:
         return recipient
     row = members.rows_by_id.get(assignment.id)
@@ -1363,15 +1382,13 @@ def assigned_member(assignment: new_item_dialog.Assignment, recipient: staff.Sta
     return row
 
 
-def _plan_producer_filing(member: staff.StaffRow, recipient: staff.StaffRow, notice: new_item_dialog.Notice,
+def _plan_producer_filing(filing: PendingProducerFiling,
                           members: staff.StaffSnapshot) -> ListFilingRoute | ListFilingUnavailable:
     keeper = list_producer(conf.read_or_repository("console"), members)
     if isinstance(keeper, PageOwnerUnavailable):
-        return ListFilingUnavailable("The List has no active producer.")
-    source = ("nate via /new_item" if isinstance(notice, new_item_dialog.SubmissionNotice)
-              and notice.from_command else "nate via New item")
-    return ListFilingRoute(keeper=keeper.id, owner=member.id, producer=recipient.id,
-                           unit=member.name if member.kind == "unit" else "", source=source)
+        return ListFilingUnavailable("The List has no active producer.", filing)
+    return ListFilingRoute(keeper=keeper.id, owner=filing.owner, producer=filing.producer,
+                           unit=filing.unit, source=filing.source)
 
 
 @dataclass(frozen=True)
@@ -1385,6 +1402,8 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
     try:
         routing = (folder / "list-filing.json").read_text(encoding="utf-8")
     except FileNotFoundError:
+        if record_store.saved_path_exists(folder / "list-filing.json"):
+            raise
         return NoListFiling()
     fields = cast(object, json.loads(routing))
     if not isinstance(fields, dict):
@@ -1394,6 +1413,14 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
         return NoListFiling()
     reason = values.get("unavailable")
     if isinstance(reason, str):
+        if "owner" in values:
+            owner, producer = values["owner"], values.get("producer")
+            unit, source = values.get("unit"), values.get("source")
+            if not (isinstance(owner, str) and isinstance(producer, str)
+                    and isinstance(unit, str) and isinstance(source, str)):
+                raise OSError(f"Invalid List route for request {saved.request_id}.")
+            return ListFilingUnavailable(reason, PendingProducerFiling(
+                staff.StaffId(owner), staff.StaffId(producer), unit, source))
         assignee = (list_command_assignee(values["assignee"]) if "assignee" in values
                     else ListWindowAssignee.RECIPIENT)
         return ListFilingUnavailable(reason, assignee)
@@ -1415,15 +1442,19 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
 def retry_list_filing_route(saved: SavedSubmission, unavailable: ListFilingUnavailable,
                             members: staff.StaffSnapshot) -> ListFilingRoute:
     """Resolve the assignee again and save the route before reserving a List number."""
-    recipient = members.by_id(saved.owner)
-    if recipient is None:
-        raise OSError(f"The recipient for {saved.id} is unavailable.")
-    assignment = saved.details.assignment
-    if isinstance(assignment, new_item_dialog.ChosenAssignee):
-        member = assigned_member(assignment, recipient, members)
-        route = _plan_producer_filing(member, recipient, saved.details.notice, members)
+    if record_store.saved_path_exists(list_filing_reservation(saved)):
+        current = list_filing_route(saved)
+        if isinstance(current, dict):
+            return current
+        raise OSError(f"Cannot read the reserved List route for {saved.id}.")
+    retry = unavailable.retry
+    if isinstance(retry, PendingProducerFiling):
+        route = _plan_producer_filing(retry, members)
     else:
-        route = _plan_list_filing(unavailable.assignee, recipient, members)
+        recipient = members.by_id(saved.owner)
+        if recipient is None:
+            raise OSError(f"The recipient for {saved.id} is unavailable.")
+        route = _plan_list_filing(retry, recipient, members)
     if isinstance(route, ListFilingUnavailable):
         raise OSError(f"Cannot file {saved.id} on the List: {route.reason}")
     _write_request_file(_request_folder(saved.request_id) / "list-filing.json", route)
@@ -1571,7 +1602,8 @@ class PageOwners:
 
 
 def _page_owner_is_active(row: staff.StaffRow, members: staff.StaffSnapshot) -> bool:
-    return (row.id not in members.pending_retire and not isinstance(row.exited, staff.Exited)
+    return (not row.awaits_legacy_removal and row.id not in members.pending_retire
+            and not isinstance(row.exited, staff.Exited)
             and not isinstance(row.doc, staff.WrappedDoc) and not isinstance(row.worktree, staff.RemovedWorktree)
             and (row.kind != "showrunner" or isinstance(row.doc, staff.LiveDoc)))
 
@@ -1768,11 +1800,6 @@ def _recipient_choices(members: staff.StaffSnapshot, *,
                 yield row
         except OSError:
             continue
-
-
-def has_recipient_choice(members: staff.StaffSnapshot) -> bool:
-    """Check whether the dialog has a recipient without reading Proposal folders."""
-    return any(_recipient_choices(members))
 
 
 def recipient_options(members: staff.StaffSnapshot, *,
@@ -2110,7 +2137,7 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
             unrouted_alert.notify(
                 root, f"List of {saved.claim.keeper}", {"#": saved.id, "Change": notice.text},
                 f"The assignment notice to {notice.recipient} could not be delivered.", (notice.recipient,),
-                still_unrouted=lambda: True)
+                still_unrouted=lambda: True, instruction=f"Pass the notice on to {notice.recipient}.")
 
 
 def pending_scheduled_notices(root: Path) -> Iterator[new_item_dialog.ScheduledDraftId]:
@@ -2242,7 +2269,7 @@ def _browser_payload_hash(request: NewItemRequest, words: str, evidence: Evidenc
                           uploads: tuple[_ImageUpload, ...], screenshot: new_item_dialog.SubmissionScreenshot,
                           delivery: InitialDelivery | NoInitialDelivery) -> str:
     digest = "" if isinstance(screenshot, new_item_dialog.NoPageScreenshot) else screenshot.digest
-    # Keep the same fingerprint for a draft sent from the old List and from the Studio.
+    # Use the same fingerprint for a List draft from either page.
     page = "list" if new_item_dialog.is_list_submission_page(request.page) else request.page
     fields: list[object] = [request.kind, request.recipient_id, words, new_item_dialog.evidence_fields(evidence),
                             _image_fingerprints(uploads), page, request.page_recipient,
@@ -2288,16 +2315,17 @@ class ListDraftReplay:
 
 
 def _list_draft_replay(folder: Path, send: ListDraftSend, intent: new_item_dialog.SubmissionCaptureIntent,
-                       item: LocatedSubmission, delivery: InitialDelivery | NoInitialDelivery) -> ListDraftReplay:
+                       item: LocatedSubmission, delivery: InitialDelivery | NoInitialDelivery,
+                       limits: NewItemLimits) -> ListDraftReplay:
     try:
-        filing = send.prepare()
+        filing = send.prepare(limits)
         request = filing.request
         if request.kind == SubmissionKind.PROPOSAL and request.page_recipient != new_item_dialog.PageRecipient.PRODUCER:
             request = replace(request, page_recipient=new_item_dialog.PageRecipient.SELECTED)
         if not new_item_dialog.is_list_submission_page(request.page) or request.request_id != send.request_id or filing.refusal is not None:
             return ListDraftReplay()
-        evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence))
-        words = read_words(request.words, "Your words", kind=request.kind)
+        evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
+        words = read_words(request.words, "Your words", limits.words_chars, kind=request.kind)
         screenshot = filing.screenshot
         committed = _committed_list_preview(folder)
         requested = send.preview
@@ -2310,7 +2338,7 @@ def _list_draft_replay(folder: Path, send: ListDraftSend, intent: new_item_dialo
                 return ListDraftReplay()
         elif isinstance(requested, RequestedListPreview) and isinstance(screenshot, new_item_dialog.NoPageScreenshot):
             return ListDraftReplay()
-        uploads = _decode_images(request.images)
+        uploads = _decode_images(request.images, limits)
         saved_digest = item.destination.payload_hash
         if item.destination.request_id.startswith(send.request_id + "-"):
             digest = _browser_payload_hash(request, words, evidence, uploads, screenshot, delivery)
@@ -2334,6 +2362,7 @@ def _list_draft_replay(folder: Path, send: ListDraftSend, intent: new_item_dialo
 
 
 def _submit_list_draft(send: ListDraftSend, members: staff.StaffSnapshot | None, *,
+                       limits: NewItemLimits,
                        capture_intent: new_item_dialog.SubmissionCaptureIntent,
                        capture_target: ScopedSubmissionKey | new_item_dialog.NoBoundCaptureTarget,
                        initial_delivery: InitialDelivery | NoInitialDelivery) -> SavedSubmission:
@@ -2347,7 +2376,8 @@ def _submit_list_draft(send: ListDraftSend, members: staff.StaffSnapshot | None,
                     raise DraftAlreadyFiled(item.destination.id)
                 saved = item.destination
                 _check_capture_target(capture_target, saved)
-                replay = _list_draft_replay(folder, send, capture_intent, item, initial_delivery)
+                replay = _list_draft_replay(folder, send, capture_intent, item, initial_delivery,
+                                            new_item_dialog.read_saved_item_limits())
                 earlier = _is_earlier_native_draft(folder, saved)
                 receipt_folder = _request_folder(saved.request_id) if earlier else folder
                 completed = _complete_receipt(receipt_folder, saved, lookup.hint, item.record,
@@ -2358,11 +2388,12 @@ def _submit_list_draft(send: ListDraftSend, members: staff.StaffSnapshot | None,
                 return completed
         if isinstance(capture_target, ScopedSubmissionKey):
             raise SubmissionConflict("This screenshot belongs to another item.")
-        filing = send.prepare()
+        send.check_first_send()
+        filing = send.prepare(limits)
         request = filing.request
         if not new_item_dialog.is_list_submission_page(request.page) or request.request_id != send.request_id:
             raise SubmissionError("Invalid List draft request.")
-        return _submit(request, members=members, screenshot=filing.screenshot,
+        return _submit(request, members=members, limits=limits, screenshot=filing.screenshot,
                        capture_requested=filing.capture_requested, refusal=filing.refusal,
                        capture_intent=capture_intent, capture_target=capture_target, initial_delivery=initial_delivery,
                        list_preview=send.preview)
@@ -2439,6 +2470,7 @@ def refuse_scheduled_draft_reuse(
 
 def submit(
     request: NewItemRequest | new_item_dialog.UnverifiedDraftRetry | ListDraftSend, *, members: staff.StaffSnapshot | None = None,
+    limits: NewItemLimits | None = None,
     screenshot: new_item_dialog.SubmissionScreenshot = new_item_dialog.NO_PAGE_SCREENSHOT,
     capture_requested: bool = False, refusal: SubmissionError | None = None,
     capture_intent: new_item_dialog.SubmissionCaptureIntent = new_item_dialog.NoDeferredCapture.ABSENT,
@@ -2455,26 +2487,27 @@ def submit(
         raise SubmissionError("The screenshot belongs to another draft.")
     if isinstance(request, new_item_dialog.UnverifiedDraftRetry):
         return _recover_unverified_draft(request.request_id, members, request.error, capture_target=capture_target)
+    limits = limits if limits is not None else new_item_dialog.read_new_item_limits()
     if isinstance(request, ListDraftSend):
-        return _submit_list_draft(request, members, capture_intent=capture_intent, capture_target=capture_target,
+        return _submit_list_draft(request, members, limits=limits, capture_intent=capture_intent, capture_target=capture_target,
                                   initial_delivery=initial_delivery)
     if new_item_dialog.is_list_submission_page(request.page):
         if BROWSER_DRAFT_ID.fullmatch(request.request_id):
             filing = ListDraftFiling(request, screenshot, capture_requested, refusal)
-            return _submit_list_draft(ListDraftSend(request.request_id, lambda: filing), members,
+            return _submit_list_draft(ListDraftSend(request.request_id, lambda _: filing), members, limits=limits,
                                       capture_intent=capture_intent, capture_target=capture_target, initial_delivery=initial_delivery)
-        return _submit(request, members=members, screenshot=screenshot,
+        return _submit(request, members=members, limits=limits, screenshot=screenshot,
                        capture_requested=capture_requested, refusal=refusal,
                        capture_intent=capture_intent, capture_target=capture_target, initial_delivery=initial_delivery)
     try:
-        return _submit(request, members=members, screenshot=screenshot,
+        return _submit(request, members=members, limits=limits, screenshot=screenshot,
                        capture_requested=capture_requested, refusal=refusal,
                        capture_intent=capture_intent, capture_target=capture_target, initial_delivery=initial_delivery)
     except SubmissionError as error:
         return _recover_unverified_draft(request.request_id, members, error, capture_target=capture_target)
 
 
-def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None,
+def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, limits: NewItemLimits,
             screenshot: new_item_dialog.SubmissionScreenshot, capture_requested: bool,
             refusal: SubmissionError | None, capture_intent: new_item_dialog.SubmissionCaptureIntent,
             capture_target: ScopedSubmissionKey | new_item_dialog.NoBoundCaptureTarget,
@@ -2508,9 +2541,9 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None,
     address = (SubmissionAddress(kind, request.recipient_id, request_id) if legacy_draft or browser_draft
                else _request_address(kind, request.recipient_id, request_id))
     words = (request.words if isinstance(request, _AutomaticSaveBugRequest)
-             else read_words(request.words, "Your words", kind=request.kind))
-    evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence))
-    uploads = _decode_images(request.images)
+             else read_words(request.words, "Your words", limits.words_chars, kind=request.kind))
+    evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
+    uploads = _decode_images(request.images, limits)
     if list_draft:
         previous = _recover_pre_upgrade_native_draft(_request_folder(request_id), address, words, uploads, members,
                                                     request=request, capture_target=capture_target)
@@ -2533,7 +2566,8 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None,
         payload_hash = _submission_fingerprint(replace(request, evidence=evidence), words, uploads)
     if isinstance(screenshot, new_item_dialog.PageScreenshot):
         total = len(screenshot.png) + sum(len(upload.data) for upload in uploads)
-        if len(uploads) >= MAX_IMAGES or total > MAX_TOTAL_IMAGE_BYTES:
+        if (len(uploads) >= limits.images or len(screenshot.png) > limits.image_bytes
+                or total > limits.total_image_bytes):
             raise SubmissionError("The screenshot and pasted images exceed the attachment limits.")
         uploads = (*uploads, _ImageUpload(PAGE_SCREENSHOT, "png", screenshot.png))
         if kind != SubmissionKind.BUG and isinstance(evidence, new_item_dialog.PageDataEvidence):
@@ -2612,6 +2646,8 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None,
                 raise SubmissionConflict("This screenshot belongs to another item.")
             if refusal is not None:
                 raise refusal
+            if isinstance(capture_intent, new_item_dialog.DeferredCaptureIntent) and len(uploads) >= limits.images:
+                raise SubmissionError("The screenshot and pasted images exceed the attachment limits.")
             if (folder / "receipt.json").is_file():
                 raise OSError(f"Cannot find the native record for request {request_id}.")
             if isinstance(hint, UnreadableRequestFile):
@@ -2638,14 +2674,17 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None,
             if producer_route:
                 member = assigned_member(request.assignment, recipient, current)
                 if isinstance(initial_delivery, InitialDelivery):
-                    route = _plan_producer_filing(member, recipient, request.notice, current)
+                    source = ("nate via /new_item" if isinstance(notice, new_item_dialog.SubmissionNotice)
+                              and notice.from_command else "nate via New item")
+                    unit = member.name if member.kind == "unit" else ""
+                    route = _plan_producer_filing(PendingProducerFiling(member.id, recipient.id, unit, source), current)
             elif list_page_request and isinstance(initial_delivery, InitialDelivery):
                 route = _plan_list_filing(initial_delivery.list_assignee, recipient, current)
             pending_file = folder / "pending.json"
             images = tuple(upload.reference for upload in uploads)
             proof = reply_tokens.mint()
             details = ReviewSubmission(request_id, payload_hash, evidence, images,
-                                       page=request.page, page_state=request.page_state, capture_intent=capture_intent,
+                                       page=request.page, page_state=request.page_state or NoBugPageState(), capture_intent=capture_intent,
                                        reply_proof=proof, notice=notice, assignment=request.assignment,
                                        image_digests=tuple((upload.reference.id, upload.digest) for upload in uploads))
             title = submission_title(words)
@@ -2682,8 +2721,11 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None,
                     _write_request_file(folder / "list-filing.json", route)
                 elif isinstance(route, ListFilingUnavailable):
                     fields = {"unavailable": route.reason}
-                    if isinstance(route.assignee, ListCommandAssignee):
-                        fields["assignee"] = route.assignee.id
+                    retry = route.retry
+                    if isinstance(retry, ListCommandAssignee):
+                        fields["assignee"] = retry.id
+                    elif isinstance(retry, PendingProducerFiling):
+                        fields.update(owner=retry.owner, producer=retry.producer, unit=retry.unit, source=retry.source)
                     _write_request_file(folder / "list-filing.json", fields)
                 if isinstance(list_preview, RequestedListPreview) and isinstance(screenshot, new_item_dialog.PageScreenshot):
                     _write_request_file(folder / "list-preview.json",
@@ -2770,13 +2812,14 @@ def committed_page_captures() -> Iterator[tuple[ScopedSubmissionKey, new_item_di
 def read_attached_page_screenshot(target: ScopedSubmissionKey, request: new_item_dialog.PageCaptureRequest
                                   ) -> new_item_dialog.PageScreenshot:
     """Read the PNG already attached to the native record."""
+    limit = new_item_dialog.read_stored_image_byte_limit()
     with scoped_submission(target) as located:
         if PAGE_SCREENSHOT not in located.details.images:
             raise SubmissionError("The screenshot is no longer attached.")
         path = image_folder(located.details) / PAGE_SCREENSHOT.id / PAGE_SCREENSHOT.file
         with path.open("rb") as stream:
-            image = stream.read(MAX_IMAGE_BYTES + 1)
-    if len(image) > MAX_IMAGE_BYTES or not image.startswith(b"\x89PNG\r\n\x1a\n"):
+            image = stream.read(limit + 1)
+    if len(image) > limit or not image.startswith(b"\x89PNG\r\n\x1a\n"):
         raise SubmissionError("The attached screenshot is invalid.")
     return new_item_dialog.PageScreenshot(image, new_item_dialog.PageViewport(request.width, request.height, request.dark))
 
@@ -2821,21 +2864,26 @@ def _with_screenshot(details: ReviewSubmission, owner: staff.StaffId,
                      image: bytes | new_item_dialog.PageScreenshot) -> ReviewSubmission:
     """Store the screenshot and keep the page data for a Bug report."""
     state = details.page_state
-    evidence = details.evidence if state is not None else NoEvidence()
+    evidence = details.evidence if isinstance(state, new_item_dialog.BugPageState) else NoEvidence()
     if isinstance(image, new_item_dialog.PageScreenshot):
-        if state is not None:
+        if isinstance(state, new_item_dialog.BugPageState):
             state = replace(state, viewport=image.viewport, include_screenshot=True)
         evidence = details.evidence
         image = image.png
     reference = PAGE_SCREENSHOT
-    if ((details.page_state is None and not isinstance(details.evidence, (new_item_dialog.PageDataEvidence, NoEvidence)))
-            or len(details.images) >= MAX_IMAGES or reference in details.images):
+    if ((isinstance(details.page_state, NoBugPageState)
+         and not isinstance(details.evidence, (new_item_dialog.PageDataEvidence, NoEvidence)))
+            or reference in details.images):
+        return details
+    settings = conf.read("review_links")
+    if len(details.images) >= settings.whole_upper_bound("new_item.max_images"):
         return details
     images = image_folder(details)
     used = sum((images / item.id / item.file).stat().st_size for item in details.images)
     path = images / reference.id / reference.file
     size = path.stat().st_size if path.is_file() else len(image)
-    if used + size > MAX_TOTAL_IMAGE_BYTES:
+    if (size > settings.whole_upper_bound("new_item.max_image_bytes")
+            or used + size > settings.whole_upper_bound("new_item.max_total_image_bytes")):
         return details
     if not path.is_file():
         with tempfile.TemporaryDirectory(prefix=".screenshot-", dir=images.parent) as temporary:
@@ -2911,7 +2959,7 @@ def save_bug_page_state(saved: NativeSubmissionDestination, item_key: str, reque
             assert isinstance(report, investigation.Investigation)
             details = report.submission
             assert isinstance(details, ReviewSubmission)
-            added = details.page_state is None
+            added = isinstance(details.page_state, NoBugPageState)
             if added:
                 if request is None or request.page_state is None:
                     return False
@@ -2923,11 +2971,12 @@ def save_bug_page_state(saved: NativeSubmissionDestination, item_key: str, reque
                 details = replace(details, page=request.page, page_state=request.page_state, page_state_data=page_data)
                 _write_investigation_submission(located, details)
         state, data = details.page_state, details.bug_page_data
-        assert state is not None
+        assert isinstance(state, new_item_dialog.BugPageState)
         captured = PAGE_SCREENSHOT in details.images
         attached = False
         capture_error: OSError | ValueError | RuntimeError | None = None
-        if state.include_screenshot and not captured and len(details.images) < MAX_IMAGES:
+        if (state.include_screenshot and not captured
+                and len(details.images) < conf.read("review_links").whole_upper_bound("new_item.max_images")):
             try:
                 attached = screenshot(details.page, state)
             except (OSError, ValueError, RuntimeError) as error:
@@ -2956,7 +3005,7 @@ def record_deferred_bug_screenshot(target: new_item_dialog.ScopedSubmissionKey,
     if target.kind != SubmissionKind.BUG:
         return
     with scoped_submission(target) as located:
-        if located.details.page_state is None:
+        if isinstance(located.details.page_state, NoBugPageState):
             return
         saved = located.destination
     item_key = f"investigation/{saved.owner}/{saved.id}"
@@ -2993,9 +3042,14 @@ def answer(key: str, words: str, reply_token: str, *, members: staff.StaffSnapsh
         with scoped_submission(scoped, members=members) as current:
             if (current.destination.path, current.destination.owner) != (path, owner):
                 raise SubmissionError("The selected item changed.")
-            return save()
+            changed = save()
     except (investigation.InvestigationError, proposal_issue.Refusal, update_registration.RegistrationFailure) as error:
         raise SubmissionError(str(error)) from error
+    record = members if members is not None else staff.snapshot()
+    file_exchange = cast(Callable[[ScopedSubmissionKey, staff.StaffSnapshot], None],
+                         import_module("scripts.review_links.answer_sources").file_saved_submission)
+    file_exchange(scoped, record)
+    return changed
 
 
 @dataclass(frozen=True)

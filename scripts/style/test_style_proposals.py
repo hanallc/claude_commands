@@ -111,7 +111,7 @@ class StyleProposalsTests(unittest.TestCase):
         fixture.repo = cls.template_repo
         # Match setUp's isolated Git configuration while building the class template.
         with mock.patch.dict(os.environ, {"HOME": str(cls.template_repo.parent)}):
-            _ = fixture.git("init", "-q", "--initial-branch=main")
+            _ = fixture.git("init", "-q", "--initial-branch=main", "--template=")
             _ = fixture.git("config", "user.name", "Proposal tests")
             _ = fixture.git("config", "user.email", "proposals@example.invalid")
             fixture.write("Cargo.toml", '[workspace]\nmembers = ["alpha", "beta"]\n')
@@ -164,6 +164,8 @@ class StyleProposalsTests(unittest.TestCase):
         self.use_fixture()
         _ = shutil.copytree(self.template_repo, self.repo, symlinks=True)
         self.catalog.mkdir(parents=True)
+        # The staff fixture writes its private document to Git's exclude list.
+        (self.repo / ".git/info").mkdir(exist_ok=True)
         _ = self.enterContext(style_staff_fixture(self.root, self.repo))
         _ = self.template.write_text(TEMPLATE)
         _ = self.git("branch", "style/main")
@@ -176,7 +178,7 @@ class StyleProposalsTests(unittest.TestCase):
         for root, origin in ((self.repo, "git@github.com:example/sample.git"),
                              (self.catalog.parent, "https://github.com/example/nate_style.git")):
             if root != self.repo:
-                _ = self.git_at(root, "init", "-q", "--initial-branch=main")
+                _ = self.git_at(root, "init", "-q", "--initial-branch=main", "--template=")
             _ = self.git_at(root, "remote", "add", "origin", origin)
             if root != self.repo:
                 _ = self.git_at(root, "config", "user.name", "Rule tests")
@@ -186,6 +188,8 @@ class StyleProposalsTests(unittest.TestCase):
             _ = self.git_at(root, "update-ref", "refs/remotes/origin/main", self.git_at(root, "rev-parse", "HEAD"))
             # All refs are local; no test contacts the fake origin.
             _ = self.git_at(root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            # Pack the seed objects once to reduce the number of files in each copy.
+            _ = self.git_at(root, "repack", "-adq")
         for name in ("parent", "sample-style"):
             owner = fixture_member("showrunner", name=name)
             if name == "sample-style":
@@ -1146,9 +1150,9 @@ class StyleProposalsTests(unittest.TestCase):
 
     def test_an_approved_style_decision_leaves_the_footer_count(self) -> None:
         # The staff row owns the document.
-        doc = self.repo / ".git/decision-review.md"
+        doc = self.repo / ".fixture-decision-review.md"
         _ = doc.write_text(f"# Style\n- **Kind:** style\n- **Branch point:** main\n- **Proposals:** {self.proposals}\n"
-                           + f"- **Merge branch:** style/main\n- **Showrunner checkout:** {self.repo}\n", encoding="utf-8")
+                           + "- **Merge branch:** style/main\n", encoding="utf-8")
         write_style_units(doc)
         owner = proposal_issue.staff_reference("sample-style", "showrunner")
         _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), doc))
@@ -1199,10 +1203,10 @@ class StyleProposalsTests(unittest.TestCase):
         """A standing style production with a live unit of each family in staff, and the always approved rule."""
         _ = (self.catalog / "always.md").write_text("---\ntier: C\nfamily: names\ninput_scope: file\napproval: always\n---\n# Rule\n")
         actor = "sample-style" if kind == "style" else "cargo-liner"
-        doc = self.root / f"{actor}/docs/{actor}-production.md"
+        doc = self.repo / f"docs/{actor}-production.md"
         doc.parent.mkdir(parents=True, exist_ok=True)
         _ = doc.write_text(f"# Style\n- **Kind:** {kind}\n- **Merge branch:** style/main\n"
-                           + f"- **Branch point:** main\n- **Showrunner checkout:** {self.repo}\n")
+                           + "- **Branch point:** main\n")
         assignments = (style_config.StyleUnitAssignment(unit_name, add_style.FAMILIES),) if unit_name else tuple(
             style_config.StyleUnitAssignment(f"sample-style-{family}", (family,)) for family in add_style.FAMILIES)
         write_style_units(doc, assignments)
@@ -1414,7 +1418,7 @@ class StyleProposalsTests(unittest.TestCase):
                     self.assertEqual(fields["unit"], [owner])
                     self.assertEqual(fields["approved_in"], [proposal_issue.staff_reference(actor, "showrunner").id])
                     self.assertEqual(fields["proposed_by"], [proposal_issue.staff_reference(actor, "showrunner").id])
-                    doc = self.root / f"{actor}/docs/{actor}-production.md"
+                    doc = self.repo / f"docs/{actor}-production.md"
                     self.assertEqual(set(style_proposals.family_units(doc).values()), {owner})
                     self.assertEqual(set(style_proposals.family_units(doc)), set(add_style.FAMILIES))
                     issue.unlink()

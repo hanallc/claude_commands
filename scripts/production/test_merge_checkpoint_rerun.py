@@ -25,7 +25,7 @@ from scripts.production import land_runs, staff, unit_lookup
 from scripts.production.cli_fixture import process_boundary
 from scripts.production.staff_test_support import isolated_staff_file
 from scripts.production.merge_checkpoint_test_support import (
-    DELIVERS, MergeCheckpointFixture, STARTED, STUB, TRIAL, configure_test_environment,
+    DELIVERS, MergeCheckpointFixture, STARTED, STUB, TRIAL, configure_test_environment, invoke_checkpoint,
 )
 
 
@@ -167,7 +167,9 @@ class CheckpointRerunTests(MergeCheckpointFixture):
                 if beta_already_published:
                     self.push = "git"
                     self.production_doc()
-                    landed = self.invoke(["--production", "example", *batch_items["beta"]])
+                    # Only the interrupted run needs its own process: the kill stops it.
+                    landed = invoke_checkpoint(["--production", "example", *batch_items["beta"]],
+                                               self.env, self.checkout, self.root)
                     self.assertEqual(landed.returncode, 0, landed.stdout + landed.stderr)
                     start = self.git("rev-parse", "HEAD")
                     self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
@@ -176,23 +178,31 @@ class CheckpointRerunTests(MergeCheckpointFixture):
                 batch = self.root / "batch.txt"
                 _ = batch.write_text("".join(shlex.join(item) + "\n" for item in batch_items.values()))
 
+                merged_marker = self.state / "rerun-merged-alpha"
+                merge_wrapper = ""
                 if partial:
                     real_git = shutil.which("git")
                     assert real_git is not None
-                    self.executable(self.bin / "git", f"""#!/usr/bin/env python3
-import os
-import signal
-import subprocess
-import sys
-args = sys.argv[1:]
-if (args[:3] == ["-C", {str(self.checkout)!r}, "merge"] and "--no-ff" in args[3:-1]
-        and args[-1] == {alpha!r}):
-    result = subprocess.run([{real_git!r}, *args], check=False)
-    if result.returncode == 0:
-        os.kill(os.getppid(), signal.SIGKILL)
-    raise SystemExit(result.returncode)
-os.execv({real_git!r}, [{real_git!r}, *args])
-""")
+                    # A shell wrapper: each git call of the checkpoint passes through it, and sh starts fast.
+                    # After the alpha merge, the first run is killed; the rerun only writes the marker.
+                    git, checkout, merged = (shlex.quote(word) for word in (real_git, str(self.checkout), alpha))
+                    merge_wrapper = f"""#!/bin/sh
+eval "last=\\${{$#}}"
+if [ "$#" -ge 5 ] && [ "$1" = -C ] && [ "$2" = {checkout} ] && [ "$3" = merge ] && [ "$last" = {merged} ]; then
+    index=0
+    for word in "$@"; do
+        index=$((index + 1))
+        if [ "$index" -ge 4 ] && [ "$index" -lt "$#" ] && [ "$word" = --no-ff ]; then
+            {git} "$@"
+            status=$?
+            if [ "$status" -eq 0 ]; then __ON_MERGE__; fi
+            exit "$status"
+        fi
+    done
+fi
+exec {git} "$@"
+"""
+                    self.executable(self.bin / "git", merge_wrapper.replace("__ON_MERGE__", 'kill -KILL "$PPID"'))
                 cause = "fatal: CI discovery failed after publication"
                 formatter_edit = "partial formatter edit\n"
                 self.executable(self.bin / "validate_and_push.sh", STUB + f"""
@@ -230,7 +240,12 @@ raise SystemExit(1)
                     self.assertIn(beta, batch_record.read_text())
                 with patch.dict("os.environ", self.env):
                     results_before = land_runs.last_results()
-                result = self.invoke(args)
+                if partial:
+                    # The rerun runs in the test process, so the wrapper records the merge and kills nothing.
+                    self.executable(self.bin / "git", merge_wrapper.replace("__ON_MERGE__", ": > " + shlex.quote(str(merged_marker))))
+                result = invoke_checkpoint(args, self.env, self.checkout, self.root)
+                if partial:
+                    self.assertFalse(merged_marker.exists())
                 push_log = self.state / f"merge_{alpha[:7]}_push.log"
                 if published:
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

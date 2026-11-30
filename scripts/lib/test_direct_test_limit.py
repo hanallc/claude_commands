@@ -28,6 +28,7 @@ LIMIT_LINE = (f"stopped at the {CASE_LIMIT}-second direct test limit. "
               "Run longer tests with copies.py run and gate.py --affected --module.")
 LIMIT_REQUEST = f"scope requested: {CASE_LIMIT}"
 FIXTURE_SCOPE = "claude-direct-test-" + "0" * 32 + ".scope"
+CALLER_REGISTRY_PIN = "/home/worker/.claude/config/models.conf"
 LIMIT_FIXTURE = STANDALONE_TEST_STARTUP + """
 startup._user_test_manager_available = lambda: True
 startup._adopt_direct_test_scope = lambda seconds: print(f"scope requested: {seconds}", flush=True)
@@ -44,9 +45,27 @@ class Example(unittest.TestCase):
     def test_failure(self):
         self.fail('fixture failure')
 
+    def test_inherited_registry_pin_is_clear(self):
+        self.assertNotIn('MODELS_CONFIG_FILE', os.environ)
+
+    def test_registry_pin_set_in_a_test_stays(self):
+        self.assertNotIn('MODELS_CONFIG_FILE', os.environ)
+        pin = os.path.join(os.environ['HOME'], 'fixture-models.conf')
+        os.environ['MODELS_CONFIG_FILE'] = pin
+        unittest.defaultTestLoader.loadTestsFromTestCase(unittest.TestCase)
+        self.assertEqual(os.environ.get('MODELS_CONFIG_FILE'), pin)
+
     def test_long(self):
         print('fixture started', flush=True)
         print('fixture finished', flush=True)
+
+    def test_child_environment(self):
+        import subprocess
+        child = subprocess.run([sys.executable, '-c', 'import os; from scripts.lib import conf; '
+                                'print("child PYTHONPATH=" + os.environ.get("PYTHONPATH", "")); '
+                                'print("child conf=" + os.path.realpath(conf.__file__))'],
+                               capture_output=True, text=True, check=True)
+        print(child.stdout, end='', flush=True)
 
     def test_hang(self):
         import time
@@ -58,7 +77,7 @@ GATE_CASE = """
 from direct_case import Example
 
 def load_tests(loader, tests, pattern):
-    return loader.loadTestsFromName("test_long", Example)
+    return loader.loadTestsFromNames(("test_long", "test_inherited_registry_pin_is_clear"), Example)
 """
 GATE_FIXTURE = """
 import os, sys
@@ -140,6 +159,20 @@ class DirectTestLimitTests(unittest.TestCase):
 
     def test_plain_python_requests_the_direct_limit_before_the_test(self) -> None:
         self.assert_limit_before_fixture(self.run_case("test_long"))
+
+    def test_unittest_clears_the_inherited_registry_pin(self) -> None:
+        self.environment["MODELS_CONFIG_FILE"] = CALLER_REGISTRY_PIN
+        result = self.invoke(sys.executable, "-c", """
+import os, runpy, sys, unittest
+assert os.environ["MODELS_CONFIG_FILE"] == sys.argv.pop(1)
+runpy.run_module("unittest", run_name="__main__", alter_sys=True)
+""", CALLER_REGISTRY_PIN, "direct_case.Example.test_inherited_registry_pin_is_clear")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_registry_pin_set_in_a_test_survives_later_boundary_calls(self) -> None:
+        self.environment["MODELS_CONFIG_FILE"] = CALLER_REGISTRY_PIN
+        result = self.run_case("test_registry_pin_set_in_a_test_stays")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_no_user_manager_runs_the_test_in_a_private_folder(self) -> None:
         self.environment = without_user_test_manager(self.root, self.environment)
@@ -259,6 +292,19 @@ runpy.run_module("unittest", run_name="__main__", alter_sys=True)
         self.assertIn("fixture failure", result.stderr)
         self.assertNotIn(LIMIT_LINE, result.stderr)
 
+    def test_direct_test_child_keeps_no_session_hook_of_another_checkout(self) -> None:
+        """A test child outside every checkout gets this checkout's hook and imports this checkout."""
+        other = str(self.root / "other/scripts/lib/session_python_startup")
+        self.environment["PYTHONPATH"] = os.pathsep.join((other, self.environment["PYTHONPATH"]))
+        result = self.run_case("test_child_environment")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = result.stdout.splitlines()
+        paths = next(line for line in lines if line.startswith("child PYTHONPATH=")).removeprefix("child PYTHONPATH=")
+        self.assertNotIn(other, paths.split(os.pathsep))
+        self.assertEqual(os.path.realpath(paths.split(os.pathsep)[0]),
+                         os.path.realpath(REPO / "scripts/lib/session_python_startup"))
+        self.assertIn("child conf=" + os.path.realpath(REPO / "scripts/lib/conf.py"), lines)
+
     def test_live_gate_starts_its_module_without_the_direct_limit(self) -> None:
         case = self.root / "gate_case.py"
         _ = case.write_text(GATE_CASE)
@@ -266,6 +312,7 @@ runpy.run_module("unittest", run_name="__main__", alter_sys=True)
         manager_query = self.root / "manager-query"
         write_stdlib_tool(self.root / "busctl", f"from pathlib import Path\nPath({str(manager_query)!r}).touch()\n")
         environment = {**self.environment, "PYTHONPATH": startup.startup_pythonpath(""),
+                       "MODELS_CONFIG_FILE": CALLER_REGISTRY_PIN,
                        "PATH": os.pathsep.join((str(self.root), self.environment["PATH"]))}
         run = run_gate_test_fixture(
             case, [shim, "-c", GATE_FIXTURE, shim, str(MODULE_RUN), str(self.root), case.name], environment)
@@ -402,6 +449,17 @@ assert "scripts.lib.conf_reads" not in sys.modules
 """)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_startup_only_checkout_runs_a_direct_test_without_a_config_reader(self) -> None:
+        library = self.root / "scripts/lib"
+        library.mkdir(parents=True)
+        (library / "py").touch()
+        result = self.invoke(sys.executable, "-c", """
+import unittest
+
+unittest.defaultTestLoader.loadTestsFromName("direct_case.Example.test_short")
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_two_startup_hooks_share_one_direct_limit(self) -> None:
         copy = self.root / "copy"
         copy_test_runner(copy)
@@ -445,3 +503,37 @@ unittest.TextTestRunner().run(Example("test_long"))
         settle.assert_called_once_with(FIXTURE_SCOPE)
         self.assertEqual(output.getvalue(), FIXTURE_SCOPE + "\n")
         self.assertEqual(errors.getvalue(), LIMIT_LINE + "\n")
+
+    def test_observer_keeps_the_lowest_memory_limits_below_the_slice(self) -> None:
+        cgroup = "/user.slice/fixture.slice/outer.scope/inner"
+        limits = {
+            "user.slice/fixture.slice": {"memory.max": "1000"},
+            "user.slice/fixture.slice/outer.scope": {"memory.max": "2147483648", "memory.high": "max",
+                                                     "memory.swap.max": "0"},
+            "user.slice/fixture.slice/outer.scope/inner": {"memory.max": "3000000000", "memory.swap.max": "max"},
+        }
+        with tempfile.TemporaryDirectory() as root:
+            for folder, files in limits.items():
+                (Path(root) / folder).mkdir(parents=True, exist_ok=True)
+                for name, value in files.items():
+                    _ = (Path(root) / folder / name).write_text(value + "\n")
+            with (mock.patch.object(startup, "_CGROUP_ROOT", root),
+                  mock.patch.object(startup, "_cgroup", return_value=cgroup),
+                  mock.patch.object(startup, "_start_transient_unit") as start,
+                  mock.patch.object(subprocess, "run"),
+                  mock.patch("secrets.token_hex", return_value="0" * 32),
+                  mock.patch("select.select", return_value=([], [], [])),
+                  mock.patch.object(startup, "_settle_direct_test_scope", return_value=False),
+                  mock.patch.object(os, "dup", return_value=12),
+                  mock.patch.object(os, "close"),
+                  contextlib.redirect_stdout(io.StringIO())):
+                startup._observe_direct_test(os.getpid(), CASE_LIMIT)  # pyright: ignore[reportPrivateUsage]
+        # The slice stays above the scope, so its limit is not copied; "max" sets no property.
+        start.assert_called_once_with(FIXTURE_SCOPE, (
+            ("PIDFDs", "ah", "1", "12"),
+            ("Slice", "s", "fixture.slice"),
+            ("RuntimeMaxUSec", "t", str(CASE_LIMIT * 1_000_000)),
+            ("KillSignal", "i", str(signal.SIGKILL.value)),
+            ("MemoryMax", "t", "2147483648"),
+            ("MemorySwapMax", "t", "0"),
+        ), (12,))

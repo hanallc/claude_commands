@@ -22,9 +22,10 @@ class ReviewSaveBugListState(Enum):
 
 
 def _save_bug_list_item(keeper: staff.StaffId, reservation: Path) -> the_list.ListItem | ReviewSaveBugListState:
-    number = the_list.reserved_review_number(reservation)
-    if number is the_list.NextNumber.AVAILABLE:
+    destination = the_list.review_reservation(reservation)
+    if destination is the_list.NextNumber.AVAILABLE:
         return ReviewSaveBugListState.AWAITING_PUBLICATION
+    keeper, number = destination.keeper, destination.number
     path = the_list.folder(keeper) / f"L{number}.md"
     try:
         _ = path.stat()

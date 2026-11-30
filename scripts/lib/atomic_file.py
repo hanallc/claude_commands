@@ -7,7 +7,7 @@ import re
 import secrets
 import sys
 import tempfile
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from enum import Enum, auto
 from pathlib import Path
@@ -66,11 +66,18 @@ def remove_abandoned_temporary_file(path: Path, writer_pid: int) -> None:
 
 def remove_dead_temporary_files(path: Path) -> None:
     """Remove sibling temporary files whose writing process has ended."""
-    for sibling in path.parent.iterdir():
-        match = TEMPORARY_NAME.fullmatch(sibling.name)
+    folder = path.parent
+    with os.scandir(folder) as entries:
+        names = [entry.name for entry in entries]
+    # Each temporary name of this target has this prefix and the .tmp suffix; the pattern decides each such name.
+    prefix = f".{path.name}."
+    for name in names:
+        if not (name.startswith(prefix) and name.endswith(".tmp")):
+            continue
+        match = TEMPORARY_NAME.fullmatch(name)
         if match is None or match.group("target") != path.name:
             continue
-        remove_abandoned_temporary_file(sibling, int(match.group("pid")))
+        remove_abandoned_temporary_file(folder / name, int(match.group("pid")))
 
 
 @contextmanager
@@ -122,9 +129,10 @@ def prepared_replacement(path: Path, content: str | bytes, *, mode: int) -> Gene
         yield temporary
 
 
-def write_text_atomic(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+def write_text_atomic(path: Path, text: str, *, new_file_mode: int | None = None,
+                      before_replace: Callable[[], None] | None = None) -> None:
     """Publish complete text; preserve existing permissions or use the supplied mode for a new file."""
-    _write_atomic(path, text, new_file_mode=new_file_mode)
+    _write_atomic(path, text, new_file_mode=new_file_mode, before_replace=before_replace)
 
 
 def write_bytes_atomic(path: Path, data: bytes, *, mode: int | None = None) -> None:
@@ -154,7 +162,8 @@ def _default_permissions(path: Path) -> int:
 
 
 def _write_atomic(path: Path, content: str | bytes, *, mode: int | None = None,
-                  new_file_mode: int | None = None, staging: StagingFile = StagingFile.UNIQUE) -> None:
+                  new_file_mode: int | None = None, staging: StagingFile = StagingFile.UNIQUE,
+                  before_replace: Callable[[], None] | None = None) -> None:
     """Own the single replacement boundary for text and binary evidence."""
     replaced = False
     try:
@@ -167,6 +176,8 @@ def _write_atomic(path: Path, content: str | bytes, *, mode: int | None = None,
                 temporary.chmod(new_file_mode)
             else:
                 temporary.chmod(_default_permissions(path))
+            if before_replace is not None:
+                before_replace()
             os.replace(temporary, path)
             replaced = True
             sync_folder(path.parent)

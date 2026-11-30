@@ -12,6 +12,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+import time
 import unittest
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from collections.abc import Callable, Generator, Iterator
@@ -34,7 +35,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
-from scripts.production import change_review, investigation, next_item, production_admission, production_lifecycle, proposal_issue, proposals_folder, record_store, session_staff, showrunners, staff, tidy_wrapped, update_registration
+from scripts.production import change_review, investigation, next_item, production_admission, production_lifecycle, proposal_issue, proposals_folder, record_store, session_staff, showrunners, staff, tidy_wrapped, unrouted_alert, update_registration
 from scripts.production.issues import Issue, frontmatter
 from scripts.production.production_doc import read_production
 from scripts.production.staff_test_support import fixture_runtime_id
@@ -84,6 +85,7 @@ def request(kind: submissions.SubmissionKind = submissions.SubmissionKind.BUG,
 @final
 class ReviewSubmissionTests(unittest.TestCase):
     root: Path = Path()
+    checkout: Path = Path()
     doc: Path = Path()
     issues: Path = Path()
     members: staff.StaffSnapshot = staff.StaffSnapshot(())
@@ -92,14 +94,16 @@ class ReviewSubmissionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(accepting_console_text())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.checkout = self.root / "checkout"
+        _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", str(self.checkout)],
+                           check=True, capture_output=True)
         self.issues = self.root / "issues"
         _ = self.enterContext(patch.object(record_store, "configured_review_vaults", return_value=()))
-        self.doc = self.root / "production.md"
+        self.doc = self.checkout / "production.md"
         _ = self.doc.write_text(f"""# Builds
 > **Status: PRODUCTION — running.**
 
 - **Merge branch:** main
-- **Showrunner checkout:** `{self.root}`
 - **Log:** log.md
 - **Proposals:** `{self.issues}`
 """)
@@ -118,6 +122,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         _ = self.enterContext(patch.object(showrunners, "NOTIFIER_STATE_DIR", self.root / "notifier"))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(self.root / "config"),
+            "HOME": str(self.root),
             "XDG_CONFIG_HOME": str(self.root / "config"),
             "XDG_STATE_HOME": str(self.root / "key-state"),
             "SHOWRUNNER_STATE_DIR": str(self.root / "state"),
@@ -125,6 +130,9 @@ class ReviewSubmissionTests(unittest.TestCase):
             "REVIEW_LINKS_ROOT": str(self.root / "review")})))
         conf.path("machines").parent.mkdir(parents=True, exist_ok=True)
         _ = write_config_fixture(conf.path("machines"))
+        _ = write_config_fixture(conf.path("production"))
+        _ = write_config_fixture(conf.path("review_links"))
+        _ = write_config_fixture(conf.path("user_zone"))
 
     @property
     def identities(self) -> update_registration.QuestionStaff:
@@ -136,6 +144,49 @@ class ReviewSubmissionTests(unittest.TestCase):
     def proposals(self) -> list[Issue]:
         return [Issue(path, frontmatter(path)) for path in self.issues.glob("*.md")
                 if not path.name.startswith("question-")]
+
+    def test_home_environment_uses_the_fixture_root(self) -> None:
+        self.assertEqual(os.environ["HOME"], str(self.root))
+        self.assertEqual(Path.home(), self.root)
+
+    def test_scheduled_alert_asks_the_showrunner_to_relay_the_notice_after_retry(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"),
+            "review_attachments_root=attachments\ndelivery_tries=1\ndelivery_pause_seconds=0\n"
+            + "unrouted_alert_recipient=builds\nunrouted_alert_retry_seconds=5\n")
+        root = self.root / "review"
+        draft = new_item_dialog.ScheduledDraftId("s1-" + "a" * 32)
+        notice = submissions.ListAssignmentNotice(PRODUCER, "producer", "Check the scheduled build.")
+        claim = submissions.ListDraftClaim("b" * 64, OWNER, "builds", ("Title", "Schedule"), (notice,))
+        receipt = self.root / "attachments" / draft.value / "receipt.json"
+        receipt.parent.mkdir(parents=True)
+        _ = receipt.write_text(json.dumps({"destination": "list", **claim.fields(), "id": "L4", "confirmed": []}))
+
+        def offline(_notice: submissions.ListAssignmentNotice, _identity: str, _key: str) -> bool:
+            return False
+
+        with (patch.object(time, "time", return_value=100),
+              patch.object(unrouted_alert, "send_message", side_effect=RuntimeError("offline")) as send,
+              redirect_stderr(StringIO())):
+            unrouted_alert.notify(root, f"List of {OWNER}", {"#": "L4", "Change": notice.text},
+                f"The assignment notice to {PRODUCER} could not be delivered.", (PRODUCER,),
+                still_unrouted=lambda: True)
+        send.assert_called_once()
+        self.assertEqual(list(submissions.pending_scheduled_notices(root)), [draft])
+
+        with (patch.object(time, "time", return_value=102), patch.object(unrouted_alert, "send_message") as send):
+            submissions.deliver_list_notices(root, draft, offline)
+        send.assert_not_called()
+
+        with (patch.object(time, "time", return_value=106), patch.object(unrouted_alert, "send_message") as send):
+            for pending in submissions.pending_scheduled_notices(root):
+                submissions.deliver_list_notices(root, pending, offline)
+            submissions.deliver_list_notices(root, draft, offline)
+        send.assert_called_once()
+        recipient, _, message = cast(tuple[str, str, str], send.call_args.args)
+        self.assertEqual(recipient, "builds")
+        self.assertIn("Check the scheduled build.", message)
+        self.assertIn(f"The assignment notice to {PRODUCER} could not be delivered.", message)
+        self.assertIn(f"Pass the notice on to {PRODUCER}.", message)
 
     def test_answered_new_item_projects_one_response_from_the_same_question(self) -> None:
         payload = request(submissions.SubmissionKind.QUESTION)
@@ -282,7 +333,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(record.path.parent, self.root / "state" / PRODUCER / "questions")
         self.assertFalse((self.root / "rust" / "hanadocs" / "issues").exists())
 
-        producer_doc = self.root / "producer.md"
+        producer_doc = self.checkout / "producer.md"
         vault = self.root / "producer-issues"
         _ = producer_doc.write_text(f"# Producer\n- **Proposals:** `{vault}`\n")
         producer = replace(row, doc=staff.LiveDoc(local_machine(), producer_doc))
@@ -1559,7 +1610,7 @@ class ReviewSubmissionTests(unittest.TestCase):
 
     def test_f012_retry_uses_the_native_path_after_wrap_moves_the_document(self) -> None:
         _ = cast(object, self.enterContext(patch.dict(os.environ, fixture_git_environment(self.root), clear=True)))
-        active_doc = self.root / "docs" / "productions" / self.doc.name
+        active_doc = self.checkout / "docs" / "productions" / self.doc.name
         active_doc.parent.mkdir(parents=True)
         _ = active_doc.write_text(self.doc.read_text().replace(str(self.issues), "issues"))
         row = self.members.by_id(OWNER)
@@ -1576,8 +1627,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         payload = replace(request(submissions.SubmissionKind.PROPOSAL, recipient=identity), images=(IMAGE,))
         saved = submissions.submit(payload)
         _ = active_doc.write_text(active_doc.read_text().replace("— running.**", "— wrapped.**"))
-        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
-        _ = subprocess.run(["git", "-C", str(self.root), "add", "--", str(active_doc)], check=True)
+        _ = subprocess.run(["git", "-C", str(self.checkout), "add", "--", str(active_doc)], check=True)
         checked = production_lifecycle.checked
 
         def wrap_command(checkout: Path, step: str, *arguments: str) -> str:
@@ -1586,7 +1636,7 @@ class ReviewSubmissionTests(unittest.TestCase):
             return checked(checkout, step, *arguments)
 
         wrapped_row = replace(row, doc=staff.WrappedDoc(local_machine(),
-            self.root / "docs" / "archive" / self.root.name / row.name / active_doc.name))
+            self.checkout / "docs" / "archive" / self.checkout.name / row.name / active_doc.name))
         assert isinstance(wrapped_row.doc, staff.WrappedDoc)
         with (patch.object(staff, "set_doc", side_effect=OSError("Stop before the wrap commit.")) as set_doc,
               patch.object(production_lifecycle, "checkout_ready", return_value=production_lifecycle.PlanLanded("fixture-tip")),
@@ -1772,7 +1822,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         local_sent = next(record for record in self.questions() if record.path != ordinary.path)
         update_registration.write_question_record(replace(local_sent, status='closed'))
         child_id = staff.StaffId('child-showrunner')
-        child_doc = self.root / 'child.md'
+        child_doc = self.checkout / 'child.md'
         _ = child_doc.write_text(self.doc.read_text().replace(str(self.issues), str(self.root / 'child-issues')))
         child = staff.StaffRow(child_id, 'showrunner', 'child', staff.ReportsTo(OWNER),
                                current_session=child_id, doc=staff.LiveDoc(local_machine(), child_doc))
@@ -1945,7 +1995,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     def test_f065_open_includes_an_answered_proposal_sent_to_a_producer(self) -> None:
         producer = self.members.by_id(PRODUCER)
         assert producer is not None
-        doc = self.root / "producer.md"
+        doc = self.checkout / "producer.md"
         _ = doc.write_text(f"# Producer\n- **Proposals:** {self.root / 'producer-issues'}\n")
         updated = replace(producer, doc=staff.LiveDoc(local_machine(), doc))
         members = staff.StaffSnapshot(tuple(updated if row.id == PRODUCER else row for row in self.members.rows))
@@ -2286,10 +2336,10 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.issues.mkdir()
         old = self.issues / 'old.md'
         _ = old.write_text(f'---\ntags: [proposal]\nproposed_by: {OWNER}\nproposal_id: P1\n---\n')
-        for arguments in (('init', '-q'), ('add', self.doc.name),
+        for arguments in (('add', self.doc.name),
                           ('-c', 'user.name=Review fixture', '-c', 'user.email=review@example.invalid',
                            'commit', '-qm', 'Record the original folder')):
-            _ = subprocess.run(('git', '-C', str(self.root), *arguments), check=True)
+            _ = subprocess.run(('git', '-C', str(self.checkout), *arguments), check=True)
         active = self.root / 'new-issues'
         active.mkdir()
         _ = self.doc.write_text(self.doc.read_text().replace(str(self.issues), str(active)))
@@ -2300,7 +2350,7 @@ class ReviewSubmissionTests(unittest.TestCase):
 
     def test_f047_shared_folder_uses_one_sequence_after_a_reply(self) -> None:
         other = staff.StaffId('other-staff')
-        other_doc = self.root / 'other.md'
+        other_doc = self.checkout / 'other.md'
         other_folder = self.root / 'other-issues'
         _ = other_doc.write_text(self.doc.read_text().replace(str(self.issues), str(other_folder)))
         member = staff.StaffRow(other, 'showrunner', 'other', staff.StaffRoot(), current_session=other,
@@ -2514,9 +2564,9 @@ class ReviewSubmissionTests(unittest.TestCase):
         old = self.issues / 'decision.md'
         _ = old.write_text(f'---\ntags: [proposal]\nproposal_id: P1\nproposed_by: {OWNER}\n' +
                            'style_rule: rule\nstyle_crate: crate\nstyle_rule_blob: blob\n---\n')
-        for args in (('init', '-q'), ('add', self.doc.name),
+        for args in (('add', self.doc.name),
                      ('-c', 'user.name=Review', '-c', 'user.email=review@example.invalid', 'commit', '-qm', 'Record the folder')):
-            _ = subprocess.run(('git', '-C', str(self.root), *args), check=True)
+            _ = subprocess.run(('git', '-C', str(self.checkout), *args), check=True)
         current = self.root / 'new-issues'
         _ = self.doc.write_text(self.doc.read_text().replace(str(self.issues), str(current)))
         locations: list[Path] = []
@@ -2554,10 +2604,10 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(record_store.review_folders(OWNER, 'question'), ())
         legacy, = self.questions()
         key = update_registration.ByQuestionKey(update_registration.open_item_key(legacy))
-        for arguments in (('init', '-q'), ('add', self.doc.name),
+        for arguments in (('add', self.doc.name),
                           ('-c', 'user.name=Review fixture', '-c', 'user.email=review@example.invalid',
                            'commit', '-qm', 'Record the original folder')):
-            _ = subprocess.run(('git', '-C', str(self.root), *arguments), check=True)
+            _ = subprocess.run(('git', '-C', str(self.checkout), *arguments), check=True)
         unrelated = self.root / 'unrelated'
         unrelated.mkdir()
         _ = (unrelated / path.name).write_text(path.read_text().replace('Q1', 'Q99'))
@@ -2777,7 +2827,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     def wrap_fixture(self) -> staff.StaffSnapshot:
         row = self.members.by_id(OWNER)
         assert row is not None
-        parent_doc = self.root / 'active-parent.md'
+        parent_doc = self.checkout / 'active-parent.md'
         _ = parent_doc.write_text('> **Status: PRODUCTION — running.**\n')
         parent = staff.StaffRow(PRODUCER, 'showrunner', 'parent', staff.StaffRoot(), current_session=PRODUCER,
                                 doc=staff.LiveDoc(local_machine(), parent_doc))
@@ -2838,7 +2888,7 @@ class ReviewSubmissionTests(unittest.TestCase):
 
     def test_f098_send_refuses_a_failed_owner_read_before_filing(self) -> None:
         document = self.doc.read_bytes()
-        parent_doc = self.root / "parent.md"
+        parent_doc = self.checkout / "parent.md"
         _ = parent_doc.write_text("> **Status: PRODUCTION — running.**\n")
         parent = replace(self.members.rows[1], kind="showrunner", doc=staff.LiveDoc(local_machine(), parent_doc))
         owner = replace(self.members.rows[0], parent=staff.ReportsTo(parent.id))
@@ -2869,7 +2919,7 @@ class ReviewSubmissionTests(unittest.TestCase):
             self.assertEqual([item.id for item in investigation.records(OWNER)], ["I1", "I2"])
             self.assertEqual(investigation.records(parent.id), [])
 
-        producer_doc = self.root / "producer.md"
+        producer_doc = self.checkout / "producer.md"
         owner = self.members.rows[0]
         producer = replace(self.members.rows[1], doc=staff.LiveDoc(local_machine(), producer_doc),
                            parent=staff.ReportsTo(owner.id))
@@ -2908,7 +2958,7 @@ class ReviewSubmissionTests(unittest.TestCase):
             self.assertEqual([item.id for item in investigation.records(owner.id)], ["I1", "I2", "I3", "I4", "I5", "I6"])
 
     def test_f002_allocation_refusal_leaves_the_request_free_for_an_edited_retry(self) -> None:
-        other_doc = self.root / "missing-production.md"
+        other_doc = self.checkout / "missing-production.md"
         other = replace(self.members.rows[1], kind="showrunner", doc=staff.LiveDoc(local_machine(), other_doc))
         members = staff.StaffSnapshot((self.members.rows[0], other))
         payload = replace(request(submissions.SubmissionKind.PROPOSAL), images=(IMAGE,))
@@ -3050,7 +3100,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         with (patch.object(investigation, 'review_record_paths', wraps=investigation.review_record_paths) as search,
               patch.object(review, "review_question", return_value=review.QuestionAccepted("Answer in the archive"))):
             self.assertTrue(submissions.answer(saved.key, 'Answer in the archive', token, members=wrapped))
-            self.assertEqual(search.call_args_list, [((PRODUCER,), {"strict": True})] * 2)
+            self.assertEqual(search.call_args_list, [((PRODUCER,), {"strict": True})] * 3)
             search.reset_mock()
             retry = submissions.submit(payload, members=wrapped)
             search.assert_called_once_with(PRODUCER, strict=True)
@@ -3277,6 +3327,15 @@ class ReviewSubmissionTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(submissions.SubmissionError):
                     _ = submissions.submit(invalid)
+        _ = write_config_fixture(conf.path("review_links"), "# whole: 1..4\nnew_item.max_images=1\n")
+        _ = write_config_fixture(conf.path("console"), f"page.review.owner={OWNER}\n")
+        draft = "r6-" + "a" * 32
+        capture = new_item_dialog.DeferredCaptureIntent(
+            draft + "b" * 32, draft, new_item_dialog.PageCaptureRequest("/console/review.html", 876, 640, True))
+        with self.assertRaisesRegex(submissions.SubmissionError,
+                                    "The screenshot and pasted images exceed the attachment limits."):
+            _ = submissions.submit(replace(request(), request_id=draft, page="review", images=(IMAGE,)),
+                                   capture_intent=capture)
         self.assertEqual(investigation.records(OWNER), [])
         self.assertEqual(self.questions(), [])
         self.assertEqual(self.proposals(), [])

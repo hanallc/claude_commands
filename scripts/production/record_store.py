@@ -18,11 +18,11 @@ from enum import StrEnum
 from io import StringIO
 from itertools import chain
 from pathlib import Path
-from threading import Lock
+from threading import Lock, local
 from typing import Literal, NamedTuple, cast
 
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, existing_writer_lock, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
-from scripts.lib.file_lock import exclusive
+from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib import conf, git_files
 from scripts.lib.showrunner_state import state_root as state_root
 from scripts.agents.remote import local_machine
@@ -49,6 +49,46 @@ class SubmissionConflict(SubmissionError):
 class RecordText(NamedTuple):
     fields: dict[str, str]
     body: str
+
+
+class _ListDestinationLocks(local):
+    def __init__(self) -> None:
+        self.held: set[Path] = set()
+
+
+_list_destination_locks = _ListDestinationLocks()
+
+
+@contextmanager
+def list_destination_lock() -> Generator[None]:
+    """Hold the List lock across destination discovery and publication."""
+    root = state_root()
+    lock = root / ".list-allocation.lock"
+    held = _list_destination_locks.held
+    if lock in held:
+        yield
+        return
+    root.mkdir(parents=True, exist_ok=True)
+    with exclusive(lock):
+        held.add(lock)
+        try:
+            yield
+        finally:
+            held.remove(lock)
+
+
+def saved_path_exists(path: Path) -> bool:
+    """Distinguish an absent path from an unreadable saved entry."""
+    try:
+        _ = path.lstat()
+    except FileNotFoundError:
+        # A missing parent link target also makes lstat report ENOENT.
+        for parent in path.parents:
+            if parent.is_symlink():
+                _ = parent.stat()
+        return False
+    _ = path.stat()
+    return True
 
 
 class RecordKind(StrEnum):
@@ -157,7 +197,6 @@ class _FolderHistory:
 
 _history_cache: OrderedDict[Path, _FolderHistory] = OrderedDict()
 _history_lock = Lock()
-_HISTORY_LIMIT = 128
 _INCLUDE_SECTION = re.compile(r"^\[\s*include(?:if)?(?=[.\s\]])", re.IGNORECASE)
 _INCLUDE_PATH = re.compile(r"^path\s*=\s*(.*)$", re.IGNORECASE)
 _HISTORY_OVERRIDES = ("GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_SHALLOW_FILE",
@@ -299,21 +338,28 @@ def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
     if os.environ.get("GIT_DIR"):
         yield from _read_folder_history(doc, review_scan=review_scan) or ()
         return
+    try:
+        history_limit = conf.read("production").whole("record_store.history_cache_entries")
+    except conf.Unusable:
+        history_limit = None
     with review_scan_input(doc, enabled=review_scan):
         resolved = doc.resolve()
     query = doc.absolute()
     environment = tuple(sorted((key, value) for key, value in os.environ.items()
                                if key.startswith("GIT_") or key in ("HOME", "PATH", "XDG_CONFIG_HOME")))
-    with _history_lock:
-        cached = _history_cache.get(resolved)
-        if cached is not None:
-            _history_cache.move_to_end(resolved)
-    if cached is not None and cached.query == query and cached.environment == environment:
-        if sources is not None:
-            sources.extend(cached.stamps)
-        if _stamps_match(cached.stamps):
-            yield from cached.folders
-            return
+    if history_limit is not None:
+        with _history_lock:
+            cached = _history_cache.get(resolved)
+            if cached is not None:
+                _history_cache.move_to_end(resolved)
+            while len(_history_cache) > history_limit:
+                _ = _history_cache.popitem(last=False)
+        if cached is not None and cached.query == query and cached.environment == environment:
+            if sources is not None:
+                sources.extend(cached.stamps)
+            if _stamps_match(cached.stamps):
+                yield from cached.folders
+                return
 
     with review_scan_input(resolved.parent, enabled=review_scan):
         root = next((folder for folder in resolved.parents
@@ -333,11 +379,11 @@ def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
     folders = _read_folder_history(doc, review_scan=review_scan)
     if folders is None:
         return
-    if stamps and _stamps_match(stamps):
+    if history_limit is not None and stamps and _stamps_match(stamps):
         with _history_lock:
             _history_cache[resolved] = _FolderHistory(query, environment, stamps, folders)
             _history_cache.move_to_end(resolved)
-            if len(_history_cache) > _HISTORY_LIMIT:
+            if len(_history_cache) > history_limit:
                 _ = _history_cache.popitem(last=False)
     yield from folders
 
@@ -648,9 +694,155 @@ def read_note_for_proof_move(path: Path) -> str | VanishedReviewNote:
         return VanishedReviewNote()
 
 
+@dataclass(frozen=True)
+class _SavedHeader:
+    stamp: FileStamp
+    # True when the whole file was read and decoded, as a strict read requires.
+    whole_file: bool
+    closing: bool
+    fields: dict[str, list[str]]
+
+
+@dataclass
+class _HeaderCache:
+    entries: dict[str, _SavedHeader]
+    changed: bool = False
+
+    def saved(self, path: Path, whole_file: bool) -> tuple[FileStamp, _SavedHeader | None]:
+        try:
+            stamp = file_stamp(path)
+        except OSError:
+            # The read below reports the error as an uncached read does.
+            return MISSING_STAMP, None
+        entry = self.entries.get(str(path))
+        if entry is None or entry.stamp != stamp or whole_file and not entry.whole_file:
+            return stamp, None
+        return stamp, entry
+
+    def remember(self, path: Path, entry: _SavedHeader) -> None:
+        if entry.stamp != MISSING_STAMP:
+            self.entries[str(path)] = entry
+            self.changed = True
+
+
+_header_cache: ContextVar[_HeaderCache | None] = ContextVar("_header_cache", default=None)
+_HEADER_CACHE_VERSION = 1
+
+
+def _header_file() -> Path:
+    return state_root() / "counts" / "record-headers.json"
+
+
+def _decoded_saved_header(value: object) -> _SavedHeader | None:
+    if not isinstance(value, list) or len(parts := cast(list[object], value)) != 4:
+        return None
+    stamp, whole_file, closing, fields = parts
+    if not isinstance(stamp, list) or not isinstance(whole_file, bool) or not isinstance(closing, bool):
+        return None
+    numbers = [number for number in cast(list[object], stamp) if isinstance(number, int)]
+    if len(numbers) != 6 or len(numbers) != len(cast(list[object], stamp)) or not isinstance(fields, dict):
+        return None
+    decoded: dict[str, list[str]] = {}
+    for key, values in cast(dict[str, object], fields).items():
+        if not isinstance(values, list):
+            return None
+        texts = [text for text in cast(list[object], values) if isinstance(text, str)]
+        if len(texts) != len(cast(list[object], values)):
+            return None
+        decoded[key] = texts
+    return _SavedHeader((numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5]),
+                        whole_file, closing, decoded)
+
+
+def _load_headers() -> dict[str, _SavedHeader]:
+    try:
+        value = cast(object, json.loads(_header_file().read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return {}
+    saved = cast(dict[str, object], value) if isinstance(value, dict) else {}
+    entries = saved.get("entries")
+    if saved.get("version") != _HEADER_CACHE_VERSION or not isinstance(entries, dict):
+        return {}
+    return {path: header for path, entry in cast(dict[str, object], entries).items()
+            if (header := _decoded_saved_header(entry)) is not None}
+
+
+def _save_headers(entries: dict[str, _SavedHeader]) -> None:
+    # Concurrent renders can each write; the last complete file wins, and a lost entry is read again later.
+    text = json.dumps({"version": _HEADER_CACHE_VERSION,
+                       "entries": {path: [list(entry.stamp), entry.whole_file, entry.closing, entry.fields]
+                                   for path, entry in entries.items()}}, ensure_ascii=False)
+    path = _header_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(path, text + "\n")
+    except OSError:
+        return
+
+
+@contextmanager
+def shared_record_headers() -> Generator[None]:
+    """Reuse decoded record headers while each file keeps its stamp (List 391).
+
+    The status line reads about 2,300 proposal and question headers in each render. The saved headers live
+    in the counts folder; a header is read again when its file stamp changes.
+    """
+    cache = _HeaderCache(_load_headers())
+    token = _header_cache.set(cache)
+    try:
+        yield
+    finally:
+        _header_cache.reset(token)
+        if cache.changed:
+            _save_headers(cache.entries)
+
+
+def _selected_fields(fields: dict[str, list[str]], keys: frozenset[str]) -> dict[str, list[str]]:
+    """Copy the fields, so that a caller that changes its result does not change the saved header."""
+    return {key: list(values) for key, values in fields.items() if not keys or key in keys}
+
+
+def _cached_header(cache: _HeaderCache, path: Path, sources: list[Path] | None, keys: frozenset[str],
+                   select: Callable[[Issue], bool] | None, strict: bool) -> dict[str, list[str]]:
+    """Give the same result as an uncached read_header, from a saved header when the file is unchanged."""
+    whole_file = strict or (sources is not None and "archive" in path.parts)
+    if sources is not None:
+        sources.append(path)
+    stamp, entry = cache.saved(path, whole_file)
+    if entry is None:
+        if whole_file:
+            try:
+                header = issues.issue_text_header(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError) as error:
+                raise OSError(f"Cannot read record {path}: {error}") from error
+        else:
+            try:
+                with path.open(encoding="utf-8", newline="") as stream:
+                    header = issues.read_issue_header(stream)
+            except (OSError, UnicodeError):
+                if sources is not None:
+                    raise
+                return {}
+        entry = _SavedHeader(stamp, whole_file, bool(header.closing), header.decoded_fields())
+        cache.remember(path, entry)
+    if whole_file:
+        fields = _selected_fields(entry.fields, ALL_FIELDS if select is not None else keys)
+        return fields if select is None or select(Issue(path, fields)) else {}
+    if not entry.closing:
+        if sources is not None:
+            raise ValueError(f"{path}: missing or unclosed frontmatter")
+        return {}
+    fields = _selected_fields(entry.fields, keys)
+    if select is None:
+        return fields
+    return _selected_fields(entry.fields, ALL_FIELDS) if select(Issue(path, fields)) else {}
+
+
 def read_header(path: Path, *, sources: list[Path] | None = None, keys: frozenset[str] = ALL_FIELDS,
                 select: Callable[[Issue], bool] | None = None, strict: bool = False) -> dict[str, list[str]]:
     """Read a header. A source collector requires readable files."""
+    if (cache := _header_cache.get()) is not None:
+        return _cached_header(cache, path, sources, keys, select, strict)
     if strict or (sources is not None and "archive" in path.parts):
         if sources is not None:
             sources.append(path)
@@ -883,14 +1075,23 @@ class LockedRecordNumbers:
 
 
 @contextmanager
+def record_number_lock(kind: RecordKind, *, wait: bool = True) -> Generator[None]:
+    """Hold the publication lock for a record kind."""
+    path = _sequence_path(kind)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive(path.with_suffix(".lock"), wait=wait) as result:
+        if result is LockResult.BUSY:
+            raise BlockingIOError(f"{kind} publication is in progress")
+        yield
+
+
+@contextmanager
 def record_numbers(kind: RecordKind, read_id: Callable[[Path], str], *,
                    existing_only: bool = False) -> Generator[LockedRecordNumbers]:
     """Hold one sequence lock across its checks and native publication."""
     path = _sequence_path(kind)
-    if not existing_only:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.with_suffix(".lock")
-    with existing_writer_lock(lock_path) if existing_only else exclusive(lock_path):
+    lock = existing_writer_lock(path.with_suffix(".lock")) if existing_only else record_number_lock(kind)
+    with lock:
         yield LockedRecordNumbers(kind, read_id, _read_high_water(path))
 
 
@@ -1036,16 +1237,19 @@ class NumberedRecords:
         """Check the keeper before creating or locking its folder."""
         with staff.supplied_snapshot(staff.snapshot()):
             self.require_list_keeper()
-            root = state_root()
-            root.mkdir(parents=True, exist_ok=True)
-            with exclusive(root / ".list-allocation.lock"), self.locked(check=self.require_list_keeper):
+            with list_destination_lock(), self.locked(check=self.require_list_keeper):
                 yield
 
     def _list_folders(self) -> Iterator[Path]:
+        seen: set[Path] = set()
         for owner in state_root().iterdir():
             if owner.is_dir() and not owner.is_symlink():
                 folder = owner / self.collection
-                if not folder.is_symlink():
+                if folder.is_symlink():
+                    continue
+                folder = folder.resolve()
+                if folder not in seen:
+                    seen.add(folder)
                     yield folder
 
     def _previous_numbers(self) -> Iterator[int]:
@@ -1088,8 +1292,9 @@ class NumberedRecords:
         self.require_list_keeper()
         counter = self.counter_path()
         saved = self._saved_next_number(counter)
+        current = counter.parent.resolve()
         former = (self._saved_next_number(folder / counter.name) for folder in self._list_folders()
-                  if folder != counter.parent)
+                  if folder != current)
         number = max(saved or max(self._previous_numbers(), default=0) + 1, max(former, default=0))
         while os.path.lexists(self.path(f"{self.prefix}{number}")):
             number += 1
@@ -1100,6 +1305,39 @@ class NumberedRecords:
         if number < self.next_number():
             raise self.error_type("the number is below the saved sequence")
         write_text_atomic(self.counter_path(), f"{number + 1}\n", new_file_mode=0o600)
+
+    def _allocation_only_counter(self) -> Path:
+        return self.folder() / ".list-allocation-only"
+
+    def has_allocation_only_sequence(self) -> bool:
+        sequence = self._saved_next_number(self.counter_path())
+        return bool(sequence and self._saved_next_number(self._allocation_only_counter()) == sequence)
+
+    def record_list_publication(self) -> None:
+        marker = self._allocation_only_counter()
+        if saved_path_exists(marker):
+            marker.unlink()
+            sync_folder(marker.parent)
+
+    def finish_exchange_number(self, number: int) -> None:
+        """Keep the batch eligibility of a counter used only for exchange reservations."""
+        counter = self._saved_next_number(self.counter_path())
+        marker = self._allocation_only_counter()
+        saved = self._saved_next_number(marker)
+        next_number = number + 1
+        advancing = counter < next_number and saved in (next_number, counter)
+        legacy = counter == next_number and saved == 0
+        if (advancing or legacy) and not any(self.folder().glob("*.md")):
+            write_text_atomic(marker, f"{next_number}\n", new_file_mode=0o600)
+        self.finish_reserved_number(number)
+
+    def finish_reserved_number(self, number: int) -> None:
+        """Advance the saved keeper's counter for a durable reservation."""
+        counter = self.counter_path()
+        if self._saved_next_number(counter) <= number:
+            write_text_atomic(counter, f"{number + 1}\n", new_file_mode=0o600)
+        else:
+            sync_folder(self.folder())
 
     def invalid(self, identity: str, error: object) -> ValueError:
         return self.error_type(f"{identity}: invalid {self.noun}: {error}")

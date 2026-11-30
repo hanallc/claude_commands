@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import NamedTuple, NotRequired, TypedDict, cast
 
 from scripts.production import staff
-from scripts.lib import unit_runs
+from scripts.lib import conf, unit_runs
 from scripts.production import session_staff  # noqa: E402
 from scripts.agents import remote  # noqa: E402
 from scripts.direct.recorder_state import STATE_FILENAME as STATE_FILENAME  # noqa: E402
@@ -27,9 +27,6 @@ from scripts.direct.recorder_state import STATE_FILENAME as STATE_FILENAME  # no
 # have shown; a run with enough matching samples replaces it with its own
 # measured error, so this only ever governs the first runs of a fresh history.
 DEFAULT_PERCENT_SPREAD = 10.0
-# The widest the best and worst case may stray from the reported rate: at worst
-# the work is half as far along as it says, at best twice.
-RATE_FACTOR_LIMIT = 2.0
 # Every phase heading in a worker plan, in all three forms it takes over a
 # plan's life. `· status: todo` and `· status: done` are the live-zone forms;
 # a shrunk or as-built phase drops the status marker and usually carries a
@@ -176,8 +173,11 @@ def run_events_path(session_dir: Path) -> Path:
 
 
 def resolve_plan_path(working_dir: Path, value: str) -> Path:
+    from scripts.worktree.worktree_records import resolve_saved_path
+
     path = Path(value).expanduser()
-    return path.resolve() if path.is_absolute() else (working_dir / path).resolve()
+    candidate = path if path.is_absolute() else (working_dir / path).absolute()
+    return resolve_saved_path(candidate).resolve()
 
 
 def plan_member(plan_path: Path, *, resolver: session_staff.RowResolver | None = None) -> session_staff.MemberFound | session_staff.NoSuchMember:
@@ -273,7 +273,7 @@ def run_starts() -> list[tuple[Path, dict[str, object]]]:
 def plan_runs(plan_path: Path, *,
               record: staff.StaffSnapshot | None = None) -> list[Path]:
     """Return this plan's durable run files, oldest first."""
-    target = plan_path.expanduser().resolve()
+    target = resolve_plan_path(Path.cwd(), str(plan_path))
     starts = run_starts()
     if record is None:
         record = (staff_record() if any(event.get(unit_runs.OWNER_FIELD) or event.get("main_agent") or event.get("owner_session") for _, event in starts)
@@ -323,8 +323,12 @@ def eta_band_seconds(
     eta = eta_seconds(percent, elapsed)
     if eta is None:
         return EtaProjectionUnavailable()
-    optimistic = min(99.0, percent * RATE_FACTOR_LIMIT, percent + max(0.0, spread))
-    pessimistic = max(1.0, percent / RATE_FACTOR_LIMIT, percent - max(0.0, spread))
+    try:
+        rate_factor = conf.read("direct").number("plan_history.max_rate_factor")
+    except conf.Unusable:
+        return EtaProjectionUnavailable()
+    optimistic = min(99.0, percent * rate_factor, percent + max(0.0, spread))
+    pessimistic = max(1.0, percent / rate_factor, percent - max(0.0, spread))
     low = int(elapsed * (100.0 - optimistic) / optimistic)
     high = int(elapsed * (100.0 - pessimistic) / pessimistic)
     return EtaBand(remaining=eta, earliest=low, latest=high)

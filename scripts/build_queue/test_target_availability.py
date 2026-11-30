@@ -72,15 +72,20 @@ NATEDEV_HOLDS = (held("report", "first-session", end=targets.ReleaseEstimated(LA
 
 
 class AvailabilityRowTests(unittest.TestCase):
+    mac: SshTarget = MAC
+
     @override
     def setUp(self) -> None:
         # A kept claim shows only its time on the day it started.
         _ = self.enterContext(mock.patch.object(targets, "utc_now", return_value=LATER))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"USER_ZONE": "UTC"})))
+        settings = Path(self.enterContext(tempfile.TemporaryDirectory())) / "mac_test.conf"
+        _ = settings.write_text("# range: 5e-324..\nclaim_idle_minutes=15\n", encoding="utf-8")
+        self.mac = replace(MAC, settings=settings)
 
     def test_a_kept_claim_from_an_earlier_day_shows_its_date(self) -> None:
         kept = targets.KeptClaim("doc workspace", "cargo-liner", SINCE - timedelta(days=1))
-        rows = target_availability.availability_rows((snapshot(MAC, targets.Free((kept,))),), {}, UTC)
+        rows = target_availability.availability_rows((snapshot(self.mac, targets.Free((kept,))),), {}, UTC)
         self.assertEqual([row["since"] for row in rows], ["since Nov 12, 2026, 13:50 UTC"])
         self.assertEqual(targets.kept_claim_text(kept, "", UTC),
                          "kept for cleanup: cargo-liner doc workspace since Nov 12, 2026, 13:50 UTC")
@@ -113,26 +118,32 @@ class AvailabilityRowTests(unittest.TestCase):
         job = targets.RunningJob("nextest hana", SINCE, targets.NotSeenIdle())
         known = targets.KeptClaim("doc workspace", "cargo-liner", SINCE, targets.HolderSession("mac-session"))
         unknown = targets.KeptClaim("nextest", "hana", LATER, targets.HolderSession("ended-session"))
-        snapshots = (snapshot(MAC, targets.Running((job,), (known,))), snapshot(NATEDEV, targets.Free()),
-                     snapshot(SshTarget("spare", "macos", Path("/fixture/spare.conf")), targets.Free((unknown,))))
+        snapshots = (snapshot(self.mac, targets.Running((job,), (known,))), snapshot(NATEDEV, targets.Free()),
+                     snapshot(SshTarget("spare", "linux", Path("/fixture/spare.conf")), targets.Free((unknown,))))
         rows = target_availability.availability_rows(snapshots, LABELS, UTC)
         self.assertEqual(rows, [
-            {"target": "mac", "state": "Kept", "reason": "Kept for cleanup: cargo-liner doc workspace",
+            {"target": "mac", "state": "Kept",
+             "reason": ('Leftover files of the Mac run "doc workspace" hold one cargo-liner place on the Mac. '
+                        + "The next cargo-liner run there removes them, or they go after 15 minutes with no run on the Mac."),
              "holder": "research-director", "unit": "research", "showrunner": "hana", "since": "since 13:50 UTC",
              "until": ""},
-            # No session name is known, so the repository in the reason names the owner.
-            {"target": "spare", "state": "Kept", "reason": "Kept for cleanup: hana nextest", "holder": "", "unit": "",
+            # The claim watcher releases no claim of a Linux target, so its row names no time.
+            {"target": "spare", "state": "Kept",
+             "reason": 'Leftover files of the Mac run "nextest" hold one hana place on the Mac. The next hana run there removes them.',
+             "holder": "", "unit": "",
              "showrunner": "", "since": "since 15:10 UTC", "until": ""},
         ])
         self.assertEqual(target_availability.holder_sessions(snapshots), ["mac-session", "ended-session"])
 
     def test_a_blocked_mac_shows_its_kept_claims_after_the_block_row(self) -> None:
         kept = targets.KeptClaim("doc workspace", "cargo-liner", LATER, targets.HolderSession("first-session"))
-        snapshots = (snapshot(MAC, replace(MAC_BLOCK, kept_claims=(kept,))),)
+        snapshots = (snapshot(self.mac, replace(MAC_BLOCK, kept_claims=(kept,))),)
         rows = target_availability.availability_rows(snapshots, LABELS, UTC)
         self.assertEqual([(row["state"], row["reason"], row["holder"], row["since"]) for row in rows], [
             ("Blocked", "Mac CI restore", "research", "since 13:50 UTC"),
-            ("Kept", "Kept for cleanup: cargo-liner doc workspace", "report-director", "since 15:10 UTC")])
+            ("Kept", 'Leftover files of the Mac run "doc workspace" hold one cargo-liner place on the Mac. '
+             + "The next cargo-liner run there removes them, or they go after 15 minutes with no run on the Mac.",
+             "report-director", "since 15:10 UTC")])
         self.assertEqual(target_availability.holder_sessions(snapshots), ["mac-session", "first-session"])
 
     def test_unreachable_and_unreadable_targets_show_as_unavailable(self) -> None:

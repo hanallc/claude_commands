@@ -10,7 +10,9 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
+from collections.abc import Mapping
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -18,13 +20,14 @@ from pathlib import Path
 from typing import Literal, NoReturn, cast, override
 from unittest import mock
 from urllib.parse import quote
-from uuid import uuid4
 from zoneinfo import ZoneInfo
+from uuid import uuid4
 
 from scripts.agents.remote import local_machine
 from scripts.lib import conf, file_lock, main_publish
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import investigation, staff, the_list
+from scripts.production import investigation, record_store, staff, the_list
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     change_page, for_you, new_item, new_item_dialog, review_actions, review_items, review_page, review_submissions,
@@ -56,7 +59,9 @@ CARGO_STYLE = member("10000000-0000-4000-8000-000000000008", "unit", "style", CA
 SPACETIME_STYLE = member("10000000-0000-4000-8000-000000000009", "unit", "style", SPACETIME)
 MORTY = member("01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a", "producer", "morty")
 ROWS = (DWIGHT, BOB, SPACETIME, MODELS, NATEDEV, POSTMASTER, CARGO, TILE, HIDDEN, CARGO_STYLE, SPACETIME_STYLE)
-MEMBERS = staff.StaffSnapshot(ROWS, retired_producers=(MORTY,))
+MEMBERS = staff.StaffSnapshot((*ROWS, staff.StaffRow.from_json({
+    **MORTY.to_json(), staff.LEGACY_PRODUCER_MARK: MORTY.name,
+})))
 ADDRESS = for_you.ConsoleAddress("192.0.2.1", 8765)
 EXCHANGE = new_item.exchange
 
@@ -116,6 +121,8 @@ class ServerFixture(unittest.TestCase):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.config = self.folder / "producer_map.conf"
         _ = self.config.write_text("# The producer of a showrunner or of a unit.\n", encoding="utf-8")
+        _ = write_config_fixture(self.folder / "review_links.conf")
+        _ = write_config_fixture(self.folder / "user_zone.conf")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.folder),
                                                                         "XDG_STATE_HOME": str(self.folder / "state")})))
         self.server = FakeServer()
@@ -131,7 +138,7 @@ class ServerFixture(unittest.TestCase):
         document = self.config.parent / "natedev.md"
         _ = document.write_text("> **Status: PRODUCTION — running.**\n", encoding="utf-8")
         natedev = replace(NATEDEV, doc=staff.LiveDoc(local_machine(), document))
-        return staff.StaffSnapshot(tuple(natedev if row == NATEDEV else row for row in MEMBERS.rows) + (MORTY,))
+        return staff.StaffSnapshot(tuple(natedev if row == NATEDEV else row for row in ROWS) + (MORTY,))
 
     def run_main(self, *arguments: str) -> tuple[int, str, str]:
         output, errors = io.StringIO(), io.StringIO()
@@ -145,6 +152,13 @@ class NewItemTests(ServerFixture):
     def setUp(self) -> None:
         super().setUp()
         _ = self.enterContext(mock.patch.object(staff, "snapshot", return_value=MEMBERS))
+
+    def test_fixture_keeps_the_name_of_an_inactive_producer(self) -> None:
+        row = staff.snapshot().by_id(MORTY.id)
+        assert row is not None
+        self.assertEqual(row.name, "morty")
+        self.assertTrue(row.awaits_legacy_removal)
+        self.assertNotIn(row, staff.active(staff.snapshot(), "producer"))
 
     def test_no_arguments_print_the_usage(self) -> None:
         code, output, _ = self.run_main()
@@ -187,12 +201,14 @@ class NewItemTests(ServerFixture):
         ]}))
         _ = write_config_fixture(folder / "console.conf", f"page.list.owner={MORTY.id}\n")
         _ = (folder / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n")
-        _ = (folder / "review_links.conf").write_text("review_attachments_root=review-attachments\n")
+        _ = (folder / "review_links.conf").write_text(
+            "review_attachments_root=review-attachments\npage_typing_quiet_seconds=2\n")
         self.map_row(NATEDEV, DWIGHT)
         self.map_row(POSTMASTER, BOB)
         notices: list[tuple[staff.StaffId, str]] = []
 
-        def send(recipient: staff.StaffRow, text: str) -> None:
+        def send(recipient: staff.StaffRow, text: str, *, urgent: bool = False) -> None:
+            self.assertTrue(urgent)
             notices.append((recipient.id, text))
 
         now = datetime(2026, 11, 23, 18, tzinfo=UTC)
@@ -299,13 +315,13 @@ class NewItemTests(ServerFixture):
                 draft_id = new_item_dialog.ScheduledDraftId("s1-" + "c" * 32)
                 request = new_item_dialog.ScheduledSubmission(
                     draft_id, MORTY.id, f"{words} {monday}", "list")
-                saved = new_item.submit_scheduled(request)
+                saved = new_item.submit_scheduled(request, live_words_limit=100)
                 closed = the_list.close(MORTY.id, saved.id, "The user cancelled this item.", source="morty")
                 receipts = list((folder / "review-attachments").glob(f"**/{draft_id.value}/receipt.json"))
                 self.assertEqual(len(receipts), 2)
                 for receipt in receipts:
                     receipt.unlink()
-                self.assertEqual(new_item.submit_scheduled(request), saved)
+                self.assertEqual(new_item.submit_scheduled(request, live_words_limit=100), saved)
                 self.assertEqual(the_list.load(MORTY.id, saved.id), closed)
                 self.assertEqual(closed.new_item_draft_id, review_submissions.NewItemDraft(draft_id, saved.claim))
                 self.assertCountEqual(the_list.records(MORTY.id, include_closed=True), [*before, closed])
@@ -359,7 +375,8 @@ class NewItemTests(ServerFixture):
         code, output, _ = self.run_main("question", "spacetime", "Can the server start with no saved world?",
                                         "Answer by Monday.")
         self.assertEqual(code, 0)
-        self.assertEqual(output, "Question \u2192 spacetime. Producer: dwight (set for spacetime). List item 3.\n")
+        self.assertEqual(output, "Question → spacetime. Producer: dwight (set for spacetime). "
+                         + "List item 3.\n")
         self.assertEqual(self.server.posts[0]["words"], "Can the server start with no saved world?\n\nAnswer by Monday.")
         self.assertEqual(self.server.posts[0]["assignee_id"], SPACETIME.id)
 
@@ -367,7 +384,8 @@ class NewItemTests(ServerFixture):
         self.map_row(SPACETIME, DWIGHT)
         code, output, _ = self.run_main("bug", "models", "The frame time graph has a gap.")
         self.assertEqual(code, 0)
-        self.assertEqual(output, "Bug \u2192 models, a unit of spacetime. Producer: dwight (from spacetime). List item 3.\n")
+        self.assertEqual(output, "Bug → models, a unit of spacetime. Producer: dwight (from spacetime). "
+                         + "List item 3.\n")
         self.assertEqual(self.server.posts[0]["recipient_id"], DWIGHT.id)
         self.assertEqual(self.server.posts[0]["assignee_id"], MODELS.id)
 
@@ -376,8 +394,8 @@ class NewItemTests(ServerFixture):
         self.map_row(POSTMASTER, BOB)
         code, output, _ = self.run_main("proposal", "postmaster", "One phone text for each nightly result.")
         self.assertEqual(code, 0)
-        self.assertEqual(output,
-                         "Proposal \u2192 postmaster, a unit of natedev. Producer: bob (set for postmaster). List item 3.\n")
+        self.assertEqual(output, "Proposal → postmaster, a unit of natedev. Producer: bob (set for postmaster). "
+                         + "List item 3.\n")
         self.assertEqual(self.server.posts[0]["recipient_id"], BOB.id)
         self.assertEqual(self.server.posts[0]["assignee_id"], POSTMASTER.id)
 
@@ -388,14 +406,29 @@ class NewItemTests(ServerFixture):
 
     def test_a_unit_receipt_uses_the_reply_recipients_session(self) -> None:
         self.map_row(SPACETIME, DWIGHT)
-        for caller, delivery in ((MODELS, ""), (SPACETIME, ""), (DWIGHT, " Reply command goes to dwight, this session.")):
+        for caller, delivery in ((MODELS, ""), (SPACETIME, ""),
+                                 (DWIGHT, " Reply command goes to dwight, this session.")):
             with (self.subTest(caller=caller.name),
                   mock.patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session})):
                 receipt = self.run_main("bug", "models", "The frame time graph has a gap.")
                 self.assertEqual(receipt,
-                                 (0, "Bug → models, a unit of spacetime. Producer: dwight (from spacetime)."
-                                  + f"{delivery} List item 3.\n", ""))
+                                 (0, "Bug → models, a unit of spacetime. Producer: dwight (from spacetime). "
+                                  + f"List item 3.{delivery}\n", ""))
                 self.assertEqual(self.server.posts[-1]["recipient_id"], DWIGHT.id)
+
+    def test_the_receipt_uses_the_owner_returned_by_the_server(self) -> None:
+        def exchange(address: for_you.ConsoleAddress, method: Literal["GET", "POST"], target: str,
+                     body: bytes = b"") -> new_item.ServerReply:
+            reply = self.server.exchange(address, method, target, body)
+            if method == "POST":
+                return replace(reply, fields={**reply.fields, "reply_owner": BOB.id})
+            return reply
+
+        with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": BOB.current_session}),
+              mock.patch.object(new_item, "exchange", side_effect=exchange)):
+            receipt = self.run_main("bug", "dwight", "The frame time graph has a gap.")
+        self.assertEqual(self.server.posts[-1]["recipient_id"], DWIGHT.id)
+        self.assertEqual(receipt, (0, "Bug → dwight. List item 3. Reply command goes to bob, this session.\n", ""))
 
     def test_a_session_argument_cannot_identify_the_caller(self) -> None:
         output, errors = io.StringIO(), io.StringIO()
@@ -705,7 +738,100 @@ class NewItemTests(ServerFixture):
         self.assertFalse(path.exists())
 
 
+class ScheduledNoticeTests(unittest.TestCase):
+    def test_a_notice_uses_the_urgent_route_and_a_kept_notice_is_not_delivered(self) -> None:
+        notice = review_submissions.ListAssignmentNotice(staff.StaffId("staff-producer"), "producer", "Fix the page.")
+        for word, code, delivered in (("SENT", 0, True), ("KEPT", 0, False), ("QUEUED", 1, True)):
+            with self.subTest(outcome=word):
+                result = subprocess.CompletedProcess([], code, f"{word}: fixture\n", "")
+                with (mock.patch.object(subprocess, "run", return_value=result) as run,
+                      redirect_stderr(io.StringIO())):
+                    self.assertEqual(new_item._deliver_scheduled_notice(notice, "L7", "review:notice"), delivered)  # pyright: ignore[reportPrivateUsage]
+                argv = cast(list[str], run.call_args.args[0])
+                self.assertIn("--urgent", argv)
+                self.assertEqual(argv[argv.index("--recipient-kind") + 1], "producer")
+
+
 class NewItemServerTests(unittest.TestCase):
+    def test_scheduled_send_checks_the_live_words_limit_only_on_first_filing(self) -> None:
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        _ = server.review_fixture()
+        morty = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
+        configuration = conf.path("review_links")
+        words = ("Check the Scheduled item and confirm the current notes and times on the List."
+                 " Start 2099-11-30T09:00Z.")
+        self.assertEqual(len(words), 102)
+        request = {"token": server.server.new_item_token, "kind": new_item_dialog.SCHEDULED_KIND,
+                   "page": "list", "page_recipient": "producer", "recipient_id": morty.id, "words": words}
+        saved_body = json.dumps({**request, "request_id": "s1-" + "a" * 32}).encode()
+        fresh_body = json.dumps({**request, "request_id": "s1-" + "b" * 32}).encode()
+
+        _ = write_config_fixture(configuration, "new_item.max_words_chars=102\n")
+        saved = server.new_item_http(saved_body, finished=True)
+        self.assertEqual(saved.status, 200, saved.body)
+
+        _ = write_config_fixture(configuration, "new_item.max_words_chars=100\n")
+        refusal = server.new_item_http(fresh_body, finished=True)
+        self.assertEqual(refusal.status, 400, refusal.body)
+        self.assertEqual(json.loads(refusal.body), {"error": "Your words must be text with at most 100 characters."})
+        replay = server.new_item_http(saved_body, finished=True)
+        self.assertEqual((replay.status, replay.body), (200, saved.body))
+        self.assertEqual([item.id for item in the_list.records(morty.id)], [json.loads(saved.body)["id"]])
+
+    def test_report_filing_writes_the_number_and_owner_together(self) -> None:
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        case = server.review_fixture()
+        owner = case.ready_submission_recipient()
+        producer = fixture_member("producer", name="dwight")
+        keeper = fixture_member("producer", name="morty")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        writes: list[tuple[str, str, str, str]] = []
+        write_record = record_store.NumberedRecords.write
+
+        def write(store: record_store.NumberedRecords, identity: str, fields: Mapping[str, str], body: str, *,
+                  path: Path | None = None, new_record: bool = False) -> None:
+            write_record(store, identity, fields, body, path=path, new_record=new_record)
+            if store.collection == "list":
+                writes.append((identity, fields["number"], fields["owner"], fields["producer"]))
+
+        with (mock.patch.object(server.server, "review_cache", cache),
+              mock.patch.object(server.server, "delivery_status", case.status),
+              mock.patch.object(record_store.NumberedRecords, "write", autospec=True, side_effect=write),
+              mock.patch.object(change_page, "send_to_staff", return_value=None) as send):
+            cases: tuple[tuple[new_item_dialog.SubmissionKind | Literal["enhancement"], str], ...] = (
+                (new_item_dialog.SubmissionKind.BUG, "list"), ("enhancement", "review"))
+            for kind, page in cases:
+                with self.subTest(kind=kind):
+                    request = new_item_dialog.NewItemRequest(
+                        "r6-" + uuid4().hex, kind, producer.id, "Keep the chosen owner.",
+                        new_item_dialog.NoEvidence(), page=page, page_recipient=new_item_dialog.PageRecipient.PRODUCER,
+                        assignment=new_item_dialog.ChosenAssignee(owner.id))
+                    body = server.new_item_body(request)
+                    writes.clear()
+                    send.reset_mock()
+                    if page == "review":
+                        _ = write_config_fixture(conf.path("console"), "page.list.owner=missing\n")
+                        failure = server.new_item_http(body, finished=True)
+                        self.assertEqual(failure.status, 503, failure.body)
+                        self.assertEqual(writes, [])
+                        send.assert_not_called()
+                    _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+                    for _ in range(2):
+                        reply = server.new_item_http(body, finished=True)
+                        self.assertEqual(reply.status, 200, reply.body)
+                        receipt = cast(dict[str, object], json.loads(reply.body))
+                        number = receipt["list_number"]
+                        self.assertEqual((receipt["list_owner"], receipt["list_producer"], receipt["reply_owner"]),
+                                         (owner.name, producer.name, producer.id))
+                        self.assertEqual(writes, [(f"L{number}", str(number), owner.id, producer.id)])
+                    self.assertCountEqual([call.args[0] for call in send.call_args_list], [producer.id, owner.id])
+
     def test_self_filed_items_give_the_owner_a_scoped_reply_from_both_entry_points(self) -> None:
         server = test_serve.ReviewLinksServerTests()
         self.addCleanup(server.doCleanups)
@@ -720,20 +846,26 @@ class NewItemServerTests(unittest.TestCase):
         self.addCleanup(cache.close)
         address = for_you.ConsoleAddress("127.0.0.1", server.port)
         received: list[tuple[str, str]] = []
+        delivered = threading.Condition()
         copies: list[tuple[str, str]] = []
 
         def capture(recipient: str, _sender: str, message: str, **_options: str) -> None:
             command = message.splitlines()[-1]
-            if " answer-question --item " in command:
-                received.append((recipient, command))
-            else:
-                copies.append((recipient, message))
+            with delivered:
+                if " answer-question --item " in command:
+                    received.append((recipient, command))
+                else:
+                    copies.append((recipient, message))
+                delivered.notify_all()
 
-        def assert_assignee_copy(words: str) -> None:
-            copy, = copies
-            self.assertEqual(copy[0], f"session:{assignee.current_session}")
-            self.assertIn(words, copy[1])
-            copies.clear()
+        def next_delivery(words: str) -> tuple[str, str]:
+            with delivered:
+                self.assertTrue(delivered.wait_for(lambda: bool(received and copies), TEST_HANG_GUARD_SECS))
+                copy, = copies
+                self.assertEqual(copy[0], f"session:{assignee.current_session}")
+                self.assertIn(words, copy[1])
+                copies.clear()
+                return received.pop()
 
         with (mock.patch.object(server.server, "review_cache", cache),
               mock.patch.object(server.server, "delivery_status", case.status),
@@ -747,13 +879,11 @@ class NewItemServerTests(unittest.TestCase):
                     with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session}),
                           redirect_stdout(output), redirect_stderr(errors)):
                         outcome = new_item.main([item_type, assignee.name, "Check the command filing."])
-                        server.finish_new_item_posts()
                     self.assertEqual((outcome, errors.getvalue()), (new_item.Outcome.FILED, ""))
-                    command_owner, command = received.pop()
-                    assert_assignee_copy("Check the command filing.")
+                    command_owner, command = next_delivery("Check the command filing.")
                     self.assertEqual(command_owner, f"session:{owner.current_session}")
-                    self.assertIn("this session.", output.getvalue())
                     self.assertIn("List item ", output.getvalue())
+                    self.assertTrue(output.getvalue().endswith(f". Reply command goes to {owner.name}, this session.\n"))
                     token = self.run_reply_command(command, "The command reply works.")
                     self.assertNotIn(token, output.getvalue())
 
@@ -765,8 +895,11 @@ class NewItemServerTests(unittest.TestCase):
                                       assignment=new_item_dialog.ChosenAssignee(assignee.id))
                     reply = server.new_item_http(server.new_item_body(request), finished=True)
                     self.assertEqual(reply.status, 200, reply.body)
-                    window_owner, command = received.pop()
-                    assert_assignee_copy(request.words)
+                    receipt = cast(dict[str, object], json.loads(reply.body))
+                    self.assertEqual(receipt["reply_owner"], owner.id)
+                    row = the_list.load(morty.id, f"L{receipt['list_number']}")
+                    self.assertEqual((row.owner, row.producer), (assignee.id, owner.id))
+                    window_owner, command = next_delivery(request.words)
                     self.assertEqual(window_owner, f"session:{owner.current_session}")
                     token = self.run_reply_command(command, "The window reply works.")
                     self.assertNotIn(token.encode(), reply.body)
@@ -776,11 +909,10 @@ class NewItemServerTests(unittest.TestCase):
                   redirect_stdout(output), redirect_stderr(errors)):
                 outcome = new_item.main(["bug", assignee.name, "Check the caller identity.",
                                          "--session", owner.current_session])
-                server.finish_new_item_posts()
             self.assertEqual((outcome, errors.getvalue()), (new_item.Outcome.FILED, ""))
+            server.finish_new_item_posts()
             self.assertNotIn("this session", output.getvalue())
-            command_owner, command = received.pop()
-            assert_assignee_copy("Check the caller identity.")
+            command_owner, command = next_delivery("Check the caller identity.")
             self.assertEqual(command_owner, f"session:{owner.current_session}")
             token = self.run_reply_command(command, "Only the owner received the command.")
             self.assertNotIn(token, output.getvalue())
@@ -877,14 +1009,15 @@ class NewItemServerTests(unittest.TestCase):
                         self.assertEqual(len(the_list.records(keeper.id)), count)
                         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
                     else:
-                        with mock.patch.object(the_list, "file_report", side_effect=OSError("The List disk is full.")):
+                        with mock.patch.object(the_list, "_save", side_effect=OSError("The List disk is full.")):
                             failed = server.new_item_http(server.new_item_body(request), finished=True)
                     self.assertEqual(failed.status, 503, failed.body)
                     send.assert_not_called()
                     native = next(record for record in investigation.records(keeper.id) if record.question == request.words)
                     key = review_items.investigation_record_key(native)
                     snapshot = review_page.build_snapshot(case.root)
-                    self.assertFalse(any(entry["key"] == key for entry in snapshot.entries))
+                    self.assertIn(key, {entry["key"] for entry in snapshot.entries})
+                    self.assertFalse(review_items.on_list(snapshot.records[key]))
 
                     if recover:
                         review_actions.recover_submission_deliveries(case.status, review_page.PAGE_PATH)
@@ -897,10 +1030,13 @@ class NewItemServerTests(unittest.TestCase):
                     recovered = the_list.load(keeper.id, f"L{destination.number}")
                     assert isinstance(recovered.report, the_list.ListReport)
                     self.assertEqual((recovered.report.evidence_key, recovered.report.words), (key, request.words))
+                    self.assertEqual(json.loads(retry.body)["list_number"], count + 1)
+                    self.assertEqual(recovered.number, count + 1)
                     self.assertEqual(recovered.owner, owner.id)
-                    if page == "list":
-                        self.assertEqual(json.loads(retry.body)["list_number"], recovered.number)
                     self.assertEqual(len(the_list.records(keeper.id)), count + 1)
+                    current = review_page.build_snapshot(case.root)
+                    self.assertNotIn(key, {entry["key"] for entry in current.entries})
+                    self.assertTrue(review_items.on_list(current.records[key]))
                     self.assertEqual([call.args[0] for call in send.call_args_list], [keeper.id, owner.id])
 
     def test_initial_report_delivery_checks_the_transferred_native_record(self) -> None:
@@ -1193,7 +1329,7 @@ class ListFilingRecoveryTests(unittest.TestCase):
         _ = path.write_text(absent.encode(), encoding="utf-8")
         with redirect_stderr(io.StringIO()) as errors:
             reply = self.server.new_item_http(self.body, finished=True)
-        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual(reply.status, 200, errors.getvalue())
         saved = cast(dict[str, object], json.loads(reply.body))
         self.assertNotIn("list_number", saved)
         self.assertIn(f"{self.producer}: The producer has no current producer staff row.", errors.getvalue())

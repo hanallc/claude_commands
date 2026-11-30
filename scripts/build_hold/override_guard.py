@@ -16,6 +16,7 @@ import sys
 
 from scripts.build_hold import shared_state_defaults
 from scripts.buildlog import store
+from scripts.lib import verify_script_pin
 
 
 OVERRIDE_VARIABLES: tuple[str, ...] = (
@@ -26,7 +27,6 @@ OVERRIDE_VARIABLES: tuple[str, ...] = (
     "MAC_TEST_STATE_DIR",
     "MAC_TEST_CONFIG",
     "BUILD_TARGETS_SCRIPT",
-    "BUILD_TARGETS_CONFIG",
     "BUILD_TARGETS_NOW",
     # The same folder under its name before the rename, which unit_runs.environ still reads.
 )
@@ -56,7 +56,13 @@ class OverridesRefused:
     line: str
 
 
-def is_installed_file(script: Path, relative: str, home: Path) -> bool:
+def is_installed_file(script: Path, relative: str, home: Path,
+                      environment: Mapping[str, str] = os.environ) -> bool:
+    folder = environment.get("VERIFY_SCRIPT_PIN", "")
+    if folder and script.resolve() == Path(folder) / "scripts" / relative:
+        pin = verify_script_pin.from_code_root(Path(folder), environment)
+        if isinstance(pin, verify_script_pin.VerifyScriptPin):
+            script = pin.repository / "scripts" / relative
     try:
         return os.path.samefile(script, home / ".claude" / "scripts" / relative)
     except OSError:
@@ -83,8 +89,9 @@ class SharedStateWriteRefused(RuntimeError):
 
 
 @cache
-def _shared_state_roots(home: Path) -> tuple[Path, ...]:
-    return tuple(path.resolve() for path in (
+def _shared_state_roots(home: Path) -> tuple[str, ...]:
+    # Each root ends in one slash, so a prefix test matches whole path parts.
+    return tuple(os.path.join(path.resolve(), "") for path in (
         home / Path(store.DEFAULT_ROOT_DISPLAY).relative_to("~"),
         home / shared_state_defaults.DEFAULT_HOLDER_DIRECTORY, home / shared_state_defaults.DEFAULT_RELEASE_DIRECTORY,
         home / shared_state_defaults.DEFAULT_ENFORCER_DIRECTORY, shared_state_defaults.DEFAULT_PROC_ROOT,
@@ -100,7 +107,7 @@ def shared_state_access(
     shared = _shared_state_roots(home)
     for directory in directories:
         actual = directory.resolve()
-        if any(actual.is_relative_to(root) for root in shared):
+        if os.path.join(actual, "").startswith(shared):
             if not is_installed_file(script, relative, home):
                 installed = home / ".claude/scripts" / relative
                 return SharedStateRefused(f"{script.name}: shared build state at {actual} requires {installed}")
@@ -151,7 +158,7 @@ def refusal(
         name = "HOME"
 
     installed_root = home / ".claude" / "scripts"
-    if not is_installed_file(script, relative, home):
+    if not is_installed_file(script, relative, home, environment):
         return OverridesAllowed()
     return OverridesRefused(
         f"{script.name}: {name} is set to '{environment[name]}'; "

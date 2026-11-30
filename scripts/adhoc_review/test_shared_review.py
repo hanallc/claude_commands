@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import stat
 import tempfile
 import unittest
@@ -15,7 +14,6 @@ from pathlib import Path
 from threading import Barrier
 from typing import cast, final, override
 from unittest.mock import patch
-from uuid import uuid4
 
 from scripts.adhoc_review import shared_review
 from scripts.copies.copies_test_support import copies_environment
@@ -39,8 +37,7 @@ class SharedReviewTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        fixture = Path(tempfile.gettempdir()) / f"adhoc-review-tests-{uuid4().hex}"
-        self.addCleanup(shutil.rmtree, fixture, ignore_errors=True)
+        fixture = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="adhoc-review-tests-")))
         environment = copies_environment(fixture)
         with (patch.dict(os.environ, {**environment, "SESSION_TEMP_ROOT": str(fixture / "session"),
                                      "SESSION_FORMER_ROOT": str(fixture / "former"),
@@ -393,7 +390,7 @@ class SharedReviewTests(unittest.TestCase):
             {"item": 2, "text": "Second choice"},
         ])
 
-    def test_join_sets_the_hold_before_the_first_item_and_refreshes_it_on_busy(self) -> None:
+    def test_join_reports_the_count_before_the_first_item_and_when_busy(self) -> None:
         review = self.start("First choice", "Second choice")
         handle = (review["owner"], review["review"])
         self.assertEqual(json.loads(self.cli(CLONE, "join", "bob"))["remaining"], 2)
@@ -415,7 +412,7 @@ class SharedReviewTests(unittest.TestCase):
             "Read the decisions in the returned `items`.",
             "On `busy`,",
             "On `complete`,",
-            "Set this session's count to zero. Use the held message steps in Step 5.",
+            "Set this session's count to zero with the Step 3 status command.",
         )
         positions = [flow.index(line) for line in contract]
         self.assertEqual(positions, sorted(positions))

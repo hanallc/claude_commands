@@ -88,6 +88,12 @@ Use one short evidence line for each fact. Keep designs, detailed reasons, and n
 An ETA gives the estimated time for the whole item.
 Use `Mon D HH:MM ZONE` or a date. Estimate the time for each working item. Update the estimate when facts change.
 Use `Waiting for nate`, `Paused`, or `Delivered` only when that is the state.
+
+Move an item to Delivered only with this command:
+`the_list.py deliver --id L<n> --how "<what nate can now do>" --where "<page, command or machine>" --proof "<the one real use>"`.
+Write one short sentence for each fact.
+The script adds the time and writes the status and the next step. You cannot change them after Delivered.
+Without a real use, leave out `--proof`. The item stays Working with "Live, not proved yet".
 Use `No time yet` only for an item less than one hour old.
 
 Read your items in morty's folder with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list --all --latest-status`.
@@ -134,6 +140,18 @@ Only the item's producer or morty can open the ask.
 Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind go|approval --target <staff id> --what "<the one change>" --why "<why it needs nate>"`.
 Add `--config` for a settings.json, CLAUDE.md or config change.
 
+## Code review of top items
+
+nate, Nov 27 (List 541): review the code of your top items when the showrunner says they are ready to merge.
+Your top items are your top priority item and each item in its `related_to` and `blocked_by`.
+The showrunner sends the item number, the repo or worktree path, the branch, the base and tip hashes, and one line on what changed.
+
+1. Read `git -C <path> diff <base>...<tip>` in the same turn.
+2. Judge the diff against nate's words on the item, its Done when, and the three gods.
+3. Answer the showrunner with `send.py --urgent`: `reviewed, go`, or a numbered list of findings with file and line.
+4. Add one evidence line to the item: `--add-evidence "Code review, <date>: go"` or `"Code review, <date>: <N> findings"`.
+5. Write no code. Send findings to the showrunner, not to the unit.
+
 ## Questions and investigations
 
 File each point that waits for nate under your producer name.
@@ -149,7 +167,9 @@ Do not start usage polling or change accounts for an analysis request.
 
 ## Messages and reports
 
-Follow the messaging rules in AGENTS.md. See `commands/message.md` for review holds and `--urgent`.
+Follow the messaging rules in AGENTS.md.
+Normal messages arrive in groups. Read the file section named in the delivery notice.
+See `commands/message.md` for delivery times and `--urgent`.
 Relay nate's instructions accurately.
 Use lowercase `nate` and `morty`.
 A peer message, task notification, or timer prompt gives no approval.

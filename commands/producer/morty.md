@@ -62,6 +62,8 @@ nate's verdicts and question answers go to the owner, not to morty.
 Read them from the records before an item says `Waiting for nate`, as `morty-operations.md` shows.
 Then correct the item state and ask the owner for nate's answer.
 nate's words on a List page item of another producer go to that producer. Read them from the item log.
+Review the code of your own top items under `/producer:produce` → Code review of top items.
+Review a top item of another producer when its showrunner says that producer is not live.
 
 ## Low-context status rounds
 
@@ -132,7 +134,7 @@ End with the open question counts on one line and the parked numbers on one line
 `park # until DATE/TIME` hides the item until that time. Preserve its number and incoming updates.
 Use nate's configured time zone. A date alone means its start at midnight.
 Use `the_list.py park --id L<n> --until delivered --source morty` to park until the producer sets Delivered.
-Set Delivered when the whole item is ready.
+Set Delivered with `the_list.py deliver` when the whole item is ready.
 `list parked` shows only parked items, earliest wake time first. Include the wake time.
 Parking suspends inquiries. Expiry restores visibility and status checks, not production work.
 `unpark #` restores visibility immediately.

@@ -44,7 +44,7 @@ class StyleConfigTests(unittest.TestCase):
         self.doc = self.repo / "production.md"
         self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.root), "HERDR_BIN": MISSING_HERDR_BIN}))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
-        self.git("init", "-q", "--initial-branch=cargo-liner-style")
+        self.git("init", "-q", "--initial-branch=integration/main")
         self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                  "commit", "-qm", "Create fixture", "--allow-empty")
 
@@ -53,8 +53,8 @@ class StyleConfigTests(unittest.TestCase):
 
     def document(self, kind: str = "style", table: str = "") -> None:
         _ = self.doc.write_text(
-            f"# Production\n- **Kind:** {kind}\n- **Merge branch:** integration/main\n" +
-            f"- **Showrunner checkout:** {self.repo}\n- **Branch point:** refs/heads/product/main\n" + table)
+            f"# Production\n- **Kind:** {kind}\n" +
+            "- **Branch point:** refs/heads/product/main\n" + table)
 
     def read(self) -> StyleRepositoryConfig:
         return style_config.read_config(self.doc)
@@ -174,9 +174,10 @@ class StyleConfigTests(unittest.TestCase):
         combined = (StyleUnitAssignment("cargo-liner-style", ("names", "values", "types", "modules")),)
         for assignments in (DEFAULT_STYLE_ASSIGNMENTS, combined):
             with self.subTest(assignments=assignments), style_staff_fixture(self.root, self.repo, assignments):
-                config = style_config.read_config(self.repo / ".git/style-production.md")
+                document = self.repo / ".fixture-style-production.md"
+                config = style_config.read_config(document)
                 self.assertEqual(config.assignments, assignments)
-                parent = recorded_showrunner("sample-style", self.repo / ".git/style-production.md")
+                parent = recorded_showrunner("sample-style", document)
                 for assignment in assignments:
                     self.assertEqual(len([row for row in staff.initial_snapshot().find(kind="unit", parent=parent.id)
                                           if row.name == assignment.unit]), 1)

@@ -111,6 +111,16 @@ If the configured owner is unavailable, the corner shows the default recipient.
 An item for a unit goes to its showrunner.
 Showrunner and producer owners receive their items directly.
 The page owner button names the default recipient and opens one shared dialog.
+Settings uses the shared owner corner and New item dialog.
+`page.settings.owner` names morty in the shipped config.
+The New item dialog captures Settings as `/console/settings.html`.
+Settings shows **Theme** above **Undo time**, with the chips **Dark**, **Light** and **High contrast**.
+The server saves the choice in `.review-link-theme.json` in the store folder. A choice has no Undo; select another chip to change it.
+The server adds `data-theme` to the `<html>` tag of each HTML page that it serves, so every console page uses the saved theme.
+Without a saved theme, each page follows the light or dark mode of the system, and Settings selects the matching chip.
+A choice changes the shell and every open console page at once, without a reload.
+`console_theme.palette` gives each color token its light, dark and High contrast values.
+High contrast uses a black background, white text, a light blue accent, underlined links and strong control borders.
 The dialog offers Bug, Question, Feedback, Proposal, Investigation, Enhancement, and Scheduled.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.
 For a new draft, **To** selects the page owner or the showrunner who receives items for that unit.
@@ -134,33 +144,38 @@ Generated style decisions use their own filing path.
 When the selected recipient becomes unavailable, the dialog clears the selection and disables Send until you choose a recipient.
 Changing the type or reopening a kept draft preserves this empty selection.
 Feedback uses the native Investigation record.
-
-Select **Scheduled** to create a List item directly.
-Select the owner in **To**.
-Enter the instruction, a `Start` time, and an optional `Repeat` in the words box.
-The dialog shows an example for the start and repeat.
-The dialog hides page details and attachment controls for Scheduled.
-The saved confirmation shows the List number, start, repeat, and any assignment notice warning.
-If the dialog cannot confirm the save, **Retry** sends the original submitted fields.
-A retry of a filed Scheduled draft returns the same List number.
-
 Bug, Enhancement, and Investigation use the same List workflow.
 Review files a Change on the List when you send feedback or return the change to a team.
 **Ask showrunner to check** files a Validation on the List for the showrunner.
+These paths save the List number, owner, and producer in one row write.
 The List keeps the report type and shows the original words and picture.
 The state shows when the item entered New, Working, Repaired, or Delivered.
 The producer uses `the_list.py update --state Repaired --next-step "How to try the repair"` after testing.
-Needs me shows the repair instructions and the Works and Not fixed buttons.
+Needs me shows the repair instructions and the Works and Not fixed buttons on a Repaired item.
+An unread answer moves the item to Answers. Mark read returns the item to Needs me for a verdict.
 Works records Delivered after the Undo timer expires.
-Not fixed sends the user's words to the owner and producer through the same Undo control.
+Not fixed sends a notice to the owner and producer through the same Undo control.
+The notice includes any words the user enters.
+An empty or blank box sends the notice with no words.
+The box accepts up to 10,000 characters.
 Both verdicts clear the repair instructions from Next step.
-A saved Not fixed verdict returns the item to Working.
+A saved Not fixed verdict puts the item under All and Working while the owner and producer receive the notice.
+The row stays off all chips during Undo. When Undo ends, including when the server rejects Undo, the row returns as Working before the server reply.
+So the row does not come back to Needs me. If the server does not save the verdict, the row returns as Repaired.
+The action releases a direct link that kept the item visible outside the selected filter.
 The browser stores the signed Not fixed request and its hold ID before sending.
 The card keeps Not fixed available after an unknown result, including after a reload.
 A confirmed Undo of the original hold or an exact refusal ends the request before acceptance.
 A refusal keeps the draft so the user can correct it and start a new request.
 A retry sends the original words and keeps any newer edits in the draft.
 The List receipt identifies the exact request and distinguishes acceptance from confirmed delivery.
+The hold reports the saved row while delivery is pending.
+The hold stores the final delivery outcome and any refusal reason.
+A retry reads the original hold if the browser has not received its result.
+A code restart waits for the replay to finish.
+A sender timeout shows that the item was saved and delivery is unconfirmed.
+A definite delivery failure shows the sender's reason.
+When the row leaves the selected chip, Studio shows pending delivery, a timeout, or a refusal below the chips.
 Confirmed delivery clears the draft if it still contains the unchanged submitted words.
 When Tell or Ask clears the draft, the browser also clears its stored copy.
 Server recovery retries pending notices with the same delivery key.
@@ -179,6 +194,16 @@ Rows that become Open before filing stay in Review.
 Replies to moved records appear on the List.
 The moved records stay out of Review counts and `/next`.
 Run the command again to finish a move that stopped before the source log was saved.
+
+Select **Scheduled** to create a List item directly.
+Select the owner in **To**.
+Enter the instruction, a `Start` time, and an optional `Repeat` in the words box.
+The dialog shows an example for the start and repeat.
+The dialog hides page details and attachment controls for Scheduled.
+The saved confirmation shows the List number, start, repeat, and any assignment notice warning.
+If the dialog cannot confirm the save, **Retry** sends the original submitted fields.
+A retry of a filed Scheduled draft returns the same List number.
+
 The List colors Owner, Producer, supporting unit names, staff names in log sources, and showrunner names in the count strip.
 The Producer filter, table headers, and narrow card label use the producer color.
 The log colors Producer and Unit labels. The Go box colors the role phrase.
@@ -196,7 +221,10 @@ Approve sends only to the selected assignee when you select a name.
 Images colors card owners and their roles. The group links use the colored names.
 Legacy Changes and Questions color the Showrunner filter label. Changes also colors the feedback prefix.
 Legacy question pages color each source and its parent separately.
-Branch pages color the Unit prefix and unit names. Rebuilds colors recorded requesters.
+Branch pages color the Unit prefix and unit names.
+The branch list uses parked branches from staff and run history with a recorded unit owner.
+It checks the worktree's repository or the parent production's repository for a missing parked worktree.
+Rebuilds colors recorded requesters.
 Each Builds data reading shares the name spans and role colors with the page.
 Its tables, charts, target owners, queue priorities, and marked staff fields in tooltips use those spans.
 The tooltip renderer escapes other fields as plain text.
@@ -270,11 +298,19 @@ Images uses the page notice if the image is deleted and the list cannot refresh.
 The shared frame freezes the title, the action area, and the status line at the top of the page.
 Review also freezes Search.
 Search sits to the right of the status above 800 px and below the status at smaller widths.
+On a desktop, the Studio frozen top holds the Producer picture tabs, Search and the count line.
+The count line sits under Search.
+The Tag, Owner and Show chips scroll with the table.
+The Top priority card scrolls below these filters.
 The frozen top has an opaque page background.
 The content scrolls under it.
 At widths of 640 px or less, only the title stays in view.
 The action area and status line scroll with the content at these widths.
 Review Search also scrolls with the content at these widths.
+The Studio picture tabs, Search and the count line scroll with the content at these widths.
+In short desktop viewports, the Studio lets the picture tabs scroll inside the frozen top.
+The Studio table header scrolls with the rows.
+When a refresh increases the frozen top height, the Studio keeps a visible open row below the frozen top.
 The action area holds the owner name and the New item button.
 The script puts the actions beside the title when they fit on one line.
 When they do not fit, the actions stay above the title.
@@ -316,6 +352,7 @@ The controls in the copy have no plate and no edge, so each part of the copy tha
 The copy itself takes no clicks: a click beside its controls goes to the window, as a click on the backdrop does.
 A window meets the action area when a part of the window and the controls of the area overlap from left to right.
 While a window meets the copy, the frame sets `--page-window-top` to the bottom of the copy.
+On pages with frozen desktop controls, the value also clears the bottom of the frozen top.
 The frame measures each open window at these times:
 - when the window opens, and when another window closes,
 - when the view or the action area changes size,
@@ -362,9 +399,64 @@ Reduced motion stops the loader icon.
 `page_frame.createPageRefresh` owns the refresh timers, visibility handling, failures and status drawing.
 Each loader checks the request identity before it changes content.
 An older response cannot replace a newer response.
+Studio, List, Review, Changes, Questions, Investigations, Accounts, and Images pause a refresh while the focused text field receives letters.
+The refresh waits before the request and before the page update.
+`page_typing_quiet_seconds` in `config/review_links.conf` sets the quiet time to two seconds.
+The latest refresh continues when the quiet time ends.
+A page passes `page_version.script_version(*VERSION_PARTS)` to `title`, which puts it on the status line as `data-script-version`.
+`VERSION_PARTS` holds the page's static script, style and markup.
+The hash also covers `page_version.SHARED_PARTS`, the parts that each page shares: the frame style and refresh script, the owner heading assets (`PAGE_SCRIPT_ERRORS`, `HEADING_STYLE`, `OWNER_STYLE`), `CONSOLE_DIALOG_ASSETS` and the New item dialog script and style.
+A page in `change_page.document` adds `change_page.DOCUMENT_ASSETS`, the style and script around each page.
+`reloadForNewScript(page, held)` is the first step of each refresh after the loader's stale-request check.
+It runs before any page early return and before the page swaps content.
+When the fetched page has another version, it reloads the page.
+Accounts, Images, The List, Review, the Changes and Questions pages, and Investigations call it.
+An open page then never runs an old script on a fragment from a changed page script. No page has a second reload rule.
+Review reads its snapshot version as JSON, so that answer names the script version as `script`, and Review passes the string.
+A Review refresh reads only the index and the card bodies. Its version also hashes `SHELL_PARTS`, the fixed shell markup: the search field, the Type and Show chips, the notices, the table head and the open-row template (`record_table.render_inline_detail()`).
+Only a visible edit or a save in flight holds the reload. The shared `pageHoldsInput` finds a visible edit:
+- a shown text field with unsaved text,
+- an open dialog, menu or date picker,
+- a shown text selection that is not empty.
+A text field marked `data-reload-safe` holds the reload only while it has focus, because the address restores its words after a short wait.
+The List and Review search fields carry it.
+Words in closed items or hidden cards do not hold the reload.
+The reload discards words without a saved draft. Images restores saved drafts from hidden cards.
+Each page passes its save in flight as `held`:
+- Accounts: its `hold()`, which covers the color popup, the move menu, the quota panel and their pending saves,
+- Images: `sending`,
+- The List: `saving`,
+- Review: `pendingSaves`,
+- the Changes and Questions pages: `activeSaves`,
+- Investigations: `sending`.
+The New item dialog stays open while it sends, so the open dialog holds the reload.
+Each save POST uses `page_request_timeout_seconds` from `config/review_links.conf`.
+Pages write the duration in `data-request-timeout-seconds`.
+The Review card frame and the New item dialog read the duration from their own settings.
+A held save gives the result its own timeout and allows time for the server's Undo grace period.
+The New item screenshot request has no time limit.
+When a save fetch ends by its time limit, the result of the save is not known.
+The shared `saveTimeoutWords` then gives **No answer in N s. The save can still finish.**, with N from `page_request_timeout_seconds`.
+Accounts, Images, Investigations, the Changes and Questions pages and Review show these words in place of **Not saved**, **Not sent** or the Accounts failure words.
+An Accounts color save that ends by its time limit keeps the new color. The next refresh shows the true color.
+A held reload can follow a timed-out save at once. Then the words do not show, and the loaded page shows the true state.
+While the reload waits, the status shows no text about it. A hold never shows Failed or Late.
+When `reloadForNewScript` holds a reload, it records the hold. When the hold ends, the page reloads at once.
+The shared `reloadWhenHoldEnds` checks the hold on the 1 s status clock and on each `input`, `change`, `close` and `selectionchange` event.
+The first held reload adds these event listeners, so the shared script has no effect on the page when it loads.
+It listens in the bubble phase, so the page's own handlers run first. A `close` event does not bubble, so its check runs one task later.
+Each save end calls the page refresh's `changed`, so the check also runs then.
+A selection holds the reload only while it shows. A selection in a hidden row or a closed dialog has no client rects and does not hold it.
+The check does not wait for a timed refresh, so a page with refresh period 0 also reloads.
+There is no time limit on a hold.
+A held reload answers with only the busy reason. A page hold does not keep this answer back.
+The status keeps the data it shows and counts the answer as current, so a long edit stays Paused and never shows Late.
+Before the first data, a held answer shows Paused with its reason.
+The browser keeps the scroll place across the reload. The address keeps the open row, the shown card and the filters.
 Accounts and List read their rendered page at `page_refresh_seconds` intervals.
 Review checks the snapshot version at that interval.
 It requests the compact index only when the version changes.
+Review rejects a snapshot with a read time earlier than the newest one it has seen.
 On machines that read staff over SSH, GET, HEAD, News polls, and background Review builds share a staff snapshot.
 The server reuses this snapshot for `staff_snapshot_seconds`.
 After a cache read fails, readers use direct staff reads for the same interval.
@@ -571,7 +663,12 @@ A page without an items function, or an unavailable page, never shows the icon.
 The console posts `open=<id>` for the page it shows to `/console/news`.
 While the Rebuilds page is open, it posts an empty `open=`, which records no page as seen.
 It posts when it loads, at each page choice, and at each `page_refresh_seconds` interval while the browser tab is visible.
+The server shares one collection of item sets across news requests for `page_refresh_seconds` after the collection finishes.
+A change to the configured pages starts a new collection.
+Concurrent news requests wait for the same collection.
 The server records the open page's item keys in the private `console/.review-link-seen.json`.
+The server holds the seen-file lock during the record update only.
+Page requests do not wait for the news collection or its lock.
 It answers `{"new": [<id>, ...]}` with each other page that holds a key absent from its record.
 The server keeps the record, so the phone and the desktop show the same marks.
 A page with no record takes its present keys, so the first visit marks nothing.
@@ -581,8 +678,7 @@ An items function that fails writes one line to the server log, and its page sho
 In the open sidebar the icon's center lines up with the status dots of unavailable pages.
 In the collapsed rail the icon sits at the top right of the page icon.
 At phone width the menu button shows the icon while any page holds new items.
-Each poll reads the change lists once, about 0.1 seconds of server time.
-The Changes and Questions items functions share that read through `NewsRequest.shared`.
+Items functions that use the same source can share its read through `NewsRequest.shared`.
 
 The console vendors SVGs from `lucide-static` **0.468.0** under `scripts/review_links/lucide/`.
 `torus.svg` comes from `lucide-static` **1.77.0**, because 0.468.0 has no torus icon.
@@ -595,6 +691,7 @@ The console shell inlines the icons and makes no CDN, font, script, or styleshee
 
 Hover over a running local Hana nextest step with a program memory trace to see Compile and Test charts.
 The charts show program memory without file cache.
+On a viewport 900 px or wider, the tooltip is 36rem wide, and each chart fills its width at the normal text size.
 Blue shows this run, and purple shows the latest whole run with the same build shape.
 Each chart has its own elapsed time axis and a dashed line for the phase reserve when known.
 The Compile chart scales this run to the past run's time axis and labels the scale.
@@ -655,7 +752,9 @@ It uses Open and keeps the Owner and Search controls.
 Review excludes Done and Withdrawn actions from all views and counts.
 The card shows the command, machine, working directory, requester, reason, waiting work, and completion method.
 Copy uses the shared code block. It leaves the action open.
-Done uses the signed Review form to complete an open manual action through the action store.
+Open actions show Done for both manual and automatic completion.
+Review shows the same confirmation for both methods.
+Done uses the signed Review form to complete the action through the action store.
 The saved action leaves Review when the store confirms completion.
 The same signed Done request can return the saved result again.
 The console refreshes its count after the save.
@@ -740,10 +839,15 @@ The `answer-question` command rereads the selected Question file before draft re
 The command checks the record owner and the saved ID and refuses an unreadable target.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.
 Questions without an owner remain visible under Owner unavailable.
+An owner id with no staff row also shows as Owner unavailable in the Owner menu and on each card.
+Other staff ids with no row, on the Review, Studio and Images pages, show as Name unavailable.
+A page never shows a staff id code.
 These questions have the state Open and retain their previous count totals.
 They have no answer control until an owner becomes available.
 
-The Type row has All, For you, Questions, Responses, Changes, Investigations, Proposals and Efficiencies.
+The Type row has All, For you, Changes, Investigations, Proposals and Efficiencies.
+The Studio shows filed questions and answers. Review retains unresolved legacy replies under All.
+An old Question or Response filter link still selects that filter for legacy records.
 Legacy Bug records remain visible under All and in searches by ID.
 Review opens old Bug filter links with All types selected.
 Only a Question filed through the dialog appears as a Response after an answer.
@@ -767,9 +871,11 @@ If the fade is still in progress, the return starts at the copy's current height
 The animation updates when the user opens or closes a card during the transition.
 The status region above the table shows a failure only for the most recent submission.
 It shows that failure when the row or its details are hidden.
-It also confirms when a manual For you action completes.
+It also confirms when Done completes a For you action with either completion method.
 The next save attempt or reload clears this notice.
 Filter and sort changes apply at once.
+The Age column sorts by age: the down arrow puts the largest age first, and the up arrow the smallest age first.
+The page opens in the server order until the user selects a column.
 The reduced motion preference disables row animations.
 The shared `record-id` class keeps each ID and its expand arrow on one line.
 Each row becomes a card at phone width.
@@ -939,11 +1045,22 @@ A retry can recover the filed item after a restart.
 For a synchronous screenshot, the server uses the capture digest to verify a retry.
 It replaces the old screenshot when the checkbox is selected.
 Clear **Include a screenshot** to omit the image.
-A Bug includes structured page sections and up to 48 rows of visible text from when the dialog opens.
+A Bug includes structured page sections and visible text from when the dialog opens.
+`new_item.max_page_rows` sets the visible row limit. It ships at 48.
 Other types include the same page data when Send requests a pending screenshot or the screenshot is unavailable.
 The Review card shows this evidence under **Page data**.
 A Bug also includes the page title, address, filters, and render time.
 The dialog shows Error lines and Script errors when the page has errors.
+
+The `new_item.*` keys and `page_capture.max_active` in `config/review_links.conf` set the New item limits.
+`new_item.max_capture_bytes` limits each gzip snapshot to 5 MiB by default.
+`new_item.max_capture_document_bytes` limits each decoded snapshot to 32 MiB by default.
+A new Send uses the live values.
+Request reads, saved items, restart recovery and attachment use the upper bound of the selected key's limit line.
+A machine key uses its value for these checks if it has an open whole-number limit or no whole-number limit line.
+If a limit is unusable, Send gets a 503 response and the dialog keeps the draft.
+The console unavailable view omits the owner controls and the dialog.
+
 Review and Accounts reuse gzip bytes for an unchanged page with its current owner control.
 A Bug with a screenshot also includes the viewport.
 A new draft selects the page's default assignee when one is available.
@@ -962,8 +1079,12 @@ The receipt starts a new fade at full opacity.
 The server sends the notice even if it cannot read the receipt.
 **Undo** reopens the dialog with the same type, recipient, words, images and page capture.
 A failed send reopens the draft and shows the error.
-A retry after a lost response sends the original request again.
-If that retry confirms the original save, the dialog reopens with any edits made after the lost response.
+When New item opens with a submitted draft, it checks the filing receipt for that request ID.
+The check only reads the receipt.
+If a receipt exists, the dialog clears the submitted draft and opens with empty words.
+If the check cannot confirm filing, the dialog keeps the submitted fields and offers **Retry** and **Cancel**.
+**Retry** sends the original request again.
+**Cancel** clears the submitted draft from the browser.
 Review refreshes when Send succeeds and opens the new item if it matches the current filters.
 Review tells you when the current filters hide the new item.
 A save conflict shows its reason and preserves the current filters.
@@ -1041,7 +1162,7 @@ A proposal body includes its issue text without front matter.
 An item fragment selects its summary before any body request.
 An efficiency card shows its ledger line.
 
-Questions offer Answer and Send feedback in the closing group.
+Legacy Questions in Review offer Answer and Send feedback in the closing group.
 A Response shows the original Question, the owner's latest answer, its time and the log.
 **Got it** sends Your words to the owner as feedback and closes the native Question.
 With an empty field, **Got it** marks the Question read and closes it.
@@ -1053,16 +1174,13 @@ Both actions retain the current filters.
 
 #### Reply tokens for New item
 
-Review stores each reply proof in `review-reply-proofs` under the showrunner state folder.
-The default folder is `~/.local/state/showrunner/review-reply-proofs`.
-The proof stays with the item number and request ID when the item changes folder or owner.
-Each follow-up selects a proof by the reply wait revision in the note.
-Review saves the new proof before it changes the note and retains the previous proof.
-The store also holds staff question request keys for retry.
+The native Question, Proposal, Investigation or Bug stores `review_submission.reply_token_nonce` and
+`review_submission.reply_token_sha256`.
 Each new item or wait gets a random nonce.
 Review derives a 43-character token from the nonce and the shared key with HMAC-SHA256.
+The note stores only the nonce and the SHA-256 hash for this token.
 The reply command hashes its token and compares the hashes in constant time.
-A missing proof refuses the reply.
+Either machine can verify a reply from the note alone.
 
 Each server stores the 32-byte secret key in `$XDG_STATE_HOME/review-links/reply-token.key` with mode `0600`.
 The default path is `~/.local/state/review-links/reply-token.key`.
@@ -1073,23 +1191,21 @@ natedev creates the key once when it needs to mint a token.
 On first use, the Mac copies the key from natedev over SSH and checks its size before saving it.
 If another process saves the key first, the Mac reads that file.
 Both servers keep the existing key if they cannot read it or if it has an invalid size.
-New delivery records store the submission key and a reply exchange ID.
-The sender reads the proof from the state store and checks the derived token before sending it.
+New delivery records store the submission key and hash.
+The sender reads the nonce from the note and checks the derived token against the hash before sending it.
 If token derivation fails during delivery, the server records a delivery failure and returns HTTP 503.
 Send uses the transport result even if the server cannot save the delivery failure.
 The dialog shows the error and keeps the draft for another Send.
 A retry after the wait ends returns the existing item without sending another message.
 
 Both `/new_item` and the New item window send the reply command to the owner through Review delivery.
-The CLI and browser return the public filing receipt.
-Keep the reply command in the owner session.
+The CLI and browser return the public filing receipt. Keep the reply command in the owner session.
 Use the delivered `change_page.py answer-question` command for every New item type.
 
-Run `scripts/lib/py scripts/review_links/new_item.py resend-reply I45` to resend a waiting item's reply command.
-Use the native item ID or the full submission key.
-The command reads the proof from the state store and renews a legacy proof if necessary.
-The command sends to the current owner session.
-It refuses unknown items and items that no longer wait for a reply.
+Run `scripts/lib/py scripts/review_links/new_item.py resend-reply I45` to send a waiting item's reply command again.
+Use the native item ID or the full submission key. The command sends to the current owner session.
+The command reads the reply proof from the native item and renews a legacy proof if necessary.
+The command refuses unknown items and items that no longer wait for a reply.
 
 Run `scripts/lib/py -m scripts.review_links.review_submissions move-reply-proofs --dry-run` to preview the move.
 The preview starts with three lines.
@@ -1174,6 +1290,7 @@ The menu has three presets.
 A preset click calculates the deadline and hides the item at once.
 **Pick a date…** shows a calendar and a time field in the same menu.
 Review Later and List Park share the date and time picker in `record_table.py`.
+The shared menu and picker use the width of their contents up to the viewport limit.
 Later presets and date Save send words from the box to the record owner.
 Mark read on an Investigation or Bug sends words from the box to the record owner.
 If delivery fails, the card keeps the words and offers **Retry**.
@@ -1212,7 +1329,7 @@ The hidden `later` field keeps the wall time for the draft.
 The page converts that time to UTC for the request.
 The arrow keys, Home and End move between items, Enter picks one and Escape closes the menu.
 A click outside the control or a move of focus outside the control closes the menu.
-The page refresh waits while the menu is open.
+While the menu is open, a refresh checks only the script version.
 The server stores the preset time in the user zone.
 List and Review refuse a new save if the deadline has passed.
 A List retry can still return the result of an earlier save.
@@ -1241,8 +1358,8 @@ An older change with only the showrunner's reply in its log shows both the feedb
 If a delivery slot write fails, a retry of the same Send keeps its ID and uses the existing log entry.
 Ask question sends the words to the owner.
 A question from Open moves the item to Waiting.
-The owner’s answer returns that item to Open.
-The answer stays in the item log.
+An answer without a filed List item returns the Review item to Open.
+An answer with a filed List item returns to that item.
 Owners use `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"` for all five types.
 The Console text check runs before the answer is saved.
 
@@ -1321,6 +1438,43 @@ The mark is `waiting` after Ask question and `done` after Approve or Send feedba
 
 Hana console, Accounts (`/console/accounts.html`) shows the accounts board.
 The console lists it as **Accounts**, with the Lucide `users` icon.
+The **Moves** card precedes the Accounts table only while a move is in progress.
+The heading has a **Moves** button with the Lucide `arrow-right-left` icon, after the owner name and before New item, as on the Builds page.
+The button opens the **Moves** dialog with the **Earlier moves** table, or "No earlier moves." when no batch has ended.
+The card and the dialog read batch progress from `~/.local/state/accounts/move-progress/`.
+A progress record stores the initiator, cause, target, start time, and member order.
+Each member result keeps the requested account. An unknown account shows as moving in the Now line.
+The Now line shows which members move now.
+The Next line names the next unit and gives the number of other units that wait.
+It estimates the time left after the first result.
+**All N units** shows the state of each member.
+A refusal without named members omits the unit list, count, and progress bar.
+It distinguishes members already on the target from moved members.
+It shows that a member stopped only when the result confirms the stop.
+**Earlier moves** includes the three newest ended batches and any interrupted batches.
+The holder note appears in the progress and the earlier result.
+The note uses `move.stuck_seconds` in `config/shutdown.conf`.
+The note uses "task" when the command does not identify the type of task.
+Each refresh adds or removes the card and replaces the dialog history, also while the dialog is open.
+The page preserves open move details that still exist.
+The writer saves the current batch with each result and saves the full batch at the end.
+The page offers retry when the member is off the target account and no operation holds it.
+The page uses the board's local session read to check the account, including sessions outside counted roles.
+The Accounts POST accepts one failed member from one saved batch.
+The server starts the standard hand move command in a detached process.
+The command handles the row lock, queue and wait limit.
+The failure line and retry response use the same rule for these messages.
+
+- `Another move is in progress. Try again when it ends.`
+- `<unit> has no saved session.`
+- `The retry did not start. Try again.`
+
+The progress record keeps the diagnostic for the move.
+The server logs one diagnostic line to stderr when it refuses a retry or fails to start it.
+The browser accepts a retry only when the HTTP response succeeds and its state is `saved`.
+A malformed retry or any other response uses the third message.
+A second retry starts another hand move.
+A hand move to the account the member already uses reports "already on" and stops no process.
 The server keeps the last good page, its completion time, its render times, and its usage store revision under one lock.
 The first request waits for a render in a child process (`accounts_page.py`).
 The server records the usage store file metadata before it starts each render.
@@ -1342,16 +1496,54 @@ A failed render keeps the last good page and writes one line to stderr.
 Failed renders add no render time.
 A cached Accounts response carries its render failure to the status line.
 
+The Logins card appears before Accounts. When Moves is present, it appears after Moves.
+It lists reported login ends in date order, with one row per account and machine.
+The card matches each row by SSH alias and account.
+A row clears when its stored end changes. Each row gives the `/login` action.
+The card uses account colors and formats dates in the user's zone.
+`login_card.error_days` and `login_card.warning_days` set the color limits.
+The card uses the timer's selector for the next sitting or safety request.
+On the other machine, the card reads the copy from the sending machine's timer.
+It shows **Login requests unavailable.** if the copy is missing or older than two peer intervals plus the peer timeout.
+It shows **No login request.** when no requested date remains.
+
 The Accounts table has two swatch columns without a heading.
 The account swatch column is between **account** and **left**.
+Hover over an account name to see the email from its login record.
+When the record has no usable email, the title says **No email in the login record**.
+**Fable left** follows **left** and shows the cached weekly Fable percent for Claude accounts.
+It is empty for Codex accounts. It shows a dash for a Claude account when the cache has no current Fable window.
 The role swatch column is between **role** and **next**.
+At desktop widths, the Accounts card can extend to the right of the main column.
+The **role** and **credits** cells can wrap to keep **enabled** visible.
+On a phone, the table scrolls inside the card.
+The **empty at** forecast uses the **left** percentage color from the same row.
+After **next**, **weekly reset** shows the weekly reset time.
+A running account uses green. This includes a Claude account with an unassigned session.
+Claude accounts with weekly quota left use green. Codex accounts use green when current quota or enabled credits permit work.
+The color ignores Codex quota and credit readings from the future or older than the configured age limit.
+For exhausted accounts with no running session, the reset color uses a scale from green to orange.
+The reading time is the start of the scale.
+The scale ends at the furthest future reset among accounts with no role and 0% quota in the current weekly window.
+A Codex weekly reading sets the end only if its age is zero through `usage_stale_minutes`.
+The page uses one status snapshot for the scale and the row colors.
+At one quarter of this time span, the color uses 50% orange.
+The orange weight changes linearly on each side of that point.
+A reset at or after the end of the scale uses 100% orange.
+When no account sets the end, future exhausted resets use 100% orange.
+An expired reset for an exhausted account uses the default text color.
+The reset colors keep at least 4.5:1 contrast in both themes.
+**resets** shows the reset count from the Codex account note or a dash when the count is missing.
+Claude accounts show a dash in **resets**.
 Select a named header or press Enter to sort.
 The dot and swatch headers have no sort control.
 The arrow sits before a right-aligned label and after a left-aligned label.
-The arrow uses the column gap without adding to the table width.
+On desktop, **enabled** reserves space for its arrow inside the column.
+The other arrows use the column gap without adding to the table width.
 The column gap and arrow scale with the root font size.
 The viewer's sort choice stays through refreshes.
 The Models card below the accounts table uses the same sort controls.
+Its role headings use the same colors as role labels in the Accounts table.
 It stores the viewer's sort choice separately and starts in model order.
 The card shows the model ID and its swatch at the start of each consecutive group of that model.
 The model ID and swatch use the theme ink color when no model color is set.
@@ -1368,7 +1560,7 @@ One click opens the picker: a saturation and brightness area, a hue slider, a la
 The popup uses the console theme and stays inside the viewport.
 Try paints every swatch and word of that key without a request.
 Cancel or Escape restores the saved color.
-The page pauses refresh while the popup is open or a save is pending.
+While the popup is open or a save is pending, the status shows Paused and a refresh checks only the script version.
 Save closes the popup at once and posts `key` and a lowercase `#rrggbb` value to `/console/accounts.html` as form data.
 Saves of one key publish in order; saves of different keys run at the same time.
 The server accepts configured `account.` keys, configured keys in `ROLE_COLOR_KEYS`, and valid `model.<id>` keys.
@@ -1406,29 +1598,44 @@ The mode is **self-actualizing** while `quota_state.no_worker_mode()` is on, and
 The mode and the quota are separate facts.
 Other lines show a gray Lucide minus icon; the total cell stays empty.
 An unavailable queue shows gray `unavailable`; selected Claude groups retain their buttons.
-The page uses the first targets from the status read.
-The menu title is **When <account> reaches <percent>%, move <group> to**.
-`next_move_percent` in `config/accounts.conf` sets the percent.
-The menu lists the other Claude accounts in board order, each with its weekly percent left when known.
-The current target has a highlight and `aria-checked="true"` with `role="menuitemradio"`.
-Arrow keys, Home and End move between the items.
-Escape, Tab, a click outside, a scroll, or a resize closes the menu.
-Focus returns to the arrow button.
-The menu stays inside the viewport.
-The page pauses refresh while the menu is open and while a move save is pending.
-A choice posts `group` and `to` to `/console/accounts.html` as form data.
-The server checks the group and the account note, then calls `next_moves.set_first_next_move()`.
-The new entry replaces the group's first next move, or becomes its only one, with no hold.
-When the group has an entry, **No next move** posts `group` and `clear=first`.
-The server calls `next_moves.remove_next_move()` at `FIRST_GROUP_POSITION`.
-It refuses a clear for an empty group.
-The cell then shows the next queued target, or `none`.
-Success clears the cached page and refreshes the `next` cell.
-A refused request returns 400 and a failed write returns 503, each with its reason.
+The page uses the first queued entry for each group from the status read.
+The arrow opens the **Next move of <group>** dialog.
+The radio group lists the other Claude accounts in board order.
+Each account shows its weekly percent left when known.
+The first queued entry supplies the target, percent, and quota measure.
+An empty group uses `next_move_percent` from `config/accounts.conf` and the **all models** measure.
+An unreadable queue shows **The next moves cannot be read now.**
+The dialog disables **Save** and **Move now** in that case.
+Editing a field changes only the form.
+Tab stays inside the dialog. Cancel and Escape discard edits and return focus to the arrow.
+The page pauses refresh while the dialog is open.
+**Save** sets the first entry to the selected target, percent, and measure.
+The dialog checks the percent range from 0 to 100.
+An invalid percent keeps the dialog open and shows **The settings were not saved. Try again.**
+**Save** with **No next move** removes the first entry and keeps later entries.
+**Move now** starts the CLI hand move in a detached process with the selected account as its target.
+The POST returns when the launcher accepts the request.
+The detached command claims the move before it changes the selected account.
+The Moves card shows the console origin and reports a refusal if another move holds the claim.
+The click leaves the next-move log unchanged. **No next move** disables the button.
+A failure shows a short message in the dialog and keeps the edits.
+Success closes the dialog and refreshes the board.
+Save sends `group`, `to`, `percent`, and `measure`. Clear sends `group` and `clear`.
+Move now sends `group` and `move_now` and requires the console origin.
+The POST logs the exact cause of a dialog action failure. The dialog uses its own messages.
 
 The Roles table columns are role, swatch, **busy, last 24 h**, account, next, busy, idle and total.
+The selected account appears first for each role and shows its own counts.
+Other accounts with sessions appear directly below it, ordered by descending total and then by account label.
+These rows show their own counts and `none` in the next column.
+They leave the role, swatch and busy line cells empty.
+The table sorts each role as a group.
+The busy, idle and total columns sort by the sum across all accounts for the role.
+The other columns sort by the first row.
+The summary row includes counts from all accounts.
+An unassigned role with one observed account keeps its count tooltip.
 The busy line column has no sort control.
-Each role row draws its busy count from `role_activity.read()` as an inline SVG line in the role color.
+The first row of each role draws its busy history from `role_activity.read()` as an inline SVG line in the role color.
 The page reads the samples once for each render, at the reading's check time.
 The x axis is the 24-hour window. The y axis scales to the largest count of that role in the window, at least 1.
 The line has one point for each pixel column at most: 288 columns of 5 minutes each.
@@ -1439,7 +1646,7 @@ Under the line, the hours in the user's zone show as numbers every 3 hours and a
 With no samples, the cell shows only the base line and the hour marks.
 The summary row has an empty cell in this column.
 The Roles table has no paused or exited column.
-A Lucide `triangle-alert` icon in `--warning` follows a role total when that role has paused or exited sessions.
+A Lucide `triangle-alert` icon in `--warning` follows an account's total when it has paused or exited sessions of the role.
 The icon takes focus and shows a tooltip on hover and focus, for example **2 not running: 1 paused (tile), 1 exited (fix2)**.
 The icon is an image named **not running**.
 The names come from local sessions. A peer count without names shows `names unknown` for the rest.
@@ -1462,7 +1669,6 @@ The page reads its color tokens and base type from `console_theme.py`, and its m
 It refreshes every 15 seconds through `page_refresh_seconds` while the page is visible.
 It also refreshes when the console shows it again and when the tab becomes visible.
 Review, Images and Accounts use the same refresh helper in `page_frame.py`.
-Images has no interval timer.
 
 The shared status line shows the last server render time.
 The render value's hover text shows the median of at most 10 successful renders.
@@ -1476,6 +1682,7 @@ A refresh applies the new data immediately.
 The open row keeps its element through a refresh and takes the new summary, data and detail.
 Its focus, draft and text selection stay.
 The List measures the open row before and after an update or a save result, then scrolls by the difference.
+If the frozen top grows during refresh, a visible row moves below it after the picture tabs or the status line change.
 At a scroll limit, it adds space to keep the row in place.
 The List keeps the open row in place while another row changes height during an animation.
 It reserves space below the list before a row shrinks near the bottom.
@@ -1491,8 +1698,8 @@ On a desktop, the log ends with the details beside it.
 On a narrow page, the log is at most `list_log_max_height_rem` tall, which each render reads.
 A refresh, a save result, a sort or a filter change keeps the log's first visible entry at the same place.
 Opening a List item leaves its unread state unchanged.
-After a lost Park or Remove reply, The List reads the current row state.
-A confirmed Park or Remove collapses the row.
+After a lost Park or Close reply, The List reads the current row state.
+A confirmed Park or Close collapses the row.
 An unconfirmed action keeps the row expanded.
 If the current state is unavailable, the row shows the last confirmed state.
 If a refresh removes an open item, its row closes.
@@ -1500,17 +1707,16 @@ If a refresh removes an open item, its row closes.
 `/console/studio.html` reads the numbered List records on each request.
 The page uses the shared status line in `page_frame.py`.
 The page owner button opens the shared New item dialog.
-For a new draft on the Studio, **To** selects the producer from `page.studio.owner`.
-If the Studio has no configured producer, **To** has no selection.
+For a new draft, select a producer in **To**.
 For a Review kind, **Send** files and delivers the Review item to the selected recipient.
 The List assigns numbers when its own record writer creates an item.
 The browser stores the recipient selection with the draft ID and restores both after a reload.
 Retry uses the submitted fields when the browser saved them.
-Select **Edit a separate draft** to keep new edits while you confirm the earlier Send.
-If the browser stored only a draft ID and recipient, enter the original fields and select **Send**.
+The receipt check also applies when the browser stored only a draft ID and recipient from an earlier version.
+If that check cannot confirm filing, enter the original fields and select **Send**, or select **Cancel** to clear the draft.
 Each Review draft ID can file one Review item and one linked List row.
 An exact retry returns the saved item ID.
-The dialog closes after the retry unless it holds a separate draft or shows an attachment warning.
+The dialog closes after the retry unless it shows an attachment warning or the result requires acknowledgment.
 The reply includes the List number if the row exists.
 If a retry changes the saved draft, the window shows the saved item ID and preserves the new text.
 A retry can use a new screenshot if the first screenshot expires before filing.
@@ -1531,13 +1737,21 @@ Owner is the recipient.
 The command sends the assignee ID so the server can find the producer and unit.
 For a List window Send, the server uses the recipient's producer.
 Send reads the producer map from disk without Git recovery.
-If the server cannot read a usable map or find a producer, it files the Review item and sends the notice.
-The same path applies if the producer retires, or if the readable staff record has no row for the producer.
+For legacy submissions other than questions, the server can send the notice after it saves a reason to skip the List row.
+An unavailable map or a retired producer can cause that fallback.
+Send and recovery use `scan_list_records` before they select a List destination for a saved source.
+The scan requires readable rows and folders, including the targets of saved links.
+The destination check and reservation use the List lock.
+New reservations save both the keeper and the number.
+Numeric reservations use the saved route or verified List evidence to identify the keeper.
+Only a complete absence check permits the Review-only fallback.
+A retired producer leaves a question filing pending when it still requires a List row.
 The server logs the reason it skipped the List row.
 The window keeps the dialog open and names the saved Review item if it could not file a List row.
 The command reports the same result.
 The command saves its draft ID, recipient ID, and assignee ID before the POST.
 A retry of the same command uses those saved IDs even if the assignee name changes.
+While the result is uncertain, a retry checks those IDs before it checks the route for a new filing.
 The saved assignee ID can recover a draft after removal of the staff row.
 A legacy draft matches the same request by the typed reference, normalized reference, or resolved staff ID.
 The command refuses a matching legacy draft if its filename cannot prove the assignee ID.
@@ -1580,8 +1794,8 @@ The other filters stay selected.
 The address stores the words as `q`.
 The List restores these words on reload.
 The List ignores form text that the browser restores without an input event.
-The chip order is All, Needs me, Producer answering, Working, Blocked, Parked, and Scheduled.
-The List excludes Closed records from rows, filters, and counts.
+The chip order is All, Needs me, Questions, Answers, Producer answering, Working, Blocked, Parked, and Scheduled.
+The List includes a Closed question item while it has an unread answer.
 
 Tags appear as chips under each item title.
 The Tag row counts open items that match the words and the other filters.
@@ -1611,23 +1825,32 @@ Backspace uses the tag order after the pending edits.
 If a save fails, the List reads the item's current tags.
 The editor shows a save error only for the latest edit.
 
+Answers includes an ordinary unparked item with an unread answer to Nate's question in any open state.
+Mark read clears the unread mark and applies the chip for the saved state.
 Parked includes items with an active park, no unread answer, and no open Go request.
-Needs me includes each item with an unread answer or an open Go request.
+An unread answer on an ordinary parked item shows under Needs me until Mark read returns it to Parked.
+A question that Nate asks after the latest park is different: the item acts as unparked until Mark read.
+It shows under Producer answering, then under Answers, and Mark read returns it to Parked.
+The log order decides which came first.
+Needs me includes items with an open Go request.
 It also includes each unparked item with an unread delivery release.
-Producer answering includes other unparked items with an open question.
+Producer answering includes each unparked item with an open question that waits for the producer.
+This applies in every state except Closed, including Repaired and Scheduled.
+It also applies to unparked question items with an open follow-up.
+A question item in Working whose filed question still waits for a staff answer also shows there.
 The Producer selection limits which items the chip shows and counts.
 Producer answering uses the Show value `producer-answering`.
 Saved links with `waiting-answer` or `morty-answering` select Producer answering.
 Needs me also includes unparked items in Waiting for nate or Delivered with no open question.
 Working includes other unparked items in New or Working.
 Blocked includes other unparked items in Blocked or Paused.
-Scheduled includes items in the Scheduled state.
+Scheduled includes the other items in the Scheduled state.
 All includes every open item, including parked items and Done items.
 The State cell shows the parking end time or delivery condition under the saved state.
-The Unread only switch shows and counts unread items.
+An unread item shows a dot. The total does not count unread items.
 Each chip count reflects the words box and the filters in the other rows.
 The server applies the address query filters before the first paint. Python and the script share one filter rule and one list of address names.
-Each source first expands its legacy names (`showrunner` to `owner`, `show=unread` to Unread). Then, for each name the server reads (`LIST_QUERY_FIELDS`), the query wins when the query and the fragment both name it. A value that only the fragment names applies after load.
+Each source first expands its legacy names (`showrunner` to `owner`, `show=unread` to All). Then, for each name the server reads (`LIST_QUERY_FIELDS`), the query wins when the query and the fragment both name it. A value that only the fragment names applies after load.
 For other names, such as sort and dir, the fragment value wins after load.
 Search folds case with a pinned Unicode 15.1 table in `search_fold.py`, the same in Python and the script.
 In All, each Owner and Producer chip counts matching parked items.
@@ -1643,7 +1866,7 @@ The address identifies the open item or the target of its link.
 Back and Forward can open an item that the table filters hide.
 Select the row again to collapse it.
 Expanding or collapsing a row preserves the table filters and sort order.
-A linked Review card opens over the expanded row.
+A linked Review card opens a window over its expanded item.
 An answer that supports **Undo** closes the card at once.
 **Undo** or a failed answer reopens the card with its draft and the result message.
 **Undo** focuses the feedback field.
@@ -1722,13 +1945,22 @@ An item without links shows no review line.
 The expanded List row repeats the line above its actions and shows each review's shown ID.
 Only types in `review_page.TYPES` link to Review cards.
 Other types and missing reviews show plain text.
-A review ID opens one card in a dialog on the List.
+A review ID opens one card in the item window.
+A console URL in the item opens the same window when its Review key matches a linked review.
 A summary links to the card when exactly one review is available.
 A summary for zero or multiple available reviews is plain text.
 The List loads the card document only when the dialog opens.
 The existing Review body route supplies the title, metadata, body, and controls.
+The window uses the Studio card route to show a review whose answer has moved to the List.
+The standalone card link still redirects to the item with the filed answer.
 The Review table and the dialog use the same body renderer and action code.
-The dialog places the full title above the metadata, with Close beside the title.
+The window heading shows the item number and title as `Item 499 · The review link of an item opens a window`.
+Close appears beside the heading.
+The review card shows its own title above its metadata.
+Opening a review from the State cell expands that item.
+Close and Escape restore the open item's position in the viewport after a refresh.
+They return focus to the source link and scroll it into view if necessary.
+Review links outside a List item keep their Review page destination.
 The metadata shows the Waiting reason and urgency when available.
 The header reserves a 52 px row for the save status and Show updates.
 A revision conflict keeps the current body and draft until the user selects Show updates.
@@ -1747,9 +1979,9 @@ Escape, Close, and a click outside the card close the dialog.
 Focus returns to the List link.
 The dialog reaches the right edge of the List column, so it meets the action area and starts below it (`--page-window-top`).
 At the console's phone breakpoint, the dialog fills the screen below the action area, including in the Studio.
-On a desktop, the List centers the dialog horizontally, 16 px below the action area.
+On a desktop, the Studio centers the dialog horizontally, 16 px below the frozen top.
 On a page without an action area, the phone dialog fills the screen and the desktop dialog is 16 px from the top.
-The dialog dims the List with a 90 percent black backdrop and a 3 px blur.
+The dialog dims the List with a 47 percent black backdrop.
 Switching browser tabs keeps the dialog and its draft.
 Changing console pages closes an idle dialog when it has no draft.
 The dialog preserves the List and Review addresses and filters.
@@ -1765,8 +1997,8 @@ A completed refresh fades the card out and closes the dialog.
 A revision replacement fades the old card out and slides the new card in.
 Both transitions use the configured card durations and respect reduced motion.
 If the List request fails or times out, the next periodic refresh can update the row.
-List and Review refresh, counts, and linked record requests use `page_request_timeout_seconds`.
-Periodic and console visibility refreshes skip a pending List action.
+List and Review refresh, save, counts, and linked record requests use `page_request_timeout_seconds`.
+During a pending List action, periodic and console visibility refreshes check only the script version.
 A refused List action restores the confirmed row and shows the reason.
 A refresh for a saved Review change or a new item waits until pending List actions end.
 An explicit item target joins the linked selection and opens its card.
@@ -1787,14 +2019,22 @@ The State column shows the saved state of each item.
 Closing an item clears its unread mark.
 An older address with `show=closed`, `show=done`, or `state=Closed` opens All.
 A link to a Closed item shows “Item #N is closed.”
-An older address with `show=unread` turns on Unread only.
+An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
 The search field matches the item number, owner name, title, state words, or original request text.
+The search skips a file path pasted into the request text (List 754): a path in quotes, a path with `\ ` spaces, or a bare path of two or more parts.
+A single part such as `/new_item` stays searchable.
 Numbers can include `L` or `#`.
 One match function ignores case for every field.
 Parked items also match the word `Parked`.
-The address retains the owner, producer, status chip, unread switch, search, column, and direction.
+The address retains the owner, producer, status chip, search, column, and direction.
 
 A row opens to show its latest status, completion condition, item links, and log.
+In the Studio, write `Run this command:` in its own Next step paragraph.
+Leave a blank line and put one command in the final paragraph.
+Use one code fence to include blank lines in the command.
+The row and the open item show the command in a code block with a copy button.
+The button copies the command text with LF line endings.
+A long command scrolls inside its block.
 HTTP and HTTPS links in the open row's item text and log open in a new tab.
 Whitespace, angle brackets, double quotes, and the start of the next URL scheme end a link.
 Only HTTP and HTTPS URLs become links.
@@ -1803,6 +2043,7 @@ The Links section follows the item fields and precedes the actions.
 The section includes jumps to related and blocking items on the List.
 URLs in blocking conditions appear as links beside the blocking item.
 The section lists each distinct URL from the fields, log, and answers in order of first appearance.
+The section uses the Next step label for URLs in schedule instructions.
 Each URL row shows a link label, the oldest source field, and the full URL.
 The Links section uses the original question time after the question closes.
 The section is absent when the item has no jumps or URLs.
@@ -1812,6 +2053,8 @@ On a narrow page, the log is below the current fields.
 A refresh restores open Evidence Details by item and log entry.
 Each Details summary has a stable ID based on its item and log entry.
 Each log writer saves a typed event.
+A log line for an action of nate on the Studio names the source `nate via Studio`.
+Old lines keep `nate via List`, and each reader accepts both names.
 The table and log use the same format for staff names, local ETAs, and field values.
 The table, log, and Park response show parking times in the user zone.
 At local midnight, the Park notice shows only the date. The table, log, and Park response show the time `00:00`.
@@ -1826,6 +2069,9 @@ An Updated entry compares Evidence lines with the last Evidence value that a fie
 The comparison ignores line endings.
 The entry shows new lines in order or shows “Not recorded” when the update clears Evidence.
 It omits Evidence in other updates with no new lines.
+For Next step, Latest status, Done when, and Closing words, the entry shows only the sentences that the previous value lacks.
+A sentence ends at `.`, `!`, or `?` before a space, or at a line end.
+The entry shows the full text when the previous value is empty or when the update only removes sentences.
 Evidence cleanup entries remain in the log and do not affect this comparison.
 Added keeps all its recorded fields.
 The Evidence in Added and Updated starts inside a closed Details control.
@@ -1841,12 +2087,12 @@ The Answer event includes the question ID.
 Link and Unlink events include the review keys.
 Evidence cleanup events name the copy that was removed.
 Request receipts stay in the record and are hidden from the log display.
-The item dialog shows Remove, Park, and a text box for Ask question and `Tell <producer>` when available.
+The item dialog shows Close, Park, and a text box for Ask question and `Tell <producer>` when available.
 The text box uses `Your words for <producer> about this item` as its placeholder and accessible name.
 The page reads the producer name from the staff snapshot.
 A producer without a staff row shows as its staff ID.
-The Studio header and its copy above the open Review card use the same New item button.
-The dialog selects the configured Studio producer for a new draft.
+The List New item button uses the configured page owner or its fallback.
+The owner corner shows the page owner.
 Ask question and Tell sit below the box at its right edge, beside the send status.
 Both buttons stay disabled until the box contains words.
 Clearing the box disables both buttons.
@@ -1859,7 +2105,9 @@ Bold content is nonempty and cannot start or end with whitespace or `/`.
 Delimiters between word characters or slashes stay literal, so `src/**/test/**/file.py` stays literal while `**read/write**` becomes bold.
 Mark read appears only when the item has an unread update.
 Mark read clears the dot and adds a log entry.
-Mark read on an unparked Waiting for nate item with no open question and no open ask also sets the state to Working.
+If the item has an unread answer, Mark read acknowledges all shown updates.
+The item keeps its state, and Mark read saves no automatic next-step notice.
+Without an unread answer, Mark read sets an unparked Waiting for nate item to Working if it has no open question or ask.
 An open ask whose target has no staff row does not count here, because the page shows no box for it.
 A Go that leaves no ask with a box moves the item to Working by the same rule; see [Asks for nate's Go](#asks-for-nates-go).
 The same write logs the state change and saves a notice for the item's producer.
@@ -1883,12 +2131,12 @@ The POST response includes the current unread state.
 The form keeps its signed update until a page refresh shows a new snapshot.
 The page clears the dot and Mark read button when that state is false.
 It restores both controls when the response reports a new unread update.
-Mark read, Park, and Remove release the link to the item.
+Mark read, Park, and Close release the link to the item.
 If the item stops matching the filters, it starts to fade as soon as the user submits the action.
 If the read write fails, the question or feedback remains saved and the sender can deliver it.
 The store keeps the unread update if the read write fails or a newer update exists.
-Tell shows `sent to <producer>` and reports whether the update remains unread.
-Tell applies the current filters. A read item leaves the view when Unread only is on.
+Tell shows only the fading Undo message, which names the producer.
+Tell applies the current filters.
 Tell with empty words changes no record.
 Ask question saves an open question in the item record under the List lock.
 List and Images share the code that saves and sends a question.
@@ -1924,9 +2172,11 @@ On refresh, the List restores focus to an available action button with the same 
 Column sort buttons keep focus through refresh.
 A waiting row shows `<recipient> will answer.` for each saved recipient with an open question.
 If Ask chose the record keeper because the producer was unavailable, the row shows `<producer> is not live, so <keeper> will answer.`
-The panel shows each open question with its asked time and the linked review cards.
+The panel shows each open question with its asked time.
+The panel also shows item links and linked Review cards.
+An item with a waiting question uses the same form as other open items.
 An actively parked waiting row shows the parking condition and Unpark.
-A waiting row with an unread answer or delivery release shows Mark read.
+A waiting row with an unread update shows Mark read.
 The waiting row keeps its log after Ask saves.
 A link opens a filtered-out question or read item in a separate section and preserves the current filters.
 The section does not change the results count.
@@ -1965,11 +2215,24 @@ A new Ask on a Closed item is refused.
 An Ask with a saved request ID can resume its existing attempt.
 A replay after a confirmed failure returns the saved result without sending again.
 After a confirmed failure, Ask requires a new request ID to start a new attempt for the same question.
-An item with an active park stays in Parked while it waits for its first answer.
+An item parked after its question stays in Parked while it waits for its first answer.
+An item asked after its park shows under Producer answering while it waits.
 A signed Unpark request from an earlier page can clear parking while the item waits for an answer.
 That request moves the item to Producer answering and shows its confirmation next to Show.
 An unread answer appears in the panel with the question, both times, and an Unread mark.
 Mark read clears the signed update shown by the form.
+The Studio shows **Linked items** in the detail of an open item with `related_to` entries.
+The heading shows how many links point to Closed items and how many links exist.
+The section lists the items in number order, with the Studio row state badges in one column.
+The titles use the same text color and hover and focus underline as the Top priority link.
+The page uses the records it already reads for the snapshot.
+A related link appears in Linked items. Links shows blockers and URLs.
+A full snapshot replaces the links that an action response kept, even when the last link is gone.
+A missing record shows `#N not found`.
+The titled link opens the item.
+A Closed item opens outside the results with its linked items and no actions.
+The snapshot keeps the Closed row summary. The page requests its full details when the row opens.
+A Closed item does not affect filter counts.
 Mark read sends words from the box to the item's producer.
 If Mark read requests the next step, it adds the words to that request.
 Opening a row leaves its unread state and status chip unchanged.
@@ -2000,15 +2263,17 @@ If a sender stopped after it wrote the send marker, recovery reuses the same mes
 A closed item or a question that has an answer requires no send.
 The server clears that claim without a failure notice.
 If the server cannot start the send for another reason, it clears the claim and logs the error.
-Remove closes the item through `the_list.close` with source `the_list.PAGE_SOURCE`.
-Remove sits at the left edge of the open row above the four-line text box.
-Remove saves the exact text from the box as closing words and adds it after the removal line in the notice.
+The Close button closes the item through `the_list.close` with source `the_list.PAGE_SOURCE`.
+Close sits at the left edge of the open row above the four-line text box.
+Studio cancels native submission of its feedback forms before the script binds.
+The script blocks clicks in hidden rows and collapsed details.
+Close saves the exact text from the box as closing words and adds it after the closing line in the notice.
 A blank box uses the short Studio notice and the default closing words.
-Remove accepts a retry if trimming its reason gives the reason in an older receipt.
-After a confirmed Remove, the page clears the submitted draft if it still matches.
-Park and Remove collapse the row after the save.
+Close accepts a retry if trimming its reason gives the reason in an older receipt.
+After a confirmed Close, the page clears the submitted draft if it still matches.
+Park and Close collapse the row after the save.
 The table applies the saved state before the next refresh.
-Park, Remove, Tell, Ask question, and Mark read show a message if the page cannot confirm the save.
+Park, Close, Tell, Ask question, and Mark read show a message if the page cannot confirm the save.
 
 #### Schedule controls
 
@@ -2066,6 +2331,7 @@ The picker aligns with the right edge of the text box.
 The server publishes the earliest active parking deadline.
 The List refreshes at that deadline.
 If the Park menu or picker is open, the List refreshes when it closes.
+While the picker is open, a refresh checks only the script version.
 **Save** sends the chosen time in UTC and keeps the words in the request.
 Each Park preset also sends the words in the request.
 Park writes a date, a time, or `delivered` through `the_list.park` with the List page source.
@@ -2098,12 +2364,13 @@ The page shows “Parking time already expired” for an expired time.
 It shows “No active parking time to clear” when the time is absent.
 Both results preserve the parking draft.
 A replay of a successful Unpark reports the original result and any newer active parking time.
-If the row stays open after Unpark clears parking, it shows “Unparked”.
-If clearing parking removes the row from Parked, the page shows “Item #N unparked.”
+With Undo on, a cleared Unpark shows only the fading Undo message.
+With Undo off, a row that stays open shows “Unparked”.
+With Undo off, a row that leaves Parked shows “Item #N unparked.”
 The page shows confirmations for hidden rows next to the Show filter.
 It keeps one confirmation per hidden row after overlapping Unpark requests.
 Focus moves from **Unpark** to the Parked filter and brings the filter and confirmation into view.
-If All is active when Unpark saves, the row stays open.
+If All is active when Unpark saves, the item row stays open.
 After Unpark, the item's saved state sets its status chip.
 After Park or Unpark saves, the List refreshes the server order even while the item waits for an answer.
 
@@ -2123,12 +2390,17 @@ A Go next-step notice names the item's producer as its recipient.
 The existing sender delivers the notice with its retry and alert rules.
 A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
+Console words use the urgent send route, so a producer gets them at once and not in its next message group.
+A kept message, a queued message, a send with no result header and a busy key leave delivery unconfirmed.
+A question send that stays unconfirmed retries later.
+A Change verdict send that stays unconfirmed after the last try is a failure that alerts.
+A List notice that stays unconfirmed waits for confirmation and recovers.
+A refusal before transport is a failure on every path.
 Tell keeps the parking time.
 Tell moves a Waiting for nate or Delivered item to Working in the same write that saves the feedback.
-Remove hides the item at once and closes it when the save succeeds.
+Close hides the item at once and closes it when the save succeeds.
 Park moves an item to the parked group at once.
 The item stays visible in All if it matches the other filters.
-With Unread only on, the row leaves the view when the user presses Mark read, Ask question, or Tell.
 The row returns when the server reports an unread update and the row matches the current filters.
 The shared table fades and collapses the row and its open details when an action hides them.
 The request starts without waiting for the animation.
@@ -2146,7 +2418,7 @@ The document body must have focus.
 The button must be visible and enabled.
 Each row keeps its own inline failure notice.
 The List uses the same rules as Review for notices above the table.
-If Remove loses its response, the page restores the confirmed row and reports that the save is unconfirmed.
+If Close loses its response, the page restores the confirmed row and reports that the save is unconfirmed.
 If a Park retry fails, the List checks the original receipt and reads the current row.
 The List shows the shared failure line if the receipt cannot confirm Park.
 If the List cannot read the receipt, it restores the confirmed row.
@@ -2167,8 +2439,9 @@ The List record saves the request ID, action, and words with each change in one 
 The same write saves the pending notice and its recipient for actions that send a notice.
 Action messages add box text under `Nate's words:`. An empty box leaves the message text the same.
 For Tell, the recipient is the producer named when the page renders the form.
-For Remove and ordinary Park or Unpark, the recipient of the existing notice is the record keeper.
+For Close and ordinary Park or Unpark, the recipient of the existing notice is the record keeper.
 Park, Unpark, and Make top priority send words from the box to the producer.
+During a send, Make top priority saves only the priority and is available only if the send keeps the item open.
 For a Mark read notice, the recipient is the item's producer when the notice saves.
 Under the lock, each action checks the request ID against the saved actions.
 A retry of a saved action changes no item fields and saves no second notice.
@@ -2214,8 +2487,8 @@ The Log keeps the sent record.
 The log and retry use the original recipient after reassignment.
 The page retains draft words, dates, actions, request IDs, and tokens during a refresh.
 An unchanged retry uses its saved request ID and token after a lost response.
-After a lost Park or Remove response, the List reads the current item before it restores the row.
-It checks the receipt for the exact request, including a Remove that saved without a notice.
+After a lost Park or Close response, the List reads the current item before it restores the row.
+It checks the receipt for the exact request, including a Close that saved without a notice.
 Changed feedback uses the fresh signed request from the page.
 A successful send clears the saved request ID and only the text that the user sent.
 Each successful POST returns a fresh signed request ID for the next action.
@@ -2224,16 +2497,19 @@ The form disables its action controls while the request runs.
 An unread update shows a dot and marks the navigation entry as new.
 The navigation key includes the record ID and update time.
 The page uses `page_refresh_seconds` and the shared refresh helper.
+The List keeps its save and dialog guards when the typing guard releases a refresh.
 A refresh retains the search text, selection, focus, open item, and filters.
 An older response cannot replace a newer response.
 Phone layouts show each row as a card.
 The List uses the published Review snapshot for rows with all their linked records.
 The List requests the counts strip separately after it renders the rows.
-The same request reads from disk if the snapshot lacks a linked record.
+The same request reads every Review record from disk once for each published snapshot.
+Later requests reuse that read until the snapshot or the staff rows change, also when a linked key has no record.
 List action responses also read from disk if the snapshot lacks a linked record.
 The List shows unavailable status when it cannot read a linked record.
 A failed Review read leaves the counts available.
 A refresh keeps the current counts until the next counts request succeeds.
+A failed or timed-out counts request keeps waiting rows on “Checking linked reviews…”, and the next refresh asks again.
 A refresh lets an active counts request finish.
 The response updates linked Review status only when the row version matches the request and the response.
 If a row starts waiting for linked Review status during a request, the List starts a follow-up when that request ends.
@@ -2352,12 +2628,24 @@ The page title is The Studio.
 `list_page.render` provides the rows, filters, script and status line.
 The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
-The Studio puts the Producer picture tabs on the left and centers the words box vertically on the right.
-When space is limited, the words box moves below the tabs and stays on the right.
-On a phone, the words box uses the full width.
-The Top priority band follows the tabs and the words box.
-The Owner and Show rows follow the band.
+The Tag and Owner chips follow the Producer picture tabs.
+Search sits at the right of the picture tabs when the row has room, and the count line sits under Search.
+Search and the count line move below the tabs when the row has no room.
+The Top priority band follows these filters and scrolls with the page.
+The band has 20 px of space above it and 20 px below it.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
+
+An expanded item shows a Lucide pencil after its title if the item is open.
+Select the pencil to edit the title. The box opens with the cursor after the title and no text selected, so a first drag selects part of the title.
+While you edit, the title box reaches left over the cells after **#** that share its line, so it shows more of the title.
+On a phone the cells stack, and the box keeps its cell width.
+A drag that starts in a text field and ends on the row selects text; it does not close the item.
+Press Enter or select **Save** to save it.
+Press Escape or select **Cancel** to discard the edit.
+Save updates the row and shows the shared fading **Undo** notice.
+Undo restores the previous title while the saved title still matches.
+Both actions use the signed List update path and record the title change with source `nate`.
+The request receipt lets the browser retry if it loses the response.
 
 The tabs are the List Producer filter: `record_table.chip_row('Producer', ...)` with `data-filter-row="producer"`.
 The tabs use `staff:<id>` values and the `#producer=<id>` fragment.
@@ -2395,15 +2683,28 @@ The old List path accepts the same POST actions, item-state reads and count read
 Both paths use the same Tailscale, origin and form-token checks.
 See [Undo after Send](#undo-after-send) for the actions that use the send hold.
 
-Each producer has one top priority item: the `top_item` List number in its staff row.
+Each producer can name one top priority item with the `top_item` List number in its staff row.
+`top_item_revision` identifies the current assignment.
+A tool call that sets the current item keeps its revision.
 `list_page.top_priority_mark` reads the mark at render time.
 An item is the top item when it is open, its producer is an active producer row, and that row names its number.
 A Closed or missing item reads as no top item, and the page writes nothing when an item closes.
 A flag before the title marks the top item in its row, also on the All tab.
-Each other open item of an active producer has the button **Make top priority** in its panel. An item of a retired or unknown producer shows neither the flag nor the button.
-`list_page.top_button` gives the button to both panel forms: beside Remove, or beside Mark read and Unpark when the item waits for an answer.
-The button posts the action `top`. `the_list.make_top_priority` names the item as the top item of its producer, so it takes the place of the old one.
-The List path refuses `top`. The refresh after the save moves the flag and the band.
+The top item has the **Clear top priority** button.
+Each other open item of an active producer has the **Make top priority** button.
+An item of a retired or unknown producer has no priority button or flag.
+`list_page.top_button` places the priority button beside Close and Mark read in the shared form.
+**Make top priority** posts `top` and replaces the producer's top item.
+Studio updates the band, both row flags, and the button labels as soon as the user presses the button.
+The save reply confirms the change and renders one band from the saved item and its producer.
+Studio restores the previous display when the save fails and shows the save error.
+Clear needs a signed form from the save reply or the next snapshot.
+If another send uses the card, Studio waits for that send before it refreshes.
+**Clear top priority** posts `clear-top` and keeps the unsent words.
+The command `the_list.py top-priority --id L1 --clear` clears the priority from item L1.
+The Studio form signs the producer and the priority revision it displays.
+The List writer checks the signed producer while the item is locked.
+The staff writer checks the item number and revision under its record lock.
 
 The band appears on a producer tab and stays hidden on All.
 It shows the Top priority label with the flag, a link with the item number and title, the next step, the state, and the ETA.
@@ -2412,12 +2713,249 @@ The link uses the same filter rules as other item links to show an item outside 
 The title keeps its usual color and weight and uses the same hover and focus style as other item links.
 A refresh keeps focus on the same top item link. If that link is gone, focus moves to Search.
 A producer with no top item shows **No top priority item** and **Open an item and click "Make top priority".**
+The Studio snapshot supplies the bands and row flags.
+When Close reports Closed in the reply or readback, Studio removes the item's bands and flag before requesting a snapshot.
+Studio also updates the row and blocks form submissions when the panel reopened during Close.
+Studio keeps the reopened panel's draft.
+A Closed readback without the scoped Close receipt keeps the draft and reports that the save is unconfirmed.
+When the user presses Clear, Studio shows the empty band, removes the flag, and changes the button to **Make top priority**.
+Studio retries Clear once with the original signature if the first reply fails to confirm the save.
+The next accepted snapshot shows later changes.
+Studio requests a snapshot after Close, a priority change, or a recovery read for either action.
+A save makes earlier snapshot replies stale.
+A Clear request keeps its form disabled until Studio applies a snapshot.
+Studio keeps the draft and requires words for Tell and Ask.
 The page renders one band for each top item and one band for no top item.
-A `:has()` rule for each band shows the band of the pressed Producer tab, so a tab click makes no request.
-`CONSOLE_DOCUMENTS` maps the Studio path to `studio` for screenshot capture.
-The Studio header and New item dialog use `page.studio.owner`.
-The List records stay in the store selected by `page.list.owner`.
+The Producer filter sets `data-selected-producer` on the list root.
+The snapshot includes CSS rules for each Producer tab.
+The rules show the matching band when the user selects a tab.
+A matching band hides the empty band that follows it.
+The Later menu and keyboard focus on an ETA field set `data-park-overflow` on the table wrapper and row group.
+This attribute lets the picker and full ETA extend beyond those containers.
+Dialog state on the document root controls scroll lock, the scrollbar gutter, and scroll anchoring.
+`CONSOLE_DOCUMENTS` maps the Studio path to `list` for screenshot capture.
+The New item button and the List store use `page.list.owner`.
+Saved New item requests with either page name use the same List filing path.
+`page.studio.owner` sets the owner when the console shows the Studio as unavailable.
 The Studio uses the List status age limit and has no `status.studio` key.
+
+#### Question and answer inventory
+
+Run `./scripts/lib/py -m scripts.review_links.answer_sources count` to count saved questions and answers.
+The command reads staff Questions, sent Question and scoped replies, inline List answers, and picture answers.
+For each source, it prints the number of records, exchanges, read and unread answers to Nate, and records with and without List links.
+It checks each List link against the saved List items and prints each broken link.
+Go, Approval, verdict replies, and chat transcripts are outside this inventory.
+
+`answer_sources.read_exchanges` keeps the source key and exchange ID with the direction, participants, words, times, read state, and List links.
+Follow-ups share the source key of their original Question.
+The reader preserves missing times and reports answers whose read state is unknown.
+The command reads the existing stores and reserves no List numbers.
+
+Run `./scripts/lib/py -m scripts.review_links.answer_sources migrate` to preview List filing by source.
+Add `--apply` to file the exchanges and print their List numbers.
+Each source question has one List item.
+Follow-ups use that item and keep their own read state.
+An ordinary List item that receives an exchange keeps its state and links.
+A source files when one of its exchanges is open or has an answer.
+The item then also gets the closed original question, so its title and state come from that question.
+A closed staff question with no answer in any exchange stays outside the migration.
+
+Run `./scripts/lib/py -m scripts.review_links.answer_sources move-open` to preview the questions that move.
+Add `--apply` to file them with the live List route and print their List numbers.
+The command files each open staff question and each open sent question that has no List item.
+A sent question with a native receipt files as a new item, as a live send does.
+It also adds the missing exchanges of a question that the List holds only in part.
+It also closes a **Working** question to Nate whose original question is closed and that has no open exchange.
+A second run finds nothing to move and changes no file.
+Review hides each moved question.
+
+#### Question items in the Studio
+
+The List saves the question kind and native source key when it files a question item.
+One resolver finds the List item for a staff question or a submitted question.
+
+1. Use the submission's List reservation if it exists.
+2. Defer to Studio Send if it owns a routing decision that is still pending.
+3. Use the exchange's new-item reservation if it exists.
+4. Use the question link in the List item's creation log when it identifies one item.
+5. Use a Review move marker that matches the number and source of one saved Question report.
+6. Use the original List link from a verified transfer receipt when it identifies one item.
+7. Use the exchange's saved linked-item reservation if one exists.
+8. Stop if the history requires a verified destination and the earlier steps give none.
+9. Use a unique current link if the question has no such history.
+10. Allow a new item when the question has no destination history or current link.
+
+A submitted question's native receipt counts as history during migration.
+Live filing can still use the current link or file a new item for an untransferred submission.
+An ambiguous link or a move without verified proof leaves the question unresolved.
+A Question report filed by `move-review-waits` keeps its ordinary List workflow.
+
+- `_native_question_exchanges` calls the resolver during both staff and submitted question planning.
+- `_reload_review` uses that path again during apply and live Review filing.
+- `file_saved_question` and `file_list_submission_question` use that path for live saves and recovery.
+- `file_list_submission_question` also calls the resolver before it reserves a number for a New item.
+- `move-review-waits` calls the resolver under the question and exchange locks before it files a Question report.
+- `_keyless_question_origin` and the final migration pass call it through `_resolved_question_origin`.
+
+The move defers a question if a List filing already owns its destination.
+An unreserved route is pending while it is valid, unavailable, or skipped with a pending first notice.
+The move writes no marker while Studio needs to finish the routing decision or save a filing receipt.
+
+Find unresolved completed questions in Review under **Done**.
+The Studio displays a keyless row as an ordinary item and logs that it needs a source key.
+The loader preserves the saved row and assigns no source.
+Apply reports unresolved keyless rows and continues with other rows.
+Replies on Changes, Bugs, and Investigations keep the ordinary List workflow.
+A question to Nate starts in **Waiting for nate** and appears under **Questions**.
+**Answer question** opens the answer window in the item.
+After Nate answers, the item shows **Working** until the asker closes it.
+The asker can use `the_list close` while that question is **Working**.
+A filing that brings a closed original question with no open exchange closes a **Working** question to Nate.
+A question Nate sends from **New item** starts in **Working**.
+Send and restart recovery file the question with the stable request key from the locked submission.
+They keep the original keeper and number for a reserved row.
+They check the current keeper under the question filing locks for an unreserved route.
+If a keeper is active, they file the question and verify the native source in the saved row before claiming the notice.
+Both paths use the locked resolver and `scan_list_records`.
+The scan reads closed rows and supported legacy rows that lack a source key.
+
+- **Found**. Send and recovery verify the saved native source before claiming the notice.
+- **Reserved**. Filing resumes at the saved keeper and number.
+- **Absent**. A complete scan without a destination permits allocation or the allowed fallback.
+- **Studio pending**. Other writers wait for Studio to finish its filing.
+- **Incomplete or unresolved**. Filing and the notice stay pending. Recovery logs the failure.
+
+Review moves, report filing, exchange filing, and migration apply also use `scan_list_records`.
+List scans and filing checks identify a row by its resolved List folder and number.
+Aliases share one row and one folder lock.
+The Studio maps alias keys to the displayed row for queries, saved links, and refreshes.
+Retries use the keeper saved with the reservation or receipt.
+A legacy number can use verified source evidence to recover a former keeper.
+A link to the reserved number in another folder keeps filing and the first notice pending.
+A link to another number leaves the reserved destination in use.
+The fallback preserves the route for recovery if the keeper returns before the claim.
+The pending delivery marker remains if row verification or fallback saving fails.
+A reply to the native question or a Studio follow-up changes the item from **Working** to **Answered**.
+An open follow-up in **Working** keeps the item under **Producer answering** until it gets a reply.
+A sent question that waits for its first reply also stays under **Producer answering**.
+A closed staff question with an open follow-up files in **Working**.
+An unread reply puts a question item with no open follow-up under **Answers**.
+This includes question items in **Closed** or **Waiting for nate**.
+Only **Mark read** clears a reply mark.
+The reply mark stays when Nate answers the original question or the asker closes it.
+The **Answers** filter includes parked question items with an unread reply.
+An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
+**Ask a follow-up** names the item producer when available and the record keeper otherwise.
+The follow-up uses the recipient on the button.
+**Mark read** saves any words beside the button for delivery to the question owner.
+It closes Nate's own question with “Read by nate” or returns a question to Nate to **Working**.
+When the action closes the question, its tooltip says “Mark read closes this question.”
+If the reply does not confirm the save, Studio uses the same **Not saved** path as Review.
+The path checks the save receipt and files a Bug for morty if the save did not reach the server.
+After a restart interrupts a held Mark read, Studio checks the List receipt.
+A missing receipt confirms that the interrupted Mark read did not save.
+A saved receipt clears the unknown outcome message.
+Studio applies the receipt to the open dialog for that item, including a dialog that the user reopened.
+If a new answer changed the item, Studio says “A new answer arrived. Read it, then press Mark read again.”
+If the asker tries to close it outside **Working**, the List says “Close a question only from Working state.”
+**Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
+When the recipients differ, each button names its recipient.
+The browser keeps those words until it receives confirmation of the save.
+If Studio confirms a refusal, it keeps the draft and says that the words were not sent.
+The saved request keeps one delivery record so a retry sends the same words only once.
+The List checks question state changes when it saves the item.
+The Park control for a Working question shows the parking choices and omits the schedule fields.
+The Studio uses the same row and **Working** badge for questions and other work.
+
+Migration keeps open questions waiting for Nate.
+It moves Nate's questions with an unread reply to **Answered**, including a closed question.
+It closes questions Nate already answered and logs “Closed when questions became items”.
+Conversion saves the read marks for individual replies that the legacy List acknowledged, including through Park or Close.
+The saved marks keep those replies read when migration runs again.
+
+New questions and answers use the same writer after the source saves.
+The writer keeps the source key, exchange ID, and question and reply origins.
+A reply uses a tag, a verified log event, a slot answer, or a native record answer.
+An unanswered exchange records that it has no answer.
+A slot question uses its source key and question ID.
+An anonymous log question needs independent evidence to share that ID.
+A native Question keeps its saved pairs even when a reply cannot claim a log event.
+A unique request interval can supply reply metadata when saved tags and other stronger evidence permit the match.
+A submitted Question can use its original question for the first owner reply.
+A closed staff Question can recover one log pair from its saved reason.
+A legacy Bug can use its original question when one owner reply matches the saved answer before a later request.
+A different earlier Investigation reply requires a later verified question and reply that match the saved answer.
+One verifier selects the log replies and the current slot answer for filing and Review.
+One verifier reads the source owner, terminal events, slot state, saved pairs, tags, and reply digests.
+It reports verified ownership, conflicting evidence, or missing evidence.
+Approval, decline, or supersession ends the request for every type of reply proof.
+Feedback or a replacement question also ends the initial submitted Question request.
+Each submitted Question and Investigation reply must match its owner.
+An open slot cannot supply proof of an answer.
+A reply identity uses its resolved author ID, time, and words.
+The writer checks the complete source, including saved and pending rows, before it saves an exchange.
+When multiple exchanges claim one reply identity, the writer leaves those exchanges unresolved.
+A Change slot answer can file without a known author.
+An unknown author matches any author when two replies have the same time and words.
+The slot answer and its competing replies stay unresolved when they match.
+If an Investigation restores its original answer to the log, Review uses the verified log position and keeps the saved binding.
+A conflicting or unverified log reply stays in Review.
+The native question and answer can still file when the log association remains unresolved.
+A verified exchange keeps its filed ID.
+New anonymous log exchanges use a digest of the prompt, its time, and the reply event.
+Verified Feedback replies remain in Review outside the unresolved question count.
+The preview reports each unresolved reply source and its reply count.
+The preview and migration log also list unresolved question destinations and keyless rows.
+Review keeps an Investigation or native Question visible while an outgoing question needs action in Review.
+Review also keeps the card visible while a reply remains unresolved.
+Review requires matching `.saved` receipts for the verified List exchanges that cover the question and replies.
+Review hides a moved report only when its readable List row matches the source, report kind, and destination.
+Review counts and card refreshes use the same check as the table.
+Review keeps the source visible if the List row is unavailable or fails verification.
+An Investigation or Bug move saves its mode in the native record before it writes the List row.
+It saves the selected destination before it publishes the row.
+Review keeps the card visible and refuses actions while the move is pending.
+Review hides exact reply copies when the List has matching receipts.
+The move command resumes the saved mode and verifies the source, report kind, and destination.
+One native save records completion and clears the pending move.
+Older pending Bug moves stay visible in Review until verification succeeds.
+An Open Change with one verified slot answer on the List can move to the List when the answerer is unknown.
+A later slot change leaves the filed reply binding and answer text intact.
+A filed question can receive an answer or close after withdrawal.
+The writer also updates read state and verified question metadata.
+The writer rereads the source under its filing lock.
+The List allocator records the destination before it advances the counter.
+Allocation recovery saves the counter and the source reservation before it removes the journal.
+Fresh creation can recover allocation metadata without reading List rows.
+A durable marker identifies a counter that contains only exchange allocations.
+An older journal can restore a missing marker when the folder is empty and the counter equals the reserved number plus one.
+A rejected batch keeps that marker. A corrected batch can reserve new numbers but cannot reuse a reserved number.
+Publishing a row clears the marker so an initialized folder cannot accept a second batch.
+Source recovery checks the complete List before it writes the reserved row.
+The writer saves pending exchanges before it writes the List item.
+A new unread Review answer adds one log entry with its words, time, and author in the same save.
+The Studio shows **New answer** under **Answers** while the reply mark remains.
+An ordinary item uses **Needs me**.
+Mark read clears the mark and keeps the log entry.
+A reply to a question asked on the List keeps its existing route.
+A retry uses the recorded destination and pending exchanges.
+A repeated Proposal or Efficiency reply can finish filing after the reply saves.
+A retry keeps the saved answer entry and its read state.
+Old bindings keep their encoded form for receipt checks.
+Migration rewrites verified bindings in place and issues receipts after the new List data is durable.
+An unverified Investigation binding remains visible in Review and requires a separate repair.
+Review keeps the answer visible if the List receipt write fails.
+A successful retry saves the receipt and hides the Review copy.
+Review reads the List file without taking the writer lock.
+A failed pending exchange read leaves that card in Review.
+A unique reply digest can verify a moved log event.
+Review locates a moved log question in the verified reply's request interval.
+A new reply uses its digest as its ID when a saved reply owns the position ID.
+The handoff hides each filed reply in the card body and log.
+Review keeps separate decisions and unread replies that remain in Review.
+Old links to a filed Review answer open its Studio item.
+Use **Answer question** on a Studio item to answer an open staff question.
 
 ### Images page
 
@@ -2451,6 +2989,9 @@ A showrunner or unit uses one command to register an image or a pair.
   A pair copies `before<suffix>` and `after<suffix>` to one folder with one record and one id.
   The record keeps the after image in `file` and the before image in `before`.
   It builds the folder under a private draft name, then renames it, so the page never shows a partial image.
+- A new registration replaces each older copy with the same owner, List item and title.
+  The command removes an older copy only while it has no answer and no question, and prints `replaced <id>`.
+  The removed copy keeps its answers file with `replaced_by`, so an answer to it names the newer copy.
 - It prints the image file links (before, then after, for a pair) and the image's own console link:
   `http://<host>:<server_port>/console/?page=images&at.images=%2Fconsole%2Fimages.html%23image%3D<id>`.
   `console.place_query` builds the query from the console's place key.
@@ -2500,10 +3041,10 @@ The panel stays in place while the cards scroll.
 Each row shows a hover color, and a click on a row goes to the first image of its group.
 On a narrow screen the panel goes above the cards and scrolls with them, and its owner column takes the spare width.
 When no images wait for an answer, the page shows **No images registered.**
-The page refreshes its cards when the console shows it again and when the tab becomes visible.
+The page reads its cards every `page_refresh_seconds` while the tab is visible, as Accounts and List do.
+It also reads them when the console shows it again and when the tab becomes visible.
 A hidden frame makes no request.
-The card list carries `data-script`, the page script hash.
-When a refresh brings a different hash, the page loads again in place of the swap.
+When a refresh brings a newer page script, the shared `reloadForNewScript` loads the page again in place of the swap.
 An older script does not bind the new card forms, so a form would post outside the script.
 
 Each answer button posts the image id, the button's answer, the feedback text and a token signed with the console browser token.
@@ -2514,7 +3055,7 @@ A card loaded before that change can still post `not approved`; the server refus
 The card leaves the page when the shared Undo toast appears.
 **Undo** restores the card and focuses the feedback field with the typed words.
 The server saves no answer for an undone send.
-The page skips its refresh while a send runs.
+While a send runs, a refresh checks only the script version.
 An image leaves the page while each open question has a live sender or confirmed acceptance.
 The page also hides an image while the server recovers its verified delivery on startup.
 A failed or unconfirmed delivery returns the card.
@@ -2549,7 +3090,7 @@ The page then hides the card unless a new question answer needs review.
 Delete saves the picture reference, title, and look-for points before it removes the picture folder.
 The server deletes the folder under `images/.review-link-images.lock`.
 An open card can still send an answer after deletion.
-The page shows **This picture was removed; your words went to <owner name>.**
+The page shows only the fading Undo message, which names the recipients.
 If a save or delivery fails, the server answers 503 and names the step or recipient.
 On reload, each pending answer for a removed picture shows its saved title and look-for points.
 It also shows the saved words, **Not sent yet**, and a **Retry** button.
@@ -2559,7 +3100,18 @@ The retry card leaves the page when delivery is confirmed.
 The browser keeps editable drafts separate from saved answer attempts.
 Each edit saves the draft in the tab.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
+The Images snapshot omits pictures with active sends and pictures with a saved verdict.
+The snapshot confirms matching drafts from saved deliveries, even after the hold result expires.
+Images rejects snapshots older than the newest one it has seen.
+After an Approved or Send Feedback answer times out, the tab hides that picture until a snapshot acknowledges the request ID.
+The server only acknowledges a request that it handled before it started the snapshot.
+The receipt stays in server memory, and the tab does not store the pending answer across a reload.
+The tab sends each request ID with the generation of the server that served its newest snapshot.
+A server restart loses the receipts.
+The new server acknowledges a request for an earlier generation when the request never reached it, so the snapshot shows its result.
+Images and Review check the script version before the snapshot sequence so a rollback can reload the page.
 A reload restores the drafts, including drafts for removed pictures.
+The card list keeps its column when no picture card is left, so a draft card for a removed picture keeps the full width.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.
 The buttons remain disabled until response handling and card removal finish.
@@ -2567,6 +3119,7 @@ Other pictures can accept a request during this time.
 A confirmed send or Retry clears its matching draft if the draft has the same revision.
 A refresh keeps each Retry error with its saved attempt.
 The linked answer stays in the List log if delivery fails or the owner deletes the image.
+A timeout shows **No answer in N s. The save can still finish.**
 An agent deletes an image with this command:
 
 ```sh
@@ -2711,6 +3264,21 @@ An unregistered unit writes an empty cell and one named note.
 `change_review.py add --repo <directory>` stores the unit id of that worktree.
 A showrunner directory or an unowned directory stores an empty cell.
 A verdict retains the Producer cell in Reviewed.
+Publication saves the row with an empty `Item` cell.
+Publication uses a direct `ListItem.reviews` key when it identifies one item.
+If `joined_rows` shows that the key moved, publication requires proof that the join moved the List links.
+If no link qualifies, publication creates an item and removes the key from the other items in the same List write.
+A second edit saves the item number. If filing or the edit fails, publication keeps the row and prints a warning.
+A withdrawal keeps the `Item` cell in Reviewed.
+A failed verdict uses a Closed item only while that item holds the review key.
+A list join moves the review key on its holder and records the current key for each report.
+Each report keeps its original evidence key in storage.
+`change_review.py backfill-items` reports the verdict and proposed List item from both tables without writing files.
+Backfill can use an exact alias from `joined_rows`.
+It can also propose one explicit `List <n>` reference from the subject or body of a commit that matches the row title.
+It skips List references in trailers.
+It proposes a new item when it finds conflicting references or no link.
+The `Does not work` verdict uses the normal List report state rules.
 Delivery records store fixed staff ids.
 Each send reads `staff.snapshot()` and sends to `session:<current_session>` from the saved staff row.
 An account move changes the next recipient address without changing the stored staff id.
@@ -2790,6 +3358,7 @@ The recorded action returns the change to Open.
 Each answer uses a background `fetch` POST.
 After the save, the row leaves the view without opening another card.
 A failed save keeps the row and typed text and shows **Not saved: <reason>**.
+A save that ends by its time limit shows **No answer in N s. The save can still finish.** in place of that line.
 
 The fixed `console/` folder holds the all-list browser's private `.review-link-browser.json` and no HTML file.
 The first `change_page.page_url` call creates the folder and the manifest with a hard link, so two first requests keep one secret.
@@ -3025,9 +3594,9 @@ Use `--list-fixture FOLDER` to serve a private List from an existing folder.
 The page owner button on the practice List opens the shared dialog with Send disabled.
 The server reads List records from `FOLDER/records` and staff records from `FOLDER/staff.json`.
 Open `/console/studio.html` on the fixture port.
-Remove uses the normal List save path in the fixture store.
+Close uses the normal List save path in the fixture store.
 The fixture reads dialog recipients from the private staff file.
-Remove is the only action that the fixture accepts.
+Close is the only action that the fixture accepts.
 The fixture omits counts from other pages.
 It skips message delivery, recovery, snapshot sweeps, and code restarts.
 The server checks the fixture folder before it checks the Tailscale address.
@@ -3100,7 +3669,7 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
 The following actions wait so the user can undo them.
 
 1. Review items hold all answers, Later, and Validate.
-2. The Studio holds Tell, Ask question, both Park choices, Unpark, Mark read, and Remove.
+2. The Studio holds Tell, Ask question, both Park choices, Unpark, Mark read, and Close.
 3. Images holds Approved, Send Feedback, and Ask question.
 4. The New item dialog waits on each console page.
 5. The change browser holds each answer and the question Skip action.
@@ -3112,17 +3681,36 @@ The server uses this ID for the hold. A repeated POST returns the same hold and 
 The server saves the body, with the Content-Type, Origin, Host and Accept headers, in `<root>/.review-link-holds/<id>.json`.
 Only the owner can read the folder and its files. The server answers 202 with `X-Send-Hold: held`.
 The 202 body gives the hold ID and the remaining Undo time in `seconds`.
-If no time remains, the page reads the result without an Undo toast.
+The server allows a one-second grace period for late Undo requests.
+After a visible Undo window, the browser waits for the remaining grace period before it reads the result.
+The page sets the countdown start time to the time it shows the toast. A busy page could otherwise start the countdown at an older frame time, so the countdown ends before its Undo time.
+If the reply gives zero Undo time, the browser reads the result at once and allows for any remaining grace in the deadline.
+The result reads and retry delays share the request timeout from the page or dialog settings.
 Nothing is saved and nothing is sent before the time ends.
 When `undo_seconds` is zero, the server does not hold the send and handles it at once.
 
 The toast says `Sent to <name>.` and shows an **Undo** button and a bar.
 If the page has no receiver name, the toast says "Sending."
 For an action that saves without a message, the toast says "Saved."
-Later, Validate, Park, Unpark, Mark read, Remove, and Skip also use "Saved."
+Later, Validate, Park, Unpark, Mark read, Close, and Skip also use "Saved."
 The existing sender delivers any notice after the hold ends.
-The toast uses the recipient name shown when the user presses **Send**.
+The toast reads the receiver name from the send control or the selected recipient.
+The control uses the same name in its visible or accessible label.
 For **Tell**, the toast uses the signed producer.
+For **Ask question**, the List form signs the receiver ID and the name on the button.
+A retry uses the button name from its signed form.
+List Ask and Review refuse stale routes and keep the words for the current card.
+A fresh List Ask can send the same words to a new receiver.
+The previous question stays open with its original receiver.
+A Review Question revision includes the owner name, the answer relay, and its name.
+Review checks the legacy Question route under the owner lock and uses it for delivery.
+For an Images answer with a linked List item, the toast names the owner and the producer who receive the words.
+Images checks all pending recipients at release.
+For a new linked answer, Images checks the producer under the List lock before it saves the answer.
+A retry uses the producer saved with the answer.
+The Retry button and toast name the recipients who still need the words.
+The removed-picture success notice names the recipients of that send.
+If the recipient set changes during the hold, Images keeps the words and refreshes the form.
 If a draft can recover an earlier filing, the toast says "Sending."
 The toast appears at the bottom right of the top window.
 It sits 24 px from the bottom and right edges.
@@ -3135,12 +3723,30 @@ The page adds bottom scroll space and scroll padding from the top of the stack t
 A linked Review card reduces its height by the same amount.
 The card body scrolls when it has enough space between the header and footer.
 The full card scrolls when the body cannot fit between them.
-Closing a sending frame removes its toast.
+A link in the New version loaded notice opens its List item inside the notice, under its row.
+The item shows whole, down to its buttons, with no scroll bar of its own.
+While an item is open, the notice has no height limit, and the console page moves down below it.
+The page scrolls to show the item down to its buttons, and it keeps the row of the item in view.
+A click on another row opens that item under its row.
+Escape, Close or the Clear button of the row closes the item. The item also closes when its row goes away.
+The item frame does not move in the page, because a move loads its page again. The flex order puts it under its row.
+A held action on a List item from the New version loaded notice hides the item and its notice row when the Undo toast appears.
+Unpark, Unschedule and the priority buttons do not hide them.
+The notice hides when no row stays visible.
+Undo or a failed save shows the item and its row again.
+A confirmed save closes the item and clears its row, as the row's Clear button does.
+Closing the List item from the notice hides its frame while a save finishes.
+Close and Escape both return focus to the notice link.
+The server releases an accepted hold when its timer expires, even after a reload.
 The page removes the scroll space from frames that close or when no toast is visible.
 The toast uses the console colors.
 The toast moves to the top open modal dialog, or to the page, so no dialog covers it or makes it inert.
 The toast stays clear for the first half of the time and then fades out. The bar becomes shorter over the full time.
-Images, Review, and List hide the item while the Undo toast is available.
+Images, Review, and List usually hide the item while the Undo toast is available.
+The page frame keeps this visibility in memory for the view that sent the request.
+Studio reads the current Review card when it refreshes an open Review window.
+A Studio row hides when the Tell Undo toast appears.
+Escape closes an open Studio row when focus is in the row. Menus and dialogs handle their own Escape keys.
 A Response follow-up in a List dialog stays open until the Undo toast appears.
 The Review save response uses the Boolean `words_saved` to confirm that it saved the submitted words.
 A confirmed send clears only the draft that it sent.
@@ -3170,7 +3776,9 @@ Each repeat adds one line to the Bug log.
 Closing or removing the List item makes the next failure file a new Bug with a new List number.
 A repeat report for the same save attempt omits the link when its List item is closed.
 The card and its inline draft can show the refusal before Bug filing.
-The list entry stays visible if filing fails.
+If Bug filing fails, the entry stays visible and the browser retries the report.
+Each pending report has its own timer. The retry delay starts at two seconds and doubles to a limit of 16 seconds.
+An HTTP error or a network error keeps the report pending.
 A lost reply or an expired held result shows that the save outcome is unknown.
 The server keeps one record for each save. Review and the List use it to check the save outcome.
 The server refuses the action if it cannot persist the pending attempt before the save.
@@ -3181,10 +3789,11 @@ The save report uses that refusal to file a Bug.
 If the hold folder rejects the release write, the server records the result in the adjacent refusal folder.
 Recovery uses this result to block replay even if the pending file remains.
 If transmission fails after it starts, Review reports an unknown outcome until the save has a confirmed result.
-On restart, the replay guard changes an unresolved held attempt to unknown.
+On restart, the replay guard marks an unresolved hold as interrupted.
+Review shows the interrupted outcome as unknown.
 The guard prevents another replay.
-A status check retries each pending or unknown report.
-A report ends when the server confirms the save, refusal, missing record, or Undo.
+A page refresh or reconnect can check a pending report before its timer expires.
+A report ends when the server confirms the save, refusal, missing record, or Undo and no Bug filing remains pending.
 A confirmed hold refusal retires the hold ID. The next send uses a new ID, even when the words match.
 The server records whether it saved the words and records the delivery ID before it sends the message.
 For Response feedback, it records the delivery ID and retry target before it saves the feedback.
@@ -3223,7 +3832,7 @@ When the console page or the card frame closes, the page removes the toast and p
 The server sends the request at once. If the release arrives first, the server records it until the POST arrives.
 A failed Undo leaves release on close active.
 
-One second after the time ends, the server sends the saved request to its own bound address.
+When the grace period ends, the server sends the saved request to its own bound address.
 The normal handler then saves and sends, as for a send that does not wait.
 If delivery fails after a confirmed save, the toast shows the delivery failure. The action stays saved.
 An Undo after release gets 409.
@@ -3252,6 +3861,11 @@ If the server cannot write the undone mark, the Undo answers 503 and the send st
 A page can read a result again until the sweep deletes it, 10 minutes after the send.
 A New item that waited through a restart gets the stale token answer. The Studio shows it.
 Other pages load a new token and send again, with a new Undo time.
+Studio checks the signed keeper, item and request before it accepts an Undo hold.
+At release, the server uses the hold ID to commit the saved Studio request.
+The release uses the token check from hold admission.
+It still checks the current item state and action requirements.
+Studio refreshes a form that uses an expired key and keeps its draft.
 The `.review-link-` prefix keeps the folder private: a GET of a saved request gets 404.
 An undo needs the console host and origin, as other POST requests do.
 
