@@ -935,7 +935,12 @@ def create_checkout(path: Path, source: Path,
         elif record.stage is MakeStage.DONE:
             if exists:
                 raise FileExistsError(f"{path}: editable repository destination is occupied")
-            base = record.base if fixed_base else checkout_base(source, start)
+            if fixed_base:
+                base = record.base
+            else:
+                # A make again after removal keeps the branch work.
+                tip = local_branch_tip(repo, record.branch)
+                base = tip.sha if isinstance(tip, CheckedLocalTip) else checkout_base(source, start)
             record = replace(record, base=base, repo=str(repo), owner=owner, merge_branch=merge_branch, layout=layout)
         if record.stage is MakeStage.DONE:
             record = replace(record, stage=MakeStage.MAKING)
