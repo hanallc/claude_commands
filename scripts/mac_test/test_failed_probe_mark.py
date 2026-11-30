@@ -25,7 +25,7 @@ from scripts.build_queue import admission_protocol as wire, admission_service as
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.build_targets import build_targets, target_config, targets
 from scripts.direct.verify_lint_scope_test_support import VerifyLintScopeFixture
-from scripts.lib.process_group import send_process_group
+from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 from scripts.mac_test import eligibility, mac_test, offload, claim_state
 from scripts.mac_test.offload_test_support import OffloadCommandFixture
@@ -549,14 +549,14 @@ fi
             self.assertEqual(notification.readline(), "ready\n")
         claim, = mac_test.read_claims(mac_test.state_paths("mac"))
 
-        def stop_recovery_group() -> None:
+        if sys.platform == "linux":
+            descriptor = open_descendant_pidfd(claim.record["pid"])
             try:
-                send_process_group(claim.record["pid"], signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-
-        self.addCleanup(stop_recovery_group)
-        os.kill(claim.record["pid"], signal.SIGTERM)
+                signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+            finally:
+                os.close(descriptor)
+        else:
+            os.kill(claim.record["pid"], signal.SIGTERM)
         with (eligibility.state_directory("mac") / "recovery-probe.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
         self.assertEqual(mac_test.read_claims(mac_test.state_paths("mac")), ())

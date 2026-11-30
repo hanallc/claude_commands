@@ -42,7 +42,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import gate, staff
 from scripts.production.staff_test_support import fixture_member
-from scripts.lib.process_group import send_process_group
+from scripts.lib.process_group import fixture_process_lifeline
 from scripts.lib.python_startup.sitecustomize import startup_environment
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -86,7 +86,7 @@ class GuestTests(unittest.TestCase):
             + '# range: 0..\nindex_touch_minutes=60\n'
             + '# whole: 1..\nindex_spill_pages=65536\n')
         _ = (root / 'build_folders.conf').write_text(
-            f'roots.system={root}\nroots.gate={root}\nroots.build={root / "build"}\n'
+            f'roots.system={root}\nroots.build={root / "build"}\nroots.gate={root / "gate"}\n'
             + '# whole: 1..\nnames.suffix_length=8\n'
             + 'names.suffix_characters=abcdefghijklmnopqrstuvwxyz0123456789_\n'
             + 'patterns.legacy-unique={purpose}{suffix}\n'
@@ -296,11 +296,16 @@ class GuestTests(unittest.TestCase):
                         job.process.returncode is None and not job.killed_for):
                     self.assertEqual(ready.recv(5), b'ready')
                     job.started = time.monotonic() - module_limit_s
+            gate_root = Path(os.environ['CONF_DIR']) / 'gate'
+            gate_root.mkdir(exist_ok=True)
             original_run = gate.run_suites
             def run_suites(repo: Path, *, full: bool, machine: gate.WholeMachine,
-                           module_time_limit_s: float) -> gate.GateRun:
+                           suite_location: gate.GateSuiteLocation, module_time_limit_s: float) -> gate.GateRun:
                 self.assertEqual(machine.module_seconds, timings)
-                run = original_run(repo, full=full, machine=machine, module_time_limit_s=module_time_limit_s)
+                # The box suites go under the configured gate root, not the box disk.
+                self.assertEqual(suite_location, gate.GateBoxParent(gate_root))
+                run = original_run(repo, full=full, machine=machine, suite_location=suite_location,
+                                   module_time_limit_s=module_time_limit_s)
                 _ = (root / 'stat').write_text('cpu 500 0 100 20000 5000 0 0 400 20000 20000\n')
                 return run
             with (mock.patch.dict(os.environ, {'GATE_BASEDPYRIGHT': str(types), 'GATE_PYTHON': sys.executable,
@@ -425,7 +430,8 @@ class PairedTrialTests(CostFixture):
         (self.repo / 'scripts/production').mkdir(exist_ok=True)
         _ = (self.repo / 'scripts/production/gate.py').write_text(
             "def test_module_environment(root, environment):\n"
-            + "    return {**environment, 'TMPDIR': str(root), 'TEST_TIMES_OUT': str(root / 'test-times.json')}\n"
+            + "    return {**environment, 'TMPDIR': str(root), 'MERGE_GATE_MODULE_DIR': str(root), "
+            + "'TEST_TIMES_OUT': str(root / 'test-times.json')}\n"
             + "def process_memory_mib(roots):\n"
             + "    return {pid: 0.0 for pid in roots}\n")
         (self.repo / 'config').mkdir(exist_ok=True)
@@ -937,24 +943,23 @@ class Sample(unittest.TestCase):
         tools = self.root / 'network-tools'
         tools.mkdir()
         pids = self.root / 'git-processes.json'
-        group_record = self.root / 'git-process-group'
+        lifeline = self.root / 'git-lifeline'
         fake = tools / 'git'
         _ = fake.write_text(f'''#!{sys.executable}
 import json, os, pathlib, signal, subprocess, sys
 arguments = sys.argv[1:]
 if 'push' in arguments and '--delete' not in arguments:
-    group_record = pathlib.Path({str(group_record)!r})
-    pending_record = group_record.with_suffix('.tmp')
-    pending_record.write_text(str(os.getpgrp()))
-    pending_record.replace(group_record)
+    lifeline = {str(lifeline)!r}
     subprocess.run([{git!r}, *arguments], check=True, stdout=subprocess.DEVNULL)
-    child = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'])
+    child = subprocess.Popen([sys.executable, '-c',
+        'import sys; open(sys.argv[1], "rb").read(1)', lifeline])
     blocked = sorted(int(number) for number in signal.pthread_sigmask(signal.SIG_BLOCK, []))
     pathlib.Path({str(pids)!r}).write_text(json.dumps(dict(group=os.getpid(), child=child.pid, blocked=blocked)))
     os.write(sys.stdout.fileno(), b'R')
     if {interrupt!r}:
         os.kill(os.getppid(), signal.SIGINT)
-    signal.pause()
+    with open(lifeline, 'rb') as control:
+        control.read(1)
 os.execv({git!r}, [{git!r}, *arguments])
 ''')
         fake.chmod(0o700)
@@ -991,7 +996,7 @@ except ProcessLookupError:
 else:
     raise AssertionError('Git process group survived')
 '''
-        try:
+        with fixture_process_lifeline(lifeline):
             reply = subprocess.run([sys.executable, '-c', script, str(self.repo), self.base, self.changed,
                                     str(self.state), str(self.settings), str(pids), str(int(interrupt))],
                                    capture_output=True, text=True,
@@ -1002,12 +1007,6 @@ else:
             if not interrupt:
                 self.assertIn('timed out', reply.stderr)
             self.assertEqual(self.remote_branches(), branches)
-        finally:
-            if group_record.exists():
-                try:
-                    send_process_group(int(group_record.read_text()), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'The test requires a Linux child subreaper')
     def test_hung_push_kills_its_process_group_and_cleans_remote_branch(self) -> None:
