@@ -4267,6 +4267,8 @@ class AdmissionServer:
     def _placement_reading(self, reading: records.QueueRead) -> records.QueueRead:
         reading = self._local_placement_reading(self._placement_wait_reading(reading))
         remote: list[records.RunningStep] = []
+        # The build runs whose current step runs on another machine (List 718).
+        remote_runs: set[tuple[int, str]] = set()
         for key, saved in self.assignments.items():
             assignment = saved.assignment
             report = saved.terminal_report
@@ -4307,6 +4309,8 @@ class AdmissionServer:
                        and isinstance(local, wire.LocalAdmissionContext) and local.sidecar else None)
             counter = progress.read_counter(sidecar) if sidecar is not None else progress.NoCounter()
             use = remote_use.read(sidecar) if sidecar is not None else remote_use.NOT_READ
+            if isinstance(request.run, wire.RunIdentity):
+                remote_runs.add((request.run.pid, request.run.start_time))
             pid: int | records.PidNotRecorded = records.PidNotRecorded()
             if isinstance(evidence, execution_identity.ObservedExecution) and isinstance(evidence.identity, execution_identity.ProcessExecution):
                 pid = evidence.identity.pid
@@ -4325,10 +4329,18 @@ class AdmissionServer:
                 what=identity.what))
         if not remote:
             return reading
+
+        def elsewhere(step: records.RunningStep) -> bool:
+            # One run has one row: the natedev part of a run whose step runs on another machine gets no row.
+            return (isinstance(step.measured, records.UnownedSliceMemory) and isinstance(step.run, LiveBuildRun)
+                    and (step.run.pid, step.run.start_time) in remote_runs)
+
         explained = tuple(records.ExplainedRunningStep(step, records.AdmissionTimeNotRecorded(), 0, 0, 0,
             owner=records.execution_group(step, str(index))) for index, step in enumerate(remote))
-        return replace(reading, view=replace(reading.view, running=(*reading.view.running, *remote)),
-            explanation=replace(reading.explanation, running=(*reading.explanation.running, *explained)))
+        local = tuple(step for step in reading.view.running if not elsewhere(step))
+        local_explained = tuple(entry for entry in reading.explanation.running if not elsewhere(entry.step))
+        return replace(reading, view=replace(reading.view, running=(*local, *remote)),
+            explanation=replace(reading.explanation, running=(*local_explained, *explained)))
 
     def _local_occupancy(self, inputs: records.QueueInputs) -> records.LocalAdmissionOccupancy:
         captured = {row.get("reservation_id"): row for row in inputs.reservations}

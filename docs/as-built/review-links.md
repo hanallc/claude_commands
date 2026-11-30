@@ -1235,6 +1235,7 @@ The menu has three presets.
 A preset click calculates the deadline and hides the item at once.
 **Pick a date…** shows a calendar and a time field in the same menu.
 Review Later and List Park share the date and time picker in `record_table.py`.
+The shared menu and picker use the width of their contents up to the viewport limit.
 Later presets and date Save send words from the box to the record owner.
 Mark read on an Investigation or Bug sends words from the box to the record owner.
 If delivery fails, the card keeps the words and offers **Retry**.
@@ -1762,17 +1763,18 @@ If a save fails, the List reads the item's current tags.
 The editor shows a save error only for the latest edit.
 
 Parked includes items with an active park, no unread answer, and no open Go request.
-Needs me includes each item with an unread answer or an open Go request.
+Needs me includes items that need nate's attention for an unread answer or an open Go request.
 It also includes each unparked item with an unread delivery release.
-Producer answering includes other unparked items with an open question.
-It also includes question items with an open follow-up.
+Producer answering includes each unparked item with an open question that waits for the producer.
+This applies in every state except Closed, including Repaired and Scheduled.
+It also applies to unparked question items with an open follow-up.
 The Producer selection limits which items the chip shows and counts.
 Producer answering uses the Show value `producer-answering`.
 Saved links with `waiting-answer` or `morty-answering` select Producer answering.
 Needs me also includes unparked items in Waiting for nate or Delivered with no open question.
 Working includes other unparked items in New or Working.
 Blocked includes other unparked items in Blocked or Paused.
-Scheduled includes items in the Scheduled state.
+Scheduled includes the other items in the Scheduled state.
 All includes every open item, including parked items and Done items.
 The State cell shows the parking end time or delivery condition under the saved state.
 An unread item shows a dot, and the total counts the unread items.
@@ -2183,6 +2185,8 @@ The server clears that claim without a failure notice.
 If the server cannot start the send for another reason, it clears the claim and logs the error.
 Remove closes the item through `the_list.close` with source `the_list.PAGE_SOURCE`.
 Remove sits at the left edge of the open row above the four-line text box.
+Studio cancels native submission of its feedback forms before the script binds.
+The script blocks clicks in hidden rows and collapsed details.
 Remove saves the exact text from the box as closing words and adds it after the removal line in the notice.
 A blank box uses the short Studio notice and the default closing words.
 Remove accepts a retry if trimming its reason gives the reason in an older receipt.
@@ -2305,6 +2309,12 @@ A Go next-step notice names the item's producer as its recipient.
 The existing sender delivers the notice with its retry and alert rules.
 A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
+Console words use the urgent send route, so they pass a session's review hold.
+A kept message, a queued message, a send with no result header and a busy key leave delivery unconfirmed.
+A question send that stays unconfirmed retries later.
+A Change verdict send that stays unconfirmed after the last try is a failure that alerts.
+A List notice that stays unconfirmed waits for confirmation and recovers.
+A refusal before transport is a failure on every path.
 Tell keeps the parking time.
 Tell moves a Waiting for nate or Delivered item to Working in the same write that saves the feedback.
 Remove hides the item at once and closes it when the save succeeds.
@@ -2535,7 +2545,8 @@ The page title is The Studio.
 The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
 The Tag and Owner chips follow the Producer picture tabs.
-Search sits on the right after the Owner chips and before the Show chips.
+Search sits at the right of the picture tabs when the row has room.
+Search moves below the tabs on phones and in short desktop views.
 The Top priority band follows these filters and scrolls with the page.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
@@ -2732,6 +2743,7 @@ If the asker tries to close it outside **Working**, the List says “Close a que
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
 When the recipients differ, each button names its recipient.
 The browser keeps those words until it receives confirmation of the save.
+If Studio confirms a refusal, it keeps the draft and says that the words were not sent.
 The saved request keeps one delivery record so a retry sends the same words only once.
 The List checks question state changes when it saves the item.
 The Park control for a Working question shows the parking choices and omits the schedule fields.
@@ -3686,6 +3698,11 @@ If the server cannot write the undone mark, the Undo answers 503 and the send st
 A page can read a result again until the sweep deletes it, 10 minutes after the send.
 A New item that waited through a restart gets the stale token answer. The Studio shows it.
 Other pages load a new token and send again, with a new Undo time.
+Studio checks the signed keeper, item and request before it accepts an Undo hold.
+At release, the server uses the hold ID to commit the saved Studio request.
+The release uses the token check from hold admission.
+It still checks the current item state and action requirements.
+Studio refreshes a form that uses an expired key and keeps its draft.
 The `.review-link-` prefix keeps the folder private: a GET of a saved request gets 404.
 An undo needs the console host and origin, as other POST requests do.
 
