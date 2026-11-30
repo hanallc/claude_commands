@@ -27,6 +27,10 @@ builds, 00:16 EST: review_links/test_list_page.py goes to report. testcut owns r
 
 builds, 00:22 EST: "Plan approved; start /unit:direct. Your three calls stand: 1. W (shared helpers) is yours; natest keeps aws_target/* and direct/test_verify_* with their support files. 2. Files under another unit's open change wait, yes. 3. Any product file change comes to me first with its measured gain."
 
+User, via builds, 00:44 EST: "okay that's clear they should be proceed - and if they hit the goal they should just keep going and try to reduce even further - we truly need lower costs." builds note: the Nov 19 number is no longer the end; keep cutting after it. No check removed or made weaker; each gain counts only with its AWS pair.
+
+builds, 00:56 EST: origin/builds holds the held natest deferral 2905da6353. testcut works on a branch from origin/main only, and never merges origin/builds. Before each send, `git merge-base --is-ancestor 2905da6353 <tip>` must exit 1.
+
 > **Status: IMPLEMENTATION PLAN — phased, direct-ready.** Each phase is one round: 11 writers, one for each group, at the same time in one worktree. Each round ends in one AWS measure pair, one --affected run and one checkpoint.
 
 ## Delegation Context
@@ -56,7 +60,7 @@ builds, 00:22 EST: "Plan approved; start /unit:direct. Your three calls stand: 1
 
 ### Numbers
 
-- AWS now (`show.py top --host aws`, 00:10 EST Nov 30): 948 modules, 7,258 median CPU s. Record target: 5,596.7 CPU s (bob, 2026-11-29 14:35). The cut needed: 1,661 CPU s.
+- AWS now (`show.py top --host aws`, 00:10 EST Nov 30): 948 modules, 7,258 median CPU s. Record target: 5,596.7 CPU s (bob, 2026-11-29 14:35). The cut needed: 1,661 CPU s. The record target is a step, not the end: the rounds continue past it while files still gain 3 CPU s or more (user, 00:44 EST).
 - Held by natest: direct/test_verify_* (152 files, 1,590 s), aws_target/ (173 s), production/test_hand_made_guest.py, lib/test_session_move.py, and the support files of these. Held by report: review_links/test_page_frame.py, test_new_item_dialog.py, test_images.py, test_list_page.py.
 - Open to testcut: 748 test files, 5,285 AWS s. A group's goal is the computed cut that brings each grown file back to its Nov 19 ratio (Nov 19 s / now s in test-time-shares.md, applied to AWS s; new files: 30%). The sum is 1,765 AWS s.
 
