@@ -1486,11 +1486,13 @@ def linked_change_answer(item: ReviewItem) -> review_events.ReviewLog | None:
 
 def linked_change_answers(source: review_items.ChangeSource,
                           log: tuple[review_events.ReviewLog, ...]) -> list[review_events.ReviewLog]:
+    question = source.slots.question
+    feedback_reply = (change_page.logged_linked_reply(log, question)
+                      if isinstance(question, change_page.CompletedFeedback) else None)
     feedback_ids = {event.feedback_request_id for event in log
                     if event.feedback_request_id and event.words.casefold().startswith('feedback: ')}
-    answers = [event for event in log if event.words.startswith('Answer: ')
+    answers = [event for event in log if event.words.startswith('Answer: ') and event != feedback_reply
                and change_page.linked_reply_id(event) not in feedback_ids]
-    question = source.slots.question
     if isinstance(question, change_page.AnsweredQuestion) and not isinstance(question, change_page.CompletedFeedback):
         answer_id = question_path.answer_log_id(question.question_id)
         if isinstance(source.answered_at, datetime) and change_page.logged_linked_reply(log, question) is None:
@@ -1580,7 +1582,7 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
         current = None
 
     # Match saved IDs before using log order for older entries.
-    recorded_answers = [entry for entry in linked_change_answers(source, log) if entry != feedback_reply]
+    recorded_answers = linked_change_answers(source, log)
     answers = {question_ids[identity]: entry for entry in recorded_answers
                if (identity := change_page.linked_reply_id(entry)) in question_ids}
     if current is not None and isinstance(question, change_page.AnsweredQuestion):

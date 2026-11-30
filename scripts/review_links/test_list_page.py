@@ -4868,6 +4868,31 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_change_legacy_feedback_reply_has_no_new_answer_mark(self) -> None:
+        with self.studio_linked_changes_fixture() as (_, page, status, _deliveries):
+            page = replace(page, rows=('C1',))
+            words = 'Keep the filter visible.'
+            reply = 'The filter now stays visible.'
+            change_review.record_review_log(page.review_list, 'C1', 'feedback: ' + words, page.production,
+                                            event_time=NOW)
+            request = status.ask(page, 'C1', words, kind='feedback')
+            assert isinstance(request, change_page.QuestionDelivery)
+            answered = status.save_question_answer(page, 'C1', request.question_id, reply, author=OWNER.id)
+            assert isinstance(answered, datetime)
+            change_review.record_review_log(page.review_list, 'C1', 'Answer: ' + reply, page.production, OWNER.id,
+                                            event_time=answered)
+            self.check_studio_linked_changes(r"""
+ turn();
+ row(1).querySelector('.list-toggle').click();
+ await openChange(1);
+ const exchange=change(1).querySelector('[data-change-exchange]');
+ check(exchange?.textContent.includes('Feedback from nate'),'The exchange shows feedback.');
+ check(exchange?.textContent.includes('The filter now stays visible.'),'The exchange shows the reply.');
+ check(!change(1).querySelector('[data-new-answer]'),'The change has no New answer mark.');
+ check(!row(1).querySelector('[data-new-answer]'),'The item has no New answer mark.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_second_question_keeps_the_previous_answer_unread(self) -> None:
         with self.studio_linked_changes_fixture() as (_, page, status, _deliveries):
             self.ask_first_linked_change_question()
@@ -5731,6 +5756,40 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.assertIs(report.kind, the_list.ReportKind.VALIDATION)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_change_check_shows_result_with_a_change_report(self) -> None:
+        with self.studio_linked_changes_fixture() as (item, page, status, _deliveries):
+            key = 'sdlc/C1'
+            _ = the_list.file_change_verdict_report(item.id, key, 'The filters reset.', title=item.title)
+            browser = list_page.change_card_browser(status.root)
+            assert browser is not None
+
+            def detail() -> str:
+                return list_page.saved_action_state(MORTY.id, item.id, status=status,
+                                                    include_detail=True).get('detail_html', '')
+
+            for problem in ('The owner filter resets.', 'The tag filter resets.'):
+                with self.subTest(problem=problem):
+                    change = review_page.read_linked_changes(status.root, {key}, staff.snapshot(), zone=user_zone())[key]
+                    target = review_actions.read_linked_change_target(f'{MORTY.id}/{item.id}', change)
+                    card = review_page.linked_change_fields(change, target, browser)
+                    fields = {name: [value] for name, value in
+                              {**card, 'outcome': 'validate', 'feedback': 'Check the filters.'}.items()}
+                    action = review_page.submit_linked_change(status.root, browser, fields, status)
+                    assert isinstance(action.delivery, change_page.MessageDelivery)
+                    change_page.deliver(action.delivery, status)
+                    self.assertNotIn('<h3>Validation result</h3>', detail())
+                    validation = status.slots(page, 'C1').validation
+                    assert isinstance(validation, change_page.ValidationRequested)
+                    result = change_review.save_verdict(page.review_list, 'C1', 'not works: ' + problem,
+                                                        page.production, validation_id=validation.attempt)
+                    self.assertIsInstance(result, change_review.VerdictSaved)
+                    result_html = re.findall(r'<h3>Validation result</h3><p>(.*?)</p>', detail())
+                    self.assertEqual(result_html, ['not works: ' + problem])
+
+            report = the_list.load(MORTY.id, item.id).report
+            self.assertEqual(report, the_list.ListReport(the_list.ReportKind.CHANGE, key, 'The filters reset.'))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_list_shows_the_validation_result_for_a_change_in_changes(self) -> None:
         with self.studio_linked_changes_fixture() as (item, page, status, _deliveries):
             key = 'sdlc/C1'
@@ -5779,7 +5838,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
   check(thumb(1,'not works').getAttribute('aria-pressed')==='true','The question keeps the failed verdict selected.');
  }
 """)
-            self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.DELIVERED)
+            self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.WORKING)
             self.answer_linked_change(page, status, 'C1', 'The owner filter resets.')
             self.check_studio_linked_changes(r"""
  turn();
@@ -5839,6 +5898,23 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
   await ready(()=>!change(1).querySelector('summary [data-new-answer]'),'the item Mark read');
  }
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_change_answer_sets_the_studio_tab_badge(self) -> None:
+        with self.studio_linked_changes_fixture() as (item, page, status, _deliveries):
+            _ = the_list.mark_read(MORTY.id, item.id, source='nate')
+            self.ask_first_linked_change_question()
+            pages = (console.ConsolePage('studio', 'Studio', 'clapperboard', 'Studio',
+                                        console.AvailablePage(studio_page.PAGE_PATH), list_page.waiting_updates),)
+            self.assertEqual(console.news(status.root, pages, 'studio'), ())
+            self.assertEqual(console.news(status.root, pages, 'review'), ())
+
+            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.assertEqual(console.news(status.root, pages, 'review'), ('studio',))
+
+            fields = self.rendered_list_read(the_list.load(MORTY.id, item.id), status)
+            _ = list_page.save_action(status.root, urlencode(fields), status)
+            self.assertEqual(console.news(status.root, pages, 'review'), ())
 
     def ask_first_linked_change_question(self) -> None:
         self.check_studio_linked_changes(r"""

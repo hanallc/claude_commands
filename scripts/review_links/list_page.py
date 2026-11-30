@@ -326,10 +326,14 @@ def parked_for_delivery(item: the_list.ListItem) -> bool:
             and item.state not in (the_list.ItemState.CLOSED, the_list.ItemState.DONE))
 
 
-def waiting_updates(_request: console.NewsRequest) -> frozenset[str]:
+def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
     """Identify each unread update by its record and time."""
+    entries = records(include_closed=True)
+    keys = {key for entry in entries if entry.item.state is not the_list.ItemState.CLOSED
+            for key in entry.item.reviews if change_review.split_row_key(key) is not None}
+    changes = review_page.read_linked_changes(request.root, keys, staff.snapshot(), zone=user_zone()) if keys else {}
     updates: set[str] = set()
-    for entry in records(include_closed=True):
+    for entry in entries:
         item = entry.item
         replies = the_list.unread_answer_ids(item)
         if isinstance(item.native_question, the_list.NativeQuestionItem) and replies:
@@ -338,6 +342,9 @@ def waiting_updates(_request: console.NewsRequest) -> frozenset[str]:
         elif (item.state not in (the_list.ItemState.CLOSED, the_list.ItemState.SCHEDULED)
               and isinstance(item.unread_since, datetime) and (not parked_for_delivery(item) or replies)):
             updates.add(f"{entry.key}/{item.unread_since.isoformat()}")
+        if changes and item.state is not the_list.ItemState.CLOSED:
+            for key, answer in item_changes(entry, changes).unread_answers().items():
+                updates.add(f"{entry.key}/{key}/{change_answer_revision(answer)}")
     return frozenset(updates)
 
 
@@ -1457,10 +1464,8 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
         return ''
     rows: list[str] = []
     closed = 0
-    result = ''
     for change, target in changes.items:
-        if isinstance(item.report, the_list.ListReport) and item.report.evidence_key == change.key:
-            result = validation_result(item.report, item.number, change)
+        result = linked_validation_result(item, change)
         key = html.escape(change.key, quote=True)
         identity = html.escape(f'{target.keeper}-{target.item}-{change.key}', quote=True)
         verdict = review_page.linked_change_verdict(change)
@@ -1485,8 +1490,9 @@ def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, br
                     + html.escape(change.title) + '</span>' + marker
                     + '</summary><div data-change-card></div></details>'
                     + f'<form hidden data-change-quick="{fields}"></form><div class="change-verdicts">' + pending + buttons
-                    + '</div><span class="change-notice" role="status" data-change-notice hidden></span></li>')
-    body = '<ul>' + ''.join(rows) + '</ul>' + result
+                    + '</div><span class="change-notice" role="status" data-change-notice hidden></span>'
+                    + result + '</li>')
+    body = '<ul>' + ''.join(rows) + '</ul>'
     revision = hashlib.sha256(body.encode()).hexdigest()[:16]
     return (f'<section class="list-changes" data-changes-revision="{revision}">'
             + f'<h3>Changes · {closed} of {len(rows)} closed</h3>' + body + '</section>')
@@ -1606,6 +1612,21 @@ def validation_result(report: the_list.ListReport, number: int, review: review_i
     if report.kind is the_list.ReportKind.VALIDATION and (
             problem := review_items.validation_problem(review, number, report.validation_log)):
         return review_page.section('Validation result', problem)
+    return ''
+
+
+def linked_validation_result(item: the_list.ListItem, change: review_items.ReviewItem) -> str:
+    """Show the result of the latest check for this change."""
+    source = change.source
+    assert isinstance(source, review_items.ChangeSource)
+    log = review_events.decode(source.row.get('Review log', ''))
+    for index in range(len(log) - 1, -1, -1):
+        event = log[index]
+        if event.who == 'nate' and event.words.partition(':')[0] == 'validate':
+            problem = review_items.validation_problem(change, item.number, review_items.ValidationLogStart(index + 1))
+            return review_page.section('Validation result', problem) if problem else ''
+    if isinstance(item.report, the_list.ListReport) and item.report.evidence_key == change.key:
+        return validation_result(item.report, item.number, change)
     return ''
 
 
