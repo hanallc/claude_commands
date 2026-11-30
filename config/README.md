@@ -38,6 +38,8 @@
    Put `# whole: A..B` or `# range: A..B` directly above each numeric key.
    Use `# one of: a, b` for a closed text choice.
    Use `# agent: claude` or `# agent: codex` to check an `agent[:effort]` value against that family in `config/models.conf`.
+   Use `# text: <form>` to state the form of a text value. Its reader checks the form; `conf.py` does not.
+   A text value that looks like a number, such as a color or an account ID, needs this line directly above it.
 7. **One reader.** Use `conf.read(stem)` in Python and `conf_value` in shell.
    Read values at use on each pass.
    Keep cached values within the pass and define defaults in config.
@@ -125,6 +127,9 @@ Global agent registry with three layers: `[assignments]` maps each function to
 an agent family; `[<function>.<family>]` maps each subtask to an
 `agent[:effort]` row; and `[<family>.agents]` catalogs each valid agent and its
 allowed efforts. Omit `:effort` to use the agent CLI's default.
+
+Each `[section]` line comes before the comment of its first key block.
+A registry write adds the first row of a section below that comment.
 
 `config/models.conf` is the shared registry on both machines; there is no
 local override file. `/default_models` and `/showrunner:effort` write the edit live at once,

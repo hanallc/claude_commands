@@ -16,7 +16,7 @@ from scripts.build_queue import first_step, memory_feed, placement, queue_place,
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, Exchange, GIB, ScriptedTransport, admitted_reply, publish_fixture_view, reply_bytes,
 )
-from scripts.build_queue.admission_wire import REPLACED_REASON
+from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON
 from scripts.build_queue.placement_test_support import local_candidate, placement_request
 from scripts.lib import build_folders
 from scripts.lib.build_copies import CopyQueuePosition
@@ -25,6 +25,7 @@ from scripts.message.session_send_test_support import forbid_real_sender
 UNIT_LINE = "Replaced: a newer run of queue took the place of this run."
 NO_UNIT_LINE = "Replaced: a newer run of this unit took the place of this run."
 OTHER_REASON = "fixture refusal"
+NAMED_REASON = NAMED_MACHINES_RULE + " This run names natedev, and the caller is the unit verify."
 
 
 def setUpModule() -> None:
@@ -110,6 +111,24 @@ class ReplacedClientTests(unittest.TestCase):
                 status = client.main([*arguments, *(["--pinned-refusals"] if pinned else [])])
             self.assertEqual(status, 2)
             self.assertEqual(errors.getvalue(), errors_text)
+            self.assertEqual(output.getvalue(), output_text)
+
+    def test_a_named_machine_refusal_reads_as_the_rule_not_an_outage(self) -> None:
+        with AdmissionFixture() as fixture:
+            answer_with(fixture, Exchange(reply_bytes(wire.Refused(NAMED_REASON))))
+            with redirect_stderr(io.StringIO()) as errors, self.assertRaises(client.NamedMachinesRefused) as refused:
+                _ = client.request_placement(placement_request(fixture))
+            self.assertEqual(refused.exception.reason, NAMED_REASON)
+            self.assertEqual(errors.getvalue(), NAMED_REASON + "\n")
+        arguments = ["place-step", "--since", "1", "--assignment-file", "/nonexistent/assignment.json"]
+        for pinned, output_text in ((False, ""), (True, f"refused\t{NAMED_REASON}\n")):
+            with self.subTest(pinned=pinned), \
+                 mock.patch.dict(os.environ, {client.RESERVED_STEP_ENV: ""}), \
+                 mock.patch.object(client, "_place_step", side_effect=client.NamedMachinesRefused(NAMED_REASON)), \
+                 redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output:
+                status = client.main([*arguments, *(["--pinned-refusals"] if pinned else [])])
+            self.assertEqual(status, 2)
+            self.assertEqual(errors.getvalue(), "")
             self.assertEqual(output.getvalue(), output_text)
 
     def test_step_job_client_refuses_with_the_replaced_line_not_the_failure_text(self) -> None:

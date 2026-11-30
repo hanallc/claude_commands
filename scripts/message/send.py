@@ -6542,11 +6542,11 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
     identity = staff.StaffId(key.value)
     with review_hold.pause_lock(identity):
         row = staff.authority_snapshot().by_id(identity)
-        if (row is None or row.kind != "producer" or isinstance(row.exited, staff.Exited)
-                or isinstance(row.retirement, staff.RetiredProducer)):
-            return Result("failed", f"staff ID {key.value} has no current producer")
-        _ = review_hold.import_legacy_review(key, str(row.current_session), release_now=False)
-        return release_saved_batch(key, FixedStaffLookup(identity, "producer"),
+        if (row is None or isinstance(review_hold.batch_wait(row.kind), review_hold.NoBatchWait)
+                or isinstance(row.exited, staff.Exited) or isinstance(row.retirement, staff.RetiredProducer)):
+            return Result("failed", f"staff ID {key.value} has no current producer or showrunner")
+        _ = review_hold.import_legacy_review(key, str(row.current_session), release_now=row.kind != "producer")
+        return release_saved_batch(key, FixedStaffLookup(identity, row.kind),
                                    review_hold.director_pause(row, directory=STATE), urgent_id=urgent_id)
 
 
@@ -6616,7 +6616,7 @@ def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: Recipi
 
 def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableRecipient,
                        attempt: StableRecipient, started: datetime, window: timedelta | None, *,
-                       urgent: bool) -> Result:
+                       urgent: bool, wait: review_hold.BatchWait = review_hold.BatchWait.GROUP) -> Result:
     batch_key = review_hold.BatchRecipientKey(str(row.id))
     try:
         if not urgent:
@@ -6644,7 +6644,7 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
         replace_reserved_key = (isinstance(reservation, review_hold.ReservedMessageBatch)
                                 and batch_can_merge_urgent(reservation))
         kept = review_hold.keep_producer_message(batch_key, saved, urgent=urgent,
-                                                 replace_reserved_key=replace_reserved_key)
+                                                 replace_reserved_key=replace_reserved_key, wait=wait)
         if isinstance(kept, review_hold.AlreadyKeptForReview):
             return Result("skipped", ONCE_ACCEPTED if message.once_per_key else
                           f"key {message.key!r} is already held for {row.name}")
@@ -6826,7 +6826,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     window = (timedelta(minutes=options.repeat_minutes) if options.repeat_minutes is not None
               else emergency_lifetime() if emergency else None)
     director = _receiving_director(route, recipient, member, membership)
-    if isinstance(director, staff.StaffRow) and director.kind == "producer":
+    wait = review_hold.batch_wait(director.kind) if isinstance(director, staff.StaffRow) else review_hold.NoBatchWait.DIRECT
+    if isinstance(director, staff.StaffRow) and isinstance(wait, review_hold.BatchWait):
         message = replace(message, producer_repeat_aliases=(staff_queue_key(director.id),))
     pause_delivery = PauseDelivery.ORDINARY if options.urgent else _pause_delivery(message)
     keyed_pause = pause_delivery in (PauseDelivery.CONTINUATION, PauseDelivery.FOLLOWUP)
@@ -6879,7 +6880,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                 if pause_delivery is PauseDelivery.ORDINARY:
                     if isinstance(member, staff.StaffRow) and member.id != director.id:
                         return Result("failed", "the pause recipient differs from the requested member")
-                    if director.kind == "producer" and not batch_delivery:
+                    if isinstance(wait, review_hold.BatchWait) and not batch_delivery:
                         batch_key = review_hold.BatchRecipientKey(str(director.id))
                         _ = release_producer_batch(batch_key)
                         if key is not None and review_hold.producer_key_is_saved(batch_key, key):
@@ -6925,19 +6926,22 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     if isinstance(route, (RecipientClosed, RecipientAbsent)):
         return route.as_result()
     if batch_delivery and not legacy_delivery and (not isinstance(director, staff.StaffRow)
-                           or director.kind != "producer"
+                           or isinstance(wait, review_hold.NoBatchWait)
                            or isinstance(route, (QueuedStaffRecipient, RecipientLookupFailed, RemoteDelivery))
                            or isinstance(plan, SessionIdWithoutLiveRecipient)):
         return Result("retry", "the producer has no live local transport")
+    batch_key = review_hold.BatchRecipientKey(str(director.id)) if isinstance(director, staff.StaffRow) else None
     if (not batch_delivery and pause_delivery is PauseDelivery.ORDINARY
-            and isinstance(director, staff.StaffRow) and director.kind == "producer"):
+            and isinstance(director, staff.StaffRow) and batch_key is not None
+            and (wait is review_hold.BatchWait.GROUP or wait is review_hold.BatchWait.WHILE_TYPING and (
+                review_hold.typing_recent(batch_key, started.timestamp())
+                or review_hold.has_producer_batch(batch_key)))):
         urgent = options.urgent or text.startswith(review_hold.URGENT_PREFIX)
-        batch_key = review_hold.BatchRecipientKey(str(director.id))
         if not urgent or review_hold.has_producer_batch(batch_key):
             producer_recipient = (stable if isinstance(options.recipient_identity, LogicalRecipientIdentity)
                                   else StableRecipient(staff_queue_key(director.id)))
             result = keep_producer_send(message, director, producer_recipient, attempt_recipient, started, window,
-                                        urgent=urgent)
+                                        urgent=urgent, wait=wait)
             address = f"{CODEX_PREFIX if isinstance(route, (CodexPaneRecipient, CodexSessionRecipient))
                           else SESSION_PREFIX}{director.current_session}"
             if not options.no_accounting:
@@ -6951,7 +6955,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     remote_producer = (isinstance(route, RemoteDelivery)
                        and isinstance(remote_member, staff.StaffRow) and remote_member.kind == "producer")
     legacy_aliases = () if typed_recipient else (destination, stable.value)
-    if isinstance(director, staff.StaffRow) and director.kind == "producer":
+    if isinstance(director, staff.StaffRow) and isinstance(wait, review_hold.BatchWait):
         legacy_aliases = (*legacy_aliases, staff_queue_key(director.id))
     pane_aliases: tuple[str, ...] = ()
     if isinstance(route, CodexPaneRecipient):
