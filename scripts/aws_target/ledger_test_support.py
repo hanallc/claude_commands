@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+import json
 import os
 import re
 from decimal import Decimal
@@ -224,6 +225,22 @@ def charge_readings(start: int, end: int, usd: Decimal, query_usd: Decimal) -> t
                                   usd, Decimal(0), query_usd if at + 86400 == end else Decimal(0),
                                   (ledger.UsageTypeCost('USE2-SpotUsage:m7a.4xlarge', usd),), False)
                  for at in range(start, end, 86400))
+
+
+def write_settled_bill(state: Path, reading: ledger.ChargeRead, settings_path: Path) -> None:
+    """Write enough unchanged bill reads after the period end."""
+    settings = conf.read(settings_path)
+    count = settings.whole('cost_explorer_unchanged_reads')
+    interval = max(1, settings.whole('cost_explorer_interval_seconds'))
+    first = reading.at - (count - 1) * interval
+    if first < reading.period_end:
+        raise AssertionError('The first bill read must follow the period end')
+    record = ledger.charge_record(reading)
+    record['amount_reads'] = [{'at': first + index * interval, 'actual_usd': str(reading.actual_usd)}
+                              for index in range(count)]
+    charges = state / 'charges'
+    charges.mkdir(exist_ok=True)
+    _ = (charges / f'{reading.day}.json').write_text(json.dumps(record))
 
 
 class AwsSettingsFixture(unittest.TestCase):

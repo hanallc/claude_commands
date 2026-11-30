@@ -2,9 +2,10 @@
 from __future__ import annotations
 from scripts.lint.memory_test_support import write_config_fixture
 
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -23,8 +24,8 @@ from scripts.buildlog.test_index import use_test_log
 
 use_test_log()
 
-from scripts.aws_target import ledger, measurement, run_cost
-from scripts.aws_target.ledger_test_support import account_fixture_path, numeric_settings
+from scripts.aws_target import config as aws_config, ledger, measurement, run_cost
+from scripts.aws_target.ledger_test_support import account_fixture_path, numeric_settings, write_settled_bill
 from scripts.aws_target.measurement_test_support import DAY, MIDNIGHT, NOW, MeasurementFixture, narrow, read_only_evidence
 
 
@@ -47,9 +48,10 @@ class AwsReportTests(MeasurementFixture):
         _ = cast(object, self.enterContext(mock.patch.object(store, "host_name", return_value="natedev")))
         _ = cast(object, self.enterContext(mock.patch.object(time, "time", return_value=float(NOW))))
 
-    def render(self, day: str = DAY) -> str:
+    def render(self, day: str = DAY, *, allow_private_history: bool = False) -> str:
         _ = index.update()
-        with closing(index.read_only()) as connection, read_only_evidence(self, self.root):
+        with (closing(index.read_only()) as connection,
+              read_only_evidence(self, self.root, allow_private_history=allow_private_history)):
             output = report.report(connection, day)
         return output
 
@@ -199,6 +201,7 @@ class AwsReportTests(MeasurementFixture):
         self.assertIn('**Today (UTC 2026-01-15, estimate): $2.00 of the $20.00 daily limit. 0 gate runs.**', output)
 
     def test_aws_section_groups_bill_and_today_estimate_with_notes(self) -> None:
+        numeric_settings(self.settings, {'cost_explorer_interval_seconds': '1'})
         spends = (
             ledger.DailySpend('2026-01-14', 'AWS bill', (
                 ledger.SpendGroupCost('gate compute at 32 CPU', Decimal('.30')),
@@ -212,13 +215,11 @@ class AwsReportTests(MeasurementFixture):
                 ledger.SpendGroupCost('storage', Decimal('.20')),
                 ledger.SpendGroupCost('public IPv4', Decimal('.03')),
                 ledger.SpendGroupCost('other', Decimal('.02'))), 2, Decimal('.04')))
-        charges = self.state / 'charges'
-        charges.mkdir(exist_ok=True)
         reading = ledger.ChargeRead('2026-01-14', NOW, MIDNIGHT - 86400, MIDNIGHT,
             Decimal('1.10'), Decimal(0), Decimal('.02'), (
                 # A us-east-1 usage type has no region prefix; the runs have no region, so they ran in the home region.
                 ledger.UsageTypeCost('SpotUsage:m7a.8xlarge', Decimal('.30'), Decimal('.1'), 'Hrs'),))
-        _ = (charges / '2026-01-14.json').write_text(json.dumps(ledger.charge_record(reading)))
+        write_settled_bill(self.state, reading, self.settings)
         events: list[dict[str, object]] = []
         for attempt, mode, at, box_s, gate_s in (
             ('merge-bill', 'gate', MIDNIGHT - 3600, 120, 60),
@@ -301,6 +302,7 @@ class AwsReportTests(MeasurementFixture):
 
     def test_gate_type_comparison_uses_finished_times_and_billed_days_in_the_window(self) -> None:
         numeric_settings(self.root / 'aws_target.conf', {'gate_type_window_days': '2'})
+        numeric_settings(self.settings, {'cost_explorer_interval_seconds': '1'})
         launches: list[dict[str, object]] = []
         for attempt, size, mode, at, box_s, gate_s in (
             ('merge-m', 'm7a.8xlarge', 'gate', MIDNIGHT - 3600, 100, 60),
@@ -326,8 +328,6 @@ class AwsReportTests(MeasurementFixture):
             {'time': NOW, 'instance_type': 'refused.8xlarge', 'mode': 'targeted-test', 'result': 'refused',
              'error_code': 'InsufficientSpotCapacity', 'region': 'us-east-2'}))
         _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in reversed(launches)))
-        charges = self.state / 'charges'
-        charges.mkdir(exist_ok=True)
         usage = (ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal('.20'), Decimal('.25'), 'Hrs'),
                  ledger.UsageTypeCost('USW2-SpotUsage:m7a.8xlarge', Decimal('.10'), Decimal('.25'), 'Hrs'),
                  ledger.UsageTypeCost('USE2-SpotUsage:c7a.8xlarge', Decimal('.90'), Decimal('.5'), 'Hrs'),
@@ -336,7 +336,7 @@ class AwsReportTests(MeasurementFixture):
             at = MIDNIGHT - days_ago * 86400
             day = datetime.fromtimestamp(at, UTC).date().isoformat()
             reading = ledger.ChargeRead(day, NOW, at, at + 86400, Decimal('11.20'), Decimal(0), Decimal(0), usage)
-            _ = (charges / f'{day}.json').write_text(json.dumps(ledger.charge_record(reading)))
+            write_settled_bill(self.state, reading, self.settings)
         output = self.render()
         # The runs launched in us-east-2, so the USW2 bill goes to no run.
         self.assertIn('| Machine type | Gates | Targeted tests | All runs |', output)
@@ -413,7 +413,7 @@ class AwsReportTests(MeasurementFixture):
              'reason': 'fixture ' * 100},
         ]
         _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in events))
-        comparison = aws_report.gate_type_report(self.state, DAY, 1)
+        comparison = aws_report.gate_type_report(self.state, DAY, 1, settlement=aws_config.read_settings(self.settings))
         lines = [line for line in comparison.tables if line.startswith('- Cloud gate uses natedev:')]
         self.assertEqual(len(lines), 2)
         self.assertIn('Reason unavailable', lines[0])
@@ -426,7 +426,7 @@ class AwsReportTests(MeasurementFixture):
             {'time': NOW - 120, 'attempt': 'one', 'instance_type': 'm7a.8xlarge', 'mode': 'test-affected', 'result': 'launched'},
             {'time': NOW, 'attempt': 'one', 'instance_type': 'm7a.8xlarge', 'mode': 'test-affected', 'result': 'finished', 'gate_s': 60}]
         _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in launches))
-        comparison = aws_report.gate_type_report(self.state, DAY, 14)
+        comparison = aws_report.gate_type_report(self.state, DAY, 14, settlement=aws_config.read_settings(self.settings))
         lines = comparison.tables
         self.assertIn('| m7a.8xlarge | — | not billed yet (1) | not billed yet (1) |', lines)
         self.assertFalse(any(line.startswith('| All types |') for line in lines))
@@ -435,11 +435,37 @@ class AwsReportTests(MeasurementFixture):
 
     def test_gate_type_comparison_uses_shared_files_without_a_steps_query(self) -> None:
         with read_only_evidence(self, self.root):
-            comparison = aws_report.gate_type_report(self.state, DAY, 14)
+            comparison = aws_report.gate_type_report(self.state, DAY, 14,
+                                                   settlement=aws_config.read_settings(self.settings))
         lines = comparison.tables
         self.assertIn('| Machine type | Gates | Targeted tests | All runs |', lines)
         self.assertIn('| All shown days | 0 | — | — | 0 | — | — | — |', lines)
         self.assertIn('UTC 2026-01-02 through 2026-01-15 (14 days)', comparison.source)
+
+    def test_gate_type_comparison_keeps_unbilled_rows_when_account_settings_are_unreadable(self) -> None:
+        numeric_settings(self.root / 'aws_target.conf', {'gate_type_window_days': '2'})
+        numeric_settings(self.settings, {'cost_explorer_interval_seconds': '1'})
+        size = 'm7a.8xlarge'
+        run = {'attempt': 'fixture', 'instance_type': size, 'region': 'us-east-2', 'mode': 'gate'}
+        launches = [{**run, 'time': MIDNIGHT - 3600, 'result': 'launched'},
+                    {**run, 'time': MIDNIGHT - 3480, 'result': 'finished', 'gate_s': 60}]
+        _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in launches))
+        bill = ledger.ChargeRead('2026-01-14', MIDNIGHT + 1, MIDNIGHT - 86400, MIDNIGHT,
+                                 Decimal(1), Decimal(0), Decimal(0),
+                                 (ledger.UsageTypeCost(f'USE2-SpotUsage:{size}', Decimal(1), Decimal(1), 'Hrs'),))
+        write_settled_bill(self.state, bill, self.settings)
+        self.assertIn(f'| {size} | $1.0000 per run (1) |', self.render())
+
+        missing_home = self.root / 'no-account'
+        account_environment = {'HOME': str(missing_home), 'BUILD_TARGETS_STATE_DIR': str(self.state.parent)}
+        errors = StringIO()
+        with mock.patch.dict(os.environ, account_environment), redirect_stderr(errors):
+            output = self.render(allow_private_history=True)
+        self.assertIn(f'| {size} | not billed yet (1) | — | not billed yet (1) |', output)
+        self.assertIn('| 2026-01-14 | 1 | 1m 0s | 2m 0s | 0 | — | — | not billed yet |', output)
+        self.assertNotIn('Gate type comparison unavailable', output)
+        self.assertIn('AWS bill settlement unavailable', errors.getvalue())
+        self.assertIn(str(account_fixture_path(missing_home)), errors.getvalue())
 
     def test_gate_type_comparison_with_malformed_evidence_preserves_the_report(self) -> None:
         self.write_records(self.local_step('comparison-evidence', 60, 10))

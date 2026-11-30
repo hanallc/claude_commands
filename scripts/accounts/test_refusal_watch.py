@@ -1168,6 +1168,29 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertIn(f"{head.to} has no sign-in on this machine", job.text)
         self.assertNotIn("@", job.text)
 
+    def test_non_fable_move_stays_queued_when_the_destination_has_current_five_hour_zero(self) -> None:
+        path = self.groups()
+        head = self.low_rule(target="claude3")
+        self.next_entries(head)
+        _ = write_config_fixture(conf.path("accounts"), "claude_credit_accounts=none\n")
+        read_members = refusal_watch._action_group_members  # pyright: ignore[reportPrivateUsage]
+
+        def exhaust_destination() -> dict[accounts.ClaudeGroup, list[accounts.LiveGroupMember]]:
+            self.reading(TARGET_LOGIN, 80, five=0)
+            return read_members()
+
+        for change_during_pass in (False, True):
+            with self.subTest(change_during_pass=change_during_pass):
+                self.reading(TARGET_LOGIN, 80, five=50 if change_during_pass else 0)
+                with (patch.object(accounts, "group_model_families", return_value=frozenset()),
+                      patch.object(refusal_watch, "_action_group_members", side_effect=exhaust_destination) as members):
+                    lines = refusal_watch.run_auto_moves(NOW)
+                self.assertEqual(members.call_count, int(change_during_pass))
+                self.assertTrue(any("5-hour 0% left" in line for line in lines), lines)
+                self.assertEqual(stored_group_labels(path)["units"], "claude1")
+                self.assertEqual(next_moves.read_next_moves(), (head,))
+                self.assertEqual(self.moves.calls, [])
+
     def test_second_group_stays_queued_when_its_sign_in_expires_during_the_pass(self) -> None:
         path = self.groups(showrunners="claude1")
         _ = self.owner("unit", host="unit")

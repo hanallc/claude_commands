@@ -2406,6 +2406,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
         if set(query) == {"capture_key"} and len(query["capture_key"]) == 1:
             return self.new_item_preview(query["capture_key"][0])
+        if set(query) == {"request_id"} and len(query["request_id"]) == 1:
+            self.new_item_filed(query["request_id"][0])
+            return None
         selected = query.get("page", [])
         if query and (set(query) != {"page"} or len(selected) != 1 or selected[0] not in page_frame.OWNER_PAGES):
             self.json_response(400, {"error": "Open the dialog from a console page owner."})
@@ -2439,6 +2442,29 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             fields.update(token="", send_disabled="Sending is off on a practice List.")
         self.json_response(200, fields)
         return None
+
+    def new_item_filed(self, request_id: str) -> None:
+        """Read the filing receipt for one browser draft."""
+        if (self.headers.get("X-New-Item-Route") != "producer"
+                or not self.same_origin() or self.tailscale_refusal()):
+            self.json_response(403, {"error": "Open the dialog from a console page owner."})
+            return
+        if not (review_submissions.is_draft_id(request_id) or new_item_dialog.SCHEDULED_DRAFT_ID.fullmatch(request_id)):
+            self.json_response(400, {"error": "The New item request ID is invalid."})
+            return
+        try:
+            folder = review_submissions._request_folder(request_id)  # pyright: ignore[reportPrivateUsage]
+            index = review_submissions._draft_index(folder)  # pyright: ignore[reportPrivateUsage]
+            for location in (index, folder):
+                receipt = review_submissions._read_location_hint(location, receipt_only=True)  # pyright: ignore[reportPrivateUsage]
+                if isinstance(receipt, (review_submissions.NativeSubmissionDestination, review_submissions.ListItemDestination)):
+                    self.json_response(200, {"filed": True})
+                    return
+        except (OSError, ValueError) as error:
+            print(f"review-links New item receipt: {error}", file=sys.stderr)
+            self.json_response(503, {"error": "The New item receipt is unavailable."})
+            return
+        self.json_response(200, {"filed": False})
 
     def new_item_preview(self, capture_key: str) -> BinaryIO | None:
         tokens = self.headers.get_all("X-Review-Token", [])
@@ -2545,8 +2571,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 check_live_body_size()
             if "page_capture" in fields:
                 key = new_item_dialog.read_capture_key(fields["capture_key"]) if "capture_key" in fields else ""
-                self.new_item_capture(new_item_dialog.read_live_page_capture(fields["page_capture"], limits=limits.capture), key,
-                                      limit=limits.active_captures)
+                capture = new_item_dialog.read_live_page_capture(fields["page_capture"], limits=limits.capture)
+                self.new_item_capture(capture, key, limit=limits.active_captures)
                 return
             if "discard_capture" in fields:
                 server.page_captures.discard(new_item_dialog.read_capture_key(fields["discard_capture"]))
@@ -2993,8 +3019,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def signed_review_save(self, fields: dict[str, list[str]]) -> bool:
         server = cast(ReviewLinksServer, self.server)
         key, token = (fields[field][0] for field in ('row', 'token'))
-        browser = change_page.ReviewBrowser(*change_browser.browser_manifest(
-            change_page.console_folder(server.review_cache.root)))
+        try:
+            browser = change_page.ReviewBrowser(*change_browser.browser_manifest(
+                server.review_cache.root / change_page.CONSOLE_FOLDER))
+        except FileNotFoundError:
+            return False
         return token.isascii() and secrets.compare_digest(token, change_browser.row_token(browser, key))
 
     def review_failure_fields(self, reason: str, key: str | list_page.ListActionRequest,
@@ -3750,15 +3779,21 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def list_post(self) -> None:
         """Save a List item action before the shared sender starts."""
         server = cast(ReviewLinksServer, self.server)
+        replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
+        commit = self.headers.get(send_hold.LIST_COMMIT_HEADER)
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 100000:
                 raise ValueError("invalid List request size")
             body = self.rfile.read(length).decode("utf-8")
+            if commit is not None:
+                accepted = server.send_holds.take_list_commit(body, self.path, commit) if replay else None
+                if accepted is None:
+                    raise ValueError("The List send does not match an accepted hold.")
+                body = accepted.decode("utf-8")
         except ValueError as error:
             self.browser_failure(400, str(error), error)
             return
-        replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
         attempt = self.review_save_attempt()
         if replay:
             original, separator, held_attempt = body.rpartition("&failure_attempt=")
@@ -3771,10 +3806,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if admission is not ReviewSaveAdmission.ACCEPTED:
                 self.review_attempt_reply(admission)
                 return
-            self.save_list_action(server, body, fields, attempt)
+            self.save_list_action(server, body, fields, attempt, accepted_hold=commit is not None)
 
     def save_list_action(self, server: ReviewLinksServer, body: str, fields: dict[str, list[str]],
-                         attempt: str) -> None:
+                         attempt: str, *, accepted_hold: bool) -> None:
         fixture = server.mode is ServerMode.LIST_FIXTURE
         action = fields.get("action", [""])[0]
         hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE
@@ -3790,7 +3825,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 submission, current = list_page.save_action(
                     server.root, body, server.delivery_status,
                     review_records=server.list_review_records(), include_detail=True,
-                    top_priority=list_page.TopPriority.SHOWN)
+                    accepted_hold=accepted_hold, top_priority=list_page.TopPriority.SHOWN)
         except the_list.RepairCheckRefused as error:
             if fields.get("action") == [the_list.ReportVerdict.NOT_FIXED]:
                 receipt = list_page.NotFixedReceipt(request=error.request, state=list_page.NotFixedReceiptState.REFUSED)
@@ -4064,17 +4099,21 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         def waiting_review(request: console.NewsRequest) -> frozenset[str]:
             return review_page.waiting_items(request, snapshot=server.review_cache.get())
 
+        def read_items() -> console.NewsItemSets:
+            item_pages: list[console.ConsolePage] = []
+            for page in pages:
+                if page.items is review_page.waiting_items:
+                    page = replace(page, items=waiting_review)
+                elif page.items is images.waiting_images:
+                    page = replace(page, items=partial(images.waiting_images, status=server.delivery_status))
+                item_pages.append(page)
+            return console.read_news_items(server.root, tuple(item_pages))
+
         try:
             length = int(self.headers.get("Content-Length", "0"))
             opened = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True).get("open", [])
-            pages: list[console.ConsolePage] = []
             with server.staff_read_scope():
-                for page in console.read_pages():
-                    if page.items is review_page.waiting_items:
-                        page = replace(page, items=waiting_review)
-                    elif page.items is images.waiting_images:
-                        page = replace(page, items=partial(images.waiting_images, status=server.delivery_status))
-                    pages.append(page)
+                pages = console.read_pages()
                 if len(opened) != 1:
                     raise ValueError("name one console page or none")
                 identities = {page.identity for page in pages}
@@ -4084,7 +4123,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 # Rebuilds has no navigation entry, so its request uses an empty name.
                 if identity and identity != "settings" and identity not in identities:
                     raise ValueError("name one console page or none")
-                fresh = console.news(server.root, tuple(pages), identity)
+                fresh = server.news_items.report(pages, identity, read_items=read_items)
         except ValueError as error:
             self.browser_failure(400, "Name one console page.", error)
             return
@@ -4191,7 +4230,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             server = cast(ReviewLinksServer, self.server)
             server.review_attempts.finish(attempt, RefusedReviewSave(status, reason, attempt))
             fields['failure_attempt'] = attempt
-        self.json_response(status, fields)
+        marker = send_hold.HoldHeader.REFUSED if path in LIST_ACTION_PATHS else None
+        self.json_response(status, fields, hold=marker)
 
     def hold_post(self, route: SplitResult, seconds: int, request_id: str, review_attempt: str) -> None:
         """Hold a marked send for Undo."""
@@ -4209,7 +4249,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except conf.Unusable as error:
             print(f"review-links send hold limits: {error}", file=sys.stderr)
             self.close_connection = True
-            self.json_response(503, {"reason": "Send limits are unavailable. Send again."})
+            self.hold_admission_refusal(route.path, 503, "Send limits are unavailable. Send again.")
             return
         capture_budget = limits.capture_read_chars if route.path == review_page.NEW_ITEM_PATH else 0
         if not 0 < size <= limits.body_read_bytes + capture_budget:
@@ -4219,6 +4259,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if len(body) != size:
             self.hold_admission_refusal(route.path, 400, "The send is incomplete.")
             return
+        original = body
+
+        def validate_list() -> None:
+            if size > 100000:
+                raise ValueError("invalid List request size")
+            list_page.validate_held_action(server.root, original.decode("utf-8"))
+
         if review_attempt and self.headers.get_content_type() == 'application/x-www-form-urlencoded':
             # Keep the attempt in the replay body. The browser uses the same hold for the same form.
             body += b'&failure_attempt=' + review_attempt.encode('ascii')
@@ -4226,7 +4273,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             # A restart waits until the browser has the hold id, so it can read the result from the next server.
             with server.send_holds.answering():
                 held = server.review_attempts.hold(review_attempt, request_id, lambda hold_id: server.send_holds.hold(
-                    route.path, dict(self.headers.items()), body, seconds, request_id=hold_id))
+                    route.path, dict(self.headers.items()), body, seconds, request_id=hold_id,
+                    validate_list=validate_list if route.path in LIST_ACTION_PATHS else None))
                 if isinstance(held, (ReviewSaveAttemptState, SavedReviewAttempt, RefusedReviewSave)):
                     self.review_attempt_reply(held, hold_admission=True)
                 else:
@@ -4246,6 +4294,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                                                   hold_admission=True))
                     return
             self.hold_admission_refusal(route.path, 503, reason)
+        except ValueError as error:
+            self.hold_admission_refusal(route.path, 400, str(error))
+        except OSError:
+            self.hold_admission_refusal(route.path, 503, "The server could not record the hold.")
 
     def hold_result(self, hold_id: str) -> None:
         """Answer with the response of a released send, or say that it is still held."""
@@ -4350,6 +4402,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.bound_address: str = address[0]
         self.verified_tailscale_address: str = ""
         self._tailscale_address_lock: threading.Lock = threading.Lock()
+        self.news_items: console.NewsItemCache = console.NewsItemCache(self.root)
         self.delivery_status: change_page.DeliveryStatus = change_page.DeliveryStatus(self.root)
         self._item_deliveries: dict[str, threading.Event] = {}
         self._item_delivery_lock: threading.Lock = threading.Lock()
