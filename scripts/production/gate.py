@@ -4305,7 +4305,7 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
         with gate_cleanup_scope(scratch.copy_lock(repo)) as cleanup:
             caller = admission_records.request_owner("")
             if isinstance(caller, admission_records.QueueCaller):
-                owner = f"session:{caller.session_id}" if caller.session_id else caller.name
+                owner = (f"session:{caller.session_id}" if caller.session_id else caller.name) or copies.source_owner(repo)
             else:
                 owner = copies.source_owner(repo)
             _ = cleanup.enter_context(gate_recovery(repo))
