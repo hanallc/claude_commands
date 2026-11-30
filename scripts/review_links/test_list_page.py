@@ -2339,7 +2339,7 @@ window.fetch=()=>new Promise(resolve=>{
  try{
   const row=number=>document.querySelector('[data-list-item][data-number="'+number+'"]');
   row(2).querySelector('.list-toggle').click();
-  await openLinked(2);
+  recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
   const overlay=document.querySelector('[data-list-linked-overlay] [data-list-item]');
   const words=recordDetails(overlay).querySelector('textarea');
   words.value='Keep these words.';words.dispatchEvent(new Event('input'));
