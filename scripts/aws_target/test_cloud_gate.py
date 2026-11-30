@@ -823,6 +823,28 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual([row['InstanceType'] for row in self.fake.launches], ['m7a.4xlarge'])
         self.assertEqual(cloud_gate.read(self.folder / 'launch.json')['variant'], 2)
 
+    def test_gate_stops_when_a_history_read_crosses_request_expiry(self) -> None:
+        started = self.now
+        self.request['retry_launch'] = {'variant': 0, 'variants': [
+            dict(region='fixture-region', instance_type=f'm7a.{size}xlarge', subnet_id='fixture-a', zone='a')
+            for size in (8, 4)]}
+        cloud_gate.save(self.folder / 'request.json', self.request)
+
+        def history(vcpus: int, *_arguments: object) -> gate_record.GateTimeLimit:
+            self.advance(1201 if vcpus == 32 else 175)
+            return gate_record.GateTimeLimit(200)
+
+        with (mock.patch.object(gate, 'read_time_limit', side_effect=history) as read_history,
+              mock.patch.object(cloud_gate, 'gate_startup_seconds') as read_startup):
+            outcome = self.execute()
+
+        self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate request expired before launch'})
+        read_history.assert_called_once_with(32, self.request['modules'], 32, False)
+        read_startup.assert_not_called()
+        self.assertEqual(self.now, started + 1201)
+        self.assertEqual(self.fake.launches, [])
+        self.assertEqual(self.book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent(int(self.now)))
+
     def test_refusal_wait_leaves_no_time_for_another_launch(self) -> None:
         self.record_gate_startup()
         regional = ledger.rows(self.deployment, 'regions')[0]

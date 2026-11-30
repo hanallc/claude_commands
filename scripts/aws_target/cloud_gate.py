@@ -1115,7 +1115,13 @@ class GateWorker:
             prefix = 'artifacts/' + ledger.text(request, 'attempt')
             links = {key: ledger.text(request, key) for key in ('attempt', 'commit', 'tree', 'mode', 'origin')}
             vcpus = int(size.split('.')[1].removesuffix('xlarge')) * 4
+            if self.clock() >= expires:
+                skipped_for_time = True
+                break
             budget = history_limit(vcpus)
+            if self.clock() >= expires:
+                skipped_for_time = True
+                break
             seconds = budget.seconds if isinstance(budget, gate_record.GateTimeLimit) else 0.0
             latest_launch = float('inf')
             if seconds > 0:
