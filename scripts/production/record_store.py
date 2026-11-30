@@ -183,10 +183,6 @@ def file_stamp(path: Path) -> FileStamp:
         status = path.stat()
     except (FileNotFoundError, NotADirectoryError):
         return MISSING_STAMP
-    return _stamp_from_stat(status)
-
-
-def _stamp_from_stat(status: os.stat_result) -> FileStamp:
     return (status.st_mode, status.st_dev, status.st_ino, status.st_size,
             status.st_mtime_ns, status.st_ctime_ns)
 
@@ -1040,7 +1036,7 @@ def split_section(body: str, length: int, name: str) -> tuple[str, str]:
 
 @dataclass(frozen=True)
 class _CachedListRecord:
-    stamp: FileStamp
+    text: str
     fields: tuple[tuple[str, str], ...]
     body: str
 
@@ -1221,19 +1217,19 @@ class NumberedRecords:
         return self.parse_text(identity, text)
 
     def _read_list_record(self, identity: str, path: Path, stream: TextIO) -> RecordText:
-        """Reuse parsed fields while the opened file has the same stamp."""
-        status = os.fstat(stream.fileno())
-        if not stat.S_ISREG(status.st_mode) or status.st_size > _LIST_RECORD_CACHE_MAX_BYTES:
-            return self.parse_text(identity, stream.read())
-        stamp = _stamp_from_stat(status)
+        """Reuse parsed fields when the current file text matches."""
+        text = stream.read()
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            return self.parse_text(identity, text)
         with _list_record_cache_lock:
             saved = _list_record_cache.get(path)
-            if saved is not None and saved.stamp == stamp:
+            if saved is not None and saved.text == text:
                 _list_record_cache.move_to_end(path)
                 return RecordText(dict(saved.fields), saved.body)
-        record = self.parse_text(identity, stream.read())
-        if _stamp_from_stat(os.fstat(stream.fileno())) == stamp:
-            cached = _CachedListRecord(stamp, tuple(record.fields.items()), record.body)
+        record = self.parse_text(identity, text)
+        if (len(text) <= _LIST_RECORD_CACHE_MAX_BYTES
+                and (text.isascii() or len(text.encode("utf-8")) <= _LIST_RECORD_CACHE_MAX_BYTES)):
+            cached = _CachedListRecord(text, tuple(record.fields.items()), record.body)
             with _list_record_cache_lock:
                 _list_record_cache[path] = cached
                 _list_record_cache.move_to_end(path)

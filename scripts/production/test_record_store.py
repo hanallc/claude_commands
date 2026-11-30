@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import subprocess
 import tempfile
@@ -23,6 +24,26 @@ class NumberedRecordsTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {
             "SHOWRUNNER_STATE_DIR": str(directory), "CONF_DIR": str(configuration)}))
         return directory
+
+    def test_list_read_sees_edits_through_a_shared_mapping(self) -> None:
+        keeper = staff.StaffId("keeper")
+        _ = self.list_directory(keeper)
+        store = record_store.NumberedRecords(keeper, "list", "L", "list item", ValueError)
+        before = {"id": "L1", "description": "bravo"}
+        body = "Body text\n"
+        with store.locked():
+            store.write("L1", before, body)
+
+        with (store.path("L1").open("r+b") as stream,
+              mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_WRITE) as mapped):
+            offset = mapped.find(b"bravo")
+            # Mark the page dirty before the first read.
+            _ = mapped.seek(offset)
+            _ = mapped.write(b"bravo")
+            self.assertEqual(store.read("L1"), record_store.RecordText(before, body))
+            _ = mapped.seek(offset)
+            _ = mapped.write(b"delta")
+            self.assertEqual(store.read("L1"), record_store.RecordText({**before, "description": "delta"}, body))
 
     def test_list_sequence_starts_from_records_and_the_migration_log(self) -> None:
         keeper = staff.StaffId("keeper")
