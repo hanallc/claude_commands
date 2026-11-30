@@ -31,7 +31,7 @@ from scripts.message import roster
 from scripts.message.session_send import session_send_argv
 from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.message.codex_test_support import FakeDaemon, receive_frame, reply, write_codex_account
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import OUTAGE_DAEMON_SOCKET_LEAF, short_socket_directory, socket_address
 from scripts.lib.test_hang_guard import LauncherHangGuard
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_worker, fixture_runtime_id, isolated_staff_file
@@ -46,7 +46,7 @@ from scripts.lib import process_start as process_identity
 from scripts.build_queue import admission_records as records, admission_service as service, step_estimator
 from scripts.build_queue.admission_test_support import admitted_reply, wait_reply
 from scripts.build_queue.admission_test_support import (
-    AdmissionFixture, Exchange, GIB, InjectedCrash, ScriptedSelector, ScriptedTransport, ScriptSocket, TimedChunk, only_admitted, reply_bytes,
+    AdmissionFixture, Exchange, FakeClock, GIB, InjectedCrash, ScriptedSelector, ScriptedTransport, ScriptSocket, TimedChunk, only_admitted, reply_bytes,
 )
 from scripts.build_queue.queue_fixture import QueueFixture, write_memory_config
 from scripts.build_queue.test_snapshot_codec import service_snapshot
@@ -179,7 +179,7 @@ class ClientTests(unittest.TestCase):
 
     def test_placement_status_cli_reads_current_closed_and_unknown_over_the_socket(self) -> None:
         from scripts.build_queue import admission_wire as status_wire, placement
-        from scripts.build_queue.test_placement import placement_request
+        from scripts.build_queue.placement_test_support import placement_request
 
         with AdmissionFixture() as fixture:
             request = placement_request(fixture)
@@ -210,7 +210,7 @@ class ClientTests(unittest.TestCase):
 
     def test_launch_permission_cli_reads_available_consumed_not_started_and_unknown(self) -> None:
         from scripts.build_queue import placement
-        from scripts.build_queue.test_placement import placement_request
+        from scripts.build_queue.placement_test_support import placement_request
 
         with AdmissionFixture() as fixture:
             request = placement_request(fixture)
@@ -532,11 +532,11 @@ class ClientTests(unittest.TestCase):
                 executable = binaries / name
                 _ = executable.write_text("#!/bin/sh\nexit 0\n")
                 executable.chmod(0o755)
-            home = root / "home"
-            daemon_home = home / ".codex"
+            address = socket_address(root, OUTAGE_DAEMON_SOCKET_LEAF)
+            daemon_home = address.parent.parent
+            home = daemon_home.parent
             notes = root / "notes"
             write_codex_account(daemon_home, notes, "codex1")
-            address = daemon_home / "app-server-control/control.sock"
             address.parent.mkdir()
             sessions = root / "sessions"
             sessions.mkdir()
@@ -737,9 +737,14 @@ class ClientTests(unittest.TestCase):
         from scripts.build_queue import placement
 
         hold_seconds = 30
-        for execution_target in ("local", "mac", "mac-handoff", "mac-retry-notice", "mac-truncated-assignment", "mac-kept-claim"):
+        for execution_target, elapsed_seconds in (
+            ("local", 0), ("local", 1), ("mac", 0), ("mac-handoff", 0), ("mac-retry-notice", 0),
+            ("mac-truncated-assignment", 0), ("mac-kept-claim", 0),
+        ):
             with mock.patch("scripts.build_queue.admission_client.socket.socket", real_socket), \
-                 AdmissionFixture() as fixture, mock.patch.object(client, "CLOCK", fixture.clock):
+                 AdmissionFixture() as fixture:
+                client_clock = FakeClock() if execution_target == "local" else fixture.clock
+                _ = fixture.enter_context(mock.patch.object(client, "CLOCK", client_clock))
                 if execution_target == "mac-kept-claim":
                     fixture.configure(remote_start_hold_seconds=hold_seconds)
                 if execution_target != "local":
@@ -830,6 +835,7 @@ class ClientTests(unittest.TestCase):
                         _ = errors.truncate()
                         if execution_target == "local":
                             fixture.free(60 * GIB)
+                            client_clock.advance(elapsed_seconds)
                         else:
                             allowed: placement.HostEligibility = placement.AllowedHost()
                             if execution_target == "mac-kept-claim":
@@ -851,6 +857,9 @@ class ClientTests(unittest.TestCase):
                         self.assertEqual(client.main(arguments), 0)
                         lines = output.getvalue().splitlines()
                         if execution_target == "local":
+                            if elapsed_seconds:
+                                self.assertEqual(lines.pop(0), f"memory-seconds {elapsed_seconds}")
+                            self.assertEqual(len(lines), 2, lines)
                             self.assertEqual(lines[0], "done")
                             self.assertTrue(lines[1].startswith("local\tnatedev\t"), lines)
                             self.assertEqual(client.read_assignment(assignment_file).assignment.destination.provider, "local")
@@ -3014,7 +3023,7 @@ class ClientTests(unittest.TestCase):
 
     def test_placement_control_waits_for_slow_answers_after_a_memory_handoff(self) -> None:
         from scripts.build_queue import placement
-        from scripts.build_queue.test_placement import (
+        from scripts.build_queue.placement_test_support import (
             PlacementFixture, adopt_assignment, assignment_for, consume_permission, placement_request, publish_candidate,
         )
 
@@ -3790,7 +3799,7 @@ class ClientTests(unittest.TestCase):
 
     def test_local_placement_diagnostics_precede_request(self) -> None:
         from scripts.build_queue import placement
-        from scripts.build_queue.test_placement import local_candidate, placement_request
+        from scripts.build_queue.placement_test_support import local_candidate, placement_request
 
         for failure in (BrokenPipeError("diagnostic output closed"), KeyboardInterrupt("write interrupted"), None):
             with self.subTest(failure=failure), AdmissionFixture() as fixture:

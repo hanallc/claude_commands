@@ -51,6 +51,7 @@ ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.co
 from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, mac_idle_alert, machine_facts, parse
 from scripts.buildlog.store import host_name, root
 from scripts.build_queue import progress_profile as progress
+from scripts.build_queue import remote_use
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import cloud_progress, limits_view, person_actions, placement, program_memory_feed, queue_snapshot
 from scripts.build_targets import targets
@@ -62,10 +63,11 @@ from scripts.build_queue.queue_lines import age, blocking_step_name, plain, step
 from scripts.build_queue.snapshot_codec import owner_name, row_what
 from scripts.build_queue.queue_view import reason_phrase
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
-from scripts.lib.build_steps import (GATE_PROGRAMS, RECORDED_STEP_NAMES,
+from scripts.lib.build_steps import GATE_STEPS as GATE_STEPS
+from scripts.lib.build_steps import (LONG_VALUE_OPTIONS, RECORDED_STEP_NAMES, VALUE_OPTIONS,
                                      CopiesRunCommand, OtherCommand, StepNames, build_call_arguments, command_script,
                                      copies_run_command, live_process_arguments,
-                                     gate_job_from_process, process_arguments, read_step_names)
+                                     gate_job_from_process, parse_command_program, process_arguments, read_step_names)
 from scripts.lib.build_steps import CommandUnreadable as CommandUnreadable
 from scripts.build_queue.queue_wait import QueueRowName as QueueRowName
 from scripts.build_queue.queue_wait import (SHELLS, NoNamedStep, QueueKind, command_programs,
@@ -80,7 +82,7 @@ from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
 from scripts.production import staff, staff_sources
-from scripts.lib import conf, process_start
+from scripts.lib import conf, process_start, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
@@ -357,6 +359,22 @@ def gib(value: object) -> float:
     return float(value) / GIB if isinstance(value, (int, float)) else 0.0
 
 
+def remote_pid(step: admission_records.RunningStep) -> int | admission_records.PidNotRecorded:
+    """Return the queue pid, else the pid that the remote run reported."""
+    use = step.remote_use
+    if isinstance(step.pid, int) or not isinstance(use, remote_use.RemoteUse) or not isinstance(use.pid, int):
+        return step.pid
+    return use.pid
+
+
+def remote_used(step: admission_records.RunningStep, unavailable: str) -> float | admission_records.RunUseUnavailable:
+    """Return the memory use in GiB that the remote run reported, else the reason it is unavailable."""
+    use = step.remote_use
+    if isinstance(use, remote_use.RemoteUse) and isinstance(use.used, int):
+        return gib(use.used)
+    return admission_records.RunUseUnavailable(unavailable)
+
+
 class GroupPart(TypedDict):
     who_parts: NotRequired[list[staff_names.NamePart]]
     started_at: float
@@ -531,6 +549,11 @@ class ConfirmedGuestRun(TypedDict):
     attempt: str
 
 
+class ScalerRun(TypedDict):
+    """The queue assigned the run to this scaler target."""
+    target: str
+
+
 class LastMove(TypedDict):
     kind: Literal["bump"]
     who: str
@@ -562,12 +585,15 @@ class RowQueueNotes(CallNotes, MoveFields):
     priority_lines: NotRequired[list[str]]
     ci_label: NotRequired[str]
     runs_on: NotRequired[str]
+    # The AWS region of a run on an AWS machine, as the box reported it.
+    aws_region: NotRequired[str]
     because: NotRequired[str]
     mac_text: NotRequired[str]
     targets: NotRequired[list[str]]
     guest_run: NotRequired[ConfirmedGuestRun]
     # The gate consumed its permission and the queue has no matching start report.
     guest_unconfirmed: NotRequired[Literal["starting", "not confirmed"]]
+    scaler_run: NotRequired[ScalerRun]
     mac_state: NotRequired[str]
     runner: NotRequired[unit_labels.Runner]
     worker: NotRequired[str]
@@ -613,7 +639,7 @@ def local_runs_on(mac: target_availability.TargetFit | target_availability.NoMac
 
 
 # A run that asks for natedev: the plain words of the local caller route.
-RUN_ASKS_TEXT = "the run asks for it"
+RUN_ASKS_TEXT = placement.GATE_CALLER_EXCLUSION
 
 
 def step_runs_on(route: target_config.StepRoute, routes: target_availability.MacRoutes, step: str, folder: str,
@@ -680,25 +706,69 @@ def ci_target_notes(machine: str) -> TargetNotes:
     return {"runs_on": named.text(), "targets": list(named.targets), "mac_text": ""}
 
 
+DAILY_SPENDING_LIMIT = "the daily spending limit is reached"
+MONTHLY_SPENDING_LIMIT = "the monthly spending limit is reached"
+GATE_REASON_NOT_RECORDED = "the queue did not record a reason"
+GATE_SPENDING_REASONS = {"daily_limit": DAILY_SPENDING_LIMIT, "monthly_limit": MONTHLY_SPENDING_LIMIT}
+CLAUDE_GATE_REPOSITORIES = frozenset({"claude", ".claude", "claude_commands"})
+
+
+def old_claude_gate(step: str, folder: str, project: str = "") -> bool:
+    return step in GATE_STEPS and (project in CLAUDE_GATE_REPOSITORIES
+                                  or Path(folder).name in CLAUDE_GATE_REPOSITORIES)
+
+
+def gate_machine(destination: placement.PlacementDestination) -> str:
+    return "aws" if destination.provider == "scaler" else destination.target if destination.target != "aws" else ""
+
+
+def gate_target_reasons(selection: placement.GateTargets | None,
+                        candidates: tuple[placement.CandidateEligibility, ...],
+                        named: tuple[str, ...], *, running: str = "",
+                        machines: tuple[str, ...] = placement.GATE_MACHINES) -> str:
+    """Give each excluded machine one reason in machine order."""
+    excluded = dict(selection.exclusions) if selection is not None else {}
+    reasons: list[str] = []
+    for machine in machines:
+        matching = tuple(row for row in candidates if gate_machine(row.destination) == machine)
+        if running == machine or any(row.destination.target == running
+                or row.destination.host == running for row in matching):
+            continue
+        if any(isinstance(row.eligibility, placement.AllowedHost) for row in matching):
+            continue
+        reason = next((row.eligibility.reason for row in matching
+            if not isinstance(row.eligibility, placement.AllowedHost) and row.eligibility.reason), "")
+        reason = reason or excluded.get(machine, "")
+        if not reason and machine in named:
+            continue
+        words = placement.PLACEMENT_REASON_TEXT.get(reason, GATE_SPENDING_REASONS.get(reason, reason))
+        reasons.append(f"{machine}: {route_reason(words) or GATE_REASON_NOT_RECORDED}")
+    return " · ".join(reasons)
+
+
 def gate_placement_notes(step: admission_records.WaitingStep | admission_records.RunningStep) -> TargetNotes | None:
-    """Use the placement candidates for a route that can place the step in the Mac Linux guest."""
-    # Older queue readings have no placement candidates.
-    recorded: object = getattr(step, "placement_candidates", ())
-    if not isinstance(recorded, tuple):
-        return None
-    # The service never places a step on a fixed exclusion, so the page does not name it.
-    candidates = tuple(row for row in cast(tuple[object, ...], recorded)
-                       if isinstance(row, placement.CandidateEligibility)
-                       and not isinstance(row.eligibility, placement.FixedExclusion))
-    guest = tuple(candidate.eligibility for candidate in candidates if candidate.destination.target == MAC_LINUX_TARGET)
-    if not guest:
-        return None
-    reason = ""
-    if not any(isinstance(state, placement.AllowedHost) for state in guest):
-        reason = next((state.reason for state in guest if not isinstance(state, placement.AllowedHost)), "")
-    named = RunsOn(tuple(dict.fromkeys(candidate.destination.target for candidate in candidates)))
-    return {"runs_on": named.text(), "targets": list(named.targets), "mac_text": "",
-            "because": f"{MAC_LINUX_TARGET}: {reason}" if reason else ""}
+    """Use recorded gate targets and placement evidence for the row."""
+    candidates = step.placement_candidates
+    names = tuple(dict.fromkeys(item.destination.target for item in candidates
+                               if not isinstance(item.eligibility, placement.FixedExclusion)))
+    selection = step.gate_targets
+    running = ""
+    if isinstance(step, admission_records.RunningStep):
+        running = step.assignment_target or step.assignment_host or LOCAL_TARGET
+    if selection is None and not old_claude_gate(step.step, step.folder, step.project):
+        if MAC_LINUX_TARGET not in names:
+            return None
+        machines = (MAC_LINUX_TARGET,)
+    else:
+        machines = placement.GATE_MACHINES
+        if isinstance(step, admission_records.WaitingStep) and step.placement_targets:
+            names = step.placement_targets
+        elif not candidates:
+            names = (selection.names if selection is not None and selection.names
+                     else (running or LOCAL_TARGET,))
+    named = RunsOn(names)
+    return {"runs_on": named.text(), "targets": list(names), "mac_text": "",
+            "because": gate_target_reasons(selection, candidates, names, running=running, machines=machines)}
 
 
 def step_target_notes(step: admission_records.WaitingStep | admission_records.RunningStep,
@@ -715,6 +785,17 @@ def confirmed_guest_run(step: admission_records.RunningStep) -> ConfirmedGuestRu
     attempt = fields.get("attempt")
     if fields.get("target") == MAC_LINUX_TARGET and isinstance(attempt, str) and attempt:
         return {"target": MAC_LINUX_TARGET, "attempt": attempt}
+    return None
+
+
+def assigned_scaler_run(step: admission_records.RunningStep) -> ScalerRun | None:
+    """Name the scaler target that holds the started step."""
+    if step.started_at <= 0 or not step.assignment_host:
+        return None
+    for candidate in step.placement_candidates:
+        destination = candidate.destination
+        if destination.provider == "scaler" and step.assignment_host in (destination.target, destination.host):
+            return {"target": destination.target}
     return None
 
 
@@ -912,7 +993,6 @@ class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     program_memory: NotRequired[program_memory_feed.ProgramMemoryView]
 
 
-GATE_STEPS = frozenset(GATE_PROGRAMS)
 
 
 @dataclass(frozen=True)
@@ -1654,6 +1734,19 @@ def step_page_owner(step: admission_records.RunningStep | admission_records.Wait
     return StepPageOwner(replace(identity, showrunner="", unit=""), caller)
 
 
+def between_steps_run_row(step: admission_records.RunningStep, memory: admission_records.UnownedSliceMemory,
+                          owner: StepPageOwner, names: StepNames,
+                          row_progress_reading: RowProgress | TokenWaitProgress | NoProgress) -> RunRow:
+    """Show a live queue run between its steps with its owner, in the form of a hold between steps."""
+    assert isinstance(activity := memory.activity, ScopeProcesses) and isinstance(run := activity.run, LiveBuildRun)
+    return {**process_row_labels(ProcessName(leftover_program(step.pid, activity.program))),
+            **owner.fields(), "between_steps": True, "state": "", "pid": run.pid,
+            "detail": SWAP_NAMES["between"], "used": gib(memory.bytes), "run_folder": RunFolderNotReported(),
+            "counted": 0.0, "reserved": 0.0, "started_at": step.started_at, "progress": row_progress_reading,
+            "queued": False, "keep_text": "", "group": "", "parts": [],
+            **job_notes(NotGateStep(), names, kind="between-steps")}
+
+
 def mac_build_units(builds: Sequence[queue_view.MacBuild],
                     mac_claims: Sequence[claim_state.HeldClaim]) -> Mapping[int, unit_labels.UnitLabels]:
     """Use claims that match the build's checkout or submitting session."""
@@ -1861,7 +1954,7 @@ def wait_why(reason: admission_records.WaitingStepReason) -> str:
 
 def route_reason(reason: str) -> str:
     """Use a phrase for the route restriction."""
-    phrases = {"step writes the tree": "edits the tree", "the run asks for it": "requested by the caller",
+    phrases = {"step writes the tree": "edits the tree", RUN_ASKS_TEXT: "requested by the caller",
                "a direct cargo command runs where it starts": "direct cargo command"}
     phrase = phrases.get(reason, reason.strip().removeprefix("it "))
     return phrase.rstrip(".!?")
@@ -1906,15 +1999,17 @@ class TokenPoolUnavailable(TypedDict):
 
 # stevie prints one line for each option, in argument order: the memory floor in MiB, free tokens, total tokens.
 STEVIE_POOL_OPTIONS = ("-a", "-t", "-j")
-STEVIE_TIMEOUT_SECONDS = 0.5
 
 
 def stevie_output(program: Path) -> str:
     """Read the natedev jobserver pool; an error returns its reason."""
+    limit = waits.read(waits.OwnWait.STEVIE_POOL)
     try:
         result = subprocess.run((str(program), *STEVIE_POOL_OPTIONS), capture_output=True, text=True,
-                                timeout=STEVIE_TIMEOUT_SECONDS, check=False)
-    except (OSError, subprocess.TimeoutExpired) as error:
+                                timeout=limit.seconds, check=False)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(limit.limit_message("the Stevie token pool")) from error
+    except OSError as error:
         raise ValueError(f"stevie did not answer: {error}") from error
     if result.returncode != 0:
         raise ValueError(f"stevie exited {result.returncode}: {result.stderr.strip()}")
@@ -1950,7 +2045,6 @@ NO_TOKEN_DUMP_YET = TokenHoldersUnknown("waiting for a steve token dump")
 STEVE_UNIT = "steve.service"
 # systemctl must never ask for a password: the polkit rule allows this reload alone.
 STEVE_DUMP_COMMAND = ("systemctl", "--no-ask-password", "reload", STEVE_UNIT)
-STEVE_DUMP_TIMEOUT_SECONDS = 5
 STEVE_DUMP_DENIED = "Access denied"
 STEVE_DUMP_DENIED_REASON = "no permission to request a steve token dump"
 STEVE_DUMP_HEADER = re.compile(r"steve: currently (\d+) tokens available out of (\d+)")
@@ -1960,9 +2054,10 @@ STEVE_DUMP_DETAIL = re.compile(r"\s+(job 0x[0-9a-f]+ running for .*|\d+ processe
 
 def request_token_dump() -> str:
     """Ask steve to write its state to the journal; return the reason when it cannot."""
+    limit = waits.read(waits.WaitSize.FAST)
     try:
         result = subprocess.run(STEVE_DUMP_COMMAND, capture_output=True, text=True,
-                                timeout=STEVE_DUMP_TIMEOUT_SECONDS, check=False)
+                                timeout=limit.seconds, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         return f"systemctl reload steve did not finish: {error}"
     if result.returncode == 0:
@@ -1975,9 +2070,10 @@ def request_token_dump() -> str:
 
 def steve_journal(since_seconds: int) -> str:
     """Read steve's journal lines of the last since_seconds, each with its time."""
+    limit = waits.read(waits.WaitSize.FAST)
     result = subprocess.run(("journalctl", "--unit", STEVE_UNIT, "--output", "short-unix", "--no-pager", "--quiet",
                              "--since", f"-{since_seconds}s"), capture_output=True, text=True,
-                            timeout=STEVE_DUMP_TIMEOUT_SECONDS, check=False)
+                            timeout=limit.seconds, check=False)
     if result.returncode != 0:
         raise OSError(f"journalctl exited {result.returncode}: {result.stderr.strip()}")
     return result.stdout
@@ -2543,14 +2639,30 @@ def python_test_command(command: tuple[str, ...]) -> bool:
     program = Path(command[0])
     if program.parts[-2:] != ("lib", "py") and not re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", program.name):
         return False
-    for index, arg in enumerate(command[1:], 1):
-        if arg == "-m":
-            return command[index + 1:index + 2] in (("unittest",), ("pytest",))
-        if arg in ("-c", "-"):
+    words = iter(command[1:])
+    for arg in words:
+        if arg == "--":
+            arg = next(words, "")
+        elif arg in LONG_VALUE_OPTIONS:
+            _ = next(words, "")
+            continue
+        elif arg.startswith("--"):
+            continue
+        elif arg == "-":
             return False
-        if not arg.startswith("-"):
-            name = Path(arg).name
-            return name in ("pytest", "py.test") or name.startswith("test_") and name.endswith(".py")
+        elif arg.startswith("-"):
+            for index, flag in enumerate(arg[1:], 2):
+                if flag == "m":
+                    return (arg[index:] or next(words, "")) in {"unittest", "pytest"}
+                if flag == "c":
+                    return False
+                if flag in VALUE_OPTIONS:
+                    if not arg[index:]:
+                        _ = next(words, "")
+                    break
+            continue
+        name = Path(arg).name
+        return name in ("pytest", "py.test") or name.startswith("test_") and name.endswith(".py")
     return False
 
 
@@ -2676,7 +2788,8 @@ def tool_group_members(path: Path) -> set[int]:
 
 def tool_group_children(path: Path) -> list[Path]:
     try:
-        return [child for child in path.iterdir() if child.is_dir()]
+        with os.scandir(path) as entries:
+            return [Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)]
     except OSError:
         return []
 
@@ -3034,6 +3147,64 @@ def is_outside_tree_wrapper(command: tuple[str, ...]) -> bool:
         Path(command[0]).name.lstrip("-") in SHELLS and not command_script(("sh", *command[1:])))
 
 
+NODE_VALUE_OPTIONS = frozenset({
+    "-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
+    "--env-file", "--env-file-if-exists", "--inspect-port", "--icu-data-dir", "--openssl-config",
+    "--experimental-policy", "--policy-integrity", "--redirect-warnings", "--trace-event-categories",
+    "--trace-event-file-pattern", "--diagnostic-dir", "--test-concurrency", "--test-name-pattern",
+    "--test-skip-pattern", "--test-reporter", "--test-reporter-destination", "--test-shard", "--test-timeout",
+})
+
+
+def outside_test_runner(command: tuple[str, ...]) -> bool:
+    if python_test_command(command):
+        return True
+    program = parse_command_program(command, keep_path=True)
+    if isinstance(program, OtherCommand):
+        return False
+    path, arguments = program
+    name = Path(path).name
+    if name == "gate.py":
+        return "--promote-only" not in arguments
+    if name in {"pytest", "py.test"} or name.startswith("test_") and name.endswith(".py"):
+        return True
+    if name == "verify.sh":
+        args = arguments[2:] if arguments[:1] == ("--session-dir",) else arguments
+        if not args:
+            return False
+        if "test" in args[0].split(","):
+            return True
+        value_options = verify_value_options()
+        words = iter(args[1:])
+        for word in words:
+            if word in value_options:
+                _ = next(words, "")
+            elif word == "+" and next(words, "") == "test":
+                return True
+    if name == "cargo-nextest":
+        args = arguments[1:] if arguments[:1] == ("nextest",) else arguments
+        return parse.cargo_subcommand(args) in {"run", "r"}
+    if name in kill_action.CARGO_PROGRAMS:
+        index = parse.cargo_subcommand_index(arguments)
+        if index is None:
+            return False
+        subcommand = arguments[index]
+        if subcommand != "nextest":
+            return subcommand in {"test", "t"}
+        return parse.cargo_subcommand(arguments[index + 1:]) in {"run", "r"}
+    if name == "node":
+        words = iter(arguments)
+        for word in words:
+            if word == "--test":
+                return True
+            if (word in {"-", "--", "-e", "-p"} or word.partition("=")[0] in {"--eval", "--print"}
+                    or not word.startswith("-")):
+                break
+            if word in NODE_VALUE_OPTIONS:
+                _ = next(words, "")
+    return False
+
+
 def outside_agent_rows(scopes: Iterable[Path], scan: OutsideQueueScan, limit: float) -> list[OutsideCommand]:
     """Measure command trees below agents and session launchers."""
     rows: list[OutsideCommand] = []
@@ -3055,6 +3226,7 @@ def outside_agent_rows(scopes: Iterable[Path], scan: OutsideQueueScan, limit: fl
             continue
         # Read the root first so a child it reaps during the scan cannot count twice.
         members = {pid}
+        has_test = scan.for_table and outside_test_runner(commands[pid])
         live = root_process.ticks
         limit_ticks = live + root_process.reaped_ticks
         for child in tree[1:]:
@@ -3065,6 +3237,10 @@ def outside_agent_rows(scopes: Iterable[Path], scan: OutsideQueueScan, limit: fl
                 limit_ticks += member.ticks + member.reaped_ticks
                 if not member.zombie:
                     live += member.ticks
+                    if scan.for_table and not has_test:
+                        has_test = outside_test_runner(scan.command(child))
+        if scan.for_table and not has_test:
+            continue
         seconds = (live + root_process.reaped_ticks) / scan.ticks_per_second
         over_limit = limit_ticks / scan.ticks_per_second > limit
         rows.append(scan.command_row(pid, commands[pid], seconds, live / scan.ticks_per_second,
@@ -3098,6 +3274,12 @@ def outside_detached_row(scope: Path, scan: OutsideQueueScan, limit: float) -> O
     commands = scan.scope_commands(scope, pids)
     if any(is_agent_command(command) or is_session_launcher(command) for command in commands.values()):
         return None
+    if scan.for_table:
+        test_trees = {ancestor for pid, command in commands.items()
+                      if outside_test_runner(command) and (runner := scan.current_process(pid)) is not None
+                      and not runner.zombie
+                      for ancestor in scan.ancestors(pid)}
+        commands = {pid: command for pid, command in commands.items() if pid in test_trees}
     for pid in sorted(commands, key=lambda item: (scan.processes[item].parent in pids, int(scan.processes[item].start))):
         if (not is_outside_tree_wrapper(commands[pid])
                 and (process := scan.current_process(pid)) is not None and not process.zombie):
@@ -3190,12 +3372,22 @@ class ToolGroup:
     kind: ToolGroupKind = ToolGroupKind.OTHER
 
 
-def detached_tool_groups(detached: Path, excluded: set[Path]) -> dict[Path, ToolGroup]:
+def empty_tool_subtree(path: Path, charge: Callable[[Path], int]) -> bool:
+    events = path / "cgroup.events"
+    gate.check_memory_reading(events)
+    try:
+        # Empty test scopes can still hold memory. Keep their charges in the split.
+        return "populated 0" in events.read_text().splitlines() and charge(path) == 0
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def detached_tool_groups(detached: Path, excluded: set[Path], charge: Callable[[Path], int]) -> dict[Path, ToolGroup]:
     groups: dict[Path, ToolGroup] = {}
     pending = [(detached, ToolGroupKind.UNMARKED)]
     while pending:
         path, kind = pending.pop()
-        if path in excluded:
+        if path in excluded or empty_tool_subtree(path, charge):
             continue
         # The detached launcher sets the scope name before the command starts.
         if path.suffix == ".scope":
@@ -3281,7 +3473,14 @@ def split_tool_groups(builds: Path, outside: set[Path], excluded: set[Path], cha
     reader = ToolProcessReader()
     waiting = waiting_tool_processes(waiters, reader)
     detached = builds / "builds-detached.slice"
-    groups = detached_tool_groups(detached, excluded)
+    charges: dict[Path, int] = {}
+
+    def charge(path: Path) -> int:
+        if path not in charges:
+            charges[path] = swap_backed_bytes(path)
+        return charges[path]
+
+    groups = detached_tool_groups(detached, excluded, charge)
     members = {pid for group in groups.values() for pid in group.members}
     non_tests = waiting.queued | waiting.wrappers | charged
     unmarked_members = {pid for group in groups.values() if group.kind is ToolGroupKind.UNMARKED for pid in group.members}
@@ -3290,13 +3489,6 @@ def split_tool_groups(builds: Path, outside: set[Path], excluded: set[Path], cha
         path = waiting_tool_group(pid, builds, outside, excluded)
         if path is not None and path not in groups:
             groups[path] = ToolGroup(tool_group_members(path), tool_group_children(path))
-
-    charges: dict[Path, int] = {}
-
-    def charge(path: Path) -> int:
-        if path not in charges:
-            charges[path] = swap_backed_bytes(path)
-        return charges[path]
 
     result: dict[Path, ToolGroupRam] = {}
     for path, group in groups.items():
@@ -3580,6 +3772,18 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
 
     processes: dict[int, gate.ProcessIdentity] | None = None
 
+    def running_kill_reference(run: kill_action.KillCandidate, step: admission_records.RunningStep) -> str:
+        nonlocal processes
+        if not isinstance(step.verify, admission_records.VerifyCall):
+            return run.reference
+        try:
+            if processes is None:
+                processes = gate.process_table(PROC)
+            target = kill_action.resolved_target(run, members.members, processes)
+        except (OSError, ValueError):
+            return ""
+        return target.candidate.reference if isinstance(target, kill_action.KillTarget) else ""
+
     def local_call_notes(step: admission_records.RunningStep | admission_records.WaitingStep) -> CallNotes:
         nonlocal processes
         if isinstance(step.verify, admission_records.VerifyCall):
@@ -3707,14 +3911,17 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         if step is not None else job_notes(job, names, kind="between-steps"))})
         if running is not None:
             stop_candidate = kill_action.candidate(*running, machine, ci=bool(ci_label))
-            if isinstance(stop_candidate, kill_action.KillCandidate):
-                walk[-1]["kill_ref"] = stop_candidate.reference
+            if (isinstance(stop_candidate, kill_action.KillCandidate)
+                    and (reference := running_kill_reference(stop_candidate, running[0]))):
+                walk[-1]["kill_ref"] = reference
         if program_memory is not None:
             trace_rows.append((hold.memory.owner, walk[-1]["started_at"]))
     if program_memory is not None:
         for index, view in program_memory.views(trace_rows, trace_reservations, explanation.now, host_name()):
             walk[index]["program_memory"] = view
     groups: dict[str, list[RunRow]] = {}
+    # One run has one row: a run that shows through its hold or its step needs no scope row (List 718).
+    run_rows = {row["pid"] for row in walk if isinstance(row["pid"], int)}
     remote_groups: set[str] = set()
     guest_placements: set[str] = set()
     guest_start_limit_seconds: float | None = None
@@ -3734,6 +3941,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             guest = confirmed_guest_run(step)
             unconfirmed = guest is None and step.assignment_target == MAC_LINUX_TARGET and step.started_at > 0
             guest_gate = guest is not None or unconfirmed
+            scaler = None if guest_gate else assigned_scaler_run(step)
             key = f"{MAC_LINUX_TARGET}:{guest['attempt']}" if guest else admission_records.execution_group(step, entry.owner)
             if key in remote_groups:
                 continue
@@ -3742,7 +3950,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 guest_labels = replace(identity, unit=step.unit or identity.unit)
                 owner = replace(owner, labels=guest_labels, unit=staff_unit(guest_labels))
                 shown_step = replace(shown_step, step=job_step(job, step.step), unit=guest_labels.unit)
-            named = local_step_name(shown_step, owner, names, labels, "", job if guest_gate else NotGateStep())
+            named = local_step_name(shown_step, owner, names, labels, "",
+                                    job if guest_gate or step.gate_targets is not None else NotGateStep())
             if isinstance(named, NoNamedStep):
                 continue
             remote_groups.add(key)
@@ -3755,19 +3964,23 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             remote_row: RunRow = {**queue_row_labels(named.title, named.name, unit=owner.unit, caller=owner.caller),
                 "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                 **owner.fields(),
-                "state": "running" if guest_gate or isinstance(step.execution, execution_identity.ObservedExecution) else "uncertain",
-                "pid": step.pid, "detail": owner.labels.unit, "used": admission_records.RunUseUnavailable(memory.reason),
+                "state": ("running" if guest_gate or scaler is not None
+                          or isinstance(step.execution, execution_identity.ObservedExecution) else "uncertain"),
+                "pid": remote_pid(step), "detail": owner.labels.unit, "used": remote_used(step, memory.reason),
                 "counted": 0.0, "reserved": 0.0, "started_at": step.started_at,
-                "progress": (cloud_row_progress(step.counter) if guest_gate
+                "progress": (cloud_row_progress(step.counter) if guest_gate or scaler is not None
                              else row_progress((step,), progress.TOKEN_WAIT_REASON)),
                 "queued": False, "keep_text": memory.reason, "group": "", "parts": [],
                 "machine": MAC_LINUX_TARGET if guest_gate else admission_records.execution_host(step, machine),
-                "vcpus": queue_view.UnknownCpuCount(),
+                "vcpus": step.remote_use.vcpus if isinstance(step.remote_use, remote_use.RemoteUse)
+                    and isinstance(step.remote_use.vcpus, int) else queue_view.UnknownCpuCount(),
                 **call_notes(step.verify, step.step),
                 **job_notes(job, names, step=step.step, verify=step.verify,
                             ci=step.unit in ci_runners)}
             if step.step != HAND_MADE.step or step.assignment_target != MAC_LINUX_TARGET:
                 remote_row["run_folder"] = folder
+            if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.region, str):
+                remote_row["aws_region"] = step.remote_use.region
             if placed := gate_placement_notes(step):
                 remote_row["runs_on"] = placed["runs_on"]
                 remote_row["targets"] = placed["targets"]
@@ -3778,6 +3991,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["guest_run"] = guest
                 if step.mac_placement:
                     guest_placements.add(step.mac_placement)
+            elif scaler is not None:
+                remote_row["scaler_run"] = scaler
+                if placed is None:
+                    scaler_only = RunsOn((scaler["target"],))
+                    remote_row["runs_on"] = scaler_only.text()
+                    remote_row["targets"] = list(scaler_only.targets)
             elif unconfirmed:
                 if guest_start_limit_seconds is None:
                     report_timeout = conf.read("build_admission").number("query_timeout_seconds")
@@ -3788,6 +4007,14 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             continue
         if isinstance(memory, admission_records.UnownedSliceMemory):
             if not isinstance(admission_records.recorded_service_state(memory), NotServiceSlice) or memory.diagnostic:
+                continue
+            if isinstance(memory.activity, ScopeProcesses) and isinstance(memory.activity.run, LiveBuildRun):
+                # A live queue run between steps is the queue's own work, not an unowned process (List 718).
+                if memory.activity.run.pid in run_rows:
+                    continue
+                walk.append(between_steps_run_row(step, memory, owner, names,
+                                                  row_progress((step,), progress.TOKEN_WAIT_REASON,
+                                                               memory_paused=memory_paused)))
                 continue
             description = "Memory these processes hold. The queue did not start them."
             if isinstance(memory.activity, ScopeProcesses):
@@ -3907,8 +4134,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             waiting_position += 1
         if isinstance(named, NoNamedStep):
             continue
-        notes: TargetNotes = {"runs_on": target_text, "targets": list(targets), "mac_text": ""} if targets else (
-            ci_target_notes(machine) if ci_label else step_target_notes(waiter, routes))
+        notes: TargetNotes = (gate_placement_notes(waiter) or {"runs_on": target_text, "targets": list(targets),
+            "mac_text": ""}) if targets else (ci_target_notes(machine) if ci_label else step_target_notes(waiter, routes))
         waiters[place] = {**queue_row_labels(named.title, named.name, unit=owner.unit, ci_label=ci_label, caller=owner.caller),
                         **move_fields(move, members, zone),
                         "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
@@ -3982,8 +4209,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         rows = queue_view.cloud_rows(model)
         with staff.supplied_snapshot(staff_display.members):
             cloud_labels = model.cloud_labels
-        cloud_slots_used = sum(isinstance(row.wait, admission_records.ReadyForAdmission)
-            or isinstance(row.wait.state, ReservedCloudSlot) for row in rows)
+        # The service count also holds runs on a scaler target, which have no cloud row.
+        cloud_slots_used = max(parsed.cloud_slots_used, sum(isinstance(row.wait, admission_records.ReadyForAdmission)
+            or isinstance(row.wait.state, ReservedCloudSlot) for row in rows))
         interval = queue_view.cloud_push_interval()
         for cloud in rows:
             information = queue_view.cloud_work(cloud, explanation.now, parsed.cloud_gate_stale_pushes, interval)
@@ -4041,9 +4269,14 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     and not isinstance(cloud.wait, wire.CloudSlotWait) else "",
                 **job_notes(job, names, step=cloud.identity.step, verify=cloud.identity.verify)}
             limit_cloud_names[cloud.owner] = values["name"]
+            gate_reasons = (gate_target_reasons(cloud.identity.gate_targets, (), ("aws",))
+                if cloud.identity.gate_targets is not None or old_claude_gate(cloud.identity.step, cloud.identity.folder)
+                else "")
+            if gate_reasons:
+                values["because"] = gate_reasons
             if isinstance(cloud.wait, wire.CloudSlotWait):
                 cloud_waiters[cloud.owner] = {**values, "since": cloud.since, "reason": cloud.wait.text,
-                    "runs_on": CLOUD_RUNS_ON, "because": "natedev when AWS cannot start", "targets": ["aws"]}
+                    "runs_on": CLOUD_RUNS_ON, "because": gate_reasons or "natedev when AWS cannot start", "targets": ["aws"]}
             else:
                 work_rows.append({**values, "started_at": cloud.started_at or cloud.since,
                                   "run_folder": RunFolderNotReported()})

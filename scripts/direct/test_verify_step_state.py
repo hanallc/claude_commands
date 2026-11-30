@@ -15,6 +15,7 @@ from unittest import mock
 from scripts.direct import step_record
 from scripts.direct.step_row_test_support import read_step_row
 from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture, TARGETS
+from scripts.direct.verify_helper_harness_test_support import verify_helper_harness
 from scripts.direct.verify_mac_offload_test_support import VERIFY
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -127,8 +128,9 @@ os.execv(os.environ["TEST_REAL_PYTHON"], [os.environ["TEST_REAL_PYTHON"], *sys.a
         return starts
 
     def call_step_functions(
-        self, body: str, *, kind: str, package: str = "sample", pinned: str = "",
+        self, body: str, *, kind: str, package: str = "sample", pinned: str = "", helper: bool = True,
     ) -> subprocess.CompletedProcess[str]:
+        """Run the step functions through the helper as verify.sh runs them, or with no helper when asked."""
         functions = shell_functions(
             VERIFY, "verify_helper", "initialize_step_record", "publish_step_state", "step_state", "step_writes_tree",
             "run", "run_step", "finish_step_token", "route_compiling_step",
@@ -157,6 +159,7 @@ VERIFY_METADATA_SCRIPT=$TEST_REAL_DIRECT/verify_metadata.py
 FIX_RETURN_SCRIPT=$TEST_REAL_DIRECT/../mac_test/fix_return.py
 source "$LINT_CONFIG_READER"
 run_once() { "$@"; }
+''' + (verify_helper_harness(VERIFY, exit_trap="finish_tree_watch; finish_hold_wait; release_token") if helper else "") + r'''
 BUILDLOG_RUN_START="$("$PY" "$STEP_RECORD_SCRIPT" start "$$")"
 initialize_step_record
 '''
@@ -230,7 +233,8 @@ if "--version" not in arguments and ("fmt" in arguments or ("mend" in arguments 
         _ = targets.write_text(TARGETS
             + 'if command == "eligible":\n'
             + '    print("linux-box\\teligible\\t-\\t/tmp/linux.conf\\tlinux")\n')
-        result = self.call_step_functions("", kind="test", pinned="mac")
+        # This call keeps the path with no helper, where each verify_helper call starts its own Python process.
+        result = self.call_step_functions("", kind="test", pinned="mac", helper=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         initial = next(row for row in self.observations() if row["event"] == "initialize_step_record")
         self.assertEqual(initial["runs_on"], {"kind": "any_target", "mac_targets": ["mac"]})

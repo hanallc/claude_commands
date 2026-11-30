@@ -358,7 +358,7 @@ class ProducerLifecycleTests(unittest.TestCase):
                                           "producers": {"morty": "claude:opus:high", "dwight": "claude:sonnet:high"}})
         _ = cast(object, self.enterContext(patch.dict(os.environ, {**config_environment(self.config),
             "HOME": str(self.root), "STAFF_FILE": str(self.root / "staff.json"),
-            "SHOWRUNNER_STATE_DIR": str(self.root / "state"), "MODELS_CONFIG_FILE": str(self.registry),
+            "SHOWRUNNER_STATE_DIR": str(self.root / "state"), "CONF_DIR": str(self.registry.parent),
             "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "1"})))
         _ = cast(object, self.enterContext(patch.object(pane_record, "RECORD_DIR", self.root / "panes")))
         _ = cast(object, self.enterContext(patch.object(roster, "roster", return_value=roster.Roster([], []))))
@@ -483,6 +483,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         row, morty = self.producer("dwight"), self.producer("morty")
         owner = fixture_member("showrunner", name="show")
         destination = self.producer("director")
+        _ = write_config_fixture(self.config / "console.conf", f"page.list.owner={morty.id}\n")
         opened = the_list.add(morty.id, "Open work", owner=owner.id, source="fixture", changes={"producer": row.id})
         closed = the_list.add(morty.id, "Closed work", owner=owner.id, source="fixture", changes={"producer": row.id})
         closed = the_list.close(morty.id, closed.id, "Done", source="fixture")

@@ -190,3 +190,9 @@ Local mirror rows display the machine name while their records retain `localhost
 List and sweep reads unregister local mirrors whose checkout is gone.
 A lease with `create=False` creates no parent folder.
 Clone metadata staging uses a temporary context inside the checkout and disappears after a failure.
+
+## Shell scan limits
+
+In `config/copies.conf`, `max_shell_work` limits the work per shell scan and defaults to 131,072.
+The scan charges for input and processing.
+`max_syntax_depth` limits nesting and defaults to 32.

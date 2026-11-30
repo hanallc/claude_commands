@@ -19,6 +19,7 @@ from typing import override
 
 from scripts.lib import live_settings, main_sync, waiting_rows
 from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_send
 from scripts.agents import remote
 from scripts.production import staff
@@ -49,6 +50,7 @@ class MainSyncTests(unittest.TestCase):
         config = self.root / "config"
         config.mkdir()
         _ = (config / "send.conf").write_text("# range: 0.001..\nmain_sync_repeat_minutes=17\n")
+        _ = write_config_fixture(config / "user_zone.conf")
         binaries = self.root / "bin"
         binaries.mkdir()
         _ = (binaries / "git").symlink_to(shutil.which("git") or "/usr/bin/git")
@@ -239,7 +241,7 @@ class MainSyncTests(unittest.TestCase):
         integration = self.root / "integration"
         _ = git(self.checkout, "worktree", "add", "-qb", "integration", str(integration))
         doc = self.checkout / "fixture-production-live.md"
-        enrolled_document(doc, self.checkout, integration, "integration", log="live/log.md")
+        enrolled_document(doc, integration, log="live/log.md")
         log = self.checkout / "live/log.md"
         log.parent.mkdir()
         _ = log.write_text("current log\n")
@@ -276,7 +278,7 @@ class MainSyncTests(unittest.TestCase):
         hana_integration = self.root / "hana-integration"
         _ = git(other, "worktree", "add", "-qb", "init/catalyst", str(hana_integration))
         hana_doc = other / "docs/plans/hana-production-live.md"
-        enrolled_document(hana_doc, other, hana_integration, "init/catalyst", log="docs/plans/hana-log.md")
+        enrolled_document(hana_doc, hana_integration, log="docs/plans/hana-log.md")
         hana_log = other / "docs/plans/hana-log.md"
         _ = hana_log.write_text("hana log\n")
         _ = fixture_member("showrunner", name="hana", doc=staff.LiveDoc(remote.local_machine(), hana_doc))

@@ -1797,8 +1797,8 @@ Files: a new `scripts/disks/` folder (report owns it) and `config/disks.conf`. T
 Builds asked for verify's folder layout phase 4 (10c25b033) in this branch before it merges, so the card reads verify's own readers.
 
 - `scripts/disks/sessions.py`:
-  - `session_report` reads the root from `session_folder.session_root`. Until that folder exists, it returns nothing and the page shows no card.
-  - `read_sessions` lists each folder under the root, largest first. Dot folders, links and files are not sessions.
+  - The Disks refresh reads the root from `session_folder.session_root`. Until that folder exists, it sends no report and the page shows no card.
+  - `session_folder.session_folders` reads the folders once; `read_sessions` lists them largest first, and the staff name registry uses the same read. Dot folders, links and files are not sessions.
   - Size: `measure.tree_size` of the folder at `measure.drive_path`. On natedev `/session` is a bind of `/home/natepiano/session`, so the size comes from the system disk tree.
   - Held folders: each `scratch.holds()` path inside the folder, by its path in the folder. A hold that ended with unsaved work shows "(unsaved work)".
   - State: `session_records.session_liveness` of the session id in `.session.json`: running, ended, or unknown ("—").
@@ -2046,3 +2046,16 @@ As built:
 - The header tooltip reads Builds + Build reserved (full) = Taken, then "That is Z GiB over the Y GiB queue cap, so nothing is free."
 - The Queue cap legend stays as it is: the feed defines the cap as Builds + covered Build reserved + Free, so its rows always add to the total. The Shortfall row already names the uncovered reserve.
 - Tests: `memory_page_proof.mjs` adds two readings. In the first, build tools grow past the cap and one wait needs cap + 10 GiB; the proof checks that no local bar ends past the cap line and the cut bar's cap-colored end. The legend sum check skips this reading, because live data cannot produce it. In the second, the running build reserves all of free plus 1 GiB; the proof checks the header text and color, that every number in the header and tooltip adds up within 0.1 GiB, and that the base reading names no over-cap amount.
+
+### Tipfix — Step tooltip labels never break inside a word · status: done
+
+From nate (Review 11-28 12:10 and 11-29 13:46 EST): "this tooltip is impossibly vertical" and "still seeing these impossible tooltips". The step tooltip labels broke inside words ("Sho/wru/nne/r"), and the tooltip was about 2000 px tall.
+
+As built:
+
+- Cause: the Folder value had a min-content floor of 331 px in a 384 px tooltip. `overflow-wrap: anywhere` on the labels let the label column shrink to 28.7 px.
+- Labels and titles wrap only at spaces in the shared tooltip rules (Builds and Disks pages). Labels use `overflow-wrap: break-word`, so a word breaks only when it cannot fit alone.
+- On a viewport 900 px or wider, a step tooltip with a Folder or program memory charts is up to 36rem wide. Each label and the title use one line: 576 x 784 px at 1440 px. At 390 px the tooltip is 374 x 861 px.
+- A tooltip that scrolls as a whole keeps its full card height, so its lower charts are not clipped.
+- Tests: `memory_page_proof.mjs --running-tip` checks no split words, values inside their columns, one line per label at 1440 px, the charts at the right edge, and a 1440 x 720 window where the tooltip scrolls with no clipped card. `write_page_proof_fixture` also writes `program_memory.json` for the proof.
+- This phase moves the two List 599 commits (44afcc70ee, 355087649f) off the joint tip, without the Build limits table (List 603).
