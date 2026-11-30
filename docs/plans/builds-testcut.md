@@ -277,43 +277,21 @@ Nothing changed. Two private LRU caches for `folder_name` and `build_keys` in `s
 
 ### Phase 7 — Round 6: the next open files by AWS cost  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** the files below use less AWS CPU, with each test and each assertion kept (builds, 05:30 EST: "Go on with round 6 on the next open files by AWS cost").
+Two test fixtures use less AWS CPU, about 13 CPU s together (normalized by control modules, estimate). One test reads its own behavior review switch. Each test, subTest case and assertion stays.
 
-**Spec:**
-1. Read the commits listed for your slot. A file with an earlier testcut commit is a second pass: read that commit first and use a different lever.
-2. Take your first file. Read its history: `./scripts/lib/py scripts/test_times/show.py module <folder>/<file> --runs 20`.
-3. Find where the CPU goes: code reading, and cProfile of one named test function (Delegation Context → Scoping). Look first for a cost that many tests share: a tool or Python start, an import, a fixture copy, a setup that repeats. Give its cost per start and its starts per module run.
-4. Change the test code at the cause. The usual causes: a process start for each test, a real wait or poll, a git repository for each test, the same setup again for each test, data larger than the check needs. Share setup per class (`setUpClass`) only where the tests stay independent.
-5. Each test and each assertion stays. A test that names a shell, CLI, editor or helper start keeps that real start. An in-process call may replace only a start that the test does not name.
-6. A fixture value that the test checks, or whose effect it checks, stays the same (a deadline, a pause, a role's model). A test that checks a lock, a wait or a stand-in on `PATH` keeps the same probe or stand-in.
-7. One batched call for many cases keeps each case's own reference: a fresh shell or process where the old case had one.
-8. Run the changed tests as named single functions, and one test of each caller of a changed support function. Then take your second file and do the same.
-9. Report for each file: the cause, the change, the test count before and after (count `def test_` and subTest cases), the named checks with their results, and the local CPU of one named test before and after. A shared cost in a product file goes to the director as a proposal with its AWS estimate. Make no product change.
+- The waiting tests copy config, staff and Git files from one class seed. The ETA lock test runs the real command handler in two forked children that contend for the real lock.
+- The style plan fixture makes its staff rows, class catalog and copies config once per class. It looks up `PATH` only for formatter names.
+- The PR review rerun test writes `behavior_check.conf` with `enabled = true` in a private `CONF_DIR`. A direct `unittest` run had read the checkout file, which has `enabled = false`.
 
 **Files:**
-- `scripts/direct/test_review_launcher_trees.py`, `scripts/direct/test_assign_claude_workers.py` — direct
-- `scripts/direct/test_end_session.py`, `scripts/direct/test_simplify_lens.py` — browser (direct files this round; no support file edits)
-- `scripts/validate_and_push/test_rerun.py` — copies (a direct-folder file this round; no support file edits)
-- `scripts/message/test_repeat_guard.py` — agents
-- `scripts/style/test_style_plan_renames.py`, `scripts/style/test_style_plan_checkpoint_refill.py` — style
-- `scripts/build_hold/test_build_hold.py` — macroute
-- `scripts/production/test_gate_default_placement.py` — gate
-- `scripts/hooks/test_scratch_guard.py` — hooks
-- `scripts/production/test_waiting.py` — staff
+- `scripts/production/test_waiting.py` — class seed, forked ETA lock children (+3.45 CPU s)
+- `scripts/style/style_plan_test_support.py` — staff rows, catalog and config once per class (27 users; +10.5 and +15.8 in two pairs with control ratios 0.75 and 0.85)
+- `scripts/validate_and_push/test_rerun.py` — private behavior review config (isolation fix, no gain claimed)
 
-**Workers:** 9 writers — `direct`, `browser`, `copies`, `agents`, `style`, `macroute`, `gate`, `hooks`, `staff`, each as impl on its files above. Each slot keeps its owned support files (Groups table), edited only when needed. A slot that needs a change in another slot's support file messages that owner. `queue` and `shared` have no file this round: no open file of their groups costs 11.5 AWS CPU s or more.
+**Gotchas:**
+- A test that a direct `unittest` run fails can pass in the gate, because the gate runner sets config overrides. Read `conf_fixture.py` before you call a local failure a regression.
+- A before-run on a slow box gives a control ratio of 0.75 to 0.85. Size a support change by a second pair, and report the range.
 
-**State:** none.
-
-**Constraints from prior phases:**
-- Levers that paid: a class seed copied per test; one linked checkout per class restored with `cp -Rp`; a fresh state folder per random case; stub starts with standard-library isolation (`-IS`) and a shared bytecode folder; fewer shell calls; one shared checkout with private state per test.
-- Levers refused in review: a batched model matrix; a Python call in place of a named shell editor or Bash confirmation; a first CLI tick made in-process; a fixture deadline cut; prepared launch inputs for the review launcher; a `NO_WAIT` lock probe; a `git()` shell function in place of the executable stand-in on `PATH`; the Codex front loaded in the parent.
-- A cProfile cut overstates the AWS gain of many small calls (Phase 6: 21.6 s to 11.2 s locally became about 1 CPU s on AWS). Size each change by the AWS module cost.
-- Round 5: in the top files the cost is in the code under test; fixture reuse gave under 3 CPU s each. A whole module under 3 CPU s cannot pass the bar.
-- A `cp -a` copy of a Git checkout is stat-dirty: refresh its index before a test reads it.
-- Files under another unit's open change wait: `accounts/test_accounts.py`, `accounts/test_refusal_watch.py`, the `herdr/` tests, `whoami/test_quota_zero_episode.py`, `message/test_roster.py`, `build_queue/test_queue_place.py`, `direct/test_review_launcher_delivery.py`, `mac_test/test_mac_queue_run.py`, `mac_test/test_offload_cleanup*.py`, `mac_test/test_offload_forward.py`, `production/test_add_showrunner.py`, `production/test_affected_modules.py`, `production/test_demote_showrunner.py`, `style/test_add_style.py`. report holds `review_links/test_serve.py` (List 797).
-- Product modules `copies/copy_guard.py` (Phase 3) and `buildlog/index.py` (Phase 6, reverted): do not edit them.
-
-**Acceptance gate:** each slot's named single tests pass, and `basedpyright` on its changed files prints `0 errors, 0 warnings, 0 notes`. The director's AWS pair (Round flow) shows a gain of 3 CPU s or more for each kept file. The Round flow `--affected` run on the tip is green.
+**Ruled out:** 9 changes under 3 CPU s, reverted: `direct/test_end_session.py` (+2.62), `hooks/test_scratch_guard.py` (+1.10), `validate_and_push/test_rerun.py` stub `-IS` starts (+0.62), `production/test_gate_default_placement.py` (+0.55), `message/test_repeat_guard.py` (+0.07), `direct/test_review_launcher_trees.py`, `direct/test_assign_claude_workers.py` and `direct/test_simplify_lens.py` (0 or less), `build_hold/build_hold_test_support.py` (−0.96 over 4 users). A product change in `message/repeat_guard.py` `drain` (sync wait, not CPU) and a real-index skip in `style/style_footprint.py` (about 0.04 CPU s) were not built.
