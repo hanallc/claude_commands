@@ -93,7 +93,7 @@ carries: a showrunner's own change, a fix outside a run, or a change nobody
 sees in the app, such as a table's columns or a status line.
 
 ```sh
-… add [--production <name>] --change "<what changed for you>" --check "<how to try it: where and what to type>" --see "<what you see>" [--merged <hash>] [--urgency <level>] [--due <ISO>] [--after C<n>] [--image <png> | --output <text file>]
+… add [--production <name>] --change "<what changed for you>" --check "<how to try it: where and what to type>" --see "<what you see>" [--merged <hash>] [--item L<n>] [--urgency <level>] [--due <ISO>] [--after C<n>] [--image <png> | --output <text file>]
 ```
 
 `--urgency` is `blocks` (work stops until the user checks it), `soon` (with
@@ -110,6 +110,32 @@ shows each unit's phase" --check "In a showrunner session on natedev, type
 check cell is `<how to try it> You see: <what you see>`. Pass `--merged` when a
 commit holds the change. The Merged cell holds the date and time of the add, in the
 user's zone, then the commit: `2026-11-13 16:20 · 31770c75`. It prints the new row's id, such as `C12`.
+
+Pass `--item L<n>` when you know the List item.
+Without it, the command derives the item from the change or creates one.
+`list-ready` and `live` also derive or create a List item for each new row.
+If an add fails during the write, repeat the original command with the reported `--request-id`.
+The request ID lets the retry use the List item that the add saved.
+A join preserves the request ID for each published row.
+
+## backfill-items
+
+```sh
+… backfill-items [--list <path>] [--repo <directory>] [--dry-run | --apply]
+```
+
+Dry run is the default and writes no files.
+The command reports the row ID, title, verdict, and proposed item on one line.
+The join record lets backfill recover a saved link after a row number changes.
+The command selects the first existing List item named in a commit that matches the row title or image.
+If no commit matches, the command proposes a new item for each row without a saved link.
+The report also names the other existing List items it finds in that text.
+It reads all configured Change Review lists unless you pass `--list`.
+Use `--repo` to supply a checkout for the commit search.
+Use `--apply` to save the item links and create the missing items.
+A change verdict never changes a List item's state.
+The backfill creates missing items in the default New state.
+A second apply leaves the files unchanged.
 
 ## Change images
 

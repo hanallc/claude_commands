@@ -28,6 +28,18 @@ Standalone change review links file the same reports.
 Review files the List report before it saves the verdict.
 If List filing fails, the user can submit the verdict again.
 The source key identifies one List report across retries.
+A change review row stores its primary List item number in its Item cell.
+The change review writer saves the row key in that item's `reviews` field.
+The link can point to an open or Closed item.
+**Does not work** files on the saved Item, including a Closed item.
+The item log records the user's verdict words before Review saves the verdict.
+An item with a report for another source keeps that report.
+When a join moves a change row, it updates all review links and report evidence keys for the row.
+The add request ID follows the row through a join.
+The List refuses to unlink the primary item from its change review row.
+The backfill preserves the state and unread flag of an existing List item.
+A change verdict never changes a List item's state.
+The backfill creates missing items in the default New state.
 If the verdict save fails, the next attempt updates the report with the new verdict words.
 A failed validation shows the validator's words under **Validation result** in the List details.
 

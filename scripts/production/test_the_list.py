@@ -3085,6 +3085,50 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     (1, "", f"the_list: {item.id}: reopen the Closed item before changing it\n"))
                 self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
 
+    def test_change_item_link_keeps_closed_and_unread_state(self) -> None:
+        opened = self.add()
+        closed = self.add("Closed work")
+        closed = the_list.close(MORTY.id, closed.id, "Finished", source="nate")
+        for item, key in ((opened, "runner/C11"), (closed, "runner/C12")):
+            with self.subTest(item=item.id):
+                linked = the_list.link_change_item(MORTY.id, item.id, key)
+                self.assertEqual(linked.reviews, (key,))
+                self.assertEqual(linked.state, item.state)
+                self.assertEqual(linked.unread_since, item.unread_since)
+                self.assertEqual(linked.closed, item.closed)
+                self.assertEqual(the_list.link_change_item(MORTY.id, linked.id, key), linked)
+
+    def test_change_verdict_report_preserves_the_linked_item_state(self) -> None:
+        item = self.add(changes={"state": the_list.ItemState.WAITING_FOR_NATE})
+        key = "runner/C11"
+        item = the_list.link_change_item(MORTY.id, item.id, key)
+        for words in ("Check the margin.", "Check the left margin."):
+            with self.subTest(words=words):
+                report = the_list.ListReport(the_list.ReportKind.CHANGE, key, words)
+                destination = the_list.file_report(MORTY.id, report, item.title, owner=item.owner, producer=MORTY.id,
+                                                   unit="", source="nate via Review", retry=the_list.ReportRetry.UPDATE)
+                self.assertEqual(destination.number, item.number)
+                filed = the_list.load(MORTY.id, item.id)
+                self.assertEqual(filed.report, report)
+                self.assertEqual(filed.state, the_list.ItemState.WAITING_FOR_NATE)
+                self.assertEqual(filed.state_entered, item.state_entered)
+
+    def test_unlink_keeps_the_primary_change_item_link(self) -> None:
+        item = self.add()
+        reviews = self.root / "change-review"
+        reviews.mkdir()
+        path = reviews / "change-review - runner.md"
+        _ = path.write_text("## To review\n\n| # | Change | Item |\n| --- | --- | --- |\n"
+                            + f"| C11 | Primary change | {item.id} |\n| C12 | Another change | L99 |\n")
+        keys = ("runner/C11", "runner/C12")
+        item = the_list.link(MORTY.id, item.id, keys, source="test")
+        with patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(reviews)}):
+            with self.assertRaisesRegex(the_list.ListError, "L1 is the Item for runner/C11."):
+                _ = the_list.unlink(MORTY.id, item.id, keys, source="test")
+            self.assertEqual(the_list.load(MORTY.id, item.id).reviews, keys)
+            unlinked = the_list.unlink(MORTY.id, item.id, (keys[1],), source="test")
+        self.assertEqual(unlinked.reviews, (keys[0],))
+
     def test_review_link_ignores_a_producer_directory(self) -> None:
         folder = self.root / "producer"
         folder.mkdir()

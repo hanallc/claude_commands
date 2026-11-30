@@ -20,7 +20,7 @@ import subprocess
 import sys
 import threading
 from bisect import bisect_right
-from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
@@ -52,6 +52,7 @@ from scripts.review_links.review_items import LegacyValidationLog, ValidationLog
 
 
 if TYPE_CHECKING:
+    from scripts.production import change_routing
     from scripts.review_links import review_items, review_submissions
 
 
@@ -133,6 +134,10 @@ class NoListReport(Enum):
 class ReportRetry(Enum):
     KEEP = "keep the filed report"
     UPDATE = "update the report before the action saves"
+
+
+_CHANGE_VERDICT_NOTE = "Does not work for "
+_CHANGE_VERDICT_SOURCE = "nate via Review"
 
 
 ReportVerdict = page_frame.VerdictAction
@@ -2057,7 +2062,8 @@ def _validate(item: ListItem) -> None:
         if isinstance(change, _ImageAnswerChange):
             if not change.what.strip() or change.source != _IMAGE_ANSWER_SOURCE:
                 raise ListError("invalid image answer log")
-        elif isinstance(change.what, str):
+        elif isinstance(change.what, str) and not (
+                change.source == _CHANGE_VERDICT_SOURCE and change.what.startswith(_CHANGE_VERDICT_NOTE)):
             _log_line(change.what, "log text")
         if isinstance(change.what, PageActivity):
             _validate_page_source(change.source)
@@ -2511,6 +2517,15 @@ def _read_report(value: str) -> ListReport | NoListReport:
             raise ListError("invalid List report")
 
 
+def _stored_report(report: ListReport) -> str:
+    values: tuple[str | int, ...] = (report.kind, report.evidence_key, report.words)
+    if isinstance(report.validation_log, ValidationLogStart):
+        values += (report.validation_log.first_result_index,)
+    elif report.submission_scope:
+        values += (report.submission_scope,)
+    return json.dumps(values, ensure_ascii=False)
+
+
 def _read_native_question(fields: dict[str, str], exchanges: tuple[list_exchange.FiledExchange, ...]
                           ) -> NativeQuestionItem | NoQuestionItem:
     if "question_kind" not in fields:
@@ -2546,9 +2561,7 @@ def _write_legacy_reply_marks(marks: frozenset[UnreadAnswerId]) -> str:
     return json.dumps([*questions, *exchanges], ensure_ascii=False)
 
 
-def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], body: str,
-                 exchanges: tuple[list_exchange.FiledExchange, ...],
-                 origin: NativeQuestionItem | NoQuestionItem) -> ListItem:
+def _item_sections(fields: dict[str, str], body: str) -> tuple[list[str], str]:
     marker = "## Next step\n\n"
     if not body.startswith(marker):
         raise ListError("missing Next step section")
@@ -2558,6 +2571,13 @@ def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bo
                       ("evidence", "Done when"), ("done_when", "Log")):
         text, body = record_store.split_section(body, int(fields[key + "_length"]), name)
         texts.append(text)
+    return texts, body
+
+
+def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], body: str,
+                 exchanges: tuple[list_exchange.FiledExchange, ...],
+                 origin: NativeQuestionItem | NoQuestionItem) -> ListItem:
+    texts, body = _item_sections(fields, body)
     log_lines = body.removesuffix("\n").split("\n") if body else []
     number = int(fields["number"])
     legacy_allowance = cache(series_run_limit)
@@ -2670,13 +2690,7 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
     if item.asks:
         fields["asks"] = json.dumps([_stored_ask(ask) for ask in item.asks], ensure_ascii=False)
     if isinstance(item.report, ListReport):
-        report = item.report
-        values: tuple[str | int, ...] = (report.kind, report.evidence_key, report.words)
-        if isinstance(report.validation_log, ValidationLogStart):
-            values += (report.validation_log.first_result_index,)
-        elif report.submission_scope:
-            values += (report.submission_scope,)
-        fields["report"] = json.dumps(values, ensure_ascii=False)
+        fields["report"] = _stored_report(item.report)
     body = "## Next step\n\n" + item.next_step
     log = "\n".join(_stored_log_line(entry) for entry in item.log)
     for key, text, heading, following in (("next_step", item.next_step, "Latest status", item.latest_status),
@@ -3026,6 +3040,20 @@ def _new_item(number: int, title: str, owner: ItemOwner, keeper: staff.StaffId, 
     item = replace(item, log=log)
     _validate(item)
     return item
+
+
+def add_change_item(title: str, *, owner: staff.StaffId | None, review_key: str, source: str) -> str:
+    """Create the item and its change review link in one List write."""
+    assigned_owner = owner if owner is not None else UnassignedOwner.NOT_RECORDED
+    route = report_route(staff.StaffId(assigned_owner), staff.authority_snapshot())
+    store = _store(route.keeper)
+    with _list_allocation(store):
+        item = _new_item(store.next_number(), title, assigned_owner, route.keeper, source,
+                         {"producer": route.producer, "unit": route.unit}, reviews=(review_key,))
+        _require_active_producers((item.producer,), staff.authority_snapshot())
+        store.reserve_number(item.number)
+        _save(store, item)
+        return item.id
 
 
 def review_reservation(
@@ -3966,12 +3994,50 @@ def moved_report_candidate(keeper: staff.StaffId, evidence_key: str) -> investig
         return investigation.ListDestination(keeper, number)
 
 
+def _with_change_verdict(item: ListItem, key: str, words: str | None) -> ListItem:
+    if words is None:
+        return item
+    prefix = f"{_CHANGE_VERDICT_NOTE}{key}: "
+    note = prefix + words
+    for entry in reversed(item.log):
+        if entry.source == _CHANGE_VERDICT_SOURCE and isinstance(entry.what, str) and entry.what.startswith(prefix):
+            if entry.what == note:
+                return item
+            break
+    moment = now()
+    return replace(item, log=(*item.log, ItemChange(moment, note, _CHANGE_VERDICT_SOURCE)), updated=moment)
+
+
+def file_change_verdict_report(identity: str, report: ListReport, words: str) -> investigation.ListDestination:
+    """File a failed verdict on the item selected by the change review row."""
+    with record_store.list_destination_lock():
+        matches = [row for row in scan_list_records() if row.item.id == identity]
+        if len(matches) != 1:
+            raise ListError(f"{identity}: expected one item for the change review row")
+        row = matches[0]
+        store = _store(row.keeper)
+        with store.locked():
+            item = load(row.keeper, identity)
+            saved = item.report
+            if (isinstance(saved, NoListReport)
+                    or saved.kind is report.kind and saved.evidence_key == report.evidence_key):
+                saved = report
+            reviews = tuple(dict.fromkeys((*item.reviews, report.evidence_key)))
+            updated = _with_change_verdict(replace(item, report=saved, reviews=reviews), report.evidence_key, words)
+            if updated != item:
+                _save(store, updated)
+            else:
+                sync_folder(store.folder())
+        return row.destination
+
+
 def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner: ItemOwner,
                 producer: staff.StaffId, unit: str, source: str,
                 reservation: Path | NextNumber | investigation.ListDestination |
                              investigation.PendingListMove | NewReportItem = NextNumber.AVAILABLE,
                 state: ItemState = ItemState.NEW,
                 retry: ReportRetry = ReportRetry.KEEP,
+                verdict_words: str | None = None,
                 before_write: Callable[[investigation.ListDestination], None] | None = None) -> investigation.ListDestination:
     """File a report once, or add its evidence to an existing linked List item."""
     with record_store.list_destination_lock(), ExitStack() as locks:
@@ -4022,11 +4088,15 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                     destination = _save_review_reservation(reservation, destination)
                 if before_write is not None:
                     before_write(destination)
+                updated = item
                 if (retry is ReportRetry.UPDATE and item.report.kind is report.kind
                         and item.report.evidence_key == report.evidence_key):
                     updated_report = replace(item.report, words=report.words, validation_log=report.validation_log)
                     if updated_report != item.report:
-                        _save(store, replace(item, report=updated_report, updated=now()))
+                        updated = replace(item, report=updated_report, updated=now())
+                updated = _with_change_verdict(updated, report.evidence_key, verdict_words)
+                if updated != item:
+                    _save(store, updated)
                 sync_folder(store.folder())
                 return destination
         if linked is not None:
@@ -4035,7 +4105,9 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             changes: ItemChanges = {}
             if report.kind is ReportKind.VALIDATION and linked.owner != owner:
                 changes['owner'] = owner
-            if linked.state not in (ItemState.NEW, ItemState.WORKING):
+            # Does not work files a Change report and enables updates on retry.
+            change_verdict = report.kind is ReportKind.CHANGE and retry is ReportRetry.UPDATE
+            if not change_verdict and linked.state not in (ItemState.NEW, ItemState.WORKING):
                 changes['state'] = ItemState.WORKING
             item = replace(linked, report=report, reviews=reviews, **changes)
             if changes:
@@ -4058,7 +4130,7 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             destination = _save_review_reservation(reservation, destination)
         if before_write is not None:
             before_write(destination)
-        _save(store, item)
+        _save(store, _with_change_verdict(item, report.evidence_key, verdict_words))
         return destination
 
 
@@ -5163,12 +5235,116 @@ def link(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source
         return _change(keeper, identity, edit, ReviewLinksChanged("Linked reviews", chosen), source).item
 
 
+def change_item_links() -> dict[str, change_page.change_review.ChangeItemLink]:
+    """Index the List numbers and their existing review links."""
+    result: dict[str, change_page.change_review.ChangeItemLink] = {}
+    for row in scan_list_records():
+        item = row.item
+        if item.id in result:
+            raise ListError(f"{item.id}: this List number exists in two List folders.")
+        report_key = item.report.evidence_key if isinstance(item.report, ListReport) else ""
+        publications: dict[str, list[str]] = {}
+        for entry in item.log:
+            if isinstance(entry.what, ReviewLinksChanged) and _is_change_publication(entry.source):
+                for key in entry.what.keys:
+                    if key in item.reviews:
+                        publications.setdefault(key, []).append(entry.source)
+        result[item.id] = change_page.change_review.ChangeItemLink(
+            row.keeper, item.reviews, report_key, {key: tuple(sources) for key, sources in publications.items()})
+    return result
+
+
+def _is_change_publication(source: str) -> bool:
+    return source.startswith(change_page.change_review.ITEM_PUBLICATION_SOURCE)
+
+
+def link_change_item(keeper: staff.StaffId, identity: str, key: str, *, source: str = "change review") -> ListItem:
+    """Save a change review link without changing the item's state or unread flag."""
+    store = _store(keeper)
+    with record_store.list_destination_lock(), store.locked():
+        item = load(keeper, identity)
+        linked = key in item.reviews
+        record_request = _is_change_publication(source) and not any(
+            entry.source == source and isinstance(entry.what, ReviewLinksChanged) and key in entry.what.keys
+            for entry in item.log)
+        if not linked or record_request:
+            moment = now()
+            event = ItemChange(moment, ReviewLinksChanged("Linked reviews", (key,)), source)
+            reviews = item.reviews if linked else (*item.reviews, key)
+            item = replace(item, reviews=reviews, updated=moment, log=(*item.log, event))
+            _save(store, item)
+        return item
+
+
+def _remap_change_log(entry: ItemChange, remap: Callable[[str], str]) -> ItemChange:
+    event = entry.what
+    if isinstance(event, ReviewLinksChanged) and _is_change_publication(entry.source):
+        return replace(entry, what=replace(event, keys=tuple(dict.fromkeys(map(remap, event.keys)))))
+    if isinstance(event, str) and entry.source == _CHANGE_VERDICT_SOURCE and event.startswith(_CHANGE_VERDICT_NOTE):
+        key, separator, words = event.removeprefix(_CHANGE_VERDICT_NOTE).partition(": ")
+        return replace(entry, what=f"{_CHANGE_VERDICT_NOTE}{remap(key)}{separator}{words}")
+    return entry
+
+
+def remap_change_item_keys(names: change_routing.ListRowRemap,
+                           primary: Mapping[str, set[str]], locks: ExitStack | None) -> dict[Path, bytes]:
+    """Prepare List updates for the same write that moves the change rows."""
+    if locks is not None:
+        _ = locks.enter_context(record_store.list_destination_lock())
+    def moves(item: ListItem) -> bool:
+        return (item.id in primary or any(names.key(key) != key for key in item.reviews)
+                or isinstance(item.report, ListReport) and names.key(item.report.evidence_key) != item.report.evidence_key)
+
+    rows = [row for row in scan_list_records() if moves(row.item)]
+    for identity in primary.keys() - {row.item.id for row in rows}:
+        raise ListError(f"{identity}: the change review Item does not exist")
+    if locks is not None:
+        for keeper in sorted({row.keeper for row in rows}):
+            _ = locks.enter_context(_store(keeper).locked())
+    updates: dict[Path, bytes] = {}
+    for row in rows:
+        identity = row.item.id
+        store = _store(row.keeper)
+        path = store.path(identity)
+        before = path.read_text(encoding="utf-8")
+        fields, body = store.parse_text(identity, before)
+        item = _read_item(store, identity, fields, body)
+        keys = (*item.reviews, *sorted(primary.get(identity, ())))
+        chosen = tuple(dict.fromkeys(map(names.key, keys)))
+        changed: dict[str, str] = {}
+        if chosen != item.reviews:
+            changed["reviews"] = json.dumps(chosen, ensure_ascii=False)
+        if isinstance(report := item.report, ListReport):
+            key = names.key(report.evidence_key)
+            if key != report.evidence_key:
+                changed["report"] = _stored_report(replace(report, evidence_key=key))
+        remapped = tuple(_remap_change_log(entry, names.key) for entry in item.log)
+        if remapped != item.log:
+            _, log = _item_sections(fields, body)
+            log_lines = log.split("\n")
+            for index, (previous, entry) in enumerate(zip(item.log, remapped)):
+                if entry != previous:
+                    log_lines[index] = _stored_log_line(entry)
+            before = before.removesuffix(log) + "\n".join(log_lines)
+        if changed or remapped != item.log:
+            lines = before.splitlines(keepends=True)
+            for field, value in changed.items():
+                end = lines.index("---\n", 1)
+                index = next((index for index in range(1, end) if lines[index].startswith(field + ": ")), end)
+                lines[index:index + int(index < end)] = [f"{field}: {json.dumps(value, ensure_ascii=False)}\n"]
+            updates[path] = "".join(lines).encode()
+    return updates
+
+
 def unlink(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source: str) -> ListItem:
     """Remove review keys while retaining the order of the other keys."""
     chosen = tuple(dict.fromkeys(reviews))
     _validate_review_keys(chosen)
     def edit(item: ListItem, _: datetime) -> ListItem:
         _open(item)
+        for key in chosen:
+            if key in item.reviews and change_page.change_review.linked_item(key) == item.id:
+                raise ListError(f"{item.id} is the Item for {key}.")
         return replace(item, reviews=tuple(review for review in item.reviews if review not in chosen))
     with record_store.list_destination_lock():
         return _change(keeper, identity, edit, ReviewLinksChanged("Unlinked reviews", chosen), source).item
