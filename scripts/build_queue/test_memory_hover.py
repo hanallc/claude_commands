@@ -458,7 +458,7 @@ class MemoryHoverTests(unittest.TestCase):
         fields = {"".join(label.itertext()): "".join(value.itertext())
                   for label, value in zip(cells[:-1], cells[1:], strict=True) if label.tag == "dt"}
         self.assertEqual(fields.get("Showrunner"), "release.service · builds")
-        self.assertEqual(fields.get("handler · Phase 56c pass 2 stage CPU"), "running 1 min")
+        self.assertEqual(fields.get("handler · Phase 56c pass 2 stage CPU"), "running 45s")
         self.assertNotIn("Worker", fields)
 
     def test_matched_mac_tooltip_keeps_the_recorded_caller(self) -> None:
@@ -582,7 +582,7 @@ class MemoryHoverTests(unittest.TestCase):
                 self.assertIn(row["unit"], ("", "—"))
                 rows = self.read_work_tooltip(reading, kind)
                 self.assertEqual([field["value"] for field in rows if field["label"] == "Showrunner"],
-                                 ["release 1.0 GiB"])
+                                 ["release 1024 MiB"])
 
     def read_work_tooltip(self, reading: memory_feed.MemoryPage, kind: str) -> list[dict[str, object]]:
         page = cast(object, json.loads(memory_feed.page_json(reading)))
