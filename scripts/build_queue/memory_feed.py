@@ -1200,18 +1200,24 @@ class HeldPlaceRow(TypedDict):
     kept_until: str
     ended: admission_records.HeldPlaceEnd
     match_rule: str
+    # The move member of the kept place (List 835). The page draws its handle from it.
+    move: NotRequired[admission_records.QueueMoveMember]
 
 
-def held_place_row(place: admission_records.HeldPlace, zone: tzinfo) -> HeldPlaceRow:
+def held_place_row(place: admission_records.HeldPlace, zone: tzinfo,
+                   move: admission_records.QueueMoveMember | None = None) -> HeldPlaceRow:
     """Show the kept place and its times in the user's zone."""
     unit = public_queue_text(place.unit)
     match_rule = ("same repository and test family" if admission_records.place_kind(place.job) == "test"
                   else "same repository and job")
-    return {"kind": "held", "key": place.failed_run, "unit": StaffUnitName(unit) if unit else "", "since": place.since,
+    row: HeldPlaceRow = {"kind": "held", "key": place.failed_run, "unit": StaffUnitName(unit) if unit else "", "since": place.since,
             "position": place.position, "targets": place.machines, "failed_run": place.failed_run,
             "failed_step": public_queue_text(place.failed_step), "ended": place.ended, "match_rule": match_rule,
             "failed_at": targets.clock(datetime.fromtimestamp(place.failed_at, UTC), zone),
             "kept_until": targets.clock(datetime.fromtimestamp(place.ends_at, UTC), zone)}
+    if move is not None:
+        row["move"] = move
+    return row
 
 
 class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField):
@@ -4080,6 +4086,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     move_line = parsed.view.move_line
     move_members = ({member.row_id: member for member in move_line.members}
                     if isinstance(move_line, admission_records.QueueMoveLine) else {})
+    kept_members = ({member.row_id: member for member in move_line.kept}
+                    if isinstance(move_line, admission_records.QueueMoveLine) else {})
     matched_move_ids: set[str] = set()
     positions = {waiter.pid: place for place, waiter in enumerate(waiting, 1)}
     for place, (waiter, order_since) in enumerate(parsed.waiting_with_order_times(), 1):
@@ -4350,7 +4358,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                  "swap_in_window_bytes": captured.returning_swap, "window_seconds": host.swap_in_window_seconds},
         "build_reserve": build_reserve_basis(captured, explanation.policy.build_reserve_share_percent),
         "walk": work_rows, "waiters": waiting_rows, "swap_by": swap.rows, "psi": pressure_values,
-        "held_places": [held_place_row(place, zone) for place in held_places],
+        "held_places": [held_place_row(place, zone, kept_members.get(admission_records.kept_id(place)))
+                        for place in held_places],
         "priority_text": head_facts.priority_text(explanation.priority),
         "queued_priority_units": queued_priority_units,
         "bump_notices": bump_notices(admission, zone, bump_progress),
