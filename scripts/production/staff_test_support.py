@@ -1214,7 +1214,6 @@ class StaffTestCase(unittest.TestCase):
         repository = fixture.doc.parents[1]
         text = fixture.doc.read_text().replace("# Production\n", "# Production\n"
                             + f"- **Repository:** `{repository}`\n"
-                            + f"- **Showrunner checkout:** `{repository}`\n"
                             + "- **Merge branch:** `merge-from-git`\n"
                             + "- **Log:** `production.log`\n")
         _ = fixture.doc.write_text(text)
@@ -1232,9 +1231,9 @@ class StaffTestCase(unittest.TestCase):
 
     def session_transcript(self, session_id: str, folder: Path, *, home: Path | None = None) -> Path:
         """Write one interactive transcript under its actual project directory."""
-        from scripts.production import unit_move
+        from scripts.worktree import worktree_links
 
-        path = (home or Path.home()) / ".claude/projects" / unit_move.project_folder(str(folder)) / f"{session_id}.jsonl"
+        path = (home or Path.home()) / ".claude/projects" / worktree_links.project_folder(folder) / f"{session_id}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(path, json.dumps({"cwd": str(folder), "entrypoint": "cli"}) + "\n")
         return path

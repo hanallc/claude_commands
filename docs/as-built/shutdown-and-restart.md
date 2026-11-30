@@ -409,7 +409,9 @@ Cleanup continues when it proves that the saved shell is gone.
 If shell identity is uncertain, the journal stays for retry.
 A confirmed close removes the saved pane launch record.
 
-Removal of an old staff record preserves the checkout files and Git refs.
+`agents resume NAME` refuses a retired unit before dispatch and gives `agents retire STAFF_ID` to remove its record.
+`agents retire STAFF_ID` removes a retired unit record only when its local and origin branch tips are merged or absent.
+Removal of an old staff record preserves files and Git refs.
 The staff authority checks checkout absence and compares the origin tip immediately before it publishes the staff change.
 These checks share half the staff operation lock wait limit.
 If a check fails or a member lock is busy, retirement keeps the rows and gives the retry command.

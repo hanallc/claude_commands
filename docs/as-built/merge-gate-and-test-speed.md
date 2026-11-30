@@ -1555,7 +1555,7 @@ The lint judgment tests call `run_lint_judgment`, `run_lint_held_sequence`, and 
 `FirstJudgmentRepairTests` calls `first_judgment_permits_repair` with a private log.
 Real verifier cases retain status 1 and signal-status coverage because the hold-stop path depends on status.
 A retry-deadline check retains its real routing path when a direct call would miss a removed consumer check.
-The measurement method and module costs remain in [Verify test cost](../plans/natedev-verify-test-cost.md).
+See [Verify test cost](verify-test-cost.md) for the measurement method and module costs.
 Compare paired runs under the same load; isolated wall-time changes do not prove a CPU improvement.
 
 Each fixture that reaches repository setup provides a root `Cargo.toml` at its temporary Git top level.

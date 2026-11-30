@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, cast, override
 
-from scripts.production import staff, unit_lookup, staff_sources, unit_config, session_staff
+from scripts.production import production_log, staff, unit_lookup, staff_sources, unit_config, session_staff
 from scripts.herdr import herdr_types
 from scripts.herdr import pane_launch
 from scripts.herdr import herdr
@@ -283,7 +283,7 @@ def require_merge_branch(production: Production) -> None:
     """Require the parent checkout on its merge branch before any change."""
     branch = git(production, "branch", "--show-current").stdout.strip()
     if branch != production.merge_branch:
-        raise Refusal(f"Showrunner checkout is not on {production.merge_branch}")
+        raise Refusal(f"The production checkout is not on {production.merge_branch}")
 
 
 def relative_plan(production: Production, raw: str) -> Path:
@@ -292,7 +292,7 @@ def relative_plan(production: Production, raw: str) -> Path:
     try:
         return resolved.relative_to(production.checkout)
     except ValueError as error:
-        raise Refusal("plan must be inside Showrunner checkout") from error
+        raise Refusal("the plan must be inside the production checkout") from error
 
 
 def document_paths(production: Production) -> EnrolledPaths | LegacyProduction:
@@ -598,7 +598,7 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount, *,
                                            if isinstance(request.session, ResumedSession) else session_staff.NO_SESSION))
     paths = document_paths(production)
     if isinstance(paths, LegacyProduction) and not production.doc.is_relative_to(production.checkout):
-        raise Refusal("production doc must be inside Showrunner checkout")
+        raise Refusal("the production document must be inside its Git checkout")
     if isinstance(member, staff_sources.NoSuchMember):
         with staff.supplied_snapshot(record):
             require_serving_merge_unit(production, request.unit_type, paths)
@@ -1131,8 +1131,7 @@ def record(request: UnitLaunch) -> None:
     if production.log.exists() and any(log_line in line for line in production.log.read_text(encoding="utf-8").splitlines()):
         return
     stamp = datetime.now(production.zone).strftime("%H:%M %Z")
-    with production.log.open("a", encoding="utf-8") as log:
-        _ = log.write(f"- {stamp}: {log_line}\n")
+    _ = production_log.append_lines(production.log, (f"- {stamp}: {log_line}",))
 
 
 def account_for_launch(request: RequestedUnitLaunch, target: str = "", config_dir: str = "",

@@ -3294,55 +3294,87 @@ class NightlyRedResult:
 
 
 @contextmanager
-def nightly_red_lock(*, wait: bool = False) -> Generator[Path]:
-    directory = gate_state_dir() / "nightly-red"
+def red_result_lock(name: str, kind: str, *, wait: bool) -> Generator[Path]:
+    directory = gate_state_dir() / name
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError as error:
-            raise GateRefused("another nightly result operation is running; retry") from error
+            raise GateRefused(f"another {kind} operation is running; retry") from error
         yield directory
+
+
+def nightly_red_lock(*, wait: bool = False) -> AbstractContextManager[Path]:
+    return red_result_lock("nightly-red", "nightly result", wait=wait)
+
+
+def main_red_lock(*, wait: bool = False) -> AbstractContextManager[Path]:
+    return red_result_lock("main-red", "main red result", wait=wait)
 
 
 def save_nightly_red(directory: Path, result: NightlyRedResult) -> None:
     write_text_atomic(directory / f"{result.id}.json", json.dumps(asdict(result)) + "\n")
 
 
-def read_nightly_red(path: Path) -> NightlyRedResult:
-    def fields(value: object) -> dict[str, object]:
+@dataclass(frozen=True)
+class SavedRedRecord:
+    """Read the tables of one saved red result and name its file in each refusal."""
+
+    path: Path
+    kind: str
+
+    def table(self, value: object) -> dict[str, object]:
         if not isinstance(value, dict):
-            raise GateRefused(f"{path}: expected a nightly result table")
+            raise GateRefused(f"{self.path}: expected a {self.kind} table")
         return cast(dict[str, object], value)
 
-    def text(values: dict[str, object], key: str) -> str:
+    def text(self, values: dict[str, object], key: str) -> str:
         value = values.get(key)
         if not isinstance(value, str) or not value:
-            raise GateRefused(f"{path}: missing nightly result {key}")
+            raise GateRefused(f"{self.path}: missing {self.kind} {key}")
         return value
 
-    def at(values: dict[str, object], key: str) -> str:
-        value = text(values, key)
+    def at(self, values: dict[str, object], key: str) -> str:
+        value = self.text(values, key)
         if datetime.fromisoformat(value).tzinfo is None:
-            raise GateRefused(f"{path}: nightly time has no time zone")
+            raise GateRefused(f"{self.path}: {self.kind} time has no time zone")
         return value
 
-    saved = fields(cast(object, json.loads(path.read_text())))
-    failures = saved.get("failures")
-    if not isinstance(failures, list) or not all(isinstance(line, str) for line in cast(list[object], failures)):
-        raise GateRefused(f"{path}: expected nightly failure lines")
-    identity = text(saved, "id")
-    if identity != path.stem or not re.fullmatch(r"[a-zA-Z0-9_-]+", identity):
-        raise GateRefused(f"{path}: nightly result identity differs")
-    received, assignment, delivery = (fields(saved.get(key)) for key in ("received", "assignment", "delivery"))
-    # A result saved before the owner alert existed has no alert table.
-    alerted = fields(saved.get("alerted", {}))
-    return NightlyRedResult(identity, text(saved, "branch"), text(saved, "tree"), at(saved, "finished"),
-        tuple(cast(list[str], failures)), text(saved, "types"), text(saved, "tests"),
-        NightlyNoticeReceived(at(received, "at")) if received else NightlyNoticeUnreceived(),
-        NightlyFixAssigned(text(assignment, "unit"), at(assignment, "at")) if assignment else NightlyFixUnassigned(),
-        NightlyPushAccepted(at(delivery, "at")) if delivery else NightlyPushPending(),
-        NightlyAlertSent(at(alerted, "at")) if alerted else NightlyAlertUnsent())
+    def lines(self, values: dict[str, object], key: str) -> tuple[str, ...]:
+        value = values.get(key)
+        if not isinstance(value, list) or not all(isinstance(line, str) for line in cast(list[object], value)):
+            raise GateRefused(f"{self.path}: expected {self.kind} {key} lines")
+        return tuple(cast(list[str], value))
+
+    def identity(self, values: dict[str, object]) -> str:
+        identity = self.text(values, "id")
+        if identity != self.path.stem or not re.fullmatch(r"[a-zA-Z0-9_-]+", identity):
+            raise GateRefused(f"{self.path}: {self.kind} identity differs")
+        return identity
+
+    def assignment(self, values: dict[str, object]) -> NightlyFixUnassigned | NightlyFixAssigned:
+        assignment = self.table(values.get("assignment"))
+        return NightlyFixAssigned(self.text(assignment, "unit"), self.at(assignment, "at")) if assignment else NightlyFixUnassigned()
+
+    def alert(self, value: object) -> NightlyAlertUnsent | NightlyAlertSent:
+        alerted = self.table(value)
+        return NightlyAlertSent(self.at(alerted, "at")) if alerted else NightlyAlertUnsent()
+
+
+def read_nightly_red(path: Path) -> NightlyRedResult:
+    record = SavedRedRecord(path, "nightly result")
+    saved = record.table(cast(object, json.loads(path.read_text())))
+    failures = record.lines(saved, "failures")
+    identity = record.identity(saved)
+    received, delivery = (record.table(saved.get(key)) for key in ("received", "delivery"))
+    return NightlyRedResult(identity, record.text(saved, "branch"), record.text(saved, "tree"),
+        record.at(saved, "finished"), failures, record.text(saved, "types"), record.text(saved, "tests"),
+        NightlyNoticeReceived(record.at(received, "at")) if received else NightlyNoticeUnreceived(),
+        record.assignment(saved),
+        NightlyPushAccepted(record.at(delivery, "at")) if delivery else NightlyPushPending(),
+        # A result saved before the owner alert existed has no alert table.
+        record.alert(saved.get("alerted", {})))
 
 
 def nightly_time(at: str) -> str:
@@ -3380,6 +3412,8 @@ def assign_nightly_red(unit: str, identity: str = "") -> int:
     row = record.by_member_reference(unit) or record.by_path(unit if "/" in unit else f"sdlc/{unit}")
     if row is None or row.kind != "unit" or record.parent_of(row) is None:
         raise GateRefused(f"{unit}: choose a unit director by staff ID or <production>/<unit> path")
+    if re.fullmatch(r"[a-zA-Z0-9_-]+", identity) and (gate_state_dir() / "main-red" / f"{identity}.json").is_file():
+        return assign_main_red(row, identity)
     with nightly_red_lock() as directory:
         results = [read_nightly_red(path) for path in sorted(directory.glob("*.json"))]
         if identity:
@@ -3428,24 +3462,301 @@ def alert_nightly_unassigned(directory: Path, result: NightlyRedResult) -> bool:
 
 
 def check_nightly_assignments() -> int:
-    if not (gate_state_dir() / "nightly-red").is_dir():
-        print("unchanged")
-        return 0
-    changed = False
-    failed = False
-    with nightly_red_lock() as directory:
-        for path in sorted(directory.glob("*.json")):
-            try:
-                result = read_nightly_red(path)
-                if isinstance(result.assignment, NightlyFixUnassigned):
-                    changed = alert_nightly_unassigned(directory, result) or changed
-                elif isinstance(result.delivery, NightlyPushPending):
-                    changed = send_nightly_red(directory, result, result.assignment) or changed
-            except (GateRefused, OSError, ValueError, subprocess.SubprocessError) as error:
-                print(f"Nightly result check: {error}", file=sys.stderr)
-                failed = True
+    changed, failed = alert_main_red_unassigned()
+    if (gate_state_dir() / "nightly-red").is_dir():
+        with nightly_red_lock() as directory:
+            for path in sorted(directory.glob("*.json")):
+                try:
+                    result = read_nightly_red(path)
+                    if isinstance(result.assignment, NightlyFixUnassigned):
+                        changed = alert_nightly_unassigned(directory, result) or changed
+                    elif isinstance(result.delivery, NightlyPushPending):
+                        changed = send_nightly_red(directory, result, result.assignment) or changed
+                except (GateRefused, OSError, ValueError, subprocess.SubprocessError) as error:
+                    print(f"Nightly result check: {error}", file=sys.stderr)
+                    failed = True
     print("done" if changed else "unchanged")
     return int(failed)
+
+
+MAIN_REF = "refs/remotes/origin/main"
+
+
+@dataclass(frozen=True)
+class MainRedOpen:
+    """No later main run of the module passed."""
+
+
+@dataclass(frozen=True)
+class MainRedClosed:
+    at: str
+    tree: str
+
+
+@dataclass(frozen=True)
+class MainRedResult:
+    """A test module that stays red on an origin/main first-parent commit."""
+
+    id: str
+    module: str
+    commit: str
+    tree: str
+    latest: str
+    finished: str
+    team: str
+    lines: tuple[str, ...]
+    assignment: NightlyFixUnassigned | NightlyFixAssigned = NightlyFixUnassigned()
+    alerted: NightlyAlertUnsent | NightlyAlertSent = NightlyAlertUnsent()
+    closed: MainRedOpen | MainRedClosed = MainRedOpen()
+
+
+def save_main_red(directory: Path, result: MainRedResult) -> None:
+    write_text_atomic(directory / f"{result.id}.json", json.dumps(asdict(result)) + "\n")
+
+
+def read_main_red(path: Path) -> MainRedResult:
+    record = SavedRedRecord(path, "main red result")
+    saved = record.table(cast(object, json.loads(path.read_text())))
+    closed = record.table(saved.get("closed"))
+    return MainRedResult(record.identity(saved), record.text(saved, "module"), record.text(saved, "commit"),
+        record.text(saved, "tree"), record.text(saved, "latest"), record.at(saved, "finished"),
+        record.text(saved, "team"), record.lines(saved, "lines"), record.assignment(saved),
+        record.alert(saved.get("alerted")),
+        MainRedClosed(record.at(closed, "at"), record.text(closed, "tree")) if closed else MainRedOpen())
+
+
+@dataclass(frozen=True)
+class MainRunRed:
+    """A red module of a finished run, with the team that gets its notice."""
+
+    module: str
+    team: str
+    change: str
+    lines: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MainRun:
+    """The module results of one finished gate run on one commit."""
+
+    commit: str
+    parent: str
+    tree: str
+    passed: tuple[str, ...]
+    red: tuple[MainRunRed, ...]
+
+
+def main_run_path(directory: Path, commit: str) -> Path:
+    return directory / "pending" / f"{commit}.json"
+
+
+def read_main_run(path: Path) -> MainRun:
+    record = SavedRedRecord(path, "main candidate run")
+    saved = record.table(cast(object, json.loads(path.read_text())))
+    red = saved.get("red")
+    if not isinstance(red, list):
+        raise GateRefused(f"{path}: expected main candidate run red modules")
+    tables = [record.table(item) for item in cast(list[object], red)]
+    run = MainRun(record.text(saved, "commit"), record.text(saved, "parent"), record.text(saved, "tree"),
+                  record.lines(saved, "passed"),
+                  tuple(MainRunRed(record.text(table, "module"), record.text(table, "team"), record.text(table, "change"),
+                                   record.lines(table, "lines")) for table in tables))
+    if path.stem != run.commit:
+        raise GateRefused(f"{path}: main candidate run commit differs")
+    return run
+
+
+def _main_red_lines(output: str, limit: int) -> tuple[str, ...]:
+    lines = output.splitlines()
+    start = next((index for index, line in enumerate(lines) if re.match(r"(?:FAIL|ERROR): ", line)), 0)
+    return tuple(_nightly_diagnostic_line(line, limit) for line in lines[start:start + NIGHTLY_TYPE_DIAGNOSTIC_LINES])
+
+
+def _main_red_team(repo: Path, commit: str, job: GateJobResult, receipts: Sequence[NightlyMergeReceipt],
+                   members: staff.StaffSnapshot, owner: staff.StaffRow | None, owner_id: str) -> tuple[str, str]:
+    """Name the team of a red module and the change it comes from: the failing test line, else the last module change."""
+    path = f"scripts/{job.suite}/{job.module}"
+    blamed = ""
+    author: staff.StaffRow | NoNightlyAuthor = NoNightlyAuthor()
+    try:
+        failing = re.search(rf'File "[^"]*/{re.escape(path)}", line ([1-9]\d*), in test', job.output)
+        if failing:
+            blame = git(repo, "blame", "--porcelain", "-L", f"{failing[1]},{failing[1]}", commit, "--", path)
+            blamed = blame.stdout.split(" ", 1)[0] if blame.returncode == 0 else ""
+        blamed = blamed or checked_git(repo, "log", "-1", "--format=%H", commit, "--", path)
+        if blamed:
+            author = _nightly_author(repo, commit, blamed, receipts, members, staff.StaffId(owner_id))
+    except (GateRefused, OSError, ValueError, KeyError, subprocess.SubprocessError):
+        author = NoNightlyAuthor()
+    team = members.parent_of(author) if isinstance(author, staff.StaffRow) else None
+    if isinstance(author, staff.StaffRow) and team is not None:
+        return team.name, f"The failing test comes from change {blamed[:10]} of {author.name}."
+    change = f"No author unit was found for change {blamed[:10]}." if blamed else "No change was found for the module."
+    return (owner.name if owner is not None else owner_id), change
+
+
+def _main_run(repo: Path, run: GateRun, commit: str, parent: str) -> MainRun:
+    jobs = [job for job in run.jobs if job.kind is GateJobKind.TEST_MODULE]
+    red: list[MainRunRed] = []
+    if any(job.returncode for job in jobs):
+        members = staff.snapshot()
+        owner_id = nightly_owner(GateArguments(merge_branch="main"))
+        owner = members.by_id(staff.StaffId(owner_id))
+        receipts = _nightly_merge_receipts()
+        limit = conf.read("gate").whole("nightly.type_line_bytes")
+        for job in jobs:
+            if job.returncode:
+                team, change = _main_red_team(repo, commit, job, receipts, members, owner, owner_id)
+                red.append(MainRunRed(f"{job.suite}/{job.module}", team, change, _main_red_lines(job.output, limit)))
+    return MainRun(commit, parent, checked_git(repo, "rev-parse", f"{commit}^{{tree}}"),
+                   tuple(f"{job.suite}/{job.module}" for job in jobs if not job.returncode), tuple(red))
+
+
+def _count_main_run(directory: Path, repo: Path, run: MainRun, *, owner_told: bool = False) -> None:
+    """Join or close the open result of each module, then tell the team of each new red module."""
+    now = datetime.now(UTC).isoformat()
+    red = {item.module: item for item in run.red}
+    open_modules: set[str] = set()
+    for path in sorted(directory.glob("*.json")):
+        result = read_main_red(path)
+        if not isinstance(result.closed, MainRedOpen) or (result.module not in red and result.module not in run.passed):
+            continue
+        open_modules.add(result.module)
+        if run.commit == result.latest or git(repo, "merge-base", "--is-ancestor", result.latest, run.commit).returncode:
+            continue
+        if result.module in red:
+            save_main_red(directory, replace(result, latest=run.commit))
+            print(f"Main red {result.module} at {run.commit[:10]} joins result {result.id}.", flush=True)
+        else:
+            save_main_red(directory, replace(result, closed=MainRedClosed(now, run.tree)))
+            open_modules.discard(result.module)
+            print(f"Main red result {result.id} closed: {result.module} passed at {run.commit[:10]}.", flush=True)
+    new = [item for item in run.red if item.module not in open_modules]
+    owner = staff.snapshot().by_id(staff.StaffId(nightly_owner(GateArguments(merge_branch="main")))) if new and owner_told else None
+    for item in new:
+        if owner is not None and item.team == owner.name:
+            print(f"Main red {item.module}: the nightly notice to {item.team} covers it.", flush=True)
+            continue
+        identity = hashlib.sha256(f"{item.module}\n{run.tree}\n{now}".encode()).hexdigest()[:24]
+        save_main_red(directory, MainRedResult(identity, item.module, run.commit, run.tree, run.commit, now, item.team, item.lines))
+        outcome = showrunners.tell(item.team, f"main-red:{run.tree[:12]}:{item.module}",
+            f"Test module {item.module} is red on main at commit {run.commit[:10]}. {item.change}\n" + "\n".join(item.lines)
+            + f"\nAssign the fix, then run gate.py nightly-assigned --result {identity} --unit UNIT.", sender="gate")
+        print(f"Main red notice: {outcome}", flush=True)
+
+
+def _keep_main_candidate(directory: Path, run: MainRun, main_tip: str) -> None:
+    """Keep a candidate run until its push; drop kept runs of candidates that main passed by."""
+    pending = directory / "pending"
+    pending.mkdir(exist_ok=True)
+    for path in sorted(pending.glob("*.json")):
+        if path.stem != run.commit and read_main_run(path).parent != main_tip:
+            path.unlink()
+    path = main_run_path(directory, run.commit)
+    if path.is_file():
+        # A later run of the same commit, such as a red module run again alone, replaces the result of each module it ran.
+        kept = read_main_run(path)
+        ran = set(run.passed) | {item.module for item in run.red}
+        run = replace(run, passed=tuple(sorted((set(kept.passed) - ran) | set(run.passed))),
+                      red=(*(item for item in kept.red if item.module not in ran), *run.red))
+    write_text_atomic(path, json.dumps(asdict(run)) + "\n")
+    print(f"Main candidate {run.commit[:10]}: its module results count after its push to main.", flush=True)
+
+
+def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> None:
+    """Tell the team of each test module that stays red on main.
+
+    A run counts on an origin/main first-parent commit. A run on a main candidate, a commit whose
+    first parent is on main such as a merge gate's merge commit, is kept; record_pushed_main counts
+    it after the push. A team run on its own change does not count. A run stopped at its time limit
+    or by SIGTERM did not finish. A red on a newer main commit joins the open result of its module,
+    and a pass on a later main commit closes it. With owner_told, the production owner already has
+    the notice, so a red without a team gets no second one.
+    """
+    if run.time_limit_report or _GATE_RECEIVED_SIGTERM.get():
+        return
+    try:
+        listing = git(repo, "rev-list", "--first-parent", MAIN_REF)
+        if listing.returncode:
+            return
+        main = listing.stdout.split()
+        commit = checked_git(repo, "rev-parse", "HEAD")
+        parent = git(repo, "rev-parse", "--verify", "-q", "HEAD^1").stdout.strip()
+        if commit not in main and parent not in main:
+            return
+        result = _main_run(repo, run, commit, parent)
+        with main_red_lock(wait=True) as directory:
+            if commit in main:
+                _count_main_run(directory, repo, result, owner_told=owner_told)
+            else:
+                _keep_main_candidate(directory, result, main[0])
+    except (GateRefused, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(f"Main red notice could not be sent: {error}", flush=True)
+
+
+def record_pushed_main(repo: Path, tip: str) -> None:
+    """Count the kept run of a main candidate once a push put it on origin main.
+
+    The push can come from another checkout, so origin is asked for its main.
+    """
+    if not main_run_path(gate_state_dir() / "main-red", tip).is_file():
+        return
+    try:
+        main = checked_git(repo, "ls-remote", "origin", "refs/heads/main").split("\t", 1)[0]
+        if main != tip and tip not in git(repo, "rev-list", "--first-parent", main).stdout.split():
+            print(f"Main candidate {tip[:10]} is not on origin main; its run does not count.", flush=True)
+            return
+        with main_red_lock(wait=True) as directory:
+            path = main_run_path(directory, tip)
+            if path.is_file():
+                _count_main_run(directory, repo, read_main_run(path))
+                path.unlink()
+    except (GateRefused, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(f"Main red notice could not be sent: {error}", flush=True)
+
+
+def assign_main_red(row: staff.StaffRow, identity: str) -> int:
+    with main_red_lock() as directory:
+        result = read_main_red(directory / f"{identity}.json")
+        if isinstance(result.assignment, NightlyFixAssigned):
+            if result.assignment.unit != str(row.id):
+                raise GateRefused(f"{result.id}: another unit already owns this fix")
+            print("unchanged")
+            return 0
+        save_main_red(directory, replace(result, assignment=NightlyFixAssigned(str(row.id), datetime.now(UTC).isoformat())))
+        print("done")
+    return 0
+
+
+def alert_main_red_unassigned() -> tuple[bool, bool]:
+    """Tell the team once in each assignment window that an open main red result has no assigned fix."""
+    if not (gate_state_dir() / "main-red").is_dir():
+        return False, False
+    changed = failed = False
+    window = timedelta(minutes=conf.read("gate").whole("nightly_assign_minutes"))
+    with main_red_lock() as directory:
+        for path in sorted(directory.glob("*.json")):
+            try:
+                result = read_main_red(path)
+                now = datetime.now(UTC)
+                since = datetime.fromisoformat(result.alerted.at if isinstance(result.alerted, NightlyAlertSent)
+                                               else result.finished)
+                if (not isinstance(result.assignment, NightlyFixUnassigned) or not isinstance(result.closed, MainRedOpen)
+                        or now - since < window):
+                    continue
+                minutes = int((now - datetime.fromisoformat(result.finished)).total_seconds() // 60)
+                outcome = showrunners.tell(result.team, f"main-red-unassigned:{result.id}",
+                    f"Test module {result.module} is red on main since commit {result.commit[:10]}"
+                    + f" and has no assigned fix after {minutes} minutes."
+                    + f" Assign the fix: gate.py nightly-assigned --result {result.id} --unit UNIT.", sender="gate")
+                print(f"Main red assignment alert: {outcome}", flush=True)
+                if outcome == f"told {result.team}":
+                    save_main_red(directory, replace(result, alerted=NightlyAlertSent(now.isoformat())))
+                    changed = True
+            except (GateRefused, OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f"Main red result check: {error}", file=sys.stderr)
+                failed = True
+    return changed, failed
 
 
 @dataclass(frozen=True)
@@ -3742,6 +4053,7 @@ def nightly(args: GateArguments, target: GateTarget = "natedev") -> int:
                 marker.unlink(missing_ok=True)
                 result_sent = True
                 push_nightly_result(args, run)
+                record_main_red(clone, run)
                 return 0
             type_failures = [job for job in run.jobs if job.returncode and job.kind is GateJobKind.TYPE_CHECK]
             failed = [f"{job.suite}/{job.module}" for job in run.jobs
@@ -3780,6 +4092,7 @@ def nightly(args: GateArguments, target: GateTarget = "natedev") -> int:
                     _ = send_nightly_red(directory, result, assignment)
                 else:
                     print(f"Assign the fix: gate.py nightly-assigned --result {identity} --unit UNIT", flush=True)
+            record_main_red(clone, run, owner_told=True)
             return 1
     except (Exception, KeyboardInterrupt) as error:
         if not result_sent and not (isinstance(run, GateRun) and not run.passed):
@@ -4312,6 +4625,7 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
                                      mode=mode, gate_job=args.gate_job, target=target, named=args.modules)
             if result.time_limit_report:
                 tell_time_limit(copies.source_owner(repo), repo, result)
+            record_main_red(repo, result)
             return 0 if result.passed else 1
     except GatePlacementIncomplete:
         raise

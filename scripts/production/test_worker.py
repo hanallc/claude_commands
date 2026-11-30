@@ -35,7 +35,7 @@ from scripts.agents import detached_run_process, detached_runs, restart_support,
 from scripts.agents import pane_record
 from scripts.astra import astra_roles
 from scripts.herdr import herdr_types, pane_launch
-from scripts.accounts import accounts
+from scripts.accounts import accounts, role_map
 from scripts.accounts.nix_env_fake import installed_program
 from scripts.buildlog import treekey
 from scripts.herdr import test_worker_panes as pane_fixtures
@@ -44,7 +44,7 @@ from scripts.direct import assign, progress_history
 from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.worker_compaction_fixture import SUPERVISOR_RECORDS, own_processes, skip_fsync
-from scripts.production import fake_unit_host, staff, worker, worker_admission
+from scripts.production import fake_unit_host, staff, test_holds, worker, worker_admission
 from scripts.production.production_doc import EnrolledPaths
 from scripts.production.staff_test_support import fixture_member, fixture_session, record_fixture_claude_start, fixture_runtime_id, fixture_worker
 from scripts.lib import atomic_file, conf, file_lock, models_registry, process_start, unit_runs
@@ -65,6 +65,7 @@ from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 DETACHED_FIXTURE_DEAD_PID = 2 ** 22 + 12345
 DETACHED_FIXTURE_MAX_PID = 2_147_483_647
+ACCOUNT_FOR_UNSCOPED_LAUNCH = accounts.account_for_unscoped_launch
 
 
 # One models_config.sh read for each set of inputs in this module. A key names every input, with each private
@@ -469,6 +470,7 @@ class WorkerCommandTests(unittest.TestCase):
             "targets=natedev,mac\nkind.natedev=local\nkind.mac=ssh\n" + UNREACHABLE_WAIT_FIXTURE)
         self.fixture.world.binary = MISSING_HERDR_BIN
         config = self.fixture.root / "conf/direct.conf"
+        test_holds.write_holds_config(config.parent)
         atomic_file.write_text_atomic(config, config.read_text()
                                       + "# range: 1..600\nworker_settle_seconds=30\n")
         _ = write_config_fixture(config.with_name("send.conf"),
@@ -927,6 +929,40 @@ class WorkerCommandTests(unittest.TestCase):
         start.assert_not_called()
         self.assertEqual(report.restored, set())
         self.assertEqual(report.skipped[row.id], "No-worker mode keeps this worker stopped")
+
+    def test_restore_checks_the_hold_against_the_launch_kind_and_account(self) -> None:
+        from scripts.whoami import agent_accounts
+
+        for scope, destination in (("codex", ""), ("account:codex2", "codex 2")):
+            with self.subTest(scope=scope), ExitStack() as cleanup:
+                case = set_up_fixture(cleanup.callback, WorkerCommandTests("runTest"))
+                opened = case.opened()
+                row = opened.row
+                _ = progress_history.begin_dispatch(case.run_dir, slot=row.name, phase="8", role="impl",
+                    worker_name=row.name, worker_id=row.id, launcher_command=["assign.sh"],
+                    prompt=case.prompt, kind="impl", lens="")
+                _ = case.fixture.world.stop(row, case.fixture.world)
+                policies: dict[staff.StaffId, worker_panes.CheckedRolePolicy] = {}
+                if not destination:
+                    saved = worker_panes.checked_role_policy("impl", "codex")
+                    assert isinstance(saved, worker_panes.CheckedRolePolicy)
+                    policies[row.current_session] = saved
+                    _ = write_registry(case.fixture.root / "conf/models.conf", {"assignments": {"direct": "claude"}})
+                    self.assertEqual(worker_panes.launch_policy("impl").settings.kind, "claude")
+
+                target = agent_accounts.CodexHomeHoldingLogin("codex2", case.fixture.root / ".codex2", "fixture")
+                until = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)
+                added = test_holds.add_fixture_hold(scope, case.prompt, until)
+                self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+                before = len(case.fixture.world.launches)
+                with (worker_panes.use_checked_resume_policies(policies),
+                      patch.object(agent_accounts, "codex_account_home", return_value=target),
+                      redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                    _ = worker.restore(case.fixture.parent.id, only=frozenset({row.id}), account=destination)
+                diagnostic = output.getvalue() + errors.getvalue()
+                self.assertIn(test_holds.WORKER_HOLD_QUOTE, diagnostic)
+                self.assertIn(until.isoformat(), diagnostic)
+                self.assertEqual(len(case.fixture.world.launches), before)
 
     def test_restore_requires_assignment_acceptance_before_using_a_result_receipt(self) -> None:
         for state in ("working", "idle", "stopped", "closed"):
@@ -4684,6 +4720,71 @@ class WorkerCommandTests(unittest.TestCase):
             with self.subTest(receipt=receipt):
                 self.assertIs(worker.waiting_recovery(receipt), expected)
 
+    def test_end_saves_finished_run_results_without_a_worker_pane(self) -> None:
+        for pane_state in ("closed", "stopped"):
+            with self.subTest(pane_state=pane_state):
+                name = f"missing-{pane_state}"
+                self.reply = self.run_dir / f"{name}-reply.txt"
+                self.agent.finish_after = 1
+                self.assertIs(self.dispatch(name), worker.DispatchSubmission.SUBMITTED)
+                pane, _ = self.agent.submitted[-1]
+                row = self.agent.row(pane)
+                instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+                run_id = f"{name}-check"
+                path, record = self.detached_record(row, run_id)
+                record.update(pane_dispatch_id=instance, exit_code=7, completion_pending=True,
+                              delivery=f"already delivered: {run_id}")
+                atomic_file.write_text_atomic(path, json.dumps(record))
+                atomic_file.write_text_atomic(Path(record["log"]), "The check recorded a failure.\n")
+                self.agent.append(pane, "user", f"Detached run: {run_id}\nRun finished: private verification")
+                self.agent.append(pane, "assistant", "I read the result.")
+                worker.save_reply(self.reply, "Earlier pass text.")
+                if pane_state == "closed":
+                    self.fixture.world.remove_pane(pane)
+                else:
+                    self.assertTrue(self.fixture.world.stop(row, self.fixture.world))
+                self.assertEqual(self.command("answer", row.name, "--text", "Report the result.")[0],
+                                 worker.ExitCode.UNCERTAIN)
+                with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+                      patch("scripts.production.staff_sources.require_worker_stopped")):
+                    code, output, errors = self.command("end", row.name)
+                self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+                self.assertIn(str(self.reply), output)
+                self.assertIsNone(staff.by_id(row.id))
+                self.assertNotIn(pane, self.fixture.world.locations)
+                self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
+                saved = self.reply.read_text()
+                self.assertTrue(saved.startswith("Earlier pass text.\n"))
+                self.assertIn(f"Detached run: {run_id}", saved)
+                self.assertIn("Result: FAIL (exit 7)", saved)
+                self.assertIn("The check recorded a failure.", saved)
+                self.assertFalse(saved.rstrip().endswith(f"DONE {instance}"))
+
+    def test_end_keeps_waiting_pass_when_worker_or_run_is_live(self) -> None:
+        self.agent.finish_after = 1
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+        path, record = self.detached_record(row, "old-result")
+        record.update(pane_dispatch_id=instance, exit_code=0, delivery="already delivered: old-result")
+        atomic_file.write_text_atomic(path, json.dumps(record))
+        self.agent.append(pane, "user", "Detached run: old-result\nRun finished: private verification")
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        code, _, errors = self.command("end", row.name)
+        self.assertEqual(code, worker.ExitCode.KEPT)
+        self.assertIn("Run worker.py answer", errors)
+        self.assertIn(pane, self.fixture.world.locations)
+        self.fixture.world.remove_pane(pane)
+        with pane_fixtures.live_detached_run(self.run_dir, row):
+            code, _, errors = self.command("end", row.name)
+        self.assertEqual(code, worker.ExitCode.KEPT)
+        self.assertIn("a detached run is live", errors)
+        self.assertNotIn("Run worker.py answer", errors)
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "active")
+        self.assertFalse(self.reply.exists())
+
     def test_end_gives_no_answer_step_while_a_detached_run_is_live(self) -> None:
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
         row = self.agent.row(self.agent.submitted[-1][0])
@@ -6115,11 +6216,32 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(added.row.name, "impl2")
 
     def test_first_standard_assignment_creates_the_default_team(self) -> None:
-        for role, ready_hooks in (("impl", False), ("test", True)):
-            with self.subTest(role=role, ready_hooks=ready_hooks):
+        default_team = {"impl", "fix", "review", "test"}
+        for role, ready_hooks, after_hold in (
+            ("impl", False, ""),
+            ("test", True, ""),
+            ("impl", False, "retry_deferred_review"),
+            ("impl", False, "use_requested_review_policy"),
+            ("impl", False, "keep_review_deferred_after_reusing_review2"),
+        ):
+            with self.subTest(role=role, ready_hooks=ready_hooks, after_hold=after_hold):
                 with ExitStack() as cleanup:
                     case = set_up_fixture(cleanup.callback, WorkerCommandTests("runTest"))
                     case.agent.finish_after = 1
+                    parent = case.fixture.parent.id
+                    first_team = default_team
+                    hold_id = ""
+                    if after_hold:
+                        _ = write_registry(case.fixture.root / "conf/models.conf", {
+                            "assignments": {"direct": "codex", "direct.review": "claude"},
+                        })
+                        until = datetime.now(timezone.utc) + timedelta(hours=1)
+                        added = test_holds.add_fixture_hold("account:claude2", case.prompt, until)
+                        case.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+                        hold_id = added.stdout.strip()
+                        route = role_map.RoleMap({}, "codex1", role_map.NamedWorkersClaudeAccount("claude2", until))
+                        _ = cleanup.enter_context(patch.object(accounts, "read_role_map", return_value=route))
+                        first_team = default_team - {"review"}
                     assignment_thread = current_thread()
                     hook_acquired = Event()
                     release_hook = Event()
@@ -6159,21 +6281,68 @@ class WorkerCommandTests(unittest.TestCase):
                             case.agent.during_prompt = prompt_during_ready_hook
                         try:
                             with (patch.object(worker_panes.WorkerLockHold, "bind", queue_ready_hook),
-                                  patch.object(worker_panes, "worker_lock", queued_ready_hooks)):
-                                code = worker.assign(case.fixture.parent.id, cast(staff.WorkerRole, role), case.prompt,
+                                  patch.object(worker_panes, "worker_lock", queued_ready_hooks),
+                                  redirect_stderr(io.StringIO()) as errors):
+                                code = worker.assign(parent, cast(staff.WorkerRole, role), case.prompt,
                                     session_dir=case.run_dir, slot=role, phase="8", kind=role,
                                     launcher_command=["assign.sh"], reply=case.reply)
                         finally:
                             release_hook.set()
                         for future in pending.values():
                             case.assertIs(future.result(timeout=guard.remaining()), turn_end.TurnOutcome.IGNORED)
-                    case.assertEqual(code, worker.ExitCode.OK)
-                    case.assertEqual({row.name for row in staff.snapshot().find(kind="worker", parent=case.fixture.parent.id)},
-                                     {"impl", "fix", "review", "test"})
+                    case.assertEqual(code, worker.ExitCode.OK, errors.getvalue())
+                    case.assertEqual({row.name for row in staff.snapshot().find(kind="worker", parent=parent)}, first_team)
                     case.assertEqual(len(case.agent.submitted), 1)
                     case.assertEqual(case.agent.row(case.agent.submitted[0][0]).name, role)
                     if ready_hooks:
-                        case.assertEqual(set(pending), {"impl", "fix", "review", "test"})
+                        case.assertEqual(set(pending), default_team)
+                    if after_hold:
+                        case.assertIn(test_holds.WORKER_HOLD_QUOTE, errors.getvalue())
+                        marker = staff.record_path().parent / "deferred-team" / parent / "review"
+                        case.assertTrue(marker.is_file())
+                        ended = test_holds.end_fixture_hold(hold_id, case.prompt)
+                        case.assertEqual(ended.returncode, 0, ended.stdout + ended.stderr)
+                        requests = case.fixture.world.requests
+                        if after_hold == "use_requested_review_policy":
+                            before = len(requests)
+                            policy = worker_panes.LaunchPolicy(
+                                models_registry.LaunchSettings("codex", "fixture-review", "low", ""), "read-only", "plan")
+                            code = worker.assign(parent, "review", case.prompt, session_dir=case.run_dir, slot="review",
+                                phase="8", kind="review", launcher_command=["assign.sh"], policy=policy,
+                                reply=case.reply.with_name("reply-review.md"))
+                            case.assertEqual(code, worker.ExitCode.OK)
+                            case.assertEqual(len(requests) - before, 1)
+                            family, arguments, _ = requests[before]
+                            case.assertEqual(family, "codex")
+                            case.assertEqual(arguments[arguments.index("--model") + 1], "fixture-review")
+                            case.assertEqual(arguments[arguments.index("--sandbox") + 1], "read-only")
+                            case.assertIn('model_reasoning_effort="low"', arguments)
+                            case.assertEqual(case.agent.row(case.agent.submitted[-1][0]).name, "review")
+                            case.assertFalse(marker.exists())
+                            continue
+                        if after_hold == "keep_review_deferred_after_reusing_review2":
+                            numbered = case.opened("review2", "review")
+                            before = len(requests)
+                            code = worker.assign(parent, "review", case.prompt, session_dir=case.run_dir, slot="review",
+                                phase="8", kind="review", launcher_command=["assign.sh"],
+                                reply=case.reply.with_name("reply-review.md"))
+                            case.assertEqual(code, worker.ExitCode.OK)
+                            case.assertEqual(case.agent.submitted[-1][0], numbered.pane)
+                            case.assertEqual(len(requests), before)
+                            case.assertTrue(marker.is_file())
+                            default_team_after_retry = default_team | {"review2"}
+                        else:
+                            default_team_after_retry = default_team
+                        before = len(requests)
+                        with redirect_stderr(io.StringIO()) as retry_errors:
+                            code = worker.assign(parent, "test", case.prompt, session_dir=case.run_dir, slot="test",
+                                phase="8", kind="test", launcher_command=["assign.sh"],
+                                reply=case.reply.with_name("reply-test.md"))
+                        case.assertEqual(code, worker.ExitCode.OK, retry_errors.getvalue())
+                        case.assertEqual(len(requests) - before, 1)
+                        case.assertEqual({row.name for row in staff.snapshot().find(kind="worker", parent=parent)},
+                                         default_team_after_retry)
+                        case.assertFalse(marker.exists())
 
     def test_assignment_continues_after_a_default_split_interruption(self) -> None:
         row = self.fixture.worker("impl", family="codex")
@@ -7784,14 +7953,43 @@ class WorkerCommandTests(unittest.TestCase):
     def test_add_and_assign_refuse_in_no_worker_mode(self) -> None:
         from scripts.whoami import quota_state
 
-        launches = len(self.fixture.world.launches)
-        for arguments in (("add", "review"),
-                          ("assign", "impl", str(self.prompt), "--session-dir", str(self.run_dir), "--slot", "impl",
-                           "--phase", "8", "--kind", "impl", "--launcher-command", "[]")):
-            with self.subTest(command=arguments[0]), patch.object(quota_state, "no_worker_mode", return_value=True):
-                self.assertEqual(self.command(*arguments), (2, "", f"worker.py: {quota_state.NO_WORKER_START}\n"))
-        self.assertEqual(len(self.fixture.world.launches), launches)
-        self.assertEqual(self.agent.submitted, [])
+        until = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)
+        hold_reason = f'a hold of nate is in force until {until.isoformat()}: "{test_holds.WORKER_HOLD_QUOTE}"; no worker starts'
+        for scope, reason in (("", quota_state.NO_WORKER_START), ("workers", hold_reason), ("account:claude2", hold_reason)):
+            with self.subTest(scope=scope), ExitStack() as cleanup:
+                case = set_up_fixture(cleanup.callback, WorkerCommandTests("runTest"))
+                launches = len(case.fixture.world.launches)
+                commands: list[tuple[str, ...]] = [("add", "review")]
+                hold_id = ""
+                if scope:
+                    added = test_holds.add_fixture_hold(scope, case.prompt, until)
+                    case.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+                    hold_id = added.stdout.strip()
+                if scope == "account:claude2":
+                    _ = write_registry(case.fixture.root / "conf/models.conf", {"assignments": {"direct": "claude"}})
+                    route = role_map.RoleMap({}, "codex1", role_map.NamedWorkersClaudeAccount("claude2", until))
+                    directory = case.fixture.root / ".claude2"
+                    _ = cleanup.enter_context(patch.object(accounts, "read_role_map", return_value=route))
+                    _ = cleanup.enter_context(patch.object(accounts, "claude_account_dir", return_value=directory))
+                    _ = cleanup.enter_context(patch.object(accounts, "account_for_unscoped_launch", new=ACCOUNT_FOR_UNSCOPED_LAUNCH))
+                else:
+                    commands.append(("assign", "impl", str(case.prompt), "--session-dir", str(case.run_dir),
+                                     "--slot", "impl", "--phase", "8", "--kind", "impl", "--launcher-command", "[]"))
+                with (patch.object(quota_state, "no_worker_mode", return_value=not scope),
+                      patch.object(accounts, "prepare_claude_launch") as prepare):
+                    for arguments in commands:
+                        with self.subTest(command=arguments[0]):
+                            case.assertEqual(case.command(*arguments), (2, "", f"worker.py: {reason}\n"))
+                prepare.assert_not_called()
+                case.assertEqual(len(case.fixture.world.launches), launches)
+                case.assertEqual(case.agent.submitted, [])
+                if scope == "workers":
+                    ended = test_holds.end_fixture_hold(hold_id, case.prompt)
+                    case.assertEqual(ended.returncode, 0, ended.stdout + ended.stderr)
+                    code, output, errors = case.command("add", "review", "--json")
+                    case.assertEqual(code, worker.ExitCode.OK, errors)
+                    case.assertIn('"review"', output)
+                    case.assertEqual(len(case.fixture.world.launches), launches + 1)
 
     def test_showrunner_native_identity_selects_only_its_own_children(self) -> None:
         other = fixture_member("showrunner", name="other")

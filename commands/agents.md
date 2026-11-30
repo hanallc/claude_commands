@@ -137,6 +137,8 @@ A unit or showrunner rename updates its worker agent names and pane labels to `<
 Use `--to-branch NAME` for an explicit unit branch.
 Keep OLD and NEW equal to change that branch and migrate old qualified worker names.
 A showrunner document move requires both `--to-doc PATH` and `--to-branch NAME`.
+On exit 3, show the suggested document, branch, and command. Ask the user to reply `yes` to confirm.
+Run the printed command after `yes`. On `no`, stop without changes.
 A worker rename changes proved pane titles and keeps shared tab and workspace names.
 Use `agents rename OWNER OWNER` once per owner at deploy to migrate old qualified worker names.
 A qualified prefix must equal the owner name or end with `-<owner name>`.

@@ -46,6 +46,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import time
@@ -138,8 +139,8 @@ class CommandLine(argparse.Namespace):
     resend_opening_prompt: bool = False
     old: str = ""
     new: str = ""
-    to_doc: str = ""
-    to_branch: str = ""
+    to_doc: str | None = None
+    to_branch: str | None = None
     target: str = ""
     producer: str = ""
     model: str = ""
@@ -857,8 +858,8 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     command = commands.add_parser("rename")
     _ = command.add_argument("old")
     _ = command.add_argument("new")
-    _ = command.add_argument("--to-doc", default="")
-    _ = command.add_argument("--to-branch", default="")
+    _ = command.add_argument("--to-doc")
+    _ = command.add_argument("--to-branch")
     command = commands.add_parser("move", description="Move Claude sessions to <claudeN>.")
     _ = command.add_argument("session", metavar="SESSION_OR_GROUP")
     _ = command.add_argument("target", metavar="ACCOUNT")
@@ -1099,7 +1100,8 @@ def main(argv: list[str] | None = None) -> int:
                 if options.to_doc or options.to_branch:
                     raise ValueError("producer rename keeps the document folder and has no branch option")
                 return producer_lifecycle.rename(options.old, options.new, rename_repair_displays)
-            return rename_named_member(options.old, options.new, to_doc=options.to_doc, to_branch=options.to_branch)
+            return rename_named_member(options.old, options.new, to_doc=options.to_doc or "",
+                                       to_branch=options.to_branch or "")
         if options.command == "retire":
             return _retire_member(options)
         if options.command in ("pause", "exit", "resume"):
@@ -3932,6 +3934,19 @@ class RenamePlan:
     move: KeepDocBranch | DocBranchMove | UnitBranchMove
 
 
+@dataclass(frozen=True)
+class SuggestedName:
+    label: str
+    option: str
+    value: str
+
+
+class RenameConfirmationRequired(Exception):
+    def __init__(self, targets: tuple[SuggestedName, ...]) -> None:
+        super().__init__(targets)
+        self.targets: tuple[SuggestedName, ...] = targets
+
+
 def rename_member(old: str, new: str, record: staff.StaffSnapshot) -> staff.StaffRow:
     references = (old, f"{old.rpartition('/')[0]}/{new}" if "/" in old else new)
     for reference in references:
@@ -3987,6 +4002,38 @@ def _live_rename(source: Path, destination: Path, branch: str, name: str) -> Liv
                              production.checkout, production.log, production.merge_branch)
 
 
+def _has_merge_checkout(document: Path) -> bool:
+    return document.is_file() and isinstance(optional_field(
+        document.read_text(encoding="utf-8").splitlines(), MERGE_CHECKOUT_FIELD), FieldPresent)
+
+
+def _require_rename_confirmation(row: staff.StaffRow, name: str) -> None:
+    doc = row.doc
+    if row.name == name or isinstance(doc, staff.DocUnfilled):
+        return
+    if doc.machine != remote.local_machine():
+        raise RenameRefused(f"{row.name}: run rename on {doc.machine}")
+    source = production_admission.canonical_document_path(doc.path)
+    part = re.compile(rf"(^|[-_.]){re.escape(row.name)}(?=$|[-_.])")
+    filename = part.sub(lambda match: match[1] + name, source.name)
+    if isinstance(doc, staff.LiveDoc) and _has_merge_checkout(source):
+        branch = read_new_production(source, row.name).merge_branch
+    else:
+        try:
+            branch = git_files.current_branch(source.parent)
+        except git_files.NotACheckout:
+            branch = ""
+    target_branch = part.sub(lambda match: match[1] + name, branch)
+    if filename == source.name and target_branch == branch:
+        return
+    if not branch:
+        raise RenameRefused(f"{source}: no current branch. Check out the document branch and run rename again.")
+    raise RenameConfirmationRequired((
+        SuggestedName(label="document", option="--to-doc", value=str(source.with_name(filename))),
+        SuggestedName(label="branch", option="--to-branch", value=target_branch),
+    ))
+
+
 def rename_plan(old: str, new: str, *, to_doc: str = "", to_branch: str = "") -> RenamePlan:
     """Read the row and any explicit move without changing files."""
     record = staff.snapshot()
@@ -4024,6 +4071,7 @@ def rename_plan(old: str, new: str, *, to_doc: str = "", to_branch: str = "") ->
            for other in record.find(kind="showrunner")):
         raise staff.StaffRefused(f"{new}: a showrunner already has this name")
     if not to_doc and not to_branch:
+        _require_rename_confirmation(row, new)
         return RenamePlan(row, new, KeepDocBranch())
     doc = row.doc
     if isinstance(doc, staff.DocUnfilled):
@@ -4036,8 +4084,7 @@ def rename_plan(old: str, new: str, *, to_doc: str = "", to_branch: str = "") ->
     destination = production_admission.canonical_document_path(Path(to_doc).expanduser()) if to_doc else source
     if isinstance(doc, staff.LiveDoc):
         document = source if source.exists() else destination
-        if document.is_file() and isinstance(optional_field(
-                document.read_text(encoding="utf-8").splitlines(), MERGE_CHECKOUT_FIELD), FieldPresent):
+        if _has_merge_checkout(document):
             return RenamePlan(row, new, _live_rename(source, destination, to_branch, row.name))
     if bool(to_doc) != bool(to_branch):
         raise RenameRefused("--to-doc and --to-branch are required together")
@@ -4488,6 +4535,13 @@ def rename_named_member(old: str, new: str, *, to_doc: str = "", to_branch: str 
     def run() -> int:
         try:
             _ = rename_apply(old, new, to_doc=to_doc, to_branch=to_branch)
+        except RenameConfirmationRequired as suggestion:
+            arguments = [old, new]
+            for target in suggestion.targets:
+                print(f"Suggested {target.label} {target.value}")
+                arguments.extend((target.option, target.value))
+            print("agents rename " + shlex.join(arguments))
+            return 3
         except worker_lifecycle.OperationDeadlineExpired as error:
             print(f"rename: anomaly: {error}", file=sys.stderr)
             return 0

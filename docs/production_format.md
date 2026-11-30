@@ -96,7 +96,6 @@ The showrunner staff row gives its path. The row's `name` is the production name
   to sync from and hand back to
 - **Parent production:** <path to parent production doc> — style productions only:
   the hand-off destination and the doc used to merge hand-offs while a root
-- **Showrunner checkout:** <path, on the merge branch>
 - **Merge checkout:** <absolute main checkout path> — add for an enrolled production
 - **Log:** <repo-relative path> — git-excluded; one line per event
 - **Merge tests:** <backticked commands for the integration checkout on every merge,
@@ -181,7 +180,8 @@ Direct units use `style_sync.py` for normal main merges; see `docs/style_product
 
 An enrolled production uses `Repository` for the showrunner session directory.
 `Merge checkout` names the same main checkout as an absolute path.
-`Showrunner checkout` names the integration worktree on `Merge branch`.
+The staff document's Git top level identifies the showrunner folder.
+For an enrolled production, Git identifies the separate integration worktree on `Merge branch`.
 The serving merge unit uses a separate staging worktree.
 The live production document uses the name `<old-stem>-live.md`.
 Resolve its relative `Log` path from the main checkout.

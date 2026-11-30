@@ -67,8 +67,9 @@ def setUpModule() -> None:
 
 class ProductionReaderTests(StaffTestCase):
     def test_reader_uses_the_staff_name_and_document_from_the_supplied_record(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
         doc = self.root / "tool-based-ui-production.md"
-        _ = doc.write_text(f"# Different title\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n- **Log:** production.log\n")
+        _ = doc.write_text("# Different title\n- **Merge branch:** main\n- **Log:** production.log\n")
         row = fixture_member("showrunner", name="hana", doc=staff.LiveDoc(remote.local_machine(), doc))
         record = staff.snapshot()
         with mock.patch.object(staff, "snapshot", side_effect=AssertionError("second staff read")):
@@ -241,10 +242,8 @@ class LifecycleTests(LifecycleFixture):
         _ = self.git("worktree", "add", "-B", "production", str(integration), "production"
                      if self.git("branch", "--list", "production") else "main")
         live = self.doc.with_name(self.doc.stem + LIVE_DOCUMENT_SUFFIX)
-        self.write(live, legacy.replace(
-            f"- **Showrunner checkout:** `{self.checkout}`",
-            f"- **Showrunner checkout:** `{integration}`\n- **Repository:** `{self.checkout}`\n"
-            + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`"))
+        self.write(live, legacy + f"- **Repository:** `{self.checkout}`\n"
+                   + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`\n")
         with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as output:
             _ = output.write(f"\n/{live.relative_to(self.checkout).as_posix()}\n/{self.log.name}\n")
         with mock.patch.dict(os.environ, self.env):
@@ -1255,7 +1254,7 @@ esac
         self.running()
         self.production_doc("running", close_out="- Delete the cache")
         self.showrunner("kid", live=True)
-        child_doc = self.root / "kid-production.md"
+        child_doc = self.showrunner_doc("kid")
         self.write(child_doc, "# Production — kid\n\n- **Kind:** style\n")
         parent = self.reports_to("kid", "example")
         child = showrunners.Showrunner(
@@ -1529,9 +1528,8 @@ esac
                     _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
                     if landed == "protected local branch":
                         _ = self.git("push", "origin", "production")
-                        document = self.root / "peer-production.md"
-                        self.write(document,
-                                   f"- **Showrunner checkout:** `{self.checkout}`\n- **Merge branch:** `alpha-branch`\n")
+                        document = self.checkout / "peer-production.md"
+                        self.write(document, "- **Merge branch:** `alpha-branch`\n")
                         _ = fixture_member("showrunner", name="peer", doc=staff.LiveDoc(remote.local_machine(), document))
                         paths = (self.doc, self.log, self.staff.staff_file,
                                  self.alpha / ".unit.toml", self.beta / ".unit.toml")
@@ -1550,7 +1548,7 @@ esac
                         peer = self.root / "peer"
                         _ = self.git("clone", "-qb", "alpha-branch", str(self.origin), str(peer), cwd=self.root)
                         document = peer / "peer-production.md"
-                        self.write(document, f"- **Showrunner checkout:** `{peer}`\n- **Merge branch:** `alpha-branch`\n")
+                        self.write(document, "- **Merge branch:** `alpha-branch`\n")
                         _ = fixture_member("showrunner", name="peer", doc=staff.LiveDoc(remote.local_machine(), document))
                     if landed == "legacy branch from HEAD":
                         _ = self.doc.write_text(self.doc.read_text().replace("- **Merge branch:** `production`\n", ""))
@@ -1929,7 +1927,7 @@ esac
         self.assertNotIn("notifier.sh", self.calls())
         self.assertIn("**Status: PRODUCTION — running.**", self.doc.read_text())
 
-        self.write(self.root / "kid-production.md", "# Kid\n\n- **Kind:** product\n")
+        self.write(self.showrunner_doc("kid"), "# Kid\n\n- **Kind:** product\n")
         explicit_product = self.run_lifecycle("wrap", "--no-ci")
         self.assert_step(explicit_product, "held")
         self.assertIn("children: held — kid still reports to example", explicit_product.stdout)
@@ -1943,8 +1941,7 @@ esac
         _ = self.git("worktree", "add", "-b", "style/main", str(style), "main")
         _ = self.git("worktree", "add", "-b", "style-names", str(unit), "style/main")
         style_doc = style / "docs/kid-production.md"
-        self.write(style_doc, "# Production — kid\n\n- **Kind:** style\n"
-                   + f"- **Showrunner checkout:** `{style}`\n")
+        self.write(style_doc, "# Production — kid\n\n- **Kind:** style\n")
         plan = unit / "docs/style-production/names.md"
         pinned = unit / "docs/style-production/rules/names.md"
         ledger = self.state / "style/ledger.sqlite3"
