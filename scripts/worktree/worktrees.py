@@ -1234,7 +1234,7 @@ class UnitFolderRename:
         """Move the remaining source folders and repair the new output paths."""
         if self.source.is_symlink() or self.destination.is_symlink():
             raise ValueError(f"{self.source}: expected real unit folders")
-        with move_lock(), ExitStack() as locks:
+        with move_lock(), ExitStack() as locks, ExitStack() as transcript_changes:
             sources = tuple(sorted(self.source.iterdir())) if self.source.is_dir() else ()
             checkouts = {item.name for item in sources if not item.is_symlink() and (item / ".git").is_file()}
             if self.destination.is_dir():
@@ -1244,6 +1244,10 @@ class UnitFolderRename:
                     if (journal is not None and journal.move.new == item and not os.path.lexists(old)
                             and journal.destination.matches(item)):
                         checkouts.add(item.name)
+            transcripts = [worktree_links.transcript_moves(self.source / name, self.destination / name)
+                           for name in sorted(checkouts)]
+            for change in transcripts:
+                change.require_idle()
             leases: dict[str, tuple[build_folders.HeldFolderRemovalLease, dict[str, build_folders.SidecarIdentity]]] = {}
             for name in sorted(checkouts):
                 old = self.source / name
@@ -1272,6 +1276,8 @@ class UnitFolderRename:
                                 str(item), str(target))
                     else:
                         _ = item.rename(target)
+            for change in transcripts:
+                _ = transcript_changes.enter_context(change.renaming())
             if self.destination.is_dir():
                 for item in sorted(self.destination.iterdir()):
                     if not item.is_symlink() and (item / ".git").is_file():
@@ -1340,7 +1346,6 @@ class UnitFolderRename:
             ensure_target_link(new, checked_output(layout))
         else:
             layout = UnassignedOutput()
-        worktree_links.link_transcripts(old, new)
         _ = _update_worktree_staff(old, new)
         if record is not None:
             head = git_files.head(git_files.at(new))
@@ -1551,6 +1556,7 @@ def _open_move(move: WorktreeMove, *, clone_members: tuple[Path, ...] = (), requ
         raise ValueError(f"{move.old}: invalid move destination {move.new}")
     if os.path.lexists(move.new):
         raise FileExistsError(f"{move.new}: worktree destination already exists")
+    _ = worktree_links.transcript_moves(move.old, move.new)
     before = FolderIdentity.read(move.old)
     entry = git_files.at(move.old)
     _ = _git_move_options(entry)
@@ -1733,7 +1739,7 @@ def _check_former_worktree_path(old: Path, new: Path) -> None:
 
 
 def _publish_move_source(journal: MoveJournal, protect: RenameGuard, source_lease: MoveNameLease,
-                         cleanup_names: RelocatedNames) -> tuple[MoveJournal, WorktreeRecord]:
+                          cleanup_names: RelocatedNames) -> MoveJournal:
     old, new = journal.move.old, journal.move.new
     new.parent.mkdir(parents=True, exist_ok=True)
     destination_exists = os.path.lexists(new)
@@ -1779,12 +1785,7 @@ def _publish_move_source(journal: MoveJournal, protect: RenameGuard, source_leas
                 raise ValueError(f"{member}: Git still points to the old clone store")
         _check_former_worktree_path(old, new)
         cleanup_names(journal)
-    worktree_links.link_transcripts(old, new)
-    _ = _update_worktree_staff(old, new)
-    record = _relocate_worktree_records(journal)
-    journal = replace(journal, stage=MoveStage.RELOCATED)
-    write_move(journal)
-    return journal, record
+    return journal
 
 
 def _update_worktree_staff(old: Path, new: Path) -> str:
@@ -1843,14 +1844,27 @@ def _finish_worktree_move(journal: MoveJournal, *, protect: RenameGuard,
         _check_former_worktree_path(move.old, move.new)
     if journal.stage is MoveStage.FINISHED:
         return journal
+    transcripts = worktree_links.transcript_moves(move.old, move.new)
+    transcripts.require_idle()
     if journal.stage is MoveStage.PLANNED:
-        journal, record = _publish_move_source(journal, protect, source_lease, cleanup_names)
+        journal = _publish_move_source(journal, protect, source_lease, cleanup_names)
     elif journal.destination.matches(move.new):
         cleanup_names(journal)
-        # An older journal can record the relocation before it moves the checkout record.
-        record = _relocate_worktree_records(journal)
     else:
         raise ValueError(f"{move.new}: destination identity changed during the move")
+    with transcripts.renaming():
+        if journal.stage is MoveStage.PLANNED:
+            _ = _update_worktree_staff(move.old, move.new)
+        # An older journal can record the relocation before it moves the checkout record.
+        record = _relocate_worktree_records(journal)
+        if journal.stage is MoveStage.PLANNED:
+            journal = replace(journal, stage=MoveStage.RELOCATED)
+            write_move(journal)
+        return _finish_move_output(journal, record)
+
+
+def _finish_move_output(journal: MoveJournal, record: WorktreeRecord) -> MoveJournal:
+    move = journal.move
     retained_copy = bool(journal.copy_tag) and journal.source.matches(journal.backup)
     if retained_copy:
         report_retained_folder(journal.backup, "the worktree moved to a new filesystem")
@@ -2315,6 +2329,7 @@ class ShowrunnerAlreadyPlaced(Enum):
 def _production_checkout(lines: list[str]) -> Path:
     from scripts.production import production_doc
 
+    # Only archived records use the old checkout field.
     path = Path(production_doc.production_field(lines, "Showrunner checkout")).expanduser()
     if not path.is_absolute():
         raise production_doc.Refusal("Showrunner checkout must be an absolute path")
@@ -2337,7 +2352,7 @@ def _archived_showrunner_checkouts(archive: Path) -> dict[Path, staff.StaffRow |
 def _migration_names(trees: list[RegisteredTree], repos: dict[Path, RepositoryNames], mains: tuple[Path, ...],
                      snapshot: staff.StaffSnapshot, machine: str
                      ) -> tuple[MigrationShortNames, dict[Path, staff.StaffRow | ArchivedShowrunnerCheckout]]:
-    from scripts.production import production_doc, staff
+    from scripts.production import production_doc, session_staff, staff
 
     machines = conf.read_or_repository("machines")
     aliases = machines.words("aliases")
@@ -2369,10 +2384,8 @@ def _migration_names(trees: list[RegisteredTree], repos: dict[Path, RepositoryNa
             if name:
                 production_words.add(name)
         try:
-            checkout = _production_checkout(lines)
+            checkout = session_staff.showrunner_folder(doc)
         except production_doc.Refusal:
-            checkout = next((path for path in doc.resolve().parents if path in by_path), None)
-        if checkout is None:
             continue
         showrunners[checkout] = row if isinstance(row.doc, staff.LiveDoc) else ArchivedShowrunnerCheckout(row.name)
         if (tree := by_path.get(checkout)) is not None:

@@ -280,9 +280,9 @@ class StylePlanFixture(unittest.TestCase):
         self.doc = self.style / "docs/sample-style-production.md"
         parent = self.repo / "docs/product-production.md"
         parent.parent.mkdir(parents=True)
-        _ = parent.write_text(self.production("main", self.repo, ""))
+        _ = parent.write_text(self.production("main"))
         self.doc.parent.mkdir(parents=True)
-        _ = self.doc.write_text(self.production("style/main", self.style, str(parent)))
+        _ = self.doc.write_text(self.production("style/main"))
         self.style_units()
         self.plan = self.unit / "docs/style-production/units/names-unit.md"
         self.plan.parent.mkdir(parents=True)
@@ -291,9 +291,9 @@ class StylePlanFixture(unittest.TestCase):
         showrunner_plan.parent.mkdir(parents=True)
         _ = showrunner_plan.write_text(self.plan_header() + "Showrunner copy differs.\n")
 
-    def production(self, branch: str, checkout: Path, _parent: str) -> str:
+    def production(self, branch: str) -> str:
         return "\n".join([
-            "# Production", f"- **Merge branch:** {branch}", f"- **Showrunner checkout:** {checkout}",
+            "# Production", f"- **Merge branch:** {branch}",
             "- **Log:** docs/log.md", "- **Branch point:** main", "- **Kind:** style", "",
         ])
 

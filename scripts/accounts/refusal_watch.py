@@ -1726,6 +1726,8 @@ def _choose_auto_move_target(rule: AutoMoveRule, current_account: str, now: date
                 reason = TargetAtOrBelowThreshold(0, 0)
             elif refusals.blocking(held_refusals, "claude", sign_in.login, family, target, checked_at) is not None:
                 reason = TargetUnresolvedRefusal()
+            elif isinstance(usage := accounts.claude_move_usage_refusal(label, target, checked_at), accounts.MoveRefused):
+                reason = TargetPreparationRefused(usage.reason)
             elif needs_fable:
                 if isinstance(fable, refusals.NoWindow):
                     reason = TargetAccountUnavailable("no readable Fable weekly window")
@@ -1819,7 +1821,7 @@ def _check_auto_move(rule: AutoMoveRule, selection: GroupSelection, observed_at:
 
 
 def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check: AutoMoveCheck,
-                           state: WatchState, now: datetime,
+                           state: WatchState, now: datetime, account_config: conf.ConfigRead,
                            claim: accounts.GroupSelectionClaim | PreviewSelection) -> list[str]:
     action = check.action
     dry_run = isinstance(claim, PreviewSelection)
@@ -1848,9 +1850,14 @@ def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check:
         members = _action_group_members()
         destination = accounts.NamedAccount(action.to, accounts.account_dir(action.to))
         checked_at = datetime.now(timezone.utc)
-        sign_in = accounts.move_target_sign_in(destination, checked_at)
-        if isinstance(sign_in, accounts.MoveRefused):
-            lines = [_record_blocked_head(state, rule, TargetPreparationRefused(sign_in.reason), checked_at, False)]
+        admission = accounts.move_target_sign_in(destination, checked_at)
+        if isinstance(admission, agent_accounts.NumberedAccount):
+            stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
+            reading = refusals.stored_reading_with_age("claude", admission.login, checked_at, stale_after)
+            admission = (accounts.claude_move_usage_refusal(action.to, reading, checked_at)
+                         if isinstance(reading, refusals.FreshReading) else accounts.TargetCanWork())
+        if isinstance(admission, accounts.MoveRefused):
+            lines = [_record_blocked_head(state, rule, TargetPreparationRefused(admission.reason), checked_at, False)]
         else:
             _ = accounts.set_group_account(rule.group, action.to, why=why, now=now, origin=accounts.AutoOrigin(),
                                            held_claim=claim)
@@ -1935,7 +1942,7 @@ def _run_auto_moves_locked(now: datetime, *, dry_run: bool = False,
                                  dry_run=dry_run, moved_groups=moved_groups)
         try:
             with nullcontext(PreviewSelection()) if dry_run else _write_for_selection(rule.group, selection) as claim:
-                lines.extend(_apply_auto_move_check(rule, selection, check, state, now, claim))
+                lines.extend(_apply_auto_move_check(rule, selection, check, state, now, account_config, claim))
         except (accounts.GroupMoveBusy, ObservedGroupSelectionChanged):
             continue
     return lines
