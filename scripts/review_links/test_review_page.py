@@ -156,7 +156,12 @@ function traceFixtureSave(stage){
 function fixtureSaveState(){
  let page;
  try{page=window.fixtureSavePage?.();}catch(error){page={error:String(error)};}
- return JSON.stringify({...page,animations:document.getAnimations().map(animation=>animation.playState),
+ // A timeline far behind now means the frame got no refresh ticks; a pending start means no paint started it.
+ const time=value=>value===null ? null : Math.round(Number(value));
+ const animations=document.getAnimations().map(animation=>({state:animation.playState,pending:animation.pending,
+  start:time(animation.startTime),current:time(animation.currentTime),
+  duration:animation.effect?.getComputedTiming().duration,target:animation.effect?.target?.className || ''}));
+ return JSON.stringify({...page,animations,timeline:time(document.timeline.currentTime),
   visibility:document.visibilityState,now:Math.round(performance.now()),trace:fixtureSaveTrace});
 }
 let onSaveRefresh,saveRefreshStep=0;
