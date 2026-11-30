@@ -1022,7 +1022,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.park_without_worktree()
         branch = "refs/heads/alpha-branch"
         tip = git(self.checkout, "rev-parse", branch)
-        _ = git(self.checkout, "checkout", "alpha-branch")
+        _ = git(self.checkout, "worktree", "add", str(self.root / "occupied"), "alpha-branch")
         code, output = self.retire()
         self.assertEqual(code, 1, output)
         self.assertIn("cannot delete branch 'alpha-branch' used by worktree", output)
@@ -3922,8 +3922,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         branch = "merge-notes_notes.noteshare"
         _ = self.git("worktree", "add", "-b", branch, str(integration))
         source = self.doc.with_name("shared production-live.md")
-        self.write(source, self.production_doc().replace(f"`{OLD}`", f"`{branch}`")
-                   + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`\n")
+        self.write(source, self.production_doc() + f"- **{MERGE_CHECKOUT_FIELD}:** `{integration}`\n")
         row = fixture_member("showrunner", name="notes", doc=staff.LiveDoc(remote.local_machine(), source))
         before = self.file_versions()
 

@@ -3720,7 +3720,7 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("--hold", action="append")
     try:
         return _run(cast(CommandLine, parser.parse_args(argv)))
-    except (ChangeReviewError, OSError, ValueError) as error:
+    except (ChangeReviewError, OSError, Refusal, ValueError) as error:
         print(error, file=sys.stderr)
         return 1
 

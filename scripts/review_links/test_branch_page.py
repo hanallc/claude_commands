@@ -387,7 +387,7 @@ class BranchPageTests(unittest.TestCase):
                     checkout = fixture.root / "late-production"
                     _ = fixture.command("worktree", "add", str(checkout), "TEST-merged")
                     document = checkout / "late-production.md"
-                    _ = document.write_text("- **Merge branch:** TEST-merged\n")
+                    _ = document.write_text("# Late production\n")
                     _ = fixture_member("showrunner", name="late-production",
                                        doc=staff.LiveDoc(remote.local_machine(), document))
                 before = fixture.remote_names()

@@ -664,6 +664,13 @@ class Sample(unittest.TestCase):
         self.assertIn('push', observations)
         self.assertIn('service', observations)
 
+    def protect_trial_branch(self, name: str, branch: str) -> None:
+        checkout = self.root / name
+        _ = trial.checked_git(self.repo, 'worktree', 'add', '-b', branch, str(checkout), self.base)
+        doc = checkout / 'production.md'
+        _ = doc.write_text(f'# {name}\n')
+        _ = fixture_member('showrunner', name=name, doc=staff.LiveDoc(remote.local_machine(), doc))
+
     def test_start_sweep_deletes_only_expired_trial_branches(self) -> None:
         now = 1700000000
         old = now - 1
@@ -683,9 +690,7 @@ class Sample(unittest.TestCase):
             _ = trial.checked_git(self.repo, 'push', str(self.origin), self.base + ':refs/heads/' + name)
         kept = next(name for name in expired if name.endswith('-base'))
         expired.remove(kept)
-        doc = self.root / 'protected-sweep.md'
-        _ = doc.write_text(f'- **Merge branch:** {kept}\n')
-        _ = fixture_member('showrunner', name='sweep-protection', doc=staff.LiveDoc(remote.local_machine(), doc))
+        self.protect_trial_branch('sweep-protection', kept)
         before = self.remote_branches()
         expected = {ref: commit for ref, commit in before.items() if ref.removeprefix('refs/heads/') not in expired}
 
@@ -1043,9 +1048,7 @@ else:
                     branch, = (ref for ref in self.remote_branches().keys() - branches.keys() if ref.endswith('-base'))
                     retained.append(branch)
                     if protected:
-                        doc = self.root / 'protected-trial.md'
-                        _ = doc.write_text(f"- **Merge branch:** {branch.removeprefix('refs/heads/')}\n")
-                        _ = fixture_member('showrunner', name='trial-protection', doc=staff.LiveDoc(remote.local_machine(), doc))
+                        self.protect_trial_branch('trial-protection', branch.removeprefix('refs/heads/'))
                     return status
 
                 def refuse_delete(repo: Path, destination: str, ref: str, expected: str, *, timeout: float = 30

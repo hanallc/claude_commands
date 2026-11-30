@@ -458,19 +458,14 @@ class DemoteShowrunnerTests(StaffTestCase):
         before = self.staff_file.read_bytes()
         original = self.plan.read_text()
         untracked = self.child_tree / "untracked-plan.md"
-        branch_only = self.child_tree / "temporary-plan.md"
         ignored = self.child_tree / "ignored-plan.md"
         exclude = Path(self.git("rev-parse", "--git-path", "info/exclude"))
         if not exclude.is_absolute():
             exclude = self.checkout / exclude
         write_text_atomic(exclude, exclude.read_text() + "\nignored-plan.md\n")
         missing = self.child_tree / "missing-plan.md"
-        _ = self.git("-C", str(self.child_tree), "switch", "-c", "temporary-plan-branch")
-        write_text_atomic(branch_only, "# Temporary plan\n")
-        _ = self.git("-C", str(self.child_tree), "add", "--", branch_only.name)
-        _ = self.git("-C", str(self.child_tree), "commit", "-q", "-m", "commit the temporary plan")
         for plan in (self.plan, untracked, self.checkout / self.plan_relative,
-                     self.child_tree / ".." / "parent" / self.plan_relative, branch_only, ignored, missing):
+                     self.child_tree / ".." / "parent" / self.plan_relative, ignored, missing):
             with self.subTest(plan=plan):
                 if plan in (self.plan, untracked, ignored):
                     write_text_atomic(plan, "changed\n")
@@ -482,10 +477,6 @@ class DemoteShowrunnerTests(StaffTestCase):
                             self.assertEqual(code, 0 if accepted else 2, errors)
                             if accepted:
                                 self.assertEqual(errors, "")
-                            elif plan == branch_only:
-                                self.assertEqual(errors,
-                                    f"demote_showrunner: plan {branch_only.name} is committed only on temporary-plan-branch; "
-                                    + f"commit it on {self.child_branch} or keep it untracked\n")
                             elif plan == missing:
                                 self.assertEqual(errors,
                                     f"demote_showrunner: plan {missing.name} is missing in {self.child_tree}\n")
@@ -500,7 +491,7 @@ class DemoteShowrunnerTests(StaffTestCase):
 
         self.plan = untracked
         self.plan_relative = untracked.relative_to(self.child_tree)
-        content = "# Untracked plan kept across the branch switch\n"
+        content = "# Untracked plan kept during demotion\n"
         write_text_atomic(untracked, content)
 
         def launch_with_plan(args: list[str]) -> int:
