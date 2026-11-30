@@ -28,7 +28,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import affected_modules, checkpoint_gate, gate
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.copies import copies
-from scripts.lib import git_index, process_group
+from scripts.lib import git_index, process_group, scratch
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.test_times import gate_record
 from scripts.production.gate_modules import GateRefused, discover_test_modules, test_module_name
@@ -166,6 +166,33 @@ class MergeGateSuitesTests(GateSuitesFixture):
                         received.append((route.address, send.body_text(arguments)))
                     self.assertEqual(received[position:position + 1], [(f"session:{owner.current_session}", report)])
         self.assertEqual(len(received), 2)
+
+    def test_time_limit_notice_uses_caller_when_copy_has_no_owner(self) -> None:
+        from scripts.message import session_send
+        from scripts.production.staff_test_support import fixture_runtime_id
+
+        caller = fixture_runtime_id("gate time limit caller")
+        report = "time limit: limit 10 s; elapsed 11 s; running modules: hooks/test_busy.py"
+        run = gate.GateRun((), 11, 0, time_limit_report=report)
+        args = gate.GateArguments(repo=str(self.checkout), tests_only=True)
+        environment = {**self.environment, "CODEX_THREAD_ID": caller, "CLAUDE_SESSION_NAME": "fixture-caller"}
+
+        with (mock.patch.dict(os.environ, environment),
+              mock.patch.object(copies, "recorded_owner", return_value=""),
+              mock.patch.object(copies, "fallback_owner", return_value="verify"),
+              mock.patch.object(admission_records, "request_owner", wraps=admission_records.request_owner) as request,
+              mock.patch.object(scratch, "copy_lock", return_value=contextlib.nullcontext()),
+              mock.patch.object(gate, "gate_recovery", return_value=contextlib.nullcontext()),
+              mock.patch.object(gate, "run_gate_suites", return_value=run),
+              mock.patch.object(subprocess, "run", return_value=
+                                subprocess.CompletedProcess([], 0, "SENT: fixture caller", "")) as delivery,
+              contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(gate.run_tests_only(args, gate.SuiteMode.GATE, "natedev"), 1)
+
+        request.assert_called_once_with("")
+        delivery.assert_called_once()
+        self.assertEqual(delivery.call_args.args, (session_send.send_argv(
+            "--to", f"session:{caller}", "--from", "gate", "--key", f"gate-time-limit:{self.checkout}", "--text", report),))
 
     def test_cpu_token_wait_returns_to_the_runner_at_its_deadline(self) -> None:
         reader, writer = os.pipe()
