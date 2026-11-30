@@ -68,6 +68,30 @@ class WaitingActionTests(unittest.TestCase):
                 self.assertEqual(saved.state_entered, closed.state_entered)
                 self.assertEqual(saved.closed, closed.closed)
 
+    def test_does_not_work_skips_a_closed_report_without_its_review_link(self) -> None:
+        fixture = self.fixture.fixture
+        owner = fixture.unit.id
+        route = the_list.report_route(owner, staff.snapshot())
+        row = change_review.pending(fixture.review_list)[0]
+        key = f"page-owner/{row['#']}"
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, key, 'Original words.')
+        original = the_list.file_report(route.keeper, report, 'Original work', owner=owner, producer=route.producer,
+                                        unit=route.unit, source='test')
+        identity = f'L{original.number}'
+        _ = the_list.unlink(route.keeper, identity, (key,), source='test')
+        closed = the_list.close(route.keeper, identity, 'Finished', source='test')
+        assignment = change_routing.ChangeAssignment(
+            change_routing.StaffRoutedChange(owner, fixture.showrunner_id, 'page-owner'), fixture.production)
+        row[change_review.ITEM] = identity
+        words = 'Check the margin.'
+
+        destination = review_actions.file_change_work(fixture.page, row, assignment, 'not works', words)
+
+        self.assertNotEqual(destination, original)
+        self.assertEqual(review_actions.file_change_work(fixture.page, row, assignment, 'not works', words), destination)
+        self.assertEqual(the_list.load(route.keeper, identity), closed)
+        self.assertEqual(the_list.load(route.keeper, f'L{destination.number}').report, replace(report, words=words))
+
     def test_does_not_work_locks_images_before_the_list(self) -> None:
         fixture = self.fixture.fixture
         owner = fixture.unit.id

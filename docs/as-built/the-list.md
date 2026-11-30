@@ -27,13 +27,13 @@ The native record keeps the reply and the source log.
 Standalone change review links file the same reports.
 Review files a **Does not work** report before it saves the verdict.
 Review files on the item that holds the review key.
-If no item holds the key, Review uses the `Item` cell.
-If the cell is also empty, Review uses the report with the same source key or creates an item.
+If no item holds the key, Review uses the `Item` cell when it names an open item.
+If the cell has no open item, Review uses an open report for the same change or creates an item.
 When Review adds a report to an item, it keeps the New, Working, and Closed states.
 An item in any other state moves to Working.
 A retry updates the Change report with the same source key.
 If List filing fails, the user can submit the verdict again.
-The source key identifies one List report across retries.
+The current review key identifies the report across retries.
 A change review row stores its primary List item number in its Item cell.
 The change review writer saves the row key in that item's `reviews` field.
 A List link assigns a change review row key to one item.
@@ -46,9 +46,11 @@ The link can point to an open or Closed item.
 The item in the `Item` cell records the user's **Does not work** words in its log.
 An item with a report for another source keeps that report.
 A report for the same row stays on its original item.
-When a join moves a change row, it moves the review key and keeps the stored report evidence keys.
+When a join moves a change row, it updates the review key used for its reports and verdicts.
+Each report keeps its original evidence key in storage.
 If a join drops a duplicate row, it uses the holder of the retained row's original key.
 If the retained row's original key has no holder, the joined row has no holder.
+The retained row keeps its own `Item` cell.
 The join skips unreadable List records with no known link to the joined rows.
 If an unreadable item names any joined row in its review links, the join stops before it saves any changes.
 The add request ID follows the row through a join.
@@ -57,6 +59,7 @@ The backfill reports proposed item links without writing files.
 When standalone Review files a report on a **Waiting for nate** or **Delivered** item, the item moves to **Working**.
 If the verdict save fails, the next attempt updates the report with the new verdict words.
 A failed validation shows the validator's words under **Validation result** on the item with the Validation report.
+The item with the report shows its reply regardless of the review link location.
 
 The Studio shows a **Changes** section after **Done when** on an open item with linked changes.
 The section counts the changes with a **Works** verdict.

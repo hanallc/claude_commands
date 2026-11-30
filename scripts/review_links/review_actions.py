@@ -278,7 +278,8 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
             retry = (the_list.ReportRetry.UPDATE if outcome in ('not works', 'validate')
                      else the_list.ReportRetry.KEEP)
             destination = the_list.file_report(route.keeper, report, title, owner=owner, producer=route.producer,
-                                               unit=route.unit, source='nate via Review', retry=retry)
+                                               unit=route.unit, source='nate via Review', retry=retry,
+                                               requires_closed_link=outcome == 'not works')
             item_id = f'L{destination.number}'
             if (identity and item_id != identity and isinstance(assignment.production, Path)
                     and key in the_list.load(destination.keeper, item_id).reviews):

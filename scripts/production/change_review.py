@@ -881,7 +881,7 @@ def _joined_lists(source: Path, destination: Path, old: str, new: str | None, re
     for kept, row in dropped:
         _remap_prerequisite(row, names, destination, destination)
         for column, value in row.items():
-            if not value:
+            if not value or column == ITEM:
                 continue
             if not kept.get(column):
                 kept[column] = value
@@ -2713,6 +2713,7 @@ def _move_to_reviewed(path: Path, lines: list[str], cells: dict[str, str], verdi
 
 def _verdict_write(
     path: Path, row: str, verdict: str, day: date, *, superseded: str = '', file_linked_report: bool = False,
+    defer_report: Callable[[Callable[[], None]], None] | None = None,
 ) -> RowWrite[VerdictRecorded | VerdictAlreadyRecorded | VerdictConflict]:
     """Record a verdict once. Retain its merge and the result of an earlier write."""
     removed_image = ""
@@ -2737,15 +2738,26 @@ def _verdict_write(
             cells[IMAGE] = ""
         if superseded:
             append_row_review_log(cells, review_events.ReviewLog(datetime.now(user_zone()), "nate", superseded))
-        if file_linked_report:
-            outcome, _, words = verdict.partition(":")
-            if outcome.strip().casefold() == "not works":
-                title = " ".join(_plain(cells.get("Change", "")).split())
-                destination = _list_items_api().file_change_verdict_report(
-                    _plain(cells.get(ITEM, "")), f"{_owner(path)}/{row}", words.strip(), title=title)
-                if isinstance(destination, investigation.ListDestination):
-                    cells[ITEM] = f"L{destination.number}"
         _move_to_reviewed(path, lines, cells, verdict, day)
+        outcome, _, words = verdict.partition(":")
+        if file_linked_report and outcome.strip().casefold() == "not works":
+            def file_report() -> None:
+                title = " ".join(_plain(cells.get("Change", "")).split())
+                saved = _plain(cells.get(ITEM, ""))
+                destination = _list_items_api().file_change_verdict_report(
+                    saved, f"{_owner(path)}/{row}", words.strip(), title=title)
+                identity = f"L{destination.number}" if isinstance(destination, investigation.ListDestination) else ""
+                if identity == saved:
+                    return
+                _add_column(path, lines, REVIEWED, ITEM)
+                reviewed, at, reviewed_cells = next(_row_locations(path, lines, row, (REVIEWED,)))
+                reviewed_cells[ITEM] = identity
+                lines[at] = _row(path, reviewed, reviewed_cells) + "\n"
+
+            if defer_report is None:
+                file_report()
+            else:
+                defer_report(file_report)
         return VerdictRecorded(row_merge(cells))
 
     def after() -> None:
@@ -3951,7 +3963,7 @@ class BatchWrite:
 
 
 def _batch_item(value: object, index: int, day: date, review_root: Path,
-                cleared_validations: dict[ReviewRowTarget, str]) -> BatchWrite:
+                cleared_validations: dict[ReviewRowTarget, str], reports: dict[int, Callable[[], None]]) -> BatchWrite:
     if not isinstance(value, dict):
         raise ChangeReviewError("expected an object")
     fields = cast(dict[str, object], value)
@@ -4004,7 +4016,11 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
             raise ChangeReviewError("verdict does not accept image or output")
         verdict = _words("verdict", text("verdict", required=True))
         validation_id = text('validation')
-        change_verdict = _verdict_write(path, target.row, verdict, day)
+
+        def defer_report(file_report: Callable[[], None]) -> None:
+            reports[index] = file_report
+
+        change_verdict = _verdict_write(path, target.row, verdict, day, file_linked_report=True, defer_report=defer_report)
         shown = row_display_id(path, target.row)
 
         def record(lines: list[str]) -> Callable[[], list[str]]:
@@ -4056,9 +4072,10 @@ def batch(file: Path) -> list[str]:
     rows: dict[tuple[Path, str], int] = {}
     errors: list[str] = []
     cleared_validations: dict[ReviewRowTarget, str] = {}
+    reports: dict[int, Callable[[], None]] = {}
     for index, value in enumerate(cast(list[object], values)):
         try:
-            item = _batch_item(value, index, day, root, cleared_validations)
+            item = _batch_item(value, index, day, root, cleared_validations, reports)
             key = (item.path, item.row)
             if key in rows:
                 raise ChangeReviewError(f"row {item.row} is already item {rows[key]}")
@@ -4097,6 +4114,11 @@ def batch(file: Path) -> list[str]:
             _sort(path, lines)
             for production in dict.fromkeys(item.production for item in items if item.path == path):
                 _stamp(path, lines, production, day)
+        for index, file_report in reports.items():
+            try:
+                file_report()
+            except (ChangeReviewError, OSError, ValueError) as error:
+                raise ChangeReviewError(f"batch item {index}: {error}") from error
         for path, lines in changed.items():
             write_text_atomic(path, "".join(lines))
         owners: dict[str, int] = {}

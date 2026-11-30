@@ -118,13 +118,14 @@ class NoReportScope(StrEnum):
 
 @dataclass(frozen=True)
 class ListReport:
-    """Keep the original report and its native evidence key."""
+    """Keep the report and the current key of its evidence."""
 
     kind: ReportKind
     evidence_key: str
     words: str
     submission_scope: str | NoReportScope = NoReportScope.NATIVE_RECORD
     validation_log: ValidationLogStart | LegacyValidationLog = LegacyValidationLog.MOVE_MARKER
+    original_evidence_key: str = ""
 
 
 class NoListReport(Enum):
@@ -2038,6 +2039,8 @@ def _validate(item: ListItem) -> None:
     _validate_asks(item.asks)
     if isinstance(item.report, ListReport):
         _line(item.report.evidence_key, "report evidence key")
+        if item.report.original_evidence_key:
+            _line(item.report.original_evidence_key, "original report evidence key")
         if not item.report.words.strip():
             raise ListError("a List report needs the original words")
         start = item.report.validation_log
@@ -2535,23 +2538,26 @@ def load(keeper: staff.StaffId, identity: str, *, sources: list[Path] | None = N
     return _read_item(store, identity, fields, body)
 
 
-def _read_report(value: str) -> ListReport | NoListReport:
+def _read_report(value: str, review_key: str = "") -> ListReport | NoListReport:
     if not value:
         return NoListReport.ABSENT
     data = cast(object, json.loads(value))
     match data:
         case [str(kind), str(key), str(words)]:
-            return ListReport(ReportKind(kind), key, words)
+            report = ListReport(ReportKind(kind), key, words)
         case [str(kind), str(key), str(words), str(scope)] if scope:
-            return ListReport(ReportKind(kind), key, words, scope)
+            report = ListReport(ReportKind(kind), key, words, scope)
         case [ReportKind.VALIDATION, str(key), str(words), int(index)] if type(index) is int:
-            return ListReport(ReportKind.VALIDATION, key, words, validation_log=ValidationLogStart(index))
+            report = ListReport(ReportKind.VALIDATION, key, words, validation_log=ValidationLogStart(index))
         case _:
             raise ListError("invalid List report")
+    if review_key and review_key != report.evidence_key:
+        return replace(report, evidence_key=review_key, original_evidence_key=report.evidence_key)
+    return report
 
 
 def _stored_report(report: ListReport) -> str:
-    values: tuple[str | int, ...] = (report.kind, report.evidence_key, report.words)
+    values: tuple[str | int, ...] = (report.kind, report.original_evidence_key or report.evidence_key, report.words)
     if isinstance(report.validation_log, ValidationLogStart):
         values += (report.validation_log.first_result_index,)
     elif report.submission_scope:
@@ -2635,7 +2641,8 @@ def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bo
                     _review_keys(cast(object, json.loads(fields.get("reviews", "[]")))),
                     delivery_state.read_list_questions(fields.get("questions", "[]")), schedule,
                     _read_run_deliveries(fields), list_draft.read_list_draft(fields),
-                    _read_asks(fields.get("asks", "[]")), _read_report(fields.get("report", "")),
+                    _read_asks(fields.get("asks", "[]")),
+                    _read_report(fields.get("report", ""), fields.get("report_review_key", "")),
                     exchanges, origin, _read_legacy_reply_marks(fields.get("legacy_read_replies", "[]")), tags=tags)
 
 
@@ -2724,6 +2731,8 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
         fields["asks"] = json.dumps([_stored_ask(ask) for ask in item.asks], ensure_ascii=False)
     if isinstance(item.report, ListReport):
         fields["report"] = _stored_report(item.report)
+        if item.report.original_evidence_key:
+            fields["report_review_key"] = item.report.evidence_key
     body = "## Next step\n\n" + item.next_step
     log = "\n".join(_stored_log_line(entry) for entry in item.log)
     for key, text, heading, following in (("next_step", item.next_step, "Latest status", item.latest_status),
@@ -3997,10 +4006,18 @@ class NewReportItem(Enum):
 
 
 def _report_destination(rows: tuple[ScannedListRow, ...], evidence_key: str,
-                        scope: str | NoReportScope = NoReportScope.NATIVE_RECORD
+                        scope: str | NoReportScope = NoReportScope.NATIVE_RECORD, *, requires_closed_link: bool = False
                         ) -> ScannedListRow | investigation.NoListDestination:
     candidates = [row for row in rows if isinstance(report := row.item.report, ListReport)
                   and (report.evidence_key == evidence_key or scope and report.submission_scope == scope)]
+    if requires_closed_link:
+        candidates = [row for row in candidates if row.item.state is not ItemState.CLOSED or evidence_key in row.item.reviews]
+    if len(candidates) > 1 and any(isinstance(report := row.item.report, ListReport) and report.original_evidence_key
+                                  for row in candidates):
+        # A join can keep two reports for the same change. Prefer the review link holder.
+        holders = [row for row in candidates if evidence_key in row.item.reviews]
+        if chosen := _change_key_holder(holders or candidates, evidence_key):
+            return chosen
     if not candidates:
         candidates = [row for row in rows if row.item.report is NoListReport.ABSENT
                       and row.item.state != ItemState.CLOSED and evidence_key in row.item.reviews]
@@ -4067,7 +4084,7 @@ class _ChangeVerdictFiling:
 
 def file_change_verdict_report(saved_identity: str, key: str, words: str, *, title: str
                                ) -> investigation.ListDestination | investigation.NoListDestination:
-    """File a failed verdict on the item that holds the review key, or use the saved item."""
+    """File a failed verdict on the link holder or the saved open item."""
     report = ListReport(ReportKind.CHANGE, key, words if words.strip() else title)
     with record_store.list_destination_lock():
         rows = scan_list_records()
@@ -4079,6 +4096,8 @@ def file_change_verdict_report(saved_identity: str, key: str, words: str, *, tit
             if len(matches) != 1:
                 raise ListError(f"{saved_identity}: expected one item for the change review row")
             row, = matches
+            if row.item.state is ItemState.CLOSED:
+                return investigation.NoListDestination.ABSENT
         return file_report(row.keeper, report, title, owner=row.item.owner, producer=row.item.producer,
                            unit=row.item.unit, source=_CHANGE_VERDICT_SOURCE, retry=ReportRetry.UPDATE,
                            reservation=_ChangeVerdictFiling(row, words, rows))
@@ -4110,7 +4129,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                              investigation.PendingListMove | NewReportItem | _ChangeVerdictFiling = NextNumber.AVAILABLE,
                 state: ItemState = ItemState.NEW,
                 retry: ReportRetry = ReportRetry.KEEP,
-                before_write: Callable[[investigation.ListDestination], None] | None = None) -> investigation.ListDestination:
+                before_write: Callable[[investigation.ListDestination], None] | None = None,
+                requires_closed_link: bool = False) -> investigation.ListDestination:
     """File a report without moving an existing review link."""
     with record_store.list_destination_lock(), ExitStack() as locks:
         verdict = reservation if isinstance(reservation, _ChangeVerdictFiling) else None
@@ -4120,7 +4140,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             reserved = verdict.target.destination
         else:
             rows = scan_list_records()
-            existing = _report_destination(rows, report.evidence_key, report.submission_scope)
+            existing = _report_destination(rows, report.evidence_key, report.submission_scope,
+                                           requires_closed_link=requires_closed_link)
             reserved = NextNumber.AVAILABLE
         if isinstance(reservation, Path):
             links = tuple(row.destination for row in rows if report.evidence_key in row.item.reviews)
@@ -4157,6 +4178,9 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             _ = locks.enter_context(store.locked())
             candidates = tuple(load(keeper, candidate.id) for candidate in candidates)
         previous = next(iter(candidates), None)
+        if ((requires_closed_link or verdict is not None) and previous is not None
+                and previous.state is ItemState.CLOSED and report.evidence_key not in previous.reviews):
+            raise ListError(f"{previous.id} closed before the verdict saved. Try again.")
         saved = previous.report if previous is not None else NoListReport.ABSENT
         report_elsewhere = verdict is not None and any(
             row.item.id != verdict.target.item.id and isinstance(other := row.item.report, ListReport)
@@ -5426,11 +5450,13 @@ def _assign_review_keys(store: record_store.NumberedRecords, identity: str, keys
 
 
 def _replace_list_fields(text: str, note: issues.LocatedNumberedNote, values: dict[str, str]) -> str:
-    if "reviews" not in note.fields and (reviews := values.pop("reviews", "")):
+    additions = [(field, value) for field, value in values.items() if field not in note.fields]
+    if additions:
         last = tuple(note.fields.values())[-1]
         at = text.index("\n", last.start + len(last.encoded)) + 1
         newline = "\r\n" if text[at - 2:at] == "\r\n" else "\n"
-        text = text[:at] + f"reviews: {json.dumps(reviews, ensure_ascii=False)}{newline}" + text[at:]
+        added = ''.join(f"{field}: {json.dumps(value, ensure_ascii=False)}{newline}" for field, value in additions)
+        text = text[:at] + added + text[at:]
     for field, location in reversed(tuple(note.fields.items())):
         if field in values:
             end = location.start + len(location.encoded)
@@ -5463,7 +5489,15 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
     def review_keys(item: ListItem) -> tuple[str, ...]:
         return _assigned_review_keys(map(names.key, item.reviews), item.id, kept_item_by_key)
 
-    rows = [row for row in records if review_keys(row.item) != row.item.reviews
+    def moved_report_key(item: ListItem) -> str:
+        report = item.report
+        if isinstance(report, ListReport) and report.kind in (ReportKind.CHANGE, ReportKind.VALIDATION):
+            key = names.key(report.evidence_key)
+            if key != report.evidence_key:
+                return key
+        return ""
+
+    rows = [row for row in records if review_keys(row.item) != row.item.reviews or moved_report_key(row.item)
             or any(_remap_change_log(entry, names.key) != entry for entry in row.item.log)]
     if locks is not None:
         for keeper in sorted({row.keeper for row in rows}):
@@ -5482,6 +5516,8 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
         changed: dict[str, str] = {}
         if chosen != item.reviews:
             changed["reviews"] = json.dumps(chosen, ensure_ascii=False)
+        if key := moved_report_key(item):
+            changed["report_review_key"] = key
         remapped = tuple(_remap_change_log(entry, names.key) for entry in item.log)
         updated = before
         if remapped != item.log:
