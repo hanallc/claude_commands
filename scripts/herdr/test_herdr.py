@@ -2283,9 +2283,10 @@ class PromptSubmissionTests(unittest.TestCase):
 
         with (patch.object(self.client, "_start_claude", side_effect=start),
               patch.object(self.client, "run", side_effect=read) as diagnostic,
-              redirect_stderr(io.StringIO())):
+              redirect_stderr(io.StringIO()) as errors):
             outcome = self.client.start_agent("unit", "destination:p1", "claude", [], herdr.NoOpeningPrompt(), 1000)
-        self.assertIsInstance(outcome, herdr.AgentNotStarted)
+        self.assertIsInstance(outcome, herdr.ClaudeStartupUnconfirmed)
+        self.assertIn("Trust dialog", errors.getvalue())
         diagnostic.assert_called_once_with("pane", "read", "destination:p1", "--source", "visible")
 
     def test_matching_turn_during_first_target_retry_stops_submission(self) -> None:
@@ -3691,7 +3692,11 @@ with open({str(published)!r}, 'w') as output:
 """)
         program.chmod(0o700)
 
-        def agent(_kind: str, _verb: str, target: str) -> dict[str, object]:
+        def report(*arguments: str) -> dict[str, object]:
+            if arguments == ("pane", "list"):
+                return {"panes": [{"pane_id": "unit-pane", "terminal_id": "terminal", "workspace_id": "w1"}]}
+            kind, verb, target = arguments
+            self.assertEqual((kind, verb), ("agent", "get"))
             if target != "unit-pane":
                 raise herdr_types.HerdrFailure("unknown agent", "agent_not_found")
             return ready
@@ -3716,8 +3721,7 @@ with open({str(published)!r}, 'w') as output:
 
                 with (patch.object(herdr, "open_tab", return_value="unit-pane"),
                       patch.object(herdr.Herdr, "run_in_pane", side_effect=run_in_shell) as shell,
-                      patch.object(herdr.Herdr, "command_terminal", return_value="terminal"),
-                      patch.object(herdr.Herdr, "result", side_effect=agent),
+                      patch.object(herdr.Herdr, "result", side_effect=report),
                       patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")),
                       patch.object(herdr.Herdr, "run", return_value="") as run,
                       patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
@@ -6214,7 +6218,7 @@ class HerdrTests(unittest.TestCase):
         self.configure_herdr(split, json.dumps({"result": {"pane": {"pane_id": "w1:p2"}}}))
         self.configure_herdr(["pane", "list"], json.dumps({"result": {"panes": [
             {"pane_id": "w1:p2", "terminal_id": "terminal-one", "workspace_id": "w1"}]}}))
-        self.configure_startup_shell("w1:p2")
+        self.configure_claude_start("w1:p2", "worker")
         launched = herdr.launch_prepared_agent("fixture", herdr.SplitPane("w1:p1", "right", 0.3, "worker"),
             herdr.PreparedAgentEnvironment(self.root, environment), "claude", [],
             herdr.NoOpeningPrompt(), 5000, agent="worker")
@@ -6227,14 +6231,15 @@ class HerdrTests(unittest.TestCase):
     def test_existing_pane_launch_neither_exports_nor_unsets_terminal_names(self) -> None:
         self.configure_herdr(["pane", "list"], json.dumps({"result": {"panes": [
             {"pane_id": "w1:p1", "workspace_id": "w1", "terminal_id": "terminal-one"}]}}))
-        self.configure_startup_shell("w1:p1")
+        self.configure_claude_start("w1:p1", "worker")
         prepared = herdr.PreparedAgentEnvironment(self.root,
             {"TERM": "dumb", "COLORTERM": "", "KEPT_SETTING": "kept"},
             frozenset({"TERM", "COLORTERM", "REMOVED_SETTING"}))
         launched = herdr.launch_prepared_agent("fixture", herdr.ExistingPane("w1:p1", "terminal-one"),
             prepared, "claude", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
         self.assertIsInstance(launched.outcome, herdr.PromptSubmissionNotRequired)
-        command, = [command for command in self.commands() if command[2:4] == ["pane", "run"]]
+        command, = [command for command in self.commands()
+                    if command[2:4] == ["pane", "run"] and command[5].startswith("eval ")]
         script = shlex.split(command[5])[1]
         exports = shlex.split(script.split(" && export ", 1)[1])
         removals = shlex.split(script.rsplit("unset ", 1)[1].split(" && export ", 1)[0])

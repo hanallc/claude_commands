@@ -316,7 +316,7 @@ def _exec(arguments: list[str]) -> int:
     try:
         environment = agent_environment(environment)
         if program == "claude":
-            program = resolve_program("claude", environment=environment)
+            program = resolve_program(program, environment=environment)
         if mode == "exec-claude" and session_folder.claude_starts_session(options):
             launch = session_folder.claude_launch(options)
             with session_folder.prepare_launch(launch, environment, Path.cwd(), member=member) as folder:

@@ -31,7 +31,7 @@ from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT
 from scripts.production import showrunners
 from scripts.whoami import usage_store
 from scripts.whoami.account_test_support import stored_room
-from scripts.herdr import herdr
+from scripts.herdr import herdr, herdr_types
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.herdr.fake_herdr import CommandResponse
 
@@ -659,6 +659,8 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         text = f"/showrunner:produce {child.doc} resume"
         elapsed = 0.0
         screen = "────────\n❯ \n────────"
+        shell = 998040
+        write_process(self.env, shell, 1, ["zsh"], {})
 
         def advance(seconds: float) -> None:
             nonlocal elapsed
@@ -669,14 +671,24 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         def visible(*args: str, deadline: float = math.inf) -> str:
             del deadline
             if args[:2] == ("pane", "process-info"):
+                running = Path(path).exists()
+                foreground, command = (pid, "claude") if running else (shell, "zsh")
                 return json.dumps({"result": {"process_info": {
-                    "shell_pid": 998040, "foreground_process_group_id": pid,
-                    "foreground_processes": [{"pid": pid, "name": "claude", "argv": ["claude"]}]}}})
+                    "shell_pid": shell, "foreground_process_group_id": foreground,
+                    "foreground_processes": [{"pid": foreground, "name": command, "argv": [command]}]}}})
+            if args[:2] == ("pane", "run"):
+                if args[3].startswith("if "):
+                    self.assertIn(" exec-claude --prepared ", args[3])
+                    _ = Path(path).write_text(record)
+                return ""
+            if args[:2] == ("agent", "get"):
+                if args[2] != "destination:p1":
+                    raise herdr_types.HerdrFailure("agent is absent", "agent_not_found")
+                self.assertTrue(Path(path).is_file())
+                return json.dumps({"result": {"agent": {"agent": "claude", "agent_status": "idle"}}})
+            if args[:2] == ("agent", "rename"):
+                return ""
             return screen
-
-        def started(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
-            _ = Path(path).write_text(record)
-            return subprocess.CompletedProcess([], 0, "", "")
 
         def turn(*, meta: bool) -> None:
             with transcript.open("a") as output:
@@ -716,7 +728,6 @@ class AddShowrunnerTests(AddShowrunnerFixture):
               patch.object(script_prompts, "time", clock),
               patch.object(worker_lifecycle, "time", clock),
               patch.object(herdr.Herdr, "panes", return_value=[{"pane_id": "destination:p1", "terminal_id": "destination-terminal", "workspace_id": "destination", "label": "kid"}]),
-              patch.object(herdr.Herdr, "start_command", side_effect=started),
               patch.object(herdr.Herdr, "readiness", return_value={"agent_status": herdr.AgentStatus.IDLE, "interactive_ready": True}) as readiness,
               patch.object(herdr.Herdr, "_prompt", autospec=True, side_effect=typed) as prompt,
               patch.object(herdr.Herdr, "run", side_effect=visible),
@@ -737,6 +748,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
                   patch.object(add_showrunner, "checked"),
                   patch.object(herdr, "shared_session", return_value="agents"),
                   patch.object(herdr, "start_server"), patch.object(herdr, "open_tab", return_value="destination:p1"),
+                  patch.object(herdr.Herdr, "run_in_pane"),
                   patch.object(herdr, "start_agent", return_value=outcome) as start,
                   patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
                   patch.object(add_showrunner, "showrunner_appeared", return_value=True) as appeared,

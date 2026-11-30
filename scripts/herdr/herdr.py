@@ -3061,7 +3061,7 @@ class Herdr:
             screen = ""
             if error.code == "agent_not_ready":
                 try:
-                    with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
+                    with operation_deadline.within(min(deadline, time.monotonic() + _STARTUP_QUERY_SECONDS)):
                         screen = self.run("pane", "read", pane, "--source", "visible")
                 except (HerdrFailure, OSError, subprocess.SubprocessError) as screen_error:
                     screen = f"visible screen is unavailable: {screen_error}"

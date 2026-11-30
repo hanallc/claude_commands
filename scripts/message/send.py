@@ -3640,6 +3640,10 @@ def resolve_recipient(
             _print_roster_problems(to, problems, observed, membership)
 
 
+class ClaudeFolderDescriptors(TypedDict, total=False):
+    pass_fds: tuple[int, ...]
+
+
 def run(command: list[str], stdin: str, timeout: float, env: dict[str, str] | None = None,
         cwd: Path | None = None) -> tuple[int | None, str, str]:
     """Run command; (exit code or None on timeout, stdout, stderr).
@@ -3648,9 +3652,12 @@ def run(command: list[str], stdin: str, timeout: float, env: dict[str, str] | No
     supervisor's group, whose whole-job deadline also stops descendants.
     """
     grace = kill_grace()
-    pass_fds = env.pass_fds if isinstance(env, session_folder.ClaudeLaunchEnvironment) else ()
+    inherited: ClaudeFolderDescriptors = {}
+    if isinstance(env, session_folder.ClaudeLaunchEnvironment) and env.pass_fds:
+        inherited["pass_fds"] = env.pass_fds
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, env=env, cwd=cwd, pass_fds=pass_fds, start_new_session=os.environ.get("SEND_REPEAT_NOTICE_JOB") != "1") as process:
+                          text=True, env=env, cwd=cwd, start_new_session=os.environ.get("SEND_REPEAT_NOTICE_JOB") != "1",
+                          **inherited) as process:
         try:
             out, err = process.communicate(stdin, timeout=timeout)
             return process.returncode, out, err

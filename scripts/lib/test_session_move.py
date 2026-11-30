@@ -1486,14 +1486,16 @@ finally:
         session_folder.write_record(base, record)
         launcher_root = self.base / "launcher-root"
         launcher_root.mkdir()
-        (launcher_root / base.name).mkdir()
-        session_folder.write_record(launcher_root / base.name, record)
+        member = session_folder.member_for(row, snapshot)
+        launch = session_folder.claude_launch(["--session-id", str(current)])
+        requested = session_folder.claude_launch(["--session-id", str(holder)])
 
         with (mock.patch.object(staff, "local_snapshot", return_value=snapshot),
-              mock.patch.object(session_records, "read_registry", return_value=self.live_registry(str(current)))):
-            with mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(launcher_root)}):
-                launcher = session_folder.launch_folder(session_folder.member_for(row, snapshot), str(holder))
-            assert launcher is not None
+              mock.patch.object(session_records, "read_registry", return_value=self.live_registry(str(current))),
+              session_folder.prepare_launch(launch, {session_folder.ROOT_ENV: str(self.root)}, self.base, member=member),
+              session_folder.prepare_launch(launch, {session_folder.ROOT_ENV: str(launcher_root)}, self.base, member=member),
+              session_folder.prepare_launch(requested, {session_folder.ROOT_ENV: str(launcher_root)}, self.base, member=member) as prepared):
+            launcher = Path(prepared["TMPDIR"])
             status, output, errors = self.invoke("--dry-run")
             self.assertEqual(status, 0, errors)
             self.assertIn(str(self.root / launcher.name), output)

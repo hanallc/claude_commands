@@ -4238,7 +4238,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
             return herdr.AgentLaunched(pane, outcome)
 
         with (patch.object(herdr, "launch_prepared_agent", side_effect=launched),
-              patch.object(client, "start_command", return_value=subprocess.CompletedProcess([], 0, "", "")),
+              patch.object(client, "_start_claude"),
               patch.object(client, "native_session", return_value=discovered),
               patch.object(herdr, "check_target", return_value=True),
               patch.object(client, "wait_for_prompt_input", return_value=herdr.PromptInputReady()),

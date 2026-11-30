@@ -12,6 +12,8 @@ import unittest
 from pathlib import Path
 from typing import cast
 
+from scripts.lib import session_folder
+
 HOOK = Path(__file__).resolve().parent / "session-start-temp-root.py"
 
 
@@ -50,23 +52,34 @@ class SessionTempRootTests(unittest.TestCase):
             base = Path(folder)
             (base / "session").mkdir()
             env_file = base / "env.sh"
-            for _ in range(2):
-                self.run_hook(base, {"session_id": "abc123-x", "cwd": "/home/x/worktrees/hana-fix"}, env_file)
             root = base / "session" / "hana-fix"
+            cwd = base / "hana-fix"
+            cwd.mkdir()
+            launch = session_folder.claude_launch(["--session-id", "abc123-x"])
+            with session_folder.prepare_launch(launch, {session_folder.ROOT_ENV: str(root.parent)}, cwd,
+                                               member=session_folder.FolderOwner.UNSTAFFED) as environment:
+                for _ in range(2):
+                    self.run_hook(base, {"session_id": "abc123-x", "cwd": str(cwd)}, env_file, **environment)
+                self.assertEqual(environment["TMPDIR"], str(root))
             self.assertTrue(root.is_dir())
             self.assertEqual(os.readlink(base / "session" / ".id" / "abc123-x"), "hana-fix")
             self.assertFalse((base / "former").exists())
-            self.assert_exported(env_file, root)
+            self.assertFalse(env_file.exists())
 
     def test_a_launcher_folder_is_adopted(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
             made = base / "session" / "verify"
-            made.mkdir(parents=True)
-            _ = (made / ".session.json").write_text(json.dumps({"owner": "member-1", "session_id": ""}))
+            made.parent.mkdir()
             env_file = base / "env.sh"
-            self.run_hook(base, {"session_id": "new-id"}, env_file, TMPDIR=str(made), CLAUDE_SESSION_FOLDER="verify")
-            self.assert_exported(env_file, made)
+            member = session_folder.Member("member-1", "verify")
+            launch = session_folder.claude_launch(["--session-id", "first-id"])
+            with session_folder.prepare_launch(launch, {session_folder.ROOT_ENV: str(made.parent)}, base,
+                                               member=member) as environment:
+                self.run_hook(base, {"session_id": "new-id", "source": "clear"}, env_file, **environment)
+                self.assertEqual(environment["TMPDIR"], str(made))
+            self.assertFalse(env_file.exists())
+            self.assertEqual(session_folder.folder_for(made.parent, "new-id"), made)
             record = cast(object, json.loads((made / ".session.json").read_text()))
             self.assertEqual(record, {"owner": "member-1", "session_id": "new-id"})
 

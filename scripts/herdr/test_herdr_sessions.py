@@ -815,7 +815,6 @@ class StandaloneLaunchTests(unittest.TestCase):
         _ = self.enterContext(fake_unit_host.private_process_registry())
         self.launches = []
         _ = self.enterContext(patch.object(herdr.Herdr, "run_in_pane", side_effect=self.run_in_pane))
-        _ = self.enterContext(patch.object(herdr.Herdr, "command_terminal", return_value="fixture-terminal"))
         original_result = herdr.Herdr.result
 
         def result(client: herdr.Herdr, *arguments: str, **options: float) -> dict[str, object]:
@@ -852,7 +851,8 @@ class StandaloneLaunchTests(unittest.TestCase):
         ]
         before = [{"pane_id": f"w9:p{index}", "label": label, "workspace_id": "w9", "tab_id": f"w9:t{index}"}
                   for index, label in enumerate(tabs, 1)]
-        opened = {"pane_id": "w1:p1", "label": "opened", "workspace_id": "w1", "tab_id": "w1:t1"}
+        opened = {"pane_id": "w1:p1", "label": "opened", "workspace_id": "w1", "tab_id": "w1:t1",
+                  "terminal_id": "fixture-terminal"}
         self.responses[f"--session {name} pane list"] = [
             {"stdout": json.dumps({"result": {"panes": panes}}), "code": 0} for panes in (before, [*before, opened])]
         for pane in [*before, opened]:
@@ -975,7 +975,8 @@ class StandaloneLaunchTests(unittest.TestCase):
                 member = fixture_member("showrunner", name=title)
                 pane_reads = self.commands().count(["--session", "agents", "pane", "list"])
                 opened: dict[str, object] = {"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1",
-                                             "label": title, "agent_session": {"value": member.current_session}}
+                                             "label": title, "terminal_id": "fixture-terminal",
+                                             "agent_session": {"value": member.current_session}}
                 pane_lists: list[list[dict[str, object]]] = [list[dict[str, object]]() for _ in range(pane_reads + 2)] + [[opened]]
                 self.responses["--session agents pane list"] = [
                     CommandResponse(code=0, stdout=json.dumps({"result": {"panes": panes}}))
