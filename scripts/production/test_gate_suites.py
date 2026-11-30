@@ -1343,8 +1343,15 @@ class ChildImports(unittest.TestCase):
         gate_records = [cast(dict[str, object], json.loads(line))
                         for path in caller_log.rglob("*")
                         if path.is_file() and path != caller_log / "keep"
+                        and gate_record.READ_SETS_FOLDER not in path.relative_to(caller_log).parts
                         for line in path.read_text().splitlines()]
         self.assertEqual([record.get("kind") for record in gate_records], ["gate_folder_start", "gate_run"])
+        # Each read set that the gate run row names is readable from its host folder.
+        host_folder = caller_log / str(gate_records[1]["host"])
+        for module in cast(list[dict[str, object]], gate_records[1]["modules"]):
+            for field, set_field in gate_record.READ_SET_FIELDS:
+                if set_field in module:
+                    self.assertIsNotNone(gate_record.kept_read_set_text(host_folder, field, module[set_field]))
         self.assertEqual((caller_log / "keep").read_text(), "caller log")
         self.assertEqual(list((caller_log / "admission").glob("*.reservation")), [])
         self.assertEqual(list((caller_log / "admission").glob("*.waiting")), [])
