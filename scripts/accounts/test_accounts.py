@@ -41,6 +41,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from collections.abc import Callable, Generator, Iterator
 from types import SimpleNamespace
 from typing import BinaryIO, Literal, Self, TextIO, TypedDict, cast, final, override
+from uuid import UUID
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
@@ -65,7 +66,7 @@ from scripts.accounts import moves, worker_names
 from scripts.whoami import account, note_file
 from scripts.whoami import agent_accounts
 from scripts.whoami import usage_store
-from scripts.whoami.account_test_support import create_claude_account, stored_room
+from scripts.whoami.account_test_support import FABLE_LIMIT, create_claude_account, stored_room
 from scripts.whoami import quota_alert
 from scripts.whoami import run_out
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -332,8 +333,10 @@ class AccountsTests(unittest.TestCase):
         notes = self.root / "notes"
         _ = notes.mkdir()
         (self.home / "sessions").mkdir()
+        (self.root / "session").mkdir()
         environment = {
             "AGENT_NOTES_DIR": str(notes),
+            "SESSION_TEMP_ROOT": str(self.root / "session"),
             "STAFF_FILE": str(self.root / "staff.json"),
             "ROSTER_RUN_ROOT": str(self.root / "runs"),
             "PATH": os.defpath,
@@ -2125,7 +2128,10 @@ class AccountsTests(unittest.TestCase):
             with patch.object(os, "execvpe") as launch:
                 self.assertEqual(self.run_cli("exec", "claude2", "--probe"), (0, "", ""))
         launch.assert_called_once()
-        self.assertEqual(launch.call_args.args[:2], (str(self.home / ".local/bin/claude"), [str(self.home / ".local/bin/claude"), "--probe"]))
+        program, arguments, _ = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
+        self.assertEqual(program, str(self.home / ".local/bin/claude"))
+        self.assertEqual(UUID(arguments[2]).version, 4)
+        self.assertEqual(arguments, [program, "--session-id", arguments[2], "--probe"])
         self.assertNotIn("CLAUDE_PROBE_SESSION", cast(dict[str, str], launch.call_args.args[2]))
 
     def test_legacy_exec_alias_selects_the_numbered_configuration(self) -> None:
@@ -2241,6 +2247,8 @@ class AccountsTests(unittest.TestCase):
             expected = dict(os.environ)
             expected.update(named_environment(accounts.account_dir("claude2")))
             del expected["CLAUDE_CODE_OAUTH_TOKEN"]
+            folder = self.root / "session" / Path.cwd().name
+            expected.update(TMPDIR=str(folder), CLAUDE_SESSION_FOLDER=folder.name)
             self.assertEqual(self.run_cli("exec", "claude2", "--resume", "same-id"), (0, "", ""))
         launch.assert_called_once_with(str(self.home / ".local/bin/claude"), [str(self.home / ".local/bin/claude"), "--resume", "same-id"], expected)
 
@@ -2684,6 +2692,8 @@ class AccountsTests(unittest.TestCase):
         self.login_directory("claude3", "unit@example.invalid")
         with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "inherited", "UNCHANGED": "value"}), patch.object(os, "execvpe") as launch:
             environment = {**os.environ, **named_environment(accounts.account_dir("claude3"))}
+            folder = self.root / "session" / Path.cwd().name
+            environment.update(TMPDIR=str(folder), CLAUDE_SESSION_FOLDER=folder.name)
             result = self.run_cli("exec", "claude3", "--resume", "conversation id", "-p", "a prompt")
         self.assertEqual(result, (0, "", ""))
         launch.assert_called_once_with(str(self.home / ".local/bin/claude"), [str(self.home / ".local/bin/claude"), "--resume", "conversation id", "-p", "a prompt"], environment)
@@ -2744,7 +2754,15 @@ class AccountsTests(unittest.TestCase):
                 self.assertIn("not logged in", "\n".join(accounts.check("claude3")))
                 with patch.object(os, "execvpe") as launch:
                     self.assertEqual(self.run_cli("exec", "claude3"), (0, "", ""))
-                launch.assert_called_once_with(str(self.home / ".local/bin/claude"), [str(self.home / ".local/bin/claude")], {**os.environ, **named_environment(accounts.account_dir("claude3"))})
+                program, arguments, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
+                self.assertEqual(program, str(self.home / ".local/bin/claude"))
+                self.assertEqual(UUID(arguments[2]).version, 4)
+                self.assertEqual(arguments, [program, "--session-id", arguments[2]])
+                folder = Path(environment["TMPDIR"])
+                self.assertEqual(folder.parent, self.root / "session")
+                self.assertEqual(environment, {**os.environ, **named_environment(accounts.account_dir("claude3")),
+                                                "TMPDIR": str(folder), "CLAUDE_SESSION_FOLDER": folder.name})
+                launch.assert_called_once()
 
     def test_exec_allows_login_before_a_new_label_has_a_note(self) -> None:
         self.login_directory("claude2", "main@example.invalid", default=True)
@@ -2864,12 +2882,18 @@ class AccountsTests(unittest.TestCase):
     def test_probe_exec_finds_the_installed_claude_with_a_service_path(self) -> None:
         self.login_directory("claude2", "main@example.invalid")
         program = str(self.home / ".local/bin/claude")
+        session_root = self.root / "session"
         with (patch.dict(os.environ, {"PATH": str(self.root / "empty-path")}),
               patch.object(os, "execvpe") as launch):
             self.assertEqual(self.run_cli("exec", "--probe", "claude2", "-p", "hello"), (0, "", ""))
-        self.assertEqual(launch.call_args.args[:2], (program, [program, "-p", "hello"]))
+        arguments = cast(list[str], launch.call_args.args[1])
+        self.assertEqual(UUID(arguments[2]).version, 4)
+        self.assertEqual(launch.call_args.args[:2], (program, [program, "--session-id", arguments[2], "-p", "hello"]))
         self.assertEqual(launch.call_args.args[2]["CLAUDE_CONFIG_DIR"], str(accounts.account_dir("claude2")))
         self.assertEqual(launch.call_args.args[2]["CLAUDE_PROBE_SESSION"], "1")
+        environment = cast(dict[str, str], launch.call_args.args[2])
+        self.assertEqual(Path(environment["TMPDIR"]).parent, session_root)
+        self.assertEqual(Path(environment["TMPDIR"]).name, environment["CLAUDE_SESSION_FOLDER"])
 
     def test_program_resolver_rejects_missing_and_non_executable_installs(self) -> None:
         program = self.home / ".local/bin/claude"
@@ -10279,8 +10303,7 @@ class PickerTests(unittest.TestCase):
         assert general is not None
         usage: dict[str, object] = {
             "seven_day": {"utilization": 100 - general["left"], "resets_at": general["resets"]},
-            "limits": {"weekly_scoped": {"percent": 100 - left, "is_active": True,
-                                        "resets_at": (self.now + timedelta(days=2)).isoformat()}},
+            "limits": [{**FABLE_LIMIT, "percent": 100 - left, "resets_at": (self.now + timedelta(days=2)).isoformat()}],
         }
         report = agent_accounts.Report("Claude", email=identity.login,
             quotas=agent_accounts.claude_usage_quotas(usage), weekly_fable=agent_accounts.claude_fable_weekly(usage))
@@ -10289,8 +10312,7 @@ class PickerTests(unittest.TestCase):
     def test_fable_usage_survives_store_and_timer_round_trips(self) -> None:
         payload: dict[str, object] = {
             "seven_day": {"utilization": 75, "resets_at": (self.now + timedelta(days=3)).isoformat()},
-            "limits": {"weekly_scoped": {"percent": 100, "is_active": True,
-                                        "resets_at": (self.now + timedelta(days=1)).isoformat()}},
+            "limits": [{**FABLE_LIMIT, "percent": 100, "resets_at": (self.now + timedelta(days=1)).isoformat()}],
         }
         look_up = usage_store.key("Claude", "first@example.invalid")
         report = agent_accounts.Report("Claude", email="first@example.invalid",

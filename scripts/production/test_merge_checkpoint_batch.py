@@ -8,9 +8,10 @@ from contextlib import contextmanager
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import unittest
-from typing import NamedTuple, final, override
+from typing import NamedTuple, cast, final, override
 from unittest.mock import patch
 
 from scripts.buildlog import record as build_record
@@ -1047,12 +1048,67 @@ raise SystemExit(1)
 
     @contextmanager
     def mock_row_drop_gate(self, run: Callable[..., subprocess.CompletedProcess[str]]) -> Generator[None]:
-        def run_probe(command: list[str], folder: Path, _locks: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
-            return run(command, folder)
+        def run_probes(launches: list[checkpoint_gate.GateStepLaunch]) -> tuple[subprocess.CompletedProcess[str], ...]:
+            return tuple(run(launch.command, launch.folder) for launch in launches)
 
         with (patch.object(checkpoint_gate, "run_test_command", side_effect=run),
-              patch.object(checkpoint_gate, "run_gate_step_command", side_effect=run_probe)):
+              patch.object(checkpoint_gate, "run_gate_step_commands", side_effect=run_probes)):
             yield
+
+    def test_batch_probes_start_together_on_the_checkpoint_gate_targets(self) -> None:
+        start, _, beta, rows = self.prepare_row_drop()
+        runs: list[RowDropRun] = []
+        gate = self.row_drop_gate(runs)
+        events: list[str] = []
+        targets: list[str] = []
+        popen = cast(Callable[..., object], subprocess.Popen)
+        gate_targets = checkpoint_gate.checkpoint_gate_targets
+
+        def select(command: list[str], folder: Path) -> tuple[str, ...]:
+            # Only the probes select AWS here; other steps keep their real selection.
+            return ("aws", "natedev") if "--module" in command else gate_targets(command, folder)
+
+        class Supervisor:
+            """Stand in for one copies.py gate-step supervisor."""
+
+            def __init__(self, command: list[str], folder: Path) -> None:
+                self.command: list[str] = command
+                self.folder: Path = folder
+                self.returncode: int | None = None
+
+            def __enter__(self) -> Supervisor:
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                return None
+
+            def communicate(self) -> tuple[str, str]:
+                result = gate(self.command, self.folder)
+                events.append("end")
+                self.returncode = result.returncode
+                return result.stdout, result.stderr
+
+        def supervise(command: list[str], *arguments: object, **options: object) -> object:
+            if "gate-step" not in command:
+                return popen(command, *arguments, **options)
+            events.append("start")
+            targets.append(command[command.index("--targets") + 1])
+            return Supervisor(command, Path(str(options["cwd"])))
+
+        with (patch.object(checkpoint_gate, "run_test_command", side_effect=gate),
+              patch.object(checkpoint_gate, "checkpoint_gate_targets", side_effect=select),
+              patch.object(subprocess, "Popen", side_effect=supervise)):
+            result = self.land_batch(rows)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        _ = self.assert_landed(start, [beta])
+        # The main probe ends before the row probes start, both row probes start before either ends,
+        # and main runs again before the drop.
+        self.assertEqual(events, ["start", "end"] + ["start"] * 2 + ["end"] * 2 + ["start", "end"])
+        # Each probe asks for the targets a checkpoint gate step selects, so AWS can run it.
+        self.assertEqual(targets, ["aws,natedev"] * 4)
+        self.assertEqual(runs[1], RowDropRun(True, False, False, False))
+        self.assertCountEqual(runs[2:4], [RowDropRun(True, True, False, False), RowDropRun(True, False, True, False)])
+        self.assertEqual(runs[4], RowDropRun(True, False, False, False))
 
     def test_persistent_red_drops_only_its_owner_and_full_gates_survivors(self) -> None:
         start, _, beta, rows = self.prepare_row_drop()
@@ -1064,7 +1120,7 @@ raise SystemExit(1)
         self.assertEqual(runs[0], RowDropRun(False, True, True, False))
         self.assertEqual(runs[1], RowDropRun(True, False, False, False))
         self.assertCountEqual(runs[2:4], [RowDropRun(True, True, False, False), RowDropRun(True, False, True, False)])
-        self.assertEqual(runs[4:], [RowDropRun(False, False, True, False)])
+        self.assertEqual(runs[4:], [RowDropRun(True, False, False, False), RowDropRun(False, False, True, False)])
         self.assertEqual(self.events("checkpoint-test"), [[]])
 
     def test_red_base_or_two_red_rows_keeps_todays_stop(self) -> None:
@@ -1082,9 +1138,103 @@ raise SystemExit(1)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assert_rolled_back(start)
                 self.assertEqual(runs[1:2], [RowDropRun(True, False, False, False)])
+                # A red main ends the batch before the row probes start.
                 self.assertEqual(len(runs), 2 if red_base else 4)
                 self.assertIn("send alpha:", result.stdout)
                 self.assertIn("send beta:", result.stdout)
+
+    def test_main_probe_runs_again_before_a_drop(self) -> None:
+        start, _, _, rows = self.prepare_row_drop()
+        gate = self.row_drop_gate([])
+        main_probes: list[Path] = []
+
+        def turn_main_red(command: list[str], folder: Path, *, merge_head: str = "",
+                          raise_start_errors: bool = False) -> subprocess.CompletedProcess[str]:
+            result = gate(command, folder, merge_head=merge_head, raise_start_errors=raise_start_errors)
+            if ("--module" in command and not (folder / "src/drop-alpha.txt").exists()
+                    and not (folder / "src/keep-beta.txt").exists()):
+                main_probes.append(folder)
+                if len(main_probes) == 2:
+                    # A test that reads the clock turns red on main after the first main probe.
+                    return subprocess.CompletedProcess(command, 1, f"--- {RED_MODULE} exit=1 ---\nclock fault\n", "")
+            return result
+
+        with self.mock_row_drop_gate(turn_main_red):
+            result = self.land_batch(rows)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assert_rolled_back(start)
+        self.assertEqual(len(main_probes), 2)
+        self.assertNotIn("batch: dropped", result.stdout)
+        self.assertIn(f"red: held — the red modules {RED_MODULE} also fail on main", result.stdout)
+
+    def test_red_main_ends_the_batch_and_names_main_not_a_row(self) -> None:
+        start, _, _, rows = self.prepare_row_drop()
+        _ = self.push_main_change("src/base-red.txt", "base fault\n")
+        runs: list[RowDropRun] = []
+        with self.mock_row_drop_gate(self.row_drop_gate(runs)):
+            result = self.land_batch(rows)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assert_rolled_back(start)
+        # The batch gate and one main probe ran; no row probe started.
+        self.assertEqual(runs, [RowDropRun(False, True, True, False), RowDropRun(True, False, False, False)])
+        self.assertIn(f"red: held — the red modules {RED_MODULE} also fail on main", result.stdout)
+        for unit in ("alpha", "beta"):
+            notice, = (line for line in result.stdout.splitlines() if line.startswith(f"send {unit}:"))
+            self.assertIn("send this checkpoint again after the main repair", notice)
+            self.assertNotIn("this row's tests include", notice)
+
+    def test_a_stop_signal_resets_the_checkout_to_the_pushed_tip(self) -> None:
+        start, _, _, rows = self.prepare_row_drop()
+        gate = self.row_drop_gate([])
+        before = signal.getsignal(signal.SIGTERM)
+
+        def stop(command: list[str], folder: Path, *, merge_head: str = "",
+                 raise_start_errors: bool = False) -> subprocess.CompletedProcess[str]:
+            if checkpoint_gate.runs_merge_gate(command) and "--module" not in command:
+                handler = signal.getsignal(signal.SIGTERM)
+                if handler is before or not callable(handler):
+                    self.fail("the batch run has no stop handler")
+                # The stop of a detached run sends SIGTERM while the batch gate runs.
+                handler(signal.SIGTERM, None)
+            return gate(command, folder, merge_head=merge_head, raise_start_errors=raise_start_errors)
+
+        with self.mock_row_drop_gate(gate), patch.object(checkpoint_gate, "run_test_command", side_effect=stop):
+            result = self.land_batch(rows)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("batch: stopped — the batch run was stopped", result.stdout)
+        self.assertIn("send alpha:", result.stdout)
+        self.assertIn("send beta:", result.stdout)
+        self.assert_rolled_back(start)
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
+    def test_a_stop_signal_in_a_resumed_batch_resets_the_checkout_to_the_pushed_tip(self) -> None:
+        self.promotions = str(self.promote)
+        self.production_doc()
+        start = self.git("rev-parse", "HEAD")
+        alpha = self.checkpoint("src/alpha.txt", "alpha change\n")
+        beta = self.beta_checkpoint("src/beta.txt", "beta change\n")
+        rows = [self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)]
+        with (patch.object(merge_checkpoint, "prepare_checkpoint", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            _ = self.land_batch(rows)
+        self.assertEqual([self.git("rev-parse", "HEAD^1^2"), self.git("rev-parse", "HEAD^2")], [alpha, beta])
+
+        def stop(*_: object, **__: object) -> tuple[str, ...]:
+            # The stop of a detached run sends SIGTERM while the resumed rows wait for their gate.
+            handler = signal.getsignal(signal.SIGTERM)
+            if not callable(handler):
+                self.fail("the batch run has no stop handler")
+            handler(signal.SIGTERM, None)
+            return ()
+
+        with patch.object(merge_checkpoint, "prepare_checkpoint", side_effect=stop):
+            result = self.land_batch(rows)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("batch: resume — alpha phase 2 is already merged", result.stdout)
+        self.assertIn("batch: stopped — the batch run was stopped", result.stdout)
+        self.assertIn("send alpha:", result.stdout)
+        self.assertIn("send beta:", result.stdout)
+        self.assert_rolled_back(start)
 
     def test_survivor_with_dropped_ancestor_keeps_todays_stop(self) -> None:
         start, alpha, beta, rows = self.prepare_row_drop(dependent=True)
@@ -1106,7 +1256,7 @@ raise SystemExit(1)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assert_rolled_back(start)
         self.assertEqual(runs[-1], RowDropRun(False, False, True, False))
-        self.assertEqual(sum(run.probe for run in runs), 3)
+        self.assertEqual(sum(run.probe for run in runs), 4)
         self.assertEqual(result.stdout.count("send alpha:"), 1)
         self.assertEqual(result.stdout.count("send beta:"), 1)
 
@@ -1158,7 +1308,7 @@ raise SystemExit(1)
                 self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
                 self.assertEqual(runs[0], RowDropRun(False, True, True, False))
                 self.assertEqual(runs[-1], RowDropRun(False, False, True, False))
-                self.assertEqual(sum(run.probe for run in runs), 3)
+                self.assertEqual(sum(run.probe for run in runs), 4)
                 _ = self.assert_landed(start, [beta])
                 self.assertFalse(record.exists())
 

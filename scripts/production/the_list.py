@@ -5052,6 +5052,23 @@ def _append_evidence(evidence: str, line: str) -> str:
     return evidence + separator + line
 
 
+_LOG_TEXT_FIELDS = frozenset(("next_step", "latest_status", "done_when", "closing_words"))
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+
+
+def _sentences(text: str) -> list[str]:
+    return [sentence for line in text.splitlines() for sentence in _SENTENCE_END.split(line.strip()) if sentence]
+
+
+def _new_sentences(text: str, previous: object) -> str:
+    """Keep the sentences that the previous text lacks; keep the whole text when none are new."""
+    if not text or not isinstance(previous, str) or not previous:
+        return text
+    old = set(_sentences(previous))
+    new = [sentence for sentence in _sentences(text) if sentence not in old]
+    return "\n".join(new) if new else text
+
+
 def log_field_changes(item: ListItem, *, include_tags: bool = False) -> Generator[dict[str, object]]:
     """Replay the saved fields and yield the fields to show for each log entry."""
     previous: dict[str, object] = {}
@@ -5069,6 +5086,9 @@ def log_field_changes(item: ListItem, *, include_tags: bool = False) -> Generato
             if event.action == "Updated":
                 shown = {field: value for field, value in fields.items()
                          if field not in previous or previous[field] != value}
+                for field in _LOG_TEXT_FIELDS.intersection(shown):
+                    if isinstance(text := shown[field], str):
+                        shown[field] = _new_sentences(text, previous.get(field))
                 evidence, old_evidence = shown.get("evidence"), previous.get("evidence")
                 if isinstance(evidence, str):
                     old_lines: set[str] = set(old_evidence.splitlines()) if isinstance(old_evidence, str) else set()

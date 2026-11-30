@@ -400,10 +400,10 @@ def current_launch(entry: PaneLaunch, record: staff.StaffSnapshot) -> CurrentLau
     owner = record.by_id(reference.id)
     if owner is None:
         raise ValueError(f"{reference.id}: staff member is unavailable")
-    row_folder = cast(Callable[[staff.StaffRow, staff.StaffSnapshot], tuple[str, Path]],
-        import_module("scripts.agents.shutdown_record").row_folder)
+    launch_folder = cast(Callable[[staff.StaffRow, staff.StaffSnapshot], tuple[str, Path]],
+        import_module("scripts.agents.shutdown_record").launch_folder)
     try:
-        folder = row_folder(owner, record)[1]
+        folder = launch_folder(owner, record)[1]
     except staff.StaffUnreadable as error:
         raise ValueError(str(error)) from error
     current = cast(CurrentLaunch, entry.copy())
