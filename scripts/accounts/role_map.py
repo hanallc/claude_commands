@@ -12,10 +12,11 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from enum import Enum
 from functools import wraps
 from pathlib import Path
 from typing import Literal, NotRequired, ParamSpec, TypeVar, TypedDict, cast
@@ -349,12 +350,38 @@ class RemoteCommandRefused(OSError):
     """The host ran the command and supplied its refusal for the caller to report."""
 
 
-def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST) -> str:
-    """Only transport boundary; callers never invoke remote account launches."""
-    account_config = conf.read('accounts')
+@dataclass(frozen=True)
+class RequestChannelLease:
+    """Keep the SSH input open until the command exits or reaches this limit."""
+
+    seconds: float
+
+
+class NoRequestChannelLease(Enum):
+    INHERIT_STDIN = "use the caller's stdin"
+
+
+class _StdinOverride(TypedDict, total=False):
+    stdin: int
+
+
+def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
+                 lease: RequestChannelLease | NoRequestChannelLease = NoRequestChannelLease.INHERIT_STDIN) -> str:
+    """Run an Accounts command on the other machine."""
+    timeout = float(conf.read("accounts").whole("role_map_timeout_seconds"))
     command = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py " + shlex.join(arguments)
-    result = subprocess.run(("ssh", "-o", "BatchMode=yes",
-                             machine, command), capture_output=True, text=True, timeout=account_config.whole("role_map_timeout_seconds"))
+    ssh = ("ssh", "-o", "BatchMode=yes")
+    stdin: _StdinOverride = {}
+    with ExitStack() as channel:
+        if isinstance(lease, RequestChannelLease):
+            receive, send = os.pipe()
+            _ = channel.callback(os.close, receive)
+            _ = channel.callback(os.close, send)
+            stdin["stdin"] = receive
+            ssh = (*ssh, "-T", "-S", "none")
+            timeout = min(timeout, lease.seconds)
+        # run kills and reaps SSH on timeout before the caller can release its claims.
+        result = subprocess.run((*ssh, machine, command), capture_output=True, text=True, timeout=timeout, **stdin)
     if result.returncode:
         message = next((line.strip() for line in reversed(result.stderr.splitlines()) if line.strip()),
                        "remote role map command failed")
