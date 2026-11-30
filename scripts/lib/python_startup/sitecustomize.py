@@ -53,6 +53,9 @@ _GATE_ENVIRONMENT_LIMIT = 64 * 1024
 _SESSION_STARTUP = "session_python_startup"
 _SYSTEMD_SERVICE = "org.freedesktop.systemd1"
 _SYSTEMD_INFINITE_RUNTIME = (1 << 64) - 1
+_CGROUP_ROOT = "/sys/fs/cgroup"
+# Each cgroup memory file and the scope property that keeps its limit.
+_MEMORY_LIMITS = (("memory.max", "MemoryMax"), ("memory.high", "MemoryHigh"), ("memory.swap.max", "MemorySwapMax"))
 _DIRECT_TEST_LIMIT_KEY = "direct_test.time_limit_seconds"
 _WATCHDOG_READY = b"ready\n"
 GATE_PARENT_SOURCE_FD = "DEVTOOLS_GATE_PARENT_SOURCE_FD"
@@ -783,6 +786,27 @@ def _settle_direct_test_scope(unit: str) -> bool:
     return "Result=timeout" in state
 
 
+def _caller_memory_limits(cgroup: str) -> list[tuple[str, str, str]]:
+    """Return the lowest memory limits of the cgroups between the test and its nearest slice.
+
+    The test scope leaves those cgroups, so it takes their limits. The slice and its parents stay above the scope.
+    """
+    parts = [part for part in cgroup.split("/") if part]
+    below = next((index + 1 for index in range(len(parts) - 1, -1, -1) if parts[index].endswith(".slice")), 0)
+    lowest: dict[str, int] = {}
+    for depth in range(below + 1, len(parts) + 1):
+        folder = os.path.join(_CGROUP_ROOT, *parts[:depth])
+        for name, _ in _MEMORY_LIMITS:
+            try:
+                with open(os.path.join(folder, name), encoding="utf-8") as limit:
+                    value = limit.read().strip()
+            except FileNotFoundError:
+                continue
+            if value != "max":
+                lowest[name] = min(int(value), lowest.get(name, int(value)))
+    return [(prop, "t", str(lowest[name])) for name, prop in _MEMORY_LIMITS if name in lowest]
+
+
 def _observe_direct_test(pid: int, seconds: int) -> None:
     """Set the scope limit and report an expired limit after the test exits."""
     import select
@@ -801,6 +825,7 @@ def _observe_direct_test(pid: int, seconds: int) -> None:
             ("Slice", "s", slice_name),
             ("RuntimeMaxUSec", "t", str(seconds * 1_000_000)),
             ("KillSignal", "i", str(signal.SIGKILL.value)),
+            *_caller_memory_limits(cgroup),
         ), (descriptor,))
         _ = subprocess.run(["systemctl", "--user", "start", "--", unit], check=True)
         print(unit, flush=True)

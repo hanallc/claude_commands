@@ -3761,7 +3761,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             if include_linked_reviews:
                 try:
-                    content += list_page.render_review_updates(server.root, members, server.list_review_records())
+                    content += list_page.render_review_updates(server.root, members, server.linked_review_updates(members))
                 except (OSError, ValueError, change_review.ChangeReviewError) as error:
                     print(f"review-links List links: {error}", file=sys.stderr)
                     content += '<template data-list-review-read-error></template>'
@@ -4454,13 +4454,25 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
 
 class ConsoleReviewSnapshotCache(review_page.ReviewSnapshotCache):
-    def linked_records(self) -> list_page.ImmediateReviewRecords:
-        """Return the published records without waiting for a build."""
+    def published(self) -> review_page.ReviewSnapshot | None:
+        """Return the published snapshot without waiting for a build."""
         with self._condition:
             snapshot = self._snapshot
-        if isinstance(snapshot, review_page.SnapshotUnavailable):
-            return list_page.LinkedReviewRead.FROM_DISK
-        return snapshot.records
+        return None if isinstance(snapshot, review_page.SnapshotUnavailable) else snapshot
+
+    def linked_records(self) -> list_page.ImmediateReviewRecords:
+        """Return the published records without waiting for a build."""
+        snapshot = self.published()
+        return list_page.LinkedReviewRead.FROM_DISK if snapshot is None else snapshot.records
+
+
+@dataclass(frozen=True)
+class StoredLinkedReviews:
+    """Keep one full Review read with the snapshot and staff rows it was read with."""
+
+    snapshot: review_page.ReviewSnapshot
+    members: tuple[staff.StaffRow, ...]
+    read: list_page.FullReviewRead
 
 
 @dataclass(frozen=True)
@@ -4497,6 +4509,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.studio_notice_recovery: threading.Thread | None = None
         self.branch_deletions: set[Path] = set()
         self.branch_deletions_lock: threading.Lock = threading.Lock()
+        self._linked_reviews_lock: threading.Lock = threading.Lock()
+        self._linked_reviews: StoredLinkedReviews | None = None
         self._staff_snapshot_lock: threading.Lock = threading.Lock()
         self._staff_snapshot: StaffSnapshotAttempt | StaffSnapshotUnloaded = StaffSnapshotUnloaded()
         if mode is ServerMode.LIVE:
@@ -4763,6 +4777,21 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if isinstance(cache, ConsoleReviewSnapshotCache) and cache.root == self.root:
             return cache.linked_records()
         return list_page.LinkedReviewRead.FROM_DISK
+
+    def linked_review_updates(self, members: staff.StaffSnapshot
+                              ) -> list_page.FullReviewRead | list_page.ImmediateReviewRecords:
+        """Reuse one full Review read until the Review snapshot changes."""
+        cache = self.review_cache
+        snapshot = cache.published() if isinstance(cache, ConsoleReviewSnapshotCache) and cache.root == self.root else None
+        if snapshot is None:
+            return self.list_review_records()
+        with self._linked_reviews_lock:
+            stored = self._linked_reviews
+            if stored is None or stored.snapshot is not snapshot or stored.members != members.rows:
+                records = {review.key: review for review in list_page.read_linked_reviews(self.root, members=members)}
+                stored = StoredLinkedReviews(snapshot, members.rows, list_page.FullReviewRead(records))
+                self._linked_reviews = stored
+            return stored.read
 
     def ensure_page_capture(self, key: str, capture: new_item_dialog.LivePageCapture, *, limit: int) -> bool:
         """Start the capture once, even if Send arrives first."""

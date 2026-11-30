@@ -3129,6 +3129,20 @@ class StopResumeTests(unittest.TestCase):
         return (sessions.LiveSessionProcess(123) if call(123, signal.SIGKILL) not in self.kill.call_args_list
                 else sessions.SessionNotLive())
 
+    def test_a_codex_producer_tab_gets_no_claude_session_folder(self) -> None:
+        caller = str(self.root / "session" / "caller")
+        prepared = herdr.PreparedAgentEnvironment(self.root, {"TMPDIR": caller, "CODEX_HOME": "home"})
+        client = herdr.Herdr("agents")
+        with (patch.dict(os.environ, {"TMPDIR": caller, "CLAUDE_SESSION_FOLDER": "caller"}),
+              patch.object(herdr, "prepare_agent_environment", return_value=prepared),
+              patch.object(client, "open_tab", return_value="w1:p1") as open_tab,
+              patch.object(client, "pane_row", return_value={"pane_id": "w1:p1", "terminal_id": "t1"})):
+            _ = stop_resume._reserve_producer_pane(  # pyright: ignore[reportPrivateUsage]
+                stop_resume.ProducerFirstStart("alpha", self.root), "codex", self.root / ".codex", client)
+        environment = cast(dict[str, str], open_tab.call_args.args[3])
+        self.assertNotIn("TMPDIR", environment)
+        self.assertEqual(environment["CODEX_HOME"], "home")
+
     def test_review_resume_keeps_the_lens_and_task_with_the_current_folder(self) -> None:
         run = str(self.root / "worker run")
         old, current = str(self.root / "old folder"), str(self.root / "staff folder")

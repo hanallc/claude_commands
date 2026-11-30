@@ -584,7 +584,9 @@ class Ask:
         return isinstance(self.status, AskOpen)
 
 
-PAGE_SOURCE = "nate via List"
+PAGE_SOURCE = "nate via Studio"
+# Log lines saved before List 503 name the Studio by its old name. They keep that name.
+PAGE_SOURCES = (PAGE_SOURCE, "nate via List")
 _IMAGE_ANSWER_SOURCE = "nate via Images"
 _LEGACY_RECEIPT = "List request receipt: "
 _LEGACY_FEEDBACK = "Feedback to morty: "
@@ -1082,11 +1084,11 @@ def original_question_link(item: ListItem) -> str:
     if not item.log or isinstance(item.report, ListReport):
         return ""
     added = item.log[0]
-    if added.source not in (PAGE_SOURCE, "nate via New item", "nate via /new_item"):
+    if not is_page_source(added.source) and added.source not in ("nate via New item", "nate via /new_item"):
         return ""
     if key := _added_review_link(added):
         return key
-    if added.source != PAGE_SOURCE and len(item.log) > 1:
+    if not is_page_source(added.source) and len(item.log) > 1:
         link = item.log[1]
         if (link.time == added.time and link.source == added.source and isinstance(link.what, ReviewLinksChanged)
                 and link.what.action == "Linked reviews" and len(link.what.keys) == 1):
@@ -2275,7 +2277,7 @@ def _read_legacy_note(note: str, source: str, number: int, read_schedule: Callab
                         return ChangeVerdict(key, words)
     action, _, fields = note.partition(" ")
     try:
-        if source == PAGE_SOURCE and note.startswith((_LEGACY_FEEDBACK, _LEGACY_RECEIPT)):
+        if is_page_source(source) and note.startswith((_LEGACY_FEEDBACK, _LEGACY_RECEIPT)):
             receipt = note.startswith(_LEGACY_RECEIPT)
             prefix = _LEGACY_RECEIPT if receipt else _LEGACY_FEEDBACK
             activity = _json_fields(cast(object, json.loads(note.removeprefix(prefix))))
@@ -5677,7 +5679,7 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
     def edit(item: ListItem, moment: datetime) -> ListItem:
         if isinstance(item.question_kind, QuestionItemKind):
             if isinstance(notice, PageItemNotice) and notice.action == "remove":
-                raise ListError("You cannot remove a question.")
+                raise ListError("You cannot close a question from the Studio.")
             native = question_item_exchanges(item)
             if (item.question_kind is not QuestionItemKind.TO_NATE or not isinstance(assigned_to, ListCloseCaller)
                     or not native or _native_prompt(native).asker != assigned_to.member.id):
@@ -5741,7 +5743,7 @@ def _is_tell_move(log: tuple[ItemChange, ...], index: int) -> bool:
     if log[index].what != _WORKING_CHANGE or index + 1 == len(log):
         return False
     feedback = log[index + 1]
-    return (feedback.source == PAGE_SOURCE and feedback.time == log[index].time
+    return (is_page_source(feedback.source) and feedback.time == log[index].time
             and isinstance(feedback.what, PageFeedback) and feedback.what.action == "tell")
 
 
@@ -5761,8 +5763,8 @@ def _own_page_entry(entry: ItemChange) -> bool:
     """Find nate's own page entries. They do not change the unread update."""
     if entry.source == _IMAGE_ANSWER_SOURCE:
         return True
-    return entry.source == PAGE_SOURCE and (isinstance(entry.what, MarkedRead) or entry.what == "Marked read"
-                                            or _is_feedback(entry) or is_page_request_receipt(entry))
+    return is_page_source(entry.source) and (isinstance(entry.what, MarkedRead) or entry.what == "Marked read"
+                                             or _is_feedback(entry) or is_page_request_receipt(entry))
 
 
 def _unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Generator[ItemChange]:
@@ -6091,6 +6093,29 @@ def has_open_question(item: ListItem) -> bool:
     return any(question.answer is None for question in item.questions) or _native_answer_pending(item)
 
 
+def asked_after_park(item: ListItem) -> bool:
+    """Tell if nate asked a question after the latest park, and its answer is not read yet.
+
+    That question goes through the answer chips. A park set after the question keeps the item in Parked.
+    The log order decides, because the question time and the log time can come from different clocks.
+    """
+    parked = False
+    asked_after: set[str] = set()
+    for change in item.log:
+        content = change.what
+        if (isinstance(content, FieldChange) and content.action == "Parked"
+                and content.fields.get("parked_until", NoTimestamp.UNSET) is not NoTimestamp.UNSET):
+            parked = True
+            asked_after.clear()
+        elif isinstance(content, QuestionRequestReceipt):
+            asked_after.add(content.question_id)
+    if not (parked and asked_after):
+        return False
+    unread = unread_answer_ids(item)
+    return any(question.question_id in asked_after and (question.answer is None or question.question_id in unread)
+               for question in item.questions)
+
+
 def _native_answer_pending(item: ListItem) -> bool:
     """Check if a working native question item waits for a producer answer to nate."""
     return item.state is ItemState.WORKING and any(
@@ -6154,18 +6179,23 @@ def _next_step_notice(keeper: staff.StaffId, request: str, done: str, item: List
 
 
 def is_page_request_receipt(entry: ItemChange) -> bool:
-    return entry.source == PAGE_SOURCE and (isinstance(entry.what, PageReceipt)
+    return is_page_source(entry.source) and (isinstance(entry.what, PageReceipt)
         or isinstance(entry.what, str) and entry.what.startswith(_LEGACY_RECEIPT))
 
 
 def _is_feedback(entry: ItemChange) -> bool:
-    return entry.source == PAGE_SOURCE and (isinstance(entry.what, PageFeedback)
+    return is_page_source(entry.source) and (isinstance(entry.what, PageFeedback)
         or isinstance(entry.what, str) and entry.what.startswith(_LEGACY_FEEDBACK))
 
 
+def is_page_source(source: str) -> bool:
+    """Tell if a log line records an action of nate on the Studio, also under its old name."""
+    return source in PAGE_SOURCES
+
+
 def _validate_page_source(source: str) -> None:
-    if source != PAGE_SOURCE:
-        raise ListError("a List page request must use the List page source")
+    if not is_page_source(source):
+        raise ListError("a Studio request must use the Studio source")
 
 
 def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool) -> PageActivity:
@@ -6238,7 +6268,7 @@ def _page_requests(item: ListItem) -> dict[str, PageActivity]:
     requests: dict[str, PageActivity] = {}
     for entry in item.log:
         content = entry.what
-        if entry.source == PAGE_SOURCE and isinstance(content, PageActivity):
+        if is_page_source(entry.source) and isinstance(content, PageActivity):
             identity = content.request if isinstance(content, (PageRequest, PageFeedback)) else content.request.request
             requests[identity] = content
     return requests
@@ -6303,7 +6333,7 @@ def _publish_priority_words(store: record_store.NumberedRecords, item: ListItem,
     if previous is NoPageRequest.ABSENT:
         log = (*item.log, ItemChange(now(), notice, PAGE_SOURCE))
     else:
-        log = tuple(replace(entry, what=notice) if entry.source == PAGE_SOURCE and entry.what == previous else entry
+        log = tuple(replace(entry, what=notice) if is_page_source(entry.source) and entry.what == previous else entry
                     for entry in item.log)
     changed = replace(item, log=log)
     try:
@@ -6877,7 +6907,7 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
 def feedback_notice_time(item: ListItem) -> Timestamp:
     """Keep the feedback notice until the next writer adds a log entry."""
     for entry in reversed(item.log):
-        if entry.source != PAGE_SOURCE:
+        if not is_page_source(entry.source):
             break
         if isinstance(entry.what, PageFeedback) and entry.what.state == "pending" and entry.what.can_deliver():
             return entry.time

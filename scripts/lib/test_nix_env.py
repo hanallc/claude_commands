@@ -209,6 +209,10 @@ class EnsureTests(NixFixture):
         session_root = self.home / "session"
         session_root.mkdir()
         self.env["SESSION_TEMP_ROOT"] = str(session_root)
+        # A launch reads the session registry; an absent registry folder reads as unknown liveness.
+        registry = self.home / "sessions"
+        registry.mkdir()
+        self.env["NOTIFIER_SESSIONS_DIR"] = str(registry)
         claude = self.bin / "claude-code"
         self.script(claude, 'import json, os\nprint(json.dumps([os.environ["TMPDIR"], os.environ["CLAUDE_SESSION_FOLDER"]]))\n')
         for options, name in (([str(claude)], self.work.name),

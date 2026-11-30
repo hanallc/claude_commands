@@ -3602,6 +3602,20 @@ class LaunchDestinationTests(StaffTestCase):
         start.assert_called_once()
         publish.assert_not_called()
 
+    def test_codex_environment_drops_only_a_claude_session_folder(self) -> None:
+        folder = str(self.root / "running-claude")
+        marker = session_folder.FOLDER_ENV
+        removed = frozenset({"TMPDIR", marker})
+        none: frozenset[str] = frozenset()
+        for environment, inherited, expected, removals in (
+                ({"TMPDIR": folder, marker: "running-claude", "KEEP": "1"}, {}, {"KEEP": "1"}, removed),
+                ({"TMPDIR": folder}, {"TMPDIR": folder, marker: "running-claude"}, {}, removed),
+                ({"TMPDIR": "/chosen"}, {"TMPDIR": folder, marker: "running-claude"}, {"TMPDIR": "/chosen"}, none)):
+            with self.subTest(environment=environment), patch.dict(os.environ, inherited):
+                prepared = herdr.codex_environment(herdr.PreparedAgentEnvironment(self.root, environment))
+                self.assertEqual(prepared.env, expected)
+                self.assertEqual(prepared.unset_environment & removed, removals)
+
     def test_every_launch_keeps_the_shell_after_the_agent_returns(self) -> None:
         for kind in ("claude", "codex"):
             purposes = ("worker", "unit", "side", "existing") if kind == "codex" else ("worker", "unit", "side")
