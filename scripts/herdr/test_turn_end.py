@@ -806,7 +806,11 @@ class TurnEndTests(unittest.TestCase):
                 self.case.fixture.world.locations[pane]["agent_status"] = "idle"
                 self.case.prompt = run / f"{name}-next.md"
                 worker.save_reply(self.case.prompt, "Read the next assignment.")
-                with (patch.object(worker_panes, "start_or_resume", side_effect=OSError("launch unavailable")),
+                if received:
+                    receipt = send.Message(send.staff_queue_key(self.case.fixture.parent.id), name, "", "", key)
+                    send.record_acceptance(receipt, send.now())
+                with (patch.object(send, "send", return_value=send.Result("held", "delivery is held")),
+                      patch.object(worker_panes, "start_or_resume", side_effect=OSError("launch unavailable")),
                       self.assertRaisesRegex(OSError, "launch unavailable")):
                     _ = self.case.dispatch(name)
                 previous = worker_panes.worker_pass(row, run)
@@ -817,20 +821,13 @@ class TurnEndTests(unittest.TestCase):
                 state = worker_panes.observe_worker(self.case.fixture.parent.id, row, staff.snapshot())
                 assert isinstance(state, worker_panes.OpenWorker)
                 self.assertEqual(state.status, herdr.AgentStatus.IDLE)
-                record = pass_notices.read(run, instance)
-                assert record is not None
-                self.assertFalse(record.notices["done"].settled)
+                self.assertEqual(pass_notices.is_settled(run, instance, "done"), received)
 
-                if received:
-                    receipt = send.Message(send.staff_queue_key(self.case.fixture.parent.id), name, "", "", key)
-                    send.record_acceptance(receipt, send.now())
                 held = send.RepeatGuardHeld("held", "repeat guard: copy 5 held; owner notice queued")
                 with patch.object(send, "send", return_value=held) as transport:
                     self.assertIs(self.case.dispatch(name), worker.DispatchSubmission.SUBMITTED)
                     self.assertEqual(self.case.agent.submitted[-1][0], pane)
                     self.assertNotEqual(worker_panes.worker_pass(row, run)["instance_id"], instance)
-                    transport.assert_not_called()
-                    _ = detached_runs.reap_orphans(str(run))
                     self.assertTrue(pass_notices.is_settled(run, instance, "done"))
                     _ = detached_runs.reap_orphans(str(run))
                     if received:
@@ -927,12 +924,13 @@ class TurnEndTests(unittest.TestCase):
             _ = self.case.finish()
         self.case.prompt = run / "next.md"
         worker.save_reply(self.case.prompt, "Read the next assignment.")
-        with (patch.object(worker_panes, "start_or_resume", side_effect=OSError("launch unavailable")),
-              self.assertRaisesRegex(OSError, "launch unavailable")):
-            _ = self.case.dispatch()
-        self.assertEqual(worker_panes.worker_pass(row, run)["instance_id"], instance)
-        self.case.prompt = prompt
         with patch.object(send, "send", wraps=send.send) as transport:
+            with (patch.object(worker_panes, "start_or_resume", side_effect=OSError("launch unavailable")),
+                  self.assertRaisesRegex(OSError, "launch unavailable")):
+                _ = self.case.dispatch()
+            self.assertEqual(worker_panes.worker_pass(row, run)["instance_id"], instance)
+            self.assertTrue(pass_notices.is_settled(run, str(instance), "done"))
+            self.case.prompt = prompt
             self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
             _ = detached_runs.reap_orphans(str(run))
             transport.assert_called_once()
@@ -994,10 +992,12 @@ class TurnEndTests(unittest.TestCase):
         before = self.case.agent.submitted.copy()
         self.case.prompt = self.case.run_dir / "follow-up.md"
         atomic_file.write_text_atomic(self.case.prompt, "Read the next assignment.\n")
-        with (patch.object(turn_end, "recover_completion", return_value=worker.CompletionRecovery.PENDING_CLOSE),
+        reason = "the pane identity is unavailable"
+        with (patch.object(worker, "completion_close_evidence", return_value=worker_panes.Kept(reason)),
               redirect_stderr(io.StringIO()) as errors):
             self.assertIs(self.case.dispatch(), worker.ExitCode.UNCERTAIN)
-        self.assertEqual(errors.getvalue().splitlines(), ["impl: completion has pending pane cleanup"])
+        self.assertIn(reason, errors.getvalue())
+        self.assertIn(worker.CompletionRecovery.PENDING_CLOSE.value, errors.getvalue())
         self.assertEqual(self.case.agent.submitted, before)
 
     def test_completion_retries_check_saved_scratch_paths(self) -> None:
@@ -3586,6 +3586,63 @@ class TurnEndTests(unittest.TestCase):
         self.assertEqual(self.case.reply.read_text(), self.case.agent.replies[-1] + "\n")
         self.assertNotIn(pane, self.case.fixture.world.locations)
         self.assertEqual(len(self.case.agent.notices), 1)
+
+    def test_verified_done_clears_pending_file_when_notice_delivery_fails(self) -> None:
+        self.case.agent.finish_after = 1
+        self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane = self.case.agent.submitted[-1][0]
+        row = self.case.agent.row(pane)
+        run = self.case.run_dir
+        instance = str(worker_panes.worker_pass(row, run)["instance_id"])
+        pending = worker.pending_done_path(run, row.id)
+        interim = "The verification is still running."
+        self.case.agent.append(pane, "assistant", interim)
+        self.case.fixture.world.locations[pane]["agent_status"] = "idle"
+        self.native_stop(row, interim)
+        marker = pending.read_bytes()
+        code, listing, _ = self.case.command("list", "--json")
+        self.assertEqual(code, 0)
+        self.assertIn("transcript verification", listing)
+
+        self.case.agent.complete(pane)
+        self.case.agent.notice_failures = 1
+        with self.assertRaisesRegex(ValueError, "director message failed"):
+            _ = self.case.finish()
+        self.assertTrue(progress_history.dispatch_completed(run, "impl", instance))
+        self.assertFalse(pass_notices.is_settled(run, instance, "done"))
+        self.assertIn(pane, self.case.fixture.world.locations)
+        self.assertFalse(pending.exists())
+
+        atomic_file.write_bytes_atomic(pending, marker)
+        code, listing, _ = self.case.command("list", "--json")
+        self.assertEqual(code, 0)
+        self.assertIn(str(row.id), listing)
+        self.assertNotIn("transcript verification", listing)
+
+    def test_assignment_retries_the_unsettled_done_notice(self) -> None:
+        self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane = self.case.agent.submitted[-1][0]
+        row = self.case.agent.row(pane)
+        run = self.case.run_dir
+        previous = worker_panes.worker_pass(row, run)
+        instance = str(previous["instance_id"])
+        stage = pass_recorder.dispatch_delivery(previous).completion_id
+        self.case.agent.notice_failures = 1
+        with self.assertRaisesRegex(ValueError, "director message failed"):
+            _ = self.case.finish()
+        self.assertFalse(pass_notices.is_settled(run, instance, "done"))
+        pending = worker.pending_done_path(run, row.id)
+        atomic_file.write_text_atomic(pending, json.dumps({"instance": instance, "stage": stage}))
+
+        self.case.prompt = run / "follow-up.md"
+        worker.save_reply(self.case.prompt, "Read the next assignment.")
+        self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        notice, = self.case.agent.notices
+        self.assertIn(f"; pass {instance}", notice)
+        self.assertTrue(pass_notices.is_settled(run, instance, "done"))
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.case.agent.submitted[-1][0], pane)
+        self.assertNotEqual(worker_panes.worker_pass(row, run)["instance_id"], instance)
 
     def test_restore_reports_pending_close_and_retries_without_resending_done(self) -> None:
         self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
