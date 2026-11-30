@@ -241,7 +241,7 @@ class MainSyncTests(unittest.TestCase):
         integration = self.root / "integration"
         _ = git(self.checkout, "worktree", "add", "-qb", "integration", str(integration))
         doc = self.checkout / "fixture-production-live.md"
-        enrolled_document(doc, self.checkout, integration, "integration", log="live/log.md")
+        enrolled_document(doc, integration, log="live/log.md")
         log = self.checkout / "live/log.md"
         log.parent.mkdir()
         _ = log.write_text("current log\n")
@@ -278,7 +278,7 @@ class MainSyncTests(unittest.TestCase):
         hana_integration = self.root / "hana-integration"
         _ = git(other, "worktree", "add", "-qb", "init/catalyst", str(hana_integration))
         hana_doc = other / "docs/plans/hana-production-live.md"
-        enrolled_document(hana_doc, other, hana_integration, "init/catalyst", log="docs/plans/hana-log.md")
+        enrolled_document(hana_doc, hana_integration, log="docs/plans/hana-log.md")
         hana_log = other / "docs/plans/hana-log.md"
         _ = hana_log.write_text("hana log\n")
         _ = fixture_member("showrunner", name="hana", doc=staff.LiveDoc(remote.local_machine(), hana_doc))

@@ -175,9 +175,11 @@ class StylePlanTests(StylePlanFixture):
         for direct in (False, True):
             with self.subTest(direct=direct):
                 if direct:
-                    _ = self.doc.write_text(self.doc.read_text().replace("**Kind:** style", "**Kind:** product")
-                                            .replace("**Merge branch:** style/main", "**Merge branch:** main")
-                                            .replace(str(self.style), str(self.repo)))
+                    direct_doc = self.repo / "docs" / self.doc.name
+                    _ = direct_doc.write_text(self.doc.read_text().replace("**Kind:** style", "**Kind:** product")
+                                              .replace("- **Merge branch:** style/main\n", ""))
+                    self.doc = direct_doc
+                    _ = recorded_showrunner("sample-style", self.doc)
                     self.ledger().set_tip(self.tip, "main")
                 with mock.patch.object(style_plan, "main_changes", wraps=style_plan.main_changes) as changes:
                     result = style_plan.next_phase("maintenance", self.plan, self.repo)
