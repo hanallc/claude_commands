@@ -252,10 +252,12 @@ class ClaimProcessStartTests(unittest.TestCase):
     def test_assigned_claims_keep_provider_overlap_rules(self) -> None:
         hana = mac_test.RepositoryScope("hana", "https://fixture.invalid/team/hana")
         other = mac_test.RepositoryScope("other", "https://fixture.invalid/team/other")
+        # One expected status means the queue holds the second step: an open Mac assignment of an
+        # overlapping scope blocks a second grant (List 519). test_mac_test covers the provider rule for that case.
         cases: tuple[tuple[Literal["mac", "ssh"], claim_state.ClaimScope, claim_state.ClaimScope, list[int], int], ...] = (
-            ("mac", hana, hana, [0, 11], 1),
+            ("mac", hana, hana, [0], 1),
             ("mac", hana, other, [0, 0], 2),
-            ("mac", mac_test.WHOLE_MAC, hana, [0, 11], 0),
+            ("mac", mac_test.WHOLE_MAC, hana, [0], 0),
             ("ssh", mac_test.RepositoryScope("hana", "repo-key"), mac_test.RepositoryScope("hana", "repo-key"), [0, 11], 1),
         )
         for provider, first_scope, second_scope, expected, expected_authorizations in cases:
@@ -271,13 +273,17 @@ class ClaimProcessStartTests(unittest.TestCase):
                 assignments: list[placement.PlacementAssignment] = []
                 requests: list[wire.PlacementRequest] = []
                 worktrees: dict[str, Path] = {}
-                for scope in (first_scope, second_scope):
+                for index, scope in enumerate((first_scope, second_scope)):
                     request = placement_request(fixture)
                     destination = placement.PlacementDestination(provider, target, "fixture-host", scope,
                         1 if provider == "ssh" else 0)
                     request = replace(request, constraints=replace(request.constraints,
                         candidates=(placement.PlacementCandidate(destination),)))
                     _ = publish_candidate(fixture, request)
+                    if index == 1 and len(expected) == 1:
+                        _ = fixture.run_pass()
+                        self.assertNotIn(request.episode, fixture.server.current_assignments)
+                        break
                     assignments.append(assignment_for(fixture, request))
                     requests.append(request)
                     worktree = fixture.root
