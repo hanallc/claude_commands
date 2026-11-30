@@ -1765,11 +1765,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return self.studio_avatar(route.path.removeprefix(f"{studio_page.AVATAR_PATH}/"))
         if route.path == images.PAGE_PATH:
             try:
-                requested = parse_qs(route.query).get('after-approval', [])
+                requested = parse_qs(route.query).get('after-answer', [])
                 with server.staff_read_scope():
                     content = images.render(
                         server.delivery_status, held_bodies=lambda: server.send_holds.active_bodies(images.PAGE_PATH),
-                        handled_approvals=lambda sequence: server.handled_image_requests(requested, sequence))
+                        handled_answers=lambda sequence: server.handled_image_requests(requested, sequence))
             except (OSError, ValueError) as error:
                 print(f"review-links images: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The Images page is not available.</p>"))

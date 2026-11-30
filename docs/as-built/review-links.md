@@ -2926,6 +2926,9 @@ A showrunner or unit uses one command to register an image or a pair.
   A pair copies `before<suffix>` and `after<suffix>` to one folder with one record and one id.
   The record keeps the after image in `file` and the before image in `before`.
   It builds the folder under a private draft name, then renames it, so the page never shows a partial image.
+- A new registration replaces each older copy with the same owner, List item and title.
+  The command removes an older copy only while it has no answer and no question, and prints `replaced <id>`.
+  The removed copy keeps its answers file with `replaced_by`, so an answer to it names the newer copy.
 - It prints the image file links (before, then after, for a pair) and the image's own console link:
   `http://<host>:<server_port>/console/?page=images&at.images=%2Fconsole%2Fimages.html%23image%3D<id>`.
   `console.place_query` builds the query from the console's place key.
@@ -3036,9 +3039,9 @@ Before each submit, the browser saves the draft and the action and round for an 
 The Images snapshot omits pictures with active sends and pictures with a saved verdict.
 The snapshot confirms matching drafts from saved deliveries, even after the hold result expires.
 Images rejects snapshots older than the newest one it has seen.
-After an approval times out, the tab hides that picture until a snapshot acknowledges the request ID.
+After an Approved or Send Feedback answer times out, the tab hides that picture until a snapshot acknowledges the request ID.
 The server only acknowledges a request that it handled before it started the snapshot.
-The receipt stays in server memory, and the tab does not store the pending approval across a reload.
+The receipt stays in server memory, and the tab does not store the pending answer across a reload.
 The tab sends each request ID with the generation of the server that served its newest snapshot.
 A server restart loses the receipts.
 The new server acknowledges a request for an earlier generation when the request never reached it, so the snapshot shows its result.
