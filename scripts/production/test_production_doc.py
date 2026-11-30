@@ -16,12 +16,10 @@ from scripts.lib.user_zone import user_zone
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 
 
-def enrolled_document(doc: Path, main: Path, _integration: Path, branch: str, *, log: str = "production.log") -> None:
+def enrolled_document(doc: Path, integration: Path, *, log: str = "production.log") -> None:
     doc.parent.mkdir(parents=True, exist_ok=True)
     _ = doc.write_text(
-        f"- **{MERGE_CHECKOUT_FIELD}:** `{main}`\n"
-        + f"- **Repository:** `{main}`\n"
-        + f"- **Merge branch:** `{branch}`\n- **Log:** `{log}`\n")
+        f"- **{MERGE_CHECKOUT_FIELD}:** `{integration}`\n- **Log:** `{log}`\n")
 
 
 class ProductionDocumentTests(StaffTestCase):
@@ -43,16 +41,16 @@ class ProductionDocumentTests(StaffTestCase):
         document = self.root / "different-production.md"
         _ = document.write_text("# New production\n")
         with document.open("a") as stream:
-            _ = stream.write("\n- **Merge branch:** `main`\n- **Log:** `log.md`\n")
+            _ = stream.write("\n- **Log:** `log.md`\n")
         production = production_doc.read_new_production(document, "new-showrunner")
         self.assertEqual((production.name, production.doc, production.checkout, production.log),
                          ("new-showrunner", document, self.root, self.root / "log.md"))
         self.assertIsNone(staff.initial_snapshot().by_path("new-showrunner"))
 
     def test_existing_document_uses_the_same_fields_with_its_staff_name(self) -> None:
-        _ = self.fixture_git(self.root, "init", "-qb", "main")
+        _ = self.fixture_git(self.root, "init", "-qb", "release")
         document = self.root / "different-production.md"
-        _ = document.write_text("- **Merge branch:** `release`\n- **Log:** `nested/log.md`\n")
+        _ = document.write_text("- **Log:** `nested/log.md`\n")
         row = fixture_member("showrunner", name="retained-name", doc=staff.LiveDoc("natedev", document))
         expected = production_doc.Production(document, row.name, "release", self.root,
                                              self.root / "nested/log.md", user_zone(), row)
@@ -63,7 +61,7 @@ class ProductionDocumentTests(StaffTestCase):
     def test_both_readers_refuse_an_absolute_log_path(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"
-        _ = document.write_text("- **Merge branch:** `main`\n- **Log:** `/outside/log.md`\n")
+        _ = document.write_text("- **Log:** `/outside/log.md`\n")
         row = fixture_member("showrunner", name="retained-name", doc=staff.LiveDoc("natedev", document))
         with self.assertRaisesRegex(production_doc.Refusal, "Log must be relative"):
             _ = production_doc.read_new_production(document, row.name)
@@ -74,7 +72,7 @@ class ProductionDocumentTests(StaffTestCase):
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "old-production.md"
         _ = document.write_text(f"- **Showrunner checkout:** `{self.root / 'old-folder'}`\n"
-                                + "- **Merge branch:** `main`\n- **Log:** `production.log`\n")
+                                + "- **Log:** `production.log`\n")
         row = fixture_member("showrunner", name="old", doc=staff.LiveDoc("natedev", document))
         production = production_doc.read_production(row)
         self.assertEqual((production.checkout, production.log), (self.root, self.root / "production.log"))
@@ -100,7 +98,7 @@ class ProductionDocumentTests(StaffTestCase):
                                    env=environment, check=True)
                 document = repository / f"{name}-production-live.md"
                 old = integration / f"{name}-production.md"
-                _ = old.write_text(f"# Legacy production\n- **Repository:** `{repository}`\n")
+                _ = old.write_text("# Legacy production\n")
                 owner = fixture_member("showrunner", name=name, parent=parent.id, doc=staff.LiveDoc("natedev", old))
                 legacy_server = staff.serving_merge_unit(owner.id)
                 assert legacy_server is not None
@@ -111,7 +109,7 @@ class ProductionDocumentTests(StaffTestCase):
                 if staged:
                     notes.mkdir(parents=True)
                     self.assertEqual(production_doc.staged_notes_directory(old), notes)
-                enrolled_document(document, repository, integration, name, log=f"logs/{name}.md")
+                enrolled_document(document, integration, log=f"logs/{name}.md")
                 paths = production_doc.EnrolledPaths(repository, document, repository / f"logs/{name}.md",
                                                      notes, integration)
                 self.assertEqual(production_doc.resolve_production_paths(document), paths)
@@ -123,7 +121,36 @@ class ProductionDocumentTests(StaffTestCase):
                 assert enrolled_server is not None
                 self.assertEqual(enrolled_server.id, merge_unit.id)
                 parsed = production_doc.read_production(owner.id)
-                self.assertEqual((parsed.checkout, parsed.log), (integration, paths.log))
+                self.assertEqual((parsed.checkout, parsed.log, parsed.merge_branch), (integration, paths.log, name))
+
+    def test_enrolled_merge_branch_follows_git_and_refuses_invalid_checkouts(self) -> None:
+        repository = self.root / "main"
+        repository.mkdir()
+        _ = self.fixture_git(repository, "init", "-qb", "main")
+        _ = self.fixture_git(repository, "commit", "--allow-empty", "-qm", "Fixture")
+        integration = self.root / "integration"
+        _ = self.fixture_git(repository, "worktree", "add", "-qb", "integration", str(integration))
+        document = repository / "production-live.md"
+        enrolled_document(document, integration)
+        with document.open("a", encoding="utf-8") as stream:
+            _ = stream.write("- **Merge branch:** obsolete\n")
+        member = fixture_member("showrunner", name="fixture", doc=staff.LiveDoc("natedev", document))
+        resolver = session_staff.RowResolver(staff.snapshot())
+        before = document.read_bytes()
+        self.assertEqual(resolver.merge_branch(member), session_staff.Branch("integration"))
+        _ = self.fixture_git(integration, "branch", "-m", "renamed")
+        self.assertEqual(production_doc.read_production(member).merge_branch, "renamed")
+        self.assertEqual(document.read_bytes(), before)
+        _ = self.fixture_git(integration, "switch", "--detach")
+        with self.assertRaisesRegex(production_doc.Refusal, f"{integration}.*detached HEAD"):
+            _ = production_doc.read_production(member)
+        enrolled_document(document, repository)
+        with self.assertRaisesRegex(production_doc.Refusal, "expected a separate worktree"):
+            _ = production_doc.read_production(member)
+        missing = self.root / "missing"
+        enrolled_document(document, missing)
+        with self.assertRaisesRegex(production_doc.Refusal, f"must name a Git checkout: {missing}"):
+            _ = production_doc.read_production(member)
 
     def test_guard_ready_requires_current_registrations_and_a_revision_in_main(self) -> None:
         repo = self.root / "installed"

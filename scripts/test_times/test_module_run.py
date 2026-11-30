@@ -27,7 +27,7 @@ from unittest.mock import patch
 
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
-from scripts.lib.process_group import send_process_group
+from scripts.lib.process_group import send_process_group, stop_process_group, watch_group_leader_exit
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message.process_test_support import OwnedTestProcesses
 from scripts.production import gate
@@ -36,6 +36,38 @@ from scripts.test_times.gate_record import ModuleTimes
 from scripts.test_times.module_run import FixtureMeasure, TestMeasure
 
 RUNNER = Path(__file__).with_name("module_run.py").resolve()
+
+FORK_AUDIT_CASES = """\
+from contextlib import ExitStack
+import gc
+import json
+import os
+from pathlib import Path
+import sys
+
+gc.disable()
+# Preload removal_guard for cleanup of each runner's private folders.
+from scripts.lib import conf_reads, descendants, removal_guard, testing_folders
+from scripts.test_times import module_run
+
+start_dir = sys.argv[1]
+cases = json.load(sys.stdin)
+for pattern, output in cases:
+    child = os.fork()
+    if child == 0:
+        # Keep each case's output separate from the exit statuses.
+        with Path(output).with_suffix(".stderr").open("w", encoding="utf-8") as log:
+            os.dup2(log.fileno(), sys.stderr.fileno())
+            os.dup2(log.fileno(), sys.stdout.fileno())
+        sys.argv = [module_run.__file__, start_dir, pattern]
+        os.environ["TEST_TIMES_OUT"] = output
+        owner = module_run.runner_folder_owner(Path(start_dir).resolve())
+        with ExitStack() as cleanup:
+            module_run.run_with_descendant_cleanup(owner, cleanup)
+        sys.exit("The audit runner returned without an exit status.")
+    _, status = os.waitpid(child, 0)
+    print(os.waitstatus_to_exitcode(status), flush=True)
+"""
 
 OUTCOMES = '''\
 import os
@@ -998,6 +1030,7 @@ shutil.rmtree(path)""", []),
             ("import system", "import import_only", []),
             ("outside", "os.listdir(OUTSIDE)", []),
             ("child", "subprocess.run([sys.executable, '-c', \"import os; os.listdir('listed')\"], cwd=ROOT, check=True)", []),
+            ("clean process", "pass", []),
         )
         with tempfile.TemporaryDirectory() as directory:
             outside = Path(directory)
@@ -1022,20 +1055,58 @@ shutil.rmtree(path)""", []),
             for arguments in (("init", "--quiet"), ("add", "listed", "commands", "docs")):
                 _ = subprocess.run(["git", *arguments], cwd=root, env=environment, check=True,
                                    capture_output=True, timeout=TEST_HANG_GUARD_SECS)
-            for name, action, expected in cases:
+            clean_process = {"scandir", "child", "clean process"}
+            start_dir = root / "tests"
+            prepared: list[tuple[str, str, Path, list[str]]] = []
+            for index, (name, action, expected) in enumerate(cases):
+                pattern = f"test_listing_{index}.py"
+                output = outside / f"times-{index}.json"
+                source = ("import os, shutil, subprocess, sys, unittest\nfrom pathlib import Path\nfrom unittest import mock\n"
+                          + f"ROOT = Path({str(root)!r})\nOUTSIDE = Path({str(outside)!r})\n"
+                          + "class Listing(unittest.TestCase):\n    def test_listing(self):\n"
+                          + textwrap.indent(action, "        ") + "\n")
+                _ = (start_dir / pattern).write_text(source)
+                prepared.append((name, pattern, output, expected))
+
+            fork_cases = {pattern: str(output) for name, pattern, output, _ in prepared if name not in clean_process}
+            request = outside / "fork-cases.json"
+            helper_stdout = outside / "helper.stdout"
+            helper_stderr = outside / "helper.stderr"
+            _ = request.write_text(json.dumps(list(fork_cases.items())), encoding="utf-8")
+            with request.open("rb") as cases_file, helper_stdout.open("wb") as statuses_file, helper_stderr.open("wb") as log:
+                helper = subprocess.Popen([sys.executable, "-c", FORK_AUDIT_CASES, str(start_dir)], cwd=root, env=environment,
+                                          stdin=cases_file, stdout=statuses_file, stderr=log, start_new_session=True)
+                try:
+                    with watch_group_leader_exit(helper) as wait_for_exit:
+                        wait_for_exit(TEST_HANG_GUARD_SECS)
+                finally:
+                    stop_process_group(helper)
+            statuses = helper_stdout.read_text(encoding="utf-8").splitlines()
+            helper_diagnostic = helper_stderr.read_text(encoding="utf-8", errors="replace")
+            self.assertEqual(helper.returncode, 0, helper_diagnostic)
+            self.assertEqual(len(statuses), len(fork_cases), helper_diagnostic)
+            fork_status = dict(zip(fork_cases, map(int, statuses), strict=True))
+
+            for name, pattern, output, expected in prepared:
                 with self.subTest(case=name):
-                    output = outside / "times.json"
-                    source = ("import os, shutil, subprocess, sys, unittest\nfrom pathlib import Path\nfrom unittest import mock\n"
-                              + f"ROOT = Path({str(root)!r})\nOUTSIDE = Path({str(outside)!r})\n"
-                              + "class Listing(unittest.TestCase):\n    def test_listing(self):\n"
-                              + textwrap.indent(action, "        ") + "\n")
-                    _ = (root / "tests/test_listing.py").write_text(source)
-                    result = subprocess.run([sys.executable, str(runner), str(root / "tests"), "test_listing.py"],
-                                            cwd=root, env={**environment, "TEST_TIMES_OUT": str(output)},
-                                            capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertEqual(read_times(output).get("folder_scans"), expected)
-                    self.assertEqual(read_times(output).get("content_reads"), ["listed/item.txt"] if name == "read file" else [])
+                    if name in clean_process:
+                        result = subprocess.run([sys.executable, str(runner), str(start_dir), pattern],
+                                                cwd=root, env={**environment, "TEST_TIMES_OUT": str(output)},
+                                                capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                        stderr = result.stderr
+                        self.assertEqual(result.returncode, 0, result.stdout + stderr)
+                    else:
+                        case_stderr = output.with_suffix(".stderr")
+                        stderr = (case_stderr.read_text(encoding="utf-8", errors="replace")
+                                  if case_stderr.exists() else helper_diagnostic)
+                        self.assertEqual(fork_status[pattern], 0, stderr)
+                    diagnostic = f"{name} stderr:\n{stderr}"
+                    try:
+                        times = read_times(output)
+                    except (OSError, ValueError, AssertionError) as error:
+                        self.fail(f"{name}: cannot read the timing report: {error}\n{diagnostic}")
+                    self.assertEqual(times.get("folder_scans"), expected, diagnostic)
+                    self.assertEqual(times.get("content_reads"), ["listed/item.txt"] if name == "read file" else [], diagnostic)
 
     def sender_fixture(self, mode: str) -> FixtureRun:
         with tempfile.TemporaryDirectory() as directory:
