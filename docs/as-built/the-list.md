@@ -37,9 +37,13 @@ The Studio shows a **Changes** section after **Done when** on an open item with 
 The section counts the changes with a **Works** verdict.
 **Works** closes the change and keeps the List item in its current state.
 **Does not work** keeps the change open and returns the List item to **Working**.
-The same verdict sends the user's words to the item owner and producer.
+Each new **Does not work** verdict sends the user's words to the item owner and producer, even when the words repeat.
+Each verdict record sends the words once.
+The linked item dialog updates the selected thumb and the count of closed changes after the save.
+The change card keeps each question and shows its answer below it.
 An unread change answer marks the change and the List item with **New answer**.
 An unparked item appears under **Answers** until the user selects **Mark read** on the item.
+**Mark read** reads the item's answers and the linked change answers shown on the item.
 A parked item with an unread change answer appears under **Needs me**.
 For the standalone Review action, the item log records the verdict words before Review saves the verdict.
 An item with a report for another source keeps that report.

@@ -881,6 +881,8 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                   unread_answers: frozenset[the_list.UnreadAnswerId],
                   mark: TopPriorityMark = TopPriorityMark.HIDDEN, change_read: str = '') -> str:
     question = the_list.question_item(entry.item) is not the_list.NoQuestionItem.ORDINARY
+    change_read_field = (f'<input type="hidden" name="change_read" value="{html.escape(change_read, quote=True)}">'
+                         if change_read else '')
     if question and entry.item.state is the_list.ItemState.ANSWERED:
         owner = entry.item.owner
         receiver = html.escape(owner_name(members, owner), quote=True)
@@ -894,6 +896,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                    if entry.item.question_kind is the_list.QuestionItemKind.FROM_NATE else "")
         return (FEEDBACK_FORM + f' data-question-read data-read-receiver="{receiver}">'
                 + signed_form_fields(entry, secret, ask_signature=signature) + '<input type="hidden" name="until" value="">'
+                + change_read_field
                 + review_page.words_field(field, "words", 4, maxlength=10000)
                 + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
                 + ask + f'<button {tooltip}name="action" value="read">Mark read</button></div></form>')
@@ -939,8 +942,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     tell = page_frame.send_button("Tell", page_frame.SendTo(recipient_name),
                                   'name="action" value="tell" disabled', show_receiver=True)
     studio_question = ' data-studio-question' if entry.item.question_kind is not the_list.NoQuestionItem.ORDINARY else ''
-    if change_read:
-        hidden += f'<input type="hidden" name="change_read" value="{html.escape(change_read, quote=True)}">'
+    hidden += change_read_field
     return (FEEDBACK_FORM + studio_question + '>' + hidden
             + f'<p data-parked-detail{parked}>{note}</p>'
             + '<div class="list-actions">' + remove + read + top
@@ -4532,7 +4534,8 @@ function bindLinkedChange(card,view){
     refresh=true;
     if(draft) confirmReviewDraft(key,draft,confirmedReviewWords(data,result),form);
    },
-   saved:()=>{},failed:showNotice,undone:showNotice,
+   saved:()=>view===tableView ? undefined : refreshLinkedChangeOverlay(item,view),
+   failed:showNotice,undone:showNotice,
    deliveryFailed:reason=>{refresh=true;showNotice(reason);},
    recover:reason=>{refresh=true;showNotice(reason);},
    displayFailed:()=>showNotice('Saved; the change could not refresh.'),
@@ -4554,6 +4557,21 @@ function bindLinkedChange(card,view){
   void send(form,data);
  });
  void load();
+}
+
+async function refreshLinkedChangeOverlay(item,view){
+ if(view.openItem!==item) return;
+ const [keeper,id]=item.dataset.key.split('/');
+ const request=view.startItemRequest(item.dataset.key);
+ const query=new URLSearchParams({'item-state':id,keeper});
+ const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
+ if(!response.ok) throw new Error();
+ const {detail_revision:revision,detail_html:text}=await response.json();
+ if(typeof revision!=='string' || typeof text!=='string') throw new Error();
+ if(!view.currentItemRequest(request)) return;
+ const focus=recordDetails(item).contains(document.activeElement) ? document.activeElement.id : '';
+ installSavedListDetail(request,revision,text,{retainLinks:true},view);
+ if(focus) document.getElementById(focus)?.focus({preventScroll:true});
 }
 
 function openLinkedChanges(scope){

@@ -4534,10 +4534,12 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         self.assertEqual(value.get("value"), [])
 
     @contextmanager
-    def studio_linked_changes_fixture(self) -> Generator[
+    def studio_linked_changes_fixture(self, item: the_list.ListItem | None = None, *,
+                                      delivery_finished: threading.Event | None = None) -> Generator[
             tuple[the_list.ListItem, change_page.ReviewPage, change_page.DeliveryStatus, list[change_page.MessageDelivery]]]:
-        item = self.add("Keep the New item window usable", the_list.ItemState.DELIVERED, owner=OTHER.id,
-                        evidence="Check the window from each console page.")
+        if item is None:
+            item = self.add("Keep the New item window usable", the_list.ItemState.DELIVERED, owner=OTHER.id,
+                            evidence="Check the window from each console page.")
         identity = item.id
         root = self.root / "reviews"
         doc = self.root / "sdlc.md"
@@ -4563,6 +4565,8 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             if isinstance(message, change_page.MessageDelivery):
                 deliveries.append(message)
                 status.record(message)
+                if delivery_finished is not None:
+                    delivery_finished.set()
             return change_page.DeliveryConfirmed()
 
         with (patch.object(change_page, 'feature_review_id', return_value=''),
@@ -4612,13 +4616,15 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_works_ends_showrunner_check(self) -> None:
-        with self.studio_linked_changes_fixture() as (_, page, status, _deliveries):
+        delivered = threading.Event()
+        with self.studio_linked_changes_fixture(delivery_finished=delivered) as (_, page, status, _deliveries):
             self.check_studio_linked_changes(r"""
  row(1).querySelector('.list-toggle').click();
  await openChange(1);
  press(1,'validate','Please check the window.');
  await ready(()=>!!change(1).querySelector('.change-check-pending'),'the pending check');
 """)
+            self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
             validation = status.slots(page, 'C1').validation
             assert isinstance(validation, change_page.ValidationRequested)
             result = change_review.save_verdict(page.review_list, 'C1', 'works: The check passed.', page.production,
@@ -4647,11 +4653,103 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  check(change(1).querySelector('summary [data-new-answer]'),'The change keeps its New answer mark.');
  check(row(1).querySelector('.list-row [data-new-answer]'),'The item keeps its New answer mark.');
  check(answerChip().dataset.filterCount==='1','The item stays in Answers.');
+ const exchange=change(1).querySelector('[data-change-exchange]').textContent;
+ const first=exchange.indexOf('Does the window stay open?');
+ const answer=exchange.indexOf('The window stays open.');
+ const second=exchange.indexOf('Does this also work on Images?');
+ check(first>=0 && first<answer && answer<second,'The first answer appears between the two questions.');
+""")
+            self.answer_linked_change(page, status, 'C1', 'It also works on Images.')
+            self.check_studio_linked_changes(r"""
+ turn();
+ const exchange=()=>change(1).querySelector('[data-change-exchange]')?.textContent;
+ await ready(()=>exchange()?.includes('It also works on Images.'),'the second answer');
+ const parts=['Does the window stay open?','The window stays open.',
+              'Does this also work on Images?','It also works on Images.'];
+ const positions=parts.map(words=>exchange().indexOf(words));
+ check(positions.every((position,index)=>position>(positions[index-1] ?? -1)),
+       'Both answers appear under their questions.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_answered_question_marks_its_linked_change_answer_read(self) -> None:
+        key = "submission/question/with-change"
+        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", NOW, list_exchange.Nate.USER, OTHER.id,
+            list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (exchange,), exchange.question, linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OTHER.id, members=staff.snapshot())
+        item = the_list.load(row.keeper, f"L{row.number}")
+        self.assertIs(item.state, the_list.ItemState.ANSWERED)
+        with self.studio_linked_changes_fixture(item) as (_, page, status, _deliveries):
+            self.ask_first_linked_change_question()
+            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.check_studio_linked_changes(r"""
+ turn();
+ await ready(()=>change(1).querySelector('.question-unread'),'the unread change answer');
+ itemRead().click();
+ await ready(()=>row(1)?.dataset.state==='Closed','the closed Question item');
+""")
+        saved = the_list.load(row.keeper, item.id)
+        self.assertFalse(the_list.unread_answer_ids(saved))
+        change = review_page.read_linked_changes(status.root, {'sdlc/C1'}, staff.snapshot(), zone=user_zone())['sdlc/C1']
+        self.assertIsNone(review_page.linked_change_answer(change))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_item_dialog_updates_its_thumb_and_count_after_save(self) -> None:
+        target = self.add("Keep the New item window usable")
+        source = self.add("Check the linked item")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
+        with self.studio_linked_changes_fixture(target):
+            self.check_studio_linked_changes(r"""
+ row(2).querySelector('.list-toggle').click();
+ recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ const overlay=()=>dialog.querySelector('[data-list-item]');
+ const up=()=>overlay().querySelector('[data-change-verdict="works"]');
+ const closed=()=>overlay().querySelector('.list-changes>h3').textContent;
+ check(dialog.open && closed()==='Changes · 0 of 5 closed','The dialog shows the open changes.');
+ up().click();
+ await ready(()=>up().getAttribute('aria-pressed')==='true' && closed()==='Changes · 1 of 5 closed',
+             'the verdict and count in the dialog');
+ check(dialog.open && overlay().dataset.number==='1','The linked item dialog remains open.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_change_repeated_fault_words_save_a_new_verdict_once(self) -> None:
+        with self.studio_linked_changes_fixture() as (item, _page, status, deliveries):
+            key = 'sdlc/C1'
+            browser = list_page.change_card_browser(status.root)
+            assert browser is not None
+
+            def form() -> dict[str, list[str]]:
+                change = review_page.read_linked_changes(status.root, {key}, staff.snapshot(), zone=user_zone())[key]
+                target = review_actions.read_linked_change_target(f'{MORTY.id}/{item.id}', change)
+                fields = review_page.linked_change_fields(change, target, browser)
+                return {name: [value] for name, value in
+                        {**fields, 'outcome': 'not works', 'feedback': 'The window closes too soon.'}.items()}
+
+            for index in range(2):
+                if index:
+                    _ = the_list.update(MORTY.id, item.id, {'state': the_list.ItemState.DELIVERED}, source=OTHER.name)
+                fields = form()
+                result = review_page.submit_linked_change(status.root, browser, fields, status)
+                delivery = result.delivery
+                assert isinstance(delivery, (change_page.MessageDelivery, change_page.NoMessageDelivery))
+                _ = change_page.deliver_with_outcome(change_page.finish_verdict_cleanup(delivery, status), status)
+                self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.WORKING)
+                with self.assertRaises(review_items.ReviewRecordChanged):
+                    _ = review_page.submit_linked_change(status.root, browser, fields, status)
+            self.assertEqual(len(deliveries), 2)
+            self.assertNotEqual(deliveries[0].attempt, deliveries[1].attempt)
+            for delivery in deliveries:
+                self.assertEqual(delivery.recipients, (OTHER.id, MORTY.id))
+                self.assertIn('The window closes too soon.', delivery.message)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_thumb_sends_your_words(self) -> None:
-        with self.studio_linked_changes_fixture() as (_, _page, _status, deliveries):
+        delivered = threading.Event()
+        with self.studio_linked_changes_fixture(delivery_finished=delivered) as (_, _page, _status, deliveries):
             self.check_studio_linked_changes(r"""
  row(1).querySelector('.list-toggle').click();
  await openChange(1);
@@ -4661,6 +4759,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  thumb(1,'not works').click();
  await ready(()=>thumb(1,'not works').getAttribute('aria-pressed')==='true','Does not work');
 """)
+            self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
             fault, = deliveries
             self.assertIn('The window closes too soon.', fault.message)
             self.assertEqual(fault.recipients, (OTHER.id, MORTY.id))

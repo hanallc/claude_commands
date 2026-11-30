@@ -1471,17 +1471,24 @@ def linked_change_answer(item: ReviewItem) -> review_events.ReviewLog | None:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
     log = review_items.dated_review_log(source.row.get('Review log', ''), user_zone())
+    answer = max(linked_change_answers(source, log), key=lambda event: event.time, default=None)
+    return answer if answer is not None and question_path.has_unread_answer(answer.time, log) else None
+
+
+def linked_change_answers(source: review_items.ChangeSource,
+                          log: tuple[review_events.ReviewLog, ...]) -> list[review_events.ReviewLog]:
     feedback_ids = {event.feedback_request_id for event in log
                     if event.feedback_request_id and event.words.casefold().startswith('feedback: ')}
     answers = [event for event in log if event.words.startswith('Answer: ')
                and event.feedback_request_id.removeprefix('answer:') not in feedback_ids]
     question = source.slots.question
     if isinstance(question, change_page.AnsweredQuestion) and not isinstance(question, change_page.CompletedFeedback):
-        if isinstance(source.answered_at, datetime):
-            answers.append(review_events.ReviewLog(source.answered_at, '',
-                           'Answer: ' + question.answer, question_path.answer_log_id(question.question_id)))
-    answer = max(answers, key=lambda event: event.time, default=None)
-    return answer if answer is not None and question_path.has_unread_answer(answer.time, log) else None
+        answer_id = question_path.answer_log_id(question.question_id)
+        if isinstance(source.answered_at, datetime) and not any(
+                entry.feedback_request_id in (question.question_id, answer_id) for entry in answers):
+            answers.append(review_events.ReviewLog(source.answered_at, source.answered_by,
+                           'Answer: ' + question.answer, answer_id))
+    return answers
 
 
 def linked_change_actions(item: ReviewItem) -> tuple[str, ...]:
@@ -1521,32 +1528,43 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
     question = source.slots.question
     if isinstance(question, (change_page.OpenFeedback, change_page.CompletedFeedback)):
         question = change_page.NoQuestion()
-    unread = linked_change_answer(item)
+    log = review_items.dated_review_log(source.row.get('Review log', ''), inputs.zone)
+    questions: dict[str, tuple[str, datetime | None]] = {
+        entry.feedback_request_id: (entry.words[len('question: '):], entry.time)
+        for entry in log if entry.feedback_request_id and entry.words.casefold().startswith('question: ')
+    }
+    if isinstance(question, (change_page.OpenQuestion, change_page.AnsweredQuestion)):
+        _ = questions.setdefault(question.question_id, (question.text, source.handed_at))
+    answers = {entry.feedback_request_id.removeprefix('answer:'): entry
+               for entry in linked_change_answers(source, log)}
+    if isinstance(question, change_page.AnsweredQuestion) and question.question_id not in answers:
+        legacy = answers.get('')
+        if legacy is not None and legacy.words == 'Answer: ' + question.answer:
+            answers[question.question_id] = replace(answers.pop(''), feedback_request_id=question.question_id)
 
-    def time(stamp: question_path.AnswerTime) -> str:
+    def time(stamp: question_path.AnswerTime | None) -> str:
         if not isinstance(stamp, datetime):
             return ''
         return f'<time datetime="{stamp.isoformat()}">{stamp.astimezone(inputs.zone):%b %d %H:%M %Z}</time>'
 
-    body = ''
-    if isinstance(question, (change_page.OpenQuestion, change_page.AnsweredQuestion)):
-        asked = next((entry.time for entry in reversed(item.log)
-                      if entry.feedback_request_id == question.question_id and entry.words.lower().startswith('question:')),
-                     source.handed_at)
-        body = '<h3>Question from nate</h3>' + time(asked if asked is not None else question_path.NO_ANSWER_TIME)
-        body += change_browser.answer_html(question.text)
-    if isinstance(question, change_page.AnsweredQuestion):
-        answerer = source.answered_by or (staff.StaffId(unread.who) if unread is not None else item.owner) or item.owner
-        marker = ' <span class="question-unread">Unread</span>' if unread is not None else ''
-        answered = unread.time if unread is not None else source.answered_at
-        body += (f'<h3>Answer from {inputs.names.html(answerer, review_items.name(answerer, inputs.members))}{marker}</h3>'
-                 + time(answered) + change_browser.answer_html(question.answer))
-    elif unread is not None:
-        answerer = staff.StaffId(unread.who) or item.owner
+    def answer_html(text: str, stamp: question_path.AnswerTime, author: staff.StaffId) -> str:
+        answerer = author or item.owner
         who = inputs.names.html(answerer, review_items.name(answerer, inputs.members))
-        body += (f'<h3>Answer from {who} <span class="question-unread">Unread</span></h3>'
-                 + time(unread.time) + change_browser.answer_html(unread.words.removeprefix('Answer: ')))
-    return '<section class="page-question" data-change-exchange>' + body + '</section>' if body else ''
+        marker = ' <span class="question-unread">Unread</span>' if question_path.has_unread_answer(stamp, log) else ''
+        return f'<h3>Answer from {who}{marker}</h3>' + time(stamp) + change_browser.answer_html(text)
+
+    body: list[str] = []
+    latest = max(answers.values(), key=lambda entry: entry.time, default=None)
+    if (latest is not None and latest.feedback_request_id.removeprefix('answer:') not in questions
+            and question_path.has_unread_answer(latest.time, log)):
+        body.append(answer_html(latest.words.removeprefix('Answer: '), latest.time, staff.StaffId(latest.who)))
+    for identity, (text, asked) in questions.items():
+        body.append('<h3>Question from nate</h3>' + time(asked) + change_browser.answer_html(text))
+        if (answer := answers.get(identity)) is not None:
+            body.append(answer_html(answer.words.removeprefix('Answer: '), answer.time, staff.StaffId(answer.who)))
+        elif isinstance(question, change_page.AnsweredQuestion) and identity == question.question_id:
+            body.append(answer_html(question.answer, source.answered_at, source.answered_by))
+    return '<section class="page-question" data-change-exchange>' + ''.join(body) + '</section>' if body else ''
 
 
 def details(item: ReviewItem, inputs: ReviewBodyInputs, *,

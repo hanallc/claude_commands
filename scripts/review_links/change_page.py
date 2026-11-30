@@ -2787,7 +2787,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
         with change_review.checked_review_write(page.review_list, status.root, lambda: None):
             current = answer_row(page, row_id)
             recorded = change_review.linked_verdict(current) if linked is not None else current.get('Verdict')
-            if recorded == verdict:
+            if recorded == verdict and (linked is None or outcome != 'not works'):
                 cancel_preparation()
                 return NoMessageDelivery()
             if recorded and (linked is None or recorded.startswith(change_review.WITHDRAWN)):
