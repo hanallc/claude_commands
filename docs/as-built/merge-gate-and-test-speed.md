@@ -560,6 +560,21 @@ A dirty checkout writes up to 50 `dirty_paths` and the total `dirty_path_count`.
 The runner prints the path count.
 This record changes no selection and refuses no run.
 
+### Gate time limits from history
+
+The targeted time limit reads all selected module keys in one SQLite statement.
+For each key, it takes up to `top_runs` positive wall times from passing attempts without a hold restart.
+The parent run must pass on the same vCPU count, without an abort or a reused selection.
+The module index orders samples by run start, run ID, and attempt, newest first.
+The indexer copies the run start into each module row.
+SQLite reads these samples from the module index and checks run eligibility in `gate_runs`.
+The limit still uses the greater of the largest module median and the sum of module medians divided by the job count.
+The first module without a sample ends the history read and disables the limit.
+
+The full gate limit uses passing full gates at the same vCPU count and job count.
+Its partial index includes only runs that ran test modules and recorded a positive wall time.
+Both limits multiply the calculation by `gate_time_limit_factor`.
+
 ### The gate script
 
 **Invocation.** `gate.py --merge-branch B --unit-branch U --checkpoint C --previous-checkpoint P --unit NAME --phase LABEL [--production <showrunner name>] [--change-review LIST] [--repo/--checkout DIR] [--body TEXT] [--promote] [--promote-only] [--main-repo ~/.claude] [--ssh ssh] [--mac-host mac] [--mac-repo ~/.claude] [--settings-blob b3466859] [--full] [--nightly]`.
