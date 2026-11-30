@@ -443,6 +443,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/style/style_proposals.py` | read | snapshot, caller_identity, by_current_session |
 | `scripts/style/style_sync.py` | read | local_snapshot, caller_identity, doc_owner |
 | `scripts/style/unit_files.py` | read | snapshot |
+| `scripts/test_times/show.py` | read | snapshot and MemberSources.member select the showrunner document for module rankings. |
 | `scripts/usage/agents_log.py` | read | local_snapshot, OpenRun |
 | `scripts/usage/outcomes.py` | read | snapshot |
 | `scripts/usage/transcript_retention.py` | read | local_snapshot |

@@ -90,7 +90,8 @@ A role appears on each account where its members run.
 An account with one role or no role keeps its existing row.
 
 Hover over **used / hour** to see where the rate comes from.
-The tooltip shows **Whole last hour**, **Partial data**, or **Last known good**.
+The tooltip shows **Whole last hour**, **No rise in the last hour**, **Partial data**, or **Last known good**.
+**No rise in the last hour** means that a slow account had no whole-point rise in the last hour. The rate then counts from its last rise.
 After a role changes accounts, the page can use the last known rate from the previous account.
 As readings arrive, the page gives more weight to the measured rate.
 The **empty at** cell uses the displayed rate and a current weekly balance.

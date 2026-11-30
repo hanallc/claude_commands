@@ -898,6 +898,7 @@ def claude_credentials(config_dir: Path | None = None) -> ClaudeCredentials:
 
 
 FABLE_WEEKLY_QUOTA_LABEL = "Weekly fable"
+FABLE_SCOPE_MODEL = "Fable"  # `scope.model.display_name` of the Fable entry in the usage `limits` list
 
 
 def _claude_weekly_windows(usage: dict[str, object]) -> Iterator[tuple[str, dict[str, object]]]:
@@ -919,10 +920,20 @@ def claude_usage_quotas(usage: dict[str, object]) -> list[Quota]:
     return quotas
 
 
+def _is_fable_limit(entry: dict[str, object]) -> bool:
+    scope = entry.get("scope")
+    model = cast(dict[str, object], scope).get("model") if isinstance(scope, dict) else None
+    return (entry.get("kind") == "weekly_scoped" and isinstance(model, dict)
+            and cast(dict[str, object], model).get("display_name") == FABLE_SCOPE_MODEL)
+
+
 def _claude_fable_fields(usage: dict[str, object]) -> dict[str, object]:
+    """The Fable entry of the usage response's `limits` list."""
     limits = usage.get("limits")
-    scoped = cast(dict[str, object], limits).get("weekly_scoped") if isinstance(limits, dict) else None
-    return cast(dict[str, object], scoped) if isinstance(scoped, dict) else {}
+    for entry in cast(list[object], limits) if isinstance(limits, list) else []:
+        if isinstance(entry, dict) and _is_fable_limit(cast(dict[str, object], entry)):
+            return cast(dict[str, object], entry)
+    return {}
 
 
 def claude_fable_weekly(usage: dict[str, object]) -> Quota | NoFableQuota:

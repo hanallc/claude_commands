@@ -27,7 +27,7 @@ from scripts.build_queue.memory_files import PAGE_NAME
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.lib import test_hang_guard
-from scripts.lib.build_steps import RECORDED_STEP_NAMES
+from scripts.lib.build_steps import RECORDED_STEP_NAMES, read_step_names
 from scripts.message import unit_labels
 from scripts.review_links import page_frame
 from scripts.review_links.browser_test_support import chrome_page_dom
@@ -305,14 +305,16 @@ class MemoryHoverTests(unittest.TestCase):
                 cell = table.find(f".//tr[@data-tip='{key}']/th[@class='step']")
                 chart = table.find(f".//div[@data-tip='{key}']")
                 assert cell is not None and chart is not None
-                unit = row["unit"] if row["unit"] != "—" and not row.get("ci_label") else ""
+                ci = bool(row.get("ci_label"))
+                unit = row["unit"] if row["unit"] != "—" and not ci else ""
                 # A row with no unit starts with the text before ": " in its name; the rest goes in Step.
+                # A CI row starts with "CI <step>", its showrunner is the small text, and Step stays empty.
                 owner_name, _, step = name.partition(": ")
-                self.assertEqual("".join(cell.itertext()), row["title"]["step"] if unit else step)
-                self.assertEqual(chart.findtext(".//span[@class='name']"), unit or owner_name)
+                self.assertEqual("".join(cell.itertext()), "" if ci else row["title"]["step"] if unit else step)
+                self.assertEqual(chart.findtext(".//span[@class='name']"), f"CI {step}" if ci else unit or owner_name)
                 owner = chart.find(".//span[@class='owner']")
                 assert owner is not None
-                self.assertEqual("".join(owner.itertext()), row.get("showrunner", "") if unit else "")
+                self.assertEqual("".join(owner.itertext()), row.get("showrunner", "") if unit or ci else "")
                 tip = ElementTree.fromstring(hover)
                 self.assertEqual("".join(tip[0].itertext()), title)
                 if caller:
@@ -327,7 +329,8 @@ class MemoryHoverTests(unittest.TestCase):
                 {"kind": "mac-build", "name": "hana: nextest", "unit": "—", "showrunner": "hana"},
                 {"kind": "cloud", "name": "held caller", "caller": "held caller"}]
         lines = self.page_expression("data.walk.map(row => queueRowLabels(row).owner)", {"walk": walk})
-        self.assertEqual(lines, ["aws", "", "", "", ""])
+        # A CI row always shows its showrunner as the small text.
+        self.assertEqual(lines, ["aws", "", "hana", "", ""])
 
     def test_mac_rows_without_units_show_the_checkout_or_showrunner(self) -> None:
         runner = staff.StaffRow(staff.StaffId("builds"), "showrunner", "builds", staff.StaffRoot(),
@@ -361,10 +364,11 @@ class MemoryHoverTests(unittest.TestCase):
         rendered = cast(list[str], self.page_expression("(()=>{" + setup + "renderWalk(data);"
             + "return [$('walk').innerHTML, ...data.walk.map(row => tooltipHtml('row:'+row.key, data))];})()", data, walk=True))
         root = ElementTree.fromstring(f"<root>{rendered[0]}</root>")
-        for index, (start, color, step, gate) in enumerate((
-                ("cargo-liner", None, "build", ""), ("builds", "role.showrunner", "test", ""),
-                ("clippy", None, "clippy", ""), ("hana CI", None, "nextest", "hana-ci"),
-                ("clippy", None, "clippy", "user"), ("clippy", None, "clippy", "unplaced"))):
+        # A CI row starts with "CI <step>" and shows its showrunner as the small text.
+        for index, (start, color, owner, step, gate) in enumerate((
+                ("cargo-liner", None, "", "build", ""), ("builds", "role.showrunner", "", "test", ""),
+                ("clippy", None, "", "clippy", ""), ("CI nextest", None, "hana", "", "hana-ci"),
+                ("clippy", None, "", "clippy", "user"), ("clippy", None, "", "clippy", "unplaced"))):
             with self.subTest(start=start, gate=gate):
                 chart = root.find(f".//div[@data-run='fixture-run-{index}']")
                 table = root.find(f".//tr[@data-tip='row:fixture-run-{index}']")
@@ -374,10 +378,10 @@ class MemoryHoverTests(unittest.TestCase):
                 self.assertEqual("".join(name.itertext()), start)
                 colored = name.find("span[@data-color-text]")
                 self.assertEqual(colored.get("data-color-text") if colored is not None else None, color)
-                self.assertEqual(chart.findtext(".//span[@class='owner']"), "")
+                self.assertEqual(chart.findtext(".//span[@class='owner']"), owner)
                 self.assertEqual(step_text(table, "th[@class='step']"), step)
                 self.assertNotIn("<dt>Started by</dt>", rendered[index + 1])
-                self.assertEqual("<dt>Showrunner</dt>" in rendered[index + 1], start == "builds")
+                self.assertEqual("<dt>Showrunner</dt>" in rendered[index + 1], start == "builds" or bool(owner))
                 if gate:
                     tip = ElementTree.fromstring(rendered[index + 1])
                     fields = dict((field.text, value.text) for field, value in zip(
@@ -596,7 +600,8 @@ class MemoryHoverTests(unittest.TestCase):
                 "walk": [{"name": "phases", "queued": True, "last_move": move}],
                 "waiters": [{"name": "report", "since": 100, "need": 1, "place": 2, "last_move": move},
                             {"name": "fps", "since": 100, "need": 1, "place": 3}],
-                "held_places": [{"kind": "held", "position": 4, "unit": "queue", "kept_until": "22:37 PST"}]}
+                "held_places": [{"kind": "held", "position": 4, "unit": "queue", "verify": "", "step": "",
+                                 "kept_until": "22:37 PST"}]}
         rendered, running_tip, waiting_tip = cast(tuple[str, str, str], self.page_expression(
             "(renderWalk(data), [$('walk').innerHTML, tooltipHtml('moved:row:fixture-run-0', data),"
             + " tooltipHtml('moved:wait:fixture-wait-0', data)])", data, walk=True))
@@ -1584,6 +1589,8 @@ document.querySelector('#result').textContent = JSON.stringify([
         self.assertNotIn("wait", table.get("class", "").split())
         self.assertEqual([table.findtext(f"./td[@class='{name}']") for name in ("place", "duration")],
                          ["2", "until 22:37"])
+        # List 834: the kept place shows its Verify and Step in the cells of a run row.
+        self.assertEqual((table.findtext("./td[@class='verify']"), step_text(table, "./th[@class='step']")), ("lint", "mend"))
         self.assertEqual(len(table), len(grid.findall(".//tr[@class='queue-head']/th")))
         self.assertEqual(sum(int(cell.get("colspan", "1")) for cell in table), len(grid.findall(".//thead/tr/th")))
         action = table.find("./td[@class='row-action']")
@@ -1618,39 +1625,108 @@ document.querySelector('#result').textContent = JSON.stringify([
           const positions = reading => queueRows(reading.waiters, reading.held_places)
             .map(row => [row.key, row.position ?? row.place ?? null]);
           const original = positions(data);
-          queueDrag = {reading:data, rows:data.waiters, row:data.waiters[2], pointer:null};
+          queueDrag = {reading:data, items:queueItems(data), row:data.waiters[2], pointer:null};
           previewQueueMove(data.waiters[0]);
           const preview = positions(painted);
-          const previewHover = pageTooltipHtml("held:4242-99", data).includes("place 1");
-          queueReply = {previousRevisions:[data.move_revision], line:{...data.move_line,
-            revision:"confirmed", members:[...data.move_line.members].reverse()}};
+          const previewHover = pageTooltipHtml("held:4242-99", data).includes("place 3");
+          // A head drop goes ahead of the kept place too (List 835): the service orders kept places with the waits.
+          queueReply = {previousRevisions:[data.move_revision], line:{...data.move_line, revision:"confirmed",
+            members:[{row_id:"last", kept_before:0}, {row_id:"first", kept_before:0}]}};
           const confirmed = queueReading(data);
           showWalk(confirmed);
-          const confirmedHover = pageTooltipHtml("held:4242-99", data).includes("place 1");
+          const confirmedHover = pageTooltipHtml("held:4242-99", data).includes("place 3");
           return [original, preview, positions(confirmed), queuePlace(confirmed, "last", "confirmed"),
             previewHover, confirmedHover, snapshot === JSON.stringify(data)];
         })()""", reading, walk=True, queue_move=True)
         self.assertEqual(result, [
             [["fixture-wait-0", 1], ["4242-99", 2], ["fixture-wait-1", None], ["fixture-wait-2", 3]],
-            [["4242-99", 1], ["fixture-wait-2", 2], ["fixture-wait-1", None], ["fixture-wait-0", 3]],
-            [["4242-99", 1], ["fixture-wait-2", 2], ["fixture-wait-1", None], ["fixture-wait-0", 3]],
-            2, True, True, True])
+            [["fixture-wait-2", 1], ["fixture-wait-1", None], ["fixture-wait-0", 2], ["4242-99", 3]],
+            [["fixture-wait-2", 1], ["fixture-wait-1", None], ["fixture-wait-0", 2], ["4242-99", 3]],
+            1, True, True, True])
+
+    def test_kept_place_has_the_move_handle_of_a_waiting_step(self) -> None:
+        # List 835: a kept place draws the grip of a waiting row when it has a movable member.
+        waiting = {"name": "phases", "since": 40, "need": 2, "move": {"row_id": "first"}}
+        cases: tuple[tuple[dict[str, str | bool] | None, bool, list[str]], ...] = (
+                 ({"row_id": "kept-1", "movable": True}, True, ["first", "kept-1"]),
+                 ({"row_id": "kept-1", "movable": False}, True, ["first"]),
+                 (None, True, ["first"]),
+                 ({"row_id": "kept-1", "movable": True}, False, []))
+        for move, can_move, expected in cases:
+            with self.subTest(move=move, can_move=can_move):
+                held = {**self.kept_place_row(), **({"move": move} if move else {})}
+                reading = {"total": 64, "read_at": 200, "queueControls": {"canMove": can_move},
+                           "held_places": [held], "waiters": [waiting]}
+                html = self.page_expression("(renderWalk(data), $('walk').innerHTML)", reading, walk=True)
+                grid = ElementTree.fromstring(f"<root>{html}</root>")
+                grips = grid.findall(".//button[@class='queue-grip']")
+                self.assertEqual([grip.get("data-move-id") for grip in grips], expected)
+                if "kept-1" in expected:
+                    kept = grid.find(".//div[@data-tip='held:4242-99']/button")
+                    assert kept is not None
+                    self.assertEqual(kept.get("aria-label"), "Move queue kept place")
+
+    def test_queue_drag_moves_a_kept_place_and_names_it_in_the_request(self) -> None:
+        first = {"row_id": "first", "kept_before": 0}
+        last = {"row_id": "last", "kept_before": 1}
+        kept = {"row_id": "kept-1", "movable": True, "kept_before": 0}
+        line = {"revision": "original", "members": [first, last], "kept_runs": ["4242-99"], "kept": [kept]}
+        reading = {"total": 64, "read_at": 200, "move_revision": "original", "move_line": line,
+            "held_places": [{**self.kept_place_row(), "move": kept}],
+            "waiters": [{"name": "phases", "since": 70, "place": 1, "move": first},
+                        {"name": "research", "since": 60, "place": 3, "move": last}]}
+        result = self.page_expression("""(() => {
+          const positions = reading => queueRows(reading.waiters, reading.held_places)
+            .map(row => [row.key, row.position ?? row.place]);
+          const keptRow = data.held_places[0];
+          queueDrag = {reading:data, items:queueItems(data), row:keptRow, pointer:null};
+          previewQueueMove(data.waiters[1]);
+          const after = [positions(painted), queueDrag.destination, painted.move_line.kept_runs,
+            painted.move_line.members.map(member => [member.row_id, member.kept_before])];
+          previewQueueMove(data.waiters[0]);
+          const head = [positions(painted), queueDrag.destination, queuePlace(painted, "kept-1", "original")];
+          return [after, head];
+        })()""", reading, walk=True, queue_move=True)
+        self.assertEqual(result, [
+            [[["fixture-wait-0", 1], ["fixture-wait-1", 2], ["4242-99", 3]],
+             {"kind": "QueueDrop", "neighbor": "last", "side": "after"}, ["4242-99"],
+             [["first", 0], ["last", 0]]],
+            [[["4242-99", 1], ["fixture-wait-0", 2], ["fixture-wait-1", 3]],
+             {"kind": "QueueHeadDrop"}, 1]])
+
+    def test_confirmed_line_orders_moved_kept_places(self) -> None:
+        # The service reply names the kept places in their new order; the page follows it.
+        first = {"row_id": "first", "kept_before": 0}
+        second = {**self.kept_place_row(), "key": "5151-1", "failed_run": "5151-1", "position": 3,
+                  "move": {"row_id": "kept-2"}}
+        reading = {"total": 64, "read_at": 200, "move_revision": "original",
+            "held_places": [{**self.kept_place_row(), "move": {"row_id": "kept-1"}}, second],
+            "waiters": [{"name": "phases", "since": 70, "place": 1, "move": first}]}
+        line = {"revision": "confirmed", "members": [{"row_id": "first", "kept_before": 1}],
+                "kept_runs": ["5151-1", "4242-99"], "kept": [{"row_id": "kept-2"}, {"row_id": "kept-1"}]}
+        result = self.page_expression("""(() => {
+          const confirmed = queueWithOrder(data, data.line);
+          return [confirmed.queueReady ?? true, queueRows(confirmed.waiters, confirmed.held_places)
+            .map(row => [row.key, row.position ?? row.place, row.move.row_id])];
+        })()""", {**reading, "line": line}, walk=True, queue_move=True)
+        self.assertEqual(result, [True, [["5151-1", 1, "kept-2"], ["fixture-wait-0", 2, "first"], ["4242-99", 3, "kept-1"]]])
 
     def test_queue_drag_counts_a_hidden_waiter_before_the_kept_place(self) -> None:
         first = {"row_id": "first", "kept_before": 0}
         hidden = {"row_id": "hidden", "kept_before": 0}
         moving = {"row_id": "moving", "kept_before": 1}
         last = {"row_id": "last", "kept_before": 1}
-        line = {"revision": "original", "members": [first, moving, hidden, last], "kept_runs": ["4242-99"]}
+        # The service sends kept_before in queue order, so the hidden wait stands before the kept place.
+        line = {"revision": "original", "members": [first, hidden, moving, last], "kept_runs": ["4242-99"]}
         reading = {"total": 64, "read_at": 200, "move_revision": "original", "move_line": line,
-            "held_places": [self.kept_place_row()],
+            "held_places": [{**self.kept_place_row(), "position": 3}],
             "waiters": [{"name": "first", "since": 35, "place": 1, "move": first},
-                        {"name": "moving", "since": 60, "place": 3, "move": moving},
+                        {"name": "moving", "since": 60, "place": 4, "move": moving},
                         {"name": "last", "since": 55, "place": 5, "move": last}]}
         confirmed = {**line, "revision": "confirmed", "members": [first, hidden, last, moving]}
         result = self.page_expression("""(() => {
           const kept = reading => reading.held_places[0].position;
-          queueDrag = {reading:data, rows:data.waiters, row:data.waiters[1], pointer:null};
+          queueDrag = {reading:data, items:queueItems(data), row:data.waiters[1], pointer:null};
           previewQueueMove(data.waiters[2]);
           const preview = kept(painted);
           queueReply = {previousRevisions:[data.move_revision], line:data.confirmed};
@@ -1671,7 +1747,7 @@ document.querySelector('#result').textContent = JSON.stringify([
             with self.subTest(job=job):
                 kept = admission_records.HeldPlace("queue", "fixture", job, now - 60, now, now + 60,
                     "4242-99", ("natedev",), 1, "failed", failed_step="lint", position=2)
-                row = memory_feed.held_place_row(kept, UTC)
+                row = memory_feed.held_place_row(kept, UTC, read_step_names())
                 html = self.page_expression("tooltipHtml('held:4242-99', data)", {"held_places": [row]}, walk=True)
                 self.assertIn(f"({expected})", str(html))
 
@@ -1693,7 +1769,8 @@ document.querySelector('#result').textContent = JSON.stringify([
     def kept_place_row() -> dict[str, object]:
         return {"kind": "held", "key": "4242-99", "since": 50, "position": 2, "unit": "queue",
                 "failed_run": "4242-99", "failed_step": "lint", "failed_at": "22:07 PST",
-                "kept_until": "22:37 PST", "targets": ["natedev", "mac-linux"], "match_rule": "same repository and job"}
+                "kept_until": "22:37 PST", "targets": ["natedev", "mac-linux"], "match_rule": "same repository and job",
+                "verify": "lint", "step": "mend"}
 
     def test_guest_row_shows_confirmation_and_caller(self) -> None:
         for guest, state in (({"guest_run": {"attempt": "fixture-attempt"}}, ""),

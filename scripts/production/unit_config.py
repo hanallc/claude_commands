@@ -110,33 +110,18 @@ def default_port(worktree: Path, selected: AppPort | NoAppPort) -> AppPort | NoA
     raise ConfigRefused(f"port default is unavailable; no free port in {first}..{last}")
 
 
-def default_plan(worktree: Path, document: Path, unit: str = "") -> PlanFile | StandbyPlan | PermanentPlan:
+def default_plan(worktree: Path, document: Path) -> PlanFile | StandbyPlan | PermanentPlan:
     """Read a saved configuration or the owner's existing plan record."""
     from scripts.production.production_doc import cell_value, optional_field, FieldPresent
 
     saved = read(worktree, cleanup=False)
     if isinstance(saved, UnitConfig):
         return saved.plan
-    lines = document.read_text().splitlines()
-    if unit:
-        headers: list[str] = []
-        for line in lines:
-            if not line.startswith("|"):
-                headers = []
-                continue
-            cells = [cell_value(cell.strip()) for cell in line.strip("|").split("|")]
-            if "Unit" in cells and "Plan" in cells:
-                headers = cells
-            elif headers and len(cells) == len(headers) and cells[headers.index("Unit")] == unit:
-                value = cells[headers.index("Plan")]
-                if value and value not in ("—", "-"):
-                    return StandbyPlan() if value == "standby" else PermanentPlan() if value == "permanent" else PlanFile(Path(value))
-    else:
-        field = optional_field(lines, "Plan")
-        if isinstance(field, FieldPresent):
-            return PlanFile(Path(cell_value(field.text)))
-        if document.is_relative_to(worktree):
-            return PlanFile(document.relative_to(worktree))
+    field = optional_field(document.read_text().splitlines(), "Plan")
+    if isinstance(field, FieldPresent):
+        return PlanFile(Path(cell_value(field.text)))
+    if document.is_relative_to(worktree):
+        return PlanFile(document.relative_to(worktree))
     raise ConfigRefused(f"plan default is missing; looked in {worktree / '.unit.toml'} and {document}")
 
 
