@@ -4303,6 +4303,35 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                        update=the_list.ReadCurrentUpdate.CURRENT,
                                        page_request=the_list.PageRequest(request, "read", ""))
 
+    def test_page_mark_read_keeps_a_waiting_item_with_an_unread_answer(self) -> None:
+        item = self.add(changes={"state": the_list.ItemState.WAITING_FOR_NATE})
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        _ = the_list.ask_question(MORTY.id, item.id, the_list.PageRequest("ask", "question", "Ready?"), status)
+        self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "Yes.")[0], 0)
+        answered = the_list.load(MORTY.id, item.id)
+        self.assertEqual(the_list.unread_answer_ids(answered), {"Q1"})
+        request, token = list_page.signed_item_request(list_page.ListRecord(MORTY.id, answered),
+                                                      list_page.form_secret(self.root))
+        body = urlencode({"keeper": MORTY.id, "id": item.id, "request": request, "token": token,
+                          "action": "read", "words": "", "until": ""})
+
+        delivery, state = list_page.save_action(self.root, body, status, include_detail=True)
+
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertIs(saved.state, the_list.ItemState.WAITING_FOR_NATE)
+        self.assertEqual(the_list.unread_answer_ids(saved), set())
+        self.assertEqual(saved.log[-1].what, the_list.MarkedRead())
+        self.assertIsNotNone(state)
+        assert state is not None
+        self.assertEqual(state["item_state"], the_list.ItemState.WAITING_FOR_NATE.value)
+        self.assertEqual(state.get("unread_answer"), "false")
+        self.assertIs(list_page.list_chip(saved.state, parked=state["parked"] == "true",
+                                          open_question=state["open_question"] == "true",
+                                          unread_answer=state.get("unread_answer") == "true"),
+                      list_page.ListChip.NEEDS_ME)
+        self.assertEqual(the_list.feedback_requests(saved), the_list.feedback_requests(answered))
+        self.assertIsInstance(delivery, change_page.NoMessageDelivery)
+
     def test_page_mark_read_moves_a_waiting_item_to_working_and_asks_its_producer_for_the_next_step(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WAITING_FOR_NATE, "producer": BOB.id})
         read = self.page_read(item).item
