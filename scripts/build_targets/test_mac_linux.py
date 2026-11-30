@@ -4233,10 +4233,11 @@ with (patch.object(conf, 'read', read_config),
             dispatch.started = armed
             return subprocess.CompletedProcess([], 255, b'', broken_pipe)
 
-        def timeout_cleanup(command: tuple[str, ...], timeout: float) -> subprocess.CompletedProcess[str]:
+        def timeout_cleanup(command: tuple[str, ...], timeout: float, *,
+                            runner: mac_linux.GuestSshRunner | None = None) -> subprocess.CompletedProcess[str]:
             nonlocal now
             if 'prove_end ||' not in command[-1]:
-                return real_ssh(command, timeout)
+                return real_ssh(command, timeout, runner=runner)
             now += timeout
             raise subprocess.TimeoutExpired(command, timeout, stderr=broken_pipe + config_error)
 

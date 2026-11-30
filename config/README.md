@@ -186,18 +186,24 @@ Compaction runs by itself during work.
 
 ## context_deferral.conf
 
-The current hook still reads `kind: value` rows.
-`#` starts a comment.
 `window` sets the maximum region length in characters, after whitespace is collapsed.
-`action`, `marker`, `state`, `later`, and `exclude` hold case-insensitive regular expressions.
+The hook reads the positive whole number through `conf.read` at each stop.
+`context_deferral_patterns.txt` contains `kind: expression` rows.
+`#` starts a comment in the data file.
+The kinds are `action`, `marker`, `state`, `later`, and `exclude`.
+The regular expressions are case-insensitive.
 The hook joins the expressions of each kind with `|`.
 It blocks an `action` with a `marker`, or an `action` with both a `state` and a `later` phrase.
 Each region must fit the window and contain no `exclude` match.
-`window`, `action`, and `exclude` are required; absent `marker`, `state`, or `later` entries disable their rule.
-`stop-context-deferral.py` reads this file at each stop through the same `CONF_DIR` folder selection.
+`action` and `exclude` are required.
+A missing `marker`, `state`, or `later` entry disables its rule.
+Tests select the folder for both files with `CONF_DIR`.
 The hook removes code, paired quotations, and block quotes, including continuation lines, before it collapses whitespace.
 It blocks once with exit 2 and permits a stop with `stop_hook_active` set.
-A missing file, invalid entry, or hook error permits the stop without output.
+The hook uses a valid `window` recovered by the common reader.
+A repeated `window` row uses the first value, as in every `.conf` file.
+An unusable `window` permits the stop without output.
+A missing or invalid pattern file or a hook error permits the stop without output.
 
 ## lint.conf
 
