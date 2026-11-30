@@ -319,7 +319,7 @@ def move_plan(production: Production, lines: list[str]) -> MovePlan:
                 or merge_unit.worktree.machine != local_machine()):
             raise Refusal(f"{production.name}: record its local merge unit staging worktree first")
         integration = (merge_unit.worktree.path.parent / "integration").resolve(strict=True)
-        branch = f"{merge_unit.name}-integration"
+        branch = worktrees.extra_unit_branch(merge_unit.name, "integration")
     merge_git = git_files.at(integration)
     if (merge_git == main_git or merge_git.common_dir != main_git.common_dir
             or git_files.head(merge_git) != git_files.OnBranch(branch)):

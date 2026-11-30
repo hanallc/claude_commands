@@ -40,6 +40,8 @@ Older records without a `log` field have SQL NULL in that column.
 Each executed module attempt records its wall-clock start and end in UTC ISO format.
 `gate_modules.module_started_at` and `gate_modules.module_ended_at` hold those times.
 `gate_modules.started_at` remains the gate run's start for existing keys and window queries.
+`gate_modules.folder_scans_set` and `gate_modules.content_reads_set` name rows of `gate_read_sets`.
+That table keeps each distinct sorted JSON list once. The `gate_module_reads` view gives the JSON per module attempt.
 Older records have NULL module times because they did not record them.
 Results from older cloud boxes can omit these times.
 A cloud row with only one of the two times records neither.
@@ -1176,10 +1178,13 @@ If command selection failed for a row, report unknown changed paths and include 
 The batch stops at the first failed test command.
 
 If a fresh batch gate names red modules, the batch runs those modules on pinned main in a numbered copy.
-It starts the base probe and one probe for each unpublished checkpoint at one time, each in its own numbered copy of the same base.
+It probes main first. When main passes, it starts one probe for each unpublished checkpoint at one time, each in its own numbered copy of the same base.
 It reads the row probes in order: the rows with the most changed module paths first.
 Each probe requests the gate targets that a checkpoint gate step selects, so AWS can run it.
 The batch drops a row only if the base passes and that row alone reproduces every red module.
+If a main probe fails a red module with an ordinary test failure, main is red.
+The batch then stops at once and rolls back, and tells each row to send its checkpoint again after the main repair.
+Before it drops a row, the batch probes main again, because main can turn red while the probes run.
 The batch stops if the base, a survivor, or the starting tip contains the dropped checkpoint.
 A batch gate or probe treats a module that passes on rerun alone as red.
 The batch keeps the test log in buildlog and rolls back the original batch.
@@ -1198,6 +1203,9 @@ Exit 1 reports a failed batch. Exit 77 reports a tree change.
 
 The next queued item can proceed after the batch exits.
 Before publication, the shared stop attempts to restore the starting tip.
+A batch run turns its first SIGTERM, which a stop of the run sends, into the same stop.
+It reports `batch: stopped`, resets the checkout to the starting tip, and returns each pending row.
+This also applies while the batch resumes merged rows or rebuilds the survivors.
 The batch record lists each row tip.
 The batch adds each main target to the record before Git starts the merge.
 The stop accepts HEAD at the expected tip or at a merge with that first parent and a recorded second parent.

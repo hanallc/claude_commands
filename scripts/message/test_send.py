@@ -937,7 +937,10 @@ send._bound_relay(message, 2, [], {}, attempt)
             binary = binaries / "claude"
             _ = binary.write_text("#!/bin/sh\nprintf '2.1.319 (Claude Code)\\n'\n")
             binary.chmod(0o755)
+            session_root = home / "session"
+            session_root.mkdir()
             with mock.patch.dict(os.environ, {"HOME": str(home), "AGENT_NOTES_DIR": str(notes),
+                                             "SESSION_TEMP_ROOT": str(session_root),
                                              "PATH": str(binaries) + os.pathsep + os.environ["PATH"]}, clear=True):
                 _ = (home / ".claude.json").write_text("{}")
                 for label in ("claude1", "claude3"):
@@ -970,7 +973,11 @@ send._bound_relay(message, 2, [], {}, attempt)
                         self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(accounts.account_dir(expected)))
                         self.assertEqual(environment["CLAUDE_CODE_REMOTE_MEMORY_DIR"], str(home / ".claude"))
                         self.assertNotIn("CLAUDE_CODE_SESSION_ID", environment)
+                        self.assertEqual(Path(environment["TMPDIR"]).parent, session_root)
+                        self.assertEqual(Path(environment["TMPDIR"]).name, environment["CLAUDE_SESSION_FOLDER"])
                         command = cast(list[str], launch.call_args.args[0])
+                        identity = command[command.index("--session-id") + 1]
+                        self.assertEqual(os.readlink(session_root / ".id" / identity), environment["CLAUDE_SESSION_FOLDER"])
                         self.assertEqual(command[command.index("--model") + 1], f"claude-sonnet-{expected}")
 
 

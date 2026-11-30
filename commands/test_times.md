@@ -10,6 +10,10 @@ Run `~/.claude/scripts/lib/py ~/.claude/scripts/test_times/show.py $ARGUMENTS` a
 - `suite <folder> [--days N]`: show one folder suite's history.
 - `module <folder>/<file> [--runs N]`: show each module execution and its slowest kept tests.
 - `test <text> [--runs N]`: show kept test names that contain the text and later missing measurements.
+- `reds <text> [--days N] [--repo PATH]`: show failed results of tests that contain the text, on every host, for N days (default 7).
+  A run is a run of main only when its commit is on the first-parent line of `origin/main`.
+  A candidate tip that a merge took later counts as a candidate run.
+  Each module line gives its red count in main runs against all its main runs, and its red count in candidate runs.
 
 In the ~/.claude repository, `top` ranks live gate modules by median CPU time.
 For non-AWS runs, `slowest.claude_commands.showrunner` selects the checkout from staff.

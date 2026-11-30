@@ -1220,6 +1220,7 @@ class MacLinuxRouteTests(unittest.TestCase):
         'GIT_COMMITTER_NAME': 'Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.test',
     }
     root: Path = Path()
+    gate_root: Path = Path()
     guest_home: Path = Path()
     trace: Path = Path()
     repo: Path = Path()
@@ -1304,6 +1305,20 @@ fi
                 with patch.dict(os.environ, {'HOME': str(self.guest_home)}):
                     self.assertEqual(build_folders.build_root(settings=conf.read(copied)), self.guest_home / 'build')
 
+    def guest_gate_root(self) -> Path:
+        """Keep the guest gate fixture root outside every Git checkout.
+
+        A direct run in a numbered copy has its TMPDIR inside the copy, and the
+        guest gate refuses a parent inside a checkout (List 810). That run uses a
+        private folder in the copy's gate parent on the build disk instead.
+        """
+        if not build_folders.gate_parent_in_checkout(self.root):
+            return self.root
+        parent = build_folders.test_runs_parent(CHECKOUT, placement=build_folders.TestRunPlacement.GATE)
+        parent.mkdir(parents=True, exist_ok=True)
+        request = build_folders.UniqueBuildFolder('r', build_folders.ExplicitBuildParent(parent))
+        return self.enterContext(build_folders.temporary_build_folder(request))
+
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -1341,8 +1356,9 @@ fi
         _ = (config / 'machines.conf').write_text(
             'aliases=natedev mac\nnatedev.platform=linux\nnatedev.hosts=natedev\n'
             + 'mac.platform=darwin\nmac.hosts=fixture-mac\n', encoding='utf-8')
-        gate_root = self.root / 'guest-gate-root'
+        gate_root = self.guest_gate_root() / 'guest-gate-root'
         gate_root.mkdir()
+        self.gate_root = gate_root
         target_gate_key = 'roots.' + 'gate.mac-linux'
         _ = write_config_fixture(config / 'build_folders.conf', f'{target_gate_key}={gate_root}\n')
         _ = write_config_fixture(config / 'test_times.conf')
@@ -5002,7 +5018,7 @@ with (patch.object(conf, 'read', read_config),
         if real_bwrap is None:
             self.fail('The guest gate mount test requires Bubblewrap.')
         copy = self.guest_home / 'build/claude/caller/1'
-        parent = (self.root / 'guest-gate-root/test-runs/claude/caller/1').resolve()
+        parent = (self.gate_root / 'test-runs/claude/caller/1').resolve()
         with patch.dict(os.environ, {'FIXTURE_REAL_BWRAP': real_bwrap}):
             result = self.route()
         assert isinstance(result, mac_linux.MacLinuxGateRun), result

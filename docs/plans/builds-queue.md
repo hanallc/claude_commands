@@ -2688,3 +2688,8 @@ The "unowned processes" rename moved to Phase 44e on 2026-11-11, because 44e rew
 **Binds later work:** a durable write still syncs the state file on the loop thread, so a View waits behind each Release and TokenWait sync. The next item "Durable writes leave the admission service loop" waits on the live probe.
 
 **Ruled out:** a larger `query_timeout_seconds`; a lock on service state; a second state-owning thread.
+
+### Phase macboot — A Mac claim whose run is proven ended is freed at once  · status: closed (superseded)
+**From builds, 2026-11-22 11:22 EST (bob review, gap 2).**
+
+**Closed 2026-11-30 07:50 EST by builds and bob: superseded.** Main does items 1 and 2 through L292 (6bc7dc3fb4, 70a9283f76, 370b71f5f0) and 7ac14a6e8b, and item 3 through `mac_queue_run.py` `blocking_run`, which checks the block for every run kind. Branch queue-macboot (f07f0ca6fb) stays; nothing is removed.

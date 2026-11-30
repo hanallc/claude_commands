@@ -1839,6 +1839,12 @@ def _eligible(exchange: Exchange) -> bool:
     return exchange.answer is not QuestionWithoutAnswer.CLOSED
 
 
+def _filing_group(exchanges: Iterable[Exchange], previously_filed: bool) -> tuple[Exchange, ...]:
+    """Keep the whole source when one exchange can file, so the item carries its original question."""
+    group = tuple(exchanges)
+    return group if previously_filed or any(_eligible(exchange) for exchange in group) else ()
+
+
 @dataclass(frozen=True)
 class FilingPlan:
     exchanges: tuple[Exchange, ...]
@@ -1859,10 +1865,11 @@ def _plans(exchanges: Iterable[Exchange], filed: Iterable[tuple[investigation.Li
     existing: dict[str, dict[tuple[Path, int], investigation.ListDestination]] = defaultdict(dict)
     for destination, exchange in filed:
         _ = existing[exchange.source_key].setdefault(the_list.destination_key(destination), destination)
-    groups: dict[str, list[Exchange]] = defaultdict(list)
+    sources: dict[str, list[Exchange]] = defaultdict(list)
     for exchange in exchanges:
-        if _eligible(exchange) or exchange.source_key in existing:
-            groups[exchange.source_key].append(exchange)
+        sources[exchange.source_key].append(exchange)
+    groups = {key: group for key, exchanges in sources.items()
+              if (group := _filing_group(exchanges, key in existing))}
     for key, group in groups.items():
         route = group[0].question_route
         if isinstance(route, ResolvedQuestionDestination):
@@ -1895,8 +1902,7 @@ def file_source(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadEx
             _ = locks.enter_context(update_registration.outstanding_lock(path))
         source = locks.enter_context(the_list.lock_exchange_source(key))
         current = reload()
-        exchanges = tuple(exchange for exchange in current
-                          if exchange.source_key == key and (_eligible(exchange) or plan.previously_filed))
+        exchanges = _filing_group((exchange for exchange in current if exchange.source_key == key), plan.previously_filed)
         if not exchanges:
             return NoExchangeFiling.SOURCE_NO_LONGER_ELIGIBLE
         first = next((exchange for exchange in exchanges if exchange.direction is Direction.QUESTION_TO_NATE),
@@ -2061,20 +2067,24 @@ def _linked_destinations(links: dict[str, list[the_list.ScannedListRow]],
                                         for key in keys for entry in links.get(key, ()))
 
 
+def _saved_question_reload(record: update_registration.QuestionRecord, members: staff.StaffSnapshot,
+                           zone: ZoneInfo) -> ReloadExchanges:
+    """Read the saved question again with the live List route."""
+    def reload() -> Iterable[Exchange]:
+        for current in update_registration.selected_question_records(
+                [record.path], ("open", "closed"), None, owner=record.owner):
+            key = _native_question_origin(current).source_key
+            links = _list_review_links(_strict_list_entries())
+            return _native_question_exchanges(current, key, links, zone, members, the_list.exchange_history(key))
+        return ()
+
+    return reload
+
+
 def file_saved_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
     physical = review_items.question_record_key(record)
     with review_items.after_store_write(physical):
-        zone = user_zone()
-
-        def reload() -> Iterable[Exchange]:
-            for current in update_registration.selected_question_records(
-                    [record.path], ("open", "closed"), None, owner=record.owner):
-                key = _native_question_origin(current).source_key
-                links = _list_review_links(_strict_list_entries())
-                return _native_question_exchanges(current, key, links, zone, members, the_list.exchange_history(key))
-            return ()
-
-        _file_live(reload, members, _native_question_origin(record).source_key)
+        _file_live(_saved_question_reload(record, members, user_zone()), members, _native_question_origin(record).source_key)
 
 
 def file_saved_submission(scoped: new_item_dialog.ScopedSubmissionKey, members: staff.StaffSnapshot) -> None:
@@ -2317,6 +2327,51 @@ def unresolved_question_lines(keys: Iterable[str], keyless: Iterable[KeylessQues
         yield f"  {row}: cannot resolve the original question source"
 
 
+def _saved_exchanges(inventory: ExchangeInventory) -> set[list_exchange.FiledExchange]:
+    groups: dict[tuple[str, investigation.ListDestination], list[list_exchange.FiledExchange]] = defaultdict(list)
+    for destination, exchange in inventory.filed:
+        groups[exchange.source_key, destination].append(exchange)
+    return {exchange for (key, destination), group in groups.items()
+            for exchange in the_list.confirmed_exchanges(key, destination, group)}
+
+
+def move_open(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply: bool) -> int:
+    """File open questions with the live route, and finish questions the List holds only in part."""
+    saved = _saved_exchanges(inventory)
+    filed: dict[str, list[tuple[investigation.ListDestination, list_exchange.FiledExchange]]] = defaultdict(list)
+    for destination, exchange in inventory.filed:
+        filed[exchange.source_key].append((destination, exchange))
+    current: dict[str, list[Exchange]] = defaultdict(list)
+    for exchange in inventory.exchanges:
+        current[exchange.source_key].append(exchange)
+    pending = [(key, record) for key, record in sorted(inventory.question_records.items())
+               if (record.status == "open" or key in filed)
+               and not all(list_exchange.FiledExchange.from_exchange(exchange) in saved for exchange in current[key])]
+    print(f"questions to move: {len(pending)}")
+    zone = user_zone()
+    failures = 0
+    for key, record in pending:
+        name = f"{record.item.get('review_id', key)} {record.item['text']}"
+        if not apply:
+            print(f"  {name}")
+            continue
+        reload = _saved_question_reload(record, members, zone)
+        try:
+            links = [file_source(plan, members, reload) for plan in _plans(reload(), filed[key])]
+        except (OSError, ValueError) as error:
+            failures += 1
+            print(f"  {name}: {error}", file=sys.stderr)
+            continue
+        moved = [link for link in links if isinstance(link, investigation.ListDestination)]
+        if moved and len(moved) == len(links):
+            print(f"  {name} -> " + ", ".join(f"{link.keeper}/L{link.number}" for link in moved))
+        else:
+            failures += 1
+            reasons = [str(link) for link in links if not isinstance(link, investigation.ListDestination)]
+            print(f"  {name}: {'; '.join(reasons) or 'nothing to file'}", file=sys.stderr)
+    return int(bool(failures))
+
+
 def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply: bool) -> int:
     if apply:
         try:
@@ -2324,11 +2379,7 @@ def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply
         except the_list.IncompleteListScan as error:
             print(f"List migration: {error}", file=sys.stderr)
             return 1
-    groups: dict[tuple[str, investigation.ListDestination], list[list_exchange.FiledExchange]] = defaultdict(list)
-    for destination, exchange in inventory.filed:
-        groups[exchange.source_key, destination].append(exchange)
-    saved = {exchange for (key, destination), group in groups.items()
-             for exchange in the_list.confirmed_exchanges(key, destination, group)}
+    saved = _saved_exchanges(inventory)
     failures = 0
     unresolved: set[str] = set()
     unresolved_rows: list[KeylessQuestionMigration] = []
@@ -2414,11 +2465,11 @@ class MigrationArguments(argparse.Namespace):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument("command", choices=("count", "migrate"))
-    _ = parser.add_argument("--apply", action="store_true", help="Save the migration to the List.")
+    _ = parser.add_argument("command", choices=("count", "migrate", "move-open"))
+    _ = parser.add_argument("--apply", action="store_true", help="Save the migration or the move to the List.")
     args = parser.parse_args(namespace=MigrationArguments())
-    if args.apply and args.command != "migrate":
-        parser.error("--apply requires migrate")
+    if args.apply and args.command == "count":
+        parser.error("--apply requires migrate or move-open")
     members = staff.snapshot()
     root = change_routing.review_root()
     zone = user_zone()
@@ -2431,6 +2482,8 @@ def main() -> int:
         return 1
     if args.command == "migrate":
         return migrate(inventory, members, apply=args.apply)
+    if args.command == "move-open":
+        return move_open(inventory, members, apply=args.apply)
     for line in _count(inventory):
         print(line)
     if inventory.unresolved:

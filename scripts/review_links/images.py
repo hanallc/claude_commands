@@ -67,7 +67,6 @@ class AnswerNotSent(Exception):
 
 @dataclass(frozen=True)
 class ImageAnswerSent:
-    notice: str = ""
     draft_confirmed: bool = False
 
 
@@ -390,17 +389,13 @@ def _recipient_attributes(recipients: tuple[staff.StaffId, ...]) -> str:
 @dataclass(frozen=True)
 class ImageAnswerRoute:
     recipients: tuple[staff.StaffId, ...]
-    names: str
     receiver: page_frame.SendReceiver
 
     @classmethod
     def resolve(cls, members: staff.StaffSnapshot, recipients: tuple[staff.StaffId, ...]) -> ImageAnswerRoute:
         if not recipients:
-            return cls(recipients, "", page_frame.SendWithoutName.SAVE_ONLY)
-        receiver = change_browser.receiver_names(members, recipients)
-        names = receiver.name if isinstance(receiver, page_frame.SendTo) else " and ".join(
-            _recipient_name(members, recipient) for recipient in recipients)
-        return cls(recipients, names, receiver)
+            return cls(recipients, page_frame.SendWithoutName.SAVE_ONLY)
+        return cls(recipients, change_browser.receiver_names(members, recipients))
 
 
 def image_answer_controls(record: image_store.ImageRecord, members: staff.StaffSnapshot,
@@ -595,7 +590,6 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
     content = (STYLE + page_frame.title("Images", "images", SCRIPT_VERSION)
                + page_frame.action_failure("image-action-failure")
                + f'<p hidden data-image-waiting role="status">{waiting_text}</p>'
-               + '<p hidden data-image-notice role="status"></p>'
                + '<div data-image-layout><nav data-image-groups aria-label="Image groups"></nav>'
                + f'<div><div data-images data-refresh-seconds="{refresh_seconds}"'
                + f' data-handled-answers="{" ".join(handled)}"'
@@ -842,8 +836,7 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
 
 
 def _recipient_name(members: staff.StaffSnapshot, identity: str) -> str:
-    row = members.by_id(staff.StaffId(identity))
-    return row.name if row is not None else identity
+    return members.page_name(identity)
 
 
 def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_id: str | None = None,
@@ -890,10 +883,8 @@ def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_
             try:
                 record = image_store.read_record(folder)
             except FileNotFoundError:
-                notice = (f"This picture was removed; your words went to {route.names}." if route.names
-                          else "This picture was removed.")
-                return ImageAnswerSent(notice,
-                                       draft_confirmed=draft is not None and draft.key(folder, saved["registered_at"]) == delivery_key)
+                return ImageAnswerSent(
+                    draft_confirmed=draft is not None and draft.key(folder, saved["registered_at"]) == delivery_key)
             if (record["registered_at"] == saved["registered_at"] and record["owner"] == saved["owner"]
                     and "feedback_at" not in record and not answered_question_ids(record) - set(delivery["answered"])):
                 record["feedback_at"] = datetime.now(UTC).isoformat(timespec="seconds")
@@ -927,6 +918,7 @@ STYLE = """<style>[hidden]{display:none!important}
 .page-question p,.image-answer-words{white-space:pre-wrap;overflow-wrap:anywhere}
 @media (max-width:480px){[data-image-form] .review-actions button{font-size:15px;padding:6px 8px}}
 [data-image-layout]{display:grid;grid-template-columns:max-content minmax(0,680px);gap:32px;align-items:start}
+[data-image-layout]>div{grid-column:2}
 [data-image-groups]{position:sticky;
 top:calc(var(--page-top-height,0px) + 16px);
 max-height:calc(100vh - 32px - var(--page-top-height,0px));overflow:auto;display:grid;
@@ -952,7 +944,6 @@ const actionFailure = document.getElementById('image-action-failure');
 const groups = document.querySelector('[data-image-groups]');
 const layout = document.querySelector('[data-image-layout]');
 const waiting = document.querySelector('[data-image-waiting]');
-const notice = document.querySelector('[data-image-notice]');
 let list = document.querySelector('[data-images]');
 const motion = createCardMotion(() => list);
 let refreshRequest = 0;
@@ -1242,10 +1233,6 @@ async function submit(event) {
       apply();
       pageRefresh.restart();
     } else {
-      if (result.notice) {
-        notice.textContent = result.notice;
-        notice.hidden = false;
-      }
       if (request.key) state.attempts.delete(request.key);
       if (hold.restore()) {
         card.remove();
