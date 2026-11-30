@@ -6,17 +6,20 @@ from scripts.lib.checkout_test_support import write_python_tool
 
 from scripts.agents import remote
 
+import functools
 import json
 import os
 import shutil
+import signal
 import time
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import CodeType, ModuleType, SimpleNamespace
 from typing import ClassVar, cast, override
 from unittest.mock import patch
 
@@ -27,6 +30,7 @@ from scripts.production import add_showrunner, production_doc
 from scripts.production import showrunners, showrunner_tree, staff
 from scripts.production.production_names import GUARD_READY_FILE, LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
 from scripts.herdr import herdr, pane_launch
+from scripts.hooks.codex_hooks import SHOWRUNNER_GUARD, SHOWRUNNER_GUARD_POST
 from scripts.message import sessions
 from scripts.herdr.fake_herdr import CommandResponse
 from scripts.production.fake_unit_host import private_process_registry, confirm_tab_close, native_claude, process as write_process
@@ -67,7 +71,15 @@ with open(os.environ["TEST_SENT"], "a") as handle:
 
 
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
+from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+
+
+@functools.cache
+def tool_code(path: str, source: str) -> CodeType:
+    """Compile a fixture tool once for each source; one test runs the same tool many times."""
+    return compile(source, path, "exec")
+
 
 def write_guard_proof(root: Path, state: Path, repository: Path) -> None:
     settings = root / "guard-settings.json"
@@ -76,23 +88,74 @@ def write_guard_proof(root: Path, state: Path, repository: Path) -> None:
     events = ("PreToolUse", "PostToolUse")
     claude = [{"settings": str(settings), "event": event, "matcher": "Bash", "command": f"claude-{event}"}
               for event in events]
-    codex = [{"codex_home": str(codex_home), "event": event, "tool": tool, "command": f"codex-{event}-{tool}"}
-             for event in events for tool in ("Bash", "apply_patch")]
+    codex = [{"event": hook.event, "matcher": hook.matcher, "command": hook.command}
+             for hook in (SHOWRUNNER_GUARD, SHOWRUNNER_GUARD_POST)]
 
-    def registrations(entries: list[dict[str, str]], match_field: str) -> str:
+    def registrations(entries: list[dict[str, str]]) -> str:
         return json.dumps({"hooks": {event: [
-            {"matcher": entry[match_field], "hooks": [{"type": "command", "command": entry["command"]}]}
+            {"matcher": entry["matcher"], "hooks": [{"type": "command", "command": entry["command"]}]}
             for entry in entries if entry["event"] == event] for event in events}})
 
     revision = subprocess.run(["git", "-C", str(repository), "rev-parse", "refs/heads/main"],
                               check=True, capture_output=True, text=True).stdout.strip()
-    _ = settings.write_text(registrations(claude, "matcher"), encoding="utf-8")
-    _ = (codex_home / "hooks.json").write_text(registrations(codex, "tool"), encoding="utf-8")
+    _ = settings.write_text(registrations(claude), encoding="utf-8")
+    _ = (codex_home / "hooks.json").write_text(registrations(codex), encoding="utf-8")
     state.mkdir(parents=True, exist_ok=True)
     _ = (state / GUARD_READY_FILE).write_text(json.dumps({
         "version": 1, "revision": revision, "recorded_at": "2026-11-20T00:00:00Z",
-        "claude": claude, "codex": codex,
+        "claude": claude,
+        "codex": [{**entry, "codex_home": str(codex_home), "tool": tool}
+                  for entry in codex for tool in ("Bash", "apply_patch")],
     }), encoding="utf-8")
+
+
+def run_forked_tool(tool: Callable[[], subprocess.CompletedProcess[str]]) -> int:
+    """Run a fixture tool in a fork child as an exec child runs: no descriptor beyond its output."""
+    keep = {0, 1, 2, sys.stdout.fileno(), sys.stderr.fileno()}
+    for name in os.listdir("/dev/fd"):
+        if int(name) not in keep:
+            try:
+                os.close(int(name))
+            except OSError:
+                pass
+    result = tool()
+    _ = sys.stdout.write(result.stdout)
+    _ = sys.stderr.write(result.stderr)
+    return result.returncode
+
+
+class ForkedTool:
+    """A forked fixture tool with the Popen calls that herdr makes."""
+
+    def __init__(self, args: list[str], child: ForkChild) -> None:
+        self.args: list[str] = args
+        self.child: ForkChild = child
+        self.returncode: int | None = None
+        self.output: tuple[str, str] | None = None
+
+    def poll(self) -> int | None:
+        if self.output is None and not self.child.is_alive():
+            _ = self.communicate()
+        return self.returncode
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+        if self.output is None:
+            try:
+                result = self.child.result(TEST_HANG_GUARD_SECS if timeout is None else timeout)
+            except TimeoutError as error:
+                raise subprocess.TimeoutExpired(self.args, timeout or 0.0) from error
+            self.returncode, self.output = result.returncode, (result.stdout, result.stderr)
+        return self.output
+
+    def kill(self) -> None:
+        if self.child.is_alive():
+            os.kill(self.child.pid, signal.SIGKILL)
+
+    def __enter__(self) -> ForkedTool:
+        return self
+
+    def __exit__(self, *_details: object) -> None:
+        _ = self.poll()
 
 
 class AddShowrunnerFixture(unittest.TestCase):
@@ -281,17 +344,16 @@ class AddShowrunnerFixture(unittest.TestCase):
     def doc(self, production_name: str) -> Path:
         main = self.root / f"{production_name}-checkout"
         legacy = production_name == "top"
-        path = (self.root / f"{production_name}-production.md" if legacy else
-                main / f"{production_name}-production{LIVE_DOCUMENT_SUFFIX}")
+        suffix = ".md" if legacy else LIVE_DOCUMENT_SUFFIX
+        path = main / f"{production_name}-production{suffix}"
         if not path.exists():
             main.mkdir(exist_ok=True)
-            checkout = main
+            _ = subprocess.run(["git", "-C", str(main), "init", "-qb", production_name if legacy else "main"], check=True, capture_output=True)
             log = f"docs/plans/{production_name}-log.md"
             fields: list[str] = []
             if not legacy:
                 checkout = self.root / f"{production_name}-integration"
                 for command in (
-                    ("init", "-qb", "main"),
                     ("commit", "--allow-empty", "-qm", "Create fixture repository"),
                     ("worktree", "add", "-qb", production_name, str(checkout), "main"),
                 ):
@@ -300,10 +362,10 @@ class AddShowrunnerFixture(unittest.TestCase):
                         "-c", "core.hooksPath=/dev/null", *command], check=True, capture_output=True)
                 with (main / ".git/info/exclude").open("a", encoding="utf-8") as excluded:
                     _ = excluded.write(f"\n/*{LIVE_DOCUMENT_SUFFIX}\n/{log}\n")
-                fields = [f"- **Repository:** `{main}`", f"- **{MERGE_CHECKOUT_FIELD}:** `{main}`"]
+                fields = [f"- **{MERGE_CHECKOUT_FIELD}:** `{checkout}`"]
             _ = path.write_text("\n".join([
-                f"# {production_name}", "", f"- **Merge branch:** `{production_name}`",
-                f"- **Showrunner checkout:** `{checkout}`", *fields,
+                f"# {production_name}", "",
+                *fields,
                 f"- **Log:** `{log}`", "- **User zone:** America/Los_Angeles",
                 "- **Updates:** every 15 minutes", ""]),
                 encoding="utf-8")
@@ -397,31 +459,50 @@ class AddShowrunnerFixture(unittest.TestCase):
                                   capture_output=True, text=True, check=False, cwd=cwd,
                                   timeout=TEST_HANG_GUARD_SECS)
         real_run = subprocess.run
+        real_popen = cast(Callable[..., subprocess.Popen[str]], subprocess.Popen)
 
-        def run(command: list[str], *, capture_output: bool = False, text: bool = False,
-                check: bool = False, timeout: float | None = None, env: dict[str, str] | None = None,
-                cwd: Path | str | None = None, stdout: int | None = None,
-                stderr: int | None = None, input: str | None = None) -> subprocess.CompletedProcess[str]:
-            child_env = dict(os.environ) if env is None else env
+        def fixture_tool(command: list[str], env: Mapping[str, str] | None,
+                         cwd: Path | str | None) -> Callable[[], subprocess.CompletedProcess[str]] | None:
+            child_env = dict(os.environ) if env is None else dict(env)
             child_cwd = Path.cwd() if cwd is None else Path(cwd)
             executable = Path(shutil.which(command[0], path=child_env.get("PATH")) or command[0])
             script, args = executable, command[1:]
             if executable.name.startswith("python") and len(command) > 1:
                 script, args = Path(command[1]), command[2:]
-            if script.is_relative_to(self.root) and script.is_file():
-                fake = ModuleType("add_showrunner_tool_fixture")
-                fake.__file__ = str(script)
+            if not (script.is_relative_to(self.root) and script.is_file()):
+                return None
+            fake = ModuleType("add_showrunner_tool_fixture")
+            fake.__file__ = str(script)
 
-                def main() -> int:
-                    exec(compile(script.read_text(), str(script), "exec"), {**vars(fake), "__name__": "__main__"})
-                    return 0
+            def main() -> int:
+                exec(tool_code(str(script), script.read_text()), {**vars(fake), "__name__": "__main__"})
+                return 0
 
-                result = invoke_cli(fake, main, args, child_env, child_cwd)
+            return lambda: invoke_cli(fake, main, args, child_env, child_cwd)
+
+        def run(command: list[str], *, capture_output: bool = False, text: bool = False,
+                check: bool = False, timeout: float | None = None, env: dict[str, str] | None = None,
+                cwd: Path | str | None = None, stdout: int | None = None,
+                stderr: int | None = None, input: str | None = None) -> subprocess.CompletedProcess[str]:
+            tool = fixture_tool(command, env, cwd)
+            if tool is not None:
+                result = tool()
                 if check and result.returncode:
                     raise subprocess.CalledProcessError(result.returncode, command, result.stdout, result.stderr)
                 return result
             return real_run(command, capture_output=capture_output, text=text, check=check,
                             timeout=timeout, env=env, cwd=cwd, stdout=stdout, stderr=stderr, input=input)
+
+        children = ForkChildren()
+
+        def popen(command: list[str], *arguments: object, **options: object) -> subprocess.Popen[str] | ForkedTool:
+            # herdr starts agent start and agent prompt with Popen. A forked fixture tool has
+            # its own pid and runs beside the caller, and needs no new Python with its imports.
+            tool = fixture_tool(command, cast(Mapping[str, str] | None, options.get("env")),
+                                cast(Path | str | None, options.get("cwd")))
+            if tool is None:
+                return real_popen(command, *arguments, **options)
+            return ForkedTool(command, children.start(lambda: run_forked_tool(tool)))
 
         elapsed = 0.0
 
@@ -429,7 +510,7 @@ class AddShowrunnerFixture(unittest.TestCase):
             nonlocal elapsed
             elapsed += seconds
 
-        with (patch.object(subprocess, "run", run),
+        with (children, patch.object(subprocess, "run", run), patch.object(subprocess, "Popen", popen),
               patch.object(add_showrunner, "WAIT_S", float(self.env["ADD_SHOWRUNNER_WAIT_S"])),
               patch.object(add_showrunner, "POLL_S", float(self.env["ADD_SHOWRUNNER_POLL_S"])),
               patch.object(add_showrunner, "time", SimpleNamespace(monotonic=lambda: elapsed,

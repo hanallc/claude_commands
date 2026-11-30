@@ -628,7 +628,7 @@ Follow `~/.claude/docs/style_production.md`, section Sync, for the Style showrun
   After delivery, `acknowledge_sync_wait` clears the wait by its token.
   If the message goes to the queue, the next merge sends a notice to the director's current roster address.
 
-**Sync trigger.** `merge_checkpoint.notify_style` and `merge_gate.notify_style` call `style_sync.py notify --repo-dir <checkout> --branch <b> --tip <sha>` after each successful push, including hand-off merges.
+**Sync trigger.** `merge_checkpoint.notify_style` and `gate.notify_style` call `style_sync.py notify --repo-dir <checkout> --branch <b> --tip <sha>` after each successful push, including hand-off merges.
 Both callers use a 30 s subprocess timeout and print one line on failure.
 When branch `b` has a style production, `send.py --timeout 10` sends `branch point <b> moved to <sha7>; sync.`
 The send uses the key `style-sync:<showrunner name>` and has a 35 s limit.
@@ -1061,7 +1061,7 @@ All follow writes run in one `BEGIN IMMEDIATE` transaction. The write refuses wh
 | 200 changed lines | `FILE_CHANGED_LINE_LIMIT`, check 5, per file |
 | 30 s | `BUSY_TIMEOUT_SECONDS` on every ledger connection (a split's write takes less when its deadline is closer); `notify_style` subprocess timeout |
 | 90 min | `style_plan.py split` default time limit; one split of the types unit took 8.98 min on a copy of the live ledger |
-| 3 | `LOCK_ATTEMPTS` in `retry_on_change`; the third change refuses `...; rerun` |
+| 3 as shipped | `write.lock_attempts` in `config/style_ledger.conf` sets the attempt limit. `retry_on_change` refuses if the rows change on the last attempt. |
 | 32 | alias expansion bound in trait-path resolution |
 | 10 s / 35 s | `send.py --timeout` / subprocess bound (`SEND_RUN_SECONDS`) in `style_sync.py` |
 | 16 hex | `finding_id` length |

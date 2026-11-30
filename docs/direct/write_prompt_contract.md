@@ -32,10 +32,12 @@ Codex review prompts also include section 3's command block.
    ```
    ## Builds and tests
 
-   Run only commands that finish within one call. Never make an empty
-   write_stdin poll, for any command, build or not. Anything longer runs
-   detached: each verify.sh line as listed, which detaches itself, or any
-   other command as
+   Run only commands that finish within one call. Never make an empty write_stdin poll.
+   From a read-only worker, run single test functions directly. Never start a detached run.
+   Send longer test work to a worker with write access.
+   From a worker with write access, start longer commands as detached runs.
+   Use each verify.sh line as listed. It detaches itself.
+   Run other long commands with
    `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start --label "<what>" -- <command>`.
    For Python test runs, pass `--kind python-tests` before `--`.
    To limit memory, use `systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>`.
@@ -131,8 +133,8 @@ Codex review prompts also include section 3's command block.
     3. While editing, use `verify.sh check`. Lint runs once, at the phase gate.
     ```
 
-    For a `claude_commands` unit, use the `copies.py run` command in `<FinalGate/>` in `docs/direct/final_gate_commit.md`.
-    Run `merge_gate.py` for a merge. Require each worker's listed tests before its checkpoint.
+    For a `claude_commands` unit, use the `detached_runs.py start` command in `<FinalGate/>` in `docs/direct/final_gate_commit.md`.
+    Run `gate.py` for a merge. Require each worker's listed tests before its checkpoint.
 </WritePromptContract>
 
 <MergeWorkerCommands>

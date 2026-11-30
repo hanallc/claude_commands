@@ -18,6 +18,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from typing import Literal
 
 from scripts.lib import conf, mac_wake, main_publish, main_push_lock, models_registry
 from scripts.lib.atomic_file import write_text_atomic
@@ -28,8 +29,12 @@ from scripts.lib.waiting_rows import (
     model_color_value, move_target, named_row, publish_setting_text, published_orders, replace_value, show, tree_value,
 )
 from scripts.production import producer_map_rows
+from scripts.whoami import agent_accounts
+from scripts.whoami.note_file import InvalidAccountLabel, NumberedAccountLabel, parse_account_label
 
 SAVE_ORDER_ENV = "LIVE_SETTINGS_SAVE_ORDER"
+CREDIT_USE_STEM = "accounts"
+CREDIT_USE_KEY = "codex_credit_accounts"
 
 
 @dataclass(frozen=True)
@@ -66,12 +71,35 @@ class UnchangedSave:
     """The requested value is already live under the journal lock."""
 
 
+def check_value_line(stem: str, key: str, value: str) -> None:
+    if value and value.splitlines() != [value]:
+        raise conf.Unusable(f"{stem}: {key}: value must fit on one line")
+    if stem == CREDIT_USE_STEM and key == agent_accounts.CLAUDE_CREDIT_USE_KEY:
+        _ = _claude_credit_accounts(value)
+
+
+def _claude_credit_accounts(value: str) -> agent_accounts.AllClaudeCreditAccounts | agent_accounts.NamedClaudeCreditAccounts:
+    try:
+        return agent_accounts.parse_claude_credit_accounts(value)
+    except ValueError as error:
+        raise conf.Unusable(f"{agent_accounts.CLAUDE_CREDIT_USE_KEY}: {error}") from error
+
+
+@dataclass(frozen=True)
+class StagedCreditUse:
+    """The live credit account list and its Save order."""
+
+    value: str
+    order: int
+
+
 def editable_setting(stem: str, key: str, value: str, *, accepted: bool = False,
                      comment: str | None = None) -> ExistingSetting | NewModelColor | NamedRow:
     """Validate the change and identify the current setting; only the Mac takes natedev's name comment unchecked."""
     current_stem, _ = migrated_setting_name(stem, key)
     if current_stem != stem:
         raise conf.Unusable(f"Use {current_stem} for this Save.")
+    check_value_line(stem, key, value)
     if stem == NAMED_ROWS:
         current = conf.settings(conf.path(stem).read_text(encoding="utf-8")).get(key)
         trusted = comment if comment is not None and platform.system() == "Darwin" else None
@@ -120,13 +148,75 @@ def stage_save(change: WaitingChange, *, describe: Callable[[str], str] | None =
         current = None if isinstance(setting, NewModelColor) else setting.value
         if current == value:
             return UnchangedSave()
-        old = "<missing>" if current is None else current
-        order = pending.last_order + 1
-        _ = pending.accept(stem, key, AcceptedSave(order, value))
-        message = change.message if describe is None else describe(old)
-        pending.changes.append(replace(change, message=message, save_order=order))
-        pending.save()
-        return StagedSave(_write_setting(stem, key, value, setting), order)
+        if describe is not None:
+            change = replace(change, message=describe("<missing>" if current is None else current))
+        return _record_save(pending, change, setting)
+
+
+def credit_use_account(label: str) -> NumberedAccountLabel | InvalidAccountLabel:
+    """Check the canonical numbered label used in a credit list."""
+    try:
+        parsed = parse_account_label(label)
+    except ValueError:
+        return InvalidAccountLabel(label)
+    return parsed if isinstance(parsed, NumberedAccountLabel) and parsed.label == label else InvalidAccountLabel(label)
+
+
+def is_credit_account_label(label: str, tool: Literal["claude", "codex"]) -> bool:
+    account = credit_use_account(label)
+    return isinstance(account, NumberedAccountLabel) and account.tool == tool
+
+
+def is_codex_credit_label(label: str) -> bool:
+    return is_credit_account_label(label, "codex")
+
+
+def credit_use_key(tool: Literal["claude", "codex"]) -> str:
+    return agent_accounts.CLAUDE_CREDIT_USE_KEY if tool == "claude" else CREDIT_USE_KEY
+
+
+def stage_credit_use(label: str, enabled: bool, *,
+                     describe: Callable[[str, str], str]) -> StagedCreditUse | UnchangedSave:
+    """Change one account in the live list under the settings journal lock."""
+    account = credit_use_account(label)
+    if isinstance(account, InvalidAccountLabel):
+        raise conf.Unusable("Use a codexN label or a claudeN label for credit use.")
+    stem, key = CREDIT_USE_STEM, credit_use_key(account.tool)
+    checkout = main_publish.checkout_of(conf.path(stem))
+    with locked_journal(journal_path()) as pending:
+        pending.restore(checkout, "HEAD")
+        line, current = conf.editable_line(stem, key)
+        all_claude = False
+        labels: set[str]
+        if account.tool == "claude":
+            allowed = _claude_credit_accounts(current)
+            all_claude = isinstance(allowed, agent_accounts.AllClaudeCreditAccounts)
+            labels = set(allowed.labels) if isinstance(allowed, agent_accounts.NamedClaudeCreditAccounts) else set()
+        else:
+            labels = set(current.split()) - {"none"}
+        if (all_claude or label in labels) == enabled:
+            return UnchangedSave()
+        if all_claude:
+            from scripts.accounts.accounts import claude_status_labels_on_both_machines
+
+            labels = set(claude_status_labels_on_both_machines())
+        updated = labels | {label} if enabled else labels - {label}
+        value = " ".join(sorted(updated)) or "none"
+        check_value_line(stem, key, value)
+        conf.check(stem, key, value)
+        change = WaitingChange(stem, key, value, describe(current, value))
+        saved = _record_save(pending, change, ExistingSetting(line, current))
+        return StagedCreditUse(value, saved.order)
+
+
+def _record_save(pending: LockedJournal, change: WaitingChange,
+                 setting: ExistingSetting | NewModelColor | NamedRow) -> StagedSave:
+    stem, key, value = change.stem, change.key, change.value
+    order = pending.last_order + 1
+    _ = pending.accept(stem, key, AcceptedSave(order, value))
+    pending.changes.append(replace(change, save_order=order))
+    pending.save()
+    return StagedSave(_write_setting(stem, key, value, setting), order)
 
 
 def _commit_row(checkout: Path, relative: str, change: WaitingChange, orders: SaveOrders, pending: LockedJournal) -> None:

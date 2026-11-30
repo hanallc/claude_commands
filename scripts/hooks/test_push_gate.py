@@ -16,6 +16,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, NotRequired, Protocol, TypedDict, cast, override
 from unittest import mock
 from scripts.lib.file_module import load_file_module
+from scripts.lint.memory_test_support import write_config_fixture
 
 if TYPE_CHECKING:
     from scripts.notify import review, pushover
@@ -97,13 +98,16 @@ class PushGateTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root)})))
+        _ = write_config_fixture(self.root / "notify.conf", "pushover.max_source_chars=80\n")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "CONF_DIR": str(self.root), "NOTIFY_STATE_DIR": str(self.root),
+        })))
         _ = self.enterContext(mock.patch.object(time, "time", return_value=2000.0))
 
     def marker(self, *, stamp: float = 1999.0, action: str | None = "Choose retry.") -> Path:
         directory = self.root / "failed"
         directory.mkdir(exist_ok=True)
-        message = ("Action: " + action if action is not None else "No action needed.") + "\nThe build stopped."
+        message = f"Action: {action}\nThe build stopped." if action is not None else "The build stopped."
         record: Marker = {"time": stamp, "title": "Build choice", "action": action,
                           "body": "The build stopped.", "message": message,
                           "fallback": "Title: Build choice\n" + message + "\n\nSent by: writer · Template: alert.blocked",

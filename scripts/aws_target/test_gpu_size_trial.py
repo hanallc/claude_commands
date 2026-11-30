@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from io import BytesIO, StringIO
 import base64
@@ -22,6 +22,7 @@ import tomllib
 from typing import BinaryIO, cast, final, override
 import unittest
 from unittest import mock
+from uuid import UUID
 
 from scripts.aws_target import cloud_gate, gpu_size_trial as trial, ledger
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, largest_gate_vcpus
@@ -443,6 +444,40 @@ elif name == 'cargo':
                 self.assertEqual(trial.comparison(flaky, candidate), 'inconclusive')
         self.assertEqual(trial.comparison(incomplete, same), 'incomplete')
 
+    def test_nextest_service_supplies_the_user_runtime_directory(self) -> None:
+        request = trial.HanaGpuNextestRequest(('--test', 'fixture'), ('g6.2xlarge',))
+        trial_id = 'a' * 32
+        manifest = trial.ValidatedTrialManifest(
+            {'trial': trial_id, 'hana_nextest': {
+                'arguments': list(request.arguments), 'instance_types': list(request.instance_types)}},
+            trial.ValidatedManifestIdentity(trial_id, '', (0, 0, 0, 0, 0)))
+        with (mock.patch.dict(os.environ),
+              mock.patch.object(trial, 'uuid4', return_value=UUID(hex=trial_id)),
+              mock.patch.object(trial, 'prepare_locked'),
+              mock.patch.object(trial, 'validate_prepared', return_value=manifest),
+              mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 7)) as start):
+            _ = os.environ.pop('XDG_RUNTIME_DIR', None)
+            with self.assertRaisesRegex(ValueError, 'The Hana GPU worker exited with status 7 and has no result'):
+                _ = trial.run_nextest(self.root, 'a' * 40, request)
+        environment = cast(dict[str, str], start.call_args.kwargs.get('env', {}))
+        self.assertEqual(environment.get('XDG_RUNTIME_DIR'), f'/run/user/{os.getuid()}')
+        start.assert_called_once_with(mock.ANY, stdout=sys.stderr, env=mock.ANY)
+        command = cast(list[str], start.call_args.args[0])
+        self.assertEqual(command[:2], ['systemd-run', '--user'])
+        self.assertIn('--unit=' + trial.gpu_service_name(trial_id), command)
+
+    def test_assigned_gpu_stop_supplies_the_user_runtime_directory(self) -> None:
+        trial_id = 'a' * 32
+        with (mock.patch.dict(os.environ),
+              mock.patch.object(trial, 'assigned_gpu_cleanup_pending', return_value=True),
+              mock.patch.object(trial, 'assigned_gpu_cleanup_confirmed', return_value=False),
+              mock.patch.object(subprocess, 'call', return_value=7) as stop):
+            _ = os.environ.pop('XDG_RUNTIME_DIR', None)
+            self.assertEqual(trial.stop_assigned_gpu_service(trial_id), 7)
+        environment = cast(dict[str, str], stop.call_args.kwargs.get('env', {}))
+        self.assertEqual(environment.get('XDG_RUNTIME_DIR'), f'/run/user/{os.getuid()}')
+        stop.assert_called_once_with(['systemctl', '--user', 'stop', trial.gpu_service_name(trial_id)], env=mock.ANY)
+
     def test_nextest_worker_exit_without_manifest_keeps_the_exit_reason(self) -> None:
         request = trial.HanaGpuNextestRequest(('--test', 'fixture'), ('g6.2xlarge',))
         with (mock.patch.object(trial, 'prepare_locked'),
@@ -780,16 +815,18 @@ elif name == 'cargo':
         self.assertIn('nextest setup error\ninvalid: \ufffd', diagnostic)
 
     def test_nextest_tail_stops_at_the_byte_limit_on_a_large_log(self) -> None:
-        payload = b'outside the byte limit\n' + b'x' * (3 * trial.NEXTEST_LOG_TAIL_BYTES) + b'\nfinal diagnostic\n'
+        limit = 131_071
+        override_fixture_settings(conf.path('cloud_gate'), f'gpu_size_trial.nextest_log_tail_bytes={limit}\n')
+        payload = b'outside the byte limit\n' + b'x' * (3 * limit) + b'\nfinal diagnostic\n'
         reader = LogReadProbe(payload)
-        with mock.patch.object(Path, 'open', return_value=reader) as opened:
-            tail = trial.nextest_log_tail(self.root / 'nextest.log')
+        opened = mock.Mock(return_value=reader)
+        tail = trial.nextest_log_tail(mock.Mock(spec=Path, open=opened))
         opened.assert_called_once_with('rb')
         sizes = reader.read_sizes
-        self.assertEqual(sum(sizes), trial.NEXTEST_LOG_TAIL_BYTES)
+        self.assertEqual(sum(sizes), limit)
         self.assertTrue(all(0 < size <= trial.NEXTEST_LOG_TAIL_CHUNK_BYTES for size in sizes))
         offsets = reader.offsets
-        self.assertEqual(min(offsets), len(payload) - trial.NEXTEST_LOG_TAIL_BYTES)
+        self.assertEqual(min(offsets), len(payload) - limit)
         self.assertEqual(offsets, sorted(offsets, reverse=True))
         self.assertTrue(tail.endswith('\nfinal diagnostic\n'))
         self.assertNotIn('outside the byte limit', tail)
@@ -800,8 +837,7 @@ elif name == 'cargo':
                 lines = [f'{number}: ' + 'x' * 1000 for number in range(500)]
                 payload = ('\n'.join(lines) + ending).encode()
                 reader = LogReadProbe(payload)
-                with mock.patch.object(Path, 'open', return_value=reader):
-                    tail = trial.nextest_log_tail(self.root / 'nextest.log')
+                tail = trial.nextest_log_tail(mock.Mock(spec=Path, open=mock.Mock(return_value=reader)))
                 self.assertEqual(tail, '\n'.join(lines[-200:]) + ending)
                 sizes = reader.read_sizes
                 self.assertLess(sum(sizes), len(payload))
@@ -2387,7 +2423,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertNotIn('signal.signal', guest)
         self.assertIn('publish(run)', guest)
 
-    def test_cancel_stops_the_assigned_unit_and_terminates_the_box(self) -> None:
+    def prepare_assigned_trial(self) -> str:
         claim = self.folder.name
         self.fake.manifest['trial'] = claim
         self.fake.manifest['tree'] = 'b' * 40
@@ -2397,6 +2433,27 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             trial.mapping(self.fake.manifest['sha256']).items() if name not in
             ('hana-tests.tar.zst', 'gpu_trial_wrapper.py', 'inventory.json')}
         trial.write_json(self.folder / 'manifest.json', self.fake.manifest)
+        return claim
+
+    def test_assigned_gpu_service_passes_an_absolute_state_root(self) -> None:
+        _ = self.prepare_assigned_trial()
+        cwd = self.root.resolve()
+        execute = mock.Mock(return_value=0)
+        with chdir(cwd), mock.patch.dict(os.environ, {'BUILD_TARGETS_STATE_DIR': 'target-state'}):
+            self.assertEqual(trial.start_service(self.folder, self.state, self.settings, execute, assigned=True), 0)
+        execute.assert_called_once()
+        command = cast(list[str], execute.call_args.args[0])
+        self.assertIn('--setenv=BUILD_TARGETS_STATE_DIR=' + str(cwd / 'target-state'), command)
+        execute.reset_mock()
+        with mock.patch.dict(os.environ):
+            _ = os.environ.pop('BUILD_TARGETS_STATE_DIR', None)
+            self.assertEqual(trial.start_service(self.folder, self.state, self.settings, execute, assigned=True), 0)
+        execute.assert_called_once()
+        command = cast(list[str], execute.call_args.args[0])
+        self.assertEqual([arg for arg in command if arg.startswith('--setenv=BUILD_TARGETS_STATE_DIR=')], [])
+
+    def test_cancel_stops_the_assigned_unit_and_terminates_the_box(self) -> None:
+        claim = self.prepare_assigned_trial()
         commands: list[Sequence[str]] = []
 
         def launch(command: Sequence[str]) -> int:
@@ -2414,15 +2471,14 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         cleanup, = [word.removeprefix('--property=ExecStopPost=') for word in command
                     if word.startswith('--property=ExecStopPost=')]
 
-        def stop(arguments: Sequence[str]) -> subprocess.CompletedProcess[bytes]:
+        def stop(arguments: Sequence[str], **_options: object) -> int:
             self.assertEqual(list(arguments), ['systemctl', '--user', 'stop', trial.gpu_service_name(claim)])
             self.fake.unconfirmed = False
-            status = trial.online_main(shlex.split(cleanup)[3:])
-            return subprocess.CompletedProcess(arguments, status)
+            return trial.online_main(shlex.split(cleanup)[3:])
 
         with (mock.patch.object(trial, 'assigned_gpu_cleanup_pending', return_value=True),
                 mock.patch.object(trial, 'AwsCli', return_value=self.worker.gates.api),
-                mock.patch.object(subprocess, 'run', new=stop)):
+                mock.patch.object(subprocess, 'call', new=stop)):
             self.assertEqual(trial.stop_assigned_gpu_service(claim), 0)
         self.assertTrue(all(state == 'terminated' for state in self.fake.instances.values()))
         self.assertEqual(trial.read_json(trial.cleanup_receipt(self.folder)), {'trial': claim})

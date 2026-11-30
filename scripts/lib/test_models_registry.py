@@ -4,25 +4,28 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
 import fcntl
+import io
 import json
 import os
 import pwd
+import shlex
 import shutil
 import subprocess
 import tempfile
 from threading import Event, get_ident
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO, cast, final, override
 from unittest.mock import patch
 
-from scripts.lib import land_main, live_settings, main_push_lock, models_registry, registry_rows, waiting_rows
+from scripts.lib import land_main, live_settings, main_push_lock, models_registry, names, registry_rows, waiting_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.checkout_test_support import write_python_tool
 from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
+from scripts.lib.test_config_form import check_blank_lines
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 FIXTURE = Path(__file__).with_name("test_models_registry.conf")
@@ -164,6 +167,55 @@ def claude_catalog_environment(directory: Path, targets: Mapping[str, str]) -> d
 
 
 class RegistryPublicationTests(ScriptRepositoryTestCase):
+    def test_failed_clone_removes_a_profile_already_on_the_remote(self) -> None:
+        from scripts.production import staff
+        from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
+
+        registry = write_registry(self.repo / "config/models.conf", {"producers": {"morty": "claude:opus:high"}})
+        self.seed()
+        base = self.git("rev-parse", "HEAD").stdout.strip()
+        profile = models_registry.ProducerProfile("claude", "opus", "high")
+        identity = staff.native_id(fixture_runtime_id("fork"))
+        environment = {**self.environment, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "1",
+                       "MODELS_CONFIG_TIER_ONLY": "1", "XDG_STATE_HOME": str(self.root / "state"),
+                       "CONF_DIR": str(registry.parent), "TMPDIR": str(self.root)}
+        check_move = waiting_rows.check_move
+        failed = False
+
+        def fail_first_reconciliation(checkout: Path, move: waiting_rows.CheckoutMove, pending: waiting_rows.LockedJournal,
+                                      *, replace_registry: bool = False, registry_move: bool = False,
+                                      replay_registry: waiting_rows.RegistryReplay = registry_rows.replay_pending
+                                      ) -> waiting_rows.WaitingRows:
+            nonlocal failed
+            if replace_registry and not failed:
+                shared = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
+                self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), base)
+                self.assertEqual(models_registry.parse_registry(shared)["producers"]["morty-copy"], profile.value())
+                failed = True
+                raise OSError("fixture reconciliation failed")
+            return check_move(checkout, move, pending, replace_registry=replace_registry, registry_move=registry_move,
+                              replay_registry=replay_registry)
+
+        with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", registry),
+              isolated_staff_file(self.root / "staff.json", environment)):
+            source = fixture_member("producer", name="morty")
+
+            def admit() -> staff.StaffRow:
+                return staff.create_producer_clone("morty-copy", identity, staff.ProducerClone(source.id),
+                    staff.PresentWorktree("natedev", self.root / "launch"), staff.SessionHome(self.root / ".claude4"),
+                    profile=profile)
+
+            with (patch.object(waiting_rows, "check_move", side_effect=fail_first_reconciliation),
+                  self.assertRaisesRegex(staff.StaffRefused, "fixture reconciliation failed")):
+                _ = admit()
+            self.assertTrue(failed)
+            self.assertIsNone(staff.by_id(identity))
+            shared = self.git("--git-dir", str(self.remote), "show", "main:config/models.conf").stdout
+            for text in (registry.read_text(), shared):
+                self.assertEqual(models_registry.parse_registry(text)["producers"], {"morty": profile.value()})
+            clone = admit()
+            self.assertEqual(staff.by_id(identity), clone)
+
     def _save_during_registry_move(self, *values: str) -> tuple[str, list[str]]:
         registry = self.write(self.repo / "config/models.conf", "[fixture]\nmodel=old\n")
         colors = self.write(self.repo / "config/statusline.conf", "account.claude1=brown\n")
@@ -291,13 +343,14 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
                 _ = self.git("push", "-q", "origin", f"{peer_tip}:main")
             return land(repo, commit, branch)
 
-        expected = catalog.replace("custom=gpt-6.1-sol", "custom=gpt-6.3-sol") if peer_advances else catalog
+        spaced = catalog.replace("\n[codex.agents]", "\n\n[codex.agents]")
+        expected = spaced.replace("custom=gpt-6.1-sol", "custom=gpt-6.3-sol") if peer_advances else spaced
         with patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", registry), \
                 patch.object(land_main, "land", advance_peer):
             self.assertEqual(models_registry.store_registry(registry, local, catalog, "fixture", additive_catalog=True),
                              expected)
         self.assertEqual(self.git("show", "origin/main:config/models.conf").stdout, expected)
-        self.assertEqual(attempts, [catalog, expected] if peer_advances else [catalog])
+        self.assertEqual(attempts, [spaced, expected] if peer_advances else [spaced])
 
     def test_catalog_publication_keeps_an_earlier_pending_family_downgrade(self) -> None:
         self._publish_catalog_with_pending_family(peer_advances=False)
@@ -369,7 +422,17 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
         lease_log = self.root / "index-leases"
         binary = shutil.which("git")
         assert binary is not None
-        write_python_tool(tools / "git", """import fcntl, os, sys
+        lease_check = self.root / "lease-check"
+        # A shell stand-in sends only the Git calls with a leased index to the Python check.
+        _ = self.write(tools / "git", f"""#!/bin/sh
+index=${{GIT_INDEX_FILE-}}
+folder=${{index%/*}}
+case $index in */*) name=${{folder##*/}} ;; *) name= ;; esac
+case $name in models-index*|models-ff-index*) exec {shlex.quote(str(lease_check))} "$@" ;; esac
+exec {shlex.quote(binary)} "$@"
+""")
+        (tools / "git").chmod(0o755)
+        write_python_tool(lease_check, """import fcntl, os, sys
 from pathlib import Path
 from scripts.lib import build_folders
 index = os.environ.get("GIT_INDEX_FILE", "")
@@ -407,21 +470,30 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         self.assertTrue((self.repo / ".git" / main_push_lock.RECORD_NAME).is_file())
 
 
+class CatalogSyncTests(unittest.TestCase):
+    def test_sync_codex_catalog(self) -> None:
+        script = Path(__file__).resolve().parents[1] / "agents/test_sync_codex_catalog.sh"
+        result = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 class RegistryRowReplayTests(unittest.TestCase):
     def test_replay_places_new_rows_and_edits_existing_rows_in_place(self) -> None:
         edit = registry_rows.RowChange("producers", "bob", "bob=claude:fable:high")
-        for case, keys, tail in (
-            ("before another section",
-             "morty=claude:fable:high\ndwight=claude:fable:high\n", "\n# Directors\n[production.claude]\n"),
-            ("without keys",
-             "", "# No producers\n\n[production.claude]\n"),
-            ("at the end",
-             "dwight=claude:fable:high\n", "\n# End of registry\n"),
+        director = registry_rows.RowChange("production.codex", "director", "director=sol:high")
+        for case, change, keys, tail, added_space in (
+            ("before another section", edit, "morty=claude:fable:high\ndwight=claude:fable:high\n",
+             "\n# Directors\n[production.claude]\n", ""),
+            ("without keys", edit, "", "# No producers\n\n[production.claude]\n", "\n"),
+            ("at the end", edit, "dwight=claude:fable:high\n", "\n# End of registry\n", ""),
+            ("empty production section before its comment", director, "",
+             "# Set-model stores the Codex defaults for director and showrunner here.\n", "\n"),
+            ("empty producers before another section", edit, "", "[assignments]\nproduction=claude\n", "\n"),
         ):
             with self.subTest(case=case):
-                prefix = f"[producers]\n{keys}"
-                self.assertEqual(registry_rows.replay(prefix + tail, [edit], False),
-                                 f"{prefix}{edit.replacement}\n{tail}")
+                prefix = f"[{change.section}]\n{keys}"
+                self.assertEqual(registry_rows.replay(prefix + tail, [change], False),
+                                 f"{prefix}{change.replacement}\n{added_space}{tail}")
 
         prefix = "[producers]\nmorty=claude:fable:high\n\n[assignments]\nproduction=claude\n\n[producers]\n"
         last_key = "dwight=claude:fable:high\n"
@@ -448,7 +520,7 @@ class LaunchSettingsTests(unittest.TestCase):
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.root / "home"),
             "CLAUDE_CONFIG_DIR": str(self.root / "claude-config"),
-            "MODELS_CONFIG_FILE": str(self.path),
+            "CONF_DIR": str(self.path.parent),
             "MODELS_CONFIG_PUBLISH": "0",
             "MODELS_CONFIG_TIER_ONLY": "1",
             "CODEX_PACER_TIER_FILE": str(self.root / "absent-tier"),
@@ -594,13 +666,58 @@ class LaunchSettingsTests(unittest.TestCase):
                          {"morty": "claude:sonnet:max", "brain": "codex:gpt-test:medium"})
         before = self.path.read_bytes(), self.path.stat().st_mtime_ns
         self.assertEqual(models_registry.store_producer("morty", "claude", "sonnet", "max"), stored)
-        for family, model, effort in (("claude", "missing-agent", "max"), ("claude", "sonnet", "invalid-effort"),
+        for family, model, effort in (("claude", "missing-agent", "max"), ("claude", "claude-opus-99999-99999", "high"),
+                                      ("claude", "sonnet", "invalid-effort"),
                                       ("unknown-family", "sonnet", "max"), ("claude", "sonnet", "")):
             with self.subTest(family=family, model=model, effort=effort), self.assertRaises(ValueError):
                 _ = models_registry.store_producer("morty", family, model, effort)
         self.assertEqual((self.path.read_bytes(), self.path.stat().st_mtime_ns), before)
-        added = models_registry.store_producer("producer_only", "codex", "gpt-test", "high")
-        self.assertEqual(models_registry.launch_settings("producers", "producer_only"), added)
+        for name, source in (
+            ("existing producers", self.path.read_text()),
+            ("empty producers before another section",
+             "[producers]\n" + registry_text({"producers": ExactRows({})})),
+        ):
+            with self.subTest(group=name):
+                _ = self.path.write_text(source)
+                added = models_registry.store_producer("producer_only", "codex", "gpt-test", "high")
+                self.assertEqual(models_registry.launch_settings("producers", "producer_only"), added)
+                self.assertEqual(check_blank_lines(self.root, [Path(self.path.name)]), [])
+
+    def test_compact_windows_give_only_a_role_with_a_key_its_window(self) -> None:
+        _ = write_registry(self.path, {"compact_windows": {"producer": "300000"}})
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(models_registry.compact_window_arguments("producer"), ["--autocompact", "300000"])
+            for role in ("unit", "showrunner", "worker"):
+                with self.subTest(role=role):
+                    self.assertEqual(models_registry.compact_window_arguments(role), [])
+        self.assertEqual(errors.getvalue(), "")
+        _ = write_registry(self.path, {"compact_windows": {"producer": None}})
+        self.assertEqual(models_registry.compact_window_arguments("producer"), [])
+
+    def test_a_bad_compact_window_prints_one_anomaly_and_keeps_the_settings_json_window(self) -> None:
+        from scripts.lib.test_names import fixture_names
+
+        for value in ("", "30k", "3e5", "-300000", "300000.5", "99999", "1000001", "large", "0300000"):
+            with self.subTest(value=value):
+                _ = write_registry(self.path, {"compact_windows": {"producer": value}})
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(models_registry.compact_window_arguments("producer"), [])
+                lines = errors.getvalue().splitlines()
+                self.assertEqual(len(lines), 1, lines)
+                self.assertTrue(lines[0].startswith(f"anomaly: {self.path}: compact_windows.producer: "), lines[0])
+                self.assertIn("--autocompact", lines[0])
+                self.assertTrue(lines[0].endswith("Use the settings.json window."), lines[0])
+        for value, expected in (("100000", "100000"), ("1000000", "1000000"), ("300K", "300k"), ("1m", "1M")):
+            with self.subTest(value=value):
+                _ = write_registry(self.path, {"compact_windows": {"producer": value}})
+                self.assertEqual(models_registry.compact_window_arguments("producer"), ["--autocompact", expected])
+        _ = write_registry(self.path, {"compact_windows": {"producer": "auto", "unknown": "300k"}})
+        with (patch.object(names, "runtime_names", return_value=fixture_names(worker="operator")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(models_registry.compact_window_arguments("producer"), [])
+        self.assertEqual(errors.getvalue().splitlines(), [
+            f"anomaly: {self.path}: compact_windows.unknown: no role has this name. "
+            + "Use producer, showrunner, unit, worker (operator)."])
 
 
 @final

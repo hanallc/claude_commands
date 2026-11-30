@@ -32,6 +32,7 @@ from scripts.build_queue import admission_records
 from scripts.buildlog import store
 from scripts.copies import copies
 from scripts.lib import build_folders, conf, copy_record, process_group, scratch
+from scripts.mac_test import eligibility
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_start import Gone, Started, Unreadable, Zombie, process_start
 from scripts.production import gate
@@ -479,14 +480,14 @@ def clone_checkout(folder: Path, owner: str, repository: str, session: str) -> P
 
 
 def checkout_bundle(ssh: list[str], checkout: str, repo: Path, folder: Path,
-                    request: dict[str, object]) -> list[Path]:
+                    request: dict[str, object], *, probe_timeout: float) -> list[Path]:
     """Send both requested tips if the Mac clone lacks either one."""
     revisions = (ledger.text(request, 'commit'), ledger.text(request, 'origin_main'))
     git = shlex.join(['git', '-C', checkout])
     probes = [f'if {git} cat-file -e {shlex.quote(revision + "^{commit}")} 2>/dev/null; '
               + 'then printf "present\n"; else printf "absent\n"; fi' for revision in revisions]
     rows = subprocess.check_output([*ssh, f'{git} rev-parse --verify HEAD && ' + ' && '.join(probes)],
-                                   text=True).splitlines()
+                                   text=True, timeout=probe_timeout).splitlines()
     if (len(rows) != 3 or re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', rows[0]) is None
             or any(row not in ('present', 'absent') for row in rows[1:])):
         raise GateRefused('The Mac checkout did not report its source commits')
@@ -525,7 +526,10 @@ def lifecycle(phase: str, argv_file: Path, folder: Path, full: str) -> int:
     runner = f'{python} {root}/mac_gate.py'
     stop = f'{runner} stop {root}'
     host = os.environ['MAC_QUEUE_HOST']
-    ssh = ['ssh', '-n', '-o', 'BatchMode=yes', host]
+    # Clones, removals and copies run to their end; the SSH keepalive ends them when the Mac stops answering.
+    settings = eligibility.probe_settings(conf.read('mac_test'))
+    options = eligibility.ssh_options(settings)
+    ssh = ['ssh', '-n', *options, host]
     checkout_file = argv_file.with_suffix('.json.checkout')
     if phase in ('cleanup', 'cleanup-ended'):
         try:
@@ -560,10 +564,11 @@ def lifecycle(phase: str, argv_file: Path, folder: Path, full: str) -> int:
     files = [folder / 'request.json', folder / 'module_seconds.json']
     parent = root.rsplit('/', 1)[0]
     created = subprocess.check_output(
-        [*ssh, f'umask 077 && mkdir -p -- {parent} && mkdir -- {root} && printf "created\n"'], text=True)
+        [*ssh, f'umask 077 && mkdir -p -- {parent} && mkdir -- {root} && printf "created\n"'],
+        text=True, timeout=settings.probe_timeout_s)
     if created.strip() != 'created':
         raise GateRefused('Could not create the Mac gate state folder')
-    _ = subprocess.run(['scp', '-q', '-o', 'BatchMode=yes', str(Path(__file__).resolve()),
+    _ = subprocess.run(['scp', '-q', *options, str(Path(__file__).resolve()),
                         f'{host}:{remote}/mac_gate.py.new'], check=True)
     clone = f'mv -- {root}/mac_gate.py.new {root}/mac_gate.py && {runner} clone {root} '
     response = subprocess.check_output([*ssh, clone + shlex.join([owner, repository, session])], text=True)
@@ -577,8 +582,8 @@ def lifecycle(phase: str, argv_file: Path, folder: Path, full: str) -> int:
     _ = argv_file.with_suffix('.json.lease').write_text(str(copies.remote_lease_path(mirror)))
     copies.register_remote(mirror)
     copies.reconcile_remote_mirrors(host, is_mac_gate_checkout)
-    files.extend(checkout_bundle(ssh, checkout, local_repo, folder, request))
-    _ = subprocess.run(['scp', '-q', '-o', 'BatchMode=yes', *map(str, files), f'{host}:{remote}/'], check=True)
+    files.extend(checkout_bundle(ssh, checkout, local_repo, folder, request, probe_timeout=settings.probe_timeout_s))
+    _ = subprocess.run(['scp', '-q', *options, *map(str, files), f'{host}:{remote}/'], check=True)
     _ = argv_file.write_text(json.dumps(['/bin/zsh', '-c', f'exec {runner} stage {root} {full}']))
     return 0
 
@@ -635,6 +640,12 @@ def run_guest(folder: Path, *, full: bool) -> dict[str, object]:
         return run_guest_modules(folder, repo, full=full)
 
 
+def native_mac_gate_parent() -> gate.NativeMacGateParent:
+    # Remove this reader in the L365 follow-on.
+    root = conf.read_or_repository("build_folders").text("roots.gate.nates-macbook-pro-2023")
+    return gate.NativeMacGateParent(Path(root))
+
+
 def run_guest_modules(folder: Path, repo: Path, *, full: bool) -> dict[str, object]:
     request = cloud_gate.read(folder / 'request.json')
     commit, tree = gate.checked_git(repo, 'rev-parse', 'HEAD', 'HEAD^{tree}').splitlines()
@@ -643,7 +654,7 @@ def run_guest_modules(folder: Path, repo: Path, *, full: bool) -> dict[str, obje
     timings = gate.read_measures(folder / 'module_seconds.json')
     with redirect_stdout(sys.stderr):
         run = gate.run_suites(repo, full=full, mode=gate.SuiteMode(ledger.text(request, 'mode')),
-                              machine=gate.WholeMachine(timings),
+                              machine=gate.WholeMachine(timings), suite_location=native_mac_gate_parent(),
                               module_time_limit_s=float(cast(float, request['module_time_limit_s'])),
                               time_limit=gate_record.NoGateTimeLimit('the Mac queue call has a time limit'),
                               selected=gate.SelectedModules(tuple(cast(list[str], request['modules']))))

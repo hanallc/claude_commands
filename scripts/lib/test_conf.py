@@ -1,23 +1,112 @@
 """Configuration reads at use, validates limits, and recovers from git history."""
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import redirect_stderr
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, redirect_stderr
+from dataclasses import dataclass
 from decimal import Decimal
+from enum import Enum, auto
 import io
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
-from typing import cast, override
+from typing import Literal, cast, override
 import unittest
 from unittest import mock
 
 
-from scripts.lib import conf, conf_reads
+from scripts.lib import conf, conf_fixture, conf_reads
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+
+
+class AgentLimitCatalog(Enum):
+    STANDARD_FIXTURE = auto()
+    CLAUDE_ALIAS_COLLISION = auto()
+    REPOSITORY = auto()
+
+
+@dataclass(frozen=True)
+class AgentLimitCase:
+    family: str
+    value: str
+    refusal: str = ""
+    catalog: AgentLimitCatalog = AgentLimitCatalog.STANDARD_FIXTURE
+    comment_prefix: str = ""
+
+    def write_config(self, directory: Path) -> None:
+        catalog = directory / "models.conf"
+        if self.catalog is AgentLimitCatalog.REPOSITORY:
+            catalog.unlink(missing_ok=True)
+        elif self.catalog is AgentLimitCatalog.CLAUDE_ALIAS_COLLISION:
+            _ = catalog.write_text(CLAUDE_ALIAS_COLLISION_CATALOG, encoding="utf-8")
+        else:
+            _ = catalog.write_text(AGENT_LIMIT_CATALOG, encoding="utf-8")
+        _ = (directory / "example.conf").write_text(
+            f"{self.comment_prefix}# agent: {self.family}\nprofile={self.value}\n", encoding="utf-8",
+        )
+
+
+AGENT_LIMIT_CATALOG = """\
+[claude.agents]
+claude-fixture=low,high
+claude-fixture-alias=low,high
+
+[claude.families]
+claude-fixture-alias=claude-fixture
+
+[codex.agents]
+gpt-fixture=high
+gpt-fixture-low=low
+gpt-6.1-codex-fixture-alias=high
+
+[codex.families]
+codex-fixture-alias=gpt-fixture
+"""
+
+CLAUDE_ALIAS_COLLISION_CATALOG = """\
+[claude.agents]
+opus=high
+claude-opus-custom=low
+
+[claude.families]
+opus=claude-opus-custom
+"""
+
+
+def write_agent_limit_codex_cache(directory: Path) -> Path:
+    cache = directory / "codex-models.json"
+    _ = cache.write_text('{"models":[{"slug":"gpt-6.1-codex-fixture-alias","visibility":"list"}]}\n',
+                         encoding="utf-8")
+    return cache
+
+
+AGENT_LIMIT_CASES = (
+    AgentLimitCase("claude", "claude-fixture-alias"),
+    AgentLimitCase("codex", "gpt-fixture"),
+    AgentLimitCase("codex", "codex-fixture-alias:high"),
+    AgentLimitCase("claude", "claude-fixture:low"),
+    AgentLimitCase("claude", "missing-fixture",
+                   "ERROR: [example.profile] agent 'missing-fixture' is not allowed for family 'claude'."),
+    AgentLimitCase("codex", "codex-fixture-alias:low",
+                   "ERROR: [example.profile] effort 'low' is not allowed for agent 'gpt-6.1-codex-fixture-alias'."),
+    AgentLimitCase("claude", "claude-fixture:", "ERROR: [example.profile] effort must not be empty after ':'."),
+    AgentLimitCase("codex", "gpt-fixture:high:low",
+                   "ERROR: [example.profile] effort 'high:low' is not allowed for agent 'gpt-fixture'."),
+    AgentLimitCase("claude", "gpt-fixture",
+                   "ERROR: [example.profile] agent 'gpt-fixture' is not allowed for family 'claude'."),
+    AgentLimitCase("codex", "claude-fixture-alias",
+                   "ERROR: [example.profile] agent 'claude-fixture-alias' is not allowed for family 'codex'."),
+    AgentLimitCase("claude", "opus:high", "ERROR: [example.profile] agent 'opus' is not allowed for family 'claude'."),
+    AgentLimitCase("claude", "opus:high", catalog=AgentLimitCatalog.REPOSITORY),
+    AgentLimitCase("claude", "opus:high", catalog=AgentLimitCatalog.CLAUDE_ALIAS_COLLISION),
+    AgentLimitCase("claude", "opus:low", "ERROR: [example.profile] effort 'low' is not allowed for agent 'opus'.",
+                   catalog=AgentLimitCatalog.CLAUDE_ALIAS_COLLISION),
+    AgentLimitCase("claude", "missing-fixture", comment_prefix="\u00a0"),
+)
 
 
 class ConfTests(unittest.TestCase):
@@ -368,14 +457,170 @@ conf_reads.record('disabled')
         source.parent.mkdir(parents=True)
         contents = "# whole: 1..\nusage_stale_minutes=23\n"
         _ = source.write_text(contents)
-        self.assertEqual(conf.read("accounts").whole("usage_stale_minutes"), 23)
-        with mock.patch.object(conf, "_git", side_effect=AssertionError("unexpected Git recovery")):
-            self.assertEqual(conf.read("accounts").text("notes_directory"), "~/rust/hanadocs/agents")
-            origin = conf.read("accounts").origin("notes_directory", str)
-        self.assertIsInstance(origin, conf.RecoveredValue)
-        if isinstance(origin, conf.RecoveredValue):
-            self.assertEqual(origin.value, "~/rust/hanadocs/agents")
+        for file in ("accounts", source):
+            with (self.subTest(file=file), redirect_stderr(io.StringIO()) as warning,
+                  mock.patch.object(conf, "_git", side_effect=AssertionError("unexpected Git recovery"))):
+                self.assertEqual(conf.read(file).whole("usage_stale_minutes"), 23)
+                self.assertEqual(conf.read(file).text("notes_directory"), "~/rust/hanadocs/agents")
+                origin = conf.read(file).origin("notes_directory", str)
+                self.assertIsInstance(origin, conf.RecoveredValue)
+                if isinstance(origin, conf.RecoveredValue):
+                    self.assertEqual(origin.value, "~/rust/hanadocs/agents")
+                self.assertEqual(warning.getvalue(), "")
         self.assertEqual(source.read_text(), contents)
+
+    def test_repository_fallback_reads_raw_values_without_the_test_marker(self) -> None:
+        self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(""))
+        del os.environ["CONF_DIR"]
+        live = self.root / "home/.claude/config/accounts.conf"
+        live.parent.mkdir(parents=True)
+        _ = live.write_text("local=kept\n")
+        repository = self.root / "repository-config/accounts.conf"
+        _ = repository.write_text("# whole: 0..\ncount=42\nnotes_directory=/raw\nword=raw\n")
+
+        settings = conf.read("accounts")
+        self.assertEqual(settings.whole("count"), 42)
+        self.assertEqual(settings.text("notes_directory"), "/raw")
+        self.assertEqual(settings.text("word"), "raw")
+
+    def test_known_host_names_applies_fixture_rules_to_repository_fallback(self) -> None:
+        self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(""))
+        repository = self.root / "repository-config/machines.conf"
+        _ = repository.write_text("aliases=mac\nmac.hosts=Remote.example\n", encoding="utf-8")
+
+        # Without pins, the fixture rules omit every machines.conf word.
+        with (mock.patch.object(conf, "_repository_path", return_value=repository),
+              mock.patch.dict(conf_fixture.TEST_CONFIG_DEFAULTS, {"machines.conf": ""}),
+              mock.patch("socket.gethostname", return_value="Local.example")):
+            self.assertEqual(conf.known_host_names(), frozenset({"local", "mac", "remote"}))
+            _ = conf_reads.set_shift_read_log(str(self.root / "shift-reads"))
+            self.assertEqual(conf.known_host_names(), frozenset({"local"}))
+            with mock.patch.dict(os.environ, {"CONF_DIR": str(repository.parent)}):
+                self.assertEqual(conf.known_host_names(), frozenset({"local", "mac", "remote"}))
+
+    def test_repository_fallback_applies_the_fixture_rules_with_the_test_marker(self) -> None:
+        log = self.root / "shift-reads"
+        previous = conf_reads.set_shift_read_log(str(log))
+        self.addCleanup(conf_reads.set_shift_read_log, previous)
+        del os.environ["CONF_DIR"]
+        repository = self.root / "repository-config/accounts.conf"
+        _ = repository.write_text("# whole: 0..\ncount=42\nnotes_directory=/raw\nword=raw\n")
+
+        settings = conf.read("accounts")
+        values = settings.values()
+        self.assertEqual(values["count"], "43")
+        self.assertEqual(values["notes_directory"], "~/rust/hanadocs/agents")
+        self.assertNotIn("word", values)
+        self.assertEqual(settings.value("word", str, default="default"), "default")
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(conf.Unusable, "key is missing"):
+            _ = settings.text("word")
+
+        live = self.root / "home/.claude/config/accounts.conf"
+        live.parent.mkdir(parents=True)
+        _ = live.write_text("local=kept\n")
+        settings = conf.read("accounts")
+        self.assertEqual(settings.whole("count"), 43)
+        self.assertEqual(settings.text("notes_directory"), "~/rust/hanadocs/agents")
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(conf.Unusable, "key is missing"):
+            _ = settings.text("word")
+        self.assertIn("accounts.conf:count: 42 -> 43", log.read_text().splitlines())
+
+    def test_missing_override_file_uses_fixture_rules_for_explicit_repository_fallback(self) -> None:
+        log = self.root / "shift-reads"
+        self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(str(log)))
+        repository = self.root / "repository-config/accounts.conf"
+        _ = repository.write_text("# whole: 0..\ncount=42\nnotes_directory=/raw\nword=raw\n")
+
+        settings = conf.read_or_repository("accounts")
+        self.assertEqual(settings.whole("count"), 43)
+        self.assertEqual(settings.text("notes_directory"), "~/rust/hanadocs/agents")
+        self.assertNotIn("word", settings.values())
+        self.assertIn("accounts.conf:count: 42 -> 43", log.read_text().splitlines())
+
+    def test_repository_history_recovery_uses_the_fixture_rules(self) -> None:
+        log = self.root / "shift-reads"
+        self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(str(log)))
+        self.history()
+        repository = self.directory / "accounts.conf"
+        _ = repository.write_text("# whole: 0..\ncount=42\nnotes_directory=/raw\nunpinned_directory=/tmp\n")
+        _ = self.git("add", "config/accounts.conf")
+        _ = self.git("commit", "-qm", "Add the repository configuration")
+        os.environ["CONF_DIR"] = str(self.root / "missing-config")
+
+        with mock.patch.object(conf, "_repository_path", return_value=repository), redirect_stderr(io.StringIO()):
+            settings = conf.read_or_repository("accounts")
+            self.assertNotIn("unpinned_directory", settings.values())
+            with self.assertRaisesRegex(conf.Unusable, "key is missing"):
+                _ = settings.text("unpinned_directory")
+
+            repository.unlink()
+            settings = conf.read_or_repository("accounts")
+            values = settings.values()
+            self.assertEqual(values["count"], "43")
+            self.assertEqual(values["notes_directory"], "~/rust/hanadocs/agents")
+            self.assertNotIn("unpinned_directory", values)
+            self.assertEqual(settings.whole("count"), 43)
+        self.assertIn("accounts.conf:count: 42 -> 43", log.read_text().splitlines())
+
+    def test_repository_fixture_uses_the_stamp_of_the_open_file(self) -> None:
+        self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(str(self.root / "shift-reads")))
+        repository = self.root / "repository-config/accounts.conf"
+        first, second = repository.with_name("first.conf"), repository.with_name("second.conf")
+        _ = first.write_text("# whole: 0..\ncount=42\n")
+        _ = second.write_text("# whole: 0..\ncount=50\n")
+        repository.unlink()
+        repository.symlink_to(first)
+        open_file = Path.open
+
+        def switch_target(source: Path, mode: Literal["r"] = "r", *, encoding: str | None = None,
+                          errors: str | None = None, newline: str | None = None) -> io.TextIOWrapper:
+            self.assertEqual(source, repository)
+            repository.unlink()
+            repository.symlink_to(second)
+            return open_file(source, mode, encoding=encoding, errors=errors, newline=newline)
+
+        with mock.patch.object(Path, "open", autospec=True, side_effect=switch_target):
+            raced = conf.read_or_repository("accounts")
+            self.assertEqual(raced.whole("count"), 51)
+        repository.unlink()
+        repository.symlink_to(first)
+        self.assertEqual(conf.read_or_repository("accounts").whole("count"), 43)
+        self.assertEqual(raced.stamp, conf.file_stamp(second))
+
+    def test_warm_repository_fixture_needs_no_new_reads_or_parses(self) -> None:
+        log = self.root / "shift-reads"
+        self.addCleanup(conf_reads.set_shift_read_log, conf_reads.set_shift_read_log(str(log)))
+        del os.environ["CONF_DIR"]
+        repository = self.root / "repository-config/accounts.conf"
+        _ = repository.write_text("# whole: 0..\ncount=42\n")
+        read = conf.read("accounts")
+        parse = cast(Callable[[str], dict[str, conf.Setting]], getattr(conf, "_parse"))
+        open_file = Path.open
+        read_text = mock.Mock()
+
+        @contextmanager
+        def count_reads(source: Path, mode: Literal["r", "w"] = "r", *, encoding: str | None = None,
+                        errors: str | None = None, newline: str | None = None) -> Generator[io.TextIOWrapper]:
+            with open_file(source, mode, encoding=encoding, errors=errors, newline=newline) as stream:
+                yield stream
+                if mode == "r" and stream.tell() > 0:
+                    read_text(source, encoding=encoding)
+
+        with (mock.patch.object(Path, "open", autospec=True, side_effect=count_reads),
+              mock.patch.object(conf, "_parse", wraps=parse) as parse_settings):
+            self.assertEqual(read.whole("count"), 43)
+            cold_parse_count = parse_settings.call_count
+            self.assertGreater(cold_parse_count, 0)
+            read_text.assert_called_once_with(repository, encoding="utf-8")
+
+            self.assertEqual(read.whole("count"), 43)
+            self.assertEqual(parse_settings.call_count, cold_parse_count)
+            read_text.assert_called_once_with(repository, encoding="utf-8")
+
+            _ = repository.write_text("# whole: 0..\ncount=50\n")
+            self.assertEqual(read.whole("count"), 51)
+            self.assertGreater(parse_settings.call_count, cold_parse_count)
+            self.assertEqual(read_text.call_count, 2)
 
     def test_missing_override_key_refuses_repository_values(self) -> None:
         source = self.directory / "accounts.conf"
@@ -403,17 +648,19 @@ conf_reads.record('disabled')
 
     def test_value_origin_uses_repository_for_an_absent_file(self) -> None:
         del os.environ["CONF_DIR"]
-        origin = conf.read("accounts").origin("usage_stale_minutes", int)
-        self.assertIsInstance(origin, conf.RecoveredValue)
-        if isinstance(origin, conf.RecoveredValue):
-            self.assertEqual(origin.value, 10)
+        for file in ("accounts", Path("~/.claude/config/accounts.conf")):
+            with self.subTest(file=file):
+                origin = conf.read(file).origin("usage_stale_minutes", int)
+                self.assertIsInstance(origin, conf.RecoveredValue)
+                if isinstance(origin, conf.RecoveredValue):
+                    self.assertEqual(origin.value, 10)
 
     def test_existing_invalid_key_and_explicit_missing_path_do_not_use_repository(self) -> None:
         del os.environ["CONF_DIR"]
         source = self.root / "home/.claude/config/accounts.conf"
         source.parent.mkdir(parents=True)
         with redirect_stderr(io.StringIO()), self.assertRaises(conf.Unusable):
-            _ = conf.read(source).whole("usage_stale_minutes")
+            _ = conf.read(self.directory / "accounts.conf").whole("usage_stale_minutes")
         for contents in ("# whole: 1..\nusage_stale_minutes=broken\n", "# whole: 1..\nusage_stale_minutes=0\n"):
             with self.subTest(contents=contents):
                 _ = source.write_text(contents)
@@ -465,6 +712,22 @@ conf_reads.record('disabled')
             conf.check("example", "size", "huge")
         self.assertIn("size", str(caught.exception))
         self.assertIn(str(self.path), str(caught.exception))
+
+    def test_agent_limits_use_the_selected_catalog_and_report_the_bad_part(self) -> None:
+        cache = write_agent_limit_codex_cache(self.root)
+        self.enterContext(mock.patch.dict(os.environ, {"CODEX_MODELS_CACHE_FILE": str(cache)}))
+        for case in AGENT_LIMIT_CASES:
+            with self.subTest(case=case):
+                case.write_config(self.directory)
+                if case.refusal:
+                    expected = re.escape(case.refusal)
+                    with redirect_stderr(io.StringIO()), self.assertRaisesRegex(conf.Unusable, expected):
+                        _ = conf.read("example").text("profile")
+                    with self.assertRaisesRegex(conf.Unusable, expected):
+                        conf.check("example", "profile", case.value)
+                else:
+                    self.assertEqual(conf.read("example").text("profile"), case.value)
+                    conf.check("example", "profile", case.value)
 
     def test_bad_types_and_out_of_range_values_warn_once_and_refuse_without_history(self) -> None:
         readers: tuple[tuple[Callable[[conf.ConfigRead, str], object], str], ...] = (
@@ -618,6 +881,15 @@ conf_reads.record('disabled')
                 if damage == "directory":
                     self.path.rmdir()
 
+    def test_keys_name_the_recovered_file_without_a_value_check(self) -> None:
+        self.history()
+        self.commit("host=mac\n# one of: a b\nchoice=bad\n")
+        _ = self.path.write_bytes(b"host=\xff\n")
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(conf.read("example").keys(), ("host", "choice"))
+            with self.assertRaises(conf.Unusable):
+                _ = conf.read("example").values()
+
     def test_map_refuses_when_no_committed_file_decodes(self) -> None:
         for history in (False, True):
             with self.subTest(history=history):
@@ -653,15 +925,79 @@ conf_reads.record('disabled')
             self.write(f"# whole: 1..9007199254740993\ntries={value}\n")
             self.assertEqual(conf.read("example").whole("tries"), int(value))
 
+    def test_file_byte_count_rejects_an_oversized_host_value(self) -> None:
+        self.write("# whole: 1..1048576\nworker.history_bytes=65536\n"
+                   + "# whole: 1..\nworker.history_bytes.testhost=9223372036854775808\n")
+        with (mock.patch("socket.gethostname", return_value="testhost.example"),
+              redirect_stderr(io.StringIO()),
+              self.assertRaisesRegex(conf.Unusable, r"worker\.history_bytes(?:\.testhost)?=")):
+            _ = conf.read("example").value("worker.history_bytes", conf.file_byte_count)
+
     def test_whole_limits_accept_open_bounds_and_reject_values_beyond_them(self) -> None:
         for bounds, accepted, refused in (("..-2", "-2", "-1"), ("2..", "2", "1"),
                                           ("..", "-100", "1.5")):
             with self.subTest(bounds=bounds):
-                self.write(f"# whole: {bounds}\namount={accepted}\n")
+                self.write(f"# whole: {bounds}\namount={accepted}\n# whole: 1..10\namount.testhost=3\n")
                 conf.check("example", "amount", accepted)
                 self.assertEqual(conf.read("example").whole("amount"), int(accepted))
                 with self.assertRaises(conf.Unusable):
                     conf.check("example", "amount", refused)
+                settings = conf.read("example")
+                if bounds == "..-2":
+                    self.assertEqual(settings.whole_upper_bound("amount"), -2)
+                else:
+                    reason = f"amount={accepted!r}: expected an upper bound"
+                    with self.assertRaisesRegex(conf.Unusable, re.escape(reason)):
+                        _ = settings.whole_upper_bound("amount")
+                with mock.patch("socket.gethostname", return_value="testhost.example"):
+                    self.assertEqual(settings.whole_upper_bound("amount"), 10)
+
+        self.history()
+        self.commit("# whole: 1..10\namount=3\n")
+        self.commit("# whole: 1..\namount=3\n")
+        repository = self.root / "repository-config/example.conf"
+        _ = write_config_fixture(repository, "# whole: 1..20\namount=4\n")
+        for case, live, repository_allowed, expected, warning_count in (
+            ("missing file uses repository", b"", True, 20, 0),
+            ("missing key uses repository", b"other=2\n", True, 20, 0),
+            ("missing file uses history", b"", False, 10, 1),
+            ("missing key uses history", b"other=2\n", False, 10, 1),
+            ("bad encoding uses history", b"amount=\xff\n", True, 10, 1),
+            ("wrong limit form uses history", b"# range: 1..8\namount=2\n", True, 10, 1),
+            ("open limit uses history", b"# whole: 1..\namount=2\n", True, 10, 1),
+            ("inverted limit uses history", b"# whole: 8..1\namount=2\n", True, 10, 1),
+        ):
+            with (self.subTest(case=case), mock.patch.dict(os.environ), redirect_stderr(io.StringIO()) as warning,
+                  mock.patch.object(conf, "directory", return_value=self.directory),
+                  mock.patch.object(conf, "_repository_path", return_value=repository)):
+                if repository_allowed:
+                    del os.environ["CONF_DIR"]
+                if live:
+                    _ = self.path.write_bytes(live)
+                else:
+                    self.path.unlink(missing_ok=True)
+                self.assertEqual(conf.read("example").whole_upper_bound("amount"), expected)
+                self.assertEqual(len(warning.getvalue().splitlines()), warning_count)
+                if warning_count:
+                    self.assertTrue(warning.getvalue().startswith(f"warning: {self.path}: amount="))
+
+    def test_whole_upper_bound_uses_the_machine_value_for_an_open_limit(self) -> None:
+        self.write("# whole: 1..4\namount=3\n# whole: 1..\namount.testhost=9\n")
+        settings = conf.read("example")
+        with mock.patch("socket.gethostname", return_value="testhost.example"):
+            self.assertEqual(settings.whole("amount"), 9)
+            self.assertEqual(settings.whole_upper_bound("amount"), 9)
+        with mock.patch("socket.gethostname", return_value="another.example"):
+            self.assertEqual(settings.whole("amount"), 3)
+            self.assertEqual(settings.whole_upper_bound("amount"), 4)
+
+    def test_whole_upper_bound_uses_the_machine_value_without_a_limit_line(self) -> None:
+        self.write("# whole: 1..20\nnew_item.max_images=10\nnew_item.max_images.natedev=50\n")
+        settings = conf.read("example")
+        with mock.patch.object(conf, "local_host_key_name", return_value="natedev"):
+            self.assertEqual(settings.whole_upper_bound("new_item.max_images"), 50)
+        with mock.patch.object(conf, "local_host_key_name", return_value="otherhost"):
+            self.assertEqual(settings.whole_upper_bound("new_item.max_images"), 20)
 
     def test_numeric_readers_refuse_the_wrong_limit_form_and_missing_limits(self) -> None:
         for reader, form in ((conf.ConfigRead.whole, "range"), (conf.ConfigRead.number, "whole"),
