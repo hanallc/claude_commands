@@ -215,6 +215,34 @@ class ProducerBatchTests(unittest.TestCase):
         assert isinstance(later, review_hold.ProducerBatch)
         self.assertEqual(later.messages, (second,))
 
+    def test_showrunner_messages_wait_only_for_typed_input(self) -> None:
+        wait = review_hold.BatchWait.WHILE_TYPING
+        self.assertIs(review_hold.batch_wait("showrunner"), wait)
+        self.assertIs(review_hold.batch_wait("unit"), review_hold.NoBatchWait.DIRECT)
+        self.assertFalse(review_hold.typing_recent(BATCH_KEY, FIRST_AT))
+        # No message waits and no group is due, so neither input starts a release process.
+        review_hold.record_user_prompt(BATCH_KEY, FIRST_AT)
+        self.assertTrue(review_hold.typing_recent(BATCH_KEY, FIRST_AT + 59))
+        self.assertFalse(review_hold.typing_recent(BATCH_KEY, FIRST_AT + 60))
+        message = review_hold.ReviewMessage("impl", FIRST_AT + 30, "Report while nate types.")
+        # The kept message does not move the time: the group is due one window after the input.
+        self.assertEqual(review_hold.keep_producer_message(BATCH_KEY, message, urgent=False, wait=wait),
+                         review_hold.ProducerReleaseTime(FIRST_AT + 60))
+        review_hold.record_user_prompt(BATCH_KEY, FIRST_AT + 50)
+        self.assertIs(self.reserve(FIRST_AT + 109), review_hold.NoProducerBatch.EMPTY)
+        batch = self.reserve(FIRST_AT + 110)
+        assert isinstance(batch, review_hold.ProducerBatch)
+        self.assertEqual(batch.messages, (message,))
+
+    def test_showrunner_group_with_no_typed_input_is_due_at_once(self) -> None:
+        message = review_hold.ReviewMessage("impl", FIRST_AT, "Report with no input on record.")
+        self.assertEqual(review_hold.keep_producer_message(BATCH_KEY, message, urgent=False,
+                                                           wait=review_hold.BatchWait.WHILE_TYPING),
+                         review_hold.ProducerReleaseTime(FIRST_AT))
+        batch = self.reserve(FIRST_AT)
+        assert isinstance(batch, review_hold.ProducerBatch)
+        self.assertEqual(batch.messages, (message,))
+
     def test_session_start_requests_release_for_the_current_producer(self) -> None:
         from scripts.hooks import staff_session_identity
 

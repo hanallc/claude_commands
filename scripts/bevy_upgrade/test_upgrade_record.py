@@ -59,7 +59,7 @@ class RecordTests(unittest.TestCase):
         doc = checkout / "demo-production.md"
         _ = doc.write_text(
             "# Demo\n\n- **Merge branch:** demo\n"
-            + "- **Log:** log.md\n- **User zone:** America/New_York\n",
+            + "- **User zone:** America/New_York\n",
             encoding="utf-8",
         )
         self.current_pins = pins.Pins(("0.19.1",), frozenset({"bevy_ecs"}),
