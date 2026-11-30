@@ -8689,14 +8689,15 @@ window.fetch=(url,options)=>{
                 delivered = the_list.load(MORTY.id, item.id)
                 self.assertEqual((delivered.state, delivered.state_entered),
                                  (the_list.ItemState.DELIVERED, NOW + timedelta(minutes=4)))
-                self.assertEqual(delivered.next_step, the_list.NOTHING_OPEN)
+                self.assertEqual((delivered.next_step, delivered.eta),
+                                 (the_list.NOTHING_OPEN, the_list.EtaStatus.DELIVERED))
                 live = shown_time(NOW + timedelta(minutes=3), labeled=True)
                 pressed = shown_time(NOW + timedelta(minutes=4), labeled=True)
                 self.assertEqual(delivered.latest_status, f"Done.\nHow: {instructions}\nWhen: Live since {live}.\n"
                                  + f"Proof: nate pressed Works on {pressed}.")
                 self.assertEqual(delivered.log[-1].what, the_list.FieldChange("Updated", {
                     "state": the_list.ItemState.DELIVERED, "latest_status": delivered.latest_status,
-                    "next_step": the_list.NOTHING_OPEN}))
+                    "next_step": the_list.NOTHING_OPEN, "eta": the_list.EtaStatus.DELIVERED}))
                 panel = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
                 self.assertEqual(panel.get("next_step_html"), "<p>Nothing is open.</p>")
                 detail = panel.get("detail_html", "")
