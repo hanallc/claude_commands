@@ -12,6 +12,12 @@ _STARTED_AT = time.perf_counter()
 startup_cpu_s = 0.0
 __unittest = True
 
+import gc
+
+if __name__ == "__main__":
+    # Runner startup objects live until the process ends, so a collection over them is wasted work.
+    gc.disable()
+
 import ctypes
 import json
 import os
@@ -878,12 +884,22 @@ def private_run_roots(owner: RunnerFolderOwner) -> Generator[Path]:
             os.environ.update(previous)
 
 
+def start_collection() -> None:
+    """Keep runner startup objects out of later collections, then collect test objects as usual.
+
+    A collection skips frozen objects, so a forked test child keeps their memory pages shared.
+    """
+    gc.freeze()
+    gc.enable()
+
+
 def run_with_descendant_cleanup(owner: RunnerFolderOwner, cleanup: ExitStack) -> None:
     """Use kernel events while the supervisor reaps every adopted descendant."""
     global startup_cpu_s
     from scripts.lib.descendants import adopt_descendants
 
     if not adopt_descendants():
+        start_collection()
         main(owner, cleanup.enter_context(private_run_roots(owner)))
         return
     parent = gate_parent(consume=True)
@@ -907,6 +923,7 @@ def run_with_descendant_cleanup(owner: RunnerFolderOwner, cleanup: ExitStack) ->
     run_root = cleanup.enter_context(private_run_roots(owner))
     usage = resource.getrusage(resource.RUSAGE_SELF)
     supervisor = os.getpid()
+    start_collection()
     test_pid = os.fork()
     if test_pid == 0:
         for descriptor in [signal_fd, *parent_fds]:

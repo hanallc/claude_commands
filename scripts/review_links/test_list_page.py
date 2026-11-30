@@ -34,6 +34,7 @@ from scripts.accounts import accounts
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, conf, file_lock
+from scripts.lib.process_group import group_leader_has_exited, stop_process_group, wait_for_group_leader_exit
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
@@ -457,7 +458,7 @@ class ListPageTests(unittest.TestCase):
     def chrome(self) -> _Chrome:
         cls = type(self)
         browser = cls._chrome
-        if browser is None or browser.closed or browser.process.poll() is not None:
+        if browser is None or browser.closed or group_leader_has_exited(browser.process):
             if browser is not None:
                 browser.close()
             root = Path(tempfile.mkdtemp(dir=cls.browser_root, prefix="chrome-"))
@@ -468,6 +469,25 @@ class ListPageTests(unittest.TestCase):
             self._test_chrome = browser
             self.addCleanup(browser.close_test_pages)
         return browser
+
+    def test_replacing_chrome_leaves_its_leader_unreaped_until_cleanup(self) -> None:
+        process = subprocess.Popen(["sh", "-c", "exit 7"], start_new_session=True)
+        self.addCleanup(stop_process_group, process)
+        wait_for_group_leader_exit(process, timeout=5)
+
+        def close_chrome() -> None:
+            self.assertIsNone(process.returncode)
+            stop_process_group(process)
+
+        close = Mock(side_effect=close_chrome)
+        browser = Mock(spec=_Chrome, process=process, closed=False, close=close)
+        replacement = Mock(spec=_Chrome)
+        with (patch.object(type(self), "_chrome", browser),
+              patch(f"{__name__}._Chrome", return_value=replacement)):
+            self.assertIs(self.chrome(), replacement)
+
+        close.assert_called_once_with()
+        self.assertEqual(process.returncode, 7)
 
     @classmethod
     def firefox(cls) -> MarionetteFirefox:
@@ -5779,6 +5799,120 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
   'Close restores the row position in the updated table.');
  check(bounds.top>=0 && bounds.bottom<=innerHeight,'The source link is visible.');
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_review_mark_read_closes_the_window_and_keeps_the_send(self) -> None:
+        undo_seconds = 8
+        _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={undo_seconds}\n")
+        reviews: list[investigation.Investigation] = []
+        for number in (1, 2):
+            review = investigation.file(OWNER.id, f"Find the cause {number}", "Read the failed check.",
+                                         waiting_why="Work continues.")
+            item = self.add(f"Read linked answer {number}", number=number)
+            key = review_items.investigation_record_key(review)
+            _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+            with patch.object(answer_sources, "file_saved_investigation"):
+                reviews.append(investigation.answer(review.owner, review.id, "The timeout was too short."))
+
+        browser = self.chrome()
+        session = browser.session
+        words = "Keep this feedback when the Review window closes."
+        dialog = 'document.querySelector("[data-list-review-dialog]")'
+
+        def evaluate(expression: str) -> object:
+            response = browser.command("Runtime.evaluate",
+                {"expression": expression, "awaitPromise": True, "returnByValue": True}, session)
+            self.assertNotIn("exceptionDetails", response, response)
+            return cast(dict[str, object], response["result"]).get("value")
+
+        def click(element: str) -> None:
+            point = evaluate(f"""(() => {{
+ const target={element};
+ if(!target || target.disabled) throw new Error("The click target is unavailable.");
+ target.scrollIntoView({{block:"nearest",inline:"nearest",behavior:"instant"}});
+ const box=target.getBoundingClientRect(),frame=target.ownerDocument.defaultView.frameElement;
+ const x=box.left+box.width/2,y=box.top+box.height/2;
+ if(!target.contains(target.ownerDocument.elementFromPoint(x,y))) throw new Error("The click target is covered.");
+ const outer=frame?.getBoundingClientRect();
+ return {{x:x+(outer?.left ?? 0)+(frame?.clientLeft ?? 0),y:y+(outer?.top ?? 0)+(frame?.clientTop ?? 0)}};
+}})()""")
+            self.assertIsInstance(point, dict)
+            fields = {**cast(dict[str, object], point), "button": "left", "clickCount": 1}
+            for event in ("mousePressed", "mouseReleased"):
+                _ = browser.command("Input.dispatchMouseEvent", {**fields, "type": event}, session)
+
+        with (patch.object(change_page, "send_to_staff", return_value="sent") as send,
+              self.studio_review_server() as origin):
+            for number, review in enumerate(reviews, 1):
+                reload_during_undo = number == 2
+                with self.subTest(reload_during_undo=reload_during_undo):
+                    row = f"""document.querySelector('[data-list-item][data-number="{number}"]')"""
+                    send.reset_mock()
+                    self.open_studio_review_fixture(origin)
+                    self.studio_review_check(r"""
+ const summary=()=>row(ITEM_NUMBER)?.querySelector('[data-list-review-summary]');
+ await until(()=>summary()?.textContent==='1 review for you' && summary().querySelector('a[data-list-review-card]'));
+""".replace("ITEM_NUMBER", str(number)))
+                    click(f"{row}.querySelector('[data-list-review-summary] a[data-list-review-card]')")
+                    self.studio_review_check(r"""
+ const form=()=>dialog.querySelector('iframe')?.contentDocument?.querySelector('[data-review-form]');
+ const frame=dialog.querySelector('iframe');
+ if(!form()) await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+ check(dialog.open && form()?.querySelector('button[value="read"]'),'The card opens with Mark read.');
+ const win=frame.contentWindow,request=win.fetch.bind(win),held=Promise.withResolvers();
+ window.reviewCloseHold=held.promise;
+ win.fetch=async(url,options)=>{
+  const response=await request(url,options);
+  if(response.headers.get('X-Send-Hold')==='held') held.resolve(await response.clone().json());
+  return response;
+ };
+ const words=form().elements.feedback;
+ words.value=FEEDBACK_WORDS;words.dispatchEvent(new win.Event('input',{bubbles:true}));
+""".replace("FEEDBACK_WORDS", json.dumps(words)))
+                    started = time.monotonic()
+                    click(f"""{dialog}.querySelector('iframe').contentDocument.querySelector('button[value="read"]')""")
+                    held = evaluate("window.reviewCloseHold")
+                    self.assertIsInstance(held, dict)
+                    hold = cast(dict[str, object], held)
+                    self.assertEqual(hold["seconds"], undo_seconds)
+                    self.studio_review_check("""
+ const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
+ await until(undo);
+ check(!dialog.open && undo().getClientRects().length>0,'Mark read closes the window while Undo is visible.');
+""")
+
+                    self.assertIs(investigation.load(review.owner, review.id).state, investigation.InvestigationState.ANSWER_READY)
+                    if reload_during_undo:
+                        browser.loaded.clear()
+                        _ = browser.command("Page.reload", {}, session)
+                        deadline = time.monotonic() + 20
+                        while not browser.loaded:
+                            _ = browser.read(deadline)
+                        self.assertEqual(evaluate("performance.getEntriesByType('navigation')[0].type"), "reload")
+
+                    result_url = json.dumps(f"{send_hold.HOLD_PATH}/{hold['hold']}")
+                    result = evaluate(f"""fetch({result_url}, {{cache:"no-store"}}).then(async response=>({{
+ status:response.status,result:await response.json()
+}}))""")
+                    self.assertIsInstance(result, dict)
+                    saved = cast(dict[str, object], result)
+                    self.assertEqual(saved["status"], 200, saved)
+                    self.assertIs(cast(dict[str, object], saved["result"])["words_saved"], True, saved)
+
+                    if reload_during_undo:
+                        self.open_studio_review_fixture(origin)
+                    else:
+                        self.assertGreaterEqual(time.monotonic() - started, undo_seconds)
+                    self.studio_review_check(r"""
+ const summary=()=>row(ITEM_NUMBER)?.querySelector('[data-list-review-summary]');
+ await until(()=>summary()?.textContent.includes('Reviews done'));
+ check(!dialog.open && !row(ITEM_NUMBER).hidden,'The Studio shows the result with the Review window closed.');
+""".replace("ITEM_NUMBER", str(number)))
+                    saved_review = investigation.load(review.owner, review.id)
+                    self.assertIs(saved_review.state, investigation.InvestigationState.READ)
+                    self.assertEqual([entry.words for entry in saved_review.log if entry.words.startswith("Marked read")],
+                                     [f"Marked read: {words}"])
+                    send.assert_called_once()
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_review_mark_read_updates_the_item_behind_the_window(self) -> None:

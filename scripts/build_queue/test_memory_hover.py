@@ -166,10 +166,11 @@ def aws_cost_fixture() -> dict[str, object]:
 
 
 def write_page_proof_fixture(folder: Path) -> None:
-    """Write every fixture file of the browser proof: the readings, the RAM legend, the AWS costs and the framed page."""
+    """Write every fixture file of the browser proof: readings, RAM legend, AWS costs, program memory and the framed page."""
     test_memory_feed.write_browser_fixture(folder)
     _ = (folder / "legend_ram.json").write_text(json.dumps(RAM_FIXTURE))
     _ = (folder / "aws_cost_fixture.json").write_text(json.dumps(aws_cost_fixture()))
+    _ = (folder / "program_memory.json").write_text(json.dumps(program_memory_fixture(started=False, with_past=False)))
     page = folder / "memory_live.html"
     _ = page.write_bytes(page_frame.with_owner(page.read_bytes(), "builds", page_frame.NoShownOwner(),
                                                staff.StaffSnapshot(()), new_item_dialog.render))
