@@ -1438,12 +1438,14 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
         with fact_cache(state_dir, run) as cached:
             with run.graph_build():
                 graph = build_graph(repo, paths, blobs, dirty, cached.facts, worktree=True, run=run, processes=processes)
-            config_paths = {path for path in changed if path.startswith("config/") and path.endswith(".conf")}
+            # A test-owned twin in test_config/ selects the same readers as its config/ file.
+            config_paths = {path for path in changed
+                            if path.startswith(("config/", "test_config/")) and path.endswith(".conf")}
             recorded = (input_mode.reads if isinstance(input_mode, SelectionReplay) else latest_module_reads()
                         ) if changed else {}
             has_folder_records = any(isinstance(reads.folder_scans, RecordedFolderScans) for reads in recorded.values())
             has_content_records = any(isinstance(reads.content_reads, RecordedContentReads) for reads in recorded.values())
-            content_changes = {path for path in changed if not path.startswith("config/")}
+            content_changes = {path for path in changed if not path.startswith(("config/", "test_config/"))}
             python = {path for path in changed if path.endswith(".py")}
             removed = {path for path in python if not (repo / path).is_file()}
             needs_base_blobs = has_folder_records or bool(removed)

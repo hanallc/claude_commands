@@ -49,7 +49,7 @@ def runtime_files() -> tuple[Path, ...]:
     """List runtime files and the test modules that fixture copies need."""
     helpers = {"test_config_form.py", "test_hang_guard.py", "test_models_registry.py", "test_support.py", "test_phase.py"}
     listed: list[Path] = []
-    for folder in ("scripts", "config"):
+    for folder in ("scripts", "config", "test_config"):
         found: list[str] = []
         # os.walk enters no folder link; it lists each link as a folder, as the catalog needs.
         for directory, folders, names in os.walk(SOURCE / folder):

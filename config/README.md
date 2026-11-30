@@ -50,7 +50,13 @@
 9. **Tests.** Set `CONF_DIR` and write fixtures with `write_config_fixture`.
    Use `CONF_DIR` as the only config path variable in tests.
    The gate uses the confsweep audit hook in `scripts/test_times/module_run.py` on main.
-   This hook alone fails tests that write to the live config folder.
+   This hook fails tests that write to the live config folder.
+   It also fails tests that read the live config folder, unless that folder is the checkout's own `config/`.
+   Each `config/<stem>.conf` has a test-owned twin, `test_config/<stem>.conf`, with the same keys and limits.
+   `/tune` never changes a twin, so a live value change does not change a test.
+   The module runner gives each test module a `CONF_DIR` copy made from the twins.
+   Fixture helpers and `conf.read_or_repository` also read the twin.
+   A key added to `config/` must also go in its twin; `test_conf.py` names each missing key.
 10. **Data files.** Keep the formats of lists, tables, and documents that people do not tune.
     Examples include `config/names.toml`, `config/cargo-fmt-allowlist.json`, `config/aws-build-tailscale.json`, and the `.md` prompts.
     Keep runtime state outside `config/`.

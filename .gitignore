@@ -30,6 +30,8 @@ docs/plans/*-production-live.md
 !shared/**
 !templates/
 !templates/**
+!test_config/
+!test_config/**
 !mods/
 !mods/**
 mods/**/.claude-plugin/types/

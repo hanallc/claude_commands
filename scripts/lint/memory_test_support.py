@@ -47,7 +47,15 @@ _CONFIG_ROOT = Path(__file__).resolve().parents[2] / "config"
 def _template(name: str) -> Path:
     if name == ADMISSION_CONFIG_FIXTURE.name:
         return ADMISSION_CONFIG_FIXTURE
-    return _CONFIG_ROOT / name
+    return test_owned(_CONFIG_ROOT / name)
+
+
+def test_owned(source: Path) -> Path:
+    """Return the test-owned twin of a checkout config file, which /tune never changes, when it has one."""
+    if source.parent.name != "config":
+        return source
+    owned = source.parent.with_name("test_config") / source.name
+    return owned if owned.is_file() else source
 
 
 # Every SSH route reads these build target registry keys: the unreachable wait, and for an rsync copy
@@ -88,8 +96,8 @@ def write_config_fixture(path: Path, overrides: str = "", *, template: str | Non
 
 
 def copy_config_file_fixture(source: Path, destination: Path) -> Path:
-    """Copy one config with shifted numbers and pinned words."""
-    text = _copied_config_text(source.name, _template_text(source), source == ADMISSION_CONFIG_FIXTURE)
+    """Copy one config, from its test-owned twin when it has one, with shifted numbers and pinned words."""
+    text = _copied_config_text(source.name, _template_text(test_owned(source)), source == ADMISSION_CONFIG_FIXTURE)
     _ = destination.write_text(text, encoding="utf-8")
     return destination
 
@@ -152,7 +160,7 @@ def copy_config_fixture(source: Path, destination: Path) -> Path:
             return str(copy_config_file_fixture(path, Path(target)))
         return shutil.copy2(original, target)
 
-    return shutil.copytree(source, destination, copy_function=copy_file)
+    return shutil.copytree(source, destination, symlinks=True, copy_function=copy_file)
 
 
 def write_config_fault(path: Path, source: str) -> int:
@@ -284,7 +292,7 @@ def config_environment(root: Path, *, values: FixtureConfigValues = FixtureConfi
     folder = root.resolve()
     owner = _private_fixture_directory(folder)
     made = False
-    for name in _template_names(_template("build_targets.conf").parent):
+    for name in _template_names(_CONFIG_ROOT):
         # Each fixture call checks every template, so the check uses plain strings.
         if not os.path.lexists(path := os.path.join(folder, name)):
             destination = Path(path)

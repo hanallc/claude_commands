@@ -57,7 +57,9 @@ LOADER = ((ROOT if os.environ.get("VERIFY_SCRIPT_PIN") == str(ROOT) else Path.ho
 PROMPT_FILE = Path(__file__).with_name("reviewer_prompt.md")
 CONSOLE_STANDARD = ROOT / "docs/console_text_standard.md"
 CONSOLE_PROMPT_HEADING = "\n## Console text\n"
-NOTIFY_CONFIG = conf.repository_root() / "config/notify.conf"
+# A test run sets CONF_DIR before import, so its defaults come from the test-owned twin.
+NOTIFY_CONFIG = (conf.test_config_path("notify") if "CONF_DIR" in os.environ
+                 else conf.repository_root() / "config/notify.conf")
 HOLD_SECONDS = 300
 # Minimum age; the configured review and post budgets may require more time.
 CLAIM_STALE_SECONDS = 120

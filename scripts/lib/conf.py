@@ -466,7 +466,7 @@ def _read_file(file: str | Path, source: Path, *, load: Callable[[Path], Configu
 
 
 def read_or_repository(stem: str, *, missing_keys_from_repository: bool = False) -> ConfigRead:
-    """Use the repository file when the fixture has no copy.
+    """Use the test-owned file, or else the repository file, when the fixture has no copy.
 
     Allow callers to use repository values for missing fixture keys.
     """
@@ -478,8 +478,17 @@ def read_or_repository(stem: str, *, missing_keys_from_repository: bool = False)
 
 def _repository_override(stem: str) -> str | Path:
     if "CONF_DIR" in os.environ and not path(stem).exists():
-        return _repository_path(stem)
+        owned = test_config_path(stem)
+        return owned if owned.exists() else _repository_path(stem)
     return stem
+
+
+_TEST_CONFIG = Path(__file__).resolve().parents[2] / "test_config"
+
+
+def test_config_path(stem: str) -> Path:
+    """Return the test-owned copy of a repository config file. /tune never changes it."""
+    return _TEST_CONFIG / f"{stem}.conf"
 
 
 def directory() -> Path:
@@ -701,11 +710,24 @@ def positive_whole_seconds(value: str) -> float:
     return float(positive_whole(value))
 
 
+_GIT_REPOSITORY_OVERRIDES = frozenset({
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CEILING_DIRECTORIES",
+})
+
+
 def _git(folder: Path, *arguments: str) -> CompletedProcess[str]:
     import subprocess
 
+    environment = {name: value for name, value in os.environ.items() if name not in _GIT_REPOSITORY_OVERRIDES}
     try:
-        return subprocess.run(["git", "-C", str(folder), *arguments], capture_output=True, text=True, check=False)
+        return subprocess.run(["git", "-C", str(folder), *arguments], env=environment,
+                              capture_output=True, text=True, check=False)
     except (OSError, UnicodeError) as error:
         return subprocess.CompletedProcess(["git", *arguments], 1, "", str(error))
 
