@@ -3751,6 +3751,17 @@ class PaneRunDeliveryTests(unittest.TestCase):
         _ = self.holder_sender.enter_context(patch.object(send, "_send", self.holder_notice))
         _ = self.enterContext(patch.object(detached_runs, "deliver_in_fresh_process",
                                           side_effect=deliver_in_fixture))
+        start_process = cast("Callable[..., subprocess.Popen[bytes]]", subprocess.Popen)
+        deferred_command = [str(Path(detached_runs.__file__).resolve()), "deliver-deferred"]
+
+        def start_in_fixture(*args: object, **options: object) -> subprocess.Popen[bytes] | SimpleNamespace:
+            command = args[0] if args else options.get("args")
+            if isinstance(command, list) and command[1:3] == deferred_command:
+                return SimpleNamespace(wait=lambda: 0)
+            return start_process(*args, **options)
+
+        # Keep deferred delivery under fixture control until cleanup.
+        _ = self.enterContext(patch.object(subprocess, "Popen", new=start_in_fixture))
 
     def holder_notice(self, options: send.Options, *,
                       membership: staff.StaffSnapshot | None = None) -> send.Result:
@@ -7096,6 +7107,49 @@ class PaneRunDeliveryTests(unittest.TestCase):
         saved = worker_lifecycle.read_json_object(path)
         self.assertIs(saved["push_alert_attempted"], True)
         self.assertNotIn("push_alert_delivery", saved)
+
+    def test_unusable_result_config_ends_delivery_retry(self) -> None:
+        row = self.fixture.worker()
+        self.fixture.world.add(row, "w1:p1")
+        self.fixture.world.locations["w1:p1"]["agent_status"] = "idle"
+        record = self.record(row)
+        path = Path(record["log"]).with_suffix(".json")
+        record.update(status="finished", pid=DEAD_PID, exit_code=0, pane_dispatch_id="",
+                      delivery="deferred: worker is working")
+        write_text_atomic(path, json.dumps(record))
+        settings = conf.path("detached_runs")
+        _ = write_config_fixture(settings, "result_line_chars=bad\n")
+
+        with (patch.object(time, "sleep", side_effect=[None, AssertionError("delivery retried")]) as delay,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), os.EX_CONFIG)
+
+        delay.assert_called_once_with(5)
+        diagnostics = [line for line in errors.getvalue().splitlines() if not line.startswith("warning: ")]
+        self.assertEqual(len(diagnostics), 1, errors.getvalue())
+        (diagnostic,) = diagnostics
+        self.assertTrue(diagnostic.startswith(f"detached_runs: {settings}: result_line_chars"), diagnostic)
+        self.assertIn("no usable committed value", diagnostic)
+        self.assertEqual(self.inputs, [])
+
+    def test_supervisor_keeps_the_result_after_unusable_delivery_config(self) -> None:
+        record = self.record(self.fixture.parent)
+        path = Path(record["log"]).with_suffix(".json")
+        settings = conf.path("detached_runs")
+        _ = write_config_fixture(settings, "result_line_chars=bad\n")
+
+        with (patch.object(detached_runs, "_run", return_value=7),
+              patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_in_fresh_process),
+              patch.object(time, "sleep", side_effect=AssertionError("delivery retried")),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), os.EX_CONFIG)
+
+        diagnostics = [line for line in errors.getvalue().splitlines() if not line.startswith("warning: ")]
+        self.assertEqual(len(diagnostics), 1, errors.getvalue())
+        self.assertIn(f"detached_runs: {settings}: result_line_chars", diagnostics[0])
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertEqual(saved["exit_code"], 7)
+        self.assertNotIn("delivery", saved)
 
     def test_alert_retry_reports_each_lookup_failure_once(self) -> None:
         row = self.fixture.worker()
