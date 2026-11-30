@@ -3513,7 +3513,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     mac.assert_called_with("accounts", "claude_credit_accounts", expected, order=order)
             peer.assert_called_once_with(("status", "--stored", "--json"), machine="mac")
             self.assertEqual(mac.call_count, 4)
-            self.assertEqual(publish.call_count, 5)
+            publish.assert_not_called()
         self.assertEqual(conf.read("accounts").text("codex_credit_accounts"), "codex2")
 
     def test_claude_credit_switch_keeps_all_if_the_peer_inventory_is_unavailable(self) -> None:
@@ -3561,7 +3561,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(console_tune.main(args), 0)
         forward.assert_called_once_with("review_links/console_tune.py", args, label="tune", ssh_program="fixture-ssh")
 
-    def test_tune_publishes_the_staged_credit_list_and_skips_an_unchanged_list(self) -> None:
+    def test_tune_leaves_the_staged_credit_list_to_main_and_skips_an_unchanged_list(self) -> None:
         args = tune.RequestedValueChange(file="accounts", key="codex_credit_accounts", value="on",
                                          credit_use_for="codex1", why="Fixture reason.", user_words="Fixture approval.")
         with (patch.object(main_publish, "checkout_of", return_value=self.review_root.parent),
@@ -3575,26 +3575,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(tune.change(args), 0)
         self.assertEqual([call.args for call in stage.call_args_list], [("codex1", True)] * 2)
         mac.assert_called_once_with("accounts", "codex_credit_accounts", "codex1 codex2", order=3)
-        self.assertEqual(publish.call_count, 2)
-        publish.assert_called_with(self.review_root.parent, wait=True)
-
-    def test_unchanged_credit_use_retries_publication(self) -> None:
-        args = tune.RequestedValueChange(file="accounts", key="codex_credit_accounts", value="on",
-                                         credit_use_for="codex1", why="Fixture reason.", user_words="Fixture approval.")
-        with (patch.object(main_publish, "checkout_of", return_value=self.review_root.parent),
-              patch.object(live_settings, "stage_credit_use",
-                  side_effect=(live_settings.StagedCreditUse("codex1 codex2", 3), live_settings.UnchangedSave())),
-              patch.object(live_settings, "start_readers", return_value=[]) as readers,
-              patch.object(live_settings, "write_mac", return_value="Mac saved.") as mac,
-              patch.object(live_settings, "publish", side_effect=(OSError("Fixture failure."), [])) as publish,
-              patch.object(subprocess, "run", side_effect=AssertionError("Unexpected subprocess.")),
-              redirect_stdout(StringIO()), redirect_stderr(StringIO())):
-            self.assertEqual(tune.change(args), 2)
-            self.assertEqual(tune.change(args), 0)
-        readers.assert_called_once_with("accounts")
-        mac.assert_called_once_with("accounts", "codex_credit_accounts", "codex1 codex2", order=3)
-        self.assertEqual(publish.call_count, 2)
-        publish.assert_called_with(self.review_root.parent, wait=True)
+        publish.assert_not_called()
 
     def test_credit_use_save_refuses_unnamed_and_other_invalid_accounts(self) -> None:
         with (patch.object(accounts, "codex_status_labels", return_value=frozenset(("codex2", "~/.codex4"))),
