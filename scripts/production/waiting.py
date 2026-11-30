@@ -14,7 +14,7 @@ import re
 import shlex
 import subprocess
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, NamedTuple, TypeVar, cast
 
@@ -28,7 +28,6 @@ from scripts.production.production_doc import Production, Refusal, read_producti
 from scripts.production.checkpoint_gate import Stop, report as merge_report
 from scripts.production.merge_checkpoint import git
 from scripts.direct import progress_history
-from scripts.lib.user_zone import user_zone
 
 JsonMap = dict[str, object]
 StateResult = TypeVar("StateResult")
@@ -72,20 +71,9 @@ class AgendaNotDue(NamedTuple):
     pass
 
 
-class PhaseOnLog(NamedTuple):
-    phase: str
-
-
-class NoPhaseOnLog(NamedTuple):
-    pass
-
-
-class PhaseStart(NamedTuple):
-    moment: datetime
-
-
-class NoPhaseStart(NamedTuple):
-    pass
+class RecordedPhase(NamedTuple):
+    phase_id: str
+    started: datetime
 
 
 class EventAt(NamedTuple):
@@ -436,59 +424,40 @@ def waits(production: Production) -> None:
                   + ("act now" if age >= 60 or late else "within limit"))
 
 
-def phase_identity(text: str) -> str:
-    return text.split(";", 1)[0].split(":", 1)[0].strip()
-
-
-def current_phase(events: tuple[LogEvent, ...], unit: Unit) -> PhaseOnLog | NoPhaseOnLog:
-    state_index = -1
-    for index, event in enumerate(events):
-        if event.line == "### STATE" or event.line.startswith("### STATE "):
-            state_index = index
-    if state_index < 0:
-        return NoPhaseOnLog()
-    prefix = f"{unit.name}: "
-    for event in events[state_index + 1:]:
-        if event.line.startswith("- ") or event.line.startswith("### "):
-            break
-        if event.line.startswith(prefix):
-            phase = event.line.removeprefix(prefix).split(";", 1)[0].strip()
-            if phase.startswith(("Phase ", "follow-up ")):
-                return PhaseOnLog(phase_identity(phase))
-            return NoPhaseOnLog()
-    return NoPhaseOnLog()
-
-
-def phase_start(unit: Unit, phase: str, events: list[dict[str, object]]) -> PhaseStart | NoPhaseStart:
-    starts = [event["timestamp_epoch"] for event in events
-              if event.get("working_dir") == str(unit.worktree.resolve()) and event.get("phase_id") == phase
-              and isinstance(event.get("timestamp_epoch"), (int, float))]
-    return (PhaseStart(datetime.fromtimestamp(float(cast(float, starts[-1])), user_zone()))
-            if starts else NoPhaseStart())
+def current_phase(events: list[dict[str, object]], unit: Unit) -> RecordedPhase | None:
+    directory = str(unit.worktree.resolve())
+    finished: set[str] = set()
+    for event in reversed(events):
+        phase = event.get("phase_id")
+        if event.get("working_dir") != directory or not isinstance(phase, str) or not phase:
+            continue
+        kind = event.get("event_type")
+        if kind == "phase_finished":
+            finished.add(phase)
+        elif kind == "phase_started" and phase not in finished:
+            started = event.get("timestamp_epoch")
+            if isinstance(started, (int, float)):
+                return RecordedPhase(phase, datetime.fromtimestamp(started, timezone.utc))
+    return None
 
 
 def agenda_state(seen: JsonMap, item: AgendaOpen) -> AgendaOpen | AgendaNotDue:
-    if f"{item.unit}|{item.phase}" in seen:
+    key = f"{item.unit}|{item.phase}"
+    if key in seen or any(legacy.startswith(f"{key} of ") for legacy in seen):
         return AgendaNotDue()
     return item
 
 
 def agenda(production: Production, state_dir: Path) -> None:
     now = datetime.now(production.zone)
-    events = log_events(production, now)
     due_items: list[AgendaOpen] = []
     units = units_from_doc(production)
-    starts = progress_history.events_for_worktrees(tuple(unit.worktree for unit in units), frozenset({"phase_started"}))
+    events = progress_history.events_for_worktrees(tuple(unit.worktree for unit in units),
+                                                   frozenset({"phase_started", "phase_finished"}))
     for unit in units:
         phase = current_phase(events, unit)
-        if isinstance(phase, NoPhaseOnLog):
-            continue
-        start = phase_start(unit, re.sub(r"^Phase (\S+).*", r"\1", phase.phase), starts)
-        if isinstance(start, NoPhaseStart):
-            continue
-        due = now - start.moment > timedelta(hours=8)
-        if due:
-            due_items.append(AgendaOpen(unit.name, phase.phase))
+        if phase is not None and now - phase.started > timedelta(hours=8):
+            due_items.append(AgendaOpen(unit.name, f"Phase {phase.phase_id}"))
 
     def open_items(seen: JsonMap) -> tuple[AgendaOpen, ...]:
         opened: list[AgendaOpen] = []

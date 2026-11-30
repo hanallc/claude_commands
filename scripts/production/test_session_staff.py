@@ -38,7 +38,6 @@ class StatusDiscoveryTests(StaffTestCase):
         checkout = fixture.doc.parents[1]
         write_text_atomic(fixture.doc, "# Production\n"
                           + f"- **Repository:** `{checkout}`\n"
-                          + f"- **Showrunner checkout:** `{checkout}`\n"
                           + "- **Merge branch:** `merge-from-git`\n"
                           + "- **Log:** `production.log`\n")
         retired = replace(fixture.unit, worktree=staff.RemovedWorktree("natedev", fixture.worktree))

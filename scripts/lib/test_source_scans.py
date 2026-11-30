@@ -195,7 +195,7 @@ class SourceScanTests(unittest.TestCase):
     def test_callers_never_discard_a_failure_stream(self) -> None:
         self.assertEqual(self.stream_fallbacks, [])
 
-    def test_repository_launches_go_through_nix_env(self) -> None:
+    def test_repository_launches_use_shell_guards_and_shared_lookup(self) -> None:
         self.assertEqual(self.launches, [])
 
     def test_repository_readers_use_shared_transcript_discovery(self) -> None:

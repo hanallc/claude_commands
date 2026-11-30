@@ -464,7 +464,7 @@ class FooterCountsTests(unittest.TestCase):
         self.tree = {name: self.root / f"{name}-production.md" for name in ("top", "kid", "grandkid")}
         self.below = {"top": ["kid", "grandkid"]}
         for name, doc in self.tree.items():
-            _ = doc.write_text(f"# {name}\n- **Change review:** `{listing}`\n- **Showrunner checkout:** `{self.root}`\n")
+            _ = doc.write_text(f"# {name}\n- **Change review:** `{listing}`\n")
             _ = fixture_member("showrunner", name=name, doc=staff.LiveDoc(remote.local_machine(), doc))
         with mock.patch.object(page_review, "lists_directory", return_value=self.root):
             forms = BrowserForms()

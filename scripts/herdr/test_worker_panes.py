@@ -14,7 +14,7 @@ import sys
 import time
 import subprocess
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -28,7 +28,7 @@ from unittest.mock import ANY, patch
 from weakref import finalize
 
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import fake_unit_host, staff, worker_admission
+from scripts.production import fake_unit_host, staff, test_holds, worker_admission
 from scripts.production.production_doc import EnrolledPaths
 from scripts.herdr import herdr_types
 from scripts.agents import pane_record, restart, stop_resume
@@ -3146,12 +3146,19 @@ class WorkerPaneTests(StaffTestCase):
         self.assertEqual(self.world.launches, [])
 
     def test_no_worker_mode_cli_starts_no_worker(self) -> None:
-        with (patch.dict(os.environ, {"CODEX_THREAD_ID": self.parent.current_session}),
-              patch.object(quota_state, "no_worker_mode", return_value=True)):
-            code, output, errors = self.command("start-or-resume", "new", "--role", "impl")
-        self.assertEqual((code, output, errors),
-                         (worker_panes.ExitCode.REFUSED, "", f"worker_panes.py: {quota_state.NO_WORKER_START}\n"))
-        self.assertEqual(self.world.launches, [])
+        test_holds.write_holds_config(self.root / "conf")
+        until = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)
+        hold_reason = f'a hold of nate is in force until {until.isoformat()}: "{test_holds.WORKER_HOLD_QUOTE}"; no worker starts'
+        for no_worker_mode, reason in ((True, quota_state.NO_WORKER_START), (False, hold_reason)):
+            with (self.subTest(reason=reason), patch.dict(os.environ, {"CODEX_THREAD_ID": self.parent.current_session}),
+                  patch.object(quota_state, "no_worker_mode", return_value=no_worker_mode)):
+                if not no_worker_mode:
+                    added = test_holds.add_fixture_hold("workers", self.root / "source.jsonl", until)
+                    self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+                code, output, errors = self.command("start-or-resume", "new", "--role", "impl")
+                self.assertEqual((code, output, errors),
+                                 (worker_panes.ExitCode.REFUSED, "", f"worker_panes.py: {reason}\n"))
+                self.assertEqual(self.world.launches, [])
 
     def test_showrunner_can_start_a_worker(self) -> None:
         main, integration, run = (self.root / name for name in ("main", "integration", "review-run"))

@@ -104,6 +104,8 @@ ARM_RECORD_PREFIX = 'mac-linux-armed'
 # The guest prints this line, with the attempt, before it starts the argv of a command request.
 RUN_START = 'mac-linux run start'
 GUEST_PROGRESS = 'mac-linux progress '
+# natedev prints each guest module record with this prefix when it arrives, so a long guest run shows its progress.
+GUEST_LOG_PREFIX = 'mac-linux: '
 # The guest prints this line, with the attempt, to stderr when it has taken the run lock.
 RUN_LOCKED = 'mac-linux run locked'
 # The guest prints this line, with the attempt, when it refuses a command word; it starts nothing after it.
@@ -2200,17 +2202,22 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
             elif not reply_line.startswith(progress_prefix):
                 stdout.extend(reply_line)
                 stdout.append(10)
-            elif sidecar:
-                with suppress(OSError, ValueError, RecursionError):
+            else:
+                with suppress(ValueError, RecursionError):
                     record = cast(object, json.loads(reply_line[len(progress_prefix):]))
                     if isinstance(record, str):
-                        progress.observe(record)
-                        counter = progress.counter()
-                        if isinstance(counter, progress_profile.ProgressCounter) and counter != last_counter:
-                            progress_profile.publish_counter(Path(sidecar), counter)
-                            last_counter = counter
-                    elif isinstance(record, dict):
-                        publish_guest_use(Path(sidecar), cast(dict[str, object], record).get('use'))
+                        with suppress(OSError):
+                            print(GUEST_LOG_PREFIX + ' '.join(record.splitlines()), flush=True)
+                    if sidecar:
+                        with suppress(OSError, ValueError, RecursionError):
+                            if isinstance(record, str):
+                                progress.observe(record)
+                                counter = progress.counter()
+                                if isinstance(counter, progress_profile.ProgressCounter) and counter != last_counter:
+                                    progress_profile.publish_counter(Path(sidecar), counter)
+                                    last_counter = counter
+                            elif isinstance(record, dict):
+                                publish_guest_use(Path(sidecar), cast(dict[str, object], record).get('use'))
             reply_line.clear()
         reply_line.extend(tail)
 

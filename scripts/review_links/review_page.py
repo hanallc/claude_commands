@@ -1793,12 +1793,12 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                 question = change_browser.WaitingQuestion(key, review_items.name(item.owner, members), source.record,
                     update_registration.question_source(route.production), item.owner, review_items.name(source.record.asker, members))
 
-                def validate_question() -> None:
+                def validate_exact_question() -> None:
                     current = review_items.read_current(root, retained, members)
                     _ = validate_revision(current, members, question_route=route)
 
                 delivery, answer = change_browser.submit_question(
-                    question, action, words, status, save=change_browser.ExactQuestionSave(validate_question), route=route)
+                    question, action, words, status, save=change_browser.ExactQuestionSave(validate_exact_question), route=route)
             if outcome == 'question':
                 if studio_target is NoStudioQuestion.ABSENT:
                     with review_items.after_store_write(item.key):

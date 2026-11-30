@@ -7,8 +7,7 @@
 - **Formerly:** `build-followups`
 - **Source plans:** `docs/plans/build-followups.md` (now `docs/as-built/build-followups.md`), `docs/plans/build-followups-stalls.md` (now `docs/as-built/buildlog-memory-stalls.md`), `docs/plans/build-followups-ratio.md` (now `docs/as-built/buildlog-tests-per-edit-rust-release.md`), `docs/plans/build-followups-memory.md` (the user, 2026-10-04 11:46 PDT; now `docs/as-built/build-memory-admission.md`), `docs/plans/build-followups-notifier.md` (now `docs/as-built/validate-and-push-cancel-prior.md`), `docs/plans/build-followups-screen-record.md` (the user, 2026-10-06; now `docs/as-built/screen-record.md`), `docs/as-built/build-followups-fn-length-hook.md (run done; as-built 4ab5e4c)` (the user, 2026-10-06), `docs/plans/build-followups-mul-add.md` (now `docs/as-built/build-followups-mul-add.md`) (the user, 2026-10-06 08:2x PDT), `docs/plans/build-followups-screenshot.md` and `docs/plans/build-followups-enh-showrunner.md` (the user, 2026-10-06; now `docs/as-built/showrunner-automation.md`), and `docs/plans/build-followups-kill-order.md` (natedev, 2026-10-06, after earlyoom killed CI compilers before a hung 15 GB test; now `docs/as-built/build-memory-admission.md`), and `docs/plans/build-followups-test-speed.md` (the user, 2026-10-13; now `docs/as-built/merge-gate-and-test-speed.md`) — written 2026-10-04 by natedev from the adhoc review's five follow-up tasks (user: "launch it as a plan for a unit director to execute"; "you must use /showrunner:produce for this and start running dailies")
 - **Repository:** `/home/natepiano/.claude`
-- **Merge branch:** `linus` — every unit merges here; only the showrunner pushes it. It started from main 2026-11-29; the old `natedev` branch holds 95 commits that never reached main, red when joined with main.
-- **Showrunner checkout:** `/home/natepiano/worktrees/claude-natedev-trunk`
+- **Merge branch:** `linus`. Every unit merges into this branch. Only the showrunner pushes it. It started from main on 2026-11-29. The old `natedev` branch holds 95 commits that never reached main. Tests failed when the old branch merged with main.
 - **Showrunner session:** natedev
 - **Log:** `docs/plans/natedev-log.md` — git-excluded; one line per event
 - **Change review:** `~/rust/hanadocs/change-review/change-review - linus.md` — changes for the user to check, read only when the user asks; never open questions
@@ -55,7 +54,7 @@
 | postmaster-unit | permanent | `/home/natepiano/worktrees/claude-natedev-postmaster` | `natedev-postmaster` | — | board-free |
 | ups-unit | (retired 2026-10-30, worktree removed, session 097e0938-66d3-4f01-a8e8-96feb3675493, folder /etc/nixos) permanent | `/home/natepiano/worktrees/claude-natedev-ups` | `natedev-ups` | — | — |
 | security-unit | standby | /home/natepiano/worktrees/claude-natedev-security | natedev-security | — | board-free |
-| spacetime-unit | `docs/plans/natedev-spacetime.md` | `/home/natepiano/worktrees/claude-natedev-spacetime` | `natedev-spacetime` | — | `docs/plans/natedev-spacetime.md` |
+| spacetime-unit | now a showrunner under hana, no plan here | `/home/natepiano/worktrees/claude-natedev-spacetime` | `natedev-spacetime` | — | — |
 
 ## Hub files
 

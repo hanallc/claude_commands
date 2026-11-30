@@ -1648,14 +1648,19 @@ class HostEvidenceWorker:
         with self.lock:
             return self.observations.get(key, placement.HostEvidenceUnavailable(key, self.clock.now(), "not read"))
 
-    def publish(self, evidence: placement.HostEvidence, observed_monotonic: float | None) -> None:
+    def seed_cached_evidence(self, evidence: placement.HostEvidence) -> None:
+        """Keep a probe answer if it arrived during registration."""
+        with self.lock:
+            _ = self.observations.setdefault(evidence.key, evidence)
+
+    def publish(self, evidence: placement.HostEvidence, observed_monotonic: float) -> None:
         with self.lock:
             self._publish_evidence(evidence, observed_monotonic)
 
-    def _publish_evidence(self, evidence: placement.HostEvidence, observed_monotonic: float | None) -> None:
+    def _publish_evidence(self, evidence: placement.HostEvidence, observed_monotonic: float) -> None:
         """Update the outage guard for each probe before the next probe can replace it."""
         self.observations[evidence.key] = evidence
-        if observed_monotonic is None or not isinstance(evidence, MacLinuxProbeEvidence):
+        if not isinstance(evidence, MacLinuxProbeEvidence):
             return
         outage = self.guest_outages.get(evidence.route)
         if outage is None and isinstance(evidence, MacLinuxProbeFailureEvidence):
@@ -5178,8 +5183,7 @@ class AdmissionServer:
                     reader.request(key)
             self.host_readers[key] = HostEvidenceReader(key, reader, timeout)
             if previous is not None:
-                # A cached reading has no monotonic probe time.
-                reader.publish(previous, None)
+                reader.seed_cached_evidence(previous)
         return self.host_readers[key]
 
     def _scaler_reading(self, target: str, mode: SuiteMode) -> ScalerReading:
@@ -6143,6 +6147,12 @@ done
             return placement.EvidenceNeeded("provider evidence predates the retained claim report")
         return allowed
 
+    def _wait_for_new_host_evidence(self, key: placement.HostEvidenceKey, reason: str) -> placement.EvidenceNeeded:
+        # A cached reading can have no reader. Start one so the step does not wait for expiry.
+        if isinstance(self.last_usable_configuration, records.MemoryConfig):
+            _ = self._host_evidence_reader(key, self.last_usable_configuration.waiting_pass_seconds)
+        return placement.EvidenceNeeded(reason)
+
     def _candidate_eligibility(self, request: wire.PlacementRequest, keys: PlacementEvidenceKeys
                                ) -> tuple[tuple[placement.CandidateEligibility, ...], placement.ResourceHolder,
                                           dict[placement.PlacementDestination, placement.ResourceHolder]]:
@@ -6178,9 +6188,7 @@ done
                              else placement.EvidenceNeeded(evidence.reason))
                 if (isinstance(retry, RetryAfterAvailability) and isinstance(evidence, placement.FreshHostEvidence)
                         and isinstance(permitted, placement.AllowedHost) and evidence.observed_at <= retry.declined_at):
-                    if isinstance(self.last_usable_configuration, records.MemoryConfig):
-                        _ = self._host_evidence_reader(evidence.key, self.last_usable_configuration.waiting_pass_seconds)
-                    permitted = placement.EvidenceNeeded("provider availability predates the decline")
+                    permitted = self._wait_for_new_host_evidence(evidence.key, "provider availability predates the decline")
                 if (is_mac_linux_guest(destination) and isinstance(retry, RetryAfterAvailability)
                         and retry.reason == MAC_LINUX_NO_ANSWER and isinstance(permitted, placement.EvidenceNeeded)):
                     permitted = placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER)
@@ -6189,6 +6197,8 @@ done
                     permitted = CLOUD_SLOTS_FULL
                 if isinstance(evidence, placement.FreshHostEvidence) and isinstance(permitted, placement.AllowedHost):
                     permitted = self.retained_claim_eligibility(request.episode, destination, evidence, permitted)
+                    if isinstance(permitted, placement.EvidenceNeeded):
+                        permitted = self._wait_for_new_host_evidence(evidence.key, permitted.reason)
                 fence = self.mac_outages.get(destination.target)
                 if fence is not None:
                     after_outage = (evidence if isinstance(evidence, placement.FreshHostEvidence)
@@ -6198,8 +6208,9 @@ done
                             self.mac_outages[destination.target] = replace(fence, recovery_observed=True)
                         elif not isinstance(permitted, placement.FixedExclusion):
                             permitted = placement.TemporaryExclusion(placement.MAC_OUTAGE_WAIT)
-                    elif after_outage is None and isinstance(permitted, placement.AllowedHost):
-                        permitted = placement.EvidenceNeeded("the target reading predates the outage")
+                    elif (after_outage is None and isinstance(permitted, placement.AllowedHost)
+                          and isinstance(evidence, placement.FreshHostEvidence)):
+                        permitted = self._wait_for_new_host_evidence(evidence.key, "the target reading predates the outage")
             if is_mac_linux_guest(destination):
                 pair = (request.episode, destination)
                 if isinstance(permitted, placement.EvidenceNeeded):
