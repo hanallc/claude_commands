@@ -7,7 +7,7 @@ except FileNotFoundError:
 
 import argparse
 from collections.abc import Callable, Sequence
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, suppress
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 from datetime import UTC, datetime
@@ -359,7 +359,16 @@ def _start_paired_module(folder: Path, directory: Path, settings_path: Path, con
     paired_module(folder, directory, settings_path, connection, group=group)
 
 
-def coordinate_trial(folder: Path, directory: Path, settings_path: Path) -> int:
+@dataclass(frozen=True)
+class CoordinatorIsCaller:
+    """The caller runs the coordinator in its own process."""
+
+
+COORDINATOR_IS_CALLER = CoordinatorIsCaller()
+
+
+def coordinate_trial(folder: Path, directory: Path, settings_path: Path, *,
+                     caller: Owner | CoordinatorIsCaller = COORDINATOR_IS_CALLER) -> int:
     """Launch all modules after every slot and cost reservation succeeds."""
     from scripts.aws_target.aws_target import control_lock
     started_at = time.time()
@@ -388,6 +397,10 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path) -> int:
             attempt, _connection = workers[descriptor]
             raise GateRefused(f'{attempt}: The module ended before launch')
 
+    def check_caller(owner: Owner) -> None:
+        if process_start_time(owner.pid) != owner.start_time:
+            raise GateRefused('The trial caller is no longer live')
+
     def abort_unlaunched() -> None:
         nonlocal abort_sent
         if abort_sent or launched_count == len(children):
@@ -415,6 +428,8 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path) -> int:
         start = process_start_time(pid)
         if start is None:
             raise GateRefused('The trial coordinator has no live process identity')
+        coordinator = Owner(pid, start)
+        trial_caller = caller if isinstance(caller, Owner) else coordinator
         context = multiprocessing.get_context('fork')
         for request in requests:
             attempt = ledger.text(request, 'attempt')
@@ -422,7 +437,7 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path) -> int:
             coordinator_ends = tuple(connection for _, connection in children) + (parent,)
             process = context.Process(target=_start_paired_module,
                 args=(folder / attempt, directory, settings_path, child),
-                kwargs={'group': CloudGroup(folder.name, len(requests), started_at, Owner(pid, start)),
+                kwargs={'group': CloudGroup(folder.name, len(requests), started_at, coordinator),
                         'coordinator_ends': coordinator_ends})
             try:
                 with child:
@@ -458,15 +473,19 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path) -> int:
             for request in pending:
                 request['expires'] = expires
                 cloud_gate.save(folder / ledger.text(request, 'attempt') / 'request.json', request)
+            check_caller(trial_caller)
             reserve_trial(worker, pending, record_query, check_workers=check_workers)
         check_workers()
         try:
             for _process, connection in children:
+                check_caller(trial_caller)
                 connection.send('launch')
                 launched_count += 1
-        except (OSError, ValueError, EOFError) as error:
-            print('paired trial: ' + str(error), file=sys.stderr)
+        except (OSError, ValueError, EOFError, GateRefused) as error:
             failed = True
+            # Let launched modules finish if the caller closed stderr.
+            with suppress(OSError):
+                print('paired trial: ' + str(error), file=sys.stderr)
             with cancellation.defer_cleanup_signals():
                 abort_unlaunched()
         for process, _connection in children[:launched_count]:
@@ -531,12 +550,17 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path) -> int:
 def paired_worker_main(argv: Sequence[str], settings_path: Path, directory: Path) -> int:
     parser = argparse.ArgumentParser()
     _ = parser.add_argument('--paired-worker', type=Path, required=True)
+    _ = parser.add_argument('--caller-pid', type=int, required=True)
+    _ = parser.add_argument('--caller-start-time', required=True)
     class WorkerArguments(argparse.Namespace):
         paired_worker: Path = Path()
+        caller_pid: int = 0
+        caller_start_time: str = ''
     args = parser.parse_args(list(argv), namespace=WorkerArguments())
     if not process_stop.start_gate_controller():
         return 1
-    return coordinate_trial(args.paired_worker, directory, settings_path)
+    return coordinate_trial(args.paired_worker, directory, settings_path,
+                            caller=Owner(args.caller_pid, args.caller_start_time))
 
 
 def paired_service(command: Sequence[str], folder: Path, stop_timeout: float) -> int:
@@ -595,6 +619,10 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
     attempts: set[str] = set()
     status = 1
     try:
+        pid = os.getpid()
+        start = process_start_time(pid)
+        if start is None:
+            raise GateRefused('The trial caller has no live process identity')
         modules = args.modules
         if len(modules) > cloud_gate.settings().whole('slots'):
             raise GateRefused('The trial needs more cloud slots than configured')
@@ -628,7 +656,8 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
             cloud_gate.save(path / 'deployment.json', deployment)
             attempts.add(path.name)
         stop_timeout = cloud_gate.controller_stop_timeout(cloud_gate.settings())
-        command = cloud_gate.controller_service_command('scripts.aws_target.aws_trial', ['--paired-worker', str(folder)],
+        arguments = ['--paired-worker', str(folder), '--caller-pid', str(pid), '--caller-start-time', start]
+        command = cloud_gate.controller_service_command('scripts.aws_target.aws_trial', arguments,
                                                         unit, paired=True, stop_timeout=stop_timeout)
         submission_attempted = True
         status = paired_service(command, folder, stop_timeout)
