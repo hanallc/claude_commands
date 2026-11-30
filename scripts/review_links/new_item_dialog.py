@@ -1214,7 +1214,7 @@ PAGE_STATE_STYLE = '''
 
 STYLE = '''
 /* Keep the page at the same scroll position when a save adds a row. */
-:root:has(:is(#review-new-item,[data-new-item-draft])[open]) { overflow-anchor: none; }
+:root[data-new-item-open] { overflow-anchor: none; }
 :is(#review-new-item,[data-new-item-draft]) button:where(:not([data-close])) { margin: 0; min-height: 0; font: inherit; cursor: pointer; }
 :is(#review-new-item,[data-new-item-draft]) button:disabled { opacity: .55; cursor: default; }
 :is(#review-new-item,[data-new-item-draft]) button:focus-visible, :is(#review-new-item,[data-new-item-draft]) textarea:focus-visible,
@@ -1453,6 +1453,11 @@ SCRIPT = page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
  }
 
 function bindDraft(dialog, fresh = false) {
+ const syncNewItemOpen = trackDialogRoot(dialog, 'data-new-item-open');
+ function showDialog() {
+  dialog.showModal();
+  syncNewItemOpen();
+ }
  const heading = dialog.querySelector('h2');
  heading.tabIndex = -1;
  const form = dialog.querySelector('form'), body = dialog.querySelector('.new-item-body');
@@ -2575,6 +2580,7 @@ function bindDraft(dialog, fresh = false) {
 
  function hideDialog() {
   dialog.close();
+  syncNewItemOpen();
   if (launcher?.isConnected) launcher.focus({preventScroll: true});
  }
 
@@ -2659,7 +2665,7 @@ function bindDraft(dialog, fresh = false) {
   showBugPage();
   showSentDetails();
   updateSend();
-  dialog.showModal();
+  showDialog();
   const initialFocus = focus.disabled ? words : focus;
   initialFocus.focus({preventScroll: true});
   if (resetScroll) body.scrollTop = 0;
@@ -2775,7 +2781,7 @@ function bindDraft(dialog, fresh = false) {
    }
    saved = result;
   } catch (failure) {
-   if (!dialog.open) dialog.showModal();
+   if (!dialog.open) showDialog();
    if (failure instanceof SendUndone) {
     if (!hadEarlierSend) {
      clearSubmittedDraft();
@@ -2836,7 +2842,7 @@ function bindDraft(dialog, fresh = false) {
    setSending(false);
   }
   if (saved?.attachment_warning) {
-   if (!dialog.open) dialog.showModal();
+   if (!dialog.open) showDialog();
    showConfirmation(saved);
    dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
   } else if (saved) {
@@ -2853,7 +2859,7 @@ function bindDraft(dialog, fresh = false) {
    } else if (onList && listFilingSkipped(saved)) {
     words.value = '';
     replaceImages([]);
-    if (!dialog.open) dialog.showModal();
+    if (!dialog.open) showDialog();
     showConfirmation(saved, {missingListRow: true});
     dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
    } else if (!saved.id.startsWith('L')) {

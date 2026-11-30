@@ -4256,7 +4256,7 @@ class ChangePageTests(unittest.TestCase):
             self.assertIn("if(request!==newestRequest || !current()) return", body)
             self.assertIn("if(!fresh) throw new Error('The page has no review list.')", body)
         with self.subTest(refresh="a visible tab replaces an active load"):
-            self.assertIn("async function refreshPage(supersede=false,current=()=>true)", body)
+            self.assertIn("async function refreshPage(supersede=false,current=()=>true,pauseForTyping=()=>{})", body)
             self.assertIn("document.addEventListener('visibilitychange',()=>{restart();void refresh(true);})", body)
             self.assertIn("if(hidden()){draw();return;}", body)
         with self.subTest(navigation="one kind and a showrunner menu"):

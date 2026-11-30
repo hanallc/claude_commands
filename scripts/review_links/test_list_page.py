@@ -1460,6 +1460,63 @@ if(example.filterOn){
  check(later.picturesHeight===earlier.picturesHeight,'The picture tabs keep their height.');
 ''')
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check typing during refresh.")
+    def test_browser_coalesces_refreshes_until_typing_stops(self) -> None:
+        self.browser_action_sequence(r'''
+ const field=document.querySelector('#list-search');
+ const initial=document.querySelector('[data-list]');
+ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+ const refresh=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ const type=letter=>check(document.execCommand('insertText',false,letter),'The browser inserts '+letter+'.');
+ field.focus();
+ type('T');
+ refreshMarkup=listSnapshot();
+ refresh();refresh();
+ await wait(1050);
+ check(pageReads===0 && initial.isConnected,'Typing holds both refresh requests.');
+ type('e');
+ const lastLetter=performance.now();
+ await wait(1100);
+ check(pageReads===0 && initial.isConnected,'The second letter extends the quiet time.');
+ for(let i=0;i<40 && initial.isConnected;i++) await wait(50);
+ check(pageReads===1 && !initial.isConnected,'One refresh applies when typing stops.');
+ check(performance.now()-lastLetter>=2000,'The refresh waits two seconds after the last letter.');
+ const current=document.querySelector('#list-search');
+ check(current.value==='Te' && document.activeElement===current,'The refresh keeps the words and focus.');
+''', reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check typing during refresh.")
+    def test_browser_holds_a_fetched_refresh_while_typing(self) -> None:
+        self.browser_action_sequence(r'''
+ const initial=document.querySelector('[data-list]');
+ const field=document.createElement('div');
+ field.contentEditable='true';
+ document.body.append(field);
+ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+ let release,reads=0,parses=0;
+ const originalFetch=window.fetch,originalParse=DOMParser.prototype.parseFromString;
+ DOMParser.prototype.parseFromString=function(text,type){
+  if(text.includes('data-list data-list-path')) parses++;
+  return originalParse.call(this,text,type);
+ };
+ window.fetch=(url,options)=>{
+  if(String(url)!==location.pathname) return originalFetch(url,options);
+  reads++;return new Promise(resolve=>{release=resolve;});
+ };
+ field.focus();
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ check(reads===1,'Focus alone starts the refresh at once.');
+ check(document.execCommand('insertText',false,'a'),'The browser inserts a letter.');
+ const lastLetter=performance.now();
+ release({ok:true,text:async()=>listSnapshot()});
+ await wait(150);
+ check(parses===0 && initial.isConnected,'Typing holds the response before it parses or applies.');
+ for(let i=0;i<60 && initial.isConnected;i++) await wait(50);
+ check(reads===1 && parses===1 && !initial.isConnected,'The same response applies after typing stops.');
+ check(performance.now()-lastLetter>=2000,'The response waits two seconds after the letter.');
+ check(field.textContent==='a' && document.activeElement===field,'The refresh keeps the editable text and focus.');
+''', reduced_motion=True)
+
     def assert_studio_refresh_row_position(self, initial: str, fresh: str, offset: int, verify_growth: str) -> None:
         steps = r'''
  const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
@@ -2004,8 +2061,10 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn('<section class="list-top-band" data-top-band="none" aria-label="Top priority">', bands)
         self.assertIn('<b>No top priority item</b><div class="list-top-next">Open an item and click "Make top priority".',
                       bands)
-        self.assertIn(':not([data-filter-value="all"])) [data-top-band="none"]{display:flex}', bands)
-        self.assertIn(f'[data-filter-value="staff:{DWIGHT.id}"]) [data-top-band="none"]' + '{display:none}', dwight)
+        self.assertIn('[data-list]:where([data-selected-producer]:not([data-selected-producer="all"])) '
+                      + '[data-top-band="none"]{display:flex}', bands)
+        self.assertIn(f'[data-list][data-selected-producer="staff:{DWIGHT.id}"] '
+                      + '[data-top-band="none"]{display:none}', dwight)
         # A retired producer has no top item.
         _ = staff.set_producer_retirement(DWIGHT.id, staff.RetiredProducer("claude:sonnet:high"))
         retired = list_page.render(self.root / "reviews").decode()
@@ -2093,6 +2152,24 @@ window.fetch=()=>new Promise(resolve=>{
         steps = steps.replace('FRESH_PAGE', json.dumps(fresh).replace('</', '<\\/'))
         steps = steps.replace('INITIAL_PAGE', json.dumps(initial).replace('</', '<\\/'))
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_studio_producer_selection_sets_the_band_attribute(self) -> None:
+        _ = self.studio_avatars(MORTY.id, DWIGHT.id)
+        item = self.add("First item", number=1)
+        _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(item.number))
+        self.browser_action_sequence(r'''
+ const list=document.querySelector('[data-list]');
+ const producer='staff:'+MORTY;
+ const tab=value=>list.querySelector('[data-filter-row="producer"] [data-filter-value="'+value+'"]');
+ const shown=()=>[...list.querySelectorAll('[data-top-band]')].filter(band=>getComputedStyle(band).display==='flex');
+ check(list.dataset.selectedProducer==='all' && shown().length===0,'All starts without a band');
+ tab(producer).click();
+ check(list.dataset.selectedProducer===producer && shown().length===1 && shown()[0].dataset.topBand===producer,
+  'The selected producer sets the root attribute and shows its band');
+ tab('all').click();
+ check(list.dataset.selectedProducer==='all' && shown().length===0,'All clears the producer band');
+'''.replace('MORTY', json.dumps(MORTY.id)), reduced_motion=True, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_make_top_priority_saves_and_shows_its_band_at_once_while_a_send_of_the_card_is_held(self) -> None:
@@ -9777,6 +9854,36 @@ window.fetch=async(_path,options={})=>{
  check(errors.length===0,'The keys cause no JavaScript errors');
  check(requests.length===0,'Navigation sends no POST');
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_park_menu_sets_and_clears_overflow_state(self) -> None:
+        self.browser_action_sequence(r'''
+ const toggle=form.querySelector('[data-later-toggle]'),menu=form.querySelector('[data-later-menu]');
+ const wrapper=menu.closest('.list-table'),group=menu.closest('tbody');
+ const marked=element=>element.hasAttribute('data-park-overflow');
+ const state=open=>[wrapper,group].every(element=>marked(element)===open);
+ check(state(false),'The table starts without a picker or ETA');
+ toggle.click();
+ await flush();
+ check(state(true) && [wrapper,group].every(element=>getComputedStyle(element).overflow==='visible'),
+  'Opening Later sets the table and row group overflow');
+ document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ await flush();
+ check(menu.hidden && state(false),'Escape closes Later and clears the overflow state');
+ const eta=row.querySelector('.list-eta');
+ eta.focus();
+ await flush();
+ check(eta.matches(':focus-visible') && state(true),'Keyboard focus on ETA sets the overflow state');
+ form.elements.words.focus();
+ await flush();
+ check(state(false),'Moving focus from ETA clears the overflow state');
+ toggle.click();
+ await flush();
+ group.remove();
+ await flush();
+ check(state(false),'Removing the open row clears the overflow state');
+ check(requests.length===0,'The controls send no POST');
+''', reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_park_uses_the_click_time_after_midnight(self) -> None:
