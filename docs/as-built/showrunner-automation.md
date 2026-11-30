@@ -862,6 +862,8 @@ The `.list-handoffs.stamps` file holds the stamp of each List folder at the last
 A changed stamp means a write the index did not record (old code, a crash), and the next read rebuilds the index from all List rows.
 A reader does not create a missing index: it scans all List rows, and the next List save writes the index.
 The sequence is per machine, and the List's machine is the one source.
+The List for Go pushes is on natedev.
+The Mac forwards the Go push request before natedev reads the item and selects the ask.
 If the counter is missing, the allocator reads the record names and the migration log in all existing List folders.
 This scan includes invalid and Closed records and the migration entries for removed records.
 The first number is one more than the highest recorded number.
