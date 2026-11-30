@@ -38,13 +38,14 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from uuid import uuid4
 
 from scripts.review_links.browser_test_support import (
-    UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results,
+    FIREFOX_DEFAULT_SIZE, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
+    shared_firefox,
 )
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import atomic_file, conf, scratch, urgency
 from scripts.message import send_result
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import copy_config_file_fixture, fixture_config_lines, write_config_fixture
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.production import change_routing, change_review, footer_counts, next_item, record_store, showrunners, staff, the_list, unrouted_alert, update_registration
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
@@ -158,6 +159,7 @@ class BrowserForms(HTMLParser):
 
 
 SEND_MESSAGE = change_page.send_message
+CONFIG_TEMPLATES = Path(__file__).resolve().parents[2] / "config"
 
 
 # The Memory bar record predates structured question parts.
@@ -182,8 +184,14 @@ MEMORY_BAR_RAW = (MEMORY_BAR_ASK + " The cap mark is the memory limit for builds
     + "Your own name: the resources unit puts your name on the block. Recommended: 'Compiler cache', because it names the contents.")
 
 
+@dataclass(frozen=True)
+class MergedRepositoryFixture:
+    path: Path
+    revision: str
+
+
 @cache
-def repository_seed() -> Path:
+def repository_seed() -> MergedRepositoryFixture:
     """Copy private Git files from one merged fixture repository."""
     temporary = tempfile.TemporaryDirectory(prefix="change-page-seed-")
     unittest.addModuleCleanup(repository_seed.cache_clear)
@@ -203,7 +211,21 @@ def repository_seed() -> Path:
     ]
     for arguments in commands:
         _ = subprocess.run(["git", "-C", str(repo), *arguments], capture_output=True, text=True, check=True)
-    return repo
+    revision = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    return MergedRepositoryFixture(repo, revision)
+
+
+@cache
+def initial_review_settings() -> str:
+    settings = fixture_config_lines(
+        CONFIG_TEMPLATES / "review_links.conf", "",
+        "delivery_tries=3\ndelivery_pause_seconds=0\nfeedback_rows=5\n"
+        + "changes_first_root=natedev\nunrouted_alert_retry_seconds=60\npage_refresh_seconds=15\n"
+        # test_send_hold and test_serve check the Undo wait.
+        + "undo_seconds=0\n",
+    )
+    return "\n".join(settings) + "\n"
 
 
 class ReviewTextTests(unittest.TestCase):
@@ -1015,17 +1037,24 @@ class ChangePageTests(unittest.TestCase):
         self.root = self.temporary / "snapshots"
         configuration = self.temporary / "config"
         configuration.mkdir()
-        for stem in ("change_review", "nix_env", "notify"):
-            _ = write_config_fixture(configuration / f'{stem}.conf')
+        for stem in ("nix_env", "notify"):
+            name = f"{stem}.conf"
+            _ = copy_config_file_fixture(CONFIG_TEMPLATES / name, configuration / name)
+        _ = write_config_fixture(configuration / "change_review.conf",
+                                 f"lists_directory={self.temporary / 'configured-lists'}\n"
+                                 + f"review_links_directory={self.root}\n")
         _ = write_config_fixture(configuration / "statusline.conf",
                                  f'role.showrunner=#a379fd\nrebuild.cache={self.temporary / "rebuild-cache"}\n')
-        self.write_delivery_config()
+        _ = (configuration / "review_links.conf").write_text(initial_review_settings(), encoding="utf-8")
         _ = self.enterContext(patch.object(unrouted_alert, "send_message"))
         _ = self.enterContext(patch.object(reply_tokens, "platform", "linux"))
         self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)}))
         self.repo = self.temporary / "repo"
+        merged = ""
         if legacy_links:
-            _ = shutil.copytree(repository_seed(), self.repo)
+            seed = repository_seed()
+            _ = shutil.copytree(seed.path, self.repo)
+            merged = seed.revision
         else:
             _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", str(self.repo)],
                                check=True, capture_output=True)
@@ -1049,7 +1078,6 @@ class ChangePageTests(unittest.TestCase):
         if changes:
             _ = registered_fixture_image(self.root, "012345abcdef")
         item = change_review.Visible("Numbered moves", "Run moves list", "Each group starts at 1")
-        merged = self.git("rev-parse", "HEAD") if legacy_links else ""
         # A production file is configuration: neither a recipient nor a checkout
         # comes from the submitted form.
         self.production = self.repo / "demo.md"
@@ -1119,10 +1147,7 @@ class ChangePageTests(unittest.TestCase):
 
     def write_delivery_config(self, tries: int = 3, pause: int = 0) -> None:
         _ = write_config_fixture(self.temporary / "config/review_links.conf",
-                                 f"delivery_tries={tries}\ndelivery_pause_seconds={pause}\nfeedback_rows=5\n"
-                                 + "changes_first_root=natedev\nunrouted_alert_retry_seconds=60\npage_refresh_seconds=15\n"
-                                 # Undo is off, so each send saves at once; test_send_hold and test_serve check the wait.
-                                 + "undo_seconds=0\n")
+                                 f"delivery_tries={tries}\ndelivery_pause_seconds={pause}\n")
 
     def fail_all_but_alerts(self, calls: list[str]) -> Callable[[str, str, str], None]:
         def send(recipient: str, sender: str, message: str, **_options: str) -> None:
@@ -2168,7 +2193,9 @@ class ChangePageTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                self.assertTrue(firefox_until_complete(f'http://127.0.0.1:{server.server_port}/', complete, timeout=30))
+                destination = f'http://127.0.0.1:{server.server_port}/'
+                with shared_firefox().single_origin_page(destination, *FIREFOX_DEFAULT_SIZE):
+                    self.assertTrue(complete.wait(30))
             finally:
                 complete.set()
                 server.shutdown()
@@ -4582,8 +4609,9 @@ class ChangePageTests(unittest.TestCase):
             thread.start()
             try:
                 # A clean tab of the shared Firefox stays open until the last case posts its results.
-                shown = firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", probe_complete,
-                                               window_size=(390, 1200), timeout=45)
+                destination = f"http://127.0.0.1:{server.server_port}/"
+                with shared_firefox().single_origin_page(destination, 390, 1200):
+                    shown = probe_complete.wait(45)
                 for kind, mode in cases:
                     with self.subTest(kind=kind, mode=mode):
                         self.assertTrue(shown, "Firefox did not complete the browser checks.")
