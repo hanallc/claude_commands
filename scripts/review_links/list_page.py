@@ -1796,6 +1796,7 @@ class SavedActionState(TypedDict):
     eta_short: NotRequired[str]
     eta_full: NotRequired[str]
     eta_sort: NotRequired[tuple[int, float | str]]
+    top_bands_html: NotRequired[str]
     tags: NotRequired[list[str]]
     removed_tags: NotRequired[list[str]]
 
@@ -1822,6 +1823,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                  not_fixed_request: str = "",
                  review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
                  include_detail: bool = False, top_priority: TopPriority = TopPriority.HIDDEN,
+                 include_top_bands: bool = False,
                  read_closed_detail: bool = False) -> SavedActionState:
     zone = user_zone()
     today = the_list.now()
@@ -1852,6 +1854,8 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                                "open_ask": str(open_ask).lower(),
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
                                "unread_answer": str(bool(unread_answers)).lower()}
+    if include_top_bands:
+        saved["top_bands_html"] = current_top_bands(members, local_today)
     if scheduled:
         saved["scheduled_note"] = schedule_label(schedule, local_today)
     if include_detail:
@@ -2245,7 +2249,8 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     try:
         item = changed_item if changed_item is not None else the_list.load(keeper, identity)
         state = action_state(keeper, item, status=status, review_records=review_records,
-                             include_detail=not edits_tags, top_priority=top_priority)
+                             include_detail=not edits_tags, top_priority=top_priority,
+                             include_top_bands=action == "top" and delivery is not RefusedPriorityWords.NOT_SAVED)
         if edits_tags:
             state["tags"] = [tag.text for tag in item.tags]
             state["removed_tags"] = removed_tags
@@ -2908,6 +2913,13 @@ def top_bands(top_items: Iterable[ListRecord], today: datetime, names: staff_nam
              f'{SELECTED_PRODUCER}:not([data-filter-value="all"])) [data-top-band="none"]{{display:flex}}')
     return ('<div class="list-top-bands"><style>' + rules + '</style>'
             + ''.join(bands) + top_band("none", NO_TOP_ITEM) + '</div>')
+
+
+def current_top_bands(members: staff.StaffSnapshot, today: datetime) -> str:
+    """Render the priority bands after a save."""
+    top_items = (entry for entry in records()
+                 if top_priority_mark(TopPriority.SHOWN, members, entry.item) is TopPriorityMark.TOP_ITEM)
+    return top_bands(top_items, today, staff_names.StaffNames(members))
 
 
 def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False,
@@ -3703,7 +3715,7 @@ function offerTagUndo(key,tag){
  tagUndos.set(notice,key);
  placeTagUndos();
  const fade=notice.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],{duration,fill:'forwards'});
- const remove=()=>{tagUndos.delete(notice);notice.remove();};
+ const remove=()=>{tagUndos.delete(notice);notice.remove();publishVersionCardIdle();};
  void fade.finished.then(remove,remove);
  button.addEventListener('click',async()=>{
   if(button.disabled || fade.playState==='finished') return;
@@ -3853,6 +3865,8 @@ const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 let closedKeys=new Set(JSON.parse(content.dataset.closedKeys));
 const clearsAwaitingSnapshot=new Set();
+const topSavesDuringSend=new Set();
+const closingListForms=new WeakSet();
 let saving=0,listSaveVersion=0,refreshNeeded=false;
 function listRequestSeconds(){
  return Number(content.dataset.requestTimeoutSeconds);
@@ -3862,6 +3876,17 @@ function listRequestSignal(){
 }
 function startListSave(){
  saving++;listSaveVersion++;pageRefresh.abandon();
+}
+function showSavedTopBands(result){
+ const bands=content.querySelector('[data-top-band]')?.parentElement;
+ if(!bands || typeof result.top_bands_html!=='string') return;
+ const active=document.activeElement;
+ const link=listOwnsFocus() && bands.contains(active) ? active.closest('a') : null;
+ bands.outerHTML=result.top_bands_html;
+ if(link){
+  const matching=[...content.querySelectorAll('[data-top-band] a')].find(next=>next.hash===link.hash);
+  (matching?.getClientRects().length ? matching : content.querySelector('#list-search')).focus({preventScroll:true});
+ }
 }
 function clearItemPriorityDisplay(item,keeper){
  const target=keeper+'/L'+item.dataset.number;
@@ -3878,6 +3903,7 @@ function listOverlayBlocksRefresh(){
  return activeListCard && !clearsAwaitingSnapshot.has(activeListCard.item?.dataset.key);
 }
 function refreshAfterListSave(needed){
+ publishVersionCardIdle();
  refreshNeeded ||= needed;
  if(saving || listOverlayBlocksRefresh()) return;
  if(savedReviews.size) void refreshSavedReview();
@@ -4970,6 +4996,34 @@ function bindFeedbackForm(form,view=tableView){
    (scheduleKey===undefined || attempt.scheduleKey===scheduleKey) &&
    (action===undefined || attempt.action===action));
   const identity=request=>{form.elements.request.value=request.request;form.elements.token.value=request.token;};
+  const topButton=form.querySelector('button[value=top]');
+  const activeTopButton=()=>view.openItem?.dataset.key===key ?
+   recordDetails(view.openItem)?.querySelector('button[value=top]') : null;
+  if(topButton && topSavesDuringSend.has(key)) topButton.disabled=true;
+  async function saveTopDuringSend(button){
+   const request=newRequest(),data=new URLSearchParams(new FormData(form));
+   data.set('action','top');data.set('words','');data.set('until','');
+   data.set('request',request.request);data.set('token',request.token);
+   topSavesDuringSend.add(key);button.disabled=true;
+   startListSave();
+   try{
+    const response=await fetch(actionPath,{method:'POST',body:data,signal:listRequestSignal()});
+    const result=await response.json();
+    if(!response.ok || result.state!=='saved') throw new Error(result.reason || 'The server has not confirmed the priority save.');
+    showSavedTopBands(result);
+    button.remove();activeTopButton()?.remove();
+   }catch(error){
+    if(!closedKeys.has(key) && !clearsAwaitingSnapshot.has(key)){
+     for(const top of [button,activeTopButton()]){
+      if(top && !closingListForms.has(top.form)) top.disabled=false;
+     }
+    }
+    showActionFailure(notice,error.message);
+   }finally{
+    topSavesDuringSend.delete(key);saving--;
+    refreshAfterListSave(true);
+   }
+  }
   let retiredDraft=false;
   const retainDraft=()=>{
    const latest=drafts.get(key);
@@ -5029,14 +5083,21 @@ function bindFeedbackForm(form,view=tableView){
    const current=recordFromDetail(form);
    const closedRead=closedKeys.has(key) && submitter?.value==='read' && current?.dataset.questionItem!==undefined;
    if((closedKeys.has(key) && !closedRead) || clearsAwaitingSnapshot.has(key) ||
-    !view.canSubmit(form,formKey) || current!==view.openItem || cardSubmitBlocked(form,view.rowFading(key))) return;
-   if(item!==current){item=current;confirmed=confirmation();}
+    !view.canSubmit(form,formKey) || current!==view.openItem || !form.isConnected || view.rowFading(key)) return;
    const buttonAction=submitter?.value || 'tell';
+   if(buttonAction==='top'){
+    if(submitter.disabled || closingListForms.has(form) || topSavesDuringSend.has(key)) return;
+    if(form.dataset.sending){void saveTopDuringSend(submitter);return;}
+   }
+   if(cardSubmitBlocked(form)) return;
+   if(item!==current){item=current;confirmed=confirmation();}
    const parkForDelivery=buttonAction==='park-until-delivered',preset=Boolean(submitter?.dataset.laterPreset);
    const parks=buttonAction==='park' || parkForDelivery || preset;
    const action=buttonAction==='park' && scheduleEditor?.words() ? 'schedule'
     : buttonAction==='unpark' && scheduleEditor?.scheduled ? 'unschedule' : preset ? 'park' : buttonAction;
    const questionRead=action==='read' && current.dataset.questionItem!==undefined;
+   const closesItem=action==='remove' ||
+    (questionRead && current.dataset.questionItem===questionFromNate && current.dataset.state==='Answered');
    const saveAttempt=questionRead ? newSaveAttempt() : '';
    if(questionRead && view===tableView && studioQuestionUpdateIsPending(current)) return;
    if(action==='question' && view===tableView && studioQuestionUpdateIsPending(current)){
@@ -5161,6 +5222,8 @@ function bindFeedbackForm(form,view=tableView){
    let restoreLink;
    const submission=view.preserveRecordRowTop(()=>{
     setCardSubmitting(form,true,recordDetails(item));
+    if(closesItem) closingListForms.add(form);
+    else if(topButton && !changesPriority) topButton.disabled=topSavesDuringSend.has(key);
     showActionFailure(notice);
     if(action==='remove' && schedule?.scope!=='this'){
      item.dataset.state='Closed';
@@ -5296,6 +5359,7 @@ function bindFeedbackForm(form,view=tableView){
     saved=true;
     removeConfirmedClosed=action==='remove' && result?.item_state==='Closed';
     if(clearsPriority) return;
+    if(action==='top') showSavedTopBands(result);
     if(result.words_receipt){
      void checkActionWords(item,submission,data,{check:result.delivery});
     }else if(result.send_failure && carriesActionWords){
@@ -5475,6 +5539,7 @@ function bindFeedbackForm(form,view=tableView){
     if(hold.restore()) view.applyAction();
     if(!rejectsRepair && (saved || refused)) unconfirmed.delete(attempt);
     view.preserveRecordRowTop(()=>{
+     closingListForms.delete(form);
      if(latestRequest() && (removeConfirmedClosed || (clearsPriority && saved)))
       clearItemPriorityDisplay(item,data.get('keeper'));
      if(!clearsAwaitingSnapshot.has(key)){
@@ -5485,6 +5550,8 @@ function bindFeedbackForm(form,view=tableView){
        delete form.dataset.sending;
        controls.querySelectorAll('button').forEach(button=>button.disabled=true);
       }else setCardSubmitting(form,false,controls);
+      const top=controls.querySelector('button[value=top]');
+      if(top && topSavesDuringSend.has(key)) top.disabled=true;
       (controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();
      }
      if(!stale){
@@ -6081,9 +6148,16 @@ function hideReviewCard(card){
 function reopenReturnedReview(){
  if(!activeReview && !activeListCard && returnedReviews.length) showReviewCard(returnedReviews.shift());
 }
+function versionListHasWork(){
+ return Boolean(saving || tagUndos.size || reviewDialog.querySelector('iframe[data-saving]'));
+}
 function versionListBusy(){
- return Boolean(saving || tagUndos.size || reviewDialog.querySelector('iframe[data-saving]') ||
+ return Boolean(versionListHasWork() ||
   document.querySelector('dialog[open]:not([data-version-list-dialog])'));
+}
+function publishVersionCardIdle(){
+ if(versionHost?.hidden && !versionListHasWork())
+  versionHost.dispatchEvent(new Event('version-card-idle'));
 }
 function closeReviewCard(){
  const card=activeReview;
@@ -6336,13 +6410,23 @@ document.addEventListener('click',event=>{
 });
 tableView.place();
 tableView.bind();bindListControls();tableView.apply(true);
+content.addEventListener('keydown',event=>{
+ if(event.key!=='Escape' || event.defaultPrevented || event.isComposing || document.querySelector('dialog[open]') ||
+    window.frameElement?.closest('dialog[open]')) return;
+ const item=tableView.openItem;
+ if(!item || item.hidden || recordFromDetail(event.target)!==item ||
+    event.target.closest('[role="menu"],[role="listbox"],[popover]')) return;
+ event.preventDefault();
+ tableView.closeCard(item.dataset.key);
+ tableView.apply();
+});
 if(versionHost && tableView.openItem?.dataset.key===versionItem){
  const dialog=document.createElement('dialog'),header=document.createElement('header'),close=document.createElement('button');
  dialog.dataset.listReviewDialog='';dialog.dataset.versionListDialog='';
  dialog.setAttribute('aria-label','List item');
  close.type='button';close.className='list-review-close';close.dataset.close='';close.textContent='Close';
  header.append(close);content.before(dialog);dialog.append(header,content);
- const dismiss=()=>{if(!versionListBusy()) versionHost.dispatchEvent(new Event('version-card-closed'));};
+ const dismiss=()=>versionHost.dispatchEvent(new Event('version-card-closed'));
  bindConsoleDialog(dialog,dismiss);
  dialog.addEventListener('keydown',event=>{
   if(event.key==='Escape' && !event.defaultPrevented){event.preventDefault();dismiss();}
@@ -6356,9 +6440,14 @@ if(versionHost && tableView.openItem?.dataset.key===versionItem){
   versionHost.dispatchEvent(new CustomEvent('version-card-target',{detail:key}));
  },{capture:true});
  document.versionListBusy=versionListBusy;
+ document.versionListHasWork=versionListHasWork;
  const publish=()=>versionHost.dispatchEvent(new CustomEvent('version-card-item',{
   detail:reviewDialog.open ? '' : versionItem}));
  new MutationObserver(publish).observe(reviewDialog,{attributes:true,attributeFilter:['open']});
+ new MutationObserver(publishVersionCardIdle).observe(reviewDialog,{
+  subtree:true,childList:true,attributes:true,attributeFilter:['data-saving'],
+ });
+ versionHost.addEventListener('version-card-shown',publish);
  const toggle=tableView.openItem.querySelector('.list-toggle');
  toggle.disabled=true;
  dialog.showModal();publish();

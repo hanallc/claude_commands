@@ -134,7 +134,7 @@ def published_console_page(root: Path, path: str) -> str:
 CONSOLE_DOCUMENTS = {
     accounts_page.PAGE_PATH: "accounts", images.PAGE_PATH: "images", list_page.PAGE_PATH: "list",
     review_page.PAGE_PATH: "review", f"/console/{change_page.REBUILDS_NAME}": "rebuilds",
-    placement_disk.PAGE_PATH: "placement_disk", studio_page.PAGE_PATH: "list",
+    placement_disk.PAGE_PATH: "placement_disk", settings_page.PAGE_PATH: "settings", studio_page.PAGE_PATH: "list",
 }
 
 # Keep the old action path for open tabs and held sends.
@@ -1637,8 +1637,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 print(f"review-links settings: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>Settings is not available.</p>", "Settings"))
             else:
-                self.html_response(200, content, content_security_policy="default-src 'self'; script-src 'unsafe-inline'; "
-                                   + "style-src 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'")
+                self.html_response(200, owned_document(content, "settings"),
+                                   content_security_policy="default-src 'self'; script-src 'unsafe-inline'; "
+                                   + "style-src 'unsafe-inline'; img-src 'self' blob:; frame-ancestors 'self'; base-uri 'none'")
             return None
         if route.path == "/console/for-you.json":
             extra: dict[str, object] = {}
