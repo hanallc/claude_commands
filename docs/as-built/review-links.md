@@ -1812,6 +1812,9 @@ Answers includes an ordinary unparked item with an unread answer to Nate's quest
 Mark read clears the unread mark and applies the chip for the saved state.
 Parked includes items with an active park, no unread answer, and no open Go request.
 An unread answer on an ordinary parked item shows under Needs me until Mark read returns it to Parked.
+A question that Nate asks after the latest park is different: the item acts as unparked until Mark read.
+It shows under Producer answering, then under Answers, and Mark read returns it to Parked.
+The log order decides which came first.
 Needs me includes items with an open Go request.
 It also includes each unparked item with an unread delivery release.
 Producer answering includes each unparked item with an open question that waits for the producer.
@@ -2193,7 +2196,8 @@ A new Ask on a Closed item is refused.
 An Ask with a saved request ID can resume its existing attempt.
 A replay after a confirmed failure returns the saved result without sending again.
 After a confirmed failure, Ask requires a new request ID to start a new attempt for the same question.
-An item with an active park stays in Parked while it waits for its first answer.
+An item parked after its question stays in Parked while it waits for its first answer.
+An item asked after its park shows under Producer answering while it waits.
 A signed Unpark request from an earlier page can clear parking while the item waits for an answer.
 That request moves the item to Producer answering and shows its confirmation next to Show.
 An unread answer appears in the panel with the question, both times, and an Unread mark.

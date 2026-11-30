@@ -1637,7 +1637,7 @@ def title_controls(entry: ListRecord, secret: str, row_id: str) -> str:
 
 def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
               reviews: ReviewDisplay, *, owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
-              open_question: bool, open_ask: bool, visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
+              open_question: bool, asked_after_park: bool = False, open_ask: bool, visibility: the_list.WaitingForAnswer | the_list.QuestionAttention,
               unread_answers: frozenset[the_list.UnreadAnswerId],
               schedule: DisplayedSchedule, mark: TopPriorityMark, routing: the_list.ListQuestionRouting, selected_tags: frozenset[str],
               hidden: bool = False, linked_items: str = "") -> str:
@@ -1662,7 +1662,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "keeper-produces": str(item.producer == entry.keeper).lower(), "state": item.state.value,
         "unread": str(unread).lower(), "parked": parking, "waiting-for-answer": str(waiting).lower(),
         "open-question": str(open_question).lower(), "unread-delivery": str(the_list.unread_delivery(item)).lower(),
-        "open-followup": str(open_followup).lower(),
+        "open-followup": str(open_followup).lower(), "asked-after-park": str(asked_after_park).lower(),
         "unread-answer": str(bool(unread_answers)).lower(), "open-ask": str(open_ask).lower(),
         "title": search_text.title, "owner-name": search_text.owner, "request-words": search_text.request,
         "order": str(index), "sort-values": json.dumps(values, ensure_ascii=False),
@@ -1858,6 +1858,7 @@ class SavedActionState(TypedDict):
     waiting_for_answer: str
     open_question: str
     open_followup: NotRequired[str]
+    asked_after_park: NotRequired[str]
     open_ask: str
     unread_delivery: NotRequired[str]
     unread_answer: NotRequired[str]
@@ -1934,6 +1935,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                                "waiting_for_answer": str(waiting).lower(),
                                "open_question": str(open_question).lower(),
                                "open_followup": str(the_list.has_open_followup(item)).lower(),
+                               "asked_after_park": str(parked and the_list.asked_after_park(item)).lower(),
                                "open_ask": str(open_ask).lower(),
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
                                "unread_answer": str(bool(unread_answers)).lower()}
@@ -3122,7 +3124,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                       else the_list.QuestionAttention())
         unread_answers = the_list.unread_answer_ids(entry.item)
         open_ask = bool(the_list.answerable_asks(entry.item, members))
-        chip = list_chip(entry.item.state, parked=parked, open_question=open_question, open_ask=open_ask,
+        asked_after_park = parked and the_list.asked_after_park(entry.item)
+        chip = list_chip(entry.item.state, parked=parked and not asked_after_park, open_question=open_question,
+                         open_ask=open_ask,
                          open_followup=the_list.has_open_followup(entry.item),
                          waiting_for_answer=isinstance(visibility, the_list.WaitingForAnswer),
                          report=isinstance(entry.item.report, the_list.ListReport),
@@ -3151,7 +3155,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             row_reviews = LinkedReviewRead.AFTER_RENDER
             deferred_links = True
         row = item_rows(entry, names, today, index, secret, row_reviews, owner_cell=owner_cell, owner_sort=owner_sort,
-                        search_text=search_text, parked=parked, open_question=open_question, open_ask=open_ask, visibility=visibility,
+                        search_text=search_text, parked=parked, asked_after_park=asked_after_park,
+                        open_question=open_question, open_ask=open_ask, visibility=visibility,
                         unread_answers=unread_answers, schedule=schedule, mark=mark, routing=routing, selected_tags=selection.tags,
                         hidden=not (visible or linked), linked_items=linked_items_html(entry, linked_records, secret))
         if linked:
@@ -3993,7 +3998,7 @@ const chipFor=data=>{
  const unreadAnswer=(native || data.unread==='true') && data.unreadAnswer==='true';
  const index=256*native+128*Boolean(data.report)+64*(data.openAsk==='true')+32*unreadAnswer+
   16*(data.unreadDelivery==='true')+8*(data.openQuestion==='true')+4*(data.waitingForAnswer==='true')+
-  2*(data.openFollowup==='true')+Number(isParked(data));
+  2*(data.openFollowup==='true')+Number(isParked(data) && data.askedAfterPark!=='true');
  const chip=shows[chipsByState[data.state]?.[index]];
  if(data.state!=='Closed' || chip==='answers') return chip;
 };
@@ -5148,13 +5153,14 @@ function bindFeedbackForm(form,view=tableView){
   showListReadFailure(notice,linkedReviewDrafts.get(key));
   const waitingForm=form.hasAttribute('data-waiting-actions');
   const zone=content.dataset.zone;
-  const confirmation=()=>({state:item.dataset.state,parked:item.dataset.parked,
+  const confirmation=()=>({state:item.dataset.state,parked:item.dataset.parked,askedAfterPark:item.dataset.askedAfterPark,
    unread:item.dataset.unread==='true',unreadDelivery:item.dataset.unreadDelivery,unreadAnswer:item.dataset.unreadAnswer,
    unreadSort:JSON.parse(item.dataset.sortValues)[7]});
   let confirmed=confirmation();
   const syncConfirmed=(metadataOnly=false)=>{
    item.dataset.state=confirmed.state;
    item.dataset.parked=confirmed.parked;
+   if(confirmed.askedAfterPark!==undefined) item.dataset.askedAfterPark=confirmed.askedAfterPark;
    item.dataset.unreadDelivery=confirmed.unreadDelivery;
    item.dataset.unreadAnswer=confirmed.unreadAnswer;
    if(!metadataOnly && unpark) unpark.hidden=confirmed.state!=='Scheduled' && (!isParked(confirmed) || confirmed.state==='Closed');
@@ -5223,6 +5229,7 @@ function bindFeedbackForm(form,view=tableView){
    }
    if(['true','false'].includes(result.open_question)) item.dataset.openQuestion=result.open_question;
    if(['true','false'].includes(result.open_followup)) item.dataset.openFollowup=result.open_followup;
+   if(['true','false'].includes(result.asked_after_park)) item.dataset.askedAfterPark=result.asked_after_park;
    if(['true','false'].includes(result.open_ask)) item.dataset.openAsk=result.open_ask;
    const questionNote=item.querySelector('[data-open-question-note]');
    if(item.dataset.openQuestion==='true'){
@@ -5550,7 +5557,10 @@ function bindFeedbackForm(form,view=tableView){
      unpark.hidden=true;
      syncUnread(item,form,false,0);
     }
-    if(parks && action!=='schedule') item.dataset.parked=parkForDelivery ? deliveryParking : 'true';
+    if(parks && action!=='schedule'){
+     item.dataset.parked=parkForDelivery ? deliveryParking : 'true';
+     item.dataset.askedAfterPark='false';
+    }
     if(clearsUnread) item.dataset.unread='false';
     if(heldSave) item.dataset.undoPending='true';
     if(releasesLink) restoreLink=view.releaseLink(key);
