@@ -8383,7 +8383,9 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                         raise OSError('fixture delivery completion failed')
                     write(target, content, mode=mode)
 
-                def reject_feedback(recipient: staff.StaffId, sender: str, message: str, *, key: str = "") -> None:
+                def reject_feedback(recipient: staff.StaffId, sender: str, message: str, *, key: str = "",
+                                    urgent: bool = False) -> None:
+                    self.assertFalse(urgent)
                     nonlocal original_sends
                     if message == original_message:
                         original_sends += 1
@@ -8427,7 +8429,9 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 write = atomic_file.write_bytes_atomic
                 seen: list[str] = []
 
-                def relay(_address: str, _sender: str, message: str, *, key: str, recipient_key: str) -> None:
+                def relay(_address: str, _sender: str, message: str, *, key: str, recipient_key: str,
+                          urgent: bool = False) -> None:
+                    self.assertFalse(urgent)
                     self.assertTrue(recipient_key)
                     seen.append(key)
                     if key not in sent:

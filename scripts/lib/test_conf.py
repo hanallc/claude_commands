@@ -881,6 +881,15 @@ conf_reads.record('disabled')
                 if damage == "directory":
                     self.path.rmdir()
 
+    def test_keys_name_the_recovered_file_without_a_value_check(self) -> None:
+        self.history()
+        self.commit("host=mac\n# one of: a b\nchoice=bad\n")
+        _ = self.path.write_bytes(b"host=\xff\n")
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(conf.read("example").keys(), ("host", "choice"))
+            with self.assertRaises(conf.Unusable):
+                _ = conf.read("example").values()
+
     def test_map_refuses_when_no_committed_file_decodes(self) -> None:
         for history in (False, True):
             with self.subTest(history=history):

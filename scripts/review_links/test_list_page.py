@@ -4241,7 +4241,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  const ask=form.querySelector('[value="question"]');
  check(submit.getAttribute('aria-description')==='Mark read closes this question.','Mark read explains when it closes a question.');
  check(ask.disabled && !submit.disabled,'Only Ask a follow-up needs words.');
- check(ask.textContent==='Ask a follow-up' && sendReceiver(ask)==='sdlc','Ask a follow-up shows the assignee.');
+ check(ask.textContent==='Ask a follow-up' && sendReceiver(ask)==='morty','Ask a follow-up names the keeper.');
  document.querySelector('[data-list]').dataset.undoSeconds='0';
  const originalFetch=window.fetch.bind(window);
  let posts=0;
@@ -4957,6 +4957,56 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_ask_followup_names_the_producer(self) -> None:
+        self.file_answered_studio_question()
+        _ = the_list.update(MORTY.id, "L1", {"producer": DWIGHT.id}, source="fixture")
+        with (patch.object(the_list.ListQuestionRouting, "_available", return_value=True),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const item=row(1);
+ item.querySelector('.list-toggle').click();
+ await paint();
+ const ask=recordDetails(item).querySelector('[data-question-read] [value="question"]');
+ check(sendReceiver(ask)==='dwight','Ask a follow-up names the item producer.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_saved_followup_updates_producer_answering(self) -> None:
+        self.file_answered_studio_question()
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
+ const count=value=>show(value).dataset.filterCount;
+ const item=row(1);
+ check(count('answers')==='1' && count('producer-answering')==='0','Start with one answer.');
+ item.querySelector('.list-toggle').click();
+ const form=recordDetails(item).querySelector('[data-question-read]');
+ const fetchPage=window.fetch.bind(window);
+ window.fetch=(url,options)=>{
+  if((options?.method ?? 'GET')==='GET' && String(url).split('?')[0]===location.pathname)
+   return Promise.reject(new Error('Use the action response for this test.'));
+  return fetchPage(url,options);
+ };
+ const words=form.elements.words;
+ words.value='What fits on a phone?';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="question"]').click();
+ await until(()=>item.dataset.openFollowup==='true');
+ await paint();
+ check(count('answers')==='0','Remove the row from the Answers count.');
+ check(count('questions')==='0','Keep the Questions count at zero.');
+ check(count('producer-answering')==='1','Count the row under Producer answering.');
+ check(item.querySelector('[data-open-question-note]')?.textContent==='Producer answering',
+  'Show the Producer answering note after the save.');
+ show('producer-answering').click();
+ await paint();
+ check(!item.hidden,'Show the row under Producer answering.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_only_answered_questions_show_ask_a_follow_up(self) -> None:
         _ = self.studio_team_question()
         self.file_answered_studio_question()
@@ -4967,7 +5017,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  answer.querySelector('.list-toggle').click();
  await paint();
  const followUp=recordDetails(answer).querySelector('[data-question-read] [value="question"]');
- check(followUp.textContent==='Ask a follow-up' && followUp.getAttribute('aria-label')==='Ask a follow-up, sdlc',
+ check(followUp.textContent==='Ask a follow-up' && followUp.getAttribute('aria-label')==='Ask a follow-up, morty',
   'The answered row names the follow-up button.');
  document.querySelector('[data-filter-row="show"] [data-filter-value="questions"]').click();
  await paint();
@@ -5032,7 +5082,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         item = self.studio_team_question()
         alerted = threading.Event()
 
-        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> None:
+        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> None:
             self.assertTrue(key.startswith("review:"))
             if recipient == DWIGHT.id:
                 raise RuntimeError("The owner is offline.")
@@ -5065,7 +5115,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         tries = conf.read("review_links").whole("delivery_tries")
         keys: list[str] = []
 
-        def send_pending(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> str:
+        def send_pending(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> str:
             keys.append(key)
             if len(keys) == tries:
                 pending.set()
@@ -5204,7 +5254,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         _ = the_list.update(MORTY.id, source.id, {"related_to": (item.number,)}, source="morty")
         alerted = threading.Event()
 
-        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> None:
+        def send(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> None:
             self.assertTrue(key.startswith("review:"))
             if recipient == DWIGHT.id:
                 raise RuntimeError("The owner is offline.")
@@ -8072,7 +8122,7 @@ window.fetch=(url,options)=>{
                 recover = False
 
                 def send(recipient: staff.StaffId, _sender: str, message: str, *,
-                         key: str) -> Literal["pending", "skipped"] | None:
+                         key: str, **_options: bool) -> Literal["pending", "skipped"] | None:
                     self.assertTrue(message.endswith(words))
                     if not recover:
                         if recipient == OWNER.id and scenario.startswith("owner failed"):
@@ -13335,7 +13385,7 @@ window.fetch=async(_url,options)=>{
                                include_detail=include_detail, top_priority=top_priority)
 
         def send(recipient: staff.StaffId, _sender: str, message: str, *,
-                 key: str) -> Literal["pending", "skipped"] | None:
+                 key: str, **_options: bool) -> Literal["pending", "skipped"] | None:
             if tell_after_failure and message.endswith(tell_words):
                 self.assertEqual(recipient, DWIGHT.id)
                 tells.append(message)
@@ -14582,7 +14632,8 @@ const park=preset=>card=>{
         tries = conf.read("review_links").whole("delivery_tries")
         attempts: dict[tuple[staff.StaffId, str], int] = {}
 
-        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str) -> Literal["pending"] | None:
+        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str,
+                 **_options: bool) -> Literal["pending"] | None:
             delivery = recipient, key
             attempts[delivery] = attempts.get(delivery, 0) + 1
             pending_tries = tries if "Words for second Park." in message else int(
@@ -16308,7 +16359,9 @@ window.fetch=async(_path,options={})=>{
         self.assertEqual(the_list.feedback_requests(the_list.load(MORTY.id, item.id)),
                          {key: replace(value, state="sent") for key, value in the_list.feedback_requests(saved).items()})
         delivery = list_page.submit(root, urlencode(self.fields(item, "remove")))
-        def fail_message(recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> None:
+        def fail_message(recipient: staff.StaffId, _sender: str, _message: str, *, key: str,
+                         urgent: bool = False) -> None:
+            self.assertFalse(urgent)
             self.assertTrue(key.startswith("review:"))
             if recipient == MORTY.id:
                 raise RuntimeError("fixture offline")
@@ -16393,7 +16446,7 @@ window.fetch=async(_path,options={})=>{
         other = self.add("Mark this item read")
         delivery = list_page.submit(root, urlencode(self.fields(item, "tell", words="Keep these words.")))
         entered, release = threading.Event(), threading.Event()
-        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> None:
+        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> None:
             self.assertTrue(key.startswith("review:"))
             entered.set()
             if not release.wait(TEST_HANG_GUARD_SECS):

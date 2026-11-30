@@ -135,7 +135,7 @@ Other options include `--permanent`, `--account`, `--model`, `--port`, `--resume
 `scripts/lib/conf.py` owns Python reads of `config/*.conf`.
 `conf.read(file) -> ConfigRead` reads and parses one file for a pass.
 Callers pass that read to helpers instead of reading each setting again.
-`ConfigRead` provides `text`, `number`, `whole`, `words`, `values`, and `origin(key, convert)`.
+`ConfigRead` provides `text`, `number`, `whole`, `words`, `values`, `keys` and `origin(key, convert)`. `keys()` names each key, from the recovered file when the live file is unreadable, and checks no value.
 `UseConfiguredValue.CURRENT` selects a fresh read when a helper receives no operation read.
 It lives beside `ConfigRead` in `conf.py`.
 Helpers use `ConfigRead | UseConfiguredValue` with that named default.

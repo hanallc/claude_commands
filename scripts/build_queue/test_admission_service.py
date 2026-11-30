@@ -5373,6 +5373,7 @@ class PlacementRestartTests(unittest.TestCase):
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, placement_request, publish_candidate, assignment_for, adopt_assignment, consume_permission,
         )
+        from scripts.mac_test.claim_state import RepositoryScope
 
         for version in (1, 2):
             with self.subTest(version=version), PlacementFixture() as fixture:
@@ -5392,9 +5393,10 @@ class PlacementRestartTests(unittest.TestCase):
                     reply, = fixture.connect(message).replies()
                     self.assertIsInstance(reply, wire.Wait)
                 pending = placement_request(fixture, since=fixture.clock.now() - 25)
-                consumed = placement_request(fixture, since=fixture.clock.now() - 10)
+                consumed = placement_request(fixture, since=fixture.clock.now() - 10, scope=RepositoryScope("other"))
                 _ = publish_candidate(fixture, pending)
                 pending_assignment = assignment_for(fixture, pending)
+                _ = publish_candidate(fixture, consumed)
                 consumed_assignment = assignment_for(fixture, consumed)
                 claim = adopt_assignment(fixture, consumed, consumed_assignment)
                 consume = consume_permission("first-consumption", consumed_assignment, claim)

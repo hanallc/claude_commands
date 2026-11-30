@@ -942,7 +942,7 @@ class ImagesTests(ImagesFixture):
                 producer_online = action == "approved"
 
                 def receive(recipient: str, _sender: str, message: str, *, key: str,
-                            recipient_key: str) -> Literal["skipped"] | None:
+                            recipient_key: str, **_options: bool) -> Literal["skipped"] | None:
                     saved = the_list.load(morty.id, item.id)
                     self.assertIs(saved.state, the_list.ItemState.DELIVERED if action == "approved"
                                   else the_list.ItemState.WORKING)
@@ -994,7 +994,8 @@ class ImagesTests(ImagesFixture):
         calls: list[tuple[str, str]] = []
         online = False
 
-        def send(_recipient: str, _sender: str, message: str, *, key: str, recipient_key: str) -> None:
+        def send(_recipient: str, _sender: str, message: str, *, key: str,
+                 recipient_key: str, **_options: bool) -> None:
             calls.append((recipient_key, key))
             self.assertIn("Keep these words.", message)
             if recipient_key == self.owner_id():
@@ -1022,7 +1023,7 @@ class ImagesTests(ImagesFixture):
         calls: list[tuple[str, str]] = []
 
         def send(_recipient: str, _sender: str, _message: str, *, key: str,
-                 recipient_key: str) -> Literal["pending"] | None:
+                 recipient_key: str, **_options: bool) -> Literal["pending"] | None:
             calls.append((recipient_key, key))
             return "pending" if recipient_key == producer.id and not online else None
 
@@ -1396,7 +1397,8 @@ class ImageQuestionTests(ImagesFixture):
                 self.assertEqual(console.news(self.root, pages, 'changes'), ())
 
                 def answer_during_delivery(recipient: str, sender: str, message: str, *,
-                                           key: str, recipient_key: str) -> None:
+                                           key: str, recipient_key: str, urgent: bool = False) -> None:
+                    self.assertFalse(urgent)
                     self.assertTrue(key.startswith("review:"))
                     self.assertEqual(recipient_key, self.owner_id())
                     images.answer_question(self.root, record['id'], 'Q1', 'The gate passed.')
@@ -1451,7 +1453,7 @@ class ImageQuestionTests(ImagesFixture):
         outcomes: Iterator[Literal["pending", "skipped"]] = iter(("pending", "pending", "pending", "skipped"))
 
         def send(_recipient: str, _sender: str, _message: str, *, key: str,
-                 recipient_key: str) -> Literal["pending", "skipped"]:
+                 recipient_key: str, **_options: bool) -> Literal["pending", "skipped"]:
             self.assertEqual(recipient_key, self.owner_id())
             attempts.append(key)
             return next(outcomes)
@@ -2721,7 +2723,8 @@ class ImagesServerTests(ImagesFixture):
         self.assertNotIn("the owner did not get", answer.decode())
         self.assertEqual(self.sent, [])
 
-        def send(_recipient: str, _sender: str, _message: str, *, key: str, recipient_key: str) -> None:
+        def send(_recipient: str, _sender: str, _message: str, *, key: str,
+                 recipient_key: str, **_options: bool) -> None:
             self.assertTrue(key)
             if recipient_key == producer.id:
                 raise RuntimeError("producer offline")
@@ -2797,7 +2800,7 @@ class ImagesServerTests(ImagesFixture):
         hold_path = f"{send_hold.HOLD_PATH}/{receipt['hold']}"
         calls: list[tuple[str, str]] = []
 
-        def send(_target: str, _sender: str, message: str, *, key: str, recipient_key: str) -> None:
+        def send(_target: str, _sender: str, message: str, *, key: str, recipient_key: str, **_options: bool) -> None:
             calls.append((recipient_key, key))
             self.assertIn(words, message)
             if recipient_key == producer.id:
@@ -2825,7 +2828,8 @@ class ImagesServerTests(ImagesFixture):
         calls: list[tuple[str, str]] = []
         online = False
 
-        def send(_recipient: str, _sender: str, message: str, *, key: str, recipient_key: str) -> None:
+        def send(_recipient: str, _sender: str, message: str, *, key: str,
+                 recipient_key: str, **_options: bool) -> None:
             calls.append((recipient_key, key))
             self.assertIn(words, message)
             if recipient_key == producer.id and not online:
