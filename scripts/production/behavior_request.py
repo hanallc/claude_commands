@@ -5,7 +5,9 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime
 import json
+import os
 from pathlib import Path
+import pwd
 import re
 import subprocess
 from typing import cast
@@ -147,7 +149,10 @@ def _prompt_words(content: object, moment: datetime) -> Iterator[NateWords]:
 
 def transcript_words(path: Path) -> Iterator[NateWords]:
     source = transcripts.transcript_source(path).resolve()
-    if not any(source.parent.parent == (config / "projects").resolve() for config in transcripts.config_dirs()):
+    projects = source.parent.parent
+    account = projects.parent
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    if projects.name != "projects" or not account.name.startswith(".claude") or account.parent != home:
         return
     if not source.is_file():
         return

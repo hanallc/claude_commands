@@ -49,7 +49,7 @@ from scripts.lib.transcripts import open_transcript
 from scripts.lib.resume_message import BusyPass, IdleWorker, NoOwnPass, NO_OWN_PASS, PaneWorkerResume, ResumeWorkers, Unavailable, launcher_prompt, resume_message
 from scripts.lib.resume_message import UnsubmittedAssignment as UnsubmittedAssignment
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt
-from scripts.production import display_cells, session_staff, staff, worker_admission
+from scripts.production import display_cells, holds, session_staff, staff, worker_admission
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
 from scripts.whoami import quota_state
 
@@ -2531,19 +2531,33 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
             except (OSError, ValueError, ProductionPathsError, staff.StaffRefused, staff.StaffUnreadable) as error:
                 print(error, file=sys.stderr)
                 return ExitCode.REFUSED
-        needs_team = False
-        if not enrolled and not name and role in ("impl", "fix", "review", "test"):
+        default_roles: tuple[WorkerRole, ...] = ("impl", "fix", "review", "test")
+        filled_team_roles: list[Path] = []
+        if not enrolled and not name and role in default_roles:
             needs_team = not any(isinstance(worker_panes.dispatch_role(row), str) for row in rows)
-        if needs_team:
             names = {row.name for row in rows}
-            for default_role in ("impl", "fix", "review", "test"):
-                if default_role in names or default_role == role:
+            team = staff.record_path().parent / "deferred-team" / parent
+            for default_role in default_roles:
+                marker = team / default_role
+                deferred = marker.is_file()
+                if default_role == role or default_role in names:
+                    if deferred:
+                        filled_team_roles.append(marker)
+                    continue
+                if not deferred and not needs_team:
+                    continue
+                if held := worker_panes.start_hold(partial(worker_panes.resume_launch_kind, default_role, None)):
+                    team.mkdir(parents=True, exist_ok=True)
+                    marker.touch()
+                    print(f"worker.py: {default_role}: {held.refusal()}", file=sys.stderr)
                     continue
                 before = rows_before_launch()
                 with redirect_stderr(io.StringIO()) as diagnostics:
                     result = worker_panes.start_or_resume(parent, WorkerName.parse(default_role), default_role)
                 if isinstance(result, worker_panes.OpenWorker):
                     arm_launch_cleanup(cleanup, before, result)
+                    if deferred:
+                        filled_team_roles.append(marker)
                     print(diagnostics.getvalue(), end="", file=sys.stderr)
                     continue
                 with ExitStack() as failed:
@@ -2620,6 +2634,13 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
             new_pass_instance_id=new_pass_instance_id, notices=notices, availability=availability)
         if result is DispatchSubmission.SUBMITTED:
             _ = cleanup.pop_all()
+            for marker in filled_team_roles:
+                if marker.name == role and chosen.value != role:
+                    continue
+                try:
+                    marker.unlink(missing_ok=True)
+                except OSError as error:
+                    print(f"warning: cannot remove {marker}: {error}", file=sys.stderr)
         return result
 
 
@@ -3176,12 +3197,13 @@ def _restore_worker_pane(parent: StaffId, row: staff.StaffRow, hold: worker_pane
 
 @dataclass(frozen=True)
 class ParkedRestoreRequest:
-    """Apply a restore account and report panes that its reap opens."""
+    """Apply the restore account and report the reap's worker start results."""
 
     workers: frozenset[StaffId]
     account: worker_panes.ConfiguredWorkerAccount | worker_panes.DestinationWorkerAccount | accounts.AccountSelection
     started_panes: dict[StaffId, str]
     codex: herdr.CodexConversations | herdr.CodexLaunchRead
+    held_workers: dict[StaffId, holds.Hold] = field(default_factory=dict)
 
 
 class RestoreFromRunEvent(Enum):
@@ -3216,13 +3238,21 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
     if quota_state.no_worker_mode() and policy.settings.kind == "codex":
         return False
     request = _parked_restore_request.get()
-    if not isinstance(request, ParkedRestoreRequest) or row.id not in request.workers:
+    restore_request = request if isinstance(request, ParkedRestoreRequest) and row.id in request.workers else None
+    account = restore_request.account if restore_request is not None else worker_panes.ConfiguredWorkerAccount.CURRENT
+    if held := worker_panes.start_hold(lambda: policy.settings.kind, account):
+        if restore_request is None:
+            print(f"{row.name}: {held.refusal()}", file=sys.stderr)
+        else:
+            restore_request.held_workers[row.id] = held
+        return False
+    if restore_request is None:
         result = _restore_worker_pane(parent, row, hold, selection=selection, policy=policy)
     else:
         result = _restore_worker_pane(parent, row, hold, selection=selection, policy=policy,
-                                      account=request.account, codex=request.codex)
+                                      account=account, codex=restore_request.codex)
         if isinstance(result, worker_panes.OpenWorker):
-            request.started_panes[row.id] = result.pane
+            restore_request.started_panes[row.id] = result.pane
     return startup_result(WorkerName.parse(row.name), result) == ExitCode.OK
 
 
@@ -3353,6 +3383,10 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         for previous in states:
             state = previous
             name = previous.row.name
+            if (held := request.held_workers.get(state.row.id)) is not None and state.row.id not in reaped_panes:
+                reason = held.refusal()
+                failed(state.row, reason, ExitCode.REFUSED, notice=f"{name}: {reason}")
+                continue
             if isinstance(previous, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
                 failed(previous.row, previous.reason)
                 continue
@@ -3530,15 +3564,21 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         if plan.detached:
                             failed(state.row, "No-worker mode keeps this worker stopped",
                                    notice=f"{name}: not resumed: no-worker mode")
-                        elif report is None:
-                            print(f"{name}: not resumed: no-worker mode")
-                        else:
+                        elif isinstance(report, RestoreReport):
                             report.skipped[state.row.id] = "No-worker mode keeps this worker stopped"
+                        else:
+                            print(f"{name}: not resumed: no-worker mode")
                         continue
                     resume = _resume_launcher
                     if not isinstance(state, worker_panes.OpenWorker):
+                        role = worker_panes.dispatch_role(state.row)
+                        if held := worker_panes.start_hold(partial(worker_panes.resume_launch_kind, role, state.row),
+                                                           launch_account):
+                            reason = held.refusal()
+                            failed(state.row, reason, ExitCode.REFUSED, notice=f"{name}: {reason}")
+                            continue
                         before = rows_before_launch()
-                        result = worker_panes.start_or_resume(parent, worker_name, worker_panes.dispatch_role(state.row),
+                        result = worker_panes.start_or_resume(parent, worker_name, role,
                             account=launch_account, lock=hold, runs=runs, codex=codex, selection=selection)
                         arm_launch_cleanup(cleanup, before, result)
                         if not isinstance(result, worker_panes.OpenWorker):
@@ -4095,9 +4135,13 @@ def main(arguments: list[str] | None = None) -> int:
     _ = finishing.add_argument("--lock-fd", type=int, default=-1)
     _ = finishing.add_argument("--started-fd", type=int, default=-1)
     args = parser.parse_args(arguments, namespace=Arguments())
-    if args.command in ("add", "assign") and quota_state.no_worker_mode():
-        print(f"worker.py: {quota_state.NO_WORKER_START}", file=sys.stderr)
-        return ExitCode.REFUSED
+    if args.command in ("add", "assign"):
+        if quota_state.no_worker_mode():
+            print(f"worker.py: {quota_state.NO_WORKER_START}", file=sys.stderr)
+            return ExitCode.REFUSED
+        if held := worker_panes.start_hold(partial(worker_panes.resume_launch_kind, cast(WorkerRole, args.role), None)):
+            print(f"worker.py: {held.refusal()}", file=sys.stderr)
+            return ExitCode.REFUSED
     try:
         if args.command == "finish-dispatch":
             return finish_dispatch(StaffId(args.parent), StaffId(args.worker_id), Path(args.session_dir),

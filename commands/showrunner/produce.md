@@ -164,7 +164,8 @@ Your text to nate while he is away follows this import:
     row holds morty's id.
 - **The showrunner decides, without asking the user:**
   - merges and their order;
-  - holds and landing calls;
+  - holds and landing calls. Only Nate through the holds registry and
+    `quota_alert` can limit worker, Codex or account capacity.
   - which unit ports what;
   - packaging;
   - cargo-berth overlap answers, incursion resolves, orphan retirement and
@@ -221,7 +222,8 @@ Your text to nate while he is away follows this import:
       parent;
     - the order of promotions to a shared destination: the parent of the
       productions promoting;
-    - disk room and quota: the root, always.
+    - disk room and quota: the root, always. This covers disk and quota planning.
+      Worker limits follow the holds registry and `quota_alert`.
   - **Hold the Mac only on nate's explicit request; never reserve it with words.**
     Quote his words with the place and the time.
     A go from nate for a Mac run means a normal queued run, not a Mac hold.
