@@ -1616,8 +1616,7 @@ def peer_snapshot(environment: Mapping[str, str],
                   authority: PeerAuthority | ReadPeerAuthority = READ_PEER_AUTHORITY) -> Roster | PeerNotReached:
     """Read only the peer, decoding states immediately at the ssh boundary."""
     host = remote.other_machine()
-    # The supplied staff document is about 300 KB of JSON; compression sends about one sixth.
-    command = ["ssh", "-o", "BatchMode=yes", "-o", "Compression=yes", host,
+    command = ["ssh", "-o", "BatchMode=yes", host,
                '\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/message/roster.py\" --here --snapshot']
     try:
         # Send only the supplied document. Never consume the caller's stdin.

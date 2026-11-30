@@ -8712,17 +8712,6 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
             return []
         return [cast(dict[str, object], json.loads(line)) for line in self.ssh_log.read_text().splitlines()]
 
-    def ssh_hosts(self) -> set[str]:
-        """Each call's host: the first argument after its -o options."""
-        hosts: set[str] = set()
-        for call in self.ssh_calls():
-            arguments = cast(list[str], call["args"])
-            index = 0
-            while arguments[index] == "-o":
-                index += 2
-            hosts.add(arguments[index])
-        return hosts
-
     def forwarded(self) -> list[list[str]]:
         calls = [cast(list[str], call["args"]) for call in self.ssh_calls()]
         return [shlex.split(call[-1]) for call in calls if "send.py" in call[-1]]
@@ -8896,7 +8885,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual((status, errors), (0, ""), output)
         forwarded = self.forwarded()[-1]
         self.assertEqual(forwarded[forwarded.index("--to") + 1], "session:registry-peer")
-        self.assertEqual(self.ssh_hosts(), {"mac"})
+        self.assertTrue(all(cast(list[str], call["args"])[2] == "mac" for call in self.ssh_calls()))
         self.assertEqual(self.relayed + self.daemon_calls, [])
         status, output, errors = self.run_main("mac", "--machine", "mac", text="Explicit machine")
         self.assertEqual((status, errors), (0, ""), output)
@@ -8919,7 +8908,8 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
                 forwarded = self.forwarded()[-1]
                 self.assertEqual(forwarded[forwarded.index("--to") + 1], address)
                 self.assertIn("--here", forwarded)
-                self.assertEqual(self.ssh_hosts(), {printed["machine"]})
+                self.assertTrue(all(cast(list[str], call["args"])[2] == printed["machine"]
+                                    for call in self.ssh_calls()))
         self.assertEqual(len(self.forwarded()), 3)
         self.assertEqual(self.relayed, [])
         self.assertEqual(self.daemon_calls, [])
