@@ -545,7 +545,24 @@ def write_spot_prices(directory: Path, prices: Sequence[RegionalSpotPrice]) -> N
     write_text_atomic(directory / 'spot-prices.json', json.dumps(document, sort_keys=True) + '\n')
 
 
-def gate_launches_newest_first(directory: Path) -> Iterator[tuple[float, dict[str, object]]]:
+GATE_CLI_CALLS_FIELD = 'aws_cli_calls'
+
+
+@dataclass(frozen=True)
+class GateAwsCliCall:
+    service: str
+    operation: str
+    started_at: float
+    ended_at: float
+
+
+@dataclass(frozen=True)
+class GateAwsCliCallBatch:
+    attempt: str
+    calls: tuple[GateAwsCliCall, ...]
+
+
+def _gate_launch_journal_newest_first(directory: Path) -> Iterator[tuple[float, dict[str, object]]]:
     """Read backwards in 64 KiB blocks. Skip a damaged row. The caller stops the read when it has the rows it needs."""
     try:
         with (directory / 'cloud-gate-launches.jsonl').open('rb') as stream:
@@ -568,6 +585,36 @@ def gate_launches_newest_first(directory: Path) -> Iterator[tuple[float, dict[st
                     yield at, row
     except FileNotFoundError:
         return
+
+
+def _strip_gate_cli_calls(row: dict[str, object]) -> dict[str, object]:
+    _ = row.pop(GATE_CLI_CALLS_FIELD, None)
+    return row
+
+
+def _ordinary_launch_rows(document: str) -> Iterator[dict[str, object]]:
+    for line in document.splitlines():
+        yield _strip_gate_cli_calls(mapping(cast(object, json.loads(line))))
+
+
+def gate_launches_newest_first(directory: Path) -> Iterator[tuple[float, dict[str, object]]]:
+    """Read launch results without offline call timings."""
+    return ((at, _strip_gate_cli_calls(row)) for at, row in _gate_launch_journal_newest_first(directory))
+
+
+def offline_gate_aws_cli_calls(directory: Path) -> Iterator[GateAwsCliCallBatch]:
+    """Read call timings in launch journal order, newest batch first."""
+    for _, row in _gate_launch_journal_newest_first(directory):
+        if GATE_CLI_CALLS_FIELD not in row:
+            continue
+        try:
+            calls = tuple(GateAwsCliCall(text(call, 'service'), text(call, 'operation'),
+                          float(str(call['started_at'])), float(str(call['ended_at'])))
+                          for call in rows(row, GATE_CLI_CALLS_FIELD))
+            if calls and all(isfinite(call.started_at) and isfinite(call.ended_at) for call in calls):
+                yield GateAwsCliCallBatch(text(row, 'attempt'), calls)
+        except (ValueError, KeyError, TypeError, ArithmeticError):
+            continue
 
 
 def recent_gate_launches(directory: Path, since: float) -> tuple[dict[str, object], ...]:
@@ -2455,10 +2502,6 @@ def _launch_index(rows: Iterable[dict[str, object]], prior: _LaunchIndex = _EMPT
     return _LaunchIndex(MappingProxyType(launches), MappingProxyType(counts))
 
 
-def _decode_gate_rows(content: str) -> tuple[dict[str, object], ...]:
-    return tuple(mapping(cast(object, json.loads(line))) for line in content.splitlines())
-
-
 def _fixed_reserve(state: LedgerEvidence, settings: SpendingSettings, costs: CostEstimate,
                    readings: Sequence[ChargeRead], now: int) -> tuple[Decimal, Decimal]:
     if any(is_billed_day(row) and row.period_end <= now for row in readings):
@@ -2575,7 +2618,7 @@ class CostLedger:
 
     def launches(self) -> tuple[dict[str, object], ...]:
         path = self.launch_history_path
-        return _decode_gate_rows(path.read_text()) if path.exists() else ()
+        return tuple(_ordinary_launch_rows(path.read_text())) if path.exists() else ()
 
     def price_gates(self, state: LedgerEvidence, readings: Sequence[ChargeRead], now: int,
                     *, launch_index: _LaunchIndex | None = None, memory: _GatePricing | None = None) -> None:
@@ -3610,7 +3653,7 @@ class GateSpendingReader:
                 if keep_snapshot_on_append and saved is not None and start > 0 and after.grew_from(version):
                     return saved.history
                 raise LedgerUnavailable(f'{path.name} changed during the spending check')
-        current = _SpendingFileRead(version, prior.with_appended_rows(_decode_gate_rows(content.decode())))
+        current = _SpendingFileRead(version, prior.with_appended_rows(tuple(_ordinary_launch_rows(content.decode()))))
         if saved is None and len(versions) == 4:
             del versions[next(iter(versions))]
         versions[path] = _CachedGateJournal(current, (tail + content[-_GATE_JOURNAL_TAIL_BYTES:])[-_GATE_JOURNAL_TAIL_BYTES:])

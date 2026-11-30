@@ -941,6 +941,13 @@ It refuses a booking if the cost files change during the check.
 It reuses closed gate prices and compute intervals for the retired builder when their inputs match.
 It recalculates the current booking, open charges, and bill eligibility for each request.
 The worker reads launch history again before it checks a start or saves costs.
+The worker keeps AWS CLI call times in memory, including times for failed calls.
+The `started_at` field holds the wall-clock start time.
+The `ended_at` field adds the monotonic duration to that start time.
+Each existing launch reply or `finished` row can save those times in `aws_cli_calls`.
+The worker discards times with no later row to save them.
+Examples include an upload failure before launch and a price read that ends after the final row.
+Only the offline reader returns those times.
 The budget check counts each current grant until the worker records its booking.
 The queue reads the registry again when it returns an unused grant or consumes launch permission.
 Prepared copies can run nightly suites and named modules on AWS.
