@@ -4672,6 +4672,36 @@ raise SystemExit(2)
             kept = worktrees.make("origin", "demo", "kept", source)
         self.assertEqual(self.git(kept, "branch", "--show-current"), "demo-kept")
 
+    def commit_and_remove(self, tree: Path, repository: Path) -> str:
+        _ = (tree / "work.txt").write_text("branch work")
+        _ = self.git(tree, "add", "work.txt")
+        _ = self.git(tree, "commit", "-q", "-m", "Branch work")
+        moved = self.git(tree, "rev-parse", "HEAD")
+        _ = self.git(repository, "worktree", "remove", "--force", str(tree))
+        self.assertFalse(os.path.lexists(tree))
+        return moved
+
+    def test_make_again_after_removal_keeps_the_moved_branch(self) -> None:
+        self.layout_fixture()
+        tree = self.make_layout("demo", "probe")
+        moved = self.commit_and_remove(tree, self.home / "rust/origin")
+
+        self.assertEqual(self.make_layout("demo", "probe"), tree)
+
+        self.assertEqual(self.git(tree, "branch", "--show-current"), "demo-probe")
+        self.assertEqual(self.git(tree, "rev-parse", "HEAD"), moved)
+        self.assertEqual((tree / "work.txt").read_text(), "branch work")
+        self.assertEqual(worktree_records.read_record(self.record_path(tree)).base, moved)
+
+    def test_frozen_make_again_refuses_a_moved_branch(self) -> None:
+        self.layout_fixture()
+        source = worktrees.FrozenWorktreeSource(self.repository, self.base)
+        with patch.dict(os.environ, self.environment, clear=True):
+            tree = worktrees.make("origin", "demo", "frozen", source)
+            _ = self.commit_and_remove(tree, self.repository)
+            with self.assertRaisesRegex(ValueError, "the saved worktree branch changed"):
+                _ = worktrees.make("origin", "demo", "frozen", source)
+
     def test_remove_keeps_the_checkout_and_output_when_mounts_cannot_be_verified(self) -> None:
         self.layout_fixture()
         tree = self.make_layout("demo", "probe")
