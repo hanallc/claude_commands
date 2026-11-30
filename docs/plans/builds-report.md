@@ -2061,6 +2061,15 @@ As built:
 - Tests: `memory_page_proof.mjs --running-tip` checks no split words, values inside their columns, one line per label at 1440 px, the charts at the right edge, and a 1440 x 720 window where the tooltip scrolls with no clipped card. `write_page_proof_fixture` also writes `program_memory.json` for the proof.
 - This phase moves the two List 599 commits (44afcc70ee, 355087649f) off the joint tip, without the Build limits table (List 603).
 
+### i221 — An AWS run tooltip shows the time on each machine · status: done
+
+From the user, 2026-11-30 (List 875), via builds: when AWS takes back a spot machine, the run tooltip says so and shows the time on each machine.
+
+- `remote_use` reads `lost_boxes` (attempt, launch, end, AWS end, kept modules) from the run record (aws-l875) and gives the page one `LostMachine` per lost machine.
+- The run tooltip shows one `Machine N` line per machine with its run time, the wait for a new machine and the total. The tooltip lines do not wrap.
+- The `Targets` line (was `Named targets`) shows the Machine column icons.
+- Tests: `test_remote_use`, `test_cloud_gate.CloudRouteTests`, `test_memory_feed` and `test_memory_hover` check the record, the rows and the tooltip text.
+
 ### i226 — The taken bar shows taken memory against the cap line · status: done
 
 From nate (List 891, Images 11-30 15:16 EST): "how does this represent a scenario like i just saw where we have taken 20 GiB of a 13.7 GiB cap - how is that overflow figure calculated - graphically with the callout bars to show that it exceeds the cap line". He approved mockup c19107de9beb at 15:22 EST.
