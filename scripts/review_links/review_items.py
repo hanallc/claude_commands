@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
@@ -931,7 +931,8 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                    kinds: tuple[ReviewType, ...] = QUESTION_TYPES,
                    owner_options: dict[staff.StaffId, str] | None = None,
                    selection: ReviewSelection = ALL_RECORDS, retain_moved_questions: bool = False,
-                   count_shared_legacy: bool = False) -> list[ReviewItem]:
+                   count_shared_legacy: bool = False,
+                   history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL) -> list[ReviewItem]:
     selected = owners or tuple(member for member in members.rows if member.kind == 'producer' or
         member.kind == 'showrunner' and (include_unowned or
             isinstance(member.doc, (staff.LiveDoc, staff.WrappedDoc)) and member.doc.path in documents))
@@ -967,7 +968,8 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                     current = (folder.path,)
         with guard_source(location, sources, skip=(FileNotFoundError,)):
             for folder in record_store.known_folders(record_store.RecordKind.QUESTION, identity, current,
-                                                     document=document, strict=sources is not None, sources=sources):
+                                                     document=document, strict=sources is not None, sources=sources,
+                                                     history_scope=history_scope):
                 scopes.setdefault(folder, []).append(identity)
 
     if isinstance(selection, ExactReviewRecord):
@@ -1346,7 +1348,8 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                    states: tuple[ReviewState, ...] = REVIEW_STATES,
                    owner_options: dict[staff.StaffId, str] | None = None,
                    include_registered: bool = False,
-                   selection: ReviewSelection = ALL_RECORDS, zone: ZoneInfo | None = None) -> list[ReviewItem]:
+                   selection: ReviewSelection = ALL_RECORDS, zone: ZoneInfo | None = None,
+                   history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL) -> list[ReviewItem]:
     zone = zone or user_zone()
     found: dict[str, ReviewItem] = {}
     scopes: dict[Path | staff.StaffId, staff.StaffId] = {}
@@ -1384,15 +1387,14 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             current: tuple[Path, ...] = ()
             if member is not None and member.kind == 'producer' and isinstance(member.doc, staff.LiveDoc):
                 producer_doc = member.doc.path
-                with suppress(OSError):
+                with guard_source(producer_doc, sources, skip=(OSError,)):
                     if producer_doc.is_file():
-                        if sources is not None:
-                            sources.append(producer_doc)
                         if (configured := record_store.issues_folder(producer_doc)) is not None:
                             current = (configured,)
             with guard_source(doc if doc is not None else state_root(), sources):
                 for folder in record_store.known_folders(record_store.RecordKind.PROPOSAL, owner, current, document=doc,
-                                                         strict=sources is not None, sources=sources):
+                                                         strict=sources is not None, sources=sources,
+                                                         history_scope=history_scope):
                     folders.setdefault(folder, []).append(scope)
         for folder, owners in folders.items():
             for path in store_paths((folder,), sources):
@@ -1695,12 +1697,13 @@ def read(root: Path, *, members: staff.StaffSnapshot | None = None,
          kinds: tuple[ReviewType, ...] = REVIEW_TYPES, show: str = 'all',
          owner_options: dict[staff.StaffId, str] | None = None,
          sources: list[Path] | None = None, zone: ZoneInfo | None = None,
-         include_filed: bool = False, retain_moved_questions: bool = False) -> list[ReviewItem]:
+         include_filed: bool = False, retain_moved_questions: bool = False,
+         history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL) -> list[ReviewItem]:
     """Read each record from its existing store without another stored copy."""
     members = staff.snapshot() if members is None else members
     zone = zone or user_zone()
     items = project(root, members, kinds, selected_states(show), owner_options, sources, ALL_RECORDS, zone,
-                    retain_moved_questions=retain_moved_questions)
+                    retain_moved_questions=retain_moved_questions, history_scope=history_scope)
     if not include_filed:
         items = apply_list_handoffs(items, zone, sources=sources, members=members)
     if open_view(show):
@@ -1711,7 +1714,8 @@ def read(root: Path, *, members: staff.StaffSnapshot | None = None,
 
 def project(root: Path, members: staff.StaffSnapshot, kinds: tuple[ReviewType, ...], states: tuple[ReviewState, ...],
             owner_options: dict[staff.StaffId, str] | None, sources: list[Path] | None,
-            selection: ReviewSelection, zone: ZoneInfo, *, retain_moved_questions: bool = False) -> list[ReviewItem]:
+            selection: ReviewSelection, zone: ZoneInfo, *, retain_moved_questions: bool = False,
+            history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL) -> list[ReviewItem]:
     """Select the requested records and apply the shared projection."""
     documents = tuple(dict.fromkeys(doc for member in members.rows if isinstance(member.doc, staff.LiveDoc)
                                     if (doc := record_store.local_document(member)) is not None))
@@ -1719,14 +1723,16 @@ def project(root: Path, members: staff.StaffSnapshot, kinds: tuple[ReviewType, .
     question_kinds = tuple(kind for kind in kinds if kind in QUESTION_TYPES)
     if question_kinds:
         items.extend(question_items(members,documents,zone=zone,states=states,kinds=question_kinds,owner_options=owner_options,
-                                   sources=sources,selection=selection,retain_moved_questions=retain_moved_questions))
+                                   sources=sources,selection=selection,retain_moved_questions=retain_moved_questions,
+                                   history_scope=history_scope))
     if ReviewType.CHANGE in kinds:
         items.extend(change_items(root,members,zone=zone,states=states,owner_options=owner_options,sources=sources,selection=selection))
     reports = tuple(kind for kind in kinds if kind in INVESTIGATION_TYPES)
     if reports:
         items.extend(investigation_items(members,zone=zone,states=states,kinds=reports,owner_options=owner_options,sources=sources,selection=selection))
     if ReviewType.PROPOSAL in kinds:
-        items.extend(proposal_items(members,documents,zone=zone,states=states,owner_options=owner_options,sources=sources,include_registered=True,selection=selection))
+        items.extend(proposal_items(members, documents, zone=zone, states=states, owner_options=owner_options,
+                                    sources=sources, include_registered=True, selection=selection, history_scope=history_scope))
     if ReviewType.EFFICIENCY in kinds:
         items.extend(efficiency_items(members,documents,zone=zone,states=states,owner_options=owner_options,sources=sources,selection=selection))
     return ordered(with_later(items, sources, zone=zone), sources, zone)

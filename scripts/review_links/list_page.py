@@ -1368,10 +1368,11 @@ def has_all_linked_reviews(item: the_list.ListItem, reviews: ReviewRecords) -> b
     return all(identity in reviews for identity in linked_review_keys(item))
 
 
-def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot, sources: list[Path] | None = None
+def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot, sources: list[Path] | None = None,
+                        history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL
                         ) -> list[review_items.ReviewItem]:
     """Read the Review records without assigning IDs to legacy questions."""
-    return review_items.read(root, members=members, sources=sources)
+    return review_items.read(root, members=members, sources=sources, history_scope=history_scope)
 
 
 def review_sources_current(stamps: Mapping[Path, record_store.FileStamp]) -> bool:
@@ -1410,8 +1411,9 @@ class LinkedReviewCache:
             self.projection = LinkedReviewRead.FROM_DISK
             sources = review_items.LinkedReviewSourceStamps()
             sources.extend((root, record_store.state_root(), conf.path('change_review'), conf.path('production')))
+            history_scope = record_store.HistoryScope.CHECKOUT
             try:
-                items = read_linked_reviews(root, members=members, sources=sources)
+                items = read_linked_reviews(root, members=members, sources=sources, history_scope=history_scope)
             except change_review.ChangeReviewError:
                 raise
             except (*console.ITEM_ERRORS, staff.StaffRefused, RegistrationFailure):
@@ -1423,17 +1425,23 @@ class LinkedReviewCache:
                         self.projection = LinkedReviewProjection(root, members, zone, sources.before_read, reviews)
                     return reviews
 
-            return {item.key: item for item in read_linked_reviews(root, members=members)}
+            return {item.key: item for item in read_linked_reviews(root, members=members, history_scope=history_scope)}
 
 
 def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateReviewRecords,
                    items: Iterable[the_list.ListItem], *, defer_missing: bool = False,
                    disk_cache: LinkedReviewCache | None = None) -> ReviewRecords:
-    if (records is LinkedReviewRead.FROM_DISK
-            or (not defer_missing and any(not has_all_linked_reviews(item, records) for item in items))):
-        return (disk_cache.read(root, members) if disk_cache is not None
-                else {review.key: review for review in read_linked_reviews(root, members=members)})
-    return records
+    keys = {key for item in items for key in linked_review_keys(item)}
+    if records is not LinkedReviewRead.FROM_DISK and (defer_missing or keys <= records.keys()):
+        return records
+    if disk_cache is None:
+        return {review.key: review for review in read_linked_reviews(root, members=members)}
+    reviews = disk_cache.read(root, members)
+    missing = {key for key in keys - reviews.keys() if key.startswith(('question/', 'proposal/'))}
+    if not missing:
+        return reviews
+    # A former store can exist only on another ref. Keep that lookup out of the cache.
+    return {**reviews, **{item.key: item for item in read_linked_reviews(root, members=members) if item.key in missing}}
 
 
 def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetime) -> str:

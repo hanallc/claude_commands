@@ -13075,6 +13075,90 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIs(cache.publish_item(current, key, current.records[key], members, stamps={}), current)
         self.assertIs(cache.linked_records(fresh_for=members), current.records)
 
+    def test_studio_discovers_proposals_after_a_producer_document_returns(self) -> None:
+        case = self.review_fixture()
+        workspace = case.fixture.temporary / 'producer-workspace'
+        workspace.mkdir()
+        document = workspace / 'producer.md'
+        owner = fixture_member('producer', name='proposal-owner', doc=staff.LiveDoc(local_machine(), document)).id
+        folder = workspace / 'proposals'
+        folder.mkdir()
+        proposal = folder / 'proposal.md'
+        _ = proposal.write_text('---\nstatus: open\ntags: [proposal]\nstage: backlog\n'
+                                + f'proposed_by: {owner}\ndate_created: 2026-11-01\n---\nUse the restored store.\n')
+        members = staff.snapshot()
+        cache = list_page.LinkedReviewCache()
+        key = review_items.proposal_record_key(proposal)
+        self.assertNotIn(key, cache.read(case.root, members))
+        self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+        _ = document.write_text(f'- **Proposals:** `{folder}`\n')
+        self.assertIn(key, cache.read(case.root, members))
+
+    def test_studio_stamps_the_routing_config_before_reading_it(self) -> None:
+        path = conf.path('review_links')
+        key = 'unrouted_alert_recipient'
+        _ = write_config_fixture(path, f'{key}=old-owner\n')
+        replacement = path.with_name('replacement.conf')
+        _ = replacement.write_text(path.read_text().replace('old-owner', 'new-owner'))
+        sources = review_items.LinkedReviewSourceStamps()
+        read = conf.read
+
+        def replace_after_read(file: str | Path, **_kwargs: object) -> conf.ConfigRead:
+            settings = read(file)
+            _ = replacement.replace(path)
+            return settings
+
+        with patch.object(conf, 'read', side_effect=replace_after_read):
+            self.assertEqual(change_routing.routing_setting('review_links', key, sources=sources), 'old-owner')
+        self.assertFalse(list_page.review_sources_current(sources.before_read))
+        self.assertEqual(change_routing.routing_setting('review_links', key), 'new-owner')
+
+    def test_studio_git_history_ignores_unrelated_refs_and_checks_head(self) -> None:
+        case = self.review_fixture()
+        document = case.fixture.production
+        root = document.parent
+
+        def git(*words: str) -> None:
+            _ = subprocess.run(['git', '-C', str(root), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                                '-c', 'commit.gpgsign=false', *words], check=True, capture_output=True, text=True)
+
+        git('init', '-b', 'main')
+        git('add', '--', document.name)
+        git('commit', '-m', 'Add the production document')
+        git('pack-refs', '--all')
+        alternate = root / 'alternate'
+        alternate.mkdir()
+        worktree = alternate / 'checkout'
+        folder = alternate / 'proposals'
+        folder.mkdir()
+        owner = case.fixture.showrunner_id
+        proposal = folder / 'former.md'
+        _ = proposal.write_text('---\nstatus: open\ntags: [proposal]\nstage: backlog\n'
+                                + f'proposed_by: {owner}\ndate_created: 2026-11-01\n---\nKeep the former proposal.\n')
+        key = review_items.proposal_record_key(proposal)
+        keeper = fixture_member('producer', name='morty').id
+        item = the_list.add(keeper, 'Read the former proposal', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={})
+        item = the_list.link(keeper, item.id, (key,), source='nate')
+        members = staff.snapshot()
+        cache = list_page.LinkedReviewCache()
+        first = cache.read(case.root, members)
+        self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+        git('update-ref', 'refs/remotes/origin/unrelated', 'HEAD')
+        self.assertIs(cache.read(case.root, members), first)
+        git('worktree', 'add', '-b', 'former', str(worktree))
+        other_document = worktree / document.name
+        _ = other_document.write_text(f'- **Proposals:** `{folder}`\n')
+        git('-C', str(worktree), 'add', '--', document.name)
+        git('-C', str(worktree), 'commit', '-m', 'Declare the former store')
+        self.assertIs(cache.read(case.root, members), first)
+        self.assertNotIn(key, first)
+        self.assertIn(key, list_page.linked_reviews(case.root, members, list_page.LinkedReviewRead.FROM_DISK,
+                                                    (item,), disk_cache=cache))
+        git('commit', '--allow-empty', '-m', 'Move the production branch')
+        self.assertIsNot(cache.read(case.root, members), first)
+        self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+
     def test_list_returns_counts_when_the_linked_change_list_is_malformed(self) -> None:
         case = self.review_fixture(changes=1)
         owner = fixture_member("producer", name="morty").id
