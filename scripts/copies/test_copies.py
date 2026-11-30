@@ -23,7 +23,7 @@ from unittest import mock
 from scripts.buildlog.store import host_name
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
-from scripts.build_queue import admission_client, first_step, queue_wait
+from scripts.build_queue import admission_client, first_step, placement, queue_wait
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.copies.test_remote_copies import expected_remote_lease_columns
@@ -110,7 +110,7 @@ class RunCopyTests(unittest.TestCase):
                     raise copies.CopyError("cannot release gate placement")
 
                 with (mock.patch.object(copies, "caller_owner", return_value="fixture"),
-                      mock.patch.object(first_step, "gate_targets", return_value=("mac-linux",)),
+                      mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("mac-linux",), ())),
                       mock.patch.object(copies, "_command_copy", return_value=command_copy())):
                     result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--", *command])
                 self.assertEqual(result, status)
@@ -134,13 +134,13 @@ class RunCopyTests(unittest.TestCase):
                 targets: list[tuple[str, ...]] = []
 
                 @contextmanager
-                def command_copy(*_: object, gate_targets: tuple[str, ...], **_options: object
+                def command_copy(*_: object, gate_targets: placement.GateTargets, **_options: object
                                  ) -> Generator[copies.AdmittedCommandCopy]:
-                    targets.append(gate_targets)
+                    targets.append(gate_targets.names)
                     yield copies.AdmittedCommandCopy(tree, admitted)
 
                 with (mock.patch.object(copies, "caller_owner", return_value="fixture"),
-                      mock.patch.object(first_step, "gate_targets", return_value=requested),
+                      mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(requested, ())),
                       mock.patch.object(copies, "_command_copy", side_effect=command_copy)):
                     result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--", *command])
                 if placed is None:

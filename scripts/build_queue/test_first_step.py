@@ -492,7 +492,7 @@ class FirstStepTests(unittest.TestCase):
                 self.assertEqual(candidate.destination.provider, "scaler")
                 self.assertEqual(candidate.settings, placement.ExplicitProviderSettings(fixture.root / "cloud_gate.conf"))
                 self.assertEqual(candidate.eligibility, placement.AllowedHost())
-                self.assertEqual(request.route, target_config.ANY_ELIGIBLE_TARGET)
+                self.assertEqual(request.route, target_config.PinnedTarget("claude-aws"))
                 self.assertEqual(request.identity.gate_targets, placement.GateTargets(
                     ("claude-aws",), (("natedev", placement.GATE_CALLER_EXCLUSION),
                                       ("mac-linux", placement.GATE_CALLER_EXCLUSION)), caller_supplied=True))

@@ -3446,7 +3446,7 @@ class ProcessRunEvidenceTests(unittest.TestCase):
 class ReplyPublicationTests(unittest.TestCase):
     def test_the_parent_row_shows_nested_gate_targets_until_the_wrapper_closes(self) -> None:
         with AdmissionFixture() as fixture:
-            owner = fixture.fixture_owner(os.getppid(), "123")
+            owner = fixture.fixture_owner(4101, "123")
             write_process(fixture.proc.path, os.getpid(), parent=owner.pid)
             request = fixture.request(need=0, owner=owner)
             grant = only_admitted(fixture.server.handle_request(request))
@@ -3478,7 +3478,7 @@ class ReplyPublicationTests(unittest.TestCase):
 
         with PlacementFixture() as fixture:
             request = mac_linux_and_natedev_request(fixture)
-            owner = fixture.fixture_owner(os.getppid(), "123")
+            owner = fixture.fixture_owner(4101, "123")
             write_process(fixture.proc.path, os.getpid(), parent=owner.pid)
             candidates = (local_candidate(fixture), mac_linux_candidate(), register_scaler(fixture))
             request = replace(request,

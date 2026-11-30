@@ -659,7 +659,7 @@ class DirectGatePlacementTests(unittest.TestCase):
                           mock.patch.object(gate, "run_tests_only", return_value=0) as run,
                           redirect_stderr(io.StringIO()) as errors):
                         if flag == "--affected":
-                            with (mock.patch.object(first_step, "gate_targets", return_value=("natedev",)),
+                            with (mock.patch.object(first_step, "gate_targets", return_value=caller_gate_targets(("natedev",))),
                                   mock.patch.object(first_step, "admitted_run", return_value=nullcontext(inherited))):
                                 result = self.run_affected_gate(source, arguments)
                         else:

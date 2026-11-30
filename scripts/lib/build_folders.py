@@ -773,6 +773,11 @@ def parse_resolved_form(path: Path, build_root: Path) -> ParsedFolder:
         return InvalidFolderComponents(str(error))
 
 
+# The parents that hold test runs, as folder names.
+TEST_RUNS_NAME = "test-runs"
+GATE_TEST_RUNS_NAME = "gate-test-runs"
+
+
 class TestRunPlacement(Enum):
     DIRECT = "use the checkout output"
     GATE = "use the build disk outside the checkout"
@@ -794,11 +799,11 @@ def test_runs_parent(checkout: Path, *, placement: TestRunPlacement = TestRunPla
         if placement is TestRunPlacement.GATE:
             root = build_root().resolve()
             identity = (output.parent if output == target else output).resolve().relative_to(root)
-            parent = root / "test-runs" / identity
+            parent = root / TEST_RUNS_NAME / identity
             if parent.resolve() != parent:
                 raise InvalidFolderForm(f"{parent}: a model gate folder must not use a link")
             return parent
-        parent = output / "test-runs"
+        parent = output / TEST_RUNS_NAME
         if parent.is_symlink():
             raise InvalidFolderForm(f"{parent}: a model test folder must not be a link")
         return parent
@@ -806,15 +811,14 @@ def test_runs_parent(checkout: Path, *, placement: TestRunPlacement = TestRunPla
     from scripts.lib import session_folder, unit_runs
 
     inherited = inherited_temporary_parent().resolve()
-    direct_name = "test-runs"
-    gate_name = "gate-test-runs"
     temporary_root = inherited
-    if str(inherited) == os.environ.get(TEST_RUN_FOLDER_ENV) and inherited.parent.name in (direct_name, gate_name):
+    if (str(inherited) == os.environ.get(TEST_RUN_FOLDER_ENV)
+            and inherited.parent.name in (TEST_RUNS_NAME, GATE_TEST_RUNS_NAME)):
         temporary_root = inherited.parent.parent
-    parent = temporary_root / (gate_name if placement is TestRunPlacement.GATE else direct_name)
+    parent = temporary_root / (GATE_TEST_RUNS_NAME if placement is TestRunPlacement.GATE else TEST_RUNS_NAME)
     build = build_root().resolve()
     protected = (
-        build / "test-runs",
+        build / TEST_RUNS_NAME,
         session_folder.configured_root().resolve(),
         session_folder.former_root().resolve(),
         unit_runs.RUN_ROOT.resolve(),

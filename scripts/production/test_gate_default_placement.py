@@ -27,7 +27,7 @@ from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.queue_fixture import write_memory_config
 from scripts.build_targets import mac_linux
 from scripts.build_targets import target_config
-from scripts.build_targets.gate_targets import TARGET_NOT_CONFIGURED
+from scripts.build_targets.gate_targets import TARGET_NOT_CONFIGURED, caller_gate_targets
 from scripts.buildlog import treekey
 from scripts.copies import copies
 from scripts.direct.wait_for_test_state import wait_until
@@ -319,7 +319,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             with (mock.patch.dict(os.environ, {"PYTHONPATH": str(REPOSITORY)}, clear=True),
                   mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admitted)) as admit):
                 self.assertEqual(copies.main(["gate-step", "--repo", str(source), "--targets", "aws", "--", *command]), 0)
-            admit.assert_called_once_with(command, source, targets=("aws",))
+            admit.assert_called_once_with(command, source, targets=caller_gate_targets(("aws",)))
 
     def test_gate_step_runs_an_affected_named_module_on_natedev(self) -> None:
         with TemporaryDirectory() as folder:
@@ -370,7 +370,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                   mock.patch.object(first_step, "admitted_run", return_value=nullcontext(
                       inherited_admission(assignment))) as admit):
                 self.assertEqual(copies.main(["gate-step", "--repo", str(source), "--targets", "natedev", "--", *command]), 0)
-            admit.assert_called_once_with([*command[:-1], str(source)], source, targets=("natedev",))
+            admit.assert_called_once_with([*command[:-1], str(source)], source, targets=caller_gate_targets(("natedev",)))
 
     def test_gate_step_expands_the_checkout_path_once(self) -> None:
         with TemporaryDirectory() as folder:
@@ -395,7 +395,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 result = copies.main(["gate-step", "--repo", str(source), "--targets", "natedev",
                                       "--", *command, "{tree}"])
             self.assertEqual(result, 0)
-            admit.assert_called_once_with(expanded, source, targets=("natedev",))
+            admit.assert_called_once_with(expanded, source, targets=caller_gate_targets(("natedev",)))
             launch.assert_called_once_with(expanded, cwd=source, descriptors=(), environment={
                 "BUILDLOG_PREPARED_COPY": str(source),
                 "BUILDLOG_PLACEMENT_FILE": str(admitted.assignment_file),
@@ -625,7 +625,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 run_aws_handoff_fixture({expected!r}, SuiteMode.TARGETED)
                 """))
             with (mock.patch.dict(os.environ, {"PYTHONPATH": str(REPOSITORY)}, clear=True),
-                  mock.patch.object(first_step, "gate_targets", return_value=("aws",)),
+                  mock.patch.object(first_step, "gate_targets", return_value=caller_gate_targets(("aws",))),
                   mock.patch.object(first_step, "admitted_run") as admit,
                   mock.patch.object(copies, "caller_owner", return_value="fixture"),
                   mock.patch.object(copies, "_command_copy", return_value=nullcontext(copies.DirectCommandCopy(tree)))):

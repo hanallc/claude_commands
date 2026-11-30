@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from scripts.build_hold.override_guard import require_checkout
-from scripts.lib import atomic_file, conf, conf_fixture, conf_reads
+from scripts.lib import atomic_file, build_folders, conf, conf_fixture, conf_reads
 from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 
@@ -255,6 +255,9 @@ def _has_private_build_roots(path: Path, owner: Path) -> bool:
 def _private_fixture_directory(folder: Path) -> Path:
     """Find the private temporary directory that contains the configuration."""
     temporary_roots = {Path(path).resolve() for path in (tempfile.gettempdir(), "/tmp", "/var/tmp", "/dev/shm")}
+    # A test-run parent on the build disk holds private test folders as a temporary root does.
+    temporary_roots.update(parent for parent in folder.parents
+                           if parent.name in (build_folders.TEST_RUNS_NAME, build_folders.GATE_TEST_RUNS_NAME))
     for parent in (folder, *folder.parents):
         if not any(parent != base and parent.is_relative_to(base) for base in temporary_roots):
             break

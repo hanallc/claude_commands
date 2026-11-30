@@ -441,8 +441,10 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
     has_scaler = any(candidate.destination.provider == "scaler" for candidate in candidates)
     exclusions = tuple((machine, reason) for machine, reason in targets.exclusions if machine != "aws" or not has_scaler)
     identity = replace(local.identity, gate_targets=replace(targets, names=tuple(ordered_names), exclusions=exclusions))
+    route = (target_config.PinnedTarget(targets.names[0]) if len(targets.names) == 1
+             else target_config.ANY_ELIGIBLE_TARGET)
     return wire.PlacementRequest(position.episode, placement.SubmittingOwner(store.host_name(), owner.pid, owner.start_time),
-        position.since, local.profile, constraints, identity=identity, run=local.run, route=target_config.ANY_ELIGIBLE_TARGET,
+        position.since, local.profile, constraints, identity=identity, run=local.run, route=route,
         local=queue_place.local_context(local))
 
 
