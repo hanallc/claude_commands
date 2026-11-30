@@ -265,11 +265,14 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
                       if kind is the_list.ReportKind.VALIDATION else review_items.LegacyValidationLog.MOVE_MARKER)
     report = the_list.ListReport(kind, key, words if words.strip() else title, validation_log=validation_log)
     try:
+        if outcome == 'not works' and (identity := row.get(change_review.ITEM)):
+            return the_list.file_change_verdict_report(identity, report, words)
         route = the_list.report_route(staff.StaffId(owner), members)
         retry = (the_list.ReportRetry.UPDATE if outcome in ('not works', 'validate')
                  else the_list.ReportRetry.KEEP)
         return the_list.file_report(route.keeper, report, title, owner=owner, producer=route.producer, unit=route.unit,
-                                    source='nate via Review', retry=retry)
+                                    source='nate via Review', retry=retry,
+                                    verdict_words=words if outcome == 'not works' else None)
     except (the_list.ListError, staff.StaffRefused) as error:
         raise OSError(f'Cannot file {key} on the List: {error}') from error
 
