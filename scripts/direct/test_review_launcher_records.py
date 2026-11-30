@@ -16,12 +16,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-class ReviewLauncherPassTests(support.ReviewLauncherWithPreparedInputs):
+class ReviewLauncherPassTests(support.ReviewLauncherFixture):
 
     def test_plain_reviews_of_two_phases_write_no_turn_records(self) -> None:
         session = self.start_implementation("two-phases")
         self.finish_implementation(session)
-        self.prepare_empty_fast_track_snapshot(session)
         first = self.run_claude_review(session)
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertEqual(self.turn_records(session), [])
@@ -46,7 +45,6 @@ class ReviewLauncherPassTests(support.ReviewLauncherWithPreparedInputs):
     def test_a_review_naming_an_older_open_phase_starts_its_pass_in_that_phase(self) -> None:
         session = self.start_implementation("named-phase-pass")
         self.finish_implementation(session)
-        self.prepare_empty_fast_track_snapshot(session / "phases/3")
         self.recorder("start-phase", "--session-dir", str(session), "--phase-id", "4", "--phase-title", "Next phase")
         environment = self.environment()
         self.trace_pass_recorder(environment)
@@ -60,8 +58,6 @@ class ReviewLauncherPassTests(support.ReviewLauncherWithPreparedInputs):
     def test_matching_lenses_keep_their_phase_and_pass_on_completion(self) -> None:
         session = self.start_implementation("parallel-review-completion")
         self.finish_implementation(session)
-        self.prepare_empty_fast_track_snapshot(session / "phases/3")
-        self.prepare_empty_fast_track_snapshot(session / "phases/4")
         self.recorder("start-phase", "--session-dir", str(session), "--phase-id", "4", "--phase-title", "Next phase")
 
         def reviews(verb: str) -> list[dict[str, object]]:
@@ -110,7 +106,6 @@ class ReviewLauncherPassTests(support.ReviewLauncherWithPreparedInputs):
     def test_plain_review_of_an_older_phase_keeps_findings_without_a_turn_record(self) -> None:
         session = self.start_implementation("named-phase-turn")
         self.finish_implementation(session)
-        self.prepare_empty_fast_track_snapshot(session / "phases/3")
         older = cast(dict[str, object], json.loads(
             (session / "progress_history_state.json").read_text(encoding="utf-8"))["open_phases"][0])
         self.recorder("start-phase", "--session-dir", str(session), "--phase-id", "4", "--phase-title", "Next phase")
@@ -131,7 +126,6 @@ class ReviewLauncherPassTests(support.ReviewLauncherWithPreparedInputs):
         # Two phases reviewing at once each pass their own id, so neither reads the other's findings.
         session = self.start_implementation("phase-directory-files")
         self.finish_implementation(session)
-        self.prepare_empty_fast_track_snapshot(session / "phases/3")
         environment = self.environment()
         command = self.review_command(session)
         command[2:2] = ["--phase", "3"]
@@ -146,7 +140,6 @@ class ReviewLauncherPassTests(support.ReviewLauncherWithPreparedInputs):
     def test_a_phase_id_with_a_space_names_a_directory_without_it(self) -> None:
         session = self.start_implementation("phase-directory-name")
         self.finish_implementation(session)
-        self.prepare_empty_fast_track_snapshot(session / "phases/adhoc")
         command = self.review_command(session)
         command[2:2] = ["--phase", "ad hoc"]
         result = subprocess.run(command, env=self.environment(), capture_output=True, text=True,
@@ -173,7 +166,6 @@ class ReviewLauncherPassTests(support.ReviewLauncherWithPreparedInputs):
     def test_failed_plain_review_and_retry_keep_passes_without_turn_records(self) -> None:
         session = self.start_implementation("unit-review-retry")
         self.finish_implementation(session)
-        self.prepare_empty_fast_track_snapshot(session)
         environment = self.environment()
         environment["STUB_TURN_FAILURE"] = "1"
         failed = subprocess.run(self.review_command(session), env=environment, capture_output=True,
@@ -194,7 +186,6 @@ class ReviewLauncherPassTests(support.ReviewLauncherWithPreparedInputs):
     def test_unit_review_still_starts_and_finishes_a_pass(self) -> None:
         session = self.start_implementation("code-pass")
         self.finish_implementation(session)
-        self.prepare_empty_fast_track_snapshot(session)
         environment = self.environment()
         self.trace_pass_recorder(environment)
         result = subprocess.run(self.review_command(session), env=environment, capture_output=True,
@@ -207,7 +198,6 @@ class ReviewLauncherPassTests(support.ReviewLauncherWithPreparedInputs):
     def test_plain_review_preserves_existing_turn_records_from_the_same_second(self) -> None:
         session = self.start_implementation("two-turn-records")
         self.finish_implementation(session)
-        self.prepare_empty_fast_track_snapshot(session)
         from scripts.direct import progress_history
         metadata = cast(dict[str, object], json.loads((session / "progress_history_state.json").read_text())["open_phases"][0])
         progress = {"phase": metadata["id"], "phase_instance_id": metadata["instance_id"]}

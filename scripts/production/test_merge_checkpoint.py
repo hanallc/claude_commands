@@ -136,22 +136,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                          if key.startswith("GIT_")})
         self.env["GIT_CONFIG_SYSTEM"] = os.devnull
 
-    def save_matrix_fixture(self) -> Path:
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root.parent)))
-        return shutil.copytree(self.root, directory / "snapshot", symlinks=True)
-
-    def restore_matrix_fixture(self, snapshot: Path) -> None:
-        # Git worktree metadata points to the original fixture path.
-        shutil.rmtree(self.root)
-        _ = shutil.copytree(snapshot, self.root, symlinks=True)
-        self.bind_fixture(self.root)
-
     def test_checkpoint_protects_enrolled_live_files_before_publication(self) -> None:
-        _ = self.git("switch", "--detach", "main", cwd=self.promote)
-        _ = self.git("switch", "main")
-        integration = self.root / "integration"
-        _ = self.git("worktree", "add", str(integration), "production")
-        snapshot = self.save_matrix_fixture()
         for path, content, allowed, merge_on_main in (
             ("live/ledger", "live bytes\n", False, False),
             ("live/ledger", "incoming bytes\n", False, False),
@@ -160,7 +145,13 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             ("live/ledger", "incoming bytes\n", False, True),
         ):
             with self.subTest(path=path, content=content, merge_on_main=merge_on_main):
-                self.restore_matrix_fixture(snapshot)
+                shutil.rmtree(self.root)
+                _ = shutil.copytree(self.fixture_snapshot, self.root)
+                self.bind_fixture(self.root)
+                _ = self.git("switch", "--detach", "main", cwd=self.promote)
+                _ = self.git("switch", "main")
+                integration = self.root / "integration"
+                _ = self.git("worktree", "add", str(integration), "production")
                 # The ignore rule applies to the unit worktree too.
                 checkpoint = self.checkpoint(path, content)
                 live_doc = self.checkout / "docs/plans/example-production-live.md"
@@ -290,25 +281,25 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 self.assertEqual(self.events("checkpoint-test"), [])
 
     def test_as_built_merges_after_code_checkpoint_reaches_branch_through_second_parent(self) -> None:
-        first = self.run_checkpoint(self.checkpoint())
-        self.assertEqual(first.process.returncode, 0, first.process.stderr + first.process.stdout)
-        code_merge = self.git("rev-parse", "HEAD")
-        _ = self.git("checkout", "-b", "integration", "HEAD^1")
-        _ = self.git("commit", "--allow-empty", "-m", "Independent integration")
-        _ = self.git("merge", "--no-ff", "-m", "Integrate production", "production")
-        _ = self.git("branch", "-f", "production", "HEAD")
-        _ = self.git("checkout", "production")
-        self.assertNotIn(code_merge, self.git("rev-list", "--first-parent", "HEAD").splitlines())
-        self.assertEqual(self.git("merge-base", "--is-ancestor", code_merge, "production"), "")
-        as_built = self.as_built_commit()
-        snapshot = self.save_matrix_fixture()
         for merge_production, unmerged_code, side_docs, missing_main in (
                 (False, False, False, False), (True, False, False, False), (True, True, False, False),
                 (False, False, True, False), (False, False, False, True)):
             with self.subTest(merge_production=merge_production, unmerged_code=unmerged_code,
                               side_docs=side_docs, missing_main=missing_main):
-                self.restore_matrix_fixture(snapshot)
-                closing = as_built
+                shutil.rmtree(self.root)
+                _ = shutil.copytree(self.fixture_snapshot, self.root)
+                self.bind_fixture(self.root)
+                first = self.run_checkpoint(self.checkpoint())
+                self.assertEqual(first.process.returncode, 0, first.process.stderr + first.process.stdout)
+                code_merge = self.git("rev-parse", "HEAD")
+                _ = self.git("checkout", "-b", "integration", "HEAD^1")
+                _ = self.git("commit", "--allow-empty", "-m", "Independent integration")
+                _ = self.git("merge", "--no-ff", "-m", "Integrate production", "production")
+                _ = self.git("branch", "-f", "production", "HEAD")
+                _ = self.git("checkout", "production")
+                self.assertNotIn(code_merge, self.git("rev-list", "--first-parent", "HEAD").splitlines())
+                self.assertEqual(self.git("merge-base", "--is-ancestor", code_merge, "production"), "")
+                closing = self.as_built_commit()
                 held_commit = closing
                 if unmerged_code:
                     closing = self.checkpoint(content="code after the as-built commit\n")
@@ -987,18 +978,19 @@ raise SystemExit(1)
                       never_pushed.process.stdout)
         self.assertEqual(never_pushed.process.stdout, unpushed.process.stdout)
     def test_checkpoint_on_second_origin_branch_merges_the_checkpoint_and_names_branch(self) -> None:
-        _ = self.git("checkout", "-b", "alpha-phase", cwd=self.unit)
-        sha = self.checkpoint(push=False)
-        # The request can name a commit before the branch tip.
-        later = self.checkpoint("outside.txt", "later work\n", push=False)
-        _ = self.git("push", "origin", "alpha-phase", cwd=self.unit)
-        snapshot = self.save_matrix_fixture()
         for outcome in ("live-owner", "ancestor", "equal-patch", "merge-branch", "enrolled-merge-branch", "moved", "unlanded",
                         "delete-failed", "unresolved production", "no-promotion"):
             with self.subTest(outcome=outcome):
-                self.restore_matrix_fixture(snapshot)
+                shutil.rmtree(self.root)
+                _ = shutil.copytree(self.fixture_snapshot, self.root)
+                self.bind_fixture(self.root)
                 target = self.checkout
                 promote = self.promote
+                _ = self.git("checkout", "-b", "alpha-phase", cwd=self.unit)
+                sha = self.checkpoint(push=False)
+                # The request can name a commit before the branch tip.
+                later = self.checkpoint("outside.txt", "later work\n", push=False)
+                _ = self.git("push", "origin", "alpha-phase", cwd=self.unit)
                 if outcome not in ("equal-patch", "unlanded"):
                     _ = self.git("update-ref", "refs/heads/alpha-phase", sha, cwd=self.origin)
                 if outcome != "live-owner":

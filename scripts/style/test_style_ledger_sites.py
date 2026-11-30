@@ -1776,16 +1776,14 @@ class StyleLedgerSitesTests(LedgerTestCase):
 
 
     def test_outside_method_renames_distinguish_external_arguments_from_local_paths(self) -> None:
-        source = ("struct Holder<T>(T);\nimpl Holder<std::string::String> {\n"
-                  + "    fn original(&self) -> u32 {\n        1\n    }\n}\n")
-        base, finding_id, judgment = self.judged_outside_method({PARENT_FILE: source}, 3)
         for argument, local in (("crate::a::std::string::String", True),
                                 ("std::string::String", True), ("std::string::String", False)):
             with self.subTest(argument=argument, local_root_added=local):
-                database = self.root / f"external-owner-{local}-{argument.count('::')}.db"
-                _ = self.git("reset", "--hard", base)
-                _ = database.write_bytes(judgment)
-                with style_ledger.Ledger(self.repo, database) as ledger:
+                with style_ledger.Ledger(self.repo, self.root / f"external-owner-{local}-{argument.count('::')}.db") as ledger:
+                    source = ("struct Holder<T>(T);\nimpl Holder<std::string::String> {\n"
+                              + "    fn original(&self) -> u32 {\n        1\n    }\n}\n")
+                    _ = self.commit_tip(ledger, {PARENT_FILE: source})
+                    _, (finding_id,) = self.judge_parent(ledger, ((3, "fn original(&self) -> u32 {"),), kind="restructure")
                     target = source.replace("fn original", "fn renamed").replace("std::string::String", argument)
                     if local:
                         target += "mod std { pub mod string { pub struct String; } }\n"
@@ -1804,22 +1802,18 @@ class StyleLedgerSitesTests(LedgerTestCase):
 
 
     def test_outside_method_renames_require_the_same_external_crate_binding(self) -> None:
-        source = ("extern crate std as external;\npub struct Holder<T>(T);\n"
-                  + "impl crate::a::Holder<external::string::String> {\n"
-                  + "    fn original(&self) -> u32 {\n        7\n    }\n}\n")
-        base, finding_id, judgment = self.judged_outside_method({
-            PARENT_FILE: source, MOVED_FILE: "// empty\n",
-            "crates/beta/src/lib.rs": "pub mod string { pub struct String; }\n",
-        }, 4)
         for binding in ("std", "beta"):
             with self.subTest(destination_crate=binding):
-                database = self.root / f"external-binding-{binding}.db"
-                _ = self.git("reset", "--hard", base)
-                _ = database.write_bytes(judgment)
-                with style_ledger.Ledger(self.repo, database) as ledger:
+                with style_ledger.Ledger(self.repo, self.root / f"external-binding-{binding}.db") as ledger:
+                    source = ("extern crate std as external;\npub struct Holder<T>(T);\n"
+                              + "impl crate::a::Holder<external::string::String> {\n"
+                              + "    fn original(&self) -> u32 {\n        7\n    }\n}\n")
                     target = (f"extern crate {binding} as external;\n"
                               + "impl crate::a::Holder<external::string::String> {\n"
                               + "    fn renamed(&self) -> u32 {\n        7\n    }\n}\n")
+                    _ = self.commit_tip(ledger, {PARENT_FILE: source, MOVED_FILE: "// empty\n",
+                                                 "crates/beta/src/lib.rs": "pub mod string { pub struct String; }\n"})
+                    _, (finding_id,) = self.judge_parent(ledger, ((4, "fn original(&self) -> u32 {"),), kind="restructure")
                     _ = self.commit_tip(ledger, {PARENT_FILE: "pub struct Holder<T>(T);\n", MOVED_FILE: target})
                     before = self.held_rows(ledger.database)
                     outcome, = self.follow_approved(ledger, [finding_id])
@@ -1851,47 +1845,29 @@ class StyleLedgerSitesTests(LedgerTestCase):
         self.assertEqual(self.held_rows(ledger.database), before)
 
 
-    def judged_outside_method(self, files: dict[str, str | None], line: int) -> tuple[str, str, bytes]:
-        """Save the commit, finding ID and closed ledger for the shared source revision."""
-        database = self.root / "outside-method-seed.db"
-        with style_ledger.Ledger(self.repo, database) as ledger:
-            base = self.commit_tip(ledger, files)
-            _, (finding_id,) = self.judge_parent(ledger, ((line, "fn original(&self) -> u32 {"),), kind="restructure")
-        return base, finding_id, database.read_bytes()
-
     def test_extern_bindings_in_either_revision_keep_outside_method_findings_unchanged(self) -> None:
         root = "crates/alpha/src/lib.rs"
-        source = ("pub struct Holder<T>(T);\nimpl crate::a::Holder<std::string::String> {\n"
-                  + "    fn original(&self) -> u32 {\n        7\n    }\n}\n")
-        target = ("impl crate::a::Holder<std::string::String> {\n"
-                  + "    fn renamed(&self) -> u32 {\n        7\n    }\n}\n")
-        before_files: dict[str, str | None] = {
-            PARENT_FILE: source, MOVED_FILE: "// empty\n", root: "mod a; mod b; mod c; mod other;\n",
-        }
-        after_files: dict[str, str | None] = {
-            PARENT_FILE: "pub struct Holder<T>(T);\n", MOVED_FILE: target,
-            root: "mod a; mod b; mod c; mod other;\n",
-        }
-        base, base_finding, judgment = self.judged_outside_method(before_files, 3)
-        binding = "extern crate std as external;\n"
         for file in (PARENT_FILE, MOVED_FILE, root):
             for revision in ("before", "after"):
                 with self.subTest(file=file, revision=revision):
-                    database = self.root / f"extern-{Path(file).stem}-{revision}.db"
-                    _ = self.git("reset", "--hard", base if revision == "after" else self.initial_tip)
-                    if revision == "after":
-                        _ = database.write_bytes(judgment)
-                    with style_ledger.Ledger(self.repo, database) as ledger:
-                        finding_id = base_finding
-                        destination = after_files
-                        if revision == "before":
-                            _ = self.commit_tip(ledger, {**before_files, file: binding + str(before_files[file])})
-                            line = 4 if file == PARENT_FILE else 3
-                            _, (finding_id,) = self.judge_parent(
-                                ledger, ((line, "fn original(&self) -> u32 {"),), kind="restructure")
-                        else:
-                            destination = {**after_files, file: binding + str(after_files[file])}
-                        _ = self.commit_tip(ledger, destination)
+                    with style_ledger.Ledger(self.repo, self.root / f"extern-{Path(file).stem}-{revision}.db") as ledger:
+                        source = ("pub struct Holder<T>(T);\nimpl crate::a::Holder<std::string::String> {\n"
+                                  + "    fn original(&self) -> u32 {\n        7\n    }\n}\n")
+                        target = ("impl crate::a::Holder<std::string::String> {\n"
+                                  + "    fn renamed(&self) -> u32 {\n        7\n    }\n}\n")
+                        before_files: dict[str, str | None] = {
+                            PARENT_FILE: source, MOVED_FILE: "// empty\n", root: "mod a; mod b; mod c; mod other;\n",
+                        }
+                        after_files: dict[str, str | None] = {
+                            PARENT_FILE: "pub struct Holder<T>(T);\n", MOVED_FILE: target,
+                            root: "mod a; mod b; mod c; mod other;\n",
+                        }
+                        files = before_files if revision == "before" else after_files
+                        files[file] = "extern crate std as external;\n" + str(files[file])
+                        _ = self.commit_tip(ledger, before_files)
+                        line = 4 if file == PARENT_FILE and revision == "before" else 3
+                        _, (finding_id,) = self.judge_parent(ledger, ((line, "fn original(&self) -> u32 {"),), kind="restructure")
+                        _ = self.commit_tip(ledger, after_files)
                         before = self.held_rows(ledger.database)
                         outcome, = self.follow_approved(ledger, [finding_id])
                         self.assertIsInstance(outcome, style_ledger.OutsideRenameUnresolved)

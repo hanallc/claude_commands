@@ -25,14 +25,12 @@ import time
 import threading
 import unittest
 from types import SimpleNamespace
-from typing import ClassVar, cast, override
+from typing import cast, override
 from unittest.mock import ANY, patch
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
-from scripts.review_links.browser_test_support import (
-    assert_status_states, firefox_probe_results, newer_script_reload_results, single_origin_firefox_probe_results,
-)
+from scripts.review_links.browser_test_support import assert_status_states, firefox_probe_results, newer_script_reload_results
 from scripts.accounts import accounts, login_sittings, moves, next_moves, role_activity, role_map
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import remote, shutdown_record, stop_resume
@@ -476,25 +474,8 @@ MOVE_DIALOG_PROBE = '''<script>
 })();</script>'''
 
 class AccountsPageTests(unittest.TestCase):
-    config_seed: ClassVar[Path]
     review_root: Path = Path()
     reminder_state: Path = Path()
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        scratch = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="accounts-config-")))
-        cls.config_seed = scratch / "config"
-        _ = copy_config_fixture(Path(__file__).resolve().parents[2] / "config", cls.config_seed)
-        _ = write_config_fixture(cls.config_seed / "accounts.conf", ACCOUNT_SETTINGS + LOGIN_CARD_SETTINGS)
-        _ = write_config_fixture(cls.config_seed / "console.conf", PAGE_STATUS_SETTINGS)
-        _ = write_config_fixture(cls.config_seed / "review_links.conf",
-                                 "page_refresh_seconds=15\naccounts_page_seconds=30\n")
-        _ = write_config_fixture(cls.config_seed / "shutdown.conf", "move.stuck_seconds=75\n")
-        _ = (cls.config_seed / "statusline.conf").write_text(
-            "account.claude1=#af875f\naccount.claude2=#b294bb\naccount.codex2=#123456\nrole.unit-director=#d7af00\n"
-            + "model.claude-opus-5-5=#e08a5c\n",
-            encoding="utf-8")
 
     @override
     def setUp(self) -> None:
@@ -508,7 +489,15 @@ class AccountsPageTests(unittest.TestCase):
         _ = self.enterContext(patch.object(remote, "sys", SimpleNamespace(platform="linux")))
         _ = self.enterContext(patch.object(usage_store, "store_file", return_value=scratch / "home" / "usage.json"))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
-        _ = shutil.copytree(self.config_seed, configuration, copy_function=shutil.copyfile)
+        _ = copy_config_fixture(Path(__file__).resolve().parents[2] / "config", configuration)
+        _ = write_config_fixture(configuration / "accounts.conf", ACCOUNT_SETTINGS + LOGIN_CARD_SETTINGS)
+        _ = write_config_fixture(configuration / "console.conf", PAGE_STATUS_SETTINGS)
+        _ = write_config_fixture(configuration / "review_links.conf", "page_refresh_seconds=15\naccounts_page_seconds=30\n")
+        _ = write_config_fixture(configuration / "shutdown.conf", "move.stuck_seconds=75\n")
+        _ = (configuration / "statusline.conf").write_text(
+            "account.claude1=#af875f\naccount.claude2=#b294bb\naccount.codex2=#123456\nrole.unit-director=#d7af00\n"
+            + "model.claude-opus-5-5=#e08a5c\n",
+            encoding="utf-8")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration), "REVIEW_LINKS_ROOT": str(self.review_root),
             "HOME": str(scratch / "fixture-home"), "AGENT_NOTES_DIR": str(scratch / "agents"),
@@ -1122,7 +1111,7 @@ window.fetch=(url,options)=>options?.method==='POST'
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         page = source.replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
-        self.assertEqual(single_origin_firefox_probe_results(page.encode()), [[]])
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     def test_board_draws_the_table_and_problems_without_the_upcoming_list(self) -> None:
         config = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='accounts-board-config-')))
@@ -1641,7 +1630,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
-        self.assertEqual(single_origin_firefox_probe_results(page.replace(b"</body>", probe + b"</body>")), [[]])
+        self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe + b"</body>")), [[]])
 
     def test_claude_credit_cells_show_the_provider_state_amounts_and_read_time(self) -> None:
         stale_after = timedelta(minutes=17)
@@ -2839,7 +2828,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>'''
         page = rendered.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>")
-        self.assertEqual(single_origin_firefox_probe_results(page.encode()), [[]])
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_model_counts_show_session_names_on_hover_and_focus(self) -> None:
@@ -3077,7 +3066,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         page = rendered.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>")
-        self.assertEqual(single_origin_firefox_probe_results(page.encode()), [[]])
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_role_sort_preserves_the_empty_at_color(self) -> None:
@@ -3182,7 +3171,7 @@ window.fetch=async()=>({ok:true,text:async()=>FRESH_PAGE});
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>'''
         page = rendered.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>")
-        self.assertEqual(single_origin_firefox_probe_results(page.encode()), [[]])
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_sort_reads_saved_choices_and_handles_unavailable_storage(self) -> None:
@@ -3209,7 +3198,7 @@ try{
 realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 </script>'''.replace("EXPECTED_COLUMN", json.dumps(saved if saved in ("left", "resets") and not denied else "account"))
                 page = content.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>")
-                self.assertEqual(single_origin_firefox_probe_results(page.encode()), [[]])
+                self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     def test_producer_rows_follow_existing_roles_and_show_details_once(self) -> None:
         rows = tuple(replace(status_row(label), tool=tool, roles=("producers", role), selected_roles=(role,),

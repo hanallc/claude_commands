@@ -14,7 +14,7 @@ from scripts.lint.style_review import BEGIN, END
 from scripts.lint.memory_test_support import write_config_fixture
 
 
-class StyleLauncherTests(support.ReviewLauncherWithPreparedInputs):
+class StyleLauncherTests(support.ReviewLauncherFixture):
     def commit_working_tree(self, message: str, *paths: str) -> str:
         return commit_repository(self.working_dir, message, *paths, allow_empty=True)
 
@@ -39,7 +39,6 @@ class StyleLauncherTests(support.ReviewLauncherWithPreparedInputs):
     def session_with_changes(self, name: str) -> Path:
         session = self.start_implementation(name)
         self.finish_implementation(session)
-        self.prepare_empty_fast_track_snapshot(session / "phases/3")
         _ = (self.working_dir / "reviewed.txt").write_text("new content\n")
         return session
 
@@ -108,7 +107,6 @@ class StyleLauncherTests(support.ReviewLauncherWithPreparedInputs):
             with self.subTest(off=off):
                 session = self.start_implementation(f"style-auto-{off}")
                 self.finish_implementation(session)
-                self.prepare_empty_fast_track_snapshot(session / "phases/3")
                 # start_phase writes a plan outside the tracked baseline; commit it for the empty case.
                 _ = self.commit_working_tree("phase plan")
                 config = self.root / "lint.conf"

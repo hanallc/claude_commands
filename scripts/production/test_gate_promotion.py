@@ -101,8 +101,6 @@ class ProductionPublicationBoundaryTests(unittest.TestCase):
 
 @final
 class MergeGatePromotionTests(MergeGateFixture):
-    admission_on_setup = False
-
     @override
     def bind_fixture(self, root: Path) -> None:
         super().bind_fixture(root)
@@ -110,7 +108,6 @@ class MergeGatePromotionTests(MergeGateFixture):
             **fixture_git_environment(root.parent),
             **{key: value for key, value in self.environment.items() if not key.startswith("GIT_")},
             "GIT_CONFIG_SYSTEM": os.devnull,
-            "ADMISSION_SOCKET": str(root / "admission.sock"),
             "SHOWRUNNER_STATE_DIR": str(Path(self.environment["HOME"]) / ".local/state/showrunner"),
         }
 

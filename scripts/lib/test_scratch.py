@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, redirect_stdout, redirect_stderr
 from pathlib import Path
 from threading import Event, current_thread
-from typing import ClassVar, cast, override
+from typing import cast, override
 from unittest import mock
 
 from scripts.accounts import accounts
@@ -53,31 +53,17 @@ def setUpModule() -> None:
 
 
 class ScratchTests(unittest.TestCase):
-    config_seed: ClassVar[Path]
-    config_environment_seed: ClassVar[dict[str, str]]
     base: Path = Path()
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        cls.config_seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory())).resolve()
-        cls.config_environment_seed = copies_environment(cls.config_seed)
-        _ = write_config_fixture(cls.config_seed / "config/build_folders.conf",
-            f"roots.build={cls.config_seed / 'build'}\nroots.build.natedev={cls.config_seed / 'build'}\n"
-            + f"roots.workspace={cls.config_seed / 'worktrees'}\n")
 
     @override
     def setUp(self) -> None:
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        seed, base = str(self.config_seed), str(self.base)
-        _ = subprocess.run(["cp", "-a", f"{seed}/.", base], check=True)
-        # These files contain paths to private roots. Give each copy its own roots.
-        for name in ("build_folders.conf", "copies.conf"):
-            path = self.base / "config" / name
-            _ = path.write_text(path.read_text().replace(seed, base))
-        fixture = {key: value.replace(seed, base) for key, value in self.config_environment_seed.items()}
         environment = {key: value for key, value in os.environ.items()
                        if not key.startswith("GIT_") and key != "BASH_ENV"}
+        fixture = copies_environment(self.base)
+        _ = write_config_fixture(Path(fixture["CONF_DIR"]) / "build_folders.conf",
+            f"roots.build={self.base / 'build'}\nroots.build.natedev={self.base / 'build'}\n"
+            + f"roots.workspace={self.base / 'worktrees'}\n")
         self.enterContext(mock.patch.dict(os.environ, {
             **environment,
             **fixture,

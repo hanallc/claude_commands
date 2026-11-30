@@ -762,18 +762,6 @@ def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = 
                           dark: bool = False, screenshot: Path | None = None,
                           post_page: Callable[[bytes], tuple[int, bytes]] | None = None) -> list[list[str]]:
     """Load the page in a headless Firefox frame and return the failure lists its probe posts."""
-    return _firefox_probe_results(page, single_origin=False, window_size=window_size, dark=dark,
-                                  screenshot=screenshot, post_page=post_page)
-
-
-def single_origin_firefox_probe_results(page: bytes) -> list[list[str]]:
-    """Return failure lists for a probe that uses only the fixture server origin."""
-    return _firefox_probe_results(page, single_origin=True)
-
-
-def _firefox_probe_results(page: bytes, *, single_origin: bool, window_size: tuple[int, int] | None = None,
-                           dark: bool = False, screenshot: Path | None = None,
-                           post_page: Callable[[bytes], tuple[int, bytes]] | None = None) -> list[list[str]]:
     results: list[list[str]] = []
     complete = threading.Event()
 
@@ -816,8 +804,7 @@ def _firefox_probe_results(page: bytes, *, single_origin: bool, window_size: tup
             destination = f"http://127.0.0.1:{server.server_port}/"
             width, height = window_size or FIREFOX_DEFAULT_SIZE
             browser = shared_firefox()
-            open_tab = browser.single_origin_page if single_origin else browser.page
-            with open_tab(destination, width, height, dark=dark):
+            with browser.page(destination, width, height, dark=dark):
                 if not complete.wait(45):
                     raise AssertionError("Firefox did not post the probe result.")
                 if screenshot is not None:

@@ -4,7 +4,6 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from pathlib import Path
 import json
-import os
 import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,7 +20,7 @@ from scripts.production.production_doc import read_production
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import change_page, console, list_page, review_actions, review_items, review_page, test_review_page
 from scripts.review_links import question_record
-from scripts.review_links.browser_test_support import shared_firefox
+from scripts.review_links.browser_test_support import firefox_until_complete
 
 
 CHIP_PROBE_SCRIPT = r"""
@@ -43,9 +42,6 @@ class ReviewRepairsTests(unittest.TestCase):
         self.case = test_review_page.ReviewPageTests('runTest')
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
-        self.enterContext(patch.dict(os.environ, {
-            "WORKTREES_STATE_DIR": str(self.case.fixture.temporary / "worktrees"),
-        }))
 
     def test_efficiency_state_count_and_next_use_the_same_first_status(self) -> None:
         fixture = self.case.fixture
@@ -423,13 +419,12 @@ class ReviewRepairsTests(unittest.TestCase):
                 pass
 
         with ThreadingHTTPServer(('127.0.0.1',0),Handler) as server:
-            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread = threading.Thread(target=server.serve_forever,daemon=True)
             thread.start()
             try:
-                destination = f'http://127.0.0.1:{server.server_port}' + place
-                with shared_firefox().single_origin_page(destination, width, 1100):
-                    reported = complete.wait(probe_timeout)
-                self.assertTrue(reported, 'The Review probe did not report a result.')
+                self.assertTrue(firefox_until_complete(f'http://127.0.0.1:{server.server_port}'+place, complete,
+                                                       window_size=(width, 1100), timeout=probe_timeout),
+                                'The Review probe did not report a result.')
             finally:
                 complete.set()
                 server.shutdown()
