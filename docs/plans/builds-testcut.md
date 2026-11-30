@@ -331,7 +331,7 @@ The private admission loop in the test fixture sleeps up to 1.0 s on an idle tur
 - A thread that takes `loop_lock` without a wake waits up to one idle turn: `mac_test/test_offload.py` went from 47.7 s to 82.3 s wall. Every entry goes through `loop_turn`.
 - A pair over a large user sum needs controls that scale with it. With 52.5 CPU s of controls against 3050 CPU s of users, a 0.8% control ratio swing moved the normalized gain by about 25 s.
 
-### Phase 10 — Round 9: the Codex hook stub and the interrupted installer start with less work  · status: todo
+### Phase 10 — Round 9: the Codex hook stub and the interrupted installer start with less work  · status: done
 
 #### Work Order
 
