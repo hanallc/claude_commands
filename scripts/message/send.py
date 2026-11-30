@@ -2637,7 +2637,7 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
             if unaccepted:
                 return RepeatPending(pending_reason)
             if live:
-                    return RepeatAccepted(still_live(message.key, message.sender, datetime.fromisoformat(last), repeat, push=push))
+                return RepeatAccepted(still_live(message.key, message.sender, datetime.fromisoformat(last), repeat, push=push))
             minutes = repeat.total_seconds() / 60
             return RepeatAccepted(f"key {message.key!r} last sent to {recipient.value} at {last}, inside its {minutes:g}-minute window")
         attempt = (codex_pane_attempt if codex_pane_attempt is not None
