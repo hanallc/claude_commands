@@ -18,7 +18,7 @@ import subprocess
 import sys
 from uuid import uuid4
 
-from scripts.lib import cancellation, process_group
+from scripts.lib import cancellation, git_merge_tree, merged_branch, process_group
 from scripts.lib.process_failure import failure_detail
 from scripts.production import production_doc, staff
 
@@ -72,6 +72,24 @@ def advertised_commits(output: str, ref: str) -> list[str]:
     return commits
 
 
+def exact_tip(run: git_merge_tree.GitRunner, ref: str, origin: str = "origin") -> str:
+    """Treat an advertisement of only suffix matches as an absent ref."""
+    def read(*args: str) -> subprocess.CompletedProcess[str]:
+        result = run(*args)
+        if result.returncode == 0 and not advertised_commits(result.stdout, ref):
+            return subprocess.CompletedProcess(args, 2, result.stdout, result.stderr)
+        return result
+
+    return merged_branch.origin_tip(read, ref, origin)
+
+
+def fetch_without_refs(run: git_merge_tree.GitRunner, origin: str, revision: str) -> subprocess.CompletedProcess[str]:
+    """Fetch objects without updating refs or FETCH_HEAD."""
+    return run("-c", "fetch.bundleURI=", "fetch", "--no-tags", "--no-prune", "--no-prune-tags",
+               "--no-write-fetch-head", "--refmap=", "--no-recurse-submodules", "--no-auto-gc",
+               "-q", "--", origin, revision)
+
+
 def _git(repository: Path, timeout: float, *args: str, stable_locale: bool = False) -> subprocess.CompletedProcess[str]:
     command = ["git", "-C", str(repository), *args]
     environment = {**os.environ, "LC_ALL": "C"} if stable_locale else None
@@ -103,9 +121,9 @@ def delete(repository: Path, destination: str, ref: str, expected: str, *,
 
 
 def delete_checked(repository: Path, destination: str, ref: str, expected: str, *,
-                   timeout: float = 30) -> Deleted | Absent | Kept | StaleLease:
+                   timeout: float = 30, expected_push_url: str = "") -> Deleted | Absent | Kept | StaleLease:
     """Report a stale lease from the push result."""
-    return _delete(repository, destination, ref, expected, timeout, "", distinguish_lease=True)
+    return _delete(repository, destination, ref, expected, timeout, expected_push_url, distinguish_lease=True)
 
 
 def _delete(repository: Path, destination: str, ref: str, expected: str, timeout: float,

@@ -36,26 +36,19 @@ A plan has no production-name header; its unit's staff parent selects the produc
 `unit_lookup.doc_owner` resolves a document owner, and `StaffSnapshot.parent_of` resolves a parent.
 Callers share one staff snapshot within an operation.
 
-- **Retired units**: `agents retire NAME` records a completed retirement as a `RemovedWorktree`.
-  The row stays in `staff.json` with its fixed identity and parent.
-  Status, the board, status reports, waits, and the stall watch exclude retired units.
-  `unit_lookup.doc_units(doc, record)` returns every recorded unit in staff order.
-  `merge_checkpoint.py`, `ci_points.py`, and `production_lifecycle.py` retain access to retired rows.
-  `agents resume NAME` refuses a retired unit and names `--retired`.
-  `agents resume NAME --retired` restores the worktree, director, and retained workers.
-  The showrunner asks the user yes or no before it runs `--retired`.
-
 `agents retire NAME` finds the unit and its workers in one staff snapshot.
-It stops each row's `current_session` through `stop_resume.stop`.
-Uncommitted work and commits outside the merge branch prevent removal.
+Uncommitted work and commits outside the merge branch can prevent retirement.
 The recorder's only added `Project started` line does not count as uncommitted work.
-Retire releases build holds, berth reservations, and Mac claims.
-It reports other cleanup failures as anomalies.
-It removes the worktree and branch.
-The staff row stays with a `RemovedWorktree` location.
-Unit settings remain parked under the staff id.
-Retire writes no retired note or saved branch ref.
-Resume restores the folder from the merge branch and resumes `current_session`.
+Retire removes the unit and worker records before it stops sessions and cleans up the checkout.
+It releases build holds, berth reservations, and Mac claims.
+It reports cleanup failures and preserved work after staff removal.
+Conversation files stay on disk for search.
+
+Status, the board, status reports, waits, and the stall watch omit old retired units.
+`unit_lookup.doc_units(doc, record)` includes their rows for merge and production checks.
+Resume refuses an old retired unit.
+`agents retire STAFF_ID` checks the retired branch and removes the unit and worker records when the checks pass.
+The command keeps Git refs and folders.
 
 - **Merged work.** Git ancestry proves whether a checkpoint reached the merge branch. Git merge bases supply the last shared unit commit. Unit checkpoint records supply CI counts. Unit `phase_started` records supply phase starts. Commit subjects supply no state.
 
@@ -262,6 +255,17 @@ Removal tools protect both checkouts and their branches.
 Sync refuses incoming paths that overlap the live document, LOG, or notes.
 
 - **Origin ancestry:** The checkpoint must occur on an origin branch. The command fetches and checks the unit's Branch first. If necessary, it fetches all origin heads. Machine-readable fetch output identifies current origin refs. Stale tracking refs cannot certify a checkpoint. Neither ancestry checks nor worktree cleanup prune shared refs. This also applies when the checkout normally fetches one branch. The ancestry line names the containing branch. Without a containing branch, the result stays `commit is not on origin`. Scope, conflict checks, and merging use the submitted checkpoint hash. The overlap report checks other units' branches and dirty worktrees. It excludes the submitting unit. Push preparation, publication, batch preparation, and promotion fetch explicit refspecs before they read full origin ref names.
+- **Branch cleanup on main.** Cleanup follows promotion or a direct push to main.
+  If the phase names a checkout, its worktree record supplies the work branch.
+  Otherwise, cleanup reads the worktree records for the standard phase checkout and then the unit checkout.
+  The branch must contain the checkpoint on origin.
+  The checkpoint keeps this branch name for retries. If the name is unknown, cleanup keeps all branches.
+  Each current tip of the work branch must contain the submitted checkpoint.
+  Git must prove that the publication and each present branch tip are ancestors of origin main.
+  Cleanup keeps recorded unit branches, production merge branches, and branches in use by staff.
+  It checks the integration repository for checkouts and rebases that use the branch.
+  It reports a retained branch and its reason on one line.
+  It deletes the origin ref with a lease and the local ref with its expected commit.
 - The showrunner staff row supplies the production name and document path. Git supplies the document's checkout. Git also supplies the current branch of the integration worktree. Unit staff rows supply the worktrees. `.unit.toml` supplies each plan. The document supplies `Merge checkout`, `Log`, and `Merge tests`. It also supplies `Known flakes` and `Known flaky tests`. Flakes name packages. Flaky tests use the form `` `<path::test>`, `<path::test>` ``. `Push` selects `validate_and_push` by default, or `git`. `Promote` accepts `<checkout>[, mac <path>]`. Its type is `NoPromotion | PromoteTo(checkouts, MacCheckout | NoMac)`.
 
 - **Input rules.** A code checkpoint needs a `--review-trial` line and a one-line `--delivers`; a shrink refuses `--delivers`.

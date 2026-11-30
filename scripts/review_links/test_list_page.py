@@ -43,6 +43,7 @@ from scripts.message import send_result, sessions
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production import (change_review, change_routing, delivery_state, investigation, list_exchange, record_store, repeat_rule,
                                 session_pane, session_staff, showrunners, staff, the_list, unrouted_alert, update_registration)
+from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.update_registration import QuestionStaff
 from scripts.review_links import (console, go_ledger, list_page, page_frame, serve, staff_names,
                                   studio_page)
@@ -2266,7 +2267,7 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn(f'[data-filter-value="staff:{DWIGHT.id}"]) .list-top-bands:has(>[data-top-band="staff:{DWIGHT.id}"])'
                       + '>[data-top-band="none"]{display:none}', bands)
         # A retired producer has no top item.
-        _ = staff.set_producer_retirement(DWIGHT.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(DWIGHT.id, "claude:sonnet:high")
         retired = list_page.render(self.root / "reviews").decode()
         self.assertNotRegex(retired, r'<tr class="list-row">[^\n]*?class="list-top-mark"')
 
