@@ -76,41 +76,66 @@ JSON status lists the names under `kept_workers`.
 `agents resume --production SHOWRUNNER` resumes its units.
 It reports each held row and its holder when known.
 It resumes the available rows and returns exit 2 if a row lock blocks a resume.
-Resume sends a running director one continuation per pause.
+The receiving machine uses one pause lock per unit, showrunner, or producer for hold changes.
+Director deliveries, queue drains, and review releases use the same lock.
+1. Resume takes the staff row operation lock. Each hold change then takes the pause lock before the staff record lock.
+2. A keyed send takes its delivery lock before the pause lock. It takes the message state lock to save delivery evidence.
+3. An ordinary send takes the pause lock before it reads or writes message and review state.
+4. A review release takes the pause lock before the review state lock. It tries the review delivery lock when it reserves the messages.
+
+If the Mac is the remote receiving machine, the staff CLI forwards the hold change to it.
+The Mac takes the pause lock, then asks the owner to write the staff record.
+The hold commands use the staff record lock and bypass the staff operation lock.
+The hold saves normal messages, urgent messages, and worker results in one open file per director.
+Queue drains and review releases transfer waiting reports to the same file.
+Both queue drains use the message's saved ID to prevent a second copy in the hold after an interrupted drain.
+A printed queue drain delivers at least once. A stop after output and before row removal can print a row twice. Only older senders queue continuations for this path.
+If the native queue drain cannot read the staff record, it raises the read error and leaves its rows in place.
+The sender releases the pause lock before it sends a failed lookup notice.
+Resume omits socket replies with a delivery receipt and leaves unconfirmed replies for the socket drain to archive.
+The sender reports the file path with `KEPT`.
+The pause notice can reach a paused director.
+The keyed continuation and follow-up require an active director. The sender delivers both directly.
 Resume saves the pending message and clears the pause in one staff write before calling the sender.
+The sender moves queued reports and ready review releases into the hold under the pause lock.
+It seals the batch before delivery and names the sealed file in the continuation.
+The director stays held until the continuation has an acceptance receipt, including after a crash before transport.
+After acceptance, the sender uses a second key to send one notice for reports that arrived after the seal.
+A retry checks each receipt and sends only the notice that still needs delivery.
 A retry recovers the pending continuation even when the director is active.
-A durable send, queue entry, or review entry completes the pending resume.
+When the required messages have acceptance receipts, resume clears its pending record.
 A remote send saves its destination before delivery.
 A retry checks the remote receipt before it looks for a live director.
 A lost reply keeps the resume pending until the sender can confirm acceptance.
-A retry can reclaim a relay if its owner died before the socket write.
-An unconfirmed socket write keeps the resume pending.
-Review release publishes the continuation once and can retry the notice.
+A retry can reclaim a relay if its owner exits before the relay records `relay-unconfirmed`.
 Resume skips worker restoration for a director paused with `--keep-workers`.
-A worker message to a paused director waits in the director's transcript until resume.
 A paused director on the other machine gets the continuation message without a local liveness read.
 The machine comes from its worktree or its showrunner document.
 A stopped paused director starts through the shared resume path, including its requested `--to` account.
+Start a stopped paused director from another pane so the command can send its continuation after the start.
 With `--keep-workers`, resume requires a live staff recipient for its continuation.
-If its socket is unavailable, the send fails and leaves no queued continuation.
-Definite delivery failure restores the same pause record.
+If the socket is unavailable, the send fails.
+Definite continuation failure restores the same pause record.
+The next continuation includes the held messages and any messages saved after the pause returns.
 Uncertain delivery keeps the pending resume for a retry.
-A failed start or a start exception also restores the pause record.
+A new pause keeps the key and file for a sealed continuation that still needs a receipt or a follow-up.
+The next resume uses the same key.
+A manual pause clear or an exit saves a pending continuation when the director has held messages.
+The command starts the exited director before it sends that continuation.
+Start an exited director with held messages from another pane.
+A failed start leaves the hold record in place.
+The prompt hook records review activity even when the pause lock is busy.
 
 #### Continuation crash limits
 
-The rule is visible pending over double send.
-Claude Code has no atomic keyed input write, so a sender cannot prove whether a killed attempt was accepted.
-Three crash windows remain.
+If Claude Code cannot confirm a keyed input write, the sender keeps the continuation or follow-up pending.
 
-1. If `send.py pending` stops after it flushes a queued message and before it rewrites the queue, the next drain can send it again.
-2. The resume stays pending if the sender dies after it saves `relay-unconfirmed` and before `record_once` saves acceptance.
-3. A sender stopped after it saves the Mac destination and before SSH, followed by a director move, leaves the resume pending. A retry does not send.
+1. A retry after `relay-unconfirmed` keeps the notice pending. This also applies if the socket received zero bytes.
+2. A director can move after the sender saves a remote destination and before it runs SSH. The resume stays pending at the saved destination.
 
 A pending resume exits non-zero and keeps its record.
 Resume starts an exited director through the shared role-account path and removes its exit record after success.
-The Claude prompt hook reads the director hold for every prompt source.
-It adds the hold instruction and preserves the message in the transcript.
+The Claude prompt hook adds the hold instruction to prompts that reach a paused director, including the pause notice.
 An own-pane resume resolves the agent executable before it removes the exit record.
 It executes that path directly. A missing executable retains the exit record.
 The stop hook skips the automatic continuation for that director.
@@ -731,39 +756,19 @@ The quota watcher checks every Codex account at weekly zero with credits off.
 The quota pass holds the workers move run lock through each stop.
 It skips the stop if it cannot take the lock without waiting.
 On Linux, the quota pass selects Codex processes and their descendants by the directory identity of `CODEX_HOME` in the process root.
-The ancestry check can pass through a wrapper with an empty command line.
-It continues past an ancestor whose executable it cannot read due to permissions.
 If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
 It verifies each pinned process's account home, lifetime, and Codex tree before it sends any signals.
 It sends SIGKILL to each verified process.
 One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
-Before the first signal for an account, the quota pass checks eligibility again under the state lock.
-It saves each leader's lifetime and any session from a writable rollout in `/proc`.
-It resolves the account's sessions directory before checking the rollout path.
-It records which leaders receive SIGKILL before it waits for exit.
-A shared Codex server's rollout does not identify a worker.
-Before it sends SIGKILL, it saves the worker session, director, and open pass ID.
-After it sends SIGKILL for all accounts, it checks leaders with unreadable sessions in Herdr with the state lock released.
-The cleanup cancels only the saved pass ID.
-It uses each available worker lock while it reads the worker and pass records.
-It keeps requests for workers with busy locks.
-It retains one record for each leader whose session it cannot read.
-A later pass retries owner lookup even after credits return.
-Each worker request tracks exits for its captured session.
-New requests require a saved SIGKILL result for the leader. Cleanup keeps the first confirmed capture for each leader lifetime.
-Legacy requests use the recorded worker evidence. All requests require confirmed exits for the recorded processes.
+Before the first signal, the quota pass saves the account's staff workers, their open passes, and the selected process lifetimes.
+It holds each available worker lock through the stop.
+It includes workers with busy locks in the cleanup request and continues the stop.
+The quota pass uses Herdr to check process ownership after it sends all signals for all accounts.
+If Herdr cannot prove ownership, the worker stays unresolved for a later pass.
+Each worker's cleanup can start once its recorded processes have exited.
 The cleanup checks each worker's account, session, and open pass under the worker lock.
-It uses pane evidence for that worker.
-An unknown pane keeps the request open. The first attempt sends the saved director one notice that names the pane.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
-After the worker check, cleanup queues a report for the saved director.
-The notice includes canceled passes and the result and log paths for continuing detached runs.
-A kill-only notice uses a separate delivery key.
-Quota state retains notices if the report file write fails.
-The message service accepts each notice once. A sent or queued notice ends its report retry.
-The quota pass retries failed reports separately from cleanup.
-The cleanup records completion after it finishes the worker records.
-A nonzero result leaves the request open for a later pass.
+The cleanup records completion after success. A later quota pass retries incomplete cleanup.
 In no-worker mode, no command starts new worker work. Each refuses with exit 2 and the `quota_state.NO_WORKER_START` text:
 - `assign.sh`, before it writes run state;
 - `worker.py add` and `worker.py assign`;

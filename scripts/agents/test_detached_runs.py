@@ -117,6 +117,21 @@ def deliver_in_fixture(path: Path) -> int:
     return detached_runs.main(["deliver", str(path)])
 
 
+@contextlib.contextmanager
+def stub_fixture_deferred_delivery() -> Generator[None]:
+    """Keep deferred delivery children from using the fixture files during cleanup."""
+    popen = cast(Callable[..., object], subprocess.Popen)
+    deferred_delivery = [str(Path(detached_runs.__file__).resolve()), "deliver-deferred"]
+
+    def spawn(args: object, *positional: object, **options: object) -> object:
+        if isinstance(args, list) and args[1:3] == deferred_delivery:
+            return SimpleNamespace(wait=lambda: 0)
+        return popen(args, *positional, **options)
+
+    with patch.object(subprocess, "Popen", new=spawn):
+        yield
+
+
 def append_transcript_message(path: Path, role: str, content: str, *, sidechain: bool = False) -> None:
     entry: dict[str, object] = {"type": role, "message": {"role": role, "content": content}}
     if sidechain:
@@ -184,6 +199,7 @@ class DetachedRunsTests(unittest.TestCase):
         _ = self.stack.enter_context(patch.object(send, "deliver_worker_text", side_effect=deliver_fixture))
         _ = self.stack.enter_context(patch.object(detached_runs, "deliver_in_fresh_process",
                                                  side_effect=deliver_in_fixture))
+        self.stack.enter_context(stub_fixture_deferred_delivery())
 
     def record_worker(self, name: str, thread_id: str) -> staff.StaffRow:
         codex_home = self.root / "codex-home"
@@ -335,11 +351,11 @@ class DetachedRunsTests(unittest.TestCase):
     def supervisor_spawns(self) -> Generator[MagicMock]:
         """Fake supervisor starts and keep other subprocess calls real."""
         popen = MagicMock(return_value=SimpleNamespace(pid=4321))
-        real_popen = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
+        real_popen = cast("Callable[..., subprocess.Popen[bytes]]", subprocess.Popen)
 
         def spawn(arguments: list[str], **options: object) -> subprocess.Popen[bytes]:
             if "supervise" in arguments:
-                return cast(subprocess.Popen[bytes], popen(arguments, **options))
+                return cast("subprocess.Popen[bytes]", popen(arguments, **options))
             return real_popen(arguments, **options)
 
         with patch.object(subprocess, "Popen", side_effect=spawn):
@@ -496,7 +512,7 @@ class DetachedRunsTests(unittest.TestCase):
             + "detached_runs.deliver_in_fresh_process = lambda path: detached_runs.main(['deliver', str(path)])\n"
             + "raise SystemExit(detached_runs.main(sys.argv[2:]))\n")
         launcher.chmod(0o700)
-        start_process = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
+        start_process = cast("Callable[..., subprocess.Popen[bytes]]", subprocess.Popen)
         supervisors: list[subprocess.Popen[bytes]] = []
 
         def launch(arguments: list[str], **options: object) -> subprocess.Popen[bytes]:
@@ -610,6 +626,36 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
         self.assertEqual(self.sent, [])
+
+    def test_start_refuses_read_only_reviewers_before_writing(self) -> None:
+        roles: tuple[staff.WorkerRole, ...] = ("review", "astra-reviewer")
+        for role in roles:
+            reviewer = staff.set_worker_role(self.worker_id, staff.KnownWorkerRole(role))
+            with (self.subTest(role=role),
+                  patch.dict(os.environ, {"CODEX_THREAD_ID": reviewer.current_session, "UNIT_TEAM_ROLE": "impl"}),
+                  patch.object(Path, "mkdir") as mkdir,
+                  patch.object(worker_panes, "worker_id_lock") as lock,
+                  self.supervisor_spawns() as spawn,
+                  contextlib.redirect_stdout(io.StringIO()) as output,
+                  contextlib.redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(detached_runs.main(["start", "--", "true"]), 2)
+                mkdir.assert_not_called()
+                lock.assert_not_called()
+                spawn.assert_not_called()
+                self.assertFalse((self.session / detached_runs.DETACHED_RUNS_DIR).exists())
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(errors.getvalue(), f"detached_runs: {reviewer.name} is a read-only worker. "
+                                 + "Send run work to a worker with write access.\n")
+
+    def test_start_records_a_run_for_a_worker_with_write_access(self) -> None:
+        writer = staff.set_worker_role(self.worker_id, staff.KnownWorkerRole("impl"))
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": writer.current_session, "UNIT_TEAM_ROLE": "review"}):
+            spawn, output = self.start(["true"])
+        spawn.assert_called_once()
+        path, = (self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
+        record = worker_lifecycle.read_json_object(path)
+        self.assertEqual((record["staff_id"], record["command"], record["status"]), (writer.id, ["true"], "running"))
+        self.assertIn(path.stem, output)
 
     def test_start_detaches_a_supervisor_and_records_the_run(self) -> None:
         popen = MagicMock(return_value=SimpleNamespace(pid=4321))
@@ -4199,16 +4245,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.fixture = set_up_fixture(self.addCleanup, pane_support.WorkerPaneTests())
-        popen = cast(Callable[..., object], subprocess.Popen)
-        deferred_delivery = [str(Path(detached_runs.__file__).resolve()), "deliver-deferred"]
-
-        def spawn(args: object, *positional: object, **options: object) -> object:
-            if isinstance(args, list) and args[1:3] == deferred_delivery:
-                # A fresh process cannot use the in-process pane and sender fixtures.
-                return SimpleNamespace(wait=lambda: 0)
-            return popen(args, *positional, **options)
-
-        _ = self.enterContext(patch.object(subprocess, "Popen", new=spawn))
+        self.enterContext(stub_fixture_deferred_delivery())
         self.inputs = []
         self.notices = []
         self.defer_transcript = False
@@ -5088,21 +5125,28 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(len(alerts), 1)
 
     def test_fixture_does_not_start_a_deferred_delivery_child(self) -> None:
-        with contextlib.ExitStack() as contexts:
-            spawn = contexts.enter_context(patch.object(subprocess, "Popen", wraps=subprocess.Popen))
-            case = set_up_fixture(contexts.callback, PaneRunDeliveryTests("runTest"))
-            worker = case.fixture.worker()
-            record = case.record(worker, "late-delivery")
-            path = Path(record["log"]).with_suffix(".json")
-            record.update(status="finished", pid=DEAD_PID, exit_code=0,
-                          delivery=detached_runs.WORKER_READINESS_PENDING)
-            write_text_atomic(path, json.dumps(record))
+        for fixture in (PaneRunDeliveryTests("runTest"), DetachedRunsTests("runTest")):
+            with self.subTest(fixture=type(fixture).__name__), contextlib.ExitStack() as contexts:
+                spawn = contexts.enter_context(patch.object(subprocess, "Popen", wraps=subprocess.Popen))
+                case = set_up_fixture(contexts.callback, fixture)
+                if isinstance(case, PaneRunDeliveryTests):
+                    worker = case.fixture.worker()
+                    run, identity = case.run_dir, worker.id
+                    record = case.record(worker, "late-delivery")
+                    path = Path(record["log"]).with_suffix(".json")
+                    record.update(status="finished", pid=DEAD_PID, exit_code=0,
+                                  delivery=detached_runs.WORKER_READINESS_PENDING)
+                    write_text_atomic(path, json.dumps(record))
+                else:
+                    run, identity = case.session, case.worker_id
+                    _ = case.finished_run("late-delivery", pid=DEAD_PID,
+                                          delivery=detached_runs.WORKER_READINESS_PENDING)
 
-            spawn.reset_mock()
-            # Record a launch on the old fixture without starting a child.
-            spawn.return_value = SimpleNamespace(wait=lambda: 0)
-            detached_runs.resume_pending_worker_results(case.run_dir, worker.id)
-            spawn.assert_not_called()
+                spawn.reset_mock()
+                # Record a launch without starting a child if the fixture does not block it.
+                spawn.return_value = SimpleNamespace(wait=lambda: 0)
+                detached_runs.resume_pending_worker_results(run, identity)
+                spawn.assert_not_called()
 
     def test_hook_recovers_done_after_a_result_from_an_earlier_pass(self) -> None:
         for delivery in ("confirmed", "running marker", "quoted in another dispatch", "later ordinary reply"):
@@ -7629,6 +7673,49 @@ class PaneRunDeliveryTests(unittest.TestCase):
         saved = worker_lifecycle.read_json_object(path)
         self.assertIs(saved["push_alert_attempted"], True)
         self.assertNotIn("push_alert_delivery", saved)
+
+    def test_unusable_result_config_ends_delivery_retry(self) -> None:
+        row = self.fixture.worker()
+        self.fixture.world.add(row, "w1:p1")
+        self.fixture.world.locations["w1:p1"]["agent_status"] = "idle"
+        record = self.record(row)
+        path = Path(record["log"]).with_suffix(".json")
+        record.update(status="finished", pid=DEAD_PID, exit_code=0, pane_dispatch_id="",
+                      delivery="deferred: worker is working")
+        write_text_atomic(path, json.dumps(record))
+        settings = conf.path("detached_runs")
+        _ = write_config_fixture(settings, "result_line_chars=bad\n")
+
+        with (patch.object(time, "sleep", side_effect=[None, AssertionError("delivery retried")]) as delay,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), os.EX_CONFIG)
+
+        delay.assert_called_once_with(5)
+        diagnostics = [line for line in errors.getvalue().splitlines() if not line.startswith("warning: ")]
+        self.assertEqual(len(diagnostics), 1, errors.getvalue())
+        (diagnostic,) = diagnostics
+        self.assertTrue(diagnostic.startswith(f"detached_runs: {settings}: result_line_chars"), diagnostic)
+        self.assertIn("no usable committed value", diagnostic)
+        self.assertEqual(self.inputs, [])
+
+    def test_supervisor_keeps_the_result_after_unusable_delivery_config(self) -> None:
+        record = self.record(self.fixture.parent)
+        path = Path(record["log"]).with_suffix(".json")
+        settings = conf.path("detached_runs")
+        _ = write_config_fixture(settings, "result_line_chars=bad\n")
+
+        with (patch.object(detached_runs, "_run", return_value=7),
+              patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_in_fresh_process),
+              patch.object(time, "sleep", side_effect=AssertionError("delivery retried")),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(detached_runs.main(["supervise", str(path)]), os.EX_CONFIG)
+
+        diagnostics = [line for line in errors.getvalue().splitlines() if not line.startswith("warning: ")]
+        self.assertEqual(len(diagnostics), 1, errors.getvalue())
+        self.assertIn(f"detached_runs: {settings}: result_line_chars", diagnostics[0])
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertEqual(saved["exit_code"], 7)
+        self.assertNotIn("delivery", saved)
 
     def test_alert_retry_reports_each_lookup_failure_once(self) -> None:
         row = self.fixture.worker()
