@@ -317,25 +317,16 @@ The source scan pass walks each parsed file once: about 5.9 CPU s less on AWS (b
 
 ### Phase 9 — Round 8: the private admission loop wakes on events, not on a 50 ms tick  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** the 227 test modules that start the private admission loop use less AWS CPU, with each test and each assertion kept (builds, 06:42 EST: "Continue with merge_checkpoint and gate_suites"). The merge checkpoint and gate suite fixtures already reuse one class seed; their cost is in the code under test and in this loop.
+The private admission loop in the test fixture sleeps up to 1.0 s on an idle turn, not 0.05 s. Each test and each assertion stays. The 237 modules that start the loop use about 19.5 CPU s less on AWS (back-to-back pair, 28 controls of 343.65 CPU s, control ratio 1.012).
 
-**Spec:**
-1. Set `SERVING_POLL_SECONDS` in `scripts/build_queue/admission_test_support.py` from `0.05` to `1.0`. `run_once` waits for the next scheduled pass, source check or config retry, or for a socket, eventfd or watch event; the cap only adds idle turns.
-2. Keep `serving`, `loop_turn` and `wake_loop` as they are. A test that changes state from its own thread still wakes the loop through `loop_turn`. Make `loop_access` a `LoopAccess` that enters through `loop_turn`, and keep the loop's `RLock` as `loop_lock`. At the 1.0 s cap, a plain `with loop_access:` waited up to one idle turn: on AWS, `mac_test/test_offload.py` went from 47.7 s to 82.3 s wall.
-3. Run named single tests from `production/test_gate_suites_reruns.py` and `build_queue/test_admission_client_wait.py`. Each test and each assertion stays.
+- `SERVING_POLL_SECONDS` is `1.0`. `run_once` still wakes for each scheduled pass and each socket, eventfd or watch event. `loop_turn` wakes it for a test thread.
+- `loop_access` is a `LoopAccess`. Each entry is a new `loop_turn`, so a sleeping loop wakes at once. A per-thread stack pairs each exit with its entry. The loop keeps its `RLock` as `loop_lock`.
 
 **Files:**
-- `scripts/build_queue/admission_test_support.py` — shared. Its `loop_access` callers keep the same name and use: `production/test_gate_suites_types.py`, `mac_test/test_offload.py`, `mac_test/offload_test_support.py` (held by verify, not edited), `copies/test_copy_order.py`.
+- `scripts/build_queue/admission_test_support.py` — `SERVING_POLL_SECONDS`, `LoopAccess` and `loop_lock`. The `loop_access` callers (`production/test_gate_suites_types.py`, `mac_test/test_offload.py`, `mac_test/offload_test_support.py`, `copies/test_copy_order.py`) are unchanged.
 
-**Workers:** none. The Codex workers have no capacity (quota alert, 05:45 EST), so the director does the work as director activities.
-
-**State:** none.
-
-**Constraints from prior phases:**
-- Count a gain only from an AWS pair with a control ratio near 1.0 (Phase 7).
-- On natedev, two gate rerun tests used 1.94 CPU s at 0.05 and 1.35 to 1.59 CPU s at 1.0. Three client wait tests showed no gain: they wake the loop through `loop_turn` many times.
-- The pair runs all 227 transitive users and 10 controls. Three usual controls (`buildlog/test_record.py`, `hooks/test_brp_launch_gate.py`, `production/test_gate_suites_admission.py`) import the loop and are users here.
-
-**Acceptance gate:** the named single tests pass, and `basedpyright` on the changed file prints `0 errors, 0 warnings, 0 notes`. An AWS pair with a control ratio near 1.0 shows a gain of 3 CPU s or more. No `loop_access` user module is slower in wall time than in the before-run. The Round flow `--affected` run on the tip is green.
+**Gotchas:**
+- A thread that takes `loop_lock` without a wake waits up to one idle turn: `mac_test/test_offload.py` went from 47.7 s to 82.3 s wall. Every entry goes through `loop_turn`.
+- A pair over a large user sum needs controls that scale with it. With 52.5 CPU s of controls against 3050 CPU s of users, a 0.8% control ratio swing moved the normalized gain by about 25 s.
