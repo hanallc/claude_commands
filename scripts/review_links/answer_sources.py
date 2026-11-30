@@ -2061,20 +2061,24 @@ def _linked_destinations(links: dict[str, list[the_list.ScannedListRow]],
                                         for key in keys for entry in links.get(key, ()))
 
 
+def _saved_question_reload(record: update_registration.QuestionRecord, members: staff.StaffSnapshot,
+                           zone: ZoneInfo) -> ReloadExchanges:
+    """Read the saved question again with the live List route."""
+    def reload() -> Iterable[Exchange]:
+        for current in update_registration.selected_question_records(
+                [record.path], ("open", "closed"), None, owner=record.owner):
+            key = _native_question_origin(current).source_key
+            links = _list_review_links(_strict_list_entries())
+            return _native_question_exchanges(current, key, links, zone, members, the_list.exchange_history(key))
+        return ()
+
+    return reload
+
+
 def file_saved_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
     physical = review_items.question_record_key(record)
     with review_items.after_store_write(physical):
-        zone = user_zone()
-
-        def reload() -> Iterable[Exchange]:
-            for current in update_registration.selected_question_records(
-                    [record.path], ("open", "closed"), None, owner=record.owner):
-                key = _native_question_origin(current).source_key
-                links = _list_review_links(_strict_list_entries())
-                return _native_question_exchanges(current, key, links, zone, members, the_list.exchange_history(key))
-            return ()
-
-        _file_live(reload, members, _native_question_origin(record).source_key)
+        _file_live(_saved_question_reload(record, members, user_zone()), members, _native_question_origin(record).source_key)
 
 
 def file_saved_submission(scoped: new_item_dialog.ScopedSubmissionKey, members: staff.StaffSnapshot) -> None:
@@ -2326,38 +2330,39 @@ def _saved_exchanges(inventory: ExchangeInventory) -> set[list_exchange.FiledExc
 
 
 def move_open(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply: bool) -> int:
-    """File open staff questions, and finish staff questions the List holds only in part."""
+    """File open questions with the live route, and finish questions the List holds only in part."""
     saved = _saved_exchanges(inventory)
-    pending: list[FilingPlan] = []
-    for plan in _plans((exchange for exchange in inventory.exchanges if exchange.source is Source.STAFF_QUESTION),
-                       inventory.filed):
-        key = plan.exchanges[0].source_key
-        record = inventory.question_records.get(key)
-        if record is None or not (record.status == "open" or plan.previously_filed):
-            continue
-        if all(list_exchange.FiledExchange.from_exchange(exchange) in saved for exchange in plan.exchanges):
-            continue
-        pending.append(plan)
-    print(f"staff questions to move: {len(pending)}")
+    filed: dict[str, list[tuple[investigation.ListDestination, list_exchange.FiledExchange]]] = defaultdict(list)
+    for destination, exchange in inventory.filed:
+        filed[exchange.source_key].append((destination, exchange))
+    current: dict[str, list[Exchange]] = defaultdict(list)
+    for exchange in inventory.exchanges:
+        current[exchange.source_key].append(exchange)
+    pending = [(key, record) for key, record in sorted(inventory.question_records.items())
+               if (record.status == "open" or key in filed)
+               and not all(list_exchange.FiledExchange.from_exchange(exchange) in saved for exchange in current[key])]
+    print(f"questions to move: {len(pending)}")
+    zone = user_zone()
     failures = 0
-    for plan in pending:
-        key = plan.exchanges[0].source_key
-        record = inventory.question_records[key]
+    for key, record in pending:
         name = f"{record.item.get('review_id', key)} {record.item['text']}"
         if not apply:
             print(f"  {name}")
             continue
+        reload = _saved_question_reload(record, members, zone)
         try:
-            link = file_source(plan, members, inventory.reload[key])
+            links = [file_source(plan, members, reload) for plan in _plans(reload(), filed[key])]
         except (OSError, ValueError) as error:
             failures += 1
             print(f"  {name}: {error}", file=sys.stderr)
             continue
-        if isinstance(link, investigation.ListDestination):
-            print(f"  {name} -> {link.keeper}/L{link.number}")
+        moved = [link for link in links if isinstance(link, investigation.ListDestination)]
+        if moved and len(moved) == len(links):
+            print(f"  {name} -> " + ", ".join(f"{link.keeper}/L{link.number}" for link in moved))
         else:
             failures += 1
-            print(f"  {name}: {link}", file=sys.stderr)
+            reasons = [str(link) for link in links if not isinstance(link, investigation.ListDestination)]
+            print(f"  {name}: {'; '.join(reasons) or 'nothing to file'}", file=sys.stderr)
     return int(bool(failures))
 
 

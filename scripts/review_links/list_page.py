@@ -1894,7 +1894,8 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     unread = item.unread_at
     unread_answers = the_list.unread_answer_ids(item)
     reading = status if status is not None else change_page.DeliveryStatus(review_link.review_root())
-    open_question = item.state != the_list.ItemState.CLOSED and the_list.has_open_question(item)
+    open_question = item.state != the_list.ItemState.CLOSED and (
+        the_list.has_open_question(item) or the_list.has_open_followup(item))
     visibility = (the_list.question_visibility(owner, item, reading) if open_question
                   else the_list.QuestionAttention())
     waiting = isinstance(visibility, the_list.WaitingForAnswer)
@@ -3081,7 +3082,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         mark = top_priority_mark(TopPriority.SHOWN, members, entry.item)
         if mark is TopPriorityMark.TOP_ITEM:
             top_items.append(entry)
-        open_question = entry.item.state != the_list.ItemState.CLOSED and the_list.has_open_question(entry.item)
+        open_question = entry.item.state != the_list.ItemState.CLOSED and (
+            the_list.has_open_question(entry.item) or the_list.has_open_followup(entry.item))
         visibility = (the_list.question_visibility(entry.keeper, entry.item, status) if open_question
                       else the_list.QuestionAttention())
         unread_answers = the_list.unread_answer_ids(entry.item)

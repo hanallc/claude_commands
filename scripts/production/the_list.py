@@ -3274,8 +3274,13 @@ def question_filing_state(exchanges: Sequence[list_exchange.Exchange], filing: Q
     if native_question_kind(prompt) is QuestionItemKind.TO_NATE:
         if prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN:
             return ItemState.WAITING_FOR_NATE
-        return (ItemState.CLOSED if historical or prompt.answer is list_exchange.QuestionWithoutAnswer.CLOSED
-                else ItemState.WORKING)
+        if historical:
+            return ItemState.CLOSED
+        if prompt.answer is list_exchange.QuestionWithoutAnswer.CLOSED:
+            # A follow-up that waits for its answer keeps the closed question open.
+            pending = any(exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in exchanges)
+            return ItemState.WORKING if pending else ItemState.CLOSED
+        return ItemState.WORKING
     if any(_unread_exchange(exchange) and ReturnedAnswerId(exchange.source_key, exchange.exchange_id) not in acknowledged
            for exchange in exchanges):
         return ItemState.ANSWERED
@@ -5725,8 +5730,12 @@ def has_open_question(item: ListItem) -> bool:
 
 
 def has_open_followup(item: ListItem) -> bool:
+    """Check if a question item waits for a producer answer to nate, to a follow-up or to the first question."""
     if item.state is not ItemState.WORKING or item.question_kind is NoQuestionItem.ORDINARY:
         return False
+    if any(exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+           and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in question_item_exchanges(item)):
+        return True
     pending = {question.question_id for question in item.questions if question.answer is None}
     return bool(pending) and any(isinstance(entry.what, QuestionRequestReceipt)
                                  and entry.what.followup and entry.what.question_id in pending for entry in item.log)
