@@ -79,8 +79,15 @@ _ = record_path.write_text(json.dumps(dict(
     director_dir=str(root), done_message_file=str(root / 'done.md'))))
 # Simulate a supervisor that inherited the root from an older launcher.
 os.environ['PYTHONPATH'] = str(Path(__file__).parent)
+
+def deliver_result(path):
+    record = json.loads(path.read_text())
+    record['delivery'] = 'sent: private fixture'
+    path.write_text(json.dumps(record))
+    return 0
+
 with (mock.patch.object(detached_runs, '_finish_record'),
-      mock.patch.object(detached_runs, 'deliver_in_fresh_process', return_value=0)):
+      mock.patch.object(detached_runs, 'deliver_in_fresh_process', side_effect=deliver_result)):
     status = detached_runs.main(['supervise', str(record_path)])
 record = json.loads(record_path.read_text())
 print(Path(record['log']).read_text())
