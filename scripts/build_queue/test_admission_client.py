@@ -1128,7 +1128,7 @@ class ClientTests(unittest.TestCase):
 
             verify = Path(__file__).resolve().parents[1] / "direct/verify.sh"
             routing = shell_functions(verify, "pinned_target_refuse", "placement_failed", "placement_once",
-                                      "try_reserved_target", "route_test")
+                                      "remote_step_kind", "try_reserved_target", "route_test")
             result = subprocess.run(["bash", "-c", routing + r"""
                 client_status=$1 client_output=$2 HOLD_WAIT_DIR=$3 DOC_REPO_TOP=$3
                 PINNED_TARGET=mac PLACEMENT_EPISODE=fixture LOCAL_ONLY=0 MAC_ONLY=0
