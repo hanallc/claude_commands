@@ -309,6 +309,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/census.py` | read | StaffId |
 | `scripts/production/change_review.py` | read | snapshot |
 | `scripts/production/change_routing.py` | read | staff.json path |
+| `scripts/production/codex_hard_stop.py` | read | runtime_id identifies a Mac Claude process's session to protect it during a move. |
 | `scripts/production/completion_receipt.py` | read | native_id |
 | `scripts/production/delivery_state.py` | read | staff.json path |
 | `scripts/production/demote_showrunner.py` | write | by_id, change_director, cli_result, move, operation, snapshot |
@@ -448,7 +449,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/worktree/worktrees.py` | read | snapshot, StaffSnapshot, StaffAbsent, StaffRefused |
 | `~/rust/cargo-liner-handler/crates/cargo-handler/src/census/hierarchy.rs` | read | StaffFileReader reads staff.json (Rust, direct) |
 
-The table has 255 accessor rows (44 write, 210 read, and 1 owner).
+The table has 266 accessor rows (45 write, 220 read, and 1 owner).
 
 ## Approved copies
 

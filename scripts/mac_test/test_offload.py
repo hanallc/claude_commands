@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -560,13 +560,14 @@ subprocess.run([sys.executable, "-I", "-S", "-c", sys.argv[2], str(fd)], pass_fd
         with reader, sender:
             reader.settimeout(TEST_HANG_GUARD_SECS)
 
-            def start(arguments: Sequence[str], *, stdout: int, stderr: int,
-                      start_new_session: bool = False) -> subprocess.Popen[bytes]:
+            def start(arguments: Sequence[str], *, stdin: int | None = None, stdout: int, stderr: int,
+                      start_new_session: bool = False, env: Mapping[str, str] | None = None
+                      ) -> subprocess.Popen[bytes]:
                 self.assertEqual(arguments[2], "release")
                 descriptor = sender.fileno()
                 process = START_SUBPROCESS([sys.executable, "-I", "-S", "-c", helper, str(descriptor), ssh],
-                                            stdout=stdout, stderr=stderr, pass_fds=(descriptor,),
-                                            start_new_session=start_new_session)
+                                            stdin=stdin, stdout=stdout, stderr=stderr, pass_fds=(descriptor,),
+                                            start_new_session=start_new_session, env=env)
                 sender.close()
                 try:
                     self.assertEqual(reader.recv(1), b"+")

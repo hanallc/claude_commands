@@ -70,7 +70,6 @@ class InternalLiteral:
 
 
 _TOML_PHASE = RemoveInPhase("TOML tunables to .conf")
-_SECTION_PHASE = RemoveInPhase("Remove section lines")
 _CLI_PHASE = RemoveInPhase("config/cli.conf")
 
 READER_EXCEPTIONS: tuple[ReaderException, ...] = (
@@ -84,9 +83,8 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
         ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
-        "scripts/astra/design_roles.py", ("design_roles.conf", "designer.md"),
-        "Read config/design_roles.conf by section and load config/design_roles/designer.md.",
-        _SECTION_PHASE,
+        "scripts/astra/design_roles.py", ("designer.md",),
+        "Read config/design_roles/designer.md as data.", ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
         "scripts/aws_target/hana_render.py", ("build_folders.conf", "build_targets.conf", "copies.conf", "hana_aws.conf"),
@@ -154,7 +152,6 @@ VARIABLE_EXCEPTIONS: tuple[VariableException, ...] = (
                       ExceptionLifetime.PERMANENT),
     VariableException("HERDR_UPKEEP_CONFIG", "Select config/herdr_upkeep.toml.", _TOML_PHASE),
     VariableException("AGENT_NOTES_JOB_CONFIG", "Select config/agent_notes.toml.", _TOML_PHASE),
-    VariableException("DESIGN_ROLES_CONFIG", "Select config/design_roles.conf.", _SECTION_PHASE),
     VariableException("CODEX_CONFIG_FILE", "not a config file", ExceptionLifetime.PERMANENT),
 )
 
@@ -505,30 +502,14 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
 
 SECTION_FILES: tuple[FileException, ...] = (
     FileException("config/models.conf", "The registry uses sections.", ExceptionLifetime.PERMANENT),
-    *(
-        FileException(path, "The file still uses sections.", RemoveInPhase("Remove section lines"))
-        for path in (
-            "config/build_admission.conf",
-            "config/build_folders.conf",
-            "config/build_steps.conf",
-            "config/gate_rename_deploy.conf",
-            "config/copies.conf",
-            "config/design_roles.conf",
-            "config/lint.conf",
-            "config/waits.conf",
-        )
-    ),
 )
 
 COMMENT_LIMIT_FILES: tuple[FileException, ...] = tuple(
     FileException(f"config/{stem}.conf", reason, RemoveInPhase("Comments and limit lines for every setting"))
     for stem, reason in (
         ("aws_target", "Some numeric rows lack a limit line."),
-        ("build_folders", "Some key blocks lack a comment."),
         ("build_steps", "Some key blocks lack a comment."),
         ("console", "Some key blocks lack a comment."),
-        ("copies", "Some key blocks lack comments or numeric limits."),
-        ("design_roles", "Some key blocks lack a comment."),
         ("memory_feed", "Some numeric rows lack a limit line."),
         ("models", "Some key blocks lack comments or numeric limits."),
         ("production", "Some numeric rows lack a limit line."),
