@@ -1829,7 +1829,7 @@ class StaffTests(StaffCommandTestCase):
     def test_staff_accessors_list_the_current_shutdown_writes(self) -> None:
         document = (CHECKOUT / "docs/as-built/staff-accessors.md").read_text(encoding="utf-8")
         row = next(line for line in document.splitlines() if line.startswith("| `scripts/agents/shutdown.py`"))
-        self.assertIn("retire_unit", row)
+        self.assertIn("remove_unit_for_retirement", row)
         self.assertNotIn("restore_unit", row)
 
     def test_director_role_changes_keep_identity_workers_and_repeat_safety(self) -> None:
