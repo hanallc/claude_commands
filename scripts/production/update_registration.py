@@ -30,6 +30,10 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, cast, overload
 from zoneinfo import ZoneInfo
 
+if __name__ == "__main__":
+    # The CLI and its readers must use the same QuestionRecord class.
+    sys.modules["scripts.production.update_registration"] = sys.modules[__name__]
+
 from scripts.production.production_doc import (
     EnrolledPaths, Production, Refusal, read_production, resolve_production_paths,
 )

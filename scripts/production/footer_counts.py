@@ -24,7 +24,6 @@ class FooterCounts(NamedTuple):
     questions: int = 0
     efficiency: int = 0
     unrouted: int = 0
-    investigations: int = 0
 
 
 def total(each: list[FooterCounts]) -> FooterCounts:
@@ -77,21 +76,14 @@ def read_counts(doc: Path, *, questions: int = 0, record: staff.StaffSnapshot | 
     """
     try:
         record = record if record is not None else staff.snapshot()
-        investigation_count = investigations(doc, record, source=source, sources=sources)
         change_count, unrouted_count = change_counts(doc, record, source=source, sources=sources)
         return FooterCounts(change_count, proposals(doc, source=source, sources=sources, own=own, record=record), questions,
-                            efficiency(doc, source=source, sources=sources, record=record), unrouted_count, investigation_count)
+                            efficiency(doc, source=source, sources=sources, record=record), unrouted_count)
     except OSError:
         if sources is not None:
             raise
         return FooterCounts(questions=questions)
 
-
-def investigations(doc: Path, record: staff.StaffSnapshot, *, source: str = "",
-                   sources: list[Path] | None = None) -> int:
-    """Read investigation counts through the shared review reader."""
-    from scripts.review_links import review_items
-    return review_items.investigations(doc, record, source=source, sources=sources)
 
 def routing_sources(record: staff.StaffSnapshot | None = None, *, sources: list[Path] | None = None) -> list[Path]:
     """Watch configuration, staff, review lists, and delivery records for count changes."""
@@ -172,14 +164,13 @@ def plural(count: int, word: str) -> str:
 
 
 def counts_line(counts: FooterCounts) -> str | None:
-    """`Review: 1 question, 1 investigation, 2 changes, 130 efficiency, 2 proposals`.
+    """`Review: 1 question, 2 changes, 130 efficiency, 2 proposals`.
 
     Put questions first because they need the user's attention most (user, 2026-10-20).
     Use "efficiency" for all counts. Omit zero counts. Return None when all counts are zero.
     """
     parts = [text for count, text in (
         (counts.questions, plural(counts.questions, "question")),
-        (counts.investigations, plural(counts.investigations, "investigation")),
         (counts.changes, plural(counts.changes, "change")),
         (counts.efficiency, f"{counts.efficiency} efficiency"),
         (counts.proposals, plural(counts.proposals, "proposal")),

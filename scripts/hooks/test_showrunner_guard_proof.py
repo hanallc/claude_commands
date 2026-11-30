@@ -96,7 +96,9 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         (self.state / self.owner_notes.name).mkdir(parents=True)
         self.account = self.home / ".claude2"
         self.account.mkdir()
-        staff_config = self.main / "config/staff.conf"
+        configuration = self.main / "config"
+        _ = (configuration / "user_zone.conf").write_text("zone=UTC\n", encoding="utf-8")
+        staff_config = configuration / "staff.conf"
         _ = staff_config.write_bytes((ROOT / "config/staff.conf").read_bytes())
         self.environment.update({
             "CLAUDE_CONFIG_DIR": str(self.account),
