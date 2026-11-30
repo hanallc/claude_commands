@@ -466,6 +466,7 @@ The quota pass checks the current time and saved weekly reading under the state 
 On Linux, the stop compares directory identity in the process root.
 It selects Codex processes and their descendants with the matching `CODEX_HOME`.
 It reads the parent of a wrapper with an empty command line to find the Codex ancestor.
+It continues past an ancestor whose executable it cannot read due to permissions.
 If the process omits `CODEX_HOME`, the stop uses that process's `$HOME/.codex`.
 It scans the process table once and skips Claude processes and processes from other users.
 It verifies each pinned process's account home, lifetime, and Codex tree before it sends any signals.
@@ -475,19 +476,26 @@ It reports the number of unverified processes and the first PID for each account
 One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
 Before the first signal for an account, the quota pass checks eligibility again under the state lock.
 It saves each leader's lifetime and any session from a writable rollout in `/proc`.
+It resolves the account's sessions directory before checking the rollout path.
+It records when SIGKILL succeeds for each leader.
 A shared Codex server's rollout does not identify a worker.
 After it sends SIGKILL for all accounts, it checks each saved leader in Herdr with the state lock released.
 The quota pass uses the saved session when Herdr cannot read the same process lifetime.
 It takes the state lock again to save the workers and their open passes.
+A pass that starts after its leader receives SIGKILL stays open.
 It uses each available worker lock while it reads the worker and pass records.
 It keeps requests for workers with busy locks.
 The quota pass saves a separate record for each leader whose session it cannot read.
+A later pass retries owner lookup even after credits return.
 A worker gets exit checks only for its captured session.
 Each worker's cleanup can start once its recorded processes have exited.
 The cleanup marks the worker killed only when its leader received SIGKILL and the recorded processes exited.
 The cleanup uses pane proof and checks the account, session, and open pass under the worker lock.
+An unknown pane in the parent tab keeps the request open until the lookup identifies another worker as its owner.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
 The cleanup sends no signals.
+The recorded director receives a notice for the killed session even if the worker restarts.
+The cleanup keeps the report until the message service confirms delivery.
 The cleanup records completion only when the worker cleanup returns zero.
 A later quota pass retries a failed cleanup.
 It ends a recorded pass as `canceled`, even when the worker's pane is already closed.

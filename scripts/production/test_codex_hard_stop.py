@@ -8,6 +8,7 @@ import time
 import unittest
 from collections.abc import Generator
 from contextlib import contextmanager
+from pathlib import Path
 from unittest import mock
 
 from scripts.lib import conf
@@ -62,6 +63,10 @@ class CodexHardStopTests(unittest.TestCase):
             (34, 25, b"/usr/bin/git", account),
             (35, 10, b"", other),
             (36, 35, b"/usr/bin/git", account),
+            (37, 1, b"/usr/lib/systemd/systemd", other),
+            (38, 37, b"/usr/bin/git", account),
+            (39, 10, b"/bin/bash", other),
+            (40, 39, b"/usr/bin/git", account),
         ):
             environ = write_process(root, pid, parent, command, environment,
                                      executable="/bin/bash" if pid in (27, 35) else "")
@@ -81,12 +86,21 @@ class CodexHardStopTests(unittest.TestCase):
             if process.pid == 20:
                 raise PermissionError("fixture refused the signal")
 
-        report = codex_hard_stop.stop(home, root=root, kill=kill)
+        old_readlink = os.readlink
 
-        self.assertCountEqual(attempted, [10, 11, 13, 20, 29, 31, 36])
-        self.assertCountEqual(report.killed, [10, 11, 13, 29, 31, 36])
+        def readlink(path: Path) -> str:
+            if path in (root / "37/exe", root / "39/exe"):
+                raise PermissionError("fixture cannot read the parent executable")
+            return old_readlink(path)
+
+        with mock.patch.object(os, "readlink", side_effect=readlink):
+            report = codex_hard_stop.stop(home, root=root, kill=kill)
+
+        self.assertCountEqual(attempted, [10, 11, 13, 20, 29, 31, 36, 40])
+        self.assertCountEqual(report.killed, [10, 11, 13, 29, 31, 36, 40])
         unverified = {failure.pid: failure.reason for failure in report.unverified}
-        self.assertEqual(set(unverified), {19, 24, 30, 35})
+        self.assertEqual(set(unverified), {19, 24, 30, 35, 37, 39})
+        self.assertIn("fixture cannot read the parent executable", unverified[37])
         self.assertIn("cannot read process", unverified[19])
         self.assertIn("CODEX_HOME is relative", unverified[24])
         self.assertIn("cannot read process", unverified[30])
@@ -128,7 +142,7 @@ class CodexHardStopTests(unittest.TestCase):
                 send.assert_not_called()
 
     def test_pinned_stop_signals_only_the_matching_process_and_checks_its_exit(self) -> None:
-        for exit_order in ("one match", "all exit", "one still alive"):
+        for exit_order in ("one match", "all exit", "one still alive", "linked sessions"):
             with self.subTest(exit_order=exit_order), isolated_hard_stop() as root:
                 target, other, child, parent = 12001, 12002, 12003, 12004
                 home, other_home = root / "target", root / "other"
@@ -137,17 +151,28 @@ class CodexHardStopTests(unittest.TestCase):
                 session = "65729842-68a2-440e-bf69-4a665691de89"
                 command = b"/opt/codex\0resume\0" + session.encode()
                 environment = b"CODEX_HOME=" + os.fsencode(home)
-                pids = (target,) if exit_order == "one match" else (target, child, parent)
+                linked = exit_order == "linked sessions"
+                pids = (target,) if linked or exit_order == "one match" else (target, child, parent)
                 if len(pids) > 1:
                     _ = write_process(root, parent, 1, command, environment)
                     _ = write_process(root, child, target, b"/usr/bin/python3", environment)
                 _ = write_process(root, target, 1 if len(pids) == 1 else parent,
                                   command if len(pids) == 1 else b"/usr/bin/git", environment)
                 _ = write_process(root, other, 1, b"/opt/codex", b"CODEX_HOME=" + os.fsencode(other_home))
+                if linked:
+                    shared = other_home / "sessions"
+                    shared.mkdir()
+                    (home / "sessions").symlink_to(shared, target_is_directory=True)
+                    entry = root / str(target)
+                    (entry / "fd").mkdir()
+                    (entry / "fdinfo").mkdir()
+                    (entry / "fd/4").symlink_to(shared / f"rollout-2026-11-29T12-00-00-{session}.jsonl")
+                    _ = (entry / "fdinfo/4").write_text("flags:\t02102001\n")
                 descriptors = {ProcessLifetime(pid, str(pid)): fd for fd, pid in enumerate(pids, start=7)}
                 signals: list[tuple[int, signal.Signals]] = []
                 pinned: list[ProcessLifetime] = []
                 received: list[tuple[ProcessLifetime, ...]] = []
+                sent_at: dict[int, float] = {}
                 now = 0.0
                 grace = conf.read("shutdown").whole("kill_grace_seconds")
 
@@ -156,6 +181,9 @@ class CodexHardStopTests(unittest.TestCase):
                     selected = tuple(process.member.lifetime for process in processes)
                     self.assertCountEqual(selected, descriptors)
                     received.append(selected)
+                    if linked:
+                        self.assertEqual(codex_hard_stop.leader_session(home, ProcessLifetime(target, str(target))),
+                                         codex_hard_stop.RecordedCodexSession(session))
 
                 @contextmanager
                 def pin(process: ProcessLifetime) -> Generator[int]:
@@ -170,6 +198,7 @@ class CodexHardStopTests(unittest.TestCase):
                         for pid in pids:
                             (root / str(pid) / "environ").unlink()
                     signals.append((fd, sent))
+                    sent_at[fd] = 100.0 + len(signals)
 
                 def after_signals(processes: tuple[codex_hard_stop.CodexTreeProcess, ...]) -> None:
                     nonlocal now
@@ -187,10 +216,13 @@ class CodexHardStopTests(unittest.TestCase):
                 with (mock.patch.object(codex_hard_stop, "pin_process", side_effect=pin),
                       mock.patch.object(signal, "pidfd_send_signal", side_effect=signal_process, create=True),
                       mock.patch.object(select, "poll", return_value=observer),
+                      mock.patch.object(time, "time", side_effect=lambda: 100.0 + len(signals)),
                       mock.patch.object(time, "monotonic", side_effect=lambda: now)):
                     report = codex_hard_stop.stop_live(home, before_signal=save, after_signals=after_signals)
 
                 self.assertCountEqual(report.killed, pids)
+                self.assertCountEqual(report.signals, [codex_hard_stop.ProcessSignal(process, sent_at[fd])
+                                                       for process, fd in descriptors.items()])
                 self.assertEqual(report.unverified, ())
                 self.assertEqual(report.awaiting_exit, pending)
                 self.assertEqual([failure.pid for failure in report.failures], [child] if expires else [])

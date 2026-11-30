@@ -460,13 +460,14 @@ class PendingProcessExit(TypedDict):
 class UnresolvedWorkerCleanup(TypedDict):
     worker: str
     session: str
-    captured_at: float
     reason: str
+    captured_at: NotRequired[float]
 
 
 class PendingWorkerOwner(TypedDict):
     leader: PendingProcessExit
-    captured_at: float
+    captured_at: NotRequired[float]
+    signal_at: NotRequired[float]
     session: NotRequired[str]
 
 
@@ -2045,11 +2046,16 @@ def _exhausted_codex_accounts(state: State, readings: CodexAlertPassReadings,
     return due
 
 
+class StopTimeUnproved(Enum):
+    CURRENT = "the stop time is unknown"
+
+
 def _worker_cleanup_target(row: staff.StaffRow, record: staff.StaffSnapshot, scanned: dict[str, list[str]],
-                           captured_at: float
+                           stopped_at: float | StopTimeUnproved
                            ) -> codex_hard_stop.WorkerCleanupTarget | UnresolvedWorkerCleanup | WorkerCleanupResolution:
     from scripts.direct import progress_history, recorder_state
     from scripts.herdr import worker_panes
+    from scripts.production import staff
 
     try:
         run = worker_panes.worker_run(row, record=record, scanned=scanned)
@@ -2062,12 +2068,19 @@ def _worker_cleanup_target(row: staff.StaffRow, record: staff.StaffSnapshot, sca
             if (active.get("instance_id") != dispatch.instance_id or not isinstance(started, (int, float))
                     or isinstance(started, bool) or not math.isfinite(started)):
                 raise ValueError("the worker's open pass start is unreadable")
-            if started >= captured_at:
+            if isinstance(stopped_at, StopTimeUnproved):
+                raise ValueError(stopped_at.value)
+            if started > stopped_at:
                 return WorkerCleanupResolution.OBSOLETE
     except (OSError, ValueError, recorder_state.OldRecorderState) as error:
-        return UnresolvedWorkerCleanup(worker=row.id, session=row.current_session,
-                                       captured_at=captured_at, reason=str(error))
-    target = codex_hard_stop.WorkerCleanupTarget(worker=row.id, session=row.current_session, run=str(run))
+        fault = UnresolvedWorkerCleanup(worker=row.id, session=row.current_session, reason=str(error))
+        if not isinstance(stopped_at, StopTimeUnproved):
+            fault["captured_at"] = stopped_at
+        return fault
+    target = codex_hard_stop.WorkerCleanupTarget(worker=row.id, session=row.current_session, run=str(run),
+                                                worker_name=row.name)
+    if isinstance(row.parent, staff.ReportsTo):
+        target["director"] = row.parent.id
     if isinstance(dispatch, progress_history.ActiveDispatch):
         target["open_pass"] = dispatch.instance_id
     return target
@@ -2095,7 +2108,7 @@ def _worker_processes(leaders: dict[ProcessLifetime, PendingWorkerOwner]) -> dic
 
 
 def _capture_account_workers(home: Path, locks: ExitStack, requests: dict[str, WeeklyZeroStopCleanup],
-                             captured_at: dict[str, float]) -> None:
+                             stopped_at: dict[str, float]) -> None:
     from scripts.herdr import worker_panes
     from scripts.production import staff
 
@@ -2128,7 +2141,7 @@ def _capture_account_workers(home: Path, locks: ExitStack, requests: dict[str, W
         if current_backend is not None and current_backend != backend:
             continue
         request = requests[row.current_session]
-        cutoff = captured_at[row.current_session]
+        cutoff = stopped_at.get(row.current_session, StopTimeUnproved.CURRENT)
         target = _worker_cleanup_target(row, current, scanned, cutoff)
         if isinstance(target, WorkerCleanupResolution):
             continue
@@ -2140,8 +2153,10 @@ def _capture_account_workers(home: Path, locks: ExitStack, requests: dict[str, W
             if not reason and current_backend is None:
                 reason = "the worker's current backend is unknown"
             if reason:
-                request["unresolved"] = UnresolvedWorkerCleanup(worker=row.id, session=row.current_session,
-                    captured_at=cutoff, reason=reason)
+                fault = UnresolvedWorkerCleanup(worker=row.id, session=row.current_session, reason=reason)
+                if not isinstance(cutoff, StopTimeUnproved):
+                    fault["captured_at"] = cutoff
+                request["unresolved"] = fault
 
 
 class WorkerCleanupResolution(Enum):
@@ -2167,7 +2182,8 @@ def _verify_unresolved_cleanup(request: WeeklyZeroStopCleanup, fault: Unresolved
     if backend != staff.CodexBackend(Path(request["home"])):
         return WorkerCleanupResolution.OBSOLETE
     if not request["workers"]:
-        target = _worker_cleanup_target(row, record, worker_panes.parent_run_index(record), fault["captured_at"])
+        target = _worker_cleanup_target(row, record, worker_panes.parent_run_index(record),
+                                        fault.get("captured_at", StopTimeUnproved.CURRENT))
         if isinstance(target, WorkerCleanupResolution):
             return target
         if "reason" in target:
@@ -2230,10 +2246,11 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
                 if token in cleanups:
                     current = cleanups[token]
                     previous[token] = current
-                    if "session" not in pending:
-                        earlier = current.get("pending_owner")
-                        if earlier is not None and "session" in earlier:
+                    if (earlier := current.get("pending_owner")) is not None:
+                        if "session" not in pending and "session" in earlier:
                             pending["session"] = earlier["session"]
+                        if "signal_at" in earlier:
+                            pending["signal_at"] = earlier["signal_at"]
                     request["awaiting_exit"] = [*current["awaiting_exit"],
                         *(member for member in members if member not in current["awaiting_exit"])]
                     if current.get("leader_signalled"):
@@ -2254,6 +2271,7 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
         cleanups = state.get("weekly_zero_stop_cleanups", {})
         accepted = {selected[pid] for pid in report.killed if pid in selected}
         confirmed = accepted - set(report.awaiting_exit)
+        signalled_at = {signal.lifetime: signal.sent_at for signal in report.signals}
         for token, leader in captured.items():
             request = cleanups[token]
             members = {ProcessLifetime(**entry) for entry in request["awaiting_exit"]}
@@ -2267,6 +2285,8 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
                                         if ProcessLifetime(**entry) not in confirmed]
             if leader in accepted:
                 request["leader_signalled"] = True
+                if "pending_owner" in request and leader in signalled_at:
+                    request["pending_owner"]["signal_at"] = signalled_at[leader]
         if not report.unverified and not report.failures and not report.awaiting_exit:
             _ = state.get("weekly_zero_stop_accounts", {}).pop(str(owner.home), None)
         if captured:
@@ -2282,14 +2302,20 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
         print(f"quota-alert: {owner.label}: pid {failure.pid}: {failure.reason}", flush=True)
 
 
+def _pending_worker_owner(request: WeeklyZeroStopCleanup) -> PendingWorkerOwner:
+    if "pending_owner" in request:
+        return request["pending_owner"]
+    assert "unreadable_owner" in request
+    return PendingWorkerOwner(leader=request["unreadable_owner"])
+
+
 def _resolve_worker_owners() -> None:
     with state_file(stop_on_mode_entry=False) as state:
         pending = {token: request for token, request in state.get("weekly_zero_stop_cleanups", {}).items()
-                   if "pending_owner" in request}
+                   if "pending_owner" in request or "unreadable_owner" in request}
     by_home: dict[Path, dict[ProcessLifetime, PendingWorkerOwner]] = {}
     for request in pending.values():
-        assert "pending_owner" in request
-        owner = request["pending_owner"]
+        owner = _pending_worker_owner(request)
         by_home.setdefault(Path(request["home"]), {})[ProcessLifetime(**owner["leader"])] = owner
     for home, leaders in by_home.items():
         owners = _worker_processes(leaders)
@@ -2301,14 +2327,18 @@ def _resolve_worker_owners() -> None:
             resolved = [request for request in cleanups.values() if request["home"] == str(home)
                         and "owner_session" in request and not request.get("completed")]
             for token, saved in cleanups.items():
-                if saved["home"] != str(home) or saved != pending.get(token) or "pending_owner" not in saved:
+                if saved["home"] != str(home) or saved != pending.get(token):
                     continue
-                owner = saved.pop("pending_owner")
+                owner = _pending_worker_owner(saved)
                 session = owners.get(ProcessLifetime(**owner["leader"]))
                 if session is None:
                     saved["unreadable_owner"] = owner["leader"]
                     continue
-                cutoffs[session] = max(cutoffs.get(session, owner["captured_at"]), owner["captured_at"])
+                _ = saved.pop("pending_owner", None)
+                _ = saved.pop("unreadable_owner", None)
+                cutoff = owner.get("signal_at", owner.get("captured_at"))
+                if cutoff is not None:
+                    cutoffs[session] = max(cutoffs.get(session, cutoff), cutoff)
                 owned.setdefault(session, {})[token] = owner["leader"]
             for session, group in owned.items():
                 request = next((request for request in resolved if request.get("owner_session") == session

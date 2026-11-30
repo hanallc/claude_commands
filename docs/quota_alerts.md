@@ -203,6 +203,7 @@ On Linux, the quota pass compares the device and inode of the account home with 
 If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
 The process must run Codex or descend from a Codex process on that account.
 The ancestry check follows the parent of a wrapper with an empty command line.
+It continues past an ancestor whose executable it cannot read due to permissions.
 The quota pass scans the process table once.
 It pins each match by pidfd and verifies its account home, lifetime, and Codex tree.
 It skips Claude processes and processes from other users.
@@ -213,21 +214,26 @@ One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
 Each eligible quota pass retries the stop.
 Before the first signal for an account, the quota pass checks eligibility again under the state lock.
 It saves each leader's lifetime and any session from a writable rollout in `/proc`.
+It resolves the account's sessions directory before checking the rollout path.
+It records when SIGKILL succeeds for each leader.
 A shared Codex server's rollout does not identify a worker.
 After it sends SIGKILL for all accounts, it checks each saved leader in Herdr with the state lock released.
 The quota pass uses the saved session when Herdr cannot read the same process lifetime.
 It takes the state lock again to save the workers and their open passes.
+A pass that starts after its leader receives SIGKILL stays open.
 It uses each available worker lock while it reads the worker and pass records.
 It keeps requests for workers with busy locks.
 The quota pass retains one exit record for each leader whose session it cannot read.
+A later pass retries owner lookup even after credits return.
 Each worker request tracks exits for its captured session.
 Each worker's cleanup can start once its recorded processes have exited.
 The quota pass marks the worker killed after the leader receives SIGKILL and the recorded processes exit.
 The cleanup verifies each worker's account, session, and open pass under the worker lock.
 It checks pane evidence for the recorded worker.
-An unknown pane that belongs to the worker keeps its request open.
+An unknown pane in the parent tab keeps the request open until the lookup identifies another worker as its owner.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
-The cleanup retains the report until the message service accepts each notice.
+The recorded director receives a notice for the killed session even if the worker restarts.
+The cleanup retains the report until the message service confirms delivery of each notice.
 The cleanup uses a stable message key for each notice.
 Only a zero cleanup result records completion.
 The quota pass retries a failed cleanup.

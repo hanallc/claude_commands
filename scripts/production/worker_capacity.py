@@ -24,9 +24,10 @@ import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
+from subprocess import run as run_message_command
 from threading import Event, Lock
 from typing import Literal, cast
 
@@ -34,6 +35,7 @@ from scripts.agents import detached_runs, restart
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr, herdr_types, turn_end, worker_panes
 from scripts.lib import atomic_file, conf, file_lock
+from scripts.message import review_hold, send_result, session_send
 from scripts.production import broadcast, codex_hard_stop, session_staff, showrunners, staff, worker
 from scripts.whoami import quota_state
 
@@ -157,6 +159,29 @@ def _observe(parent: staff.StaffRow, row: staff.StaffRow, record: staff.StaffSna
                 worker_panes.UncertainWorker(row, "worker is absent from staff"))
 
 
+def _observe_account_worker(parent: staff.StaffRow, row: staff.StaffRow, record: staff.StaffSnapshot,
+                            client: herdr.Herdr) -> worker_panes.WorkerPane:
+    read = worker_panes._read_panes(record, client)  # pyright: ignore[reportPrivateUsage]
+    if isinstance(read, worker_panes.PaneReadUnavailable):
+        return worker_panes.UncertainWorker(row, read.reason)
+    other_workers = {worker.id for worker in record.find(kind="worker") if worker.id != row.id}
+    other_panes: set[str] = set()
+    if isinstance(read.launches, worker_panes.LaunchRecords):
+        other_panes = {pane for pane, launch in read.launches.entries.items()
+                       if not launch.get("ended") and read.launch_owners.get(pane) in other_workers}
+    unknown = [pane for pane in read.scan.unknown if pane.pane not in other_panes]
+    read = replace(read, scan=herdr.RowPaneScan(read.scan.found, unknown))
+    evidence = worker_panes._parent_evidence(  # pyright: ignore[reportPrivateUsage]
+        parent.id, record, read, client, selection=worker_panes.SelectedWorkerRows(frozenset({row.id})))
+    if not evidence.states:
+        return worker_panes.UncertainWorker(row, "the worker has no observation")
+    state, = evidence.states
+    if isinstance(state, (worker_panes.StoppedWorker, worker_panes.ClosedWorker)) and any(
+            not evidence.parent_tabs or pane.tab in evidence.parent_tabs for pane in unknown):
+        return worker_panes.UncertainWorker(row, "pane evidence is incomplete; absence is unproved")
+    return state
+
+
 def _stop_seconds() -> int:
     settings = conf.read("shutdown")
     return sum(settings.whole(key) for key in ("stop_grace_seconds", "kill_grace_seconds", "move_stop_margin_seconds"))
@@ -180,7 +205,9 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
             target = scope.workers.get(row.id)
             current = record.by_id(row.id)
             if (target is None or current is None or current.current_session != target["session"]
-                    or not current.reports_to(parent.id) or current.name != row.name):
+                    or not current.reports_to(parent.id) or current.name != row.name
+                    or target.get("director", parent.id) != parent.id
+                    or target.get("worker_name", current.name) != current.name):
                 return StopSkipped.WORKER_MOVED
             backend = record.backends.get(row.id)
             if backend is None:
@@ -188,9 +215,7 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
             if not isinstance(backend, staff.CodexBackend) or backend.codex_home != scope.home:
                 return StopSkipped.WORKER_MOVED
             row = current
-            state = worker_panes.observe_worker(parent.id, row, record)
-            if isinstance(state, worker_panes.WorkerNotObserved):
-                return WorkerNotStopped(row.name, state.value)
+            state = _observe_account_worker(parent, row, record, client)
             killed = target.get("killed") is True
         else:
             state = _observe(parent, row, record)
@@ -380,23 +405,32 @@ def _account_report(scope: ExhaustedAccountCleanup, request: str) -> AccountClea
     faults: list[str] = []
     for identity, target in scope.workers.items():
         row = record.by_id(staff.StaffId(identity))
-        if row is None or row.current_session != target["session"]:
-            continue
-        parent = record.parent_of(row)
-        if parent is None:
-            faults.append(f"{row.name}: the worker owner is unavailable")
-            continue
-        try:
-            outcome = stop_worker(parent, row, herdr.Herdr(herdr.shared_session()), sweep=sweep)
-        except (herdr_types.HerdrFailure, staff.StaffRefused, OSError, ValueError, recorder_state.OldRecorderState) as error:
-            outcome = WorkerNotStopped(row.name, " ".join(str(error).split()))
+        director = target.get("director", "")
+        killed = target.get("killed") is True
+        name = target.get("worker_name", row.name if row is not None else identity)
+        outcome: WorkerStopped | WorkerNotStopped | StopSkipped = StopSkipped.WORKER_MOVED
+        if row is not None and row.current_session == target["session"]:
+            parent = record.parent_of(row)
+            if parent is None:
+                faults.append(f"{name}: the worker owner is unavailable")
+            elif not director or director == parent.id:
+                director = str(parent.id)
+                try:
+                    outcome = stop_worker(parent, row, herdr.Herdr(herdr.shared_session()), sweep=sweep)
+                except (herdr_types.HerdrFailure, staff.StaffRefused, OSError, ValueError, recorder_state.OldRecorderState) as error:
+                    outcome = WorkerNotStopped(row.name, " ".join(str(error).split()))
+                if not isinstance(outcome, StopSkipped):
+                    faults.extend(_fault_lines(parent, [outcome]))
         if isinstance(outcome, StopSkipped):
-            continue
-        faults.extend(_fault_lines(parent, [outcome]))
+            if not killed or not director:
+                continue
+            outcome = WorkerStopped(name, "stopped", 0)
         if text := report_text([outcome]):
+            if killed and isinstance(outcome, WorkerStopped):
+                text += f"\nKilled Codex session: {target['session']}."
             # A fault can clear on retry. Give the later stop notice its own key.
             detail = ("stopped" if isinstance(outcome, WorkerStopped) else hashlib.sha256(text.encode()).hexdigest())
-            notices.append(CleanupNotice(str(parent.id), text, f"{request}:{identity}:{detail}"))
+            notices.append(CleanupNotice(director, text, f"{request}:{identity}:{detail}"))
     if faults:
         heading = "Codex worker stop is incomplete. A Codex worker that still runs can spend credits."
         text = "\n".join([heading, *faults])
@@ -404,6 +438,47 @@ def _account_report(scope: ExhaustedAccountCleanup, request: str) -> AccountClea
         recipient = showrunners.load_settings_from(showrunners.CONFIG)["faults_to"]
         notices.append(CleanupNotice(recipient, text, f"{request}:faults:{hashlib.sha256(text.encode()).hexdigest()}"))
     return AccountCleanupReport(not faults, tuple(notices))
+
+
+def _notice_delivery_recorded(key: str) -> bool:
+    path = review_hold.message_state_directory() / "log.jsonl"
+    try:
+        with path.open(encoding="utf-8") as log:
+            for line in log:
+                try:
+                    entry = cast(object, json.loads(line))
+                except ValueError:
+                    continue
+                if isinstance(entry, dict):
+                    fields = cast(dict[str, object], entry)
+                    if fields.get("key") == key and fields.get("from") == SENDER and fields.get("outcome") == "sent":
+                        return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def _send_account_notice(notice: CleanupNotice) -> bool:
+    argv = session_send.send_argv("--to", notice.recipient, "--from", SENDER, "--key", notice.key,
+                                 "--once-per-key", "--text", notice.text, send_script=broadcast.SEND)
+    sent = run_message_command(argv, capture_output=True, text=True, check=False)
+    result = send_result.send_outcome(sent.returncode, sent.stdout)
+    if isinstance(result, send_result.ConfirmedSendOutcome):
+        if result.header.outcome == "sent":
+            return True
+        if result.header.outcome == "skipped":
+            if result.header.detail == "the earlier copy has confirmed delivery" or _notice_delivery_recorded(notice.key):
+                return True
+            if result.header.detail == "the earlier copy has durable acceptance":
+                argv = session_send.send_argv("once-receipt", notice.key, "--delivered", send_script=broadcast.SEND)
+                receipt = run_message_command(argv, capture_output=True, text=True, check=False)
+                proof = send_result.send_outcome(receipt.returncode, receipt.stdout)
+                if (isinstance(proof, send_result.ConfirmedSendOutcome) and proof.header.outcome == "skipped"
+                        and proof.header.detail == "the earlier copy has confirmed delivery"):
+                    return True
+    detail = (sent.stdout or sent.stderr).strip() or f"exit {sent.returncode}"
+    print(f"worker-capacity: report to {notice.recipient} awaits delivery: {detail}", file=sys.stderr, flush=True)
+    return False
 
 
 def _deliver_account_report(report_path: Path, scope: ExhaustedAccountCleanup, request: str) -> int:
@@ -414,13 +489,15 @@ def _deliver_account_report(report_path: Path, scope: ExhaustedAccountCleanup, r
         if not report.notices:
             return 0 if report.complete else 1
         report.save(report_path)
-    delivered = True
+    pending = list(report.notices)
     for notice in report.notices:
         print(notice.text, flush=True)
-        delivered = _send(notice.recipient, notice.text, "--key", notice.key, "--once-per-key") and delivered
-    if delivered and not report.complete:
+        if _send_account_notice(notice):
+            pending.remove(notice)
+            replace(report, notices=tuple(pending)).save(report_path)
+    if not pending and not report.complete:
         report_path.unlink()
-    return 0 if delivered and report.complete else 1
+    return 0 if not pending and report.complete else 1
 
 
 def _run_account_cleanup(home: Path, token: str) -> int:

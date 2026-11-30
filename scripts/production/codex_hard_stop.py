@@ -43,6 +43,8 @@ class WorkerCleanupTarget(TypedDict):
     run: str
     open_pass: NotRequired[str]
     killed: NotRequired[Literal[True]]
+    director: NotRequired[str]
+    worker_name: NotRequired[str]
 
 
 @dataclass(frozen=True)
@@ -52,11 +54,18 @@ class ProcessStopFailure:
 
 
 @dataclass(frozen=True)
+class ProcessSignal:
+    lifetime: ProcessLifetime
+    sent_at: float
+
+
+@dataclass(frozen=True)
 class HardStopReport:
     killed: tuple[int, ...]
     failures: tuple[ProcessStopFailure, ...]
     awaiting_exit: tuple[ProcessLifetime, ...] = ()
     unverified: tuple[ProcessStopFailure, ...] = ()
+    signals: tuple[ProcessSignal, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -137,10 +146,11 @@ def leader_session(home: Path, leader: ProcessLifetime) -> RecordedCodexSession 
     entry = root / str(leader.pid)
     sessions: set[str] = set()
     try:
+        sessions_directory = (home / "sessions").resolve(strict=True)
         for descriptor in (entry / "fd").iterdir():
             try:
                 rollout = descriptor.readlink()
-                if (not rollout.is_relative_to(home / "sessions") or rollout.suffix != ".jsonl"
+                if (not rollout.is_relative_to(sessions_directory) or rollout.suffix != ".jsonl"
                         or not rollout.name.startswith("rollout-")):
                     continue
                 session = rollout.stem[-36:]
@@ -226,7 +236,10 @@ def _codex_tree_process(root: Path, pid: int, home: AccountDirectory) -> CodexTr
         if pid <= 1 or pid in visited:
             return ProcessNotEligible.NO_LIVE_MATCH
         visited.add(pid)
-        branch = _process_identity(root, pid)
+        try:
+            branch = _process_identity(root, pid)
+        except PermissionError:
+            branch = ProcessNotEligible.NO_LIVE_MATCH
 
 
 AccountCleanupStep = Callable[[tuple[CodexTreeProcess, ...]], None]
@@ -263,7 +276,7 @@ def _signal_matches(processes: tuple[CodexTreeProcess, ...], kill: Callable[[Cod
                     after_signals: AccountCleanupStep | StopWithoutCleanup) -> HardStopReport:
     if processes and not isinstance(before_signal, StopWithoutCleanup):
         before_signal(processes)
-    killed: list[int] = []
+    signals: list[ProcessSignal] = []
     failures: list[ProcessStopFailure] = []
     for process in processes:
         pid = process.member.lifetime.pid
@@ -272,10 +285,10 @@ def _signal_matches(processes: tuple[CodexTreeProcess, ...], kill: Callable[[Cod
         except OSError as error:
             failures.append(ProcessStopFailure(pid, f"cannot kill process: {error}"))
         else:
-            killed.append(pid)
-    if killed and not isinstance(after_signals, StopWithoutCleanup):
+            signals.append(ProcessSignal(process.member.lifetime, time.time()))
+    if signals and not isinstance(after_signals, StopWithoutCleanup):
         after_signals(processes)
-    return HardStopReport(tuple(killed), tuple(failures))
+    return HardStopReport(tuple(item.lifetime.pid for item in signals), tuple(failures), signals=tuple(signals))
 
 
 def _account_directory(home: Path) -> AccountDirectory:
@@ -290,7 +303,7 @@ def stop(home: Path, *, root: Path, kill: Callable[[ProcessLifetime], None],
     """Signal each account match in a snapshot of the process table."""
     scan = _scan_account(_account_directory(home), root)
     report = _signal_matches(scan.matches, lambda member: kill(member.member.lifetime), before_signal, after_signals)
-    return HardStopReport(report.killed, report.failures, unverified=scan.unverified)
+    return HardStopReport(report.killed, report.failures, unverified=scan.unverified, signals=report.signals)
 
 
 def _wait_for_exit(observer: select.poll, pending: dict[int, int], deadline: float) -> tuple[ProcessStopFailure, ...]:
@@ -374,4 +387,4 @@ def stop_live(home: Path, *,
 
     unconfirmed_pids = {failure.pid for failure in unconfirmed}
     awaiting = tuple(process for process in pending.values() if process.pid in unconfirmed_pids)
-    return HardStopReport(report.killed, (*report.failures, *unconfirmed), awaiting, tuple(unverified))
+    return HardStopReport(report.killed, (*report.failures, *unconfirmed), awaiting, tuple(unverified), report.signals)

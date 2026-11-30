@@ -103,7 +103,7 @@ The rule is visible pending over double send.
 Claude Code has no atomic keyed input write, so a sender cannot prove whether a killed attempt was accepted.
 Three crash windows remain.
 
-1. A `send.py pending` drain killed after it flushes a queued continuation and before it rewrites the queue sends it again on the next drain. Every queued message has this window.
+1. If `send.py pending` stops after it flushes a queued continuation and before it records delivery, the next drain can send it again.
 2. The resume stays pending if the sender dies after it saves `relay-unconfirmed` and before `record_once` saves acceptance.
 3. A sender stopped after it saves the Mac destination and before SSH, followed by a director move, leaves the resume pending. A retry does not send.
 
@@ -712,27 +712,34 @@ The quota pass holds the workers move run lock through each stop.
 It skips the stop if it cannot take the lock without waiting.
 On Linux, the quota pass selects Codex processes and their descendants by the directory identity of `CODEX_HOME` in the process root.
 The ancestry check can pass through a wrapper with an empty command line.
+It continues past an ancestor whose executable it cannot read due to permissions.
 If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
 It verifies each pinned process's account home, lifetime, and Codex tree before it sends any signals.
 It sends SIGKILL to each verified process.
 One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
 Before the first signal for an account, the quota pass checks eligibility again under the state lock.
 It saves each leader's lifetime and any session from a writable rollout in `/proc`.
+It resolves the account's sessions directory before checking the rollout path.
+It records when SIGKILL succeeds for each leader.
 A shared Codex server's rollout does not identify a worker.
 After it sends SIGKILL for all accounts, it checks each saved leader in Herdr with the state lock released.
 The quota pass uses the saved session when Herdr cannot read the same process lifetime.
 It takes the state lock again to save the workers and their open passes.
+A pass that starts after its leader receives SIGKILL stays open.
 It uses each available worker lock while it reads the worker and pass records.
 It keeps requests for workers with busy locks.
 It retains one record for each leader whose session it cannot read.
+A later pass retries owner lookup even after credits return.
 Each worker request tracks exits for its captured session.
 Each worker's cleanup can start once its recorded processes have exited.
 The cleanup checks each worker's account, session, and open pass under the worker lock.
 It uses pane evidence for that worker.
-An unknown pane that belongs to the worker keeps its request open.
+An unknown pane in the parent tab keeps the request open until the lookup identifies another worker as its owner.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
 The cleanup saves its report before it sends the report.
-Each notice has a stable key so a retry can use the first delivery receipt.
+The recorded director receives a notice for the killed session even if the worker restarts.
+Each notice has a stable key. The cleanup keeps the report until it has delivery evidence for each notice.
+The message queue records a delivery receipt after it emits the notice.
 The cleanup records completion after it finishes the worker records and delivers the report.
 A nonzero result leaves the request open for a later pass.
 In no-worker mode, no command starts new worker work. Each refuses with exit 2 and the `quota_state.NO_WORKER_START` text:
