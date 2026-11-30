@@ -516,13 +516,15 @@ class MacGateTests(unittest.TestCase):
                 if mirror.host == 'fixture-mac' and interrupted:
                     raise KeyboardInterrupt
 
-            def output(command: list[str], *, text: bool, pass_fds: tuple[int, ...] = ()) -> str:
+            def output(command: list[str], *, text: bool, pass_fds: tuple[int, ...] = (),
+                       timeout: float | None = None) -> str:
                 del pass_fds
                 self.assertTrue(text)
                 if command[0] == 'ssh':
                     shell = command[-1]
                     if 'cat-file' in shell:
-                        return run(['/bin/sh', '-c', shell], check=True, capture_output=True, text=True).stdout
+                        return run(['/bin/sh', '-c', shell], check=True, capture_output=True, text=True,
+                                   timeout=timeout).stdout
                     if ' clone ' in shell:
                         clone_calls.append(remote_attempt)
                         with (mock.patch.object(remote, 'local_machine', return_value='mac'),
