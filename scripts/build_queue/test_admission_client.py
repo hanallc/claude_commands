@@ -32,6 +32,7 @@ from scripts.message.session_send import session_send_argv
 from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.message.codex_test_support import FakeDaemon, receive_frame, reply, write_codex_account
 from scripts.lib.socket_test_support import OUTAGE_DAEMON_SOCKET_LEAF, short_socket_directory, socket_address
+from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import LauncherHangGuard
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_worker, fixture_runtime_id, isolated_staff_file
@@ -1013,6 +1014,84 @@ class ClientTests(unittest.TestCase):
                         self.assertFalse(fixture.server.current_assignments)
                     self.assertFalse(any(line.startswith("{") for line in output.getvalue().splitlines()))
                     self.assertFalse(fixture.server.reservations)
+
+    def test_pinned_mac_waits_after_the_service_closes_a_busy_claim(self) -> None:
+        from scripts.build_queue import placement
+        from scripts.build_queue.placement_test_support import ManualEvidenceWorker, PlacementFixture, publish_candidate
+
+        with mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker), PlacementFixture() as fixture:
+            _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True, timeout=10)
+            _ = (fixture.root / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
+            _ = write_config_fixture(fixture.root / "mac_test.conf",
+                f"offload=on\nlinux_only.{fixture.root.name}=\n", template="mac_test")
+            _ = (fixture.root / "build_targets.conf").write_text(
+                "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+                + UNREACHABLE_WAIT_FIXTURE)
+            request = fixture.request(step="check")
+            saved = fixture.root / "assignment.json"
+            arguments = ["place-step", "--once", "--wait-events", "--pinned-refusals", "--target", "mac",
+                "--pid", str(request.owner.pid), "--episode", request.episode, "--since", str(request.since),
+                "--repo-root", str(fixture.root), "--package", "sample", "--assignment-file", str(saved),
+                "--", "cargo", "check"]
+            replies: list[wire.PlacementWait | wire.Assignment | wire.DispatchStatus] = []
+
+            def record_reply(reply: wire.Reply) -> wire.Reply:
+                if isinstance(reply, (wire.PlacementWait, wire.Assignment, wire.DispatchStatus)):
+                    replies.append(reply)
+                return reply
+
+            with (fixture.serving(), mock.patch.object(client, "CLOCK", fixture.clock),
+                  mock.patch.object(fixture.server, "reply_filter", side_effect=record_reply),
+                  mock.patch.object(step_estimator, "step_estimate", return_value=step_estimator.StepEstimate(
+                      request.profile, step_estimator.ReusableEstimate())), redirect_stdout(io.StringIO())):
+                self.assertEqual(client.main(arguments), 78)
+                with fixture.loop_turn():
+                    submitted = fixture.server.placement_requests[request.episode]
+                    _ = publish_candidate(fixture, submitted)
+                _ = fixture.run_pass()
+                self.assertEqual(client.main(arguments), 0)
+                assignment = client.read_assignment(saved).assignment
+                self.assertEqual((assignment.destination.provider, assignment.destination.target), ("mac", "mac"))
+                with fixture.loop_turn():
+                    _ = publish_candidate(fixture, submitted, placement.TemporaryExclusion("busy"))
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(client.main(["claim-failed", "--assignment-file", str(saved), "--reason", "busy"]), 0)
+                closed = wire.parse_reply(output.getvalue())
+                assert isinstance(closed, wire.DispatchStatus), closed
+                self.assertEqual(closed.assignment, assignment)
+                self.assertEqual(closed.state, placement.ClosedAssignment("busy"))
+                self.assertIsInstance(closed.retry, placement.RetryAt)
+
+                with redirect_stdout(io.StringIO()) as output:
+                    status = client.main(arguments)
+                self.assertEqual([type(reply) for reply in replies],
+                    [wire.PlacementWait, wire.Assignment, wire.DispatchStatus, wire.PlacementWait])
+                waiting = replies[-1]
+                assert isinstance(waiting, wire.PlacementWait)
+                self.assertEqual((waiting.episode, waiting.since), (request.episode, request.since))
+                self.assertEqual(waiting.wait, wire.PlacementResourceWait("mac", "busy"))
+                self.assertEqual(client.read_assignment(saved).assignment, assignment)
+
+            verify = Path(__file__).resolve().parents[1] / "direct/verify.sh"
+            routing = shell_functions(verify, "pinned_target_refuse", "placement_failed", "placement_once", "route_test")
+            result = subprocess.run(["bash", "-c", routing + r"""
+                client_status=$1 client_output=$2 HOLD_WAIT_DIR=$3 DOC_REPO_TOP=$3
+                PINNED_TARGET=mac PLACEMENT_EPISODE=fixture LOCAL_ONLY=0 MAC_ONLY=0
+                verify_helper() { printf '%s' "$client_output"; return "$client_status"; }
+                note_event() { :; }
+                release_token() { :; }
+                check_routing_hold() { :; }
+                start_routing_wait() { :; }
+                buildlog_memory_event() { printf '%s\n' "$1"; }
+                step_state() { printf '%s %s\n' "$1" "$2"; }
+                wait_for_placement() { exit 78; }
+                route_test
+                """, "verify.sh", str(status), output.getvalue(), str(fixture.root)],
+                env={"PATH": os.environ["PATH"], "HOME": str(fixture.root)},
+                capture_output=True, text=True, timeout=10)
+            resource = 'resource {"resource":"mac","reason":"busy","holder":{"kind":"none"}}\n'
+            self.assertEqual((status, output.getvalue()), (78, resource))
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (78, resource + "waiting_ssh mac\n", ""))
 
     def test_pinned_remote_busy_status_keeps_the_placement_episode(self) -> None:
         from scripts.build_queue import placement
