@@ -263,11 +263,13 @@ class AddStyleTests(unittest.TestCase):
         ).stdout.strip()
 
     def parent_doc(self, name: str, branch: str = "main", *, proposals: bool = True) -> Path:
-        path = self.repo / f"{name}-production.md"
+        folder = self.repo
+        if branch != "main":
+            folder = self.root / f"{name}-checkout"
+            _ = self.git("worktree", "add", "-q", str(folder), branch)
+        path = folder / f"{name}-production.md"
         fields = [
             f"# Production — {name}", "", "## Production Context", "",
-            f"- **Repository:** `{self.repo}`",
-            f"- **Merge branch:** `{branch}`",
             f"- **Log:** docs/{name}-log.md",
             "- **Merge tests:** `sample`, `support` — packages tested on every merge",
         ]
@@ -576,12 +578,13 @@ class AddStyleTests(unittest.TestCase):
         self.assertEqual((production.name, production.merge_branch, production.checkout), ("sample-style", self.style_branch, self.checkout))
         lines = self.doc.read_text().splitlines()
         for field, value in {
-            "Kind": "style", "Repository": str(self.repo), "Branch point": "main",
-            MERGE_CHECKOUT_FIELD: str(self.repo),
+            "Kind": "style", "Branch point": "main",
+            MERGE_CHECKOUT_FIELD: str(self.checkout),
             "Proposals": str(self.root / "parent-issues"),
             "Log": "docs/sample-style-log.md", "Updates": "on demand", "Push": "git",
         }.items():
             self.assertEqual(production_field(lines, field), value)
+        self.assertFalse(any(line.startswith(("- **Repository:**", "- **Merge branch:**")) for line in lines))
         self.assertIn("- **Merge tests:** `sample`, `support` — packages tested on every merge", lines)
         for family in add_style.FAMILIES:
             plan = self.checkout / f"docs/style-production/units/sample-style-{family}-unit.md"
@@ -882,17 +885,15 @@ class AddStyleTests(unittest.TestCase):
 
     def test_slash_branch_point_uses_main_checkout_location_even_when_parent_runs_in_a_worktree(self) -> None:
         _ = self.git("branch", "init/catalyst")
-        product_checkout = self.root / "product-checkout"
-        _ = self.git("worktree", "add", "-q", str(product_checkout), "init/catalyst")
         parent = self.parent_doc("nested", "init/catalyst")
-        _ = parent.write_text(parent.read_text().replace(str(self.repo), str(product_checkout)))
 
         _ = self.run_bootstrap(parent=parent)
 
         self.assertEqual(self.git("rev-parse", self.style_branch), self.initial_tip)
-        self.assertEqual(production_field(self.doc.read_text().splitlines(), "Repository"), str(self.repo))
+        self.assertEqual(self.doc.parent.parent, self.repo)
+        self.assertNotIn("- **Repository:**", self.doc.read_text())
         self.assertEqual(self.sync()[:2], (self.initial_tip, f"refs/heads/{self.style_branch}"))
-        self.assertFalse((self.root / "product-checkout-style").exists())
+        self.assertFalse((parent.parent.with_name(parent.parent.name + "-style")).exists())
 
     def test_retry_after_failed_launch_preserves_open_plan_and_keeps_ledger_at_style_branch_commit(self) -> None:
         self.env["TEST_FAIL_LAUNCH"] = "1"
@@ -1056,12 +1057,13 @@ class AddStyleTests(unittest.TestCase):
 
         self.assertIn("launch.py exited 2", failed.stderr)
         enrolled = production_doc.read_new_production(self.doc, "sample-style")
-        self.assertEqual((enrolled.merge_checkout, enrolled.checkout, enrolled.merge_branch, enrolled.log),
+        self.assertEqual((enrolled.enrolled_main, enrolled.checkout, enrolled.merge_branch, enrolled.log),
                          (self.repo, checkout, "style/main", live_log))
         self.assertEqual(live_log.read_bytes(), before[log])
-        self.assertEqual(self.doc.read_text(), legacy.read_text().replace(
-            "- **Merge branch:** style/main\n",
-            f"- **Merge branch:** style/main\n- **{MERGE_CHECKOUT_FIELD}:** {self.repo}\n"))
+        expected = legacy.read_text().replace(f"- **Repository:** {self.repo}\n", "")
+        expected = expected.replace("- **Merge branch:** style/main\n", "")
+        expected = expected.replace("- **Log:**", f"- **{MERGE_CHECKOUT_FIELD}:** {checkout}\n- **Log:**", 1)
+        self.assertEqual(self.doc.read_text(), expected)
         self.assertEqual(style_config.read_config(self.doc).assignments,
                          (style_config.StyleUnitAssignment("sample-style-custom", add_style.FAMILIES, 2),))
         self.assertFalse(any(row.name == "sample-style" for row in staff.snapshot().find(kind="showrunner")))
@@ -1120,13 +1122,13 @@ class AddStyleTests(unittest.TestCase):
 
         enrolled = read_production("sample-style")
         self.assertEqual(enrolled.doc, self.doc)
-        self.assertEqual(production_field(self.doc.read_text().splitlines(), "Repository"), str(self.repo))
+        self.assertNotIn("- **Repository:**", self.doc.read_text())
         self.assertEqual(legacy.read_text(), text)
 
-    def test_legacy_bootstrap_adds_an_absolute_repository_when_absent(self) -> None:
+    def test_legacy_bootstrap_gets_the_repository_from_git(self) -> None:
         self.check_legacy_repository_conversion("")
 
-    def test_legacy_bootstrap_expands_the_repository_for_admission(self) -> None:
+    def test_legacy_bootstrap_discards_the_old_repository_field(self) -> None:
         relative = os.path.relpath(self.repo, self.env["HOME"])
         self.check_legacy_repository_conversion(f"- **Repository:** ~/{relative}\n")
 
@@ -1217,28 +1219,25 @@ class AddStyleTests(unittest.TestCase):
     def test_enrolled_bootstrap_retries_after_the_legacy_document_is_deleted(self) -> None:
         self.check_enrolled_retry_after_legacy_document_change("")
 
-    def check_enrolled_repository_refusal(self, replacement: str, diagnostic: str) -> None:
+    def check_enrolled_repository_from_git(self, old_field: str) -> None:
         legacy, live_log, plan = self.publish_legacy_bootstrap_before_launch_failure()
         _ = legacy.write_text(legacy.read_text().replace("- **Merge branch:** style/main\n", ""))
-        _ = self.doc.write_text(self.doc.read_text().replace(f"- **Repository:** {self.repo}\n", replacement))
-        tracked = (legacy, self.doc, live_log, plan, self.repo / ".git/info/exclude", self.repo / ".git/config")
+        _ = self.doc.write_text(self.doc.read_text() + old_field)
+        tracked = (legacy, self.doc, live_log, plan)
         before = {path: path.read_bytes() for path in tracked}
-        calls = self.calls()
 
-        refused = self.run_bootstrap(success=False)
+        _ = self.run_bootstrap()
 
-        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
-        self.assertIn(f"{self.doc}: {diagnostic}", refused.stderr)
+        enrolled = read_production("sample-style")
+        self.assertEqual(enrolled.repository_checkout, self.repo)
+        self.assertEqual(enrolled.checkout, legacy.parent.parent)
         self.assertEqual({path: path.read_bytes() for path in tracked}, before)
-        self.assertEqual(self.calls(), calls)
 
-    def test_enrolled_bootstrap_refuses_a_missing_repository_before_writes(self) -> None:
-        self.check_enrolled_repository_refusal("", "production doc lacks Repository")
+    def test_enrolled_bootstrap_resumes_without_a_repository_field(self) -> None:
+        self.check_enrolled_repository_from_git("")
 
-    def test_enrolled_bootstrap_refuses_an_abbreviated_repository_before_writes(self) -> None:
-        relative = os.path.relpath(self.repo, self.env["HOME"])
-        self.check_enrolled_repository_refusal(f"- **Repository:** ~/{relative}\n",
-                                               "Repository must match the absolute main checkout path")
+    def test_enrolled_bootstrap_ignores_an_old_repository_field(self) -> None:
+        self.check_enrolled_repository_from_git("- **Repository:** ~/obsolete\n")
 
     def test_registered_legacy_bootstrap_keeps_its_document_without_a_timer(self) -> None:
         legacy, log, _ = self.legacy_bootstrap()

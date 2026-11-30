@@ -346,6 +346,7 @@ class IndexTests(unittest.TestCase):
         old_columns = [column for column in columns if column[0] != "vcpus"]
         with mock.patch.dict(index.TABLES, {"gate_runs": (old_columns, key, description)}), \
                 mock.patch.object(index, "SCHEMA_VERSION", index.SCHEMA_VERSION - 1), \
+                mock.patch.object(index, "GATE_HISTORY_INDEXES", ()), \
                 mock.patch.object(index, "GATE_RUN_COLUMNS", old_columns):
             self.assertEqual(index.update(), 2)
             old_path = index.index_path()
@@ -443,6 +444,51 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(self.ids(), ["first"])
         self.assertEqual(index.read_started_path_in(self.root).read_text(encoding="utf-8").split(),
                          [index.index_path_in(self.root).name, "1", "1"])
+
+    def test_update_adds_gate_history_indexes_to_the_existing_file(self) -> None:
+        self.write(self.host_file, step("retained"))
+        with mock.patch.object(index, "GATE_HISTORY_INDEXES", ()):
+            self.assertEqual(index.update(), 1)
+        path = index.index_path_in(self.root)
+        inode = path.stat().st_ino
+        marks = self.rows("SELECT path, offset, marks FROM files")
+        self.assertEqual(self.rows("SELECT name FROM sqlite_master WHERE name LIKE 'gate_%_passing_history'"), [])
+
+        self.assertEqual(index.update(), 0)
+
+        self.assertEqual(index.index_path_in(self.root), path)
+        self.assertEqual(path.stat().st_ino, inode)
+        self.assertEqual(self.rows("SELECT path, offset, marks FROM files"), marks)
+        self.assertEqual(self.ids(), ["retained"])
+        self.assertCountEqual(self.rows("SELECT name FROM sqlite_master WHERE name LIKE 'gate_%_passing_history'"),
+                              [("gate_modules_passing_history",), ("gate_runs_passing_history",)])
+
+    def test_a_shared_refresh_from_an_old_updater_installs_gate_history_indexes(self) -> None:
+        self.write(self.host_file, step("first"))
+        with mock.patch.object(index, "GATE_HISTORY_INDEXES", ()):
+            self.assertEqual(index.update(), 1)
+        path = index.index_path_in(self.root)
+        inode = path.stat().st_ino
+        real_lock = index.update_lock_in
+
+        @contextmanager
+        def lock_after_old_update(root: Path) -> Generator[None]:
+            self.write(self.host_file, step("first"), step("second"))
+            with (mock.patch.object(index, "update_lock_in", real_lock),
+                  mock.patch.object(index, "GATE_HISTORY_INDEXES", ())):
+                self.assertEqual(index.update(), 1)
+            with (real_lock(root),
+                  mock.patch.object(index, "open_for_update", side_effect=AssertionError("Shared refresh reads no logs"))):
+                yield
+
+        with mock.patch.object(index, "update_lock_in", lock_after_old_update):
+            self.assertEqual(index.update(), 0)
+
+        self.assertEqual(path.stat().st_ino, inode)
+        self.assertEqual(self.ids(), ["first", "second"])
+        self.assertEqual(index.read_counts_in(self.root), index.ReadCounts(path.name, 2, 2))
+        self.assertCountEqual(self.rows("SELECT name FROM sqlite_master WHERE name LIKE 'gate_%_passing_history'"),
+                              [("gate_modules_passing_history",), ("gate_runs_passing_history",)])
 
     def test_a_waiting_update_reads_lines_written_after_an_earlier_update_started(self) -> None:
         self.write(self.host_file, step("first"))

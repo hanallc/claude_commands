@@ -67,7 +67,9 @@ class PageQuestionTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='page-question-')))
         config = self.root / 'config'
         config.mkdir()
-        _ = (config / 'review_links.conf').write_text('# whole: 1..20\ndelivery_tries=2\n# range: 0..300\ndelivery_pause_seconds=0\n')
+        _ = (config / 'review_links.conf').write_text(
+            '# whole: 1..20\ndelivery_tries=2\n# range: 0..300\ndelivery_pause_seconds=0\n'
+            + '# range: 0..60\npage_typing_quiet_seconds=2\n')
         _ = cast(object, self.enterContext(patch.dict(os.environ, {'CONF_DIR': str(config)})))
         self.store = FixtureStore()
         self.status = change_page.DeliveryStatus(self.root / 'delivery')

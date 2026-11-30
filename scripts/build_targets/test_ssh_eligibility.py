@@ -67,6 +67,7 @@ class SshEligibilityTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **environment, "HOME": str(self.root), "MAC_TEST_CONFIG": str(self.root / "mac_test.conf"),
             "MAC_TEST_STATE_DIR": str(self.root / "mac-state"),
+            "BUILD_TARGETS_STATE_DIR": str(self.root / ".local/state/build-targets"),
             "BUILDLOG_DIR": str(self.root / "buildlog"), "BUILD_HOLD_DIR": str(self.root / "holds"),
             "BUILD_HOLD_RELEASE_DIR": str(self.root / "releases"),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),

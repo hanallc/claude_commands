@@ -193,19 +193,16 @@ def _record_fields(record: WorktreeRecord) -> dict[str, object]:
 
 def cargo_liner_main(repository: Path) -> Path:
     """Require the main checkout of the local cargo-liner production."""
-    from scripts.production import production_doc, staff
+    from scripts.production import production_doc, session_staff, staff
 
     owners = [row for row in production_doc.local_production_documents() if row.name == CARGO_LINER_PRODUCTION]
     if len(owners) != 1 or not isinstance(owners[0].doc, staff.LiveDoc):
         raise Refused(1, "cargo-liner must have one local live production document")
     document = owners[0].doc.path
-    lines = document.read_text(encoding="utf-8").splitlines()
-    declared = Path(production_doc.production_field(lines, "Repository")).expanduser().resolve(strict=True)
-    main = git_files.at(declared)
-    if (main.git_dir != main.common_dir or git_files.locate(document.parent).common_dir != main.common_dir
-            or main_checkout(repository) != main.toplevel):
+    route = session_staff.showrunner_git(document)
+    if main_checkout(repository) != route.repository:
         raise Refused(1, f"{repository}: expected the cargo-liner production repository")
-    return main.toplevel
+    return route.repository
 
 
 def retarget_cargo_liner_records(repository: Path, integration_branch: str, receipt: Path,
@@ -2303,10 +2300,6 @@ class ArchivedShowrunnerCheckout:
     name: str
 
 
-class ShowrunnerWithoutStaff(Enum):
-    HANA_MERGE_CHECKOUT = "the Hana merge checkout has no local showrunner row"
-
-
 class NoFlatOwner(Enum):
     NONE = "none"
 
@@ -2331,29 +2324,6 @@ class ShowrunnerAlreadyPlaced(Enum):
     CHECKOUT = "showrunner checkout at its model path"
 
 
-def _production_checkout(lines: list[str]) -> Path:
-    from scripts.production import production_doc
-
-    # Only archived records use the old checkout field.
-    path = Path(production_doc.production_field(lines, "Showrunner checkout")).expanduser()
-    if not path.is_absolute():
-        raise production_doc.Refusal("Showrunner checkout must be an absolute path")
-    return path.resolve()
-
-
-def _archived_showrunner_checkouts(archive: Path) -> dict[Path, staff.StaffRow | ArchivedShowrunnerCheckout]:
-    from scripts.production import production_doc
-
-    checkouts: dict[Path, staff.StaffRow | ArchivedShowrunnerCheckout] = {}
-    for doc in sorted(archive.rglob("*-production.md")):
-        try:
-            path = _production_checkout(doc.read_text(encoding="utf-8").splitlines())
-        except (OSError, UnicodeError, production_doc.Refusal):
-            continue
-        checkouts[path] = ArchivedShowrunnerCheckout(doc.name.removesuffix("-production.md"))
-    return checkouts
-
-
 def _migration_names(trees: list[RegisteredTree], repos: dict[Path, RepositoryNames], mains: tuple[Path, ...],
                      snapshot: staff.StaffSnapshot, machine: str
                      ) -> tuple[MigrationShortNames, dict[Path, staff.StaffRow | ArchivedShowrunnerCheckout]]:
@@ -2369,7 +2339,7 @@ def _migration_names(trees: list[RegisteredTree], repos: dict[Path, RepositoryNa
         if (repo := repos.get(root)) is not None:
             checkout_words.setdefault(repo.word, set()).add(root.name)
     by_path = {tree.path: tree for tree in trees}
-    showrunners = _archived_showrunner_checkouts(Path.home() / "rust/hanadocs/archive")
+    showrunners: dict[Path, staff.StaffRow | ArchivedShowrunnerCheckout] = {}
     for row in snapshot.rows:
         if row.kind != "showrunner":
             continue
@@ -2754,8 +2724,7 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
             skipped[path] = _UNVERIFIED_SCRATCH
 
     short_names, showrunners = _migration_names(trees, repos, mains, snapshot, machine)
-    hana_merge = Path.home() / "rust/hana_catalyst"
-    protected_showrunners = frozenset(showrunners) | {hana_merge}
+    protected_showrunners = frozenset(showrunners)
     showrunner_moves: dict[Path, ShowrunnerMoveAdvice] = {}
     archived_sessions: worktree_links.SessionStarts | None = None
     missing: list[RegisteredTree] = []
@@ -2774,9 +2743,6 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
                 showrunner_moves[path] = advice
                 skipped[path] = (f"Nate's go required; {advice.fix.command}" if isinstance(advice.fix, FlatFixCommand)
                                  else advice.fix.reason)
-            continue
-        if path == hana_merge:
-            skipped[path] = ShowrunnerWithoutStaff.HANA_MERGE_CHECKOUT.value
             continue
         try:
             physical = locations.current(path)

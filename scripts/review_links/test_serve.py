@@ -55,6 +55,7 @@ from xml.etree import ElementTree
 
 
 from scripts.aws_target import aws_page, machines_page
+from scripts.accounts import login_sittings
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
@@ -85,6 +86,7 @@ from scripts.lib.process_group import run_process_group, stop_process_group, wat
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.maintenance.schedule import IntervalHistory, locked_history
 from scripts.statusline import assignment, rebuild_row
 from scripts.whoami import agent_accounts, usage_store
 
@@ -7867,7 +7869,8 @@ addEventListener('DOMContentLoaded', async () => {
     def test_browser_version_notice_opens_related_and_blocking_items(self) -> None:
         _ = self.check_version_notice_browser(version_card_probe(br"""
   const list=()=>document.querySelector('iframe[data-console-page="studio"]');
-  await until(()=>list()?.contentDocument?.querySelector('[data-list]'),'Studio did not finish loading.');
+  await until(()=>list()?.contentDocument?.querySelector('[data-list-count]')?.textContent,
+   'Studio did not finish loading.');
   const underlying=list().contentDocument;
   const follow=(source,target)=>frame().contentWindow.recordDetails(item(source))
    .querySelector('a:is([data-record-jump],[data-list-linked-card])[href$="L'+target+'"]').click();
@@ -7875,7 +7878,8 @@ addEventListener('DOMContentLoaded', async () => {
   follow(504,492);
   check(new URL(card.src).searchParams.get('item')?.endsWith('/L492'),'The Related link requests List 492.');
   await until(()=>item(492),'The Related link did not open List 492.');
-  check(frame()===card && list().contentDocument===underlying,'The Related link replaces the item in the same overlay.');
+  check(frame()===card,'The Related link keeps the overlay frame.');
+  check(list().contentDocument===underlying,'The Related link keeps the Studio document.');
   follow(492,491);
   await until(()=>item(491),'The Blocked by link did not open closed List 491.');
   check(frame()===card && card.contentDocument.querySelectorAll('[data-list-item]').length===1,
@@ -13466,7 +13470,9 @@ addEventListener('DOMContentLoaded', async () => {
                     state = self.request(f"{path}?{query}")
                     self.assertEqual(state.status, 200)
                     self.assertIn(top, cast(dict[str, str], json.loads(state.body))["detail_html"])
-                    code, body = self.post(path, urlencode(form | {"action": "top", "words": "", "until": ""}))
+                    with patch.object(list_page, "records", side_effect=AssertionError("Make must not read the List")) as scan:
+                        code, body = self.post(path, urlencode(form | {"action": "top", "words": "", "until": ""}))
+                    scan.assert_not_called()
                     self.assertEqual(code, 200, body)
                     write.assert_called_once_with(morty.id, staff.TopItem(item.number))
                     response = cast(dict[str, str], json.loads(body))
@@ -13475,7 +13481,7 @@ addEventListener('DOMContentLoaded', async () => {
                     link = html.escape(list_page.item_link(morty.id, item.number))
                     top_link = (f'<a class="list-top-link" data-record-jump href="{link}">'
                                 + f'#{item.number} {item.title}</a>')
-                    self.assertIn(top_link, response.get("top_bands_html", ""))
+                    self.assertIn(top_link, response["top_band_html"])
                     state = self.request(f"{path}?{query}")
                     self.assertEqual(state.status, 200)
                     self.assertNotIn(top, cast(dict[str, str], json.loads(state.body))["detail_html"])
@@ -15758,6 +15764,45 @@ addEventListener('DOMContentLoaded', async () => {
                     save.assert_called_once_with(label, "off")
                     save.reset_mock()
 
+    def test_accounts_post_reads_login_dates_once_and_refuses_a_busy_lock(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "login_sitting_machine=natedev\n")
+        state_path = self.root / "login_sittings.json"
+        local_end = login_sittings.LoginEnd("natedev", "claude1", datetime(2026, 12, 28, tzinfo=timezone.utc))
+        local = Mock(return_value=(local_end,))
+        peer = Mock(return_value=login_sittings.PeerLoginDates((), login_sittings.ReminderCopyStatus.SAVED))
+        read_now = partial(login_sittings.read_now, state_path=state_path, machine=lambda: "natedev",
+                           peer_machine=lambda: "mac", read_local=local, read_peer=peer)
+
+        def run_reader(argv: tuple[str, ...], *, capture_output: bool, timeout: float,
+                       check: bool) -> subprocess.CompletedProcess[bytes]:
+            self.assertEqual(argv[-2:], ("scripts.accounts.login_sittings", "read-now"))
+            self.assertTrue(capture_output)
+            self.assertFalse(check)
+            self.assertEqual(timeout, conf.read("accounts").whole("login_peer_read_timeout_seconds")
+                             + conf.read("review_links").number("accounts_page_seconds"))
+            status = login_sittings.main(["read-now"], StringIO(), StringIO(), StringIO())
+            return subprocess.CompletedProcess(argv, status, b"", b"")
+
+        origin = f"http://127.0.0.1:{self.port}"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(remote, "this_machine", return_value="natedev"),
+              patch.object(login_sittings, "read_now", new=read_now),
+              patch.object(subprocess, "run", side_effect=run_reader)):
+            with locked_history(state_path.with_suffix("")) as lock:
+                self.assertIsInstance(lock, IntervalHistory)
+                status, content = self.post(accounts_page.PAGE_PATH, "read_logins=now", origin=origin)
+                self.assertEqual((status, json.loads(content)), (400, {"reason": "A login date read is in progress."}))
+                self.assertFalse(state_path.exists())
+                local.assert_not_called()
+                peer.assert_not_called()
+            cache = self.server.accounts_cache
+            status, content = self.post(accounts_page.PAGE_PATH, "read_logins=now", origin=origin)
+        self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
+        self.assertIsNot(self.server.accounts_cache, cache)
+        self.assertEqual(login_sittings.load_state(state_path).local, (local_end,))
+        local.assert_called_once_with("natedev")
+        peer.assert_called_once()
+
     def test_accounts_post_returns_live_credit_use_after_a_tune_failure(self) -> None:
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             for live, expected in (
@@ -17429,10 +17474,12 @@ class ReviewLinksConfigTests(unittest.TestCase):
             _ = (snapshot / "draft.txt").write_text("keep me")
             os.utime(snapshot, (10, 10))
             with patch.dict(os.environ, {"CONF_DIR": str(root)}):
-                _ = settings.write_text("# range: 0..\nsnapshot_retention_seconds=100\n")
+                _ = settings.write_text("# range: 0..\nsnapshot_retention_seconds=100\n"
+                                        + "# range: 0..60\npage_typing_quiet_seconds=2\n")
                 self.assertEqual(serve.sweep_snapshots(root, 50), 0)
                 self.assertTrue(snapshot.is_dir())
-                _ = settings.write_text("# range: 0..\nsnapshot_retention_seconds=1\n")
+                _ = settings.write_text("# range: 0..\nsnapshot_retention_seconds=1\n"
+                                        + "# range: 0..60\npage_typing_quiet_seconds=2\n")
                 self.assertEqual(serve.sweep_snapshots(root, 50), 1)
                 self.assertFalse(snapshot.exists())
 

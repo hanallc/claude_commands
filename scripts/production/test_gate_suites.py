@@ -691,7 +691,8 @@ class MergeGateSuitesTests(GateSuitesFixture):
         from scripts.aws_target import cloud_gate
 
         added = "ignored.txt"
-        self.write(self.checkout / ".git/info/exclude", f"/{added}\n")
+        with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as excludes:
+            _ = excludes.write(f"\n/{added}\n")
         self.write(self.checkout / added, "ignored until staged\n")
         private_copy = git_index.private_copy
 
@@ -1170,6 +1171,8 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
                 _ = os.waitpid(launched[0], os.WNOHANG)
         finally:
             for pid in launched:
+                if pid <= 0:
+                    continue
                 with contextlib.suppress(ChildProcessError):
                     if os.waitpid(pid, os.WNOHANG)[0] == 0:
                         process_group.send_process_group(pid, signal.SIGKILL)
