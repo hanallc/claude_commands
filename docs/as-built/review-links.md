@@ -2608,6 +2608,7 @@ An expanded item shows a Lucide pencil after its title if the item is open.
 Select the pencil to edit the title.
 While you edit, the title box reaches left over the cells after **#** that share its line, so it shows more of the title.
 On a phone the cells stack, and the box keeps its cell width.
+A drag that starts in a text field and ends on the row selects text; it does not close the item.
 Press Enter or select **Save** to save it.
 Press Escape or select **Cancel** to discard the edit.
 Save updates the row and shows the shared fading **Undo** notice.
