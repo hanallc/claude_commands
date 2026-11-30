@@ -446,6 +446,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
     def test_adopted_unit_home_can_acquire_a_phase_reservation(self) -> None:
         main = Path(self.env["HOME"]) / "rust/origin"
+        main.parent.mkdir(parents=True, exist_ok=True)
         _ = self.checkout.rename(main)
         self.checkout.symlink_to(main, target_is_directory=True)
         with patch.dict(os.environ, self.env):
