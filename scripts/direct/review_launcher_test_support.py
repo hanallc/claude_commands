@@ -9,8 +9,10 @@ from scripts.lib.test_models_registry import ExactRows, registry_text
 from scripts.production import staff, unit_config
 
 import json
+import shlex
 import shutil
 import subprocess
+import sys
 from functools import cached_property
 from pathlib import Path
 from typing import TypedDict, cast, override
@@ -28,7 +30,7 @@ AGENTS_DIR = DIRECT_DIR.parent / "agents"
 # The Claude stub can wait, fail, or edit files to test the launcher.
 STUB_AGENT_EXEC = """#!/usr/bin/env bash
 set -euo pipefail
-"${BASH_SOURCE[0]%/*}/../lib/py" - "$@" <<'PYAGENT'
+""" + shlex.quote(sys.executable) + """ -S - "$@" <<'PYAGENT'
 import json
 import os
 import signal
