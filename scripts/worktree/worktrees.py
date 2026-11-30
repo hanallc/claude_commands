@@ -69,7 +69,6 @@ from scripts.worktree.worktree_records import (
     read_record as read_record,
     record_file as record_file,
     registered_checkout,
-    registered_worktree_branches,
     state_folder,
     worktree_branches,
 )
@@ -100,6 +99,13 @@ class Ended:
 class Kept:
     path: Path
     reason: str
+
+
+@dataclass(frozen=True)
+class PendingWorktreeEnd:
+    record: WorktreeRecord
+    record_path: Path
+    revision: tuple[int, int, int]
 
 
 @dataclass(frozen=True)
@@ -833,7 +839,9 @@ def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapsho
     return ""
 
 
-def end_record(record: WorktreeRecord, snapshot: staff.StaffSnapshot) -> Ended | Kept:
+def check_landed_record(record: WorktreeRecord, snapshot: staff.StaffSnapshot,
+                        registered: dict[Path, str]) -> Kept | None:
+    """Check the worktree and its branch before landing cleanup."""
     from scripts.agents import remote
     from scripts.production import production_doc, session_staff
 
@@ -851,7 +859,7 @@ def end_record(record: WorktreeRecord, snapshot: staff.StaffSnapshot) -> Ended |
         return Kept(path, f"staff member {member.row.name} holds this worktree")
     if reason := recorded_worktree_change(path, repo, record.branch):
         return Kept(path, reason)
-    holder = next((peer for peer, name in worktree_branches(repo).items()
+    holder = next((peer for peer, name in registered.items()
                    if peer != path and name == record.branch), None)
     if holder is not None:
         return Kept(path, f"Git registers branch {record.branch} at {holder}")
@@ -861,36 +869,43 @@ def end_record(record: WorktreeRecord, snapshot: staff.StaffSnapshot) -> Ended |
         return Kept(path, "no commit of its own")
     if has_branch(repo, record.branch) and only_target_merges(record):
         return Kept(path, "only merges of the target outside it")
-    checkout_present = os.path.lexists(path)
-    if not checkout_present:
-        for registered, branch in registered_worktree_branches(repo):
-            if registered.resolve() == path:
-                checkout_present = True
-            elif branch == record.branch:
-                return Kept(path, f"Git registers branch {branch} at {registered}")
-    if checkout_present:
-        local = local_branch_tip(repo, record.branch)
-        result = landed(record, f"refs/remotes/origin/{record.merge_branch}")
-        if isinstance(result, NotLanded):
-            detail = " ".join((*result.commits, *result.paths))
-            return Kept(path, f"work has not landed: {detail}")
-        origin = origin_branch_state(record)
-        if isinstance(origin, Kept):
-            return origin
-        if local_branch_tip(repo, record.branch) != local:
-            return Kept(path, "the local branch changed after the cleanup check")
-        if isinstance(record.layout, RecordedWorktreeOutput):
-            report_retained_folder(checked_output(record.layout), "the checkout landed")
-        reason = "the checkout landed and requires manual review"
-        report_retained_folder(path, reason)
-        return Kept(path, reason)
-    return end_absent_record(record)
+    return None
 
 
-def end_absent_record(record: WorktreeRecord) -> Ended | Kept:
+def review_present_record(record: WorktreeRecord) -> Kept:
+    path, repo = Path(record.path), Path(record.repo)
+    local = local_branch_tip(repo, record.branch)
+    result = landed(record, f"refs/remotes/origin/{record.merge_branch}")
+    if isinstance(result, NotLanded):
+        detail = " ".join((*result.commits, *result.paths))
+        return Kept(path, f"work has not landed: {detail}")
+    origin = origin_branch_state(record)
+    if isinstance(origin, Kept):
+        return origin
+    if local_branch_tip(repo, record.branch) != local:
+        return Kept(path, "the local branch changed after the cleanup check")
+    if isinstance(record.layout, RecordedWorktreeOutput):
+        report_retained_folder(checked_output(record.layout), "the checkout landed")
+    reason = "the checkout landed and requires manual review"
+    report_retained_folder(path, reason)
+    return Kept(path, reason)
+
+
+def worktree_record_revision(path: Path) -> tuple[int, int, int]:
+    status = path.stat()
+    return status.st_dev, status.st_ino, status.st_ctime_ns
+
+
+def end_absent_record(pending: PendingWorktreeEnd) -> Ended | Kept:
     from scripts.lib import origin_deletion
 
+    record = pending.record
     path, repo = Path(record.path), Path(record.repo)
+    registered = worktree_branches(repo)
+    if os.path.lexists(path) or path in registered:
+        return Kept(path, "the worktree returned during cleanup")
+    if kept := check_landed_record(record, staff_record(), registered):
+        return kept
     branch = record.branch
     ref = f"refs/heads/{branch}"
     run = partial(git, repo, "--no-replace-objects", check=False)
@@ -902,6 +917,11 @@ def end_absent_record(record: WorktreeRecord) -> Ended | Kept:
     tips = evidence.branches
 
     def protection() -> str:
+        try:
+            if worktree_record_revision(pending.record_path) != pending.revision:
+                return "the worktree record changed during cleanup"
+        except FileNotFoundError:
+            return "the worktree record disappeared during cleanup"
         if os.path.lexists(path) or path in worktree_branches(repo):
             return "the worktree returned during cleanup"
         return origin_retention(ref) or branch_keep_reason(repo, branch, staff_record())
@@ -933,9 +953,9 @@ def end_absent_record(record: WorktreeRecord) -> Ended | Kept:
     return Ended(path, branch)
 
 
-def end_landed(repo: Path, merge_branch: str) -> list[Ended | Kept]:
-    """End recorded work after a production push; retain each failed record."""
-    from scripts.production import staff
+def scan_landed(repo: Path, merge_branch: str) -> list[Kept | PendingWorktreeEnd]:
+    """Review present worktrees and collect absent worktrees for cleanup."""
+    from scripts.production.staff import StaffRefused
 
     folder = state_folder()
     try:
@@ -944,25 +964,47 @@ def end_landed(repo: Path, merge_branch: str) -> list[Ended | Kept]:
         return []
     except OSError as error:
         return [Kept(folder, str(error))]
-    results: list[Ended | Kept] = []
     try:
         main_repo = main_checkout(repo)
         snapshot = staff_record()
-    except (Refused, OSError, ValueError, staff.StaffRefused) as error:
+    except (Refused, OSError, ValueError, StaffRefused) as error:
         return [Kept(folder, str(error))]
+    results: list[Kept | PendingWorktreeEnd] = []
+    registered: dict[Path, str] | None = None
     for path in records:
         if path.suffix != ".json":
             continue
         tree_path = path
         try:
+            revision = worktree_record_revision(path)
             record = read_record(path)
             tree_path = Path(record.path)
             if Path(record.repo).resolve() != main_repo or record.merge_branch != merge_branch:
                 continue
-            results.append(end_record(record, snapshot))
-        except (Refused, OSError, ValueError, KeyError, TypeError, staff.StaffRefused, subprocess.SubprocessError) as error:
-            results.append(Kept(tree_path, " ".join(str(error).splitlines())))
+            if registered is None:
+                registered = worktree_branches(main_repo)
+            if os.path.lexists(tree_path) or tree_path in registered:
+                results.append(check_landed_record(record, snapshot, registered) or review_present_record(record))
+            else:
+                results.append(PendingWorktreeEnd(record, path, revision))
+        except (Refused, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as record_error:
+            results.append(Kept(tree_path, " ".join(str(record_error).splitlines())))
     return results
+
+
+def finish_absent_record(pending: PendingWorktreeEnd) -> Ended | Kept:
+    """Keep a failed record for the next scan."""
+    from scripts.production import staff
+
+    try:
+        return end_absent_record(pending)
+    except (Refused, OSError, ValueError, KeyError, TypeError, staff.StaffRefused, subprocess.SubprocessError) as error:
+        return Kept(Path(pending.record.path), " ".join(str(error).splitlines()))
+
+
+def end_landed(repo: Path, merge_branch: str) -> list[Ended | Kept]:
+    """Review present worktrees and end absent worktrees in one call."""
+    return [row if isinstance(row, Kept) else finish_absent_record(row) for row in scan_landed(repo, merge_branch)]
 
 
 def create_checkout(path: Path, source: Path,

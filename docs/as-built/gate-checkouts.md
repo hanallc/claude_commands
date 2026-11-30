@@ -418,9 +418,10 @@ It accepts patch-equivalent commits, merge commits, and commits that change only
 It checks changed paths outside `docs/plans/` when HEAD is not an ancestor of the merge branch.
 Each path must match the merge branch or have a newer change on the merge branch.
 
-After promotion, `merge_checkpoint.py` calls `end_landed(repo, merge_branch)`.
-If the production has no promotion, it scans after the merge-branch push.
-It reports `Ended` or `Kept` as a `worktrees` step.
+After the merge-branch push, `merge_checkpoint.py` reads the worktree records once.
+It reports present worktrees before promotion.
+It checks the branches of absent worktrees after promotion, or after the push if the production has no promotion.
+It reports `Ended` or `Kept` in the `worktrees` step.
 It keeps a staff-held tree, a dirty tree, a different checked-out branch, and work that has not landed.
 For a present or registered worktree, it uses the integration branch to check eligibility for manual review.
 It keeps branches in use by Git worktrees and the saved branches of active units.
