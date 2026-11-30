@@ -722,6 +722,7 @@ class ImagesTests(ImagesFixture):
    await until(() => host.querySelector('[data-send-undo] button'), 'The Undo toast did not show.');
    const toast = host.querySelector('[data-send-undo]'), text = toast.querySelector('span');
    check(!card.getClientRects().length && !group(), 'The card and its group leave when the toast appears.');
+   check(!document.querySelector('[data-empty]').hidden, 'The empty message shows when the last card is held.');
    const button = toast.querySelector('button'), box = toast.getBoundingClientRect();
    check(text.textContent === 'Sent to ' + delivered + '.' && button.textContent === 'Undo',
          'The toast names the receivers and offers Undo.');
@@ -2584,6 +2585,7 @@ class ImagePairTests(ImagesFixture):
 
 class ImagesServerTests(ImagesFixture):
     port: int = 0
+    holds: send_hold.Holds | None = None
 
     @override
     def setUp(self) -> None:
@@ -2592,6 +2594,7 @@ class ImagesServerTests(ImagesFixture):
         with patch.object(change_page, "recover_pending"):
             server = self.enterContext(started_review_server(("127.0.0.1", 0), self.root))
         self.port = server.server_port
+        self.holds = server.send_holds
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         self.addCleanup(thread.join, TEST_HANG_GUARD_SECS)
@@ -2703,7 +2706,7 @@ function refreshImages() {
             self.assertEqual(run("refreshImages()"), [], "An older snapshot follows the snapshot without either image.")
         self.assertEqual(len(self.sent), 2)
 
-    def check_image_hold_reload(self, *, retry: bool) -> None:
+    def check_image_hold_reload(self, *, retry: bool, expire: bool = False) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         record = self.register()
         identity = record["id"]
@@ -2745,21 +2748,30 @@ function refreshImages() {
   return response;
  };
  const button=document.querySelector('button[value="ACTION"]');
- if(BLOCK_REPLY) button.form.elements.feedback.value='Keep the title.';
+ if(button.form.elements.feedback) button.form.elements.feedback.value='Keep the title.';
  button.click();
  const {hold}=await held.promise;
  if(!BLOCK_REPLY) await new Promise(resolve=>requestAnimationFrame(resolve));
  return hold;
-})()""".replace("BLOCK_REPLY", "false" if retry else "true").replace("ACTION", "retry" if retry else "approved")
+})()""".replace("BLOCK_REPLY", "false" if retry or expire else "true").replace("ACTION", "retry" if retry else "approved")
         hold = run(script)
         self.assertIsInstance(hold, str)
-        with patch.object(images, "render", return_value=stale):
+        path = f"{send_hold.HOLD_PATH}/{hold}"
+        if expire:
+            self.assertEqual(self.http("POST", path + "/send")[0], 200)
+            self.assertEqual(self.http("GET", path)[0], 200)
+            with patch.object(send_hold, "RESULT_KEEP_SECONDS", 0.0):
+                assert self.holds is not None
+                self.holds.expire()
+            self.assertEqual(self.http("GET", path)[0], 404)
+            self.assertNotIn(f'data-image="{identity}"'.encode(), images.render(self.status))
+        with patch.object(images, "render", return_value=images.render(self.status) if expire else stale):
             browser.loaded.clear()
             _ = browser.command("Page.reload", {}, browser.session)
             deadline = time.monotonic() + 15
             while not browser.loaded:
                 _ = browser.read(deadline)
-            self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+            self.assertEqual(self.http("GET", path)[0], 404 if expire else 200)
             self.assertEqual(run(r"""(async()=>{
  const stored=()=>JSON.parse(sessionStorage.getItem('images.answer-drafts:'+location.pathname) || '[]');
  await Promise.race([new Promise(resolve=>{
@@ -2779,6 +2791,10 @@ function refreshImages() {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_retry_recovers_and_clears_the_confirmed_draft(self) -> None:
         self.check_image_hold_reload(retry=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_expired_approval_reads_the_saved_image_state(self) -> None:
+        self.check_image_hold_reload(retry=False, expire=True)
 
     def test_a_saved_question_stays_off_the_page_before_and_after_startup_recovery(self) -> None:
         record = self.register()

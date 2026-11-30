@@ -664,6 +664,16 @@ function pageRequestSignal(){
  return {readAt:Number(line.dataset.readAt),renderSeconds:Number(line.dataset.renderSeconds),
   renderMedian:line.dataset.renderMedian,renderCount:line.dataset.renderCount,failure:line.dataset.readError};
 }
+function snapshotOrder(){
+ const micros=facts=>Math.round(facts?.readAt*1e6);
+ let newest=micros(pageRefreshFacts());
+ return facts=>{
+  const read=micros(facts);
+  if(!Number.isFinite(read) || read<newest) return false;
+  newest=read;
+  return true;
+ };
+}
 function restoreFocusAfterRefresh(){
  const {id,selectionStart,selectionEnd,selectionDirection}=document.activeElement || {};
  return ()=>{
@@ -1673,42 +1683,64 @@ function setCardSubmitting(form,submitting,controls=form){
 function createHeldCardVisibility(name,keyOf){
  const prefix='held-card:'+location.pathname+':'+name+':';
  // Confirmed keys hide only the submitted revision. An omitted row can return in an older snapshot.
- const hidden=new Map();
- try{
-  for(const key of Object.keys(sessionStorage)){
-   if(key.startsWith(prefix)) hidden.set(key.slice(prefix.length),JSON.parse(sessionStorage.getItem(key)));
-  }
- }catch{}
+ const fallback=new Map();
+ function stored(key){
+  if(fallback.has(key)) return fallback.get(key);
+  try{return sessionStorage.getItem(prefix+key);}catch{return null;}
+ }
+ function keys(){
+  try{return new Set([...fallback.keys(),...Object.keys(sessionStorage)
+   .filter(key=>key.startsWith(prefix)).map(key=>key.slice(prefix.length))]);}
+  catch{return fallback.keys();}
+ }
+ function read(key){
+  try{return JSON.parse(stored(key));}catch{return null;}
+ }
  function remember(key,hold){
-  hidden.set(key,hold);
-  try{sessionStorage.setItem(prefix+key,JSON.stringify(hold));}catch{}
+  const value=JSON.stringify(hold);
+  try{sessionStorage.setItem(prefix+key,value);fallback.delete(key);}
+  catch{fallback.set(key,value);}
  }
  function forget(key){
-  hidden.delete(key);
-  try{sessionStorage.removeItem(prefix+key);}catch{}
+  fallback.delete(key);
+  try{sessionStorage.removeItem(prefix+key);}
+  catch{}
  }
+ const hides=key=>stored(key)!==null;
+ const holdId=hold=>hold?.id ?? hold;
  return {
   keyOf,
-  hides:key=>hidden.has(key),
-  isSaved:key=>hidden.get(key)===null,
+  hides,
+  isSaved:key=>stored(key)==='null',
   hold:remember,
   save:key=>remember(key,null),
   restore:forget,
   draw(cards){
-   for(const card of cards) card.toggleAttribute('data-send-held',hidden.has(keyOf(card)));
+   for(const card of cards) card.toggleAttribute('data-send-held',hides(keyOf(card)));
   },
-  recover(seconds,settled,only){
-   for(const [key,hold] of hidden){
-    if(hold===null || (only!==undefined && key!==only)) continue;
+  watch(changed){
+   addEventListener('storage',event=>{
+    if(event.storageArea===sessionStorage && event.key?.startsWith(prefix)) changed(event.key.slice(prefix.length));
+   });
+  },
+  recover(seconds,settled,{only,readMissing}={}){
+   for(const key of only===undefined ? keys() : [only]){
+    const hold=read(key);
+    if(hold===null) continue;
     void (async()=>{
      let failure='',result;
      try{
-      const response=await heldFetch.resume(hold.id ?? hold,{
+      const response=await heldFetch.resume(holdId(hold),{
        requestTimeoutSeconds:seconds,waitForPostUntil:hold.waitForPostUntil});
       result=await response.json().catch(()=>null);
       failure=response.ok ? result?.send_failure || '' : result?.reason || 'HTTP '+response.status;
+      if(response.headers.get('X-Send-Hold-Outcome')==='missing' && readMissing){
+       const saved=await readMissing(key).catch(()=>undefined);
+       if(saved===undefined) return;
+       if(saved) failure='';
+      }
      }catch(error){failure=error.message;}
-     if(hidden.get(key)!==hold) return;
+     if(holdId(read(key))!==holdId(hold)) return;
      if(failure) forget(key);else remember(key,null);
      settled(key,failure,result);
     })();

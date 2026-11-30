@@ -2662,6 +2662,7 @@ function report(text){
 }
 const motion=createCardMotion(()=>card);
 const boxFrame=frame?.closest('[data-list-review-dialog]') ? frame : null;
+let savedCard;
 document.documentElement.toggleAttribute('data-list-review-frame',Boolean(boxFrame));
 function fitReviewBox(){
  const box=card.firstElementChild;
@@ -2692,6 +2693,8 @@ function showCard(row){
  fitReviewBox();
 }
 function cardSaved(message=''){
+ if(savedCard===card.firstElementChild) return;
+ savedCard=card.firstElementChild;
  frame.removeAttribute('data-saving');
  frame.dispatchEvent(new CustomEvent('review-card-saved',{detail:message}));
 }
@@ -2736,7 +2739,7 @@ function mountCard(page,replaceCard=false){
   reviewVisibility.draw([row]);
   if(failure){report('Not saved: '+failure);fitReviewBox();}
   else if(boxFrame) cardSaved(result?.detail_unavailable ? 'Saved; the item could not refresh.' : '');
- },key);
+ },{only:key});
  return bindCard(row,zone,settings,requestTimeoutSeconds);
 }
 function bindCard(row,zone,settings,requestTimeoutSeconds){
@@ -2818,7 +2821,8 @@ function bindCard(row,zone,settings,requestTimeoutSeconds){
   }});
  };
  const send=async(outcome,data,_label,button)=>{
-  if(cardSubmitBlocked(form) || form.hasAttribute('data-review-saved-draft') || !showUpdates.hidden) return;
+  if(cardSubmitBlocked(form) || reviewVisibility.hides(reviewVisibility.keyOf(row)) ||
+   form.hasAttribute('data-review-saved-draft') || !showUpdates.hidden) return;
   const submitted=rememberReviewDraft(form,true);
   busy(true);
   if(conflict){
@@ -2869,6 +2873,13 @@ function bindCard(row,zone,settings,requestTimeoutSeconds){
  return row;
 }
 mountCard(document);
+reviewVisibility.watch(key=>{
+ const row=card.firstElementChild;
+ if(reviewVisibility.keyOf(row)!==key) return;
+ reviewVisibility.draw([row]);
+ if(boxFrame && reviewVisibility.isSaved(key)) cardSaved();
+ else fitReviewBox();
+});
 void flushReviewSaveReports();
 setInterval(updateHandoffAges,5000);
 })();'''
@@ -2932,6 +2943,7 @@ let content=document.querySelector('[data-review]');
 const saved=new Map(),bodies=new Map(),bodyRequests=new Map();
 const pendingSaves=new Map(),recovering=new Map();
 const reviewVisibility=createHeldCardVisibility('review',row=>reviewHoldKey(row.dataset));
+const currentReviewSnapshot=snapshotOrder();
 const scrollDepartures=new Set();
 const savedVerdictsKey='review-saved-verdicts:'+location.pathname;
 let focusAfterLoad=null,firstRequest=firstReviewCard;
@@ -3347,6 +3359,7 @@ function bindForm(row){
    if(retrying) await view.rowSettled(recordFromDetail(form));
    const current=recordFromDetail(form);
    if(!view.canSubmit(form,data.get('row')) || view.openItem!==current || current.dataset.bodyLoaded!=='true' ||
+    reviewVisibility.hides(reviewVisibility.keyOf(current)) ||
     !index.has(key) || cardSubmitBlocked(form,view.rowFading(key)) ||
     pendingSaves.has(key) || recoveringForm(key,form) || form.hasAttribute('data-review-saved-draft')) return;
    const row=current;
@@ -3588,7 +3601,7 @@ async function refreshReview(current){
  const response=await reviewFetch(location.pathname+'?'+query,options);
  if(!response.ok) throw new Error('HTTP '+response.status);
  const version=await response.json();
- if(!current()) return;
+ if(!current() || !currentReviewSnapshot(version.facts)) return;
  const newer=reloadForNewScript(version.script,()=>pendingSaves.size>0);
  if(newer || !canApply()) return newer;
  view.itemError('');
@@ -3609,6 +3622,7 @@ async function refreshReview(current){
  const fresh=await reviewFetch(location.pathname+'?'+new URLSearchParams({index:'1',version:version.version,'for-you':'1'}),options);
  if(!fresh.ok) throw new Error('HTTP '+fresh.status);
  const payload=await fresh.json();
+ if(!current() || !currentReviewSnapshot(payload.facts)) return;
  return afterRowAnimations(async()=>{
   view.preserveRecordRowTop(()=>applyReviewIndex(payload));
   await finishDelivery();
@@ -3691,6 +3705,7 @@ function applyReviewIndex(payload){
 }
 bind();
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds);
+reviewVisibility.watch(()=>view.preserveRecordRowTop(()=>view.apply(false)));
 reviewVisibility.recover(reviewRequestSeconds(),(_key,failure)=>{
  if(failure) view.apply(false);
  void pageRefresh.refresh(true);

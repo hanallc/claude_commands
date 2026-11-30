@@ -4123,6 +4123,38 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
             'bodies': {key: built.body(key).decode() for key in built.records}}
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_ignores_a_snapshot_older_than_the_saved_review(self) -> None:
+        key = self.change_with_unread_answer()
+        record = next(item for item in review_items.read(self.root) if item.key == key)
+        record = replace(record, key='change-1')
+        page, initial = self.browser_snapshot([record])
+        _, fresh = self.browser_snapshot([])
+        steps = r"""
+  const content=document.querySelector('[data-review]'),pageFetch=window.fetch;
+  const olderReply=Promise.withResolvers();
+  window.fetch=async(url,options={})=>{
+   if(options.method==='POST')
+    return Response.json({answer:'read',words_saved:true,state:'Done',detail_closed:true});
+   const response=await pageFetch(url,options);
+   if(shown==='initial' && new URL(url,location.href).searchParams.get('version')==='1') olderReply.resolve();
+   return response;
+  };
+  row(1).querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row(1));
+  check(row(1).dataset.unreadAnswer==='true','The row starts with an unread answer.');
+  shown='fresh';
+  form.querySelector('[value="read"]').click();
+  await until(()=>content.dataset.version===snapshots.fresh.version,'the snapshot without the saved row');
+  shown='initial';
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await olderReply.promise;
+  await nextFrame(4);
+  check(content.dataset.version===snapshots.fresh.version && !row(1),'The older snapshot cannot restore the unread answer.');
+"""
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
+            page, {'initial': initial, 'fresh': fresh}, steps)), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_loads_the_new_card_before_or_after_the_index(self) -> None:
         _ = self.question()
         items = review_items.read(self.root)

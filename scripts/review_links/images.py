@@ -480,6 +480,7 @@ def render(status: change_page.DeliveryStatus) -> bytes:
     rows = settings.whole("feedback_rows")
     card_motion = page_frame.CardMotion.read(settings)
     waiting: list[str] = []
+    answered: list[tuple[str, None, str, str]] = []
     cards: list[str] = []
     refresh_needed = False
     list_records = ImageListRecords()
@@ -490,6 +491,8 @@ def render(status: change_page.DeliveryStatus) -> bytes:
                               directory=images_root(root), list_records=list_records))
         elif review.open_questions:
             waiting.append(record['id'])
+        else:
+            answered.append((record['id'], None, record['registered_at'], feedback_round(answered_question_ids(record))))
         refresh_needed |= review.refresh()
     cards.extend(_pending_answer_cards(root, token, members, list_records))
     answer_refresh_seconds = settings.number("page_refresh_seconds")
@@ -503,6 +506,7 @@ def render(status: change_page.DeliveryStatus) -> bytes:
                + '<div data-image-layout><nav data-image-groups aria-label="Image groups"></nav>'
                + f'<div><div data-images data-refresh-seconds="{refresh_seconds}"'
                + f' {card_motion.attributes()} data-request-timeout-seconds="{request_timeout}"'
+               + f' data-answered-images="{html.escape(json.dumps(answered), quote=True)}"'
                + f' data-answer-refresh-seconds="{answer_refresh_seconds}" data-waiting-images="{" ".join(waiting)}" hidden>'
                + f'{"".join(cards)}</div><p hidden data-empty></p></div></div>'
                + '<template data-image-draft-template><article><h2 class="image-title"></h2>'
@@ -846,10 +850,11 @@ const motion = createCardMotion(() => list);
 let refreshRequest = 0;
 const refreshSeconds = () => list.dataset.refreshSeconds;
 const imageLink = () => new URLSearchParams(location.hash.slice(1));
+const currentImageSnapshot = snapshotOrder();
 function apply() {
   layout.hidden = list.dataset.waitingImages.split(' ').includes(imageLink().get('image'));
   waiting.hidden = !layout.hidden;
-  empty.hidden = list.children.length > 0;
+  empty.hidden = Boolean(list.querySelector('article:not([hidden],[data-send-held])'));
   showGroups();
   empty.textContent = 'No images registered.';
 }
@@ -1136,15 +1141,20 @@ async function submit(event) {
   }
 }
 const sending = () => [...pictureStates.values()].some(state => state.active);
+async function readImageSnapshot(signal) {
+  const response = await fetch(location.pathname, {cache: 'no-store', signal});
+  if (!response.ok) throw new Error('HTTP ' + response.status);
+  const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+  const fresh = page.querySelector('[data-images]');
+  if (!fresh) throw new Error('The page has no image list.');
+  return {page, fresh, facts: pageRefreshFacts(page)};
+}
 async function refresh(_supersede=false,current=()=>true) {
   const own = ++refreshRequest;
   const isCurrent = () => own === refreshRequest && current();
   try {
-    const response = await fetch(location.pathname, {cache: 'no-store'});
-    if (!response.ok) throw new Error('HTTP ' + response.status);
-    const page = new DOMParser().parseFromString(await response.text(), 'text/html');
-    const fresh = page.querySelector('[data-images]');
-    if (!isCurrent()) return;
+    const {page, fresh, facts} = await readImageSnapshot();
+    if (!isCurrent() || !currentImageSnapshot(facts)) return;
     const previous = forms(list);
     if (!sending()) {
       for (const form of previous) {
@@ -1154,8 +1164,6 @@ async function refresh(_supersede=false,current=()=>true) {
     const newer = reloadForNewScript(page, () => sending() || !saveDrafts());
     if (newer || sending()) return newer;
     saveDrafts();
-    if (!fresh) throw new Error('The page has no image list.');
-    const facts = pageRefreshFacts(page);
     showActionFailure(actionFailure);
     restoreForms(fresh, previous);
     imageVisibility.draw(imageCards(fresh));
@@ -1199,6 +1207,17 @@ bind(list);
 apply();
 list.hidden = false;
 scrollToLinkedImage();
+imageVisibility.watch(() => {
+  imageVisibility.draw(imageCards(list));
+  apply();
+});
+async function imageAnswerSaved(key) {
+  const [image, retry] = JSON.parse(key);
+  if (retry || pictureStates.get(image)?.draft?.sendAction === 'question') return false;
+  const {fresh, facts} = await readImageSnapshot(pageRequestSignal());
+  if (!currentImageSnapshot(facts)) return;
+  return JSON.parse(fresh.dataset.answeredImages || '[]').some(revision => JSON.stringify(revision) === key);
+}
 imageVisibility.recover(pageRequestSeconds(), (key, failure, result) => {
   const [image, retry] = JSON.parse(key);
   const state = pictureState(image);
@@ -1228,7 +1247,7 @@ imageVisibility.recover(pageRequestSeconds(), (key, failure, result) => {
   if (failure && form) showActionFailure(formStatus(form), message);
   imageVisibility.draw(imageCards(list));
   apply();
-});
+}, {readMissing: imageAnswerSaved});
 })();"""
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
