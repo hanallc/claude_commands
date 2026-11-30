@@ -42,7 +42,7 @@ from scripts.herdr.herdr import HerdrPlace
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib import (
     atomic_file, build_folder_lock, build_folders, build_copies, build_copies_test_support, conf, git_files, process_group, process_start,
-    socket_test_support, unit_runs,
+    unit_runs,
 )
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
@@ -392,7 +392,6 @@ names.repository_key_length=8
 names.suffix_characters=abcdefghijklmnopqrstuvwxyz0123456789_
 roots.system=/tmp
 roots.temporary=${TMPDIR}/builds
-roots.gate=/tmp
 roots.session=~/session
 roots.workspace=~/worktrees
 roots.scratch=~/scratch
@@ -586,7 +585,6 @@ def setUpModule() -> None:
     _ = unittest.enterModuleContext(mock.patch.object(build_copies_test_support, "config_environment", shutdown_fixture_configuration))
     _ = unittest.enterModuleContext(mock.patch.object(rename_unit_test_support, "config_environment", shutdown_fixture_configuration))
     _ = unittest.enterModuleContext(mock.patch.object(remote_test_support, "copies_environment", retirement_copies_environment))
-    _ = unittest.enterModuleContext(mock.patch.object(socket_test_support, "config_environment", shutdown_fixture_configuration))
     _ = unittest.enterModuleContext(mock.patch.object(PaneWorld, "setup", setup_pinned_panes))
 
 def git(where: Path, *arguments: str) -> str:
@@ -1023,7 +1021,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.park_without_worktree()
         branch = "refs/heads/alpha-branch"
         tip = git(self.checkout, "rev-parse", branch)
-        _ = git(self.checkout, "checkout", "alpha-branch")
+        _ = git(self.checkout, "worktree", "add", str(self.root / "occupied"), "alpha-branch")
         code, output = self.retire()
         self.assertEqual(code, 1, output)
         self.assertIn("cannot delete branch 'alpha-branch' used by worktree", output)
@@ -3800,14 +3798,20 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         self.assert_success(self.run_command(OLD, NEW, "--to-doc", str(self.new_doc), "--to-branch", NEW))
         self.assertEqual(self.snapshot(), before)
 
-    def test_retry_after_doc_move_updates_the_live_doc_on_the_same_staff_id(self) -> None:
-        forms = ("legacy", "guarded", "migrated")
-        stages = ("complete", "before staff", "after staff")
-        cases = [(form, stage) for form in forms for stage in stages]
-        cases.extend((("legacy", "before move"), ("legacy", "atomic source save"),
-                      ("legacy alias", "after staff"), ("legacy", "interrupted capture")))
+    def test_enrolled_document_rename_recovers_on_the_same_staff_id(self) -> None:
         with saved_fixture(self.root) as restore:
-            for form, stage in cases:
+            for form in ("guarded", "migrated"):
+                for stage in ("complete", "before staff", "after staff"):
+                    with self.subTest(form=form, stage=stage):
+                        restore()
+                        with mock.patch.dict(os.environ, self.env, clear=True):
+                            self.check_admitted_document_rename(form, stage)
+
+    def test_retry_after_doc_move_updates_the_live_doc_on_the_same_staff_id(self) -> None:
+        cases = tuple(("legacy", stage) for stage in ("complete", "before staff", "after staff",
+                                                      "before move", "atomic source save", "interrupted capture"))
+        with saved_fixture(self.root) as restore:
+            for form, stage in (*cases, ("legacy alias", "after staff")):
                 with self.subTest(form=form, stage=stage):
                     restore()
                     with mock.patch.dict(os.environ, self.env, clear=True):
@@ -3902,7 +3906,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
                     _ = output.write(f"\n/{path.relative_to(self.checkout).as_posix()}\n")
             self.write(source, legacy.read_text()
                        + f"- **Repository:** `{self.checkout}`\n"
-                       + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`\n")
+                       + f"- **{MERGE_CHECKOUT_FIELD}:** `{integration}`\n")
             if form == "migrated":
                 production_admission.record_verified_move(read_production(owner), source)
             owner = staff.set_doc(owner.id, staff.LiveDoc(machine, source))
@@ -4054,8 +4058,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         branch = "merge-notes_notes.noteshare"
         _ = self.git("worktree", "add", "-b", branch, str(integration))
         source = self.doc.with_name("shared production-live.md")
-        self.write(source, self.production_doc().replace(f"`{OLD}`", f"`{branch}`")
-                   + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`\n")
+        self.write(source, self.production_doc() + f"- **{MERGE_CHECKOUT_FIELD}:** `{integration}`\n")
         row = fixture_member("showrunner", name="notes", doc=staff.LiveDoc(remote.local_machine(), source))
         before = self.file_versions()
 

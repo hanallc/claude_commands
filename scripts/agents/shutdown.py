@@ -72,7 +72,7 @@ from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.lib import process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders, waiting_rows
 from scripts.lib.file_lock import exclusive
 from scripts.lib.conf import UseConfiguredValue
-from scripts.message import sessions, session_send, send_budget, send_result
+from scripts.message import review_hold, sessions, session_send, send_budget, send_result
 from scripts.production import (
     add_unit,
     completion_receipt,
@@ -92,7 +92,7 @@ from scripts.production.production_doc import (
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.production.unit_move import RenameRefused, read_json, write_json
 from scripts.lib import origin_deletion
-from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
+from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.worktree import worktree_records, worktrees
 from scripts.agents import (
     producer_lifecycle,
@@ -542,14 +542,14 @@ def _message(row: staff.StaffRow, text: str, *, require_live: bool = False,
     return result
 
 
-def _deliver_pending_resume(row: staff.StaffRow) -> tuple[staff.StaffRow, int]:
+def _deliver_pending_resume(row: staff.StaffRow, *, started: stop_resume.ClaudeUp | None = None) -> int:
     pending = row.resume_pending
     assert isinstance(pending, staff.ResumePending)
-    text = stop_resume.PAUSED_CONTINUATION
+    text = review_hold.PAUSE_CONTINUATION
     keep_workers = pending.original_pause.keep_workers
     if not keep_workers:
         workers = (quota_state.no_worker_notice() if quota_state.no_worker_mode()
-                   else "Resume your existing workers. Do not open new workers.")
+                   else review_hold.RESUME_WORKERS_NOTICE)
         text = f"{text} {workers}"
     delivery = (_message(row, text, require_live=True, key=pending.key) if keep_workers
                 else _message(row, text, key=pending.key))
@@ -557,11 +557,12 @@ def _deliver_pending_resume(row: staff.StaffRow) -> tuple[staff.StaffRow, int]:
         current = staff.finish_resume(row.id, pending.key)
         if isinstance(current.paused, staff.Active) and isinstance(current.exited, staff.Active):
             shutdown_record.remove_started([str(row.id)])
-            print(f"{row.name}: active")
-        return current, 0
+            if started is None:
+                print(f"{row.name}: active")
+        return 0
     if delivery["kind"] == "rejected":
-        row = staff.finish_resume(row.id, pending.key, restore_pause=True)
-    return row, 1
+        _ = staff.finish_resume(row.id, pending.key, restore_pause=True)
+    return 1
 
 
 def _finish_tasks(row: staff.StaffRow, record: staff.StaffSnapshot) -> None:
@@ -721,34 +722,33 @@ def _lifecycle(options: CommandLine) -> int:
                     print(f"{row.name}: retired; use agents resume {row.name} --retired", file=sys.stderr)
                     code = 2
                     continue
-                if isinstance(row.resume_pending, staff.ResumePending):
-                    row, status = _deliver_pending_resume(row)
-                    code = max(code, status)
-                    if status or (isinstance(row.paused, staff.Active) and isinstance(row.exited, staff.Active)):
-                        continue
-                pause = row.paused
-                if isinstance(pause, staff.Paused) and _paused_resume_needs_message(row):
-                    _, status = _deliver_pending_resume(staff.begin_resume(row.id, pause))
-                    code = max(code, status)
-                elif isinstance(pause, staff.Paused) and pause.keep_workers:
-                    result = stop_resume.resume(str(row.id), why=why, to=options.to, keep_workers=True)
-                    code = max(code, _result_code(result))
-                    if isinstance(result, stop_resume.ClaudeUp):
-                        _, status = _deliver_pending_resume(staff.begin_resume(row.id, pause))
-                        code = max(code, status)
-                else:
-                    started = False
-                    try:
-                        if isinstance(pause, staff.Paused):
-                            _ = staff.resume(str(row.id))
+                started: stop_resume.ClaudeUp | None = None
+                if isinstance(row.resume_pending, staff.ResumePending) and isinstance(row.paused, staff.Active):
+                    if isinstance(row.exited, staff.Exited):
                         result = stop_resume.resume(str(row.id), why=why, to=options.to)
-                        started = isinstance(result, stop_resume.ClaudeUp)
-                        if started and row.kind != "producer" and isinstance(row.exited, staff.Exited):
-                            _ = staff.resume(str(row.id))
                         code = max(code, _result_code(result))
-                    finally:
-                        if not started and isinstance(pause, staff.Paused):
-                            _ = staff.set_hold(str(row.id), pause)
+                        if not isinstance(result, stop_resume.ClaudeUp):
+                            continue
+                        started = result
+                        row = staff.resume(str(row.id))
+                    status = _deliver_pending_resume(row, started=started)
+                    code = max(code, status)
+                    continue
+                pause = row.paused
+                if isinstance(pause, staff.Paused):
+                    if not _paused_resume_needs_message(row):
+                        result = stop_resume.resume(str(row.id), why=why, to=options.to, keep_workers=pause.keep_workers)
+                        code = max(code, _result_code(result))
+                        if not isinstance(result, stop_resume.ClaudeUp):
+                            continue
+                        started = result
+                    status = _deliver_pending_resume(staff.begin_resume(row.id, pause), started=started)
+                    code = max(code, status)
+                else:
+                    result = stop_resume.resume(str(row.id), why=why, to=options.to)
+                    if isinstance(result, stop_resume.ClaudeUp) and row.kind != "producer" and isinstance(row.exited, staff.Exited):
+                        _ = staff.resume(str(row.id))
+                    code = max(code, _result_code(result))
             continue
         if options.command == "exit" and row.kind == "producer":
             if _worktree_is_remote(row):
@@ -787,7 +787,7 @@ def _lifecycle(options: CommandLine) -> int:
             if not already_exited:
                 held = staff.exit(str(row.id), why)
         else:
-            _ = _message(row, "Finish your current turn. Hold at the prompt. Do not start new work. Wait for agents resume.")
+            _ = _message(row, review_hold.PAUSE_NOTICE)
         print(f"{row.name}: {'exited' if isinstance(held.exited, staff.Exited) else 'paused'}")
     return code
 
@@ -2692,7 +2692,6 @@ class DocBranchMove:
 class LiveDocBranchMove(DocBranchMove):
     integration: Path
     log: Path
-    documented_branch: str
 
 
 @dataclass(frozen=True)
@@ -2759,21 +2758,21 @@ def _live_rename(source: Path, destination: Path, branch: str, name: str) -> Liv
         raise RenameRefused(f"destination already exists: {destination}")
     path = source if source.exists() else destination
     try:
-        production = read_new_production(path, name, resume_branch=branch)
+        production = read_new_production(path, name)
     except Refusal as error:
         raise RenameRefused(str(error)) from error
-    main = production.merge_checkout
+    main = production.enrolled_main
     assert isinstance(main, Path)
     _ = source.relative_to(main)
     _ = destination.relative_to(main)
     branch = branch or production.merge_branch
     actual = rename_check_branch(production.checkout, branch)
-    if actual != production.merge_branch and unit_move.branch_tip(production.checkout, production.merge_branch):
-        raise RenameRefused(f"{production.checkout}: {production.merge_branch} still exists")
-    if source == destination and actual == production.merge_branch == branch:
+    if actual != production.merge_branch:
+        raise RenameRefused(f"{production.checkout}: the current branch changed during the move")
+    if source == destination and actual == branch:
         return KeepDocBranch()
     return LiveDocBranchMove(source, destination, main, actual, branch, False, NoStagedDocumentBlob(),
-                             production.checkout, production.log, production.merge_branch)
+                             production.checkout, production.log)
 
 
 def _has_merge_checkout(document: Path) -> bool:
@@ -2963,23 +2962,6 @@ def rename_move_branch(move: DocBranchMove) -> bool:
     changed = branch != move.branch
     if changed:
         _ = unit_move.git(checkout, "branch", "-m", move.branch)
-    if isinstance(move, LiveDocBranchMove) and move.documented_branch != move.branch:
-        before = move.destination.read_bytes()
-        mode = move.destination.stat().st_mode & 0o777
-        lines = before.decode("utf-8").splitlines(keepends=True)
-        prefix = "- **Merge branch:**"
-        for number, line in enumerate(lines):
-            if line.startswith(prefix):
-                content = line.rstrip("\r\n")
-                _, separator, commentary = content.partition(" — ")
-                lines[number] = f"{prefix} `{move.branch}`{separator}{commentary}{line[len(content):]}"
-                with prepared_replacement(move.destination, "".join(lines), mode=mode) as temporary:
-                    if move.destination.stat().st_mode & 0o777 != mode or move.destination.read_bytes() != before:
-                        raise RenameRefused(f"{move.destination}: the document changed during the branch rename")
-                    _ = temporary.replace(move.destination)
-                    sync_folder(move.destination.parent)
-                return True
-        raise RenameRefused(f"{move.destination}: production doc lacks Merge branch")
     return changed
 
 

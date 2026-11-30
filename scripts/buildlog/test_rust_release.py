@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import shlex
-import signal
 import socket
 import subprocess
 import tempfile
@@ -13,12 +12,14 @@ import time
 import unittest
 from collections.abc import Callable
 from datetime import datetime
+from contextlib import ExitStack
 from pathlib import Path
 from typing import cast, final, override
 from scripts.message import send_budget, session_send
 from unittest import mock
 
 from scripts.buildlog import rust_release
+from scripts.production import session_staff
 from scripts.lib import build_folders, cargo_output, scratch
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.build_copies_test_support import private_copy_config
@@ -119,6 +120,12 @@ class RustReleaseTests(unittest.TestCase):
         _ = subprocess.run(["git", "-C", str(source), "add", "."], check=True, capture_output=True)
         _ = subprocess.run(["git", "-C", str(source), "commit", "-qm", "trial source"], check=True, capture_output=True)
         _ = self.enterContext(mock.patch.object(rust_release, "HANA", source))
+        document = source / "hana-production.md"
+        _ = document.write_text("# Production\n")
+        _ = self.enterContext(mock.patch.object(session_staff, "local_showrunner_document",
+                                                return_value=document))
+        _ = subprocess.run(["git", "-C", str(source), "branch", "-m", "trial-source"],
+                           check=True, capture_output=True)
         _ = self.enterContext(fake_cargo_output_roots(
             cargo_output.CargoOutputRoots(source, source / "target", source / "target"), children=True))
 
@@ -703,19 +710,30 @@ class RustReleaseTests(unittest.TestCase):
         self.assertIsNone(state["pin"])
         self.assertEqual([], rust_release.report_line())
         result = subprocess.CompletedProcess(["git"], 0, '[toolchain]\nchannel = "nightly-2026-10-01"\n', "")
-        with mock.patch("scripts.buildlog.rust_release.subprocess.run", return_value=result):
+        location = session_staff.CheckoutGit(rust_release.HANA, rust_release.HANA, "trial-source")
+        with (mock.patch.object(session_staff, "showrunner_git", return_value=location),
+              mock.patch("scripts.buildlog.rust_release.subprocess.run", return_value=result) as git):
             self.assertIsNone(rust_release.pinned_version())
+            git.assert_called_once_with(
+                ["git", "-C", str(rust_release.HANA), "show", "refs/remotes/origin/trial-source:rust-toolchain.toml"],
+                capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+            )
 
     def test_timed_out_process_kills_background_child(self) -> None:
         pid_file = self.scratch / "sleep.pid"
         staged = shlex.quote(str(pid_file) + ".tmp")
         # Publish by rename, and give a loaded machine time to start the shell.
-        args = ["sh", "-c", f"sleep 60 & echo $! > {staged} && mv {staged} {shlex.quote(str(pid_file))}; wait"]
-        with self.assertRaises(subprocess.TimeoutExpired):
-            _ = rust_release.run_process(args, self.scratch, dict(os.environ), 5)
-        self.assertTrue(pid_file.exists(), "the shell was stopped before it started its background sleep")
-        pid = int(pid_file.read_text().strip())
-        try:
+        lifeline = self.scratch / "background-lifeline"
+        os.mkfifo(lifeline)
+        with ExitStack() as cleanup:
+            _ = cleanup.enter_context(lifeline.open("r+b", buffering=0))
+            _ = cleanup.callback(lifeline.unlink)
+            reader = shlex.quote(str(lifeline))
+            args = ["sh", "-c", f"cat {reader} & echo $! > {staged} && mv {staged} {shlex.quote(str(pid_file))}; wait"]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _ = rust_release.run_process(args, self.scratch, dict(os.environ), 5)
+            self.assertTrue(pid_file.exists(), "the shell was stopped before it started its background reader")
+            pid = int(pid_file.read_text().strip())
             for _ in range(20):
                 try:
                     os.kill(pid, 0)
@@ -723,9 +741,4 @@ class RustReleaseTests(unittest.TestCase):
                     break
                 time.sleep(0.1)
             else:
-                self.fail(f"background sleep {pid} still exists after timeout")
-        finally:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+                self.fail(f"background reader {pid} still exists after timeout")
