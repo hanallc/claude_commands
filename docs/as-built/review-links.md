@@ -2632,8 +2632,10 @@ Each other open item of an active producer has the **Make top priority** button.
 An item of a retired or unknown producer has no priority button or flag.
 `list_page.top_button` places the priority button beside Remove and Mark read in the shared form.
 **Make top priority** posts `top` and replaces the producer's top item.
-The save reply updates the band at once.
-The next refresh updates the flag and the signed form.
+Studio updates the band, both row flags, and the button labels as soon as the user presses the button.
+The save reply confirms the change and renders one band from the saved item and its producer.
+Studio restores the previous display when the save fails and shows the save error.
+Clear needs a signed form from the save reply or the next snapshot.
 If another send uses the card, Studio waits for that send before it refreshes.
 **Clear top priority** posts `clear-top` and keeps the unsent words.
 The command `the_list.py top-priority --id L1 --clear` clears the priority from item L1.
@@ -2653,15 +2655,15 @@ When Remove reports Closed in the reply or readback, Studio removes the item's b
 Studio also updates the row and blocks form submissions when the panel reopened during Remove.
 Studio keeps the reopened panel's draft.
 A Closed readback without the scoped Remove receipt keeps the draft and reports that the save is unconfirmed.
-After Clear succeeds, Studio also removes the item's bands and flag before requesting a snapshot.
+When the user presses Clear, Studio shows the empty band, removes the flag, and changes the button to **Make top priority**.
 Studio retries Clear once with the original signature if the first reply fails to confirm the save.
 The next accepted snapshot shows later changes.
 Studio requests a snapshot after Remove, a priority change, or a recovery read for either action.
 A save makes earlier snapshot replies stale.
-Clear keeps the form disabled until Studio applies a snapshot.
+A Clear request keeps its form disabled until Studio applies a snapshot.
 Studio keeps the draft and requires words for Tell and Ask.
 The page renders one band for each top item and one band for no top item.
-A `:has()` rule for each band shows the band of the pressed Producer tab, so a tab click makes no request.
+The snapshot includes the band rules for every Producer tab. Pressing a tab shows its band without a request.
 `CONSOLE_DOCUMENTS` maps the Studio path to `list` for screenshot capture.
 The New item button and the List store use `page.list.owner`.
 Saved New item requests with either page name use the same List filing path.
@@ -3164,23 +3166,19 @@ An unregistered unit writes an empty cell and one named note.
 `change_review.py add --repo <directory>` stores the unit id of that worktree.
 A showrunner directory or an unowned directory stores an empty cell.
 A verdict retains the Producer cell in Reviewed.
-Each new row stores its primary List number in the `Item` cell.
-If the row write stops after the item write, retry the same change to reuse the item.
+Publication saves the row with an empty `Item` cell.
+Publication uses a direct `ListItem.reviews` key when it identifies one item.
+If `joined_rows` shows that the key moved, publication requires proof that the join moved the List links.
+If no link qualifies, publication creates an item and removes the key from the other items in the same List write.
+A second edit saves the item number. If filing or the edit fails, publication keeps the row and prints a warning.
 A verdict or withdrawal keeps the cell in Reviewed.
 A list join moves the primary item's review key with the row.
-`change_review.py backfill-items` reads both tables.
-It uses a saved Item or an existing `ListItem.reviews` key before it searches commit or row text.
-It reads commit subjects and bodies, including merge messages.
-The search uses matching titles and image IDs to identify a row's commits.
-It includes the recorded merge when its incoming branch carries a match.
-The first reference to an existing List item supplies the link.
-The report names the other existing List items in the selected text.
-It uses the latest join backup for a retired key when one current row matches its number, title, and commit.
-For multiple existing links, it prefers the item with the matching report, then the lowest item number.
-The dry run reports the row's verdict and the proposed link or new item.
-With `--apply`, it creates missing items and saves the links.
+`change_review.py backfill-items` reports the verdict and proposed List item from both tables without writing files.
+Backfill can use an exact alias from `joined_rows`.
+It can also propose one explicit `List <n>` reference from the subject or body of a commit that matches the row title.
+It skips List references in trailers.
+It proposes a new item when it finds conflicting references or no link.
 A change verdict never changes a List item's state.
-The backfill creates missing items in the default New state.
 Delivery records store fixed staff ids.
 Each send reads `staff.snapshot()` and sends to `session:<current_session>` from the saved staff row.
 An account move changes the next recipient address without changing the stored staff id.

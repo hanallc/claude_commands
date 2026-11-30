@@ -25,13 +25,33 @@ Review files a Change when the user sends feedback or returns the change to a te
 **Ask showrunner to check** files a Validation with the showrunner as owner.
 The native record keeps the reply and the source log.
 Standalone change review links file the same reports.
-Review files the List report before it saves the verdict.
+Review files a **Does not work** report before it saves the verdict.
+If the `Item` cell has an item number, Review files the user's words on that item.
+If the `Item` cell is empty, Review looks for a report with the same source key or an open item with the review key.
+If neither exists, Review creates a List item for the report.
+A retry with an empty `Item` cell updates the Change report with the same source key.
 If List filing fails, the user can submit the verdict again.
 The source key identifies one List report across retries.
 A change review row stores its primary List item number in its Item cell.
 The change review writer saves the row key in that item's `reviews` field.
+When publication creates an item, the same List write removes its review key from other items.
+A join records that it moved the List links for an old key.
+Publication can then reuse a link added after the join.
 The link can point to an open or Closed item.
-**Does not work** files on the saved Item, including a Closed item.
+The item in the `Item` cell records the user's **Does not work** words in its log.
+An item with a report for another source keeps that report.
+A report for the same row stays on its original item.
+When a join moves a change row, it updates the review links and report evidence keys for the row.
+If the join drops a duplicate row, only the item in the retained row's `Item` cell keeps the review key.
+If the cell is empty, the item that held the retained row's original key keeps the review key.
+If no single item held that original key, the join removes the review key from all items.
+A join stops if it would give two reports the same evidence key.
+The add request ID follows the row through a join.
+The List refuses to unlink the primary item from its change review row.
+The backfill reports proposed item links without writing files.
+A standalone Review verdict keeps the List item in its current state.
+If the verdict save fails, the next attempt updates the report with the new verdict words.
+A failed validation shows the validator's words under **Validation result** in the List details.
 
 The Studio shows a **Changes** section after **Done when** on an open item with linked changes.
 The section counts the changes with a **Works** verdict.
@@ -57,16 +77,6 @@ After a title conflict, the next save uses the current title as its starting val
 A Question that waits for nate offers **Mark read** when either source has an unread answer.
 The List refuses **Mark read** if a linked answer arrives after the form loads.
 A parked item with an unread change answer appears under **Needs me**.
-For the standalone Review action, the item log records the verdict words before Review saves the verdict.
-An item with a report for another source keeps that report.
-When a join moves a change row, it updates all review links and report evidence keys for the row.
-The add request ID follows the row through a join.
-The List refuses to unlink the primary item from its change review row.
-The backfill preserves the state and unread flag of an existing List item.
-A standalone Review verdict keeps the List item in its current state.
-The backfill creates missing items in the default New state.
-If the verdict save fails, the next attempt updates the report with the new verdict words.
-A failed validation shows the validator's words under **Validation result** in the List details.
 
 `investigation.py file` files an Investigation on the List.
 The command prints the native ID for the answer command.

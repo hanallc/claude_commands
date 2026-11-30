@@ -46,7 +46,7 @@ from scripts.astra.design_role_test_support import designer_fixture
 from scripts.astra.design_role_test_support import write_empty_binding_record
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.socket_test_support import short_socket_directory
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import unit_labels
 
 SCRIPTS = Path(__file__).parents[1]
@@ -169,7 +169,7 @@ class RosterTests(unittest.TestCase):
         fake_codex.chmod(0o755)
 
         transport_config = self.root / "config"
-        transport_config.mkdir()
+        _ = config_environment(transport_config)
         write_text_atomic(transport_config / "direct.conf", "# Worker settings.\n")
         write_machine_config(transport_config)
         _ = write_config_fixture(transport_config / "showrunners.conf",
