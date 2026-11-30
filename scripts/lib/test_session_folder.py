@@ -248,6 +248,50 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
             self.assertEqual(folder["TMPDIR"], str(self.root / "verify-2"))
         self.assertEqual(session_folder.read_record(reserved), legacy)
 
+    def test_unreadable_legacy_record_blocks_claims_until_the_next_selection_moves_it(self) -> None:
+        reserved = self.root / "verify"
+        reserved.mkdir(parents=True)
+        legacy = reserved / session_folder.LEGACY_RECORD
+        broken = "{"
+        _ = legacy.write_text(broken, encoding="utf-8")
+
+        self.assertEqual(session_folder.launch_folder(Member("m1", "verify"), "next"), self.root / "verify-2")
+        self.assertEqual(legacy.read_text(encoding="utf-8"), broken)
+
+        owner = session_folder.staff_folder_record("m1", "prior")
+        _ = legacy.write_text(json.dumps(owner), encoding="utf-8")
+        self.assertEqual(session_folder.session_folder("independent", "/checkout"), self.root / "checkout")
+        reserved.rmdir()
+        self.assertEqual(session_folder.read_record(reserved), owner)
+
+    def test_cutover_syncs_the_replacement_before_removing_the_legacy_record(self) -> None:
+        reserved = self.root / "verify"
+        reserved.mkdir(parents=True)
+        legacy = reserved / session_folder.LEGACY_RECORD
+        owner = session_folder.staff_folder_record("m1", "prior")
+        _ = legacy.write_text(json.dumps(owner), encoding="utf-8")
+        replacement = session_folder.record_path(reserved)
+        sync = os.fsync
+        synced: list[os.stat_result] = []
+
+        def fail_folder_sync(fd: int) -> None:
+            info = os.fstat(fd)
+            if os.path.samestat(info, replacement.parent.stat()):
+                self.assertEqual(json.loads(legacy.read_text(encoding="utf-8")), owner)
+                self.assertTrue(any(os.path.samestat(item, replacement.stat()) for item in synced))
+                raise OSError("injected replacement directory sync failure")
+            sync(fd)
+            synced.append(info)
+
+        with (patch.object(os, "fsync", side_effect=fail_folder_sync),
+              self.assertRaisesRegex(OSError, "injected replacement directory sync failure")):
+            _ = session_folder.session_folder("independent", "/checkout")
+        self.assertEqual(json.loads(legacy.read_text(encoding="utf-8")), owner)
+
+        self.assertEqual(session_folder.session_folder("independent", "/checkout"), self.root / "checkout")
+        reserved.rmdir()
+        self.assertEqual(session_folder.read_record(reserved), owner)
+
     def test_a_session_without_staff_takes_its_working_folder_name(self) -> None:
         self.root.mkdir()
         self.assertEqual(session_folder.session_folder("abcdef123", "/home/x/worktrees/hana-fix"),

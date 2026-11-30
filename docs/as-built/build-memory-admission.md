@@ -2102,8 +2102,10 @@ Each launcher takes an exclusive lock on `<session root>/.holds/<folder name>.lo
 The lock file stays in place if the session folder is deleted or restored.
 `<session root>/.holds/<folder name>.json` keeps the folder owner and session ID.
 Removing the session folder leaves its owner in place.
-The first selector that holds the root lock moves legacy `.session.json` records into `.holds`.
+The selector moves legacy `.session.json` records into `.holds` under the root lock.
 An existing record in `.holds` keeps precedence.
+The selector syncs the replacement record and its parent folders before it removes the legacy record.
+An unreadable legacy record keeps its folder reserved and the cutover pending.
 Foreground launchers pass the lock descriptor to Claude across exec.
 The kernel releases the lock when the last process with that descriptor exits.
 A detached child that keeps the descriptor makes the folder look held after Claude exits.

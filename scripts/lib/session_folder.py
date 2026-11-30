@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf
 
 if TYPE_CHECKING:
     from scripts.production import staff
@@ -47,7 +47,7 @@ FORMER_ROOT = Path("/tmp/claude/session")
 # Set by a launcher to the folder name it made; read by the session-start hook.
 FOLDER_ENV = "CLAUDE_SESSION_FOLDER"
 LEGACY_RECORD = ".session.json"
-LEGACY_RECORDS_MOVED = ".legacy-records-moved"
+LEGACY_RECORDS_MOVED = ".legacy-records-synced"
 INDEX = ".id"
 LOCK = ".lock"
 HOLDS = ".holds"
@@ -139,28 +139,45 @@ def record_path(folder: Path) -> Path:
     return folder.parent / HOLDS / f"{folder.name}.json"
 
 
-def read_record_at(path: Path, *, directory: int | None = None) -> FolderRecord | None:
+class FolderRecordRead(Enum):
+    ABSENT = "the folder record is absent"
+    UNREADABLE = "the folder record cannot be read"
+
+
+def _read_record_at(path: Path, *, directory: int | None = None) -> FolderRecord | FolderRecordRead:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except FileNotFoundError:
+        return FolderRecordRead.ABSENT
+    except OSError:
+        return FolderRecordRead.UNREADABLE
+    try:
         with os.fdopen(fd, encoding="utf-8") as source:
             raw = cast(object, json.load(source))
     except (OSError, ValueError):
-        return None
+        return FolderRecordRead.UNREADABLE
     if not isinstance(raw, dict):
-        return None
+        return FolderRecordRead.UNREADABLE
     fields = cast(dict[str, object], raw)
     owner, session_id = fields.get("owner"), fields.get("session_id")
     if not isinstance(owner, str) or not isinstance(session_id, str):
-        return None
+        return FolderRecordRead.UNREADABLE
     record = FolderRecord(owner=owner, session_id=session_id)
     if fields.get("staff_owner") is True:
         record["staff_owner"] = True
     return record
 
 
+def read_record_at(path: Path, *, directory: int | None = None) -> FolderRecord | None:
+    record = _read_record_at(path, directory=directory)
+    return None if isinstance(record, FolderRecordRead) else record
+
+
 def read_record(folder: Path) -> FolderRecord | None:
-    path = record_path(folder)
-    return read_record_at(path if os.path.lexists(path) else folder / LEGACY_RECORD)
+    record = _read_record_at(record_path(folder))
+    if record is FolderRecordRead.ABSENT:
+        return read_record_at(folder / LEGACY_RECORD)
+    return None if isinstance(record, FolderRecordRead) else record
 
 
 def _staff_owned(record: FolderRecord) -> bool:
@@ -261,19 +278,45 @@ def _open_holds(root: Path, *, create: bool) -> int:
     return os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 
 
+def _sync_moved_record(folder: Path) -> None:
+    holds = _open_holds(folder.parent, create=False)
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(record_path(folder).name, flags, dir_fd=holds)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(holds)
+    finally:
+        os.close(holds)
+    atomic_file.sync_folder(folder.parent)
+
+
 def _move_legacy_records(root: Path) -> None:
     """Move legacy records once per root. Hold the root lock."""
     if (root / HOLDS / LEGACY_RECORDS_MOVED).is_file():
         return
+    complete = True
     with os.scandir(root) as entries:
         for entry in entries:
             if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=False):
                 continue
             folder = Path(entry.path)
             legacy = folder / LEGACY_RECORD
-            if not os.path.lexists(record_path(folder)) and (record := read_record_at(legacy)) is not None:
+            record = _read_record_at(legacy)
+            if record is FolderRecordRead.ABSENT:
+                continue
+            current = _read_record_at(record_path(folder))
+            if record is FolderRecordRead.UNREADABLE or current is FolderRecordRead.UNREADABLE:
+                complete = False
+                continue
+            if current is FolderRecordRead.ABSENT:
                 write_record(folder, record)
-                legacy.unlink(missing_ok=True)
+            _sync_moved_record(folder)
+            legacy.unlink(missing_ok=True)
+    if not complete:
+        return
     holds = _open_holds(root, create=True)
     try:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -337,11 +380,12 @@ def _claim_allowed(folder: Path, claimant: FolderRecord, hold: int | FolderHold,
                    selection: FolderSelection = FolderSelection.CALLER) -> bool:
     if hold is FolderHold.BUSY:
         return False
-    path = record_path(folder)
-    current = os.path.lexists(path)
-    record = read_record_at(path if current else folder / LEGACY_RECORD)
-    if record is None:
-        return not current
+    record = _read_record_at(record_path(folder))
+    current = record is not FolderRecordRead.ABSENT
+    if not current:
+        record = _read_record_at(folder / LEGACY_RECORD)
+    if isinstance(record, FolderRecordRead):
+        return record is FolderRecordRead.ABSENT
     if _staff_owned(record) and (not _staff_owned(claimant) or claimant["owner"] != record["owner"]):
         return False
     if not current or hold is FolderHold.ABSENT or selection is FolderSelection.SESSION_MOVE:
