@@ -3131,13 +3131,18 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.object(the_list, "_record_handoffs"):
             _ = the_list.file_change_verdict_report(plain.id, "runner/C12", "Check the gap.", title=plain.title)
         rows = the_list.handoff_list_records({"runner/C12"})
-        self.assertEqual([row.item.id for row in rows], [plain.id], "an unrecorded write must cause a rebuild")
+        self.assertEqual([row.item.id for row in rows], [plain.id], "an unrecorded write must cause a scan")
+        self.assertEqual((index.read_bytes(), index.stat().st_mtime_ns), saved, "a reader writes nothing")
+        scanned = json.dumps(the_list._scanned_handoff_index(), ensure_ascii=False, indent=1,  # pyright: ignore[reportPrivateUsage]
+                             sort_keys=True) + "\n"
+        _ = the_list.update(MORTY.id, held.id, {"title": "Report item, new title"}, source="nate")
+        self.assertEqual(index.read_text(encoding="utf-8"), scanned, "the next save rebuilds the index")
         index.unlink()
         self.assertEqual([row.item.id for row in the_list.handoff_list_records({"runner/C11", "runner/C12"})],
                          [plain.id, held.id])
-        self.assertEqual(the_list.handoff_index_path().read_text(encoding="utf-8"),
-                         json.dumps(the_list._scanned_handoff_index(), ensure_ascii=False, indent=1,  # pyright: ignore[reportPrivateUsage]
-                                    sort_keys=True) + "\n")
+        self.assertFalse(index.exists())
+        _ = the_list.update(MORTY.id, plain.id, {"title": "Plain item, third title"}, source="nate")
+        self.assertEqual(index.read_text(encoding="utf-8"), scanned)
 
     def test_previous_reader_loads_the_exact_change_verdict_words(self) -> None:
         previous = self.previous_list_reader("89975e5e99")

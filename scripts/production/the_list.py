@@ -2987,29 +2987,19 @@ def _rebuilt_handoff_index() -> HandoffIndex:
     return index
 
 
-def _current_handoff_index() -> HandoffIndex:
-    index = _read_handoff_index()
-    if index is not None and _read_handoff_stamps() == _list_folder_stamps():
-        return index
-    with exclusive(_handoff_index_lock()):
-        index = _read_handoff_index()
-        if index is not None and _read_handoff_stamps() == _list_folder_stamps():
-            return index
-        return _rebuilt_handoff_index()
-
-
 def _record_handoffs(keeper: staff.StaffId, item: ListItem, before: str) -> None:
     """Keep the handoff index equal to the saved row; the caller holds the List lock of the row.
 
-    before is the stamp of the List folder before this save. The new stamp is recorded only when the index
-    already held that stamp, so an earlier write the index did not record still causes a rebuild.
+    before is the stamp of the List folder before this save. When the saved stamps differ from the folders
+    as they were before this save, a write the index did not record (old code, a crash) occurred: rebuild.
+    Only List saves write the index; a reader of a missing or old index scans the rows and writes nothing.
     """
     keeper = _index_keeper(keeper)
     key, row = _handoff_key(keeper, item.id), _handoff_row(keeper, item)
     path = folder(keeper)
     with exclusive(_handoff_index_lock()):
-        index, stamps = _read_handoff_index(), _read_handoff_stamps()
-        if index is None or stamps is None:
+        index, stamps, current = _read_handoff_index(), _read_handoff_stamps(), _list_folder_stamps()
+        if index is None or stamps != {**current, str(path): before}:
             _ = _rebuilt_handoff_index()
             return
         rows = dict(index["rows"])
@@ -3018,8 +3008,7 @@ def _record_handoffs(keeper: staff.StaffId, item: ListItem, before: str) -> None
         else:
             rows[key] = row
         _write_handoff_index({"version": HANDOFF_INDEX_VERSION, "rows": rows})
-        if stamps.get(str(path), "") == before:
-            _write_handoff_stamps({**stamps, str(path): _folder_stamp(path)})
+        _write_handoff_stamps(current)
 
 
 def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = None) -> list[ScannedListRow]:
@@ -3031,9 +3020,13 @@ def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = 
         sources.append(handoff_index_path())
     if not record_store.saved_path_exists(record_store.state_root()):
         return []
+    index = _read_handoff_index()
+    if index is None or _read_handoff_stamps() != _list_folder_stamps():
+        # The next List save rebuilds the saved index. A render writes nothing, so it does not expire itself.
+        index = _scanned_handoff_index()
     wanted = set(keys)
     found: list[ScannedListRow] = []
-    for row in _current_handoff_index()["rows"].values():
+    for row in index["rows"].values():
         if wanted.isdisjoint(row["exchange_keys"]) and wanted.isdisjoint(row["report_keys"]):
             continue
         keeper = staff.StaffId(row["keeper"])
