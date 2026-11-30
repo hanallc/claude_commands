@@ -1031,8 +1031,12 @@ The receipt starts a new fade at full opacity.
 The server sends the notice even if it cannot read the receipt.
 **Undo** reopens the dialog with the same type, recipient, words, images and page capture.
 A failed send reopens the draft and shows the error.
-A retry after a lost response sends the original request again.
-If that retry confirms the original save, the dialog reopens with any edits made after the lost response.
+When New item opens with a submitted draft, it checks the filing receipt for that request ID.
+The check only reads the receipt.
+If a receipt exists, the dialog clears the submitted draft and opens with empty words.
+If the check cannot confirm filing, the dialog keeps the submitted fields and offers **Retry** and **Cancel**.
+**Retry** sends the original request again.
+**Cancel** clears the submitted draft from the browser.
 Review refreshes when Send succeeds and opens the new item if it matches the current filters.
 Review tells you when the current filters hide the new item.
 A save conflict shows its reason and preserves the current filters.
@@ -1660,11 +1664,11 @@ For a Review kind, **Send** files and delivers the Review item to the selected r
 The List assigns numbers when its own record writer creates an item.
 The browser stores the recipient selection with the draft ID and restores both after a reload.
 Retry uses the submitted fields when the browser saved them.
-Select **Edit a separate draft** to keep new edits while you confirm the earlier Send.
-If the browser stored only a draft ID and recipient, enter the original fields and select **Send**.
+The receipt check also applies when the browser stored only a draft ID and recipient from an earlier version.
+If that check cannot confirm filing, enter the original fields and select **Send**, or select **Cancel** to clear the draft.
 Each Review draft ID can file one Review item and one linked List row.
 An exact retry returns the saved item ID.
-The dialog closes after the retry unless it holds a separate draft or shows an attachment warning.
+The dialog closes after the retry unless it shows an attachment warning or the result requires acknowledgment.
 The reply includes the List number if the row exists.
 If a retry changes the saved draft, the window shows the saved item ID and preserves the new text.
 A retry can use a new screenshot if the first screenshot expires before filing.

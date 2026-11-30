@@ -2406,6 +2406,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
         if set(query) == {"capture_key"} and len(query["capture_key"]) == 1:
             return self.new_item_preview(query["capture_key"][0])
+        if set(query) == {"request_id"} and len(query["request_id"]) == 1:
+            self.new_item_filed(query["request_id"][0])
+            return None
         selected = query.get("page", [])
         if query and (set(query) != {"page"} or len(selected) != 1 or selected[0] not in page_frame.OWNER_PAGES):
             self.json_response(400, {"error": "Open the dialog from a console page owner."})
@@ -2439,6 +2442,29 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             fields.update(token="", send_disabled="Sending is off on a practice List.")
         self.json_response(200, fields)
         return None
+
+    def new_item_filed(self, request_id: str) -> None:
+        """Read the filing receipt for one browser draft."""
+        if (self.headers.get("X-New-Item-Route") != "producer"
+                or not self.same_origin() or self.tailscale_refusal()):
+            self.json_response(403, {"error": "Open the dialog from a console page owner."})
+            return
+        if not (review_submissions.is_draft_id(request_id) or new_item_dialog.SCHEDULED_DRAFT_ID.fullmatch(request_id)):
+            self.json_response(400, {"error": "The New item request ID is invalid."})
+            return
+        try:
+            folder = review_submissions._request_folder(request_id)  # pyright: ignore[reportPrivateUsage]
+            index = review_submissions._draft_index(folder)  # pyright: ignore[reportPrivateUsage]
+            for location in (index, folder):
+                receipt = review_submissions._read_location_hint(location, receipt_only=True)  # pyright: ignore[reportPrivateUsage]
+                if isinstance(receipt, (review_submissions.NativeSubmissionDestination, review_submissions.ListItemDestination)):
+                    self.json_response(200, {"filed": True})
+                    return
+        except (OSError, ValueError) as error:
+            print(f"review-links New item receipt: {error}", file=sys.stderr)
+            self.json_response(503, {"error": "The New item receipt is unavailable."})
+            return
+        self.json_response(200, {"filed": False})
 
     def new_item_preview(self, capture_key: str) -> BinaryIO | None:
         tokens = self.headers.get_all("X-Review-Token", [])

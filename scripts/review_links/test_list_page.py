@@ -1005,8 +1005,7 @@ window.fetch=async (path,options={})=>{
         item = self.add("The first Send")
         fresh = list_page.render(root, include_counts=False).decode()
         setup = r"""<script>
-const savedKey=__KEY__,owner=__OWNER__,fresh=__FRESH__,sends=[];
-let pendingCapture=false;
+const savedKey=__KEY__,savedNumber=__NUMBER__,owner=__OWNER__,fresh=__FRESH__,sends=[],captures=[];
 window.setInterval=()=>0;
 window.fetch=async (path,options={})=>{
  if(path===location.pathname) return new Response(fresh);
@@ -1014,28 +1013,37 @@ window.fetch=async (path,options={})=>{
   return Response.json({token:'fixture',page_owner:owner,recipients:[{id:owner,name:'morty'}]});
  const payload=JSON.parse(options.body);
  if(payload.page_capture){
-  pendingCapture=true;
+  captures.push(payload.capture_key);
   return new Promise(()=>{});
  }
  sends.push(payload);
- if(sends.length<=2) throw new TypeError('The response was lost.');
- return Response.json({id:'Q1',key:'fixture-review-key'});
+ if(sends.length<=2) return Response.json({reason:'The save could not be confirmed.'},{status:503});
+ return Response.json({id:'Q1',key:'fixture-review-key',version:'fixture',list_number:savedNumber});
 };
 </script>""".replace("__KEY__", json.dumps(list_page.ListRecord(MORTY.id, item).key)).replace(
-            "__OWNER__", json.dumps(MORTY.id)).replace("__FRESH__", json.dumps(fresh).replace("<", r"\u003c"))
+            "__NUMBER__", str(item.number)).replace("__OWNER__", json.dumps(MORTY.id)).replace(
+            "__FRESH__", json.dumps(fresh).replace("<", r"\u003c"))
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
- const until=(target,test)=>new Promise(resolve=>{
-  const observer=new MutationObserver(()=>{if(test()){observer.disconnect();resolve();}});
+ const until=(target,test,description)=>new Promise((resolve,reject)=>{
+  const done=()=>{
+   if(!test()) return;
+   clearTimeout(deadline);observer.disconnect();resolve();
+  };
+  const observer=new MutationObserver(done);
+  const deadline=setTimeout(()=>{
+   observer.disconnect();reject(new Error('Timed out waiting for '+description+'.'));
+  },10000);
   observer.observe(target,{subtree:true,childList:true,attributes:true});
-  if(test()){observer.disconnect();resolve();}
+  done();
  });
  const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve));
  try{
   const launcher=document.querySelector('[data-owner-new]');
   const dialog=document.querySelector('#review-new-item');
   const words=dialog.querySelector('textarea'),send=dialog.querySelector('[type="submit"]');
+  const cancel=dialog.querySelector('[data-cancel]');
   const type=value=>{
    words.value=value;
    words.dispatchEvent(new Event('input',{bubbles:true}));
@@ -1043,33 +1051,31 @@ window.fetch=async (path,options={})=>{
   scrollTo({top:480,behavior:'instant'});
   await frame();
   launcher.click();
-  await until(dialog,()=>dialog.querySelector('[name="recipient_id"]:checked'));
+  await until(dialog,()=>dialog.querySelector('[name="recipient_id"]:checked'),'the recipient');
   type('The first Send');
   check(!dialog.querySelector('[data-capture-slot]').hidden && !dialog.querySelector('[data-taking]').hidden &&
         !send.disabled,'Send is available while the screenshot is pending.');
-  send.click();
-  await until(dialog,()=>!dialog.querySelector('.new-item-error').hidden && !send.disabled);
-  dialog.querySelector('[data-later-draft]').click();
-  check(!words.readOnly && document.activeElement===words,'Edit a separate draft opens the words for editing.');
-  type('The words for a new Send');
-  dialog.querySelector('[data-later-draft]').click();
-  check(words.readOnly && words.value==='The first Send','Return to Retry restores the locked words.');
-  const address=location.href,top=scrollY;
-  check(top>0,'The List has scrolled before the retry.');
+  let address,top;
+  for(let attempt=1;attempt<=2;attempt++){
+   send.click();
+   await until(dialog,()=>dialog.open && !dialog.querySelector('.new-item-error').hidden && !send.disabled,
+               'Retry after send '+attempt);
+   check(sends.length===attempt && send.textContent==='Retry' && !cancel.hidden && !cancel.disabled &&
+         dialog.querySelector('[data-later-draft]').hidden && words.readOnly && words.value==='The first Send',
+         'A failed send offers only Retry and Cancel and locks the words.');
+   if(attempt===1){address=location.href;top=scrollY;}
+   else check(location.href===address && scrollY===top,'A failed retry keeps the List address and scroll position.');
+  }
+  check(top>0,'The List has scrolled before the last retry.');
   send.click();
   const row=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(savedKey)+'"]');
-  await until(document.body,()=>row() && !row().hidden);
-  await until(dialog,()=>!send.disabled);
+  await until(document.body,()=>row() && !row().hidden,'the saved row');
   await frame();
-  check(sends.length===3 && sends.every(send=>JSON.stringify(send)===JSON.stringify(sends[0])),
+  check(captures.length===1 && captures[0] && sends[0]?.capture_key===captures[0] &&
+        sends.length===3 && sends.every(send=>JSON.stringify(send)===JSON.stringify(sends[0])),
         'Both retries use the original draft and capture key.');
+  check(!dialog.open && !recordIsOpen(row()),'The save closes the dialog and keeps the row closed.');
   check(location.href===address && scrollY===top,'The refresh keeps the List address and scroll position.');
-  check(dialog.open && words.value==='The words for a new Send' && document.activeElement===send,
-        'The dialog keeps the edited words and focus.');
-  dialog.querySelector('[data-close]').click();
-  await frame();
-  check(!dialog.open && location.href===address && scrollY===top,
-        'Close keeps the List address and scroll position.');
  }catch(error){failures.push(String(error));}
  const result=document.createElement('p');result.id='probe-results';result.textContent=JSON.stringify(failures);
  document.body.append(result);

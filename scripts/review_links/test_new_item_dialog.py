@@ -127,30 +127,6 @@ function untilError() {
   observer.observe(dialog, {attributes:true, subtree:true});
  });
 }
-function stageLaterEdit(edit) {
- const later = dialog.querySelector('[data-later-draft]');
- later.click();
- check(!textarea.readOnly && send.disabled && later.textContent === 'Return to Retry',
-       'The separate draft is editable and waits for Retry.');
- edit();
- later.click();
-}
-async function confirmEarlierSend() {
- const saved = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
- send.click();
- return await saved;
-}
-function whenSendReady() {
- if (!send.disabled) return Promise.resolve();
- return new Promise(resolve => {
-  const observer = new MutationObserver(() => {
-   if (send.disabled) return;
-   observer.disconnect();
-   resolve();
-  });
-  observer.observe(send, {attributes:true,attributeFilter:['disabled']});
- });
-}
 async function sendSaved() {
  const created = new Promise((resolve, reject) => {
   const onCreated = event => { observer.disconnect(); resolve(event); };
@@ -218,12 +194,8 @@ async function sendSaved() {
    check(textarea.value === 'Check <index>\nAgain' && dialog.querySelectorAll('[data-previews] img').length === 1,
          'A failed send keeps words and images.');
    check(document.activeElement === send, 'Focus returns to Send on failure.');
-   dialog.requestClose();
-   await open();
-   check(textarea.value === 'Check <index>\nAgain' && !details.hidden && recipient().checked &&
-         dialog.querySelectorAll('[data-previews] img').length === 1 &&
-         error.textContent === 'Fixture rejected the first send.' && !send.disabled,
-         'Reopen keeps the failed draft and its error.');
+   check(send.textContent === 'Retry' && !send.disabled && dialog.querySelector('[data-later-draft]').hidden,
+         'The failed send offers Retry without separate editing.');
    check((await sendSaved()).detail.id === 'I1', 'The event reports the saved item ID.');
    check(error.hidden && !error.textContent, 'A successful Send shows no failure.');
 
@@ -534,25 +506,20 @@ async function sendSaved() {
    await trySend();
    check(error.textContent === 'The Send response was lost.', 'The page Send files before the response is lost.');
    const ownerRequest = ownerPosts.findLast(post => post.request_id);
-   stageLaterEdit(() => type('Keep this draft and its image after editing.'));
-   dialog.querySelector('[data-cancel]').click();
-   await open();
-   await whenShown(noScreenshot);
-   const preview = dialog.querySelector('[data-previews] img');
-   const previewReply = await originalFetch(preview.src).catch(() => null);
-   check(textarea.value === ownerRequest.words && textarea.readOnly && previewReply?.ok &&
-         send.textContent === 'Retry', 'Reopen locks the submitted words and preserves the pasted image.');
-   check((await confirmEarlierSend()).detail.id === 'I2' && dialog.open &&
-         textarea.value === 'Keep this draft and its image after editing.',
-         'Retry confirms the original item and restores the edited draft.');
+   check(dialog.querySelector('[data-later-draft]').hidden && textarea.readOnly,
+         'Retry locks the submitted words and hides separate editing.');
+   check((await sendSaved()).detail.id === 'I2', 'Retry confirms the original item.');
    const retried = ownerPosts.findLast(post => post.request_id);
    check(JSON.stringify(retried) === JSON.stringify(ownerRequest),
          'Retry sends the original ID, page, and pasted image.');
-   await whenSendReady();
+   await openOwner();
+   dialog.querySelector('[name="kind"][value="investigation"]').click();
+   type('Keep this draft and its image after editing.');
+   paste();
    check((await sendSaved()).detail.id === 'I3' &&
          ownerPosts.findLast(post => post.request_id).request_id !== ownerRequest.request_id &&
          ownerPosts.findLast(post => post.request_id).images[0].base64_data === png,
-         'The next Send uses a new ID and files the retained words and image.');
+         'A fresh Send uses a new ID for the new words and image.');
    await openOwner();
    dialog.querySelector('[name="kind"][value="investigation"]').click();
    type('The first item before replacement.');
@@ -561,22 +528,13 @@ async function sendSaved() {
    await trySend();
    check(error.textContent === 'The Send response was lost.', 'The first item files before the response is lost.');
    const firstDraft = ownerPosts.findLast(post => post.request_id);
-   stageLaterEdit(() => {
-    type('The replacement item.');
-    to()[1].click();
-   });
-   dialog.querySelector('[data-cancel]').click();
-   await open();
-   check(textarea.value === firstDraft.words && textarea.readOnly && send.textContent === 'Retry' &&
-         to().find(input => input.checked).value === firstDraft.recipient_id,
-         'Reopen locks the submitted recipient and words.');
-   check((await confirmEarlierSend()).detail.id === 'I4' && dialog.open &&
-         textarea.value === 'The replacement item.',
-         'Retry confirms the saved ID and restores the changed recipient and words.');
+   check((await sendSaved()).detail.id === 'I4', 'Retry confirms the first item.');
    check(JSON.stringify(ownerPosts.findLast(post => post.request_id)) === JSON.stringify(firstDraft),
          'Retry uses the original payload.');
-   await whenSendReady();
-   check(to()[1].checked, 'The replacement retains the selected recipient.');
+   await openOwner();
+   dialog.querySelector('[name="kind"][value="investigation"]').click();
+   type('The replacement item.');
+   to()[1].click();
    const replacement = (await sendSaved()).detail;
    check(replacement.id === 'I5' && ownerPosts.at(-1).request_id !== firstDraft.request_id,
          'The next Send files the changed words for the selected recipient.');
@@ -587,11 +545,7 @@ async function sendSaved() {
    dropPageReply = true;
    await trySend();
    check(error.textContent === 'The Send response was lost.', 'F013 files before the response is lost.');
-   stageLaterEdit(() => {
-    type('Edit the draft.');
-    type(undoWords);
-   });
-   check((await sendSaved()).detail.id === 'I6', 'F013 returns the first item after undo.');
+   check((await sendSaved()).detail.id === 'I6', 'Retry confirms the first item after the lost reply.');
 
    const pageTitle = main.querySelector('h1');
    pageTitle.textContent = 'First queue state';
@@ -623,32 +577,30 @@ async function sendSaved() {
     const first = ownerPosts.at(-1);
     check(checkbox.disabled && textarea.readOnly && send.textContent === 'Retry',
           'An uncertain Send locks the submitted screenshot choice.');
-    stageLaterEdit(() => {
-     checkbox.click();
-     dialog.querySelector('[name="kind"][value="bug"]').click();
-    });
-    await confirmEarlierSend();
+    await sendSaved();
     const retry = ownerPosts.findLast(post => post.request_id);
     check(JSON.stringify(retry) === JSON.stringify(first), 'Retry sends the submitted screenshot choice and kind.');
-    if (!checked) await whenShown(shot);
-    await whenSendReady();
+    await openOwner();
+    await whenShown(shot);
+    if (checked) checkbox.click();
+    dialog.querySelector('[name="kind"][value="bug"]').click();
+    type('Use a different screenshot choice in a new draft.');
     await sendSaved();
     const next = ownerPosts.findLast(post => post.request_id);
     check(next.request_id !== first.request_id && Boolean(next.capture_key) === !checked &&
           next.kind === 'bug' && next.evidence.kind === 'page-data',
-          'The separate draft sends the changed kind and evidence under a new ID.');
+          'The new draft sends the changed kind and evidence under a new ID.');
    }
    restartScenario = true;
    const alreadyFiled = 'This item was already filed as I9. Any change after that Send was not sent.';
-   for (const changed of [false, true]) {
+   {
     await openOwner();
     await whenShown(shot);
     type('Keep these words after a restart.');
     failNextSend = true;
     await trySend();
     const first = ownerPosts.at(-1);
-    const wordsBeforeRetry = changed ? 'Keep these edited words after a restart.' : textarea.value;
-    if (changed) stageLaterEdit(() => type(wordsBeforeRetry));
+    const wordsBeforeRetry = textarea.value;
     filedReply = true;
     await trySend();
     const retry = ownerPosts.findLast(post => post.request_id);
@@ -966,23 +918,15 @@ RESTORED_SEND_PROBE = r"""
    if (deferred) {
     check(Boolean(posted.defer_capture), 'The uncertain Bug Send includes a deferred screenshot.');
     original = posted;
-    const later = dialog.querySelector('[data-later-draft]');
-    later.click();
-    check(!words.readOnly && send.disabled, 'The separate draft cannot send before Retry.');
-    if (scenario === 'open') {
-     const scheduled = dialog.querySelector('[name="kind"][value="scheduled"]');
-     scheduled.click();
-     check(scheduled.checked && send.disabled, 'The separate draft can select Scheduled before Retry.');
-     selectedKind.click();
-    }
-    enter('Keep my later edit.');
-    recipient('builds-staff').click();
+    check(dialog.querySelector('[data-later-draft]').hidden, 'A failed send hides separate editing.');
     if (scenario === 'reopen') {
      dialog.querySelector('[data-cancel]').click();
      button.click();
-     await ready(() => !!recipient('cargo-liner') && !send.disabled);
-    } else {
-     later.click();
+     await ready(() => !!recipient('cargo-liner') && send.textContent === 'Send');
+     check(!words.value, 'Cancel opens a fresh draft.');
+     await http('/results', {method:'POST', body:JSON.stringify(failures)});
+     parent.postMessage('finished', location.origin);
+     return;
     }
    } else if (!failures.length) {
     if (kind === 'scheduled') {
@@ -1041,8 +985,7 @@ RESTORED_SEND_PROBE = r"""
     check(JSON.stringify(requestFields(posted)) === JSON.stringify(requestFields(original)),
           'Retry sends the original fields and capture key.');
     if (original.defer_capture) {
-     check(scenario === 'reopen' ? !posted.defer_capture.document_gzip
-         : posted.defer_capture.document_gzip === original.defer_capture.document_gzip,
+     check(posted.defer_capture.document_gzip === original.defer_capture.document_gzip,
            'Retry keeps the snapshot bytes only until the dialog closes.');
     }
    }
@@ -1057,17 +1000,6 @@ RESTORED_SEND_PROBE = r"""
     check(dialog.open && stored && sessionStorage.getItem('console.new-item.submitted') === stored,
           'The submitted draft stays until acknowledgment.');
     done.click();
-   }
-   if (deferred) {
-    await ready(() => !!recipient('builds-staff') && !send.disabled);
-    check(dialog.open && !words.readOnly && words.value === 'Keep my later edit.' && recipient('builds-staff').checked,
-          'The later edits return in a separate draft after the receipt.');
-    const next = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
-    send.click();
-    await next;
-    check(posted.request_id !== original.request_id && posted.words === 'Keep my later edit.',
-          'The later edits use a new draft ID.');
-    check(/^r6-/.test(posted.request_id), 'The separate Bug draft uses the native namespace.');
    }
    check(!sessionStorage.getItem('console.new-item.submitted'), 'The receipt clears the submitted draft.');
   }
@@ -1385,25 +1317,12 @@ const send = async () => {
    });
    const listFirst = wire.at(-1);
    const started = wire.length;
-   const later = dialog.querySelector('[data-later-draft]');
-   check(words.readOnly && listSend.textContent === 'Retry', 'A lost List response locks the submitted fields.');
-   later.click();
-   type('Keep these edits for a new Send.');
-   later.click();
-   const listSaved = new Promise(resolve =>
-    document.addEventListener('review-item-saved', resolve, {once:true}));
-   listSend.click();
-   await listSaved;
+   check(words.readOnly && listSend.textContent === 'Retry' && dialog.querySelector('[data-later-draft]').hidden,
+         'A lost List response locks the submitted fields.');
+   await send();
    check(listFirst.request_id.startsWith('r6-') && listFirst.capture_key &&
          JSON.stringify(wire[started]) === JSON.stringify(listFirst),
          'The List retries with the original capture key and draft ID.');
-   const editNotice = dialog.querySelector('.new-item-error');
-   check(dialog.open && words.value === 'Keep these edits for a new Send.' && !editNotice.hidden &&
-         editNotice.textContent === 'Saved I1. Your edits are still in the dialog.',
-         'The dialog keeps the edits after it confirms the original Send.');
-
-   words.value = '';
-   dialog.querySelector('[data-close]').click();
    trigger.closest('[data-page-owner]').dataset.pageOwner = 'review';
    document.querySelector('.notice').remove();
    window.consoleScriptErrors.length = 0;
@@ -2029,6 +1948,7 @@ async function checkSeparateScheduledDraft() {
  const scheduleWords = 'Check the List. Start 2099-11-30T09:00Z.';
  if (!restored) {
   await waitForStep(recipientsReady, 'The first List form did not load its recipient.');
+  type.click();
   dialog.querySelector('[name="recipient_id"]:checked').dispatchEvent(new Event('input', {bubbles:true}));
   const {id, recipient} = pending();
   check(/^r6-/.test(id) && !posts.length, 'Recipient selection stores a native draft before Send.');
@@ -2054,7 +1974,7 @@ async function checkSeparateScheduledDraft() {
   await waitForStep(sendFinished, 'The Scheduled Send did not return the lost reply.');
   check(posts.length === 1 && /^s1-/.test(posts[0].request_id) && posts[0].words === scheduleWords,
         'The first Scheduled Send uses a fresh ID.');
-  check(pending().id === restored.id, 'The Scheduled Send keeps the shipped pointer.');
+  check(pending()?.id === restored.id, 'The Scheduled Send keeps the shipped pointer.');
   sessionStorage.setItem(probeKey, JSON.stringify({...restored, scheduled:posts[0]}));
  } else {
   await waitForStep(() => send.textContent === 'Retry' && !send.disabled, 'The Scheduled Retry did not recover on reload.');
@@ -2063,7 +1983,7 @@ async function checkSeparateScheduledDraft() {
   check(posts.length === 1 && JSON.stringify(posts[0]) === JSON.stringify(restored.scheduled) &&
         dialog.querySelector('#new-item-saved').textContent.startsWith('Saved List item 1.'),
         'Scheduled Retry uses the same Send and confirms the saved item.');
-  check(pending().id === restored.id, 'Scheduled confirmation keeps the shipped pointer.');
+  check(pending()?.id === restored.id, 'Scheduled confirmation keeps the shipped pointer.');
   dialog.querySelector('[data-done]').click();
   launch.click();
   await waitForStep(recipientsReady, 'The native draft did not open after Scheduled confirmation.');
@@ -2089,48 +2009,21 @@ async function checkListRetry() {
    if (shippedPointer) pasteListImage();
    const evidence = reloadAfterSend ? dialog.querySelector('[data-fallback]') : shot;
    await waitFor(() => !send.disabled && !evidence.hidden);
-  } else if (shippedPointer) {
-   await waitFor(() => !!dialog.querySelector('[name="recipient_id"]'));
-   check(scheduled.disabled && !words.readOnly, 'A shipped draft permits native recovery only.');
-   scheduled.click();
-   check(send.form.elements.kind.value === 'bug', 'Scheduled cannot replace the shipped draft.');
-   type.click();
-   check(scheduled.disabled && type.checked, 'The restored draft permits changing the native kind.');
-   if (shippedPointer === 'id') dialog.querySelector('[name="recipient_id"][value="' + restored.recipient_id + '"]').click();
-   enterWords(restored.words);
   } else {
-   await waitFor(() => !send.disabled);
-   check(words.value === restored.words && words.readOnly && type.matches(':disabled') && send.textContent === 'Retry',
-         'Reload locks the submitted List draft and displays Retry.');
-  }
-  if (send.disabled) throw new Error('Send is disabled.');
-  if (restored && !shippedPointer) {
-   const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
-   send.click();
-   const result = await Promise.race([
-    created, waitFor(sendFinished).then(() => { throw new Error(error.textContent); })
-   ]);
-   check(posts.length === 1 && JSON.stringify(posts[0]) === JSON.stringify(restored),
-         'Reload keeps the draft ID and sends the original payload.');
-   check(result.detail.id === 'I1' && !dialog.open, 'The original Send returns the saved item and closes the dialog.');
-   check(sessionStorage.getItem(draftPrefix + posts[0].request_id) === null,
-         'The saved response clears the draft slot.');
+   const loading = dialog.querySelector('[data-recipients-loading]');
+   await waitFor(() => loading.hidden);
+   check(send.textContent === 'Send' && send.disabled && !words.value && !words.readOnly && !scheduled.disabled,
+         'The filed draft opens as a fresh New item.');
+   check(!posts.length && !sessionStorage.getItem(draftKey) &&
+         sessionStorage.getItem(draftPrefix + restored.request_id) === null &&
+         sessionStorage.getItem('console.new-item.submitted') === null,
+         'The filed check clears the saved draft and makes no Send.');
    return true;
   }
+  if (send.disabled) throw new Error('Send is disabled.');
   send.click();
   await waitFor(sendFinished);
-  if (restored) {
-   if (dialog.open) await waitFor(() => dialog.querySelector('[name="recipient_id"]:checked'));
-   check(editable() && !words.readOnly, 'A saved item response unlocks the draft.');
-   check(posts.length === 1 && posts[0].request_id === restored.request_id && posts[0].kind === restored.kind &&
-         posts[0].recipient_id === restored.recipient_id && posts[0].words === restored.words && !posts[0].images.length,
-         'Native recovery uses the shipped ID, kind, recipient, and words.');
-   check(!scheduled.disabled, 'Scheduled is available after native recovery.');
-   check(error.textContent === 'This item was already filed as I1. Any change after that Send was not sent.',
-         'The retry shows the first saved item ID.');
-   check(!sessionStorage.getItem(draftKey) && sessionStorage.getItem(draftPrefix + posts[0].request_id) === null,
-         'An already filed response clears the draft slot and the migrated pointer.');
-  } else if (reloadAfterSend && !failures.length) {
+  if (reloadAfterSend && !failures.length) {
    check(words.readOnly && send.textContent === 'Retry', 'The lost reply locks Retry before reload.');
    sessionStorage.setItem(probeKey, JSON.stringify(posts[0]));
    if (shippedPointer) {
@@ -2394,6 +2287,7 @@ class DialogFixture:
     posts: list[review_submissions.NewItemRequest] = field(default_factory=list)
     wire_posts: list[dict[str, object]] = field(default_factory=list)
     token: str = FORM_TOKEN
+    filed_drafts: set[str] = field(default_factory=set)
     recipient_reads: int = 0
     completed: bool = False
     screenshot: new_item_dialog.PageScreenshot | new_item_dialog.NoPageScreenshot = new_item_dialog.NO_PAGE_SCREENSHOT
@@ -2466,7 +2360,11 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
             address = urlsplit(self.path)
             if address.path == ENDPOINT:
                 fixture = self.fixture()
-                if parse_qs(address.query).get("capture_key") == [CAPTURE_KEY]:
+                fields = parse_qs(address.query)
+                if "request_id" in fields:
+                    self.send_json(200, {"filed": fields["request_id"][0] in fixture.filed_drafts})
+                    return
+                if fields.get("capture_key") == [CAPTURE_KEY]:
                     image = fixture.screenshot
                     if isinstance(image, new_item_dialog.PageScreenshot):
                         self.response(200, "image/png", image.png)
@@ -2561,6 +2459,7 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
             except (OSError, ValueError) as error:
                 self.send_json(400, {"reason": str(error)})
                 return
+            fixture.filed_drafts.add(request.request_id)
             if fixture.reject_first_send and len(fixture.posts) == 1:
                 self.send_json(503, {"error": "Fixture rejected the first send."})
                 return
@@ -2643,8 +2542,74 @@ class NewItemDialogTests(unittest.TestCase):
         self.check_assignee_choice("producer")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_none_assignee_survives_separate_edits_reload_and_retry(self) -> None:
+    def test_none_assignee_survives_reload_and_retry(self) -> None:
         self.check_assignee_choice("retry")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_unfiled_submitted_draft_offers_retry_and_cancel(self) -> None:
+        probe = r"""
+const actualFetch = window.fetch;
+const dialog = document.querySelector('#review-new-item');
+const launch = document.querySelector('[data-owner-new]');
+const draftKey = 'console.new-item.submitted', requestId = 'r6-' + 'a'.repeat(32);
+const pointer = 'console.list.pending-send.' + requestId;
+const button = dialog.querySelector('[type="submit"]');
+const words = dialog.querySelector('textarea');
+const loading = dialog.querySelector('[data-recipients-loading]');
+const failures = [];
+let lookups = 0, posts = 0;
+window.fetch = (url, options) => {
+ const id = new URL(url, location.href).searchParams.get('request_id');
+ if (url.startsWith('/console/review/new-item') && id === requestId) {
+  lookups++;
+  return Promise.resolve(Response.json({filed:false}));
+ }
+ if (url.startsWith('/console/review/new-item') && options?.method === 'POST') {
+  if (JSON.parse(options.body).request_id) posts++;
+  return Promise.resolve(Response.json({}, {status:503}));
+ }
+ if (url.startsWith('/console/review/new-item')) return Promise.resolve(Response.json({
+  token:'fixture', recipients:[{id:'morty',name:'morty',proposal:true}], page_owner:'morty'
+ }));
+ return actualFetch(url, options);
+};
+async function open() {
+ launch.click();
+ if (loading.hidden) return;
+ await new Promise(resolve => {
+  const observer = new MutationObserver(() => {
+   if (loading.hidden) { observer.disconnect(); resolve(); }
+  });
+  observer.observe(loading, {attributes:true});
+ });
+}
+(async () => {
+ try {
+  sessionStorage.setItem(pointer, 'morty');
+  sessionStorage.setItem('console.list.pending-send.state.' + requestId, 'true');
+  sessionStorage.setItem(draftKey, JSON.stringify({mode:'live', payload:{
+   request_id:requestId, kind:'question', recipient_id:'morty', page:'list', words:'Keep these words for Retry.'
+  }}));
+  await open();
+  if (lookups !== 1 || button.textContent !== 'Retry' || button.disabled ||
+      !words.readOnly || words.value !== 'Keep these words for Retry.')
+   throw new Error('The unfiled draft must offer Retry with the submitted words.');
+  if (!dialog.querySelector('[data-later-draft]').hidden || !dialog.querySelector('[data-cancel]').getClientRects().length)
+   throw new Error('The failed send must offer Retry and Cancel.');
+  dialog.querySelector('[data-cancel]').click();
+  if (dialog.open || sessionStorage.getItem(draftKey) !== null || sessionStorage.getItem(pointer) !== null)
+   throw new Error('Cancel must clear both saved draft entries.');
+  await open();
+  if (button.textContent !== 'Send' || words.value || lookups !== 1 || posts !== 0)
+   throw new Error('Reopening after Cancel must show a fresh draft without sending.');
+ } catch (error) {
+  failures.push(String(error));
+ }
+ await actualFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+})();
+"""
+        page = bug_fixture_page(script=probe).replace(b'data-page-owner="review"', b'data-page-owner="list"')
+        self.assertEqual(firefox_probe_results(page), [[]])
 
     def check_assignee_choice(self, scenario: str) -> None:
         probe = r"""
@@ -2738,11 +2703,7 @@ window.fetch = (path, options) => {
    const stored = JSON.parse(sessionStorage.getItem(draftKey));
    check(stored.payload.assignee_id === null && posts[0].assignee_id === null,
          'The saved draft and first Send must use null.');
-   separate.click();
-   tests.click();
-   check(checked() === tests, 'The separate draft must accept a different assignee.');
-   separate.click();
-   check(checked() === none && send.textContent === 'Retry', 'Return to Retry must restore None.');
+   check(separate.hidden && checked() === none, 'Retry must keep None and hide separate editing.');
    location.reload();
    return;
   }
@@ -3002,7 +2963,7 @@ window.fetch = (path, options) => {
         self.check_list_retry(reload_after_send=False)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_list_send_after_reload_returns_the_item_from_the_lost_reply(self) -> None:
+    def test_list_open_after_reload_clears_the_draft_for_a_filed_item(self) -> None:
         for shipped_pointer, shipped_unsent in (("", False), ("id", False), ("id and recipient", False),
                                                 ("id and recipient", True)):
             with self.subTest(shipped_pointer=shipped_pointer, shipped_unsent=shipped_unsent):
@@ -3027,10 +2988,8 @@ window.fetch = (path, options) => {
         with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))):
             capture_dialogs({1440: fixture}, pages={1440: page})
         self.assertEqual(fixture.results, [])
-        if shipped_unsent:
-            self.assertEqual(len(fixture.posts), 1)
-        else:
-            self.assertEqual(len(fixture.posts), 2)
+        self.assertEqual(len(fixture.posts), 1 if reload_after_send else 2)
+        if not reload_after_send:
             self.assertEqual(fixture.posts[0].request_id, fixture.posts[1].request_id)
         with patch.dict(os.environ, fixture.environment()):
             record, = investigation.records(owner.id)
@@ -3068,13 +3027,13 @@ window.fetch = (path, options) => {
     def test_draft_end_paths_release_the_live_page_capture(self) -> None:
         self._check_capture_lifecycle(
             "cancel-preparation", "cancel-post", "cancel-poll", "undo-send", "undo-cancel",
-            "lost", "already-filed", "retained", "list-row", "list-no-row", "cancel-reopen", "error-close",
+            "lost", "already-filed", "list-row", "list-no-row", "cancel-reopen", "error-close",
             "continuation-compression", "continuation-token",
         )
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for live page capture.")
-    def test_a_continued_draft_does_not_capture_another_page(self) -> None:
-        self._check_capture_lifecycle("continuation-other-page")
+    def test_a_retry_does_not_capture_another_page(self) -> None:
+        self._check_capture_lifecycle("retry-other-page")
 
     def _check_capture_lifecycle(self, *outcomes: str) -> None:
         probe = r"""
@@ -3182,7 +3141,7 @@ window.fetch = async (path, options = {}) => {
   if (outcome.startsWith('undo-')) {
    return Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   }
-  if (['lost','retained','error-close'].includes(outcome)) {
+  if (['lost','error-close'].includes(outcome)) {
    if (options.keepalive) lostHold = new Headers(options.headers).get('X-Undo-Request');
    throw new TypeError('The Send response was lost.');
   }
@@ -3192,7 +3151,7 @@ window.fetch = async (path, options = {}) => {
    return Response.json({...saved,code:'already_filed'},{status:409});
   }
  }
- if (outcome === 'list-no-row' || outcome === 'retained') return Response.json(saved);
+ if (outcome === 'list-no-row') return Response.json(saved);
  return Response.json({...saved,list_number:17});
 };
 const type = text => {
@@ -3233,27 +3192,20 @@ async function checkOtherPage() {
  heading.textContent = 'Images';
  launch.click();
  await until(() => send.textContent === 'Retry' && !send.disabled, 'Retry did not restore the Builds draft.');
- const later = dialog.querySelector('[data-later-draft]');
- later.click();
- type('Keep these Builds edits.');
- later.click();
  await sendWords();
- await until(() => send.textContent === 'Send' && !send.disabled, 'The continued draft did not open.');
- check(words.value === 'Keep these Builds edits.', 'The continued draft keeps the edits.');
- await sendWords();
- const [first, second] = sends.map(request => request.payload);
- check(first.request_id === earlier.request_id && second.request_id !== first.request_id &&
-       second.page === 'builds', 'Retry preserves the Builds route for the continued draft.');
- check(!uploads.length && !second.capture_key && !second.defer_capture && !second.page_state,
-       'The Builds draft does not capture Images.');
+ const [first] = sends.map(request => request.payload);
+ check(first.request_id === earlier.request_id && first.page === 'builds' && first.words === earlier.words,
+       'Retry preserves the Builds route and the submitted words.');
+ check(!uploads.length && !first.capture_key && !first.defer_capture && !first.page_state,
+       'The Builds retry does not capture Images.');
 }
 (async () => {
  try {
-  if (outcome === 'continuation-other-page') {
+  if (outcome === 'retry-other-page') {
    await checkOtherPage();
    return;
   }
-  if (['list-row','list-no-row','retained'].includes(outcome)) {
+  if (['list-row','list-no-row'].includes(outcome)) {
    launch.closest('[data-page-owner]').dataset.pageOwner = 'list';
   }
   launch.click();
@@ -3336,32 +3288,20 @@ async function checkOtherPage() {
          sends[0].signal && sends[0].signal !== upload.signal,
          'A pending capture is sent with the held request.');
   }
-  if (['lost','retained','error-close'].includes(outcome)) {
+  if (['lost','error-close'].includes(outcome)) {
    check(dialog.open && !notice.hidden && words.readOnly && !upload.signal?.aborted,
          'A lost response locks Retry and keeps the capture.');
    if (outcome === 'error-close') {
     close.click();
-    check(upload.aborted && !discarded.includes(key), 'Closing a failed Send keeps the capture eligible for recovery.');
+    check(upload.aborted, 'Cancel after a failed Send aborts the capture.');
     checkReleased();
     launch.click();
-    await until(() => !send.disabled, 'Reopen did not restore the failed Send.');
-    await sendWords();
-    const retry = sends[1].payload;
-    check(retry.token === serverToken, 'Retry uses the current token.');
-    check(!retry.defer_capture?.document_gzip && retry.defer_capture?.place === first.defer_capture.place &&
-          retry.capture_key === key && retry.request_id === first.request_id,
-          'Retry after close keeps the draft and viewport without retaining the bytes.');
-    check(sends[0].holdId && sends[1].holdId === sends[0].holdId,
-          'Retry after close uses the original Undo request ID.');
+    await until(() => dialog.querySelector('[data-recipients-loading]').hidden, 'The new dialog did not load.');
+    check(dialog.open && send.textContent === 'Send' && send.disabled && !words.value,
+          'Reopen shows a fresh draft after Cancel.');
+    check(sends.length === 1, 'Reopen does not retry the canceled draft.');
+    close.click();
     return;
-   }
-   if (outcome === 'retained') {
-    const later = dialog.querySelector('[data-later-draft]');
-    later.click();
-    check(!words.readOnly && send.disabled, 'A separate draft allows editing before Retry.');
-    type('Keep this edit for a new Send.');
-    heading.textContent = 'Fresh page evidence';
-    later.click();
    }
    await sendWords();
    check(JSON.stringify(sends[1].payload) === JSON.stringify(first), 'Retry sends the original request.');
@@ -3390,9 +3330,9 @@ async function checkOtherPage() {
          second.capture_key.startsWith(second.request_id) && second.request_id !== first.request_id &&
          second.evidence.kind === 'page-data' && second.page_state?.title === 'Fresh page evidence',
          'The next Send uses the replacement preview and token.');
-  } else if (outcome === 'already-filed' || outcome === 'retained') {
+  } else if (outcome === 'already-filed') {
    check(dialog.open &&
-         words.value === (outcome === 'already-filed' ? first.words : 'Keep this edit for a new Send.'),
+         words.value === first.words,
          'Continuation keeps the edited dialog.');
    const option = dialog.querySelector('[name="include_page"]').closest('label');
    await until(() => uploads.length === 2 || option.hidden, 'Continuation did not start a fresh preview.');
@@ -3697,7 +3637,7 @@ window.fetch = (path, options = {}) => {
                 self.assertEqual((for_morty.owner, for_morty.question), (morty.id, "Check the queue for morty."))
                 self.assertEqual((list_retry.owner, list_retry.question), (morty.id, "Keep these List words."))
                 self.assertEqual(original.question, "The first item before replacement.")
-                self.assertGreaterEqual(fixture.recipient_reads, 8)
+                self.assertGreaterEqual(fixture.recipient_reads, 7)
                 expired, refreshed, reopened, *owner_sends, list_expired, list_sent = fixture.wire_posts
                 self.assertEqual(expired["token"], FORM_TOKEN)
                 self.assertEqual(refreshed, {**expired, "token": RESTARTED_TOKEN})
