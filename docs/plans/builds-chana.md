@@ -41,6 +41,23 @@ Lowest Spot prices in the saved snapshot, read 13:01 EST:
 
 The cheapest box per hour is not always the cheapest box per step. The timing gives the price per step.
 
+## Expected daily cost (L929, 18:50 EST)
+
+Measured from the natedev buildlog, Hana steps on Nov 24–30: median 589 steps a day, 23.5 step wall-hours and 67 CPU-hours.
+About half of the steps compile (build, check, clippy, doc, mend, nextest). The rest are fmt and taplo.
+
+| Case | USD a day | Basis |
+| --- | ---: | --- |
+| Fully packed boxes, warm cache | 0.70 | 67 CPU-h × c7a.8xlarge USD 0.334/h ÷ 32 vCPU |
+| One warm 32-vCPU box for each step | 7.80 | 23.5 wall-h × USD 0.334/h |
+| A cold build on a fresh box for each compile step | 32 | about 300 steps × 18.7 min × USD 0.334/h |
+| Kept 340 GiB disk | 0.90 | 340 GiB × USD 0.08/GiB-month ÷ 30 |
+
+Measurements: step counts, wall and CPU hours; Spot prices at 13:01 EST Nov 30; one natedev cold test build of 18 min 43 s.
+Estimates: AWS step time equals natedev step time; the cold build time applies to each compile step; the compile share is 52%.
+Not counted: Mac Hana steps (no records after Nov 24), boot, source transfer and S3 cost.
+A cache or a retained disk keeps the cost under USD 10 a day. A cold box for each step does not.
+
 ## Approach
 
 1. Use temporary Spot boxes in the cheapest region with quota. They have no idle cost and no retained disk.
