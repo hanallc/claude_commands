@@ -252,6 +252,27 @@ class AwsPageLaunchStateTests(PageCostFixture):
 
 
 class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):
+    def test_malformed_charge_file_keeps_the_page_and_valid_billed_hours(self) -> None:
+        self.replace('cost_explorer_interval_seconds', '1')
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        end = ledger_test_support.instant('2026-01-15T00:00:00Z')
+        start = end - 86400
+        size = 'm7a.8xlarge'
+        with ledger.CostLedger(self.state).transaction():
+            pass
+        charge = ledger.ChargeRead('2026-01-14', end + 1, start, end, Decimal(1), Decimal(0), Decimal(0),
+            (ledger.UsageTypeCost(f'USE1-SpotUsage:{size}', Decimal(1), Decimal(2), 'Hrs'),))
+        ledger_test_support.write_settled_bill(self.state, charge, self.settings)
+        _ = (self.state / 'charges' / '2026-01-13.json').write_text('{bad json\n')
+
+        page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
+        payload = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
+        hours = cast(aws_page.PageData, json.loads(payload.split('</script>', 1)[0]))['hours']
+        self.assertEqual(hours['kind'], 'comparison')
+        assert hours['kind'] == 'comparison', hours
+        self.assertEqual([(row['kind'], row['cells'][:4]) for row in hours['rows']],
+                         [('compared', [size, 'us-east-1', '2.0', '0.0'])])
+
     def test_spend_shows_the_settled_summary_and_changed_amounts(self) -> None:
         self.text_setting('accounting_zone', 'America/Los_Angeles')
         checked = ledger_test_support.instant('2026-11-19T00:15:00Z')

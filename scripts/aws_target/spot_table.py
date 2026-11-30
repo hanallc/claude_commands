@@ -247,7 +247,8 @@ def run_costs(directory: Path, now: int, sizes: tuple[str, ...], regions: tuple[
     start = end - timedelta(days=days)
     book = ledger.CostLedger(directory)
     history = run_cost.read_gate_run_history(book, start, end, home)
-    bills = run_cost.spot_bills(book, start, end, now=now, settlement=settlement)
+    bills = run_cost.spot_bills(book, start, end, now=now, settlement=settlement,
+                               invalid_files=ledger.InvalidChargeFilePolicy.SKIP)
     paid_hourly = run_cost.paid_per_hour(bills)
     allocations = run_cost.billed_allocations(bills, history.runs)
     gate_minimum: dict[tuple[str, str], Decimal] = {}
@@ -350,7 +351,8 @@ def billed_hours(directory: Path, now: int, scope: run_cost.SpotHoursScope, days
                         key=lambda key: (size_order[key[0]], key[1]))
         if not active:
             reason = ('There are no machine hours to compare.'
-                      if run_cost.billed_readings(book, start, end, now=now, settlement=settlement)
+                      if run_cost.billed_readings(book, start, end, now=now, settlement=settlement,
+                                                  invalid_files=ledger.InvalidChargeFilePolicy.SKIP)
                       else f'No AWS bill is available yet for the last {days} days.')
             return HoursComparisonUnavailable(reason, checked_regions)
     except ledger.LedgerUnavailable:

@@ -168,18 +168,22 @@ def read_account_bill_settlement_policy() -> BillSettlementPolicy:
 
 
 def billed_readings(book: ledger.CostLedger, start: datetime, end: datetime, *, now: int,
-                    settlement: BillSettlementPolicy) -> list[ledger.ChargeRead]:
+                    settlement: BillSettlementPolicy,
+                    invalid_files: ledger.InvalidChargeFilePolicy) -> list[ledger.ChargeRead]:
     """Read the settled UTC bills in [start, end)."""
     if isinstance(settlement, config.MeasurementUnavailable):
         return []
     first, last = start.date().isoformat(), end.date().isoformat()
-    return [reading for reading in book.read_settled_bills(settlement, now) if first <= reading.day < last]
+    readings = book.read_settled_bills(settlement, now, invalid_files=invalid_files)
+    return [reading for reading in readings if first <= reading.day < last]
 
 
 def spot_bills(book: ledger.CostLedger, start: datetime, end: datetime, *, now: int,
-               settlement: BillSettlementPolicy) -> dict[DayKey, tuple[Decimal, Decimal]]:
+               settlement: BillSettlementPolicy,
+               invalid_files: ledger.InvalidChargeFilePolicy) -> dict[DayKey, tuple[Decimal, Decimal]]:
     """The billed Spot USD and box hours for each type, region and day in [start, end)."""
-    return bills_from_readings(billed_readings(book, start, end, now=now, settlement=settlement))
+    return bills_from_readings(billed_readings(book, start, end, now=now, settlement=settlement,
+                                             invalid_files=invalid_files))
 
 
 def _spot_usage_key(usage_type: str) -> tuple[str, str] | None:
@@ -326,7 +330,8 @@ def day_hours_checks(book: ledger.CostLedger, start: datetime, end: datetime, ho
 
     A bill without Spot usage for a type counts as zero hours."""
     now = int(end.timestamp())
-    readings = billed_readings(book, start, end, now=now, settlement=settlement)
+    readings = billed_readings(book, start, end, now=now, settlement=settlement,
+                               invalid_files=ledger.InvalidChargeFilePolicy.SKIP)
     read_days = {reading.day for reading in readings}
     bills = bills_from_readings(readings)
     snapshot = book.read_snapshot()

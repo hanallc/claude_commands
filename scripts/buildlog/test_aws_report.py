@@ -201,6 +201,7 @@ class AwsReportTests(MeasurementFixture):
         self.assertIn('**Today (UTC 2026-01-15, estimate): $2.00 of the $20.00 daily limit. 0 gate runs.**', output)
 
     def test_aws_section_groups_bill_and_today_estimate_with_notes(self) -> None:
+        numeric_settings(self.settings, {'cost_explorer_interval_seconds': '1'})
         spends = (
             ledger.DailySpend('2026-01-14', 'AWS bill', (
                 ledger.SpendGroupCost('gate compute at 32 CPU', Decimal('.30')),
@@ -214,13 +215,11 @@ class AwsReportTests(MeasurementFixture):
                 ledger.SpendGroupCost('storage', Decimal('.20')),
                 ledger.SpendGroupCost('public IPv4', Decimal('.03')),
                 ledger.SpendGroupCost('other', Decimal('.02'))), 2, Decimal('.04')))
-        charges = self.state / 'charges'
-        charges.mkdir(exist_ok=True)
         reading = ledger.ChargeRead('2026-01-14', NOW, MIDNIGHT - 86400, MIDNIGHT,
             Decimal('1.10'), Decimal(0), Decimal('.02'), (
                 # A us-east-1 usage type has no region prefix; the runs have no region, so they ran in the home region.
                 ledger.UsageTypeCost('SpotUsage:m7a.8xlarge', Decimal('.30'), Decimal('.1'), 'Hrs'),))
-        _ = (charges / '2026-01-14.json').write_text(json.dumps(ledger.charge_record(reading)))
+        write_settled_bill(self.state, reading, self.settings)
         events: list[dict[str, object]] = []
         for attempt, mode, at, box_s, gate_s in (
             ('merge-bill', 'gate', MIDNIGHT - 3600, 120, 60),

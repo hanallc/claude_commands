@@ -92,7 +92,8 @@ def gate_type_report(directory: Path, day: str, days: int, *,
         settlement = run_cost.read_account_bill_settlement_policy()
     elif isinstance(settlement, MeasurementUnavailable):
         print(f'AWS bill settlement unavailable: {settlement.reason}', file=sys.stderr)
-    bills = run_cost.spot_bills(book, start, end, now=int(time.time()), settlement=settlement)
+    bills = run_cost.spot_bills(book, start, end, now=int(time.time()), settlement=settlement,
+                               invalid_files=ledger.InvalidChargeFilePolicy.REJECT)
     allocations = run_cost.billed_allocations(bills, runs)
     gate = read_step_names().shown('gate').capitalize()
     lines = [f'| Machine type | {gate}s | Targeted tests | All runs |', '|---|---:|---:|---:|']
