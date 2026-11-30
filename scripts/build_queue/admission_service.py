@@ -2044,6 +2044,8 @@ SCALER_SETTLEMENT_REQUESTED = placement.AttemptDeclined("scaler settlement reque
 # A cancelled AWS claim stays current until the provider settlement closes it.
 AWS_CANCEL_PENDING = "provider settlement remains pending"
 GUEST_SETTLEMENT_REQUESTED = placement.AttemptDeclined("Mac Linux settlement requested")
+# AWS is not eligible while every cloud gate slot is in use; the wait row shows this reason.
+CLOUD_SLOTS_FULL = placement.TemporaryExclusion("cloud slots full")
 
 
 def is_mac_linux_guest(destination: placement.PlacementDestination) -> bool:
@@ -6003,7 +6005,7 @@ done
                     permitted = placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER)
                 if (destination.provider == "scaler" and isinstance(permitted, placement.AllowedHost)
                         and self._cloud_slots_full()):
-                    permitted = placement.TemporaryExclusion("cloud slots full")
+                    permitted = CLOUD_SLOTS_FULL
                 if isinstance(evidence, placement.FreshHostEvidence) and isinstance(permitted, placement.AllowedHost):
                     permitted = self.retained_claim_eligibility(request.episode, destination, evidence, permitted)
                 fence = self.mac_outages.get(destination.target)
@@ -6645,9 +6647,7 @@ done
                         break
                     continue
                 if destination.provider == "scaler":
-                    if self._cloud_slots_full():
-                        continue
-                    spending = self._aws_gate_spending()
+                    spending = CLOUD_SLOTS_FULL if self._cloud_slots_full() else self._aws_gate_spending()
                     if spending is None:
                         # The check for the current AWS grants runs; its answer wakes the loop.
                         continue

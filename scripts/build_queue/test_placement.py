@@ -1483,6 +1483,25 @@ class PlacementTests(unittest.TestCase):
                         (no_quota, guest.eligibility if mode == "fixed exclusion" else guest_state,
                          placement.TemporaryExclusion("blocked")))
 
+    def test_aws_skip_for_slots_taken_in_the_same_pass_names_the_full_slots(self) -> None:
+        with PlacementFixture() as fixture:
+            fixture.configure(cloud_gate_slots=1)
+            first = scaler_gate_request(fixture)
+            second = scaler_gate_request(fixture)
+            for request in (first, second):
+                reply, = fixture.server.handle_request(request)
+                self.assertIsInstance(reply, wire.PlacementWait)
+            # Both steps read free slots; the first grant of the pass takes the last slot.
+            for request in (first, second):
+                _ = publish_candidate(fixture, request)
+            _ = fixture.run_pass()
+            key = fixture.server.current_assignments[first.episode]
+            self.assertEqual(fixture.server.assignments[key].assignment.destination.provider, "scaler")
+            self.assertNotIn(second.episode, fixture.server.current_assignments)
+            aws = fixture.server.placement_eligibility[second.episode][0]
+            self.assertEqual(aws.destination.provider, "scaler")
+            self.assertEqual(aws.eligibility, placement.TemporaryExclusion("cloud slots full"))
+
     def test_scaler_assignment_consumes_once_and_retains_pending_launch(self) -> None:
         with PlacementFixture() as fixture:
             fixture.configure(cloud_gate_slots=1)
