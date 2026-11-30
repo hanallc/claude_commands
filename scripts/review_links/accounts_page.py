@@ -17,9 +17,10 @@ import time
 from typing import Literal, TypedDict, cast
 
 from scripts.accounts import accounts, next_moves, role_activity
-from scripts.lib import atomic_file, conf, file_lock, waiting_rows
-from scripts.review_links import change_page, console_theme, page_frame, review_link
-from scripts.whoami import mac_fallback_token, quota_alert, run_out, token_expiry
+from scripts.lib import atomic_file, conf, file_lock, live_settings, waiting_rows
+from scripts.review_links import change_page, console_theme, console_tune, page_frame, review_link
+from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
+from scripts.whoami import agent_accounts, mac_fallback_token, quota_alert, run_out, token_expiry
 # The alias keeps the module apart from this page's quota_state() path function.
 from scripts.whoami import quota_state as worker_quota_state
 
@@ -27,25 +28,14 @@ PAGE_NAME = "accounts.html"
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/{PAGE_NAME}"
 # The child process keeps the status read's stderr capture away from the server's request log.
 CHILD = (str(Path(__file__).resolve().parents[1] / "lib/py"), "-m", "scripts.review_links.accounts_page")
-TUNE = (str(Path(__file__).resolve().parents[1] / "lib/py"),
-        str(Path(__file__).resolve().parents[1] / "lib/tune.py"))
 
 
 @dataclass(frozen=True)
-class Saved:
-    """The page change is saved."""
+class CreditUseSaveFailed:
+    """The tune failure and the live credit use read after it."""
 
-
-@dataclass(frozen=True)
-class Refused:
-    """The request names an unsupported account, color or group."""
     reason: str
-
-
-@dataclass(frozen=True)
-class SaveFailed:
-    """The checked change could not be saved."""
-    reason: str
+    live: agent_accounts.CodexCreditsSetting | conf.UnavailableValue
 
 
 QUOTA_CLEAR_FILE = ".accounts-quota-cleared.json"
@@ -238,17 +228,31 @@ def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
         return Refused("The page has no configured color for that key.")
     if not waiting_rows.model_color_value(value):
         return Refused("Use a color in #rrggbb format.")
+    return console_tune.publish_setting("statusline", key, value,
+        why="The user chose this color with the Accounts page color chooser.",
+        user_words=f"{key} set to {value} with Save on the console Accounts page")
+
+
+def save_credit_use(label: str, on: str) -> Saved | Refused | SaveFailed | CreditUseSaveFailed:
+    """Save credit use for one Codex account on the page."""
+    if on not in ("on", "off"):
+        return Refused("Use on or off for credit use.")
     try:
-        done = subprocess.run((*TUNE, "statusline", key, value,
-            "--why", "The user chose this color with the Accounts page color chooser.",
-            "--user-words", f"{key} set to {value} with Save on the console Accounts page"),
-            capture_output=True, text=True, check=False)
-    except OSError as error:
+        if not live_settings.is_codex_credit_label(label) or label not in accounts.codex_status_labels():
+            return Refused("The page has no Codex account with that label.")
+    except (OSError, ValueError) as error:
         return SaveFailed(" ".join(str(error).split()))
-    if done.returncode:
-        lines = done.stderr.strip().splitlines()
-        return SaveFailed(" ".join(lines[-1].split()) if lines else f"Tune exited {done.returncode}.")
-    return Saved()
+    result = console_tune.publish_setting("accounts", "codex_credit_accounts", on,
+        why="The user switched credit use on the console Accounts page.",
+        user_words=f"{label} credit use {on} with the switch on the console Accounts page",
+        arguments=("--credit-use-for", label))
+    if isinstance(result, Saved):
+        return result
+    try:
+        live = agent_accounts.codex_credits_setting(label)
+    except (OSError, ValueError) as error:
+        return CreditUseSaveFailed(result.reason, conf.UnavailableValue(" ".join(str(error).split())))
+    return CreditUseSaveFailed(result.reason, live)
 
 
 def save_next_move(group: str, target: str) -> Saved | Refused | SaveFailed:
@@ -490,15 +494,23 @@ def _pair_tint(colors: Mapping[str, str]) -> str:
     return f' style="background:color-mix(in srgb,{color.css} {PAIR_TINT_PERCENT}%,transparent)"'
 
 
+def _credit_switch(row: accounts.StatusRow) -> str:
+    label = html.escape(row.label, quote=True)
+    checked = "true" if row.use_credits else "false"
+    return (f'<button type="button" class="credit-switch" role="switch" aria-checked="{checked}" '
+            f'aria-label="Credit use for {label}" data-credit-account="{label}"></button>')
 
 
-def _usage_rate_title(rate: run_out.PageUsageRate, zone: tzinfo) -> str:
+def _usage_rate_title(rate: run_out.PageUsageRate | run_out.CreditUsageRate, zone: tzinfo) -> str:
     def stamp(at: datetime) -> str:
         return at.astimezone(zone).strftime(quota_alert.WEEKLY_EMPTY_FORMAT)
 
     if isinstance(rate, run_out.WholeWindowRate):
         start, end = stamp(rate.usage.first_reading_at), stamp(rate.usage.last_reading_at)
         return f"Whole last hour: readings from {start} to {end}."
+    if isinstance(rate, run_out.CreditUsageRate):
+        start, end = stamp(rate.usage.first_reading_at), stamp(rate.usage.last_reading_at)
+        return f"Credit readings from {start} to {end}."
     if isinstance(rate, run_out.PartialWindowRate):
         minutes = rate.usage.duration.total_seconds() / 60
         detail = f"Partial data: {round(minutes)} min of readings since {stamp(rate.since)}"
@@ -514,19 +526,30 @@ def _usage_rate_title(rate: run_out.PageUsageRate, zone: tzinfo) -> str:
     return ""
 
 
-def _weekly_empty_cell(run_out_time: run_out.WeeklyRunOut, zone: tzinfo) -> str:
-    if isinstance(run_out_time, run_out.WeeklyRunOutAt):
+def _empty_cell(run_out_time: run_out.RunOut, zone: tzinfo, *, title: str = "") -> str:
+    if isinstance(run_out_time, run_out.RunOutAt):
         empty = run_out_time.at
         label = empty.astimezone(zone).strftime(quota_alert.WEEKLY_EMPTY_FORMAT)
-        return f'<time datetime="{empty.isoformat()}">{label}</time>'
+        tooltip = f' title="{html.escape(title, quote=True)}"' if title else ""
+        return f'<time datetime="{empty.isoformat()}"{tooltip}>{label}</time>'
     reasons = {
-        run_out.WeeklyRunOutWithoutTime.NO_USAGE_RATE: "No usage rate is available.",
-        run_out.WeeklyRunOutWithoutTime.NO_CURRENT_BALANCE: "No current weekly reading is available.",
-        run_out.WeeklyRunOutWithoutTime.ALREADY_EMPTY: "The weekly quota is used up.",
-        run_out.WeeklyRunOutWithoutTime.NO_RESET_TIME: "The weekly reset time is unavailable.",
-        run_out.WeeklyRunOutWithoutTime.LASTS_UNTIL_RESET: "Quota lasts until the weekly reset.",
+        run_out.RunOutWithoutTime.NO_USAGE_RATE: "No usage rate is available.",
+        run_out.RunOutWithoutTime.NO_CURRENT_BALANCE: "No current weekly reading is available.",
+        run_out.RunOutWithoutTime.ALREADY_EMPTY: "The weekly quota is used up.",
+        run_out.RunOutWithoutTime.NO_CREDIT_BALANCE: "No current credit balance is available.",
+        run_out.RunOutWithoutTime.UNLIMITED_CREDITS: "Credits have no limit.",
+        run_out.RunOutWithoutTime.CREDITS_EMPTY: "The paid credits are used up.",
+        run_out.RunOutWithoutTime.BEYOND_CALENDAR: "The forecast is beyond the supported calendar range.",
     }
     return _forecast_dash(reasons[run_out_time])
+
+
+def _current_credits(row: accounts.StatusRow) -> run_out.CurrentCreditBalance:
+    if row.credits == "unlimited":
+        return run_out.UnlimitedCreditBalance()
+    if isinstance(row.credits, (int, float)) and isinstance(row.credit_read_at, datetime):
+        return run_out.CreditReading(row.credit_read_at, row.credits)
+    return run_out.CreditBalanceUnavailable()
 
 
 def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, list[accounts.BoardRow]],
@@ -534,7 +557,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                     colors: Mapping[str, str],
                     role_arrivals: Sequence[run_out.RoleArrival]) -> str:
     settings = conf.read("accounts")
-    rate_inputs = accounts.read_account_usage_rate_inputs(reading.rows, reading.checked_at, account_config=settings,
+    now = reading.checked_at
+    rate_inputs = accounts.read_account_usage_rate_inputs(reading.rows, now, account_config=settings,
                                                          role_arrivals=role_arrivals)
     rows: list[str] = []
     values: list[SortValues] = []
@@ -553,17 +577,34 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         if alert := alerts.get(label):
             left = _quota_button(label, alert) + left
         current, reset = accounts.weekly_rate_reading(row)
-        forecast = accounts.account_usage_rate(label, reading.checked_at, account_config=settings, inputs=rate_inputs)
-        empty = run_out.weekly_run_out(forecast, reset, current, reading.checked_at)
-        empty_text = _weekly_empty_cell(empty, reading.zone)
-        rate = None if isinstance(forecast, run_out.NoUsageRate) else forecast.points_per_hour
-        rate_text = f"{rate:.1f}%" if rate is not None else _forecast_dash("No usage rate is available.")
+        empty_title = ""
+        if (row.use_credits and row.weekly_left_percent == 0
+                and run_out.is_current_weekly_reading(current, now, reset)):
+            credit = run_out.credit_forecast(rate_inputs.history.credits.get(label, []), _current_credits(row),
+                                           now, lookback=rate_inputs.lookback)
+            forecast, empty = credit.rate, credit.empty
+            rate = forecast.credits_per_hour if isinstance(forecast, run_out.CreditUsageRate) else None
+            rate_unit = " credits"
+            until_reset = "paid credits last"
+        else:
+            forecast = accounts.account_usage_rate(label, now, account_config=settings, inputs=rate_inputs)
+            empty = run_out.weekly_run_out(forecast, reset, current, now)
+            rate = None if isinstance(forecast, run_out.NoUsageRate) else forecast.points_per_hour
+            rate_unit = "%"
+            until_reset = "quota lasts"
+        if isinstance(empty, run_out.RunOutAt):
+            if not isinstance(reset, datetime):
+                empty_title = "The weekly reset time is unavailable."
+            elif empty.at >= reset:
+                empty_title = f"At this rate, {until_reset} until the weekly reset."
+        empty_text = _empty_cell(empty, reading.zone, title=empty_title)
+        rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
         rate_title = _usage_rate_title(forecast, reading.zone)
         account_values: SortValues = {
             "account": label.casefold(),
             "left": row.weekly_left_percent if isinstance(row.weekly_left_percent, (int, float)) else None,
             "used / hour": rate,
-            "empty at": empty.at.timestamp() if isinstance(empty, run_out.WeeklyRunOutAt) else None,
+            "empty at": empty.at.timestamp() if isinstance(empty, run_out.RunOutAt) else None,
             "resets": reset.timestamp() if isinstance(reset, datetime) else None,
             "credits": float("inf") if row.credits == "unlimited" else
             row.credits if isinstance(row.credits, (int, float)) else None,
@@ -579,8 +620,9 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             + _cell(_swatch(cells["label"])) + _cell(left, "right")
             + _cell(rate_text, "right", title=rate_title) + _cell(empty_text)
         )
-        account_end = (_cell(_spans(cells["resets"]), "right") + _cell(_spans(cells["credits"]), "right")
-                       + _cell(_spans(cells["enabled"])))
+        enabled = (_credit_switch(row) if row.tool == "codex" and live_settings.is_codex_credit_label(label)
+                   else _spans(cells["enabled"]))
+        account_end = _cell(_spans(cells["resets"]), "right") + _cell(_spans(cells["credits"]), "right") + _cell(enabled)
         for index, line in enumerate(_shown_lines(lines)):
             spans = line["cells"]["roles"]
             visible_role = [span for span in spans if span["text"] != " ✓"] if spans[0]["text"] != "spare" else []
@@ -1000,6 +1042,15 @@ tbody tr td{border-top:1px solid var(--line)}
 tbody tr:hover td{background:var(--hover)}
 .bold{font-weight:600}.success{color:var(--room)}.error{color:var(--error)}.warning{color:var(--warning)}
 .inactive{color:var(--ink-3)}
+.credit-switch{position:relative;width:30px;height:16px;padding:0;border:0;border-radius:999px;
+vertical-align:middle;background:var(--ink-3);cursor:pointer}
+.credit-switch::before{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;
+background:var(--filter-selected-ink);box-shadow:0 1px 2px var(--edge);transition:transform 120ms ease}
+.credit-switch[aria-checked=true]{background:var(--accent)}
+.credit-switch[aria-checked=true]::before{transform:translateX(14px)}
+.credit-switch:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.credit-switch:disabled{cursor:wait}
+@media(prefers-reduced-motion:reduce){.credit-switch::before{transition:none}}
 .color-swatch{width:18px;height:18px;vertical-align:middle;background:var(--ink);border:1px solid var(--ink-3);border-radius:4px;cursor:pointer}
 .color-picker{position:fixed;inset:auto;margin:0;padding:16px;width:280px;box-sizing:border-box;max-width:calc(100vw - 16px);
 max-height:calc(100vh - 16px);overflow:auto;
@@ -1214,10 +1265,12 @@ let selected=null;
 const menu=document.querySelector('[data-move-menu]'), menuItems=menu.querySelector('[data-move-items]');
 let menuRow=null, menuButton=null;
 const pendingMoves=new Set();
+const pendingCreditChanges=new Set();
 const quotaPanel=document.querySelector('#quota-panel'), quotaClear=quotaPanel.querySelector('[data-quota-clear]');
 let quotaButton=null, quotaSaving=false;
 const hold=()=>selected ? 'A color is being edited.' : menuRow ? 'An account move is being chosen.'
  : pendingSaves.size ? 'Colors are being saved.' : pendingMoves.size ? 'An account move is being saved.'
+ : pendingCreditChanges.size ? 'Credit use is being saved.'
  : quotaSaving ? 'A quota alert is being cleared.' : quotaButton ? 'A quota alert is open.' : '';
 const sortSelector='th[aria-sort]';
 const sortKey=header=>header.dataset.accountSort ?? header.dataset.modelSort ?? header.dataset.roleSort;
@@ -1305,6 +1358,9 @@ function keepStepFocus(){
  return ()=>[...view.querySelectorAll('details[data-token]')].find(node=>node.dataset.token===steps.dataset.token)
   ?.querySelectorAll('summary,.token-command')[index]?.focus({preventScroll:true});
 }
+function creditSwitches(label){
+ return [...view.querySelectorAll('[data-credit-account]')].filter(button=>button.dataset.creditAccount===label);
+}
 async function refresh(supersede=false,current=()=>true) {
   if (hold()) return;
   const request = ++newestRequest;
@@ -1315,6 +1371,7 @@ async function refresh(supersede=false,current=()=>true) {
   if (request !== newestRequest || !current() || hold()) return;
   if (!fresh) throw new Error('The page has no accounts.');
   const top = scrollY;
+  const creditAccount = document.activeElement?.dataset.creditAccount;
   const restoreFocus = countCell(document.activeElement) ? restoreFocusAfterRefresh() : keepStepFocus();
   keepOpenSteps(fresh);
   view.replaceWith(fresh);view = fresh;
@@ -1322,6 +1379,7 @@ async function refresh(supersede=false,current=()=>true) {
   scrollTo({top, behavior: 'instant'});
   hoveredCountCell=null;
   restoreFocus?.();
+  if(creditAccount) creditSwitches(creditAccount)[0]?.focus({preventScroll:true});
   showCountTooltip(countCell(document.activeElement));
   return pageRefreshFacts(page);
 }
@@ -1455,6 +1513,39 @@ async function saveMove(form){
   if(!hold()) void updates.refresh(true);
  }
 }
+document.addEventListener('click',async event=>{
+ const button=event.target instanceof Element ? event.target.closest('[data-credit-account]') : null;
+ if(!button || button.disabled) return;
+ const {creditAccount}=button.dataset, previous=button.getAttribute('aria-checked');
+ const on=previous!=='true', switches=creditSwitches(creditAccount);
+ const focused=switches.includes(document.activeElement) ? document.activeElement : null;
+ pendingCreditChanges.add(creditAccount);
+ for(const item of switches){item.setAttribute('aria-checked',String(on));item.disabled=true;}
+ showActionFailure(message);
+ updates.abandon();
+ let saved=false;
+ let live=previous;
+ try{
+  const response=await fetch(location.pathname,{method:'POST',
+   headers:{'Content-Type':'application/x-www-form-urlencoded'},
+   body:new URLSearchParams({credit_account:creditAccount,credit_use:on ? 'on' : 'off'})});
+  const result=await response.json();
+  if(!response.ok){
+   if(typeof result.credit_use==='boolean') live=String(result.credit_use);
+   throw new Error(result.reason || 'Credit use could not be saved.');
+  }
+  saved=true;
+ }catch(error){
+  for(const item of switches) item.setAttribute('aria-checked',live);
+  showActionFailure(message,creditAccount+': '+(error.message || 'Credit use could not be saved.'));
+ }finally{
+  pendingCreditChanges.delete(creditAccount);
+  for(const item of switches) item.disabled=false;
+  if(focused && document.activeElement===document.body) focused.focus({preventScroll:true});
+  updates.changed();
+  if(saved && !hold()) void updates.refresh(true);
+ }
+});
 document.addEventListener('click',event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-next-button]') : null;
  if(!button) return;

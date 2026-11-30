@@ -2132,23 +2132,29 @@ class AgentNotesTests(unittest.TestCase):
         _ = apply_quota_and_write([note], Report("Codex", email="a@example.com", credit_balance="null"), self.now)
         self.assertEqual(note.get("credit_balance"), "null")
 
-    def test_codex_reading_includes_numeric_credit_balance_from_the_note(self):
-        note = self.note("codex1.md", "a@example.com", "credit_balance: 60498\n")
+    def test_codex_reading_logs_only_the_reported_credit_balance(self):
+        note = self.note("codex1.md", "a@example.com", "credit_balance: 60500\n")
         weekly = Quota("Weekly", 40, self.future)
-        _ = apply_quota_and_write([note], Report("Codex", email="a@example.com", quotas=[weekly]), self.now)
+        _ = apply_quota_and_write([note], Report("Codex", email="a@example.com", quotas=[weekly],
+                                                 credit_balance="60498"), self.now)
+        later = self.now + timedelta(minutes=5)
+        _ = apply_quota_and_write([note], Report("Codex", email="a@example.com", quotas=[weekly]), later)
+        self.assertEqual(note.get("credit_balance"), "60498")
         records = [json.loads(line) for line in (self.root / "readings.jsonl").read_text().splitlines()]
         self.assertEqual(records, [{
             "account": "codex1",
             "at": self.now.isoformat(timespec="seconds"),
             "remaining": 60,
             "credits": 60498.0,
-        }])
+        }, {"account": "codex1", "at": later.isoformat(timespec="seconds"), "remaining": 60}])
 
     def test_codex_reading_omits_absent_or_non_numeric_credit_balance(self):
         absent = self.note("codex1.md", "a@example.com")
         unlimited = self.note("codex2.md", "a@example.com", "credit_balance: unlimited\n")
         weekly = Quota("Weekly", 40, self.future)
-        _ = apply_quota_and_write([absent, unlimited], Report("Codex", email="a@example.com", quotas=[weekly]), self.now)
+        _ = apply_quota_and_write([absent], Report("Codex", email="a@example.com", quotas=[weekly]), self.now)
+        _ = apply_quota_and_write([unlimited], Report("Codex", email="a@example.com", quotas=[weekly],
+                                                      credit_balance="unlimited"), self.now)
         records = [json.loads(line) for line in (self.root / "readings.jsonl").read_text().splitlines()]
         self.assertCountEqual(records, [
             {"account": "codex1", "at": self.now.isoformat(timespec="seconds"), "remaining": 60},

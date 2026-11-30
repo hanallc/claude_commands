@@ -13,6 +13,7 @@ from typing import NamedTuple, cast, override
 from zoneinfo import ZoneInfo
 
 from scripts.agents import remote
+from scripts.hooks.showrunner_guard_writes import matched_tools
 from scripts.lib import git_files
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
@@ -648,6 +649,7 @@ class CodexGuardHook:
     codex_home: Path
     event: str
     tool: str
+    matcher: str
     command: str
 
 
@@ -706,10 +708,13 @@ def _claude_guard(value: object) -> ClaudeGuardHook:
 
 def _codex_guard(value: object) -> CodexGuardHook:
     fields = _fields(value)
+    matcher = fields["matcher"]
+    if not isinstance(matcher, str):
+        raise ValueError("invalid Codex guard matcher")
     entry = CodexGuardHook(Path(_text(fields, "codex_home")), _text(fields, "event"),
-                           _text(fields, "tool"), _text(fields, "command"))
+                           _text(fields, "tool"), matcher, _text(fields, "command"))
     if (not entry.codex_home.is_absolute() or entry.event not in ("PreToolUse", "PostToolUse")
-            or entry.tool not in ("Bash", "apply_patch")):
+            or entry.tool not in matched_tools(matcher, frozenset(("Bash", "apply_patch")))):
         raise ValueError("invalid Codex guard entry")
     return entry
 
@@ -746,7 +751,7 @@ def read_guard_ready() -> GuardReady | None:
         if ancestor.returncode:
             return None
         if all(_hook_present(entry.settings, entry.event, entry.matcher, entry.command) for entry in claude) and all(
-            _hook_present(entry.codex_home / "hooks.json", entry.event, entry.tool, entry.command) for entry in codex
+            _hook_present(entry.codex_home / "hooks.json", entry.event, entry.matcher, entry.command) for entry in codex
         ):
             return GuardReady(revision, recorded_at, claude, codex)
     except (OSError, UnicodeError, KeyError, ValueError, RuntimeError):

@@ -1,5 +1,46 @@
 # The List
 
+The List tracks work that needs more than one action.
+Each item has a number, owner, producer, and state.
+
+Bug, Enhancement, Investigation, Change, and Validation use one report workflow.
+The report type names the work in the List details.
+The details keep the user's words and the source evidence.
+The item shows when it entered its current state.
+
+Studio reuses each producer's availability check for `list.producer_availability_seconds`.
+A session change requires a new check.
+Ask checks live availability before it saves a new question.
+It uses the producer when available and the List keeper otherwise.
+Ask a follow-up uses the same route and names its recipient on the button.
+An open follow-up puts the item under Producer answering.
+
+The producer starts work in Working.
+After testing, the producer sets Repaired and records one line on how to check the result.
+Needs me shows those instructions with **Works** and **Not fixed**.
+**Works** sets Delivered.
+**Not fixed** sets Working and sends the user's words to the owner and producer.
+
+Review files a Change when the user sends feedback or returns the change to a team.
+**Ask showrunner to check** files a Validation with the showrunner as owner.
+The native record keeps the reply and the source log.
+Standalone change review links file the same reports.
+Review files the List report before it saves the verdict.
+If List filing fails, the user can submit the verdict again.
+The source key identifies one List report across retries.
+If the verdict save fails, the next attempt updates the report with the new verdict words.
+A failed validation shows the validator's words under **Validation result** in the List details.
+
+`investigation.py file` files an Investigation on the List.
+The command prints the native ID for the answer command.
+An interrupted command with the same words resumes the filing until it prints the ID.
+
+Run `the_list.py move-review-waits` from the Morty session to move open Waiting and Validating Review records.
+The command retains the native record and adds `moved to List item <n>` to its log.
+A repeat run uses the saved List number for an interrupted move.
+The command checks the current state while it holds the source lock.
+Native replies appear with the List report and stay out of Review counts and `/next`.
+
 ## Go requests
 
 The List stores a Go request in the item's `asks` field with `kind` set to `go`.
@@ -29,13 +70,14 @@ An older Go ask holds `NoGoDetails.LEGACY`.
 The stored `closed` and `go_id` fields are empty in states that do not use them.
 Only `done` and `refused` store `result` and `result_at`.
 
-## Commands and callers
+### Commands and callers
 
 - `the_list.py ask <item> --kind go --target <staff id> --what <step> --why <reason> --team <staff id> --stops <line> [--command <line>]` opens a Go request.
   The List keeper, the item producer, or the named team that owns the item can open it.
+  The CLI reads the List keeper from `page.list.owner`.
   The existing Go command form without the three new flags still works for producers.
 - The existing Go button calls `give_go` to save the grant. Approval uses the existing Approved button.
-- The Undo handler can call `undo_go` with the current grant ID during the first 10 seconds.
+- `undo_go` reopens the request with the current grant ID during the first 10 seconds.
   Undo clears the grant ID. A check of that ID then fails.
 - `go_check.py <go id>` verifies the target and uses the grant once.
   For new Go grants, the server saves `running` in the List before it returns `go ok`.
@@ -45,10 +87,15 @@ Only `done` and `refused` store `result` and `result_at`.
   The team or the target can save the result. The List records the time in `result_at`.
 - `the_list.py go-close-in-tab <item> <ask>` records the Go that nate gave in the team tab.
   The team or the target can close an open request.
-- The No handler can call `close_go_no` to close an open request.
+- `close_go_no` records a No on an open request.
 - `the_list.py withdraw-ask <item> --ask <ask> --reason <line>` keeps the existing withdrawal path.
 
-The List calls `go_notice.changed` after each saved Go state change. The key is `<item>/<ask>`, such as `L12/A1`.
+A picture answer closes a matching Go request with team details.
+Approval saves `closed_in_tab`. Other answers save `closed_no`.
+Older asks and approval asks keep the picture answer's reference.
+
+The List calls `go_notice.changed` after each saved Go state change.
+The key is `<item>/<ask>`, such as `L12/A1`.
 The List holds the item lock during the call to keep notice order.
-The notice sends on `open` and retires on `given`, `closed_in_tab`, `closed_no`, and `withdrawn`.
 The hook has no delivery implementation yet.
+Its contract calls for a notice on `open` and retirement on `given`, `closed_in_tab`, `closed_no`, and `withdrawn`.

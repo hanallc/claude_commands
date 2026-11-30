@@ -21,7 +21,7 @@ This document describes the implementation and its constraints.
 | `scripts/accounts/login_sittings.py` | Weekly and safety reminders from stored Claude login end dates. |
 | `scripts/accounts/refusals.py` | Provider refusals and the freshness of usage readings. |
 | `scripts/accounts/moves.py` | Move outcomes, waits, assignment routing, and replay evidence. |
-| `scripts/accounts/unit_watchdog.py` | Recovery from pane launch records and fresh session liveness. |
+| `scripts/accounts/unit_watchdog.py` | Recovery on the units group account from fresh session liveness. |
 | `scripts/accounts/outage_alerts.py` | Durable alert claims for retained record-driven restart paths. |
 | `scripts/whoami/agent_accounts.py` | Account identity, Codex homes, worker selection, and credit policy. |
 | `scripts/whoami/note_file.py` | Numbered account notes and the shared notes-folder resolver. |
@@ -456,12 +456,36 @@ Successful Codex recovery clears the flag and broadcasts OFF after the workers a
 Recovery also clears the flag when no Claude assignment fallback was saved.
 An unfinished Claude switch or failed restoration retains the flag until recovery can finish.
 The state context saves each flag change and releases the lock before it starts a separate broadcast unit.
-When the flag goes on, the same step starts `scripts/production/worker_capacity.py stop` as a second transient unit.
-That command stops each Codex worker of every local parent, busy or idle, under the worker's lock, and proves the stop from a new pane observation.
-It ends each open pass of a stopped worker as `canceled`, also for a Codex worker whose pane is already closed.
+When the flag goes on after a refusal, the same step starts `scripts/production/worker_capacity.py stop` as a second transient unit.
+That command uses pane proof to stop the Codex workers of local parents.
+At weekly zero with credits off, the quota pass first checks if it can move the workers to an account with room.
+The quota pass checks every Codex account at weekly zero with credits off.
+The quota pass holds the workers move run lock through each stop.
+It skips the stop if it cannot take the lock without waiting.
+The quota pass checks the current time and saved weekly reading under the state lock.
+On Linux, the stop compares directory identity in the process root.
+It selects Codex processes and their descendants with the matching `CODEX_HOME`.
+If the process omits `CODEX_HOME`, the stop uses that process's `$HOME/.codex`.
+It scans the process table once and skips Claude processes and processes from other users.
+It verifies each pinned process's account home, lifetime, and Codex tree before it sends any signals.
+It sends SIGKILL to each verified process.
+It reports each signal and each signal or exit check failure.
+It reports the number of unverified processes and the first PID for each account.
+One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
+Before the first signal, the quota pass saves the account's staff workers, their open passes, and the selected process lifetimes.
+It holds each available worker lock through the stop.
+It includes workers with busy locks in the cleanup request and continues the stop.
+The quota pass uses Herdr to check process ownership after it sends all signals for all accounts.
+If Herdr cannot prove ownership, the worker stays unresolved for a later pass.
+Each worker's cleanup can start once its recorded processes have exited.
+The cleanup uses pane proof and checks the account, session, and open pass under the worker lock.
+An unknown backend or unreadable pass keeps that worker's request open for a later check.
+The cleanup sends no signals.
+The cleanup records completion after success. A later quota pass retries incomplete cleanup.
+It ends a recorded pass as `canceled`, even when the worker's pane is already closed.
 It closes the pane of a stopped worker when the close checks permit. Claude workers are not touched.
 Each affected director gets one stop report. A worker that is not proved stopped, or a pass that is not canceled, also goes to `faults_to`.
-A live detached run of a stopped worker continues; the report names its result file and its log.
+A live detached run without the stopped account's `CODEX_HOME` can continue. The report names its result file and its log.
 Its result goes to the director: `send.deliver_worker_text` sends the text for a stopped or closed worker to the holder and starts no worker.
 No command starts workers when the flag goes off; the next assign of a director starts its worker.
 
@@ -539,10 +563,13 @@ A session move's opening message selects only its [own worker children](shutdown
 ## Recovery and alert ownership
 
 The unit watchdog reads current names, parents, sessions, and folders from staff.
-It reads the account from the pane launch record and checks current process liveness.
+It restarts a unit on the account selected for the units group and checks current process liveness.
+A unit start that fails during a move starts its recovery at once, with no grace pass.
 It saves pending jobs before it starts detached recovery services.
 Each child resolves the current staff session before resume.
 The watchdog skips a member while an account move holds its row lock.
+A move stops no live unit when the current pane evidence cannot prove its later absence. The unit keeps running and the move reports the reason.
+A unit that stays down after a failed move start sends one alert.
 A queued recovery holds the same row lock through its liveness check and resume.
 Historical jobs remain keyed by session id.
 Account notes keep historical rows without using them as current counts.
@@ -637,7 +664,12 @@ After the weekly reset, a low reading in the new window can show an alert again.
 If a reading has no reset time, Clear keeps the last reset time in the account's clear record.
 The server keeps the clear records in `console/.accounts-quota-cleared.json` under the review root.
 If the file is malformed, the table shows the problem, the sidebar hides the icon and Clear refuses to write.
-The Accounts table shows the account, weekly quota, hourly rate, run-out time, role, next move, reset, and credits.
+The Accounts table shows the account, weekly quota, hourly rate, run-out time, role, next move, reset, credits, and whether credit use is enabled.
+The Enabled column has a switch for each configured Codex account.
+Select the switch or press Space or Enter when it has focus to change credit use.
+The switch shows the requested state while the save runs.
+If a save fails, the switch shows the live state when the server can read it.
+The page status shows the reason for the failure.
 Each role on an account has a row with its color swatch.
 When rows for one account are next to each other, the first row shows the account details.
 When sorting separates those rows, the account details appear at the start of each group.
@@ -678,9 +710,13 @@ The whole-window rate needs a reading at or before the lookback start and a newe
 Saved reading pairs can supply a partial rate when the weekly balance is stale.
 The last known good rate can appear while the current weekly balance is unavailable.
 The **empty at** cell needs a current weekly balance and uses the displayed rate.
-An empty account with a current reading shows a dash and the tooltip **The weekly quota is used up.**
+For Codex with paid credits enabled and a current weekly balance of 0%, both forecast columns use credits.
+The credit rate includes the balance from the usage store at its recorded time.
+A zero credit balance shows a dash and the tooltip **The paid credits are used up.**
+If the forecast uses weekly quota and that balance is zero, the tooltip says **The weekly quota is used up.**
 If the rate is missing, both cells show a dash with an explanation.
-If the quota lasts until the reset, **empty at** shows a dash with that explanation.
+If the forecast reaches or passes the weekly reset, **empty at** shows the date.
+The tooltip says which balance lasts until the reset.
 The page shows times in the user's time zone.
 The Claude expiry push still uses the whole-window rate.
 
