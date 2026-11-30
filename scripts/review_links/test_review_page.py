@@ -10999,7 +10999,9 @@ window.fetch=async(url,options)=>{
  check(scrollY>innerHeight && !current() && copy(panel),'Scrolling away preserves the first fade.');
  firstExit.finish();await firstExit.finished;await nextFrame(2);
  check(!current() && !copy(panel),'The first fade ends while the row is outside the window.');
- scrollTo({top:0,behavior:'instant'});await nextFrame(2);
+ scrollTo({top:0,behavior:'instant'});
+ // The list mounts rows on its scroll event, which can come some frames late under load.
+ for(let frame=0;frame<120 && !current();frame++) await nextFrame(1);
  const remounted=current();
  if(!remounted || remounted===row) throw new Error('The pending row must mount again.');
  const form=await readyReviewCard(remounted);
