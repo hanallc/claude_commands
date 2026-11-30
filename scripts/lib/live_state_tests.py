@@ -448,6 +448,11 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_sender_timeout_kills_a_grandchild_holding_the_output_pipe",
          'status = subprocess.run(["ps", "-p", str(pid), "-o", "stat="],'),
     )),
+    *kept_sites("scripts/review_links/test_browser_test_support.py", Access.PROCESS, Effect.READ,
+                "Read the shared memory files of the process group of a Chrome that the test starts.", (
+        ("test_test_chrome_writes_no_shared_memory_file_to_dev_shm",
+         'for entry in Path("/proc").iterdir():'),
+    )),
     *kept_sites("scripts/test_times/test_module_cost.py", Access.PROCESS, Effect.READ,
                 "Check the state of a child that the module cost fixture starts.", (
         ("test_command_leftover_limit_names_and_stops_a_live_orphan",

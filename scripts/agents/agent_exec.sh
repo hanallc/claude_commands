@@ -117,7 +117,7 @@ agents_exec_main() {
             # An is_error result or errors array gives ERROR: <reason> and exit 1.
             # The output holds the final answer. The log holds the complete event stream.
             program="$(_agents_program claude)" || return 1
-            command=(env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 "$PY" "$script_dir/../lib/nix_env.py" exec "$program" --print)
+            command=(env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 "$PY" "$script_dir/../lib/nix_env.py" exec-claude "$program" --print)
             if [[ "$mode" == "write" ]]; then
                 command+=(--dangerously-skip-permissions)
             else

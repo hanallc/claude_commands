@@ -246,11 +246,13 @@ def run_costs(directory: Path, now: int, sizes: tuple[str, ...], regions: tuple[
     end = datetime.fromtimestamp(now, UTC)
     start = end - timedelta(days=days)
     book = ledger.CostLedger(directory)
-    history = run_cost.read_gate_run_history(book, start, end, home)
+    history = gate_pricing.history
+    evidence = history.evidence
+    runs = history.report.runs
     bills = run_cost.spot_bills(book, start, end, now=now, settlement=settlement,
                                invalid_files=ledger.InvalidChargeFilePolicy.SKIP)
     paid_hourly = run_cost.paid_per_hour(bills)
-    allocations = run_cost.billed_allocations(bills, history.runs)
+    allocations = run_cost.billed_allocations(bills, runs)
     gate_minimum: dict[tuple[str, str], Decimal] = {}
     for variant, price in gate_pricing.prices.items():
         key = variant.region, variant.instance_type
@@ -259,17 +261,17 @@ def run_costs(directory: Path, now: int, sizes: tuple[str, ...], regions: tuple[
     counts = ('type', *regions)
     scopes: list[RunCosts] = []
     for scope in run_cost.scopes():
-        pricing = run_cost.GateRunPricing.from_config(values, gate_pricing.evidence, home, scope.modes)
+        pricing = run_cost.GateRunPricing.from_config(values, evidence, home, scope.modes)
         explanation = (f'USD per {scope.noun}, last {days} days. The estimate uses the lowest deployed zone Spot price '
                        + 'and the median box time, including boot. It adds transfer charges outside the home region. '
-                       + f'Refusal wait ({gate_pricing.evidence.refusal_wait_s:.0f} s each) and extra regional wait cost '
+                       + f'Refusal wait ({evidence.refusal_wait_s:.0f} s each) and extra regional wait cost '
                        + f'{pricing.wait_usd_per_minute} USD/min. Paid: the AWS bill for the type and region, '
                        + 'split between runs by box time. Runs elsewhere: the type has no runs in the region, '
                        + 'so the time comes from the other regions. Runs same vCPUs: the type has no runs, '
                        + 'so the time comes from the types with its vCPU count.')
         estimates: list[Cheapest] = []
         grid: dict[tuple[str, str], Decimal] = {}
-        slow = run_cost.slow_gate_types(gate_pricing.deployed, gate_pricing.evidence, scope.modes, max_gate_minutes)
+        slow = run_cost.slow_gate_types(gate_pricing.deployed, evidence, scope.modes, max_gate_minutes)
         for (region, size), price in gate_minimum.items():
             if (size, region) not in slow:
                 estimate = pricing.estimate(price, size, region)
@@ -286,16 +288,16 @@ def run_costs(directory: Path, now: int, sizes: tuple[str, ...], regions: tuple[
             launched_cells: list[str] = []
             for region in regions:
                 price = minimum.get((region, size))
-                seconds, source = history.evidence.box_seconds(size, region, scope.modes)
+                seconds, source = evidence.box_seconds(size, region, scope.modes)
                 estimate = grid.get((region, size))
                 if estimate is not None:
                     estimates.append(Cheapest(estimate, size, region))
-                here = [run for run in history.runs if (run.instance_type, run.region) == (size, region)]
+                here = [run for run in runs if (run.instance_type, run.region) == (size, region)]
                 scoped = [run for run in here if run.mode in scope.modes]
                 # Allocations split each bill between both kinds, so only the share of the scope's kinds counts here.
                 billed = run_cost.billed_runs(scoped, allocations)
                 paid = paid_hourly.get((size, region))
-                _refusals, refused, launched = history.evidence.refusals_per_launch(size, region, scope.modes)
+                _refusals, refused, launched = evidence.refusals_per_launch(size, region, scope.modes)
                 refused_cells.append(str(refused))
                 launched_cells.append(str(launched))
                 table.append((region, f'{price:.4f}' if price is not None else 'no price', run_minutes(seconds),

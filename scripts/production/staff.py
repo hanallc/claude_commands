@@ -889,6 +889,10 @@ class UnresolvedStaffName(Enum):
     AMBIGUOUS = "ambiguous"
 
 
+# A page shows this in place of a staff id that has no staff row.
+NAME_UNAVAILABLE = "Name unavailable"
+
+
 @dataclass(frozen=True)
 class StaffSnapshot:
     rows: tuple[StaffRow, ...]
@@ -949,6 +953,13 @@ class StaffSnapshot:
 
     def parent_of(self, row: StaffRow) -> StaffRow | None:
         return self.by_id(row.parent.id) if isinstance(row.parent, ReportsTo) else None
+
+    def page_name(self, identity: str, unavailable: str = NAME_UNAVAILABLE) -> str:
+        """Name a member for a page. A staff id with no row shows `unavailable`, never the id code."""
+        member = self.by_id(StaffId(identity))
+        if member is not None:
+            return member.name
+        return unavailable if _valid_id(identity) else identity
 
     def qualified_name(self, row: StaffRow) -> str:
         names = [row.name]
