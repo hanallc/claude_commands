@@ -352,7 +352,7 @@ linus 19:24 EST 11-29 (first in line): `test_serve.py` `test_new_item_publishes_
 
 Dropped 11-29 21:21 EST. origin/linus 61a7e8f690 records each packed snapshot, so the reply check finds a superseded version. The merge of origin/linus into raceitem (6f40e5f5eb) has the tree of origin/linus, so phase 31 adds no change.
 
-### Phase 32 — Messages to a producer arrive in groups (List 773)  · status: todo
+### Phase 32 — Messages to a producer arrive in groups (List 773)  · status: in merge run (tip 22ddf73d9a)
 
 nate 11-29 23:39 and 23:40 EST, through morty and linus. Normal messages to a producer wait and arrive together as one delivery. The wait is a config value of 15 minutes. An urgent message arrives at once. Each input nate types in that producer tab starts the wait again. The grouping is always on. The separate message hold of the ad hoc review goes away, so one process remains. The skills that describe messages to producers describe the new way.
 
@@ -374,7 +374,7 @@ Constraints from efficiency (23:56 EST):
 - A group or timer delivery to a paused producer goes into the pause hold, under `pause_lock`, through the same gate.
 - An urgent message to a paused producer waits in the pause hold.
 
-### Phase 33 — Cheaper starts for send, worktrees, scratch_guard and worker_panes (costprobe, List 779)  · status: todo
+### Phase 33 — Cheaper starts for send, worktrees, scratch_guard and worker_panes (costprobe, List 779)  · status: sent to linus (tip 9a9cf39bac)
 
 linus 05:33 EST Nov 30 (List 779): judge the 10 postmaster-costprobe commits and send one tip joined with origin/linus. The work started Nov 29 01:49 EST as test-time work with no plan phase; this heading records it.
 
