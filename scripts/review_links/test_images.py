@@ -892,7 +892,11 @@ class ImagesTests(ImagesFixture):
   form.elements.feedback.value='Keep my words.';
   const approval=form.querySelector('[value="approved"]');
   approval.click();
-  await new Promise(resolve=>requestAnimationFrame(resolve));
+  const end=performance.now()+8000;
+  while(!window.top.document.querySelector('[data-send-undo]')?.getAnimations().length){
+   if(performance.now()>end) throw new Error('The Undo toast did not show.');
+   await new Promise(resolve=>setTimeout(resolve,20));
+  }
   window.top.document.querySelector('[data-send-undo]').getAnimations()[0].finish();
   await checking.promise;
   if(card.getClientRects().length || !approval.disabled)
