@@ -216,17 +216,34 @@ class StoredWorkerRoleTests(unittest.TestCase):
 
 
 class ProductionPathsTests(unittest.TestCase):
+    def test_default_production_scope_includes_builds_linus_and_sdlc(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(isolated_staff_file(root / "staff.json", {}))
+        folders: set[Path] = set()
+        for name in ("builds", "linus", "sdlc"):
+            checkout = root / name
+            _ = subprocess.run(["git", "init", "--quiet", f"--initial-branch={name}", str(checkout)],
+                               capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+            document = checkout / "docs/plans" / f"{name}-production.md"
+            document.parent.mkdir(parents=True)
+            _ = document.write_text("# Production\n")
+            _ = recorded_showrunner(name, document)
+            folders.add(checkout)
+        scope = outcomes.default_sources().production_docs
+        owners = tuple(outcomes.production_owners(scope, staff.snapshot()))
+        self.assertEqual({owner.name for owner in owners}, {"builds", "linus", "sdlc"})
+        self.assertEqual({folder for owner in owners for folder in outcomes.production_paths(owner)}, folders)
+
     def test_production_documents_contribute_repositories_and_worktrees(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        document = Path(directory.name) / "sample-production.md"
+        checkout = Path(directory.name) / "showrunner"
+        document = checkout / "sample-production.md"
         branch_worktree = Path(directory.name) / "worktree"
-        result = subprocess.run(
-            ["git", "init", "--quiet", str(branch_worktree)],
-            capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        _ = document.write_text("# Production\n\n- **Repository:** `/repo/main`\n", encoding="utf-8")
+        for folder in (checkout, branch_worktree):
+            _ = subprocess.run(["git", "init", "--quiet", "--initial-branch=main", str(folder)],
+                               capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = document.write_text("# Production\n", encoding="utf-8")
         with isolated_staff_file(Path(directory.name) / "staff.json", {}):
             owner = fixture_member("showrunner", name="sample", doc=staff.LiveDoc(remote.local_machine(), document))
             _ = fixture_member("unit", name="a", parent=owner.id,
@@ -235,10 +252,10 @@ class ProductionPathsTests(unittest.TestCase):
             self.assertEqual(tuple(outcomes.production_owners(document.parent / "other", staff.snapshot())), ())
             self.assertEqual(
                 outcomes.production_paths(owner),
-                (Path("/repo/main"), branch_worktree),
+                (checkout, branch_worktree),
             )
 
-    def test_staff_worktree_finds_the_repository_despite_a_stale_header(self) -> None:
+    def test_staff_worktree_shares_the_showrunner_repository(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
@@ -252,8 +269,8 @@ class ProductionPathsTests(unittest.TestCase):
             ["git", "-C", str(repository), "worktree", "add", "--quiet", "-b", "unit", str(worktree)],
         ):
             _ = subprocess.run(command, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
-        document = root / "sample-production.md"
-        _ = document.write_text("# Production\n\n- **Repository:** `/wrong/header`\n", encoding="utf-8")
+        document = repository / "sample-production.md"
+        _ = document.write_text("# Production\n", encoding="utf-8")
         _ = self.enterContext(isolated_staff_file(Path(directory.name) / "staff.json", {}))
         owner = recorded_showrunner("fixture-owner", document)
         _ = fixture_member("unit", name="a", parent=owner.id,
@@ -574,10 +591,10 @@ class OutcomeTests(OutcomeFixture):
         _ = self.git(second_repo, "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m",
                      "checkpoint(fixture-plan): phase 6 — Other repository")
         second = self.git(second_repo, "rev-parse", "HEAD")
-        _ = (self.production_docs / "fixture-production.md").write_text(
-            f"- **Repository:** `{second_repo}`\n",
-            encoding="utf-8")
-        owner = recorded_showrunner("second-owner", self.production_docs / "fixture-production.md")
+        _ = self.git(self.production_docs, "init", "--quiet", "--initial-branch=production")
+        document = self.production_docs / "fixture-production.md"
+        _ = document.write_text("# Production\n", encoding="utf-8")
+        owner = recorded_showrunner("second-owner", document)
         _ = fixture_member("unit", name="second", parent=owner.id,
                            worktree=staff.PresentWorktree(remote.local_machine(), second_repo))
         _ = fixture_member("unit", name="first", parent=owner.id,
@@ -621,6 +638,7 @@ class OutcomeTests(OutcomeFixture):
 
     def test_removed_worktree_named_by_production_doc_leaves_checkpoints_ready(self) -> None:
         commit_id = self.commit("checkpoint(fixture-plan): phase 6 — Outcomes")
+        _ = self.git(self.production_docs, "init", "--quiet", "--initial-branch=production")
         _ = (self.production_docs / "fixture-production.md").write_text(
             "# Production\n", encoding="utf-8")
         owner = fixture_member("showrunner", name="fixture",

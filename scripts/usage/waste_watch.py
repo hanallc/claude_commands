@@ -370,7 +370,8 @@ def default_store(db: Path) -> bool:
     return db.absolute() == collect.store_path().absolute()
 
 
-def watch(db: Path, production_docs: Path, *, now: datetime | None = None, dry_run: bool | None = None) -> None:
+def watch(db: Path, production_docs: outcomes.ProductionScope, *,
+          now: datetime | None = None, dry_run: bool | None = None) -> None:
     """Alert each unit over a threshold in the last 2 hours, at most once per unit per 6 hours.
 
     `dry_run` None sends only for the default store; dry runs print, write no state and ignore the 6 hours.
