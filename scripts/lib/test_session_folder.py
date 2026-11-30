@@ -1,5 +1,6 @@
 """Test the session folder: its name, a live clash, the index link and its restore."""
 
+import json
 import os
 import tempfile
 import subprocess
@@ -65,6 +66,8 @@ class SessionFolderTests(unittest.TestCase):
                     prior = session_folder.claude_launch(["--session-id", "prior"])
                     with session_folder.prepare_launch(prior, environment, cwd, member=Member("m1", expected)) as saved:
                         environment = saved.copy()
+                    _ = (root / expected / session_folder.LEGACY_RECORD).write_text(
+                        json.dumps({"owner": "old-owner", "session_id": "old-session"}), encoding="utf-8")
                 if case in ("saved", "same session", "legacy member"):
                     if case == "legacy member":
                         existing = root / "verify"
@@ -73,7 +76,10 @@ class SessionFolderTests(unittest.TestCase):
                         existing = root / expected
                         record = session_folder.FolderRecord(owner="next", session_id="next")
                     existing.mkdir()
-                    session_folder.write_record(existing, record)
+                    if case == "legacy member":
+                        _ = (existing / session_folder.LEGACY_RECORD).write_text(json.dumps(record), encoding="utf-8")
+                    else:
+                        session_folder.write_record(existing, record)
                     if case == "saved":
                         session_folder.link(root, launch.session_id, existing)
                     else:
@@ -200,6 +206,7 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
                         self.assertEqual(Path(two["TMPDIR"]), root / "verify-2")
                         self.assertEqual(session_folder.launch_folder(Member("m3", "verify"), "c"), root / "verify-3")
                 third = session_folder.claude_launch(["--session-id", identity])
+                (root / "verify").rmdir()
                 with session_folder.prepare_launch(third, {}, root / "verify", member=claimant) as folder:
                     self.assertEqual(Path(folder["TMPDIR"]), root / expected)
                 self.assertEqual(session_folder.read_record(root / "verify"),
@@ -258,7 +265,6 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
         launch = session_folder.claude_launch(["--session-id", "abc"])
         with session_folder.prepare_launch(launch, {}, self.root) as prepared:
             folder = Path(prepared["TMPDIR"])
-            (folder / session_folder.RECORD).unlink()
             folder.rmdir()
             self.member = Member("m1", "renamed")
             session_folder.restore("abc")

@@ -1625,11 +1625,13 @@ def _exec_codex_account(label: str, arguments: list[str], *, account_config: con
     account_config = read_account_settings(account_config)
     if arguments[:1] == ["update"]:
         return _update_codex(arguments, account_config=account_config)
+    override = os.environ.get("CODEX_BIN", "")
+    program = _launch_program("codex", os.environ, override=override) if override else ""
     selected_label = role_account("workers").label if label == "workers" else label
     target = check_codex_target(selected_label, accounts_home() / ".codex")
     environment = launch_shell_environment(Path.cwd())
     environment["CODEX_HOME"] = str(target.home)
-    return _exec_agent("codex", _launch_program("codex", environment), arguments, models_registry.agent_environment(environment))
+    return _exec_agent("codex", program or _launch_program("codex", environment), arguments, models_registry.agent_environment(environment))
 
 
 @dataclass(frozen=True)
@@ -1758,9 +1760,9 @@ def _exec_bare(tool: Literal["claude", "codex"], arguments: list[str]) -> int:
     return _exec_agent(tool, _launch_program(tool, environment), arguments, models_registry.agent_environment(environment))
 
 
-def _launch_program(tool: Literal["claude", "codex"], environment: dict[str, str]) -> str:
+def _launch_program(tool: Literal["claude", "codex"], environment: Mapping[str, str], *, override: str = "") -> str:
     try:
-        return resolve_program(tool, environment=environment)
+        return resolve_program(tool, environment=environment, override=override)
     except OSError as error:
         raise AccountsError(f"accounts: could not start {tool}: {error}") from error
 

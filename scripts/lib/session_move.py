@@ -227,9 +227,11 @@ class DestinationNames:
                 return
             record = (session_folder.staff_folder_record(name.owner, session_id) if name.rule is NamingRule.STAFF
                       else session_folder.FolderRecord(owner=name.owner, session_id=session_id))
-            with child_directory(root_fd, name.folder.name, create=True, mount=mount, on_write=writes.begin) as folder:
+            record_path = session_folder.record_path(name.folder)
+            with (child_directory(root_fd, name.folder.name, create=True, mount=mount, on_write=writes.begin),
+                  child_directory(root_fd, session_folder.HOLDS, create=True, mount=mount, on_write=writes.begin) as holds):
                 writes.begin()
-                write_record_at(folder, session_folder.RECORD, record)
+                write_record_at(holds, record_path.name, record)
             if isinstance(name.index_update, StaleSessionIndex):
                 temporary = temporary_record_name(session_id)
                 unlink_at(index, temporary)
@@ -1678,15 +1680,24 @@ def finish_copy(job: MoveJournal, verified: VerifiedCopy | MergePlan, source: in
 
 
 def read_folder_owner(root_fd: int, folder: Path, target: Path) -> session_folder.FolderRecord | None:
-    mount = mount_identity(root_fd)
-    with child_directory(root_fd, folder.name, mount=mount) as owner_folder:
-        info = stat_at(owner_folder, session_folder.RECORD)
-        if info is not None and not stat.S_ISREG(info.st_mode):
+    def checked_record(directory: int, name: str, info: os.stat_result) -> session_folder.FolderRecord:
+        if not stat.S_ISREG(info.st_mode):
             raise MoveRefused(f"destination conflict at {target}: invalid session owner record")
-        record = session_folder.read_record(folder)
-        if info is not None and record is None:
+        record = session_folder.read_record_at(Path(name), directory=directory)
+        if record is None:
             raise MoveRefused(f"destination conflict at {target}: cannot read the session owner record")
-    return record
+        return record
+
+    mount = mount_identity(root_fd)
+    record_path = session_folder.record_path(folder)
+    with child_directory(root_fd, folder.name, mount=mount) as owner_folder:
+        with destination_parent(root_fd, folder.parent, record_path, create=False) as holds:
+            info = stat_at(holds, record_path.name)
+            if info is not None:
+                return checked_record(holds, record_path.name, info)
+        legacy = session_folder.LEGACY_RECORD
+        info = stat_at(owner_folder, legacy)
+        return checked_record(owner_folder, legacy, info) if info is not None else None
 
 
 def require_merge_owner(root_fd: int, root: Path, move: PlannedCopy, rule: NamingRule) -> None:
@@ -1725,9 +1736,9 @@ def check_destination(root_fd: int, root: Path, move: PlannedCopy, name: Session
                                 create=False, check_write=True) as index:
             if isinstance(name.index_update, StaleSessionIndex):
                 check_record_writes(index, root / session_folder.INDEX, name.session_id)
-        with destination_parent(root_fd, root, name.folder / session_folder.RECORD,
-                                create=False, check_write=True) as folder:
-            check_record_writes(folder, name.folder, session_folder.RECORD)
+        record_path = session_folder.record_path(name.folder)
+        with destination_parent(root_fd, root, record_path, create=False, check_write=True) as holds:
+            check_record_writes(holds, record_path.parent, record_path.name)
     return destination
 
 

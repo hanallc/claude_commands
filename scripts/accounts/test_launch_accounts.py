@@ -265,7 +265,7 @@ class ExecLaunchShellTests(unittest.TestCase):
                         folder = resolved_environment.pop(session_folder.FOLDER_ENV)
                         self.assertEqual(temporary, session_root / folder)
                         self.assertEqual(session_folder.folder_for(session_root, str(self.launch_id)), temporary)
-                    resolve.assert_called_once_with(tool, environment=resolved_environment)
+                    resolve.assert_called_once_with(tool, environment=resolved_environment, override="")
                     self.assertEqual(shell["CLAUDE_CONFIG_DIR"], "wrong")
                     self.assertNotIn("FROM_SHELL", os.environ)
 
@@ -337,6 +337,21 @@ class ExecLaunchShellTests(unittest.TestCase):
                 self.assertEqual(self.run_exec(label), (0, "", ""))
                 ensure.assert_called_once_with(self.folder, os.environ)
                 self.assertEqual(launch.call_args.args[:2], (program, [program, *self.launch_arguments(tool, ["argument with spaces"])]))
+
+    def test_numbered_codex_uses_the_callers_override_before_loading_the_shell(self) -> None:
+        default = fixtures.installed_program(self.home, "codex")
+        override = fixtures.installed_program(self.root / "overrides", "custom-codex")
+        caller = {"CODEX_BIN": Path(override).name, "PATH": str(Path(override).parent)}
+        shell = {**os.environ, "CODEX_BIN": default, "PATH": str(Path(default).parent), "IN_NIX_SHELL": "impure"}
+        for label in ("codex2", "workers"):
+            with (self.subTest(label=label), patch.dict(os.environ, caller),
+                  patch.object(self.loader, "ensure", return_value=fixtures.FakeLoadedShell(shell, self.folder / ".envrc")),
+                  patch.object(os, "execvpe") as launch):
+                self.assertEqual(self.run_exec(label), (0, "", ""))
+                program, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
+                self.assertEqual((program, argv), (override, [override, "argument with spaces"]))
+                self.assertEqual(environment["CODEX_HOME"], str(self.home / ".codex2"))
+                self.assertEqual(environment["IN_NIX_SHELL"], "impure")
 
     def test_account_and_bare_exec_skip_launchers_and_start_the_installed_program(self) -> None:
         launchers = Path(accounts.__file__).resolve().parent / "bin"

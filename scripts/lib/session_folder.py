@@ -8,7 +8,7 @@ A name gets `-2`, `-3` and so on only while a live session holds the plain name 
 2026-11-15).
 
 The same staff member can reuse its folder for a new conversation. This keeps the unit's run folder in place.
-`.session.json` names the owner and the latest session ID. The index links a session ID to a folder name.
+The record in `.holds` names the owner and the latest session ID. The index links a session ID to a folder name.
 The launcher checks the folder record before it uses an index link.
 
 The launcher sets TMPDIR and CLAUDE_SESSION_FOLDER before Claude Code starts.
@@ -46,7 +46,7 @@ FORMER_ROOT_ENV = "SESSION_FORMER_ROOT"
 FORMER_ROOT = Path("/tmp/claude/session")
 # Set by a launcher to the folder name it made; read by the session-start hook.
 FOLDER_ENV = "CLAUDE_SESSION_FOLDER"
-RECORD = ".session.json"
+LEGACY_RECORD = ".session.json"
 INDEX = ".id"
 LOCK = ".lock"
 HOLDS = ".holds"
@@ -134,9 +134,15 @@ def member_of(session_id: str) -> Member | None:
     return member_for(row, record) if row is not None else None
 
 
-def read_record(folder: Path) -> FolderRecord | None:
+def record_path(folder: Path) -> Path:
+    return folder.parent / HOLDS / f"{folder.name}.json"
+
+
+def read_record_at(path: Path, *, directory: int | None = None) -> FolderRecord | None:
     try:
-        raw = cast(object, json.loads((folder / RECORD).read_text(encoding="utf-8")))
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, encoding="utf-8") as source:
+            raw = cast(object, json.load(source))
     except (OSError, ValueError):
         return None
     if not isinstance(raw, dict):
@@ -149,6 +155,11 @@ def read_record(folder: Path) -> FolderRecord | None:
     if fields.get("staff_owner") is True:
         record["staff_owner"] = True
     return record
+
+
+def read_record(folder: Path) -> FolderRecord | None:
+    path = record_path(folder)
+    return read_record_at(path if os.path.lexists(path) else folder / LEGACY_RECORD)
 
 
 def _staff_owned(record: FolderRecord) -> bool:
@@ -175,9 +186,21 @@ def session_folders(root: Path) -> list[SessionFolder]:
 
 
 def write_record(folder: Path, record: FolderRecord) -> None:
-    temporary = folder / f"{RECORD}.{os.getpid()}"
-    _ = temporary.write_text(json.dumps(record) + "\n", encoding="utf-8")
-    os.replace(temporary, folder / RECORD)
+    name = record_path(folder).name
+    temporary = f".{name}.{os.getpid()}"
+    holds = _open_holds(folder, create=True)
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+        fd = os.open(temporary, flags, 0o600, dir_fd=holds)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                _ = output.write(json.dumps(record) + "\n")
+            os.replace(temporary, name, src_dir_fd=holds, dst_dir_fd=holds)
+        except BaseException:
+            os.unlink(temporary, dir_fd=holds)
+            raise
+    finally:
+        os.close(holds)
 
 
 @contextmanager
@@ -230,13 +253,17 @@ class FolderHold(Enum):
     ABSENT = "the folder has no lock file"
 
 
-def _take_hold(folder: Path, *, create: bool) -> int | FolderHold:
+def _open_holds(folder: Path, *, create: bool) -> int:
     directory = folder.parent / HOLDS
     if create:
         directory.mkdir(mode=0o700, exist_ok=True)
+    return os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def _take_hold(folder: Path, *, create: bool) -> int | FolderHold:
     flags = os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if create else 0)
     try:
-        holds = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        holds = _open_holds(folder, create=create)
         try:
             fd = os.open(f"{folder.name}.lock", flags, 0o600, dir_fd=holds)
         finally:
@@ -271,19 +298,25 @@ def _folder_candidates(root: Path, base: str, *, deadline: float = math.inf) -> 
         number += 1
 
 
-def _claim_allowed(record: FolderRecord | None, claimant: FolderRecord, hold: int | FolderHold) -> bool:
-    if hold is FolderHold.BUSY:
-        return False
-    if record is None:
-        return True
-    if _staff_owned(record) and (not _staff_owned(claimant) or claimant["owner"] != record["owner"]):
-        return False
-    return hold is not FolderHold.ABSENT or record["session_id"] == claimant["session_id"]
-
-
 class FolderSelection(Enum):
     CALLER = "choose a folder for the caller"
     SESSION_MOVE = "preserve the recorded session"
+
+
+def _claim_allowed(folder: Path, claimant: FolderRecord, hold: int | FolderHold,
+                   selection: FolderSelection = FolderSelection.CALLER) -> bool:
+    if hold is FolderHold.BUSY:
+        return False
+    path = record_path(folder)
+    current = os.path.lexists(path)
+    record = read_record_at(path if current else folder / LEGACY_RECORD)
+    if record is None:
+        return not current
+    if _staff_owned(record) and (not _staff_owned(claimant) or claimant["owner"] != record["owner"]):
+        return False
+    if not current or hold is FolderHold.ABSENT or selection is FolderSelection.SESSION_MOVE:
+        return record["session_id"] == claimant["session_id"]
+    return True
 
 
 def select_folder(root: Path, base: str, claimant: FolderRecord, *,
@@ -293,17 +326,13 @@ def select_folder(root: Path, base: str, claimant: FolderRecord, *,
         hold = _take_hold(folder, create=False)
         if isinstance(hold, int):
             os.close(hold)
-        record = read_record(folder)
-        if (selection is FolderSelection.SESSION_MOVE and record is not None
-                and record["session_id"] != claimant["session_id"]):
-            continue
-        if _claim_allowed(record, claimant, hold):
+        if _claim_allowed(folder, claimant, hold, selection):
             return folder
     raise AssertionError("folder candidates ended")
 
 
 def _save_folder(root: Path, folder: Path, record: FolderRecord) -> None:
-    if read_record(folder) != record:
+    if read_record_at(record_path(folder)) != record:
         write_record(folder, record)
     session_id = record["session_id"]
     if folder_for(root, session_id) != folder:
@@ -449,7 +478,7 @@ def _prepare_launch(root: Path, launch: ClaudeLaunch, environment: dict[str, str
         for folder in _launch_candidates(root, resolved_member, session_id, cwd, environment, deadline):
             _check_selection_deadline(deadline)
             hold = _take_hold(folder, create=False)
-            if not _claim_allowed(read_record(folder), claimant, hold):
+            if not _claim_allowed(folder, claimant, hold):
                 if isinstance(hold, int):
                     os.close(hold)
                 continue
@@ -523,12 +552,19 @@ def restore(session_id: str) -> None:
                 folder = root / name
                 if name and not name.startswith(".") and Path(name).name == name:
                     if not os.path.lexists(folder):
-                        owner = member_of(session_id)
-                        folder.mkdir(mode=0o700)
-                        record = (staff_folder_record(owner.id, session_id) if owner is not None
-                                  else FolderRecord(owner=session_id, session_id=session_id))
-                        write_record(folder, record)
-                        return
+                        path = record_path(folder)
+                        if os.path.lexists(path):
+                            record = read_record_at(path)
+                            if record is not None and record["session_id"] == session_id:
+                                folder.mkdir(mode=0o700)
+                                return
+                        else:
+                            owner = member_of(session_id)
+                            record = (staff_folder_record(owner.id, session_id) if owner is not None
+                                      else FolderRecord(owner=session_id, session_id=session_id))
+                            folder.mkdir(mode=0o700)
+                            write_record(folder, record)
+                            return
                     if _indexed_folder(root, session_id) is not None:
                         return
         folder = former_folder(session_id)

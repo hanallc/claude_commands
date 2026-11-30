@@ -2970,6 +2970,7 @@ class Herdr:
                       source: ClaudePaneLaunch | ClaudePaneData, deadline: float) -> None:
         """Start Claude in the pane and observe its composer or command exit."""
         with operation_deadline.within(deadline):
+            program = nix_env.caller_claude_program("claude")
             member = source.member if isinstance(source, ClaudePaneLaunch) else self._claude_pane_member(name, arguments)
             terminal = source.terminal if isinstance(source, ClaudePaneLaunch) else ""
             agent_name = _agent_name(name)
@@ -2988,7 +2989,7 @@ class Herdr:
             member_args = ["--member", member.id, member.name] if isinstance(member, session_folder.Member) else []
             helper = str(Path(nix_env.__file__).resolve())
             marker = "herdr-exit-" + secrets.token_hex(8)
-            self.run_in_pane(pane, [helper, "exec-claude", "--prepared", *member_args, "--", "claude", *arguments],
+            self.run_in_pane(pane, [helper, "exec-claude", "--prepared", *member_args, "--", program, *arguments],
                              terminal=terminal, exit_marker=marker)
             while True:
                 try:

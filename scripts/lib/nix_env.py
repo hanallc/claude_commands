@@ -264,6 +264,15 @@ def _load_envrc(directory: Path, envrc: Path, environment: dict[str, str], comma
     return Loaded(environment, envrc)
 
 
+def caller_claude_program(program: str) -> str:
+    """Resolve the caller's override with its current PATH."""
+    from scripts.lib.agent_program import resolve_program
+
+    override = os.environ.get("CLAUDE_BIN")
+    tool = "claude"
+    return resolve_program(tool, override=override) if override else program
+
+
 def main(arguments: list[str]) -> int:
     if len(arguments) == 2 and arguments[0] == "ensure" and arguments[1]:
         outcome = ensure(Path(arguments[1]))
@@ -298,6 +307,12 @@ def _exec(arguments: list[str]) -> int:
             print("nix_env: --prepared requires -- PROGRAM [ARGS...]", file=sys.stderr)
             return 2
         options = options[1:]
+        if options[0] == "claude":
+            try:
+                options[0] = caller_claude_program(options[0])
+            except OSError as error:
+                print("nix_env: " + last_line(str(error), type(error).__name__), file=sys.stderr)
+                return 1
     program, *options = options
     if not Path(program).is_absolute() and not (prepared and program == "claude"):
         print("nix_env: exec requires an absolute program path", file=sys.stderr)

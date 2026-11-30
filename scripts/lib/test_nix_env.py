@@ -218,6 +218,15 @@ class EnsureTests(NixFixture):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout), [str(session_root / name), name])
 
+        override = self.bin / "custom-claude"
+        self.script(override, 'import json, os, sys\nprint(json.dumps([sys.argv[1:], os.environ["TMPDIR"]]))\n')
+        result = self.cli("exec-claude", "--prepared", "--member", "member-id", "worker name", "--", "claude",
+                          "--session-id", "conversation-worker-name", "argument with spaces",
+                          extra={"CLAUDE_BIN": override.name})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout),
+                         [["--session-id", "conversation-worker-name", "argument with spaces"], str(session_root / "worker-name")])
+
     def test_cli_exec_names_the_resolved_loaded_envrc(self) -> None:
         target = self.envrc(self.home / "rust/source")
         (self.work / ".envrc").symlink_to(target)

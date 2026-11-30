@@ -3711,9 +3711,12 @@ class LaunchDestinationTests(StaffTestCase):
         _ = program.write_text(f"""#!{sys.executable}
 import json, os, sys
 with open({str(published)!r}, 'w') as output:
-    json.dump([os.getcwd(), dict(os.environ), sys.argv[1:]], output)
+    json.dump([os.getcwd(), dict(os.environ), sys.argv[1:], __file__], output)
 """)
         program.chmod(0o700)
+        override = self.root / "overrides" / "custom-claude"
+        override.parent.mkdir()
+        _ = shutil.copy2(program, override)
 
         def report(*arguments: str) -> dict[str, object]:
             if arguments == ("pane", "list"):
@@ -3742,7 +3745,11 @@ with open({str(published)!r}, 'w') as output:
                         _ = subprocess.run([sys.executable, *command], cwd=cwd, env=environment,
                                            check=True, capture_output=True, timeout=5)
 
-                with (patch.object(herdr, "open_tab", return_value="unit-pane"),
+                caller_override = ({"CLAUDE_BIN": override.name,
+                                    "PATH": str(override.parent) + os.pathsep + os.environ.get("PATH", os.defpath)}
+                                   if case == "member" else {})
+                with (patch.dict(os.environ, caller_override),
+                      patch.object(herdr, "open_tab", return_value="unit-pane"),
                       patch.object(herdr.Herdr, "run_in_pane", side_effect=run_in_shell) as shell,
                       patch.object(herdr.Herdr, "result", side_effect=report),
                       patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")),
@@ -3755,9 +3762,10 @@ with open({str(published)!r}, 'w') as output:
                 direct.assert_not_called()
                 self.assertFalse(any(call.args[1][0] == "export" for call in shell.call_args_list))
                 run.assert_any_call("agent", "rename", "unit-pane", name)
-                shell_cwd, claude_env, seen_args = cast(tuple[str, dict[str, str], list[str]],
-                                                       json.loads(published.read_text()))
+                shell_cwd, claude_env, seen_args, binary = cast(tuple[str, dict[str, str], list[str], str],
+                                                               json.loads(published.read_text()))
                 self.assertEqual(shell_cwd, str(cwd))
+                self.assertEqual(Path(binary), override if caller_override else program)
                 if case == "missing root":
                     self.assertNotIn(session_folder.FOLDER_ENV, claude_env)
                     self.assertEqual(claude_env["TMPDIR"], str(self.root))
@@ -3770,8 +3778,9 @@ with open({str(published)!r}, 'w') as output:
                 self.assertEqual(claude_env["TMPDIR"], str(folder))
                 self.assertEqual(claude_env[session_folder.FOLDER_ENV], name)
                 self.assertEqual(session_folder.folder_for(session_root, identity), folder)
-                self.assertEqual(session_folder.read_record(folder),
-                                 {"owner": identity if case == "unowned" else str(member.id), "session_id": identity})
+                record = (session_folder.FolderRecord(owner=identity, session_id=identity) if case == "unowned"
+                          else session_folder.FolderRecord(owner=str(member.id), session_id=identity, staff_owner=True))
+                self.assertEqual(session_folder.read_record(folder), record)
 
     def test_failed_claude_trust_write_prints_one_anomaly_and_does_not_start(self) -> None:
         account = self.root / "broken-account"

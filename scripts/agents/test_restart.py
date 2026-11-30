@@ -950,9 +950,9 @@ class MixedRestartTests(ShutdownTestCase):
                     launches.append(pane)
                     start(pane, ["claude", *prepared.arguments])
                 elif tokens[0] == "eval":
-                    exports = shlex.split(tokens[1])
-                    if "export" in exports:
-                        shell_env[pane] = dict(value.split("=", 1) for value in exports[exports.index("export") + 1:])
+                    _, setup, assignments = tokens[1].rpartition(" && export ")
+                    if setup:
+                        shell_env[pane] = dict(value.split("=", 1) for value in shlex.split(assignments))
             elif action == ["agent", "start"]:
                 pane = arguments[arguments.index("--pane") + 1]
                 kind = arguments[arguments.index("--kind") + 1]
@@ -1100,11 +1100,12 @@ class MixedRestartTests(ShutdownTestCase):
                 options = (["--only", ",".join(str(row.id) for row in workers)] if role_case == "selected" else [])
                 self.assertEqual(shutdown.main([command, "--all", *options]), 0, errors.getvalue())
             launched_sessions = {cast(dict[str, object], panes[pane]["agent_session"])["value"] for pane in launches}
+            report = output.getvalue() + errors.getvalue()
             if role_case:
                 expected_restarts = workers[1:] if role_case == "selected" else [show, other, owner, workers[1]]
                 self.assertEqual(live["w1:p4"], 991104)
                 self.assertNotIn(991104, signals)
-                self.assertEqual(launched_sessions, {row.current_session for row in expected_restarts}, errors.getvalue())
+                self.assertEqual(launched_sessions, {row.current_session for row in expected_restarts}, report)
                 self.assertEqual(shutdown_record.read(), [])
                 self.assertEqual(errors.getvalue(), "")
                 (anomaly,) = [line for line in output.getvalue().splitlines() if " / impl:" in line]
@@ -1118,7 +1119,7 @@ class MixedRestartTests(ShutdownTestCase):
                 continue
             self.assertCountEqual([identity for identity, text in messages if "Continue where you stopped." in text],
                                   [show.id, other.id, owner.id] if command == "restart" else [],
-                                  errors.getvalue())
+                                  report)
             if surviving:
                 self.assertNotIn(workers[0].current_session, launched_sessions, errors.getvalue())
                 self.assertTrue((proc / "991104/stat").exists())

@@ -1394,7 +1394,7 @@ finally:
         def resume_during_index_write(parent: int, name: str, value: object) -> None:
             nonlocal registry
             write_record(parent, name, value)
-            if name == session_folder.RECORD:
+            if name == session_folder.record_path(folder).name:
                 registry = resumed
 
         with (mock.patch.object(session_records, "read_registry", side_effect=lambda: registry),

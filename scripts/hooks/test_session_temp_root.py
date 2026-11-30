@@ -91,7 +91,7 @@ class SessionTempRootTests(unittest.TestCase):
                 self.assertEqual(environment["TMPDIR"], str(made))
             self.assertFalse(env_file.exists())
             self.assertEqual(session_folder.folder_for(made.parent, "new-id"), made)
-            record = cast(object, json.loads((made / ".session.json").read_text()))
+            record = cast(object, json.loads((made.parent / ".holds" / "verify.json").read_text()))
             self.assertEqual(record, {"owner": "member-1", "session_id": "new-id"})
 
     def test_a_bad_session_id_or_no_env_file_does_nothing(self) -> None:

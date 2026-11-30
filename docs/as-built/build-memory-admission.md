@@ -2100,6 +2100,10 @@ Claude Code puts its `claude-<uid>` scratch tree in that folder.
 
 Each launcher takes an exclusive lock on `<session root>/.holds/<folder name>.lock` before it starts Claude.
 The lock file stays in place if the session folder is deleted or restored.
+`<session root>/.holds/<folder name>.json` keeps the folder owner and session ID.
+Removing the session folder leaves its owner in place.
+The launcher checks the old in-folder record only if the new record is absent.
+The old record reserves the folder for its recorded session during cutover.
 Foreground launchers pass the lock descriptor to Claude across exec.
 The kernel releases the lock when the last process with that descriptor exits.
 A detached child that keeps the descriptor makes the folder look held after Claude exits.
@@ -2115,6 +2119,9 @@ The launcher uses the normal folder name when Claude selects the ID.
 
 Herdr runs `nix_env.py exec-claude` in the pane and passes the member as an argument.
 The helper uses the pane's environment and working folder.
+The Claude helper resolves `CLAUDE_BIN` with the caller's `PATH` when it receives the name `claude`.
+Herdr passes the resolved override to the helper when the caller sets `CLAUDE_BIN`.
+Numbered Codex starts resolve `CODEX_BIN` with the caller's `PATH` before they load the launch shell.
 Staff admission allows one live launch for each member.
 This protects background workers because `--bg` starts them without the folder descriptor.
 A new worker uses its launch ID to reserve the folder until staff publishes the worker's ID.
