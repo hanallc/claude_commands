@@ -7,7 +7,7 @@ from scripts.lib import test_phase
 
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.admission_protocol_v1_fixture import parse_reply as decode_legacy
-from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun, ScopeActivityReader
+from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun, ScopeActivityReader, ScopeProcesses
 
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, admission_configuration_fixture, admission_policy_fixture, fake_memory_readings, write_pressure_reading
 
@@ -3478,6 +3478,39 @@ class ReplyPublicationTests(unittest.TestCase):
             guest, = (row for row in after.reading.view.running if row.assignment_target == "mac-linux")
             self.assertEqual(guest.started_at, consumed_at)
             self.assertIsNone(guest.confirmed_guest_run)
+
+    def test_a_run_with_a_guest_step_has_only_its_guest_row(self) -> None:
+        # List 718: the natedev part of a run whose step runs on the guest showed as a second row.
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, assignment_for, guest_gate, mac_linux_and_natedev_request, publish_candidate,
+        )
+
+        with PlacementFixture() as fixture:
+            server = fixture.server
+            request = mac_linux_and_natedev_request(fixture)
+            assert isinstance(request.run, wire.RunIdentity)
+            _ = publish_candidate(fixture, request)
+            _ = guest_gate(fixture, assignment_for(fixture, request))
+            published = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
+            local = tuple(step for step in published.view.running if step.assignment_target != "mac-linux")
+
+            def between(pid: int, start_time: str) -> records.RunningStep:
+                run = LiveBuildRun(pid, start_time, fixture.clock.now())
+                activity = ScopeProcesses(1, "fixture", "fixture", "/fixture", "python3", run.started_at, False, run)
+                return records.RunningStep("fixture", "fixture", "between steps", "/fixture", 0,
+                    records.UnownedSliceMemory(1024, pid=pid, activity=activity), run, run.started_at, pid=pid)
+
+            own, other = between(request.run.pid, request.run.start_time), between(4242, "4242")
+            base = replace(published, view=replace(published.view, running=(*local, own, other)),
+                explanation=replace(published.explanation, running=(*published.explanation.running[:len(local)],
+                    *(records.ExplainedRunningStep(step, records.AdmissionTimeNotRecorded(), 0, 1024, 1024,
+                                                   owner=f"{step.pid}") for step in (own, other)))))
+            reading = server._placement_reading(base)  # pyright: ignore[reportPrivateUsage]
+            for steps in (reading.view.running, tuple(entry.step for entry in reading.explanation.running)):
+                self.assertNotIn(own, steps)
+                self.assertIn(other, steps)
+                guest, = (row for row in steps if row.assignment_target == "mac-linux")
+                self.assertEqual(guest.assignment_host, "fixture-guest")
 
     def test_view_request_does_not_run_a_pending_or_stale_pass(self) -> None:
         for reason in ("pending configuration", "stale pass"):
