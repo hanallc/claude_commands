@@ -563,29 +563,34 @@ done
     def test_launch_settings_match_shell_role_resolution_and_tier_precedence(self) -> None:
         from scripts.lib import models_registry
 
+        # Each role has a distinct effort, so a lookup of the wrong row fails.
+        # Use direct.fix as the shell reference for the producer-only row.
         cases = (
-            ("direct", "impl", "direct", "impl"),
-            ("direct", "review", "direct", "review"),
-            ("design_roles", "designer", "design_roles", "designer"),
-            ("producers", "morty", "producers", "morty"),
-            ("producers", "producer_only", "direct", "impl"),
+            ("direct", "impl", "direct", "impl", "medium", "max"),
+            ("direct", "review", "direct", "review", "low", "medium"),
+            ("design_roles", "designer", "design_roles", "designer", "xhigh", "xhigh"),
+            ("producers", "morty", "producers", "morty", "max", "low"),
+            ("producers", "producer_only", "direct", "fix", "ultra", "high"),
         )
-        tasks = tuple(f"{section}.{key}" for _, _, section, key in cases)
-        # The cases for one family and tier share one registry read in Bash.
+        tasks = tuple(f"{section}.{key}" for _, _, section, key, _, _ in cases)
+        tiers = ("", "fast", "flex", "default", "pace")
+        # Rotate the tier inputs so each role checks each tier and a wrong-role tier lookup fails.
         for family in ("codex", "claude"):
-            model = "gpt-test:medium" if family == "codex" else "sonnet:max"
-            for tier in ("", "fast", "flex", "default", "pace"):
+            for offset in range(len(tiers)):
+                cases_with_tiers = tuple(zip(cases, tiers[offset:] + tiers[:offset], strict=True))
                 overrides: dict[str, dict[str, str | None]] = {"assignments": {}, "producers": {}}
-                for section, key, reference_section, reference_key in cases:
+                for case, tier in cases_with_tiers:
+                    section, key, reference_section, reference_key, codex_effort, claude_effort = case
+                    model_and_effort = f"gpt-test:{codex_effort}" if family == "codex" else f"sonnet:{claude_effort}"
                     overrides["assignments"][reference_section] = family
-                    overrides.setdefault(f"{reference_section}.{family}", {})[reference_key] = model
-                    overrides["producers"][key] = f"{family}:{model}"
+                    overrides.setdefault(f"{reference_section}.{family}", {})[reference_key] = model_and_effort
+                    overrides["producers"][key] = f"{family}:{model_and_effort}"
                     for role, role_key in ((section, key), (reference_section, reference_key)):
                         options = overrides.setdefault(f"{role}.options", {"codex_service_tier": "flex"})
                         options[f"codex_service_tier.{role_key}"] = tier or None
                 _ = write_registry(self.path, overrides)
                 expected = self.shell_settings_for_tasks(tasks)
-                for (section, key, _, _), shell_settings in zip(cases, expected, strict=True):
+                for ((section, key, *_), tier), shell_settings in zip(cases_with_tiers, expected, strict=True):
                     with self.subTest(family=family, section=section, key=key, tier=tier):
                         settings = models_registry.launch_settings(section, key)
                         self.assertEqual((settings.kind, settings.model, settings.effort, settings.service_tier),
