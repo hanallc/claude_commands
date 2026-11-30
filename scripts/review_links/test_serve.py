@@ -7851,7 +7851,8 @@ addEventListener('DOMContentLoaded', async () => {
     def test_browser_version_notice_opens_related_and_blocking_items(self) -> None:
         _ = self.check_version_notice_browser(version_card_probe(br"""
   const list=()=>document.querySelector('iframe[data-console-page="studio"]');
-  await until(()=>list()?.contentDocument?.querySelector('[data-list]'),'Studio did not finish loading.');
+  await until(()=>list()?.contentDocument?.querySelector('[data-list-count]')?.textContent,
+   'Studio did not finish loading.');
   const underlying=list().contentDocument;
   const follow=(source,target)=>frame().contentWindow.recordDetails(item(source))
    .querySelector('a:is([data-record-jump],[data-list-linked-card])[href$="L'+target+'"]').click();
@@ -7859,7 +7860,8 @@ addEventListener('DOMContentLoaded', async () => {
   follow(504,492);
   check(new URL(card.src).searchParams.get('item')?.endsWith('/L492'),'The Related link requests List 492.');
   await until(()=>item(492),'The Related link did not open List 492.');
-  check(frame()===card && list().contentDocument===underlying,'The Related link replaces the item in the same overlay.');
+  check(frame()===card,'The Related link keeps the overlay frame.');
+  check(list().contentDocument===underlying,'The Related link keeps the Studio document.');
   follow(492,491);
   await until(()=>item(491),'The Blocked by link did not open closed List 491.');
   check(frame()===card && card.contentDocument.querySelectorAll('[data-list-item]').length===1,
@@ -17454,10 +17456,12 @@ class ReviewLinksConfigTests(unittest.TestCase):
             _ = (snapshot / "draft.txt").write_text("keep me")
             os.utime(snapshot, (10, 10))
             with patch.dict(os.environ, {"CONF_DIR": str(root)}):
-                _ = settings.write_text("# range: 0..\nsnapshot_retention_seconds=100\n")
+                _ = settings.write_text("# range: 0..\nsnapshot_retention_seconds=100\n"
+                                        + "# range: 0..60\npage_typing_quiet_seconds=2\n")
                 self.assertEqual(serve.sweep_snapshots(root, 50), 0)
                 self.assertTrue(snapshot.is_dir())
-                _ = settings.write_text("# range: 0..\nsnapshot_retention_seconds=1\n")
+                _ = settings.write_text("# range: 0..\nsnapshot_retention_seconds=1\n"
+                                        + "# range: 0..60\npage_typing_quiet_seconds=2\n")
                 self.assertEqual(serve.sweep_snapshots(root, 50), 1)
                 self.assertFalse(snapshot.exists())
 
