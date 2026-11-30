@@ -2120,11 +2120,17 @@ window.fetch=()=>new Promise(resolve=>{
         _ = self.studio_avatars(MORTY.id)
         first = self.add("First item", number=1)
         second = self.add("Second item", number=2)
-        for action, original, preview in (("top", second.number, first.number),
+        _ = the_list.update(MORTY.id, first.id, {"related_to": (second.number,)}, source="morty")
+        for action, original, preview in (("top", 0, first.number),
+                                          ("top", second.number, first.number),
                                           ("clear-top", first.number, 0)):
-            with self.subTest(action=action):
-                _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(original))
+            with self.subTest(action=action, original=original):
+                if original:
+                    _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(original))
                 markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+                if not original:
+                    self.assertNotIn('class="list-top-link"', markup)
+                    self.assertNotIn('class="list-top-mark"', markup)
                 steps = r'''
  const producer=row.dataset.producer,studio=document.querySelector('[data-list]');
  studio.querySelector('[data-filter-row="producer"] [data-filter-value="staff:'+producer+'"]').click();
@@ -2148,7 +2154,8 @@ window.fetch=()=>new Promise(resolve=>{
  check(pageReads===0 && studio.isConnected,'The preview uses the current page.');
  finishPost({reason:'The priority save was refused.'});
  for(let tries=0;tries<200 && number()!==ORIGINAL;tries++) await flush();
- check(number()===ORIGINAL && flags()===String(ORIGINAL),'Refusal restores the band and both row flags.');
+ check(number()===ORIGINAL && flags()===(ORIGINAL ? String(ORIGINAL) : ''),
+  'Refusal restores the band and both row flags.');
  check(button.textContent===originalLabel && otherButton.textContent===otherLabel,'Refusal restores both buttons.');
  check(studio.textContent.includes('The priority save was refused.'),'The refusal shows the save error.');
 '''.replace("ACTION", json.dumps(action)).replace("ORIGINAL", str(original)).replace("PREVIEW", str(preview))
