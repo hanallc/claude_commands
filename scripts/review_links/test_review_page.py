@@ -42,7 +42,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.agents.remote import local_machine
 from scripts.for_you.action import ActionStore, PRICE_READ_REQUESTER
-from scripts.nightly_review import candidates
+from scripts.nightly_review import candidates, efficiency_items
 from scripts.production.production_doc import read_production
 from scripts.production.issues import Issue
 from scripts.production import issues as issue_store
@@ -2503,6 +2503,50 @@ function installCardTransport(view){
         fields = self.body(key, outcome, words)
         revision = re.search(rb'name="revision" value="([^"]+)"', snapshot.body(key))
         return fields+'&'+urlencode({'revision':revision[1].decode()}) if revision else fields
+
+    def test_efficiency_lines_become_tagged_list_items_with_approve_and_decline(self) -> None:
+        keeper = fixture_member("producer", name="morty")
+        ledger = self.fixture.temporary / 'efficiency.md'
+        _ = ledger.write_text('- 2026-11-01 tests: Faster checks — proposed\n'
+                              + '- 2026-11-02 tests: An old change — declined\n')
+        doc = self.fixture.production
+        _ = doc.write_text(doc.read_text() + f'- **Efficiency ledger:** {ledger}\n')
+        open_key, closed_key = f'efficiency/{ledger}/0', f'efficiency/{ledger}/1'
+        with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(efficiency_items.move(write=True), 0)
+            self.assertEqual(efficiency_items.file_pending(), 0)
+        self.assertEqual(output.getvalue().splitlines(),
+                         ['2 efficiencies move: 1 open, 1 closed.', 'page-owner/E1: List item 1', 'page-owner/E2: List item 2'])
+        opened, closed = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
+        efficiency = the_list.Tag('efficiency')
+        self.assertEqual((opened.title, opened.state, opened.tags), ('tests: Faster checks', the_list.ItemState.WORKING, (efficiency,)))
+        self.assertEqual((closed.state, closed.tags, closed.closing_words),
+                         (the_list.ItemState.CLOSED, (efficiency,), 'The efficiency ledger records: declined.'))
+        self.assertEqual([row.report for row in (opened, closed)],
+                         [the_list.ListReport(the_list.ReportKind.EFFICIENCY, key, title)
+                          for key, title in ((open_key, 'tests: Faster checks'), (closed_key, 'tests: An old change'))])
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertFalse([entry['key'] for entry in snapshot.entries if entry['key'].startswith('efficiency/')])
+        section = list_page.efficiency_decision(opened)
+        self.assertIn(f'data-studio-question-card="{html.escape(open_key, quote=True)}"><h3>Proposal</h3>', section)
+        self.assertEqual(list_page.efficiency_decision(closed), '')
+        inline = review_page.ReviewBodyView.STUDIO_INLINE
+        card = snapshot.body(open_key, view=inline, studio_item=f'{keeper.id}/L1').decode()
+        self.assertIn('<h3>Proposal</h3>', card)
+        self.assertEqual(re.findall(r'name="outcome" value="([a-z]+)"', card), ['approve', 'decline'])
+        with self.assertRaisesRegex(LookupError, 'no longer open on this item'):
+            _ = snapshot.body(open_key, view=inline, studio_item=f'{keeper.id}/L2')
+        with self.assertRaisesRegex(LookupError, 'not in the current snapshot'):
+            _ = snapshot.body(closed_key, view=inline, studio_item=f'{keeper.id}/L2')
+        delivery, result = review_page.submit(self.root, self.body(open_key, 'decline', 'Not now.'), self.status)
+        self.assertEqual(result, 'declined')
+        assert isinstance(delivery, change_page.MessageDelivery)
+        self.assertEqual(delivery.recipients, (doc_owner := opened.owner,))
+        self.assertTrue(doc_owner)
+        self.assertTrue(ledger.read_text().splitlines()[0].endswith(' — declined'))
+        done = the_list.load(keeper.id, 'L1')
+        self.assertEqual((done.state, done.closing_words), (the_list.ItemState.CLOSED, 'The efficiency ledger records: declined.'))
+        self.assertEqual(list_page.efficiency_decision(done), '')
 
     def test_save_projection_matches_the_current_snapshot_for_every_source(self) -> None:
         issue, efficiency = self.decisions()
