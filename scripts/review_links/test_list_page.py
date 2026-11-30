@@ -18311,7 +18311,7 @@ try{
    check(!form.querySelector('[value="tell"]').disabled,'the newer draft enables Tell morty after delivery');
   }
   const savedStatus=form.querySelector('[data-send-status]').textContent;
-  if(action==='tell') check(savedStatus==='sent to morty','The saved Tell names its producer: '+savedStatus);
+  if(action==='tell') check(savedStatus==='','The saved Tell shows only the fading Undo message: '+savedStatus);
   else check(!savedStatus,'The saved action shows no status message: '+action);
   if(action==='remove' || action==='park'){
    check(!recordIsOpen(row) && row.querySelector('[data-detail]').hidden,
