@@ -1611,7 +1611,7 @@ class ChangePageTests(unittest.TestCase):
                 change_page.recover_review_messages(restarted)
             change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
             send.assert_called_once_with(recipient.id, change_page.SENDER, sent_message,
-                key=change_page.review_delivery_key(first.page.review_list, first.row, first.attempt))
+                key=change_page.review_delivery_key(first.page.review_list, first.row, first.attempt), urgent=True)
         self.assertNotIn(native.reply_token, status.path(first.page, first.row).read_text(encoding="utf-8"))
         self.assertNotIn(native.reply_token, status.closeout_path(first.page, first.row).read_text(encoding="utf-8"))
         self.assertIsInstance(review_actions.prepare_submission_delivery(native, request.words, restarted),
@@ -2588,7 +2588,7 @@ class ChangePageTests(unittest.TestCase):
             "recipient": showrunner.id, "message": "Pass the answer on by hand.", "key": "review:fixture-alert"}]
         status.write_closeout(path, fields)
 
-        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str) -> None:
+        def send(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: bool) -> None:
             self.assertEqual(key, "review:fixture-alert")
             with (self.root / ".review-link-delivery.lock").open("a", encoding="utf-8") as contender:
                 fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -5093,7 +5093,8 @@ class ChangePageTests(unittest.TestCase):
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome="not works", feedback="Keep these words")), status)
         self.assertIsInstance(delivery, change_page.MessageDelivery)
 
-        def stop_at_alert(recipient: staff.StaffId, _sender: str, message: str, *, key: str = "") -> None:
+        def stop_at_alert(recipient: staff.StaffId, _sender: str, message: str, *, key: str = "",
+                          **_options: bool) -> None:
             if "delivery needs attention" in message:
                 self.assertTrue(key)
                 raise SystemExit("server stopped")
