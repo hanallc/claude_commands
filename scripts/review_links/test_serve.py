@@ -62,7 +62,7 @@ from scripts.build_queue import admission_wire, kill_action, memory_feed, memory
 from scripts.for_you.action import ActionStore
 from scripts.message import send_result, session_send
 from scripts.review_links.test_page_question import question_outcome
-from scripts.review_links.browser_test_support import Chrome, Firefox
+from scripts.review_links.browser_test_support import Firefox, shared_chrome
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
     list_exchange,
@@ -1678,8 +1678,7 @@ addEventListener('DOMContentLoaded', async () => {
 
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.settings.owner={morty.id}\n")
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         session = browser.session
         _ = browser.command("Emulation.setDeviceMetricsOverride",
                             {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
@@ -1804,8 +1803,7 @@ addEventListener('DOMContentLoaded', async () => {
                 raise OSError("Directory sync failed.")
             sync_folder(folder)
 
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(atomic_file, "sync_folder", side_effect=sync) as sync_mock):
             browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
@@ -1850,8 +1848,7 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_settings_can_undo_an_unconfirmed_save_until_expiry(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         failure = OSError("Directory sync failed.")
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(atomic_file, "sync_folder", side_effect=[failure, None, failure]) as sync):
@@ -1924,8 +1921,7 @@ addEventListener('DOMContentLoaded', async () => {
     def test_collapsed_labels_are_visible_beside_the_scrolling_sidebar(self) -> None:
         pages = tuple(console.ConsolePage(f"page{index}", f"Page {index}", "inbox", f"Page {index}",
                                           console.UnavailablePage()) for index in range(16))
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         _ = browser.command("Emulation.setDeviceMetricsOverride",
                             {"width": 1440, "height": 700, "deviceScaleFactor": 1, "mobile": False}, browser.session)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -1972,8 +1968,7 @@ addEventListener('DOMContentLoaded', async () => {
     def test_collapsed_keyboard_focus_replaces_the_pointer_label(self) -> None:
         pages = tuple(console.ConsolePage(f"page{index}", f"Page {index}", "inbox", f"Page {index}",
                                           console.UnavailablePage()) for index in range(4))
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(console, "read_pages", return_value=pages),
               patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
@@ -2034,8 +2029,7 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_settings_shows_saved_after_undo_expires(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
             result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
@@ -2081,8 +2075,7 @@ addEventListener('DOMContentLoaded', async () => {
         def undo_clock() -> int:
             return time.time_ns() + elapsed
 
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(settings_page, "time", SimpleNamespace(time_ns=undo_clock)),
               patch.object(atomic_file, "sync_folder", side_effect=sync)):
@@ -2122,8 +2115,7 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_opens_settings_and_saves_with_undo_in_dark_mode(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=20\n")
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         session = browser.session
         _ = browser.command("Emulation.setDeviceMetricsOverride",
                             {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
@@ -2276,8 +2268,7 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = self.configure_list_keeper()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         self.server.verified_tailscale_address = self.server.bound_address
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{studio_page.PAGE_PATH}"
         words = "Can the queue show the next check?"
 
@@ -6646,8 +6637,7 @@ addEventListener('DOMContentLoaded', async () => {
         producer = fixture_member("producer", name="dwight")
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
         self.server.verified_tailscale_address = self.server.bound_address
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
         with (patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
               capture_sender("send_message")):
