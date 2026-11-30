@@ -1688,6 +1688,23 @@ def step_page_owner(step: admission_records.RunningStep | admission_records.Wait
     return StepPageOwner(replace(identity, showrunner="", unit=""), caller)
 
 
+def between_steps_run_row(step: admission_records.RunningStep, memory: admission_records.UnownedSliceMemory,
+                          owner: StepPageOwner, names: StepNames,
+                          row_progress_reading: RowProgress | TokenWaitProgress | NoProgress) -> RunRow:
+    """Show a live queue run between its steps under its owner, as a hold between steps shows."""
+    assert isinstance(memory.activity, ScopeProcesses) and isinstance(run := memory.activity.run, LiveBuildRun)
+    display_name = QueueRowName.owner_only(owner.caller)
+    parts = (staff_names.text_parts(staff_names.StaffReference(owner.unit))
+             if isinstance(owner.unit, StaffUnitName) and owner.unit == display_name else [])
+    return {**queue_row_labels(display_name, display_name, unit=owner.unit, caller=owner.caller),
+            "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
+            **owner.fields(), "between_steps": True, "state": "", "pid": run.pid,
+            "detail": SWAP_NAMES["between"], "used": gib(memory.bytes), "run_folder": RunFolderNotReported(),
+            "counted": 0.0, "reserved": 0.0, "started_at": step.started_at, "progress": row_progress_reading,
+            "queued": False, "keep_text": "", "group": "", "parts": [],
+            **job_notes(NotGateStep(), names, kind="between-steps")}
+
+
 def mac_build_units(builds: Sequence[queue_view.MacBuild],
                     mac_claims: Sequence[claim_state.HeldClaim]) -> Mapping[int, unit_labels.UnitLabels]:
     """Use claims that match the build's checkout or submitting session."""
@@ -3831,6 +3848,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             continue
         if isinstance(memory, admission_records.UnownedSliceMemory):
             if not isinstance(admission_records.recorded_service_state(memory), NotServiceSlice) or memory.diagnostic:
+                continue
+            if isinstance(memory.activity, ScopeProcesses) and isinstance(memory.activity.run, LiveBuildRun):
+                # A live queue run between steps is the queue's own work, not an unowned process (List 718).
+                walk.append(between_steps_run_row(step, memory, owner, names,
+                                                  row_progress((step,), progress.TOKEN_WAIT_REASON,
+                                                               memory_paused=memory_paused)))
                 continue
             description = "Memory these processes hold. The queue did not start them."
             if isinstance(memory.activity, ScopeProcesses):
