@@ -76,7 +76,7 @@ from scripts.worktree.worktree_records import (
 )
 from scripts.worktree.worktree_records import (
     GenerationLocation, PurgeMode, WorktreeGenerationRecord, checkout_record_with_generation,
-    prove_checkout_identity, purge_policy, record_with_generation,
+    prove_checkout_identity, purge_policy, read_record_with_generation, record_with_generation,
 )
 
 if TYPE_CHECKING:
@@ -315,18 +315,26 @@ def retarget_cargo_liner_records(repository: Path, integration_branch: str, rece
                              for fields in cast(list[dict[str, object]], saved["records"]))
     if any(Path(record.repo).resolve() != main or record.merge_branch != "main" for record in original_records):
         raise Refused(1, f"{receipt}: contains a record outside the cargo-liner main target")
+    read = read_record_with_generation if purge_policy() is PurgeMode.REMOVE else read_record
     changed = 0
     for original in original_records:
         updated = replace(original, merge_branch=integration_branch)
         before, after = (updated, original) if reverse else (original, updated)
         try:
-            current = read_record(record_file(Path(original.path)))
+            current = read(record_file(Path(original.path)))
         except FileNotFoundError:
             continue
-        if current == before:
-            write_record(after)
+        if current == _with_generation_of(current, before):
+            write_record(_with_generation_of(current, after))
             changed += 1
     return changed
+
+
+def _with_generation_of(current: WorktreeRecord, record: WorktreeRecord) -> WorktreeRecord:
+    """Keep the checkout generation: the retarget receipt saves only the plain fields."""
+    if isinstance(current, WorktreeGenerationRecord):
+        return record_with_generation(record, current.generation, current.checkout_identity)
+    return record
 
 def enforce_build_folders() -> bool:
     """Read whether the migration permits refusal of legacy paths."""
@@ -1721,14 +1729,15 @@ class UnitFolderRename:
     def _publish_checkout(self, old: Path, new: Path) -> None:
         record = checkout_record(old) or checkout_record(new)
         target = new / "target"
-        generation = _rename_generation(record, old, new)
+        removing = purge_policy() is PurgeMode.REMOVE
+        generation = _rename_generation(record, old, new) if removing else None
         if generation is not None:
             record = generation
         if ((record is not None and isinstance(record.layout, RecordedWorktreeOutput))
                 or (target.is_symlink() and target.readlink() == self.old_build / new.name)):
             layout: RecordedWorktreeOutput | UnassignedOutput = output_record(self.repo, self.new_unit, new.name)
             output = checked_output(layout)
-            if purge_policy() is PurgeMode.REMOVE:
+            if removing:
                 _ensure_target_link_with_purge(new, output)
                 if record is not None and isinstance(record.layout, RecordedWorktreeOutput):
                     assigned = assigned_output_identity(old, record.layout.output)
@@ -1756,7 +1765,7 @@ class UnitFolderRename:
 
 
 def _rename_generation(record: WorktreeRecord | None, old: Path, new: Path) -> WorktreeGenerationRecord | None:
-    if record is None or purge_policy() is not PurgeMode.REMOVE:
+    if record is None:
         return None
     saved = checkout_record_with_generation(Path(record.path))
     if not isinstance(saved, WorktreeGenerationRecord):
@@ -1788,6 +1797,8 @@ def _refresh_branch(record: WorktreeRecord, checkout: git_files.Checkout, branch
 
 
 def _branch_record(checkout: Path) -> WorktreeRecord | None:
+    if purge_policy() is not PurgeMode.REMOVE:
+        return checkout_record(checkout)
     record = checkout_record_with_generation(checkout)
     return record if isinstance(record, WorktreeGenerationRecord) else checkout_record(checkout)
 
@@ -2131,6 +2142,7 @@ def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard, source_
             if not journal.destination.matches(stage):
                 raise MigrationInUse("cannot verify the staged copy")
             _check_planned_clone_members(journal)
+            journal = _record_copied_members(journal, stage)
             if os.path.lexists(new):
                 raise FileExistsError(f"{new}: worktree destination already exists")
             _ = old.rename(journal.backup)
@@ -2139,6 +2151,19 @@ def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard, source_
         raise ValueError(f"{prepared}: prepared worktree identity changed")
     if not published:
         _rename_copy_directory(stage, new)
+    return journal
+
+
+def _record_copied_members(journal: MoveJournal, stage: Path) -> MoveJournal:
+    """Save each copied member's identities while the copy is still in staging."""
+    old = journal.move.old
+    if purge_policy() is not PurgeMode.REMOVE:
+        return journal
+    members = tuple((member, FolderIdentity.read(member), FolderIdentity.read(stage / member.relative_to(old)))
+                    for member in journal.clone_members if member.is_relative_to(old))
+    if members:
+        journal = replace(journal, generation_members=members)
+        write_move(journal)
     return journal
 
 
@@ -2292,7 +2317,6 @@ def _relocate_worktree_records_with_purge(journal: MoveJournal) -> tuple[MoveJou
         assert isinstance(prior, WorktreeGenerationRecord)
         moved = _relocated_generation(prior, move.new, repo, record.branch, journal)
         record = replace(record, checkout_identity=moved.checkout_identity)
-    members = list(journal.generation_members)
     updates: list[tuple[Path, Path, WorktreeRecord]] = []
     for member in journal.clone_members:
         relocated = _relocated_clone_member(move, member)
@@ -2301,13 +2325,7 @@ def _relocate_worktree_records_with_purge(journal: MoveJournal) -> tuple[MoveJou
             continue
         updated = replace(recorded, repo=str(repo), path=str(relocated))
         if isinstance(recorded, WorktreeGenerationRecord):
-            if (journal.copy_tag and Path(recorded.path) == member
-                    and not any(path == member for path, _, _ in members)):
-                if not journal.source.matches(journal.backup) or not journal.destination.matches(move.new):
-                    raise ValueError(f"{relocated}: the source or destination of the copy changed")
-                source = FolderIdentity.read(journal.backup / member.relative_to(move.old))
-                members.append((member, source, FolderIdentity.read(relocated)))
-                journal = replace(journal, generation_members=tuple(members))
+            # A copied member needs the identities saved in staging. The proof refuses a member without them.
             updated = _relocated_generation(recorded, relocated, repo, recorded.branch, journal)
         updates.append((member, relocated, updated))
     write_move(journal)

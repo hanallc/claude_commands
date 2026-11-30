@@ -205,7 +205,7 @@ _CHECKPOINT_SOURCES: ContextVar[tuple[purge.CheckpointSource, ...]] = ContextVar
 
 @contextmanager
 def checkpoint_sources(requests: tuple[MergeRequest, ...]) -> Generator[None]:
-    sources = tuple(purge.CheckpointSource(item.unit.worktree, item.unit.branch, item.commit, item.unit.staff_id)
+    sources = tuple(purge.checkpoint_source(item.unit.worktree, item.unit.branch, item.commit, item.unit.staff_id)
                     for item in requests)
     token = _CHECKPOINT_SOURCES.set(sources)
     try:
@@ -1650,7 +1650,8 @@ def _push_validate_with_purge(production: ProductionDocument, fix_commit: str, m
             environment["WORKTREE_PURGE_IN_CALLER"] = "0"
             environment["WORKTREE_PURGE_PREVIOUS"] = rollback.previous
             environment["WORKTREE_PURGE_SOURCES"] = json.dumps(
-                [(str(item.checkout), item.branch, item.commit, item.unit) for item in _CHECKPOINT_SOURCES.get()])
+                [(str(item.checkout), item.branch, item.commit, item.unit, item.generation)
+                 for item in _CHECKPOINT_SOURCES.get()])
             try:
                 _ = run_validation_push(command, production.checkout, log, environment)
             except ValidationPushFailed as error:

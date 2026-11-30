@@ -11,10 +11,32 @@ from typing import cast, override
 from unittest import mock
 
 from scripts.lib import conf
-from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.worktree import worktree_records, worktrees
 
 REPOSITORY_CONFIG = Path(__file__).resolve().parents[2] / "config/build_folders.conf"
+
+
+class IdentityProofGitTests(unittest.TestCase):
+    def test_the_hold_proof_reads_the_checkout_repository_when_git_dir_names_another(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, fixture_git_environment(root), clear=True)))
+        repository, other, checkout = root / "repository", root / "other", root / "checkout"
+        for folder in (repository, other):
+            _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", str(folder)], check=True,
+                               capture_output=True)
+            _ = commit_repository(folder, "start", allow_empty=True)
+        _ = subprocess.run(["git", "-C", str(repository), "worktree", "add", "-q", "-b", "unit", str(checkout)],
+                           check=True, capture_output=True)
+        # The hold moved the checkout away; Git still registers it.
+        _ = checkout.rename(root / "held")
+        location = worktree_records.GenerationLocation(checkout, repository, None)
+        for label, environment in (("no override", {}), ("GIT_DIR names another repository",
+                                                         {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)})):
+            with self.subTest(label), mock.patch.dict(os.environ, environment):
+                with self.assertRaisesRegex(ValueError, "Git or the filesystem still names the original checkout"):
+                    _ = worktree_records.prove_checkout_identity("a" * 64, location, location,
+                                                                 registration_removed=True)
 
 
 class MainCheckoutPathTests(unittest.TestCase):

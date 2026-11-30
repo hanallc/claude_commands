@@ -35,7 +35,7 @@ from scripts.worktree.worktree_records import (
     FolderIdentity, GenerationLocation, WorktreeGenerationRecord, checkout_record_with_generation,
     decode_record_with_generation, prove_checkout_identity, read_record_with_generation, record_with_generation,
 )
-from scripts.worktree.worktree_records import MakeStage, RecordedWorktreeOutput, WorktreeRecord, state_folder
+from scripts.worktree.worktree_records import MakeStage, RecordedWorktreeOutput, WorktreeRecord, proof_git_environment, state_folder
 
 
 @dataclass(frozen=True)
@@ -738,11 +738,7 @@ def _present(path: Path) -> bool:
 
 def _git(path: Path, *args: str, fetch: bool = False, accepted: tuple[int, ...] = (0,),
          input_text: str | None = None) -> str:
-    env = {name: value for name, value in os.environ.items()
-           if not name.startswith("GIT_") or name in {
-               "GIT_ALLOW_PROTOCOL", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
-               "GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT",
-           }}
+    env = proof_git_environment()
     env.update(GIT_TERMINAL_PROMPT="0", GIT_GRAFT_FILE=os.devnull)
     result = subprocess.run(
         ("git", "--no-optional-locks", "--no-replace-objects", "-C", str(path),
@@ -1860,6 +1856,12 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
     transaction = state
     armed = pending is not None
 
+    def prove_identity() -> None:
+        assert transaction is not None and pending is not None
+        _ = _prove_generation(transaction, registration_removed=(
+            pending.registration_removed or pending.registration in pending.captures
+            and not _present(pending.registration)))
+
     def arm() -> None:
         nonlocal pending, transaction, armed, record, pending_path
         before_delete()
@@ -1873,9 +1875,7 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
             transaction = _write_pending(pending_path, transaction, proposed)
             pending = transaction.purge
         assert pending is not None
-        _ = _prove_generation(transaction, registration_removed=(
-            pending.registration_removed or pending.registration in pending.captures
-            and not _present(pending.registration)))
+        prove_identity()
         for original, capture in tuple(pending.captures.items()):
             if original in pending.completed:
                 continue
@@ -1909,6 +1909,8 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
                 def hold() -> None:
                     nonlocal transaction
                     assert transaction is not None
+                    # Output deletion can take a long time. Prove Git again just before the checkout moves.
+                    prove_identity()
                     transaction = _hold_checkout(target, pending_path, transaction)
 
                 assert isinstance(target.approval, removal_guard.ApprovedCleanup)
@@ -1981,6 +1983,23 @@ class CheckpointSource:
     branch: str
     commit: str
     unit: staff.StaffId
+    generation: str = ""
+
+    def names(self, record: WorktreeRecord) -> bool:
+        """Match the checkout by its generation, so a later move keeps the publication."""
+        if self.generation and isinstance(record, WorktreeGenerationRecord):
+            return record.generation == self.generation
+        return self.checkout == Path(record.path) and self.branch == record.branch
+
+
+def checkpoint_source(checkout: Path, branch: str, commit: str, unit: staff.StaffId) -> CheckpointSource:
+    """Capture the checkout generation with the published source."""
+    try:
+        record = checkout_record_with_generation(checkout) if purge_policy() is PurgeMode.REMOVE else None
+    except (OSError, ValueError):
+        record = None
+    generation = record.generation if isinstance(record, WorktreeGenerationRecord) else ""
+    return CheckpointSource(checkout, branch, commit, unit, generation)
 
 
 @dataclass(frozen=True)
@@ -2118,7 +2137,7 @@ def _published_source(repo: Path, record: WorktreeRecord, event: CheckpointPubli
     tip = event.reason.tip
     if event.sources:
         for source in event.sources:
-            if (source.checkout == Path(record.path) and source.branch == record.branch and _oid(source.commit)
+            if (source.names(record) and _oid(source.commit)
                     and not _git(repo, "rev-list", "-n", "1", source.commit, "--not", tip).strip()):
                 return replace(event.reason, unit=source.unit, source=source.commit)
         return None
@@ -3122,6 +3141,8 @@ def _record_legacy_main(repo: Path, tip: str) -> None:
         match item:
             case [str(checkout), str(branch), str(commit), str(unit)] if _oid(commit):
                 sources.append(CheckpointSource(Path(checkout), branch, commit, staff.StaffId(unit)))
+            case [str(checkout), str(branch), str(commit), str(unit), str(generation)] if _oid(commit):
+                sources.append(CheckpointSource(Path(checkout), branch, commit, staff.StaffId(unit), generation))
             case _:
                 raise _Unsafe("invalid checkpoint source for the published main commit")
     repo = worktrees.main_checkout(repo)

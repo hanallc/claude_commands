@@ -445,6 +445,8 @@ def run_case(fixture: Fixture, case: str, variant: str) -> None:
             expect_late_file_replacement(fixture)
         case "late-output":
             expect_late_output_replacement(fixture)
+        case "late-registration-head":
+            expect_registration_head_change_before_hold(fixture)
         case "staff-held":
             expect_staff_lock(fixture, report=variant == "report")
         case "late-staff":
@@ -1233,6 +1235,31 @@ def expect_late_output_replacement(fixture: Fixture) -> None:
     fixture.verify_survivors()
 
 
+def expect_registration_head_change_before_hold(fixture: Fixture) -> None:
+    """A HEAD change in the Git registration during output deletion stops the checkout hold."""
+    tree = fixture.tree
+    remove = removal_guard._remove_for_purge  # pyright: ignore[reportPrivateUsage]
+    changed: list[str] = []
+
+    def remove_then_change_head(checked: removal_guard.CheckedEntry | removal_guard.CheckedCleanupPath,
+                                approval: removal_guard.ApprovedCleanup | removal_guard.ProvedCopyCleanup
+                                | removal_guard.BuildRemoval,
+                                account: Callable[[str, os.stat_result], None] | None, *,
+                                mode: removal_guard.RemovalPass = removal_guard.RemovalPass.DELETE) -> None:
+        remove(checked, approval, account, mode=mode)
+        if mode is removal_guard.RemovalPass.DELETE and checked.path == tree.output:
+            _ = git(tree.checkout, "update-ref", "--no-deref", "HEAD", fixture.base)
+            changed.append(git(tree.checkout, "rev-parse", "HEAD"))
+
+    with mock.patch.object(removal_guard, "_remove_for_purge", remove_then_change_head):
+        result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+    assert changed == [fixture.base], "the HEAD change seam did not run once"
+    assert not isinstance(result, purge.PurgedWorktree), result
+    assert tree.checkout.is_dir() and not tree.output.exists(), result
+    assert not tuple(tree.checkout.parent.glob(f".removal-*/{tree.checkout.name}")), result
+    assert git(tree.checkout, "rev-parse", "HEAD") == fixture.base
+
+
 def expect_staff_lock(fixture: Fixture, *, report: bool) -> None:
     tree = fixture.tree
     lock = staff.record_path().with_name(f"{staff.record_path().name}.lock")
@@ -1743,6 +1770,9 @@ class PurgeWorktreeSandboxTests(unittest.TestCase):
 
     def test_keeps_both_paths_when_output_changes_after_check(self) -> None:
         self.prove("late-output")
+
+    def test_head_change_during_output_deletion_stops_the_checkout_hold(self) -> None:
+        self.prove("late-registration-head")
 
     def test_staff_assignment_lock_stops_removal(self) -> None:
         self.prove("staff-held")
