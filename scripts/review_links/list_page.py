@@ -3307,6 +3307,7 @@ overflow-wrap:anywhere;pointer-events:auto}
 vertical-align:middle;align-items:center;justify-content:center;min-width:24px;min-height:24px;
 margin:0 0 0 4px;padding:2px;border:0;border-radius:4px;background:none;color:var(--ink-3)}
 .list-row.open [data-edit-title]:hover,[data-edit-title]:focus-visible{color:var(--ink)}
+[data-edit-title]:focus-visible{outline-offset:-2px}
 [data-title-editor]:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:6px}
 [data-title-editor] input{box-sizing:border-box;flex:1 1 100%;min-width:0;max-width:100%;padding:6px 8px;
 font:inherit;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px}

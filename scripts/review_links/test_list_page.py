@@ -1823,6 +1823,15 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
                     _ = self.title_eval(browser, f"titleWait(()=>{undo} && savedTitleRow)")
                     self.assertEqual(self.title_eval(browser, "titleText(1)"), revised)
                     saved_row = self.title_eval(browser, "savedTitleRow")
+                    if submit == "Enter":
+                        self.assertEqual(self.title_eval(browser, """
+(() => {
+ const pencil=titleRow(1).querySelector('[data-edit-title]');
+ const style=getComputedStyle(pencil);
+ return [pencil.matches(':focus-visible'),style.outlineStyle,
+         parseFloat(style.outlineWidth)+parseFloat(style.outlineOffset)];
+})()
+"""), [True, "solid", 0])
                     self.assertEqual(self.title_eval(browser, f"""
 (() => {{
  const notice={undo}.parentElement;
