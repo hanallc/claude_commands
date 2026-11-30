@@ -716,15 +716,20 @@ def gate_placement_notes(step: admission_records.WaitingStep | admission_records
     candidates = tuple(row for row in cast(tuple[object, ...], recorded)
                        if isinstance(row, placement.CandidateEligibility)
                        and not isinstance(row.eligibility, placement.FixedExclusion))
-    guest = tuple(candidate.eligibility for candidate in candidates if candidate.destination.target == MAC_LINUX_TARGET)
-    if not guest:
+    if not any(candidate.destination.target == MAC_LINUX_TARGET for candidate in candidates):
         return None
-    reason = ""
-    if not any(isinstance(state, placement.AllowedHost) for state in guest):
-        reason = next((state.reason for state in guest if not isinstance(state, placement.AllowedHost)), "")
+    # Each AWS or guest target that refused the step gives its recorded reason, in route order.
+    refused: dict[str, str] = {}
+    for candidate in candidates:
+        target = candidate.destination.target
+        if target in refused or not (candidate.destination.provider == "scaler" or target == MAC_LINUX_TARGET):
+            continue
+        states = tuple(row.eligibility for row in candidates if row.destination.target == target)
+        if not any(isinstance(state, placement.AllowedHost) for state in states):
+            refused[target] = next((state.reason for state in states if not isinstance(state, placement.AllowedHost)), "")
     named = RunsOn(tuple(dict.fromkeys(candidate.destination.target for candidate in candidates)))
     return {"runs_on": named.text(), "targets": list(named.targets), "mac_text": "",
-            "because": f"{MAC_LINUX_TARGET}: {reason}" if reason else ""}
+            "because": "; ".join(f"{target}: {reason}" for target, reason in refused.items() if reason)}
 
 
 def step_target_notes(step: admission_records.WaitingStep | admission_records.RunningStep,

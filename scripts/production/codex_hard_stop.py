@@ -12,7 +12,7 @@ import signal
 import stat
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -25,6 +25,7 @@ from scripts.herdr.herdr import is_claude_process, is_codex_process, proc_root
 from scripts.lib import agent_program, conf, process_start
 from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
 from scripts.whoami import usage_store
+from scripts.whoami.agent_accounts import ClaudeConfigHome, ClaudeConfigLayout
 
 
 CLEANUP_HOME_ENV = "CODEX_HARD_STOP_HOME"
@@ -155,6 +156,12 @@ class AccountDirectory:
         return cls(info.st_dev, info.st_ino)
 
 
+@dataclass(frozen=True)
+class ClaudeAccountDirectories:
+    home: AccountDirectory
+    settings: AccountDirectory
+
+
 def _process_home(root: Path, home: bytes) -> AccountDirectory:
     # openat2 keeps absolute symlinks and parent traversal inside the process root.
     if os.uname().machine not in {"x86_64", "aarch64"}:
@@ -234,17 +241,26 @@ def _process_identity(root: Path, pid: int, agent: AgentKind) -> AccountProcess 
     return process
 
 
-def _verify_process_home(root: Path, process: AccountProcess, home: AccountDirectory,
-                         agent: AgentKind) -> VerifiedAccountHome | ProcessNotEligible:
-    pid = process.lifetime.pid
-    entry = root / str(pid)
+@dataclass(frozen=True)
+class ObservedProcessHome:
+    directory: bytes
+    layout: ClaudeConfigLayout
+    has_claude_override: bool
+
+    def claude_config(self) -> ClaudeConfigHome:
+        return ClaudeConfigHome(Path(os.fsdecode(self.directory)), self.layout)
+
+
+def _observe_process_home(entry: Path, agent: AgentKind) -> ObservedProcessHome | ProcessNotEligible:
     environment = (entry / "environ").read_bytes().split(b"\0")
     variable = "CODEX_HOME" if agent == "codex" else "CLAUDE_CONFIG_DIR"
     prefix = variable.encode() + b"="
     homes = tuple(value.removeprefix(prefix) for value in environment if value.startswith(prefix))
     if len(homes) > 1:
         raise OSError(f"the process has more than one {variable}")
+    layout = ClaudeConfigLayout.IMPLICIT
     if homes and (agent == "codex" or homes[0]):
+        layout = ClaudeConfigLayout.EXPLICIT
         directory = homes[0]
         if not os.path.isabs(directory):
             raise OSError(f"{variable} is relative")
@@ -253,15 +269,41 @@ def _verify_process_home(root: Path, process: AccountProcess, home: AccountDirec
         if len(defaults) != 1 or not os.path.isabs(defaults[0]):
             return ProcessNotEligible.NO_LIVE_MATCH
         directory = os.path.join(defaults[0], f".{agent}".encode())
-    if (_process_home(entry / "root", directory) != home
-            or process_start.proc_table_start(pid, root) != process_start.Started(process.lifetime.start)):
+    override = agent == "claude" and any(value.startswith(CLAUDE_ACCOUNT_OVERRIDE_PREFIXES) for value in environment)
+    return ObservedProcessHome(directory, layout, override)
+
+
+def _verify_observed_home(root: Path, process: AccountProcess, home: AccountDirectory | ClaudeAccountDirectories,
+                          observed: ObservedProcessHome) -> VerifiedAccountHome | ProcessNotEligible:
+    pid = process.lifetime.pid
+    process_root = root / str(pid) / "root"
+    directory = observed.directory
+    verified_home = _process_home(process_root, directory)
+    if verified_home != (home.home if isinstance(home, ClaudeAccountDirectories) else home):
         return ProcessNotEligible.NO_LIVE_MATCH
-    if agent == "claude" and any(entry.startswith(CLAUDE_ACCOUNT_OVERRIDE_PREFIXES) for entry in environment):
+    if isinstance(home, ClaudeAccountDirectories):
+        settings_directory = observed.claude_config().settings_file().parent
+        settings = verified_home if os.fsencode(settings_directory) == directory else _process_home(
+            process_root, os.fsencode(settings_directory))
+        if settings != home.settings:
+            return ProcessNotEligible.NO_LIVE_MATCH
+    if process_start.proc_table_start(pid, root) != process_start.Started(process.lifetime.start):
+        return ProcessNotEligible.NO_LIVE_MATCH
+    if observed.has_claude_override:
         return ProcessNotEligible.CLAUDE_ACCOUNT_OVERRIDE
     return VerifiedAccountHome.MATCH
 
 
-def _stop_process(root: Path, pid: int, home: AccountDirectory, agent: AgentKind) -> AccountStopProcess | ProcessNotEligible:
+def _verify_process_home(root: Path, process: AccountProcess, home: AccountDirectory | ClaudeAccountDirectories,
+                         agent: AgentKind) -> VerifiedAccountHome | ProcessNotEligible:
+    observed = _observe_process_home(root / str(process.lifetime.pid), agent)
+    if isinstance(observed, ProcessNotEligible):
+        return observed
+    return _verify_observed_home(root, process, home, observed)
+
+
+def _stop_process(root: Path, pid: int, home: AccountDirectory | ClaudeAccountDirectories,
+                  agent: AgentKind) -> AccountStopProcess | ProcessNotEligible:
     member = _process_identity(root, pid, agent)
     if isinstance(member, ProcessNotEligible):
         return member
@@ -304,15 +346,19 @@ class AccountProcessScan:
     unverified: tuple[ProcessStopFailure, ...]
 
 
-def _scan_account(account: AccountDirectory, root: Path, agent: AgentKind = "codex") -> AccountProcessScan:
+def _account_process_ids(root: Path) -> Iterator[int]:
+    # The quota pass must finish the stop and start record cleanup.
+    own_pid = os.getpid()
+    for entry in root.iterdir():
+        if entry.name.isascii() and entry.name.isdecimal() and (pid := int(entry.name)) > 1 and pid != own_pid:
+            yield pid
+
+
+def _scan_account(account: AccountDirectory | ClaudeAccountDirectories, root: Path,
+                  agent: AgentKind = "codex") -> AccountProcessScan:
     processes: list[AccountStopProcess] = []
     unverified: list[ProcessStopFailure] = []
-    for entry in root.iterdir():
-        if not entry.name.isascii() or not entry.name.isdecimal() or (pid := int(entry.name)) <= 1:
-            continue
-        if pid == os.getpid():
-            # The quota pass must finish the stop and start record cleanup.
-            continue
+    for pid in _account_process_ids(root):
         try:
             process = _stop_process(root, pid, account, agent)
             if isinstance(process, AccountStopProcess):
@@ -320,7 +366,7 @@ def _scan_account(account: AccountDirectory, root: Path, agent: AgentKind = "cod
             elif process is ProcessNotEligible.CLAUDE_ACCOUNT_OVERRIDE:
                 unverified.append(ProcessStopFailure(pid, process.value))
         except FileNotFoundError as error:
-            if entry.is_dir():
+            if (root / str(pid)).is_dir():
                 unverified.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
         except OSError as error:
             unverified.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
@@ -347,10 +393,55 @@ def _signal_matches(processes: tuple[AccountStopProcess, ...], kill: Callable[[A
     return HardStopReport(tuple(killed), tuple(failures))
 
 
-def _account_directory(home: Path) -> AccountDirectory:
-    if not home.is_absolute():
+def _account_directory(home: Path | ClaudeConfigHome) -> AccountDirectory | ClaudeAccountDirectories:
+    directory = home.directory if isinstance(home, ClaudeConfigHome) else home
+    if not directory.is_absolute():
         raise ValueError("the account home must be absolute")
-    return AccountDirectory.from_stat(home.stat())
+    account = AccountDirectory.from_stat(directory.stat())
+    if isinstance(home, ClaudeConfigHome):
+        settings = AccountDirectory.from_stat(home.settings_file().parent.stat())
+        return ClaudeAccountDirectories(account, settings)
+    return account
+
+
+def linked_implicit_claude_homes(numbered_homes: Iterable[Path]) -> tuple[ClaudeConfigHome, ...]:
+    """Find implicit Claude homes that use one of the numbered directories."""
+    if not supported():
+        return ()
+    numbered: set[AccountDirectory] = set()
+    for path in numbered_homes:
+        try:
+            numbered.add(AccountDirectory.from_stat(path.stat()))
+        except OSError:
+            continue
+    if not numbered:
+        return ()
+
+    root = proc_root()
+    try:
+        pids = tuple(_account_process_ids(root))
+    except OSError:
+        return ()
+    found: dict[ClaudeConfigHome, None] = {}
+    for pid in pids:
+        try:
+            process = _process_identity(root, pid, "claude")
+            if not isinstance(process, AccountProcess) or not process.runs_claude():
+                continue
+            observed = _observe_process_home(root / str(pid), "claude")
+            if (not isinstance(observed, ObservedProcessHome) or observed.layout is not ClaudeConfigLayout.IMPLICIT
+                    or observed.has_claude_override):
+                continue
+            config = observed.claude_config()
+            if config in found:
+                continue
+            home = _account_directory(config)
+            if (isinstance(home, ClaudeAccountDirectories) and home.home in numbered
+                    and _verify_observed_home(root, process, home, observed) is VerifiedAccountHome.MATCH):
+                found[config] = None
+        except OSError:
+            continue
+    return tuple(found)
 
 
 def stop(home: Path, *, root: Path, kill: Callable[[ProcessLifetime], None],
@@ -407,7 +498,7 @@ def _remaining_processes(processes: set[ProcessLifetime], root: Path) -> tuple[P
     return tuple(remaining)
 
 
-def stop_live(home: Path, *,
+def stop_live(home: Path | ClaudeConfigHome, *,
               agent: AgentKind = "codex",
               move_guard: Callable[[AccountProcess], bool] | StopWithoutMoveGuard = StopWithoutMoveGuard.REQUESTED,
               before_signal: AccountCleanupStep | StopWithoutCleanup = StopWithoutCleanup.REQUESTED,
@@ -585,7 +676,7 @@ class MacClaudeProcesses:
 
 
 def _mac_claude_match(payload: bytes, executable: str, target: MacSignalTarget,
-                      home: AccountDirectory,
+                      home: AccountDirectory | ClaudeAccountDirectories,
                       installed_scripts: agent_program.VerifiedClaudeScripts
                       ) -> AccountStopProcess | ProcessNotEligible:
     from scripts.whoami.account import procargs2_parts
@@ -612,6 +703,7 @@ def _mac_claude_match(payload: bytes, executable: str, target: MacSignalTarget,
     elif not process.runs_claude():
         return ProcessNotEligible.NO_LIVE_MATCH
     directory = parts.environment.get("CLAUDE_CONFIG_DIR", "")
+    layout = ClaudeConfigLayout.EXPLICIT if directory else ClaudeConfigLayout.IMPLICIT
     if directory and not os.path.isabs(directory):
         raise ValueError("CLAUDE_CONFIG_DIR is relative")
     if not directory:
@@ -619,14 +711,17 @@ def _mac_claude_match(payload: bytes, executable: str, target: MacSignalTarget,
         if home_keys.get("HOME") != 1 or not os.path.isabs(default):
             return ProcessNotEligible.NO_LIVE_MATCH
         directory = os.path.join(default, ".claude")
-    if _account_directory(Path(directory)) != home:
+    config: Path | ClaudeConfigHome = Path(directory)
+    if isinstance(home, ClaudeAccountDirectories):
+        config = ClaudeConfigHome(config, layout)
+    if _account_directory(config) != home:
         return ProcessNotEligible.NO_LIVE_MATCH
     if override:
         return ProcessNotEligible.CLAUDE_ACCOUNT_OVERRIDE
     return AccountStopProcess(process, target.lifetime)
 
 
-def _stop_mac_claude(home: Path, move_guard: Callable[[AccountProcess], bool] | StopWithoutMoveGuard,
+def _stop_mac_claude(home: Path | ClaudeConfigHome, move_guard: Callable[[AccountProcess], bool] | StopWithoutMoveGuard,
                      before_signal: AccountCleanupStep | StopWithoutCleanup,
                      after_signals: AccountCleanupStep | StopWithoutCleanup,
                      authorization: MacClaudeStopAuthorization | LocalStop) -> HardStopReport:

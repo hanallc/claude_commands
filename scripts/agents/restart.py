@@ -42,6 +42,7 @@ from scripts.agents import member_account, shutdown_record, pane_record
 from scripts.agents.stop_results import StopResult, Stopped, NotRunning, StopFailed, shutdown_state_root
 from scripts.agents.codex_trust import trust_arguments
 from scripts.herdr import pane_launch
+from scripts.whoami import agent_accounts
 from scripts.whoami.account import UnknownAccountName, named_account_environment
 
 if TYPE_CHECKING:
@@ -1252,6 +1253,11 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         if isinstance(current, herdr.UnknownConversation) and not isinstance(live, herdr.UnknownConversation):
             herdr.conversation_note(current)
         operation_deadline.check()
+        if kind == "claude":
+            layout = (agent_accounts.ClaudeConfigLayout.IMPLICIT if isinstance(implicit, pane_launch.ImplicitClaudeHome)
+                      else agent_accounts.ClaudeConfigLayout.EXPLICIT)
+            accounts.check_claude_launch_credit(agent_accounts.ClaudeConfigHome(selected_home, layout),
+                                                datetime.now(timezone.utc))
         check: DirectorResumeCheck | NoDirectorResumeChecks = NoDirectorResumeChecks.CURRENT
         if isinstance(opening, herdr.OpeningPrompt):
             transcript = herdr.SessionTranscript(selected_home, str(row.current_session))
