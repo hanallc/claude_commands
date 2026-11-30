@@ -743,7 +743,7 @@ class ClientTests(unittest.TestCase):
         ):
             with mock.patch("scripts.build_queue.admission_client.socket.socket", real_socket), \
                  AdmissionFixture() as fixture:
-                client_clock = FakeClock() if execution_target == "local" else fixture.clock
+                client_clock = FakeClock()
                 _ = fixture.enter_context(mock.patch.object(client, "CLOCK", client_clock))
                 if execution_target == "mac-kept-claim":
                     fixture.configure(remote_start_hold_seconds=hold_seconds)
