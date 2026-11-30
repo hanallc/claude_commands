@@ -451,6 +451,19 @@ PostmasterReservation = (
 )
 
 
+class PreparedBatchSubmission(TypedDict):
+    stage: Literal["prepared"]
+
+
+class SubmittingBatch(TypedDict):
+    stage: Literal["submitting"]
+    owner_pid: int
+    owner_start: str
+
+
+BatchSubmission = PreparedBatchSubmission | SubmittingBatch
+
+
 class PendingDelivery(TypedDict):
     started: str
     limit_seconds: float
@@ -494,6 +507,7 @@ class KeyState(TypedDict):
     once_delivery_interrupted: NotRequired[bool]
     codex_batch_queue: NotRequired[CodexBatchQueueTarget]
     legacy_worker_pane: NotRequired[LegacyWorkerPaneTarget]
+    batch_submission: NotRequired[BatchSubmission]
 
 
 KeyStates = dict[str, KeyState]
@@ -887,7 +901,12 @@ class UnconfirmedPostmasterDelivery(UncertainRelayDelivery):
     """The postmaster owns delivery; retain the key and do not send again."""
 
 
+class UncertainBatchDelivery(Result):
+    """The sender stopped during submission. Keep the batch for audit."""
+
+
 POSTMASTER_UNCONFIRMED = "postmaster delivery is unconfirmed; the message may already have arrived; do not resend it by hand"
+BATCH_SUBMISSION_UNCONFIRMED = "the batch may already have arrived"
 
 
 @dataclass(frozen=True)
@@ -1841,6 +1860,9 @@ def record_once_locked(keys: Iterable[str]) -> None:
         if "codex_batch_queue" in state:
             del state["codex_batch_queue"]
             changed = True
+        if "batch_submission" in state:
+            del state["batch_submission"]
+            changed = True
     if changed:
         write_key_states(states)
 
@@ -2043,6 +2065,32 @@ class RepeatUnconfirmed(RepeatPending):
     """Publication can have happened even when its evidence no longer exists."""
 
 
+class BatchSubmissionUnconfirmed(RepeatUnconfirmed):
+    """The batch owner stopped after submission started."""
+
+
+def start_batch_submission(state: KeyState, pid: int, started: str) -> None:
+    attempt = state.get("batch_submission")
+    if attempt is None or attempt["stage"] != "prepared":
+        raise ValueError("the batch has no prepared submission")
+    state["batch_submission"] = SubmittingBatch(stage="submitting", owner_pid=pid, owner_start=started)
+
+
+def mark_batch_submitting(key: str) -> None:
+    pid = os.getpid()
+    owner = process_start.process_start(pid)
+    if not isinstance(owner, process_start.Started):
+        raise ValueError("the batch owner lifetime is unknown")
+    with key_states(require_readable=True) as states:
+        start_batch_submission(states[key], pid, owner.start)
+
+
+def retry_batch_submission(key: str) -> None:
+    """Allow retry after a definite refusal."""
+    with key_states(require_readable=True) as states:
+        states[key]["batch_submission"] = PreparedBatchSubmission(stage="prepared")
+
+
 def resolve_postmaster_claim(states: KeyStates, key: str, recipient: str,
                              reservation: PostmasterReservation,
                              outcome: Literal["delivered", "queued", "failed", "expired", "withdrawn"]) -> ResolvedPostmaster:
@@ -2055,26 +2103,17 @@ def resolve_postmaster_claim(states: KeyStates, key: str, recipient: str,
     return resolved
 
 
-class RelayTranscriptEvidence(Enum):
-    DELIVERED = "the transcript contains the relay receipt"
-    ABSENT = "the transcript has no relay receipt"
-    UNREADABLE = "the transcript cannot prove whether the receipt exists"
-
-
-def relay_transcript_evidence(receipt: RelayTranscriptReceipt) -> RelayTranscriptEvidence:
+def relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
     from scripts.production import worker_admission
 
-    incomplete = False
     try:
         for source in sessions.transcript_locations(receipt["session"]):
             for entry in worker_admission.transcript_entries(source, set()):
-                if isinstance(entry, worker_admission.TornTranscriptRecord):
-                    incomplete = True
-                elif entry.startswith("user:\n") and receipt["text"] in entry.splitlines():
-                    return RelayTranscriptEvidence.DELIVERED
+                if isinstance(entry, str) and entry.startswith("user:\n") and receipt["text"] in entry.splitlines():
+                    return True
     except (OSError, ValueError):
-        return RelayTranscriptEvidence.UNREADABLE
-    return RelayTranscriptEvidence.UNREADABLE if incomplete else RelayTranscriptEvidence.ABSENT
+        pass
+    return False
 
 
 def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
@@ -2102,17 +2141,18 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
             return (RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
                     if review_delivery and reservation["stage"] == "relay-unconfirmed"
                     else RepeatPending(POSTMASTER_UNCONFIRMED))
-        if reservation["stage"] == "relay-unconfirmed" and "transcript_receipt" in reservation:
-            evidence = relay_transcript_evidence(reservation["transcript_receipt"])
-            if evidence is RelayTranscriptEvidence.DELIVERED:
+        batch = state.get("batch_submission")
+        if reservation["stage"] == "relay-unconfirmed" and (
+                (batch is not None and batch["stage"] == "submitting") or "transcript_receipt" in reservation):
+            if "transcript_receipt" in reservation and relay_transcript_received(reservation["transcript_receipt"]):
                 _ = resolve_postmaster_claim(states, key, recipient, reservation, "delivered")
                 state["last"][recipient] = pending["started"]
                 state["once_accepted"] = True
-                return RepeatAccepted(evidence.value)
-            if evidence is RelayTranscriptEvidence.ABSENT:
-                state["once_delivery_interrupted"] = True
-                release_postmaster_claim(state, recipient, pending)
-                return ClaimGranted()
+                return RepeatAccepted("the transcript contains the relay receipt")
+            return BatchSubmissionUnconfirmed(POSTMASTER_UNCONFIRMED)
+        if reservation["stage"] == "relay-unconfirmed" and batch is not None and batch["stage"] == "prepared":
+            release_postmaster_claim(state, recipient, pending)
+            return ClaimGranted()
         target = pending.get("recipient")
         if reservation["stage"] == "relaying" and target is not None and target["kind"] == "relay-process":
             release_postmaster_claim(state, recipient, pending)
@@ -2198,6 +2238,8 @@ def _reserve_claude_delivery(message: Message, at: datetime, limit: float, entry
             attempt = PendingDelivery(started=at.isoformat(), limit_seconds=limit, postmaster=reservation)
             if message.once_per_key:
                 attempt["once_per_key"] = True
+            if message.review_batch:
+                state["batch_submission"] = PreparedBatchSubmission(stage="prepared")
             if isinstance(message.claude_attempt, ClaudeDeliveryAttempt):
                 attempt["recipient"] = _attempt_record(message.claude_attempt)
             if previous is not None and "accepted_before" in previous:
@@ -2258,7 +2300,8 @@ def mark_direct_relay_write(claim: DirectRelayClaim,
                             NoRelayTranscriptReceipt.UNAVAILABLE) -> None:
     """Save the uncertain state before the socket write."""
     with key_states() as states:
-        marker = pending_deliveries(states.get(claim.key, {"last": {}})).get(claim.recipient)
+        state = states.get(claim.key, {"last": {}})
+        marker = pending_deliveries(state).get(claim.recipient)
         if marker is None or "postmaster" not in marker:
             raise ValueError("the relay no longer owns the key")
         reservation = marker["postmaster"]
@@ -2270,6 +2313,8 @@ def mark_direct_relay_write(claim: DirectRelayClaim,
         if not isinstance(receipt, NoRelayTranscriptReceipt):
             unconfirmed["transcript_receipt"] = receipt
         marker["postmaster"] = unconfirmed
+        if "batch_submission" in state:
+            start_batch_submission(state, reservation["owner_pid"], reservation["owner_start"])
 
 
 def record_postmaster_result(message: Message, entry_id: str,
@@ -2345,6 +2390,8 @@ def complete_postmaster_fallback(message: Message, recipient: StableRecipient, e
             return True
         if result.outcome == "failed" or isinstance(result, RefusedRelayRequest):
             release_postmaster_claim(state, message.to, marker)
+            if message.review_batch:
+                _ = state.pop("batch_submission", None)
             return True
         if result.outcome not in ("sent", "queued"):
             return False
@@ -2578,7 +2625,7 @@ def forget_sent(key: str, to: str, at: datetime | None = None) -> None:
                 del state["pending"]
         if not state["last"] and not any(field in state for field in (
                 "acknowledged", "once_accepted", "once_confirmed", "once_remote", "once_delivery_interrupted",
-                "codex_batch_queue", "legacy_worker_pane")):
+                "codex_batch_queue", "legacy_worker_pane", "batch_submission")):
             del states[key]
 
 
@@ -4892,22 +4939,21 @@ def deliver_codex(
                                    logical_recipient=review_recipient, aliases=pane_aliases)
     if message.review_batch and message.key is not None:
         key = message.key
+        digest = hashlib.sha256(json.dumps((key, review_recipient)).encode()).hexdigest()
+        target = CodexBatchQueueTarget(thread=recipient.thread_id, message_id=f"message-review-{digest}", text=text)
         with key_states(require_readable=True) as states:
             state = states.setdefault(key, {"last": {}})
-            previous = state.get("codex_batch_queue")
-            digest = hashlib.sha256(json.dumps((key, review_recipient)).encode()).hexdigest()
-            target = (previous if previous is not None else
-                      CodexBatchQueueTarget(thread=recipient.thread_id, message_id=f"message-review-{digest}", text=text))
-            if target["thread"] != recipient.thread_id:
-                return Result("pending", "the batch may have reached another Codex thread")
             state["codex_batch_queue"] = target
-        queued = codex_daemon.queue(recipient.daemon, recipient.thread_id, target["text"], timeout=timeout,
+            state["batch_submission"] = PreparedBatchSubmission(stage="prepared")
+        mark_batch_submitting(key)
+        queued = codex_daemon.queue(recipient.daemon, target["thread"], target["text"], timeout=timeout,
                                    message_id=target["message_id"])
         if isinstance(queued, codex_daemon.Queued):
             record_once(key)
-        elif previous is None and not isinstance(queued, codex_daemon.QueueUnconfirmed):
-            with key_states(require_readable=True) as states:
-                _ = states[key].pop("codex_batch_queue", None)
+        elif isinstance(queued, codex_daemon.QueueUnconfirmed):
+            return UncertainBatchDelivery("pending", queued.reason)
+        else:
+            retry_batch_submission(key)
     elif (message.review_delivery or message.once_per_key) and message.key is not None:
         digest = hashlib.sha256(json.dumps((message.key, review_recipient)).encode()).hexdigest()
         queued = codex_daemon.queue(recipient.daemon, recipient.thread_id, text, timeout=timeout,
@@ -4943,12 +4989,31 @@ def _release_codex_pane_claim(key: str, recipient: StableRecipient, started: dat
     return Result("failed", str(error))
 
 
+def _submit_codex_batch_pane(key: str, recipient: CodexPaneRecipient, text: str, timeout: float) -> Result:
+    from scripts.herdr import herdr
+
+    with key_states(require_readable=True) as states:
+        states.setdefault(key, {"last": {}})["batch_submission"] = PreparedBatchSubmission(stage="prepared")
+    try:
+        _prompt_pane(recipient.place, text, target=recipient.thread_id, timeout=timeout,
+                     before_prompt=partial(mark_batch_submitting, key))
+    except herdr.HerdrCommandNotStarted as error:
+        retry_batch_submission(key)
+        return Result("failed", str(error))
+    except (herdr_types.HerdrFailure, OSError) as error:
+        return UncertainBatchDelivery("pending", str(error) or CODEX_PANE_UNCONFIRMED)
+    record_once(key)
+    return Result("sent", f"{recipient.address} at {recipient.place.session}:{recipient.place.pane}")
+
+
 def _submit_codex_pane(message: Message, recipient: CodexPaneRecipient, text: str, timeout: float, *,
                        repeat: timedelta | None, logical_recipient: str, aliases: tuple[str, ...]) -> Result:
     """Save the key claim before the pane can receive the prompt."""
     from scripts.herdr import herdr
 
     key = message.key
+    if message.review_batch and key is not None:
+        return _submit_codex_batch_pane(key, recipient, text, timeout)
     identity = recipient.claim_recipient
     started = now()
     expires = None if repeat is None else (started + repeat).isoformat()
@@ -5862,32 +5927,48 @@ def finish_pause_delivery(options: Options, files: review_hold.PauseFiles, resul
 def once_relay_status(key: str) -> ClaimGranted | RepeatAccepted | RepeatPending:
     status: ClaimGranted | RepeatPending = ClaimGranted()
     with key_states() as states:
-        for address, attempt in pending_deliveries(states.get(key, {"last": {}})).items():
+        state = states.get(key, {"last": {}})
+        batch = state.get("batch_submission")
+        for address, attempt in pending_deliveries(state).items():
             if not attempt.get("once_per_key"):
                 continue
             if attempt.get("codex_pane_unconfirmed"):
+                if key.startswith("producer-batch:"):
+                    return BatchSubmissionUnconfirmed(CODEX_PANE_UNCONFIRMED)
                 return RepeatCodexPanePending(CODEX_PANE_UNCONFIRMED)
             prior = postmaster_claim(states, key, address)
-            if isinstance(prior, RepeatAccepted):
+            if isinstance(prior, (RepeatAccepted, BatchSubmissionUnconfirmed)):
                 return prior
             if isinstance(prior, RepeatPending):
                 status = prior
+        if batch is not None and batch["stage"] == "submitting":
+            if _owner_released(batch):
+                return BatchSubmissionUnconfirmed(BATCH_SUBMISSION_UNCONFIRMED)
+            return RepeatPending(BATCH_SUBMISSION_UNCONFIRMED)
+        if batch is None and ("codex_batch_queue" in state or "legacy_worker_pane" in state):
+            return BatchSubmissionUnconfirmed(BATCH_SUBMISSION_UNCONFIRMED)
     return status
 
 
 def send_once(options: Options, key: str) -> Result:
     if recover_once(key):
         return Result("skipped", ONCE_ACCEPTED)
-    pane = read_key_states().get(key, {"last": {}}).get("legacy_worker_pane")
-    if pane is not None:
-        return recover_legacy_worker_prompt(key, pane)
-    destination = read_key_states().get(key, {"last": {}}).get("once_remote")
+    state = read_key_states().get(key, {"last": {}})
+    pane = state.get("legacy_worker_pane")
+    batch = state.get("batch_submission")
+    if (pane is not None and (batch is None or batch["stage"] == "submitting")
+            and legacy_worker_prompt_received(key, pane)):
+        record_once(key)
+        return Result("skipped", ONCE_ACCEPTED)
+    destination = state.get("once_remote")
     if destination is not None and remote_once_receipt(destination, key):
         record_once(key)
         return Result("skipped", ONCE_ACCEPTED)
     prior = once_relay_status(key)
     if isinstance(prior, RepeatAccepted):
         return Result("skipped", ONCE_ACCEPTED)
+    if isinstance(prior, BatchSubmissionUnconfirmed):
+        return UncertainBatchDelivery("pending", prior.reason)
     if isinstance(prior, RepeatPending):
         return Result("pending", prior.reason)
     try:
@@ -5928,14 +6009,17 @@ def send_with_membership(options: Options) -> Result:
         return _send(options, membership=membership)
 
 
-def _prompt_pane(place: HerdrPlace, text: str, *, target: str, timeout: float) -> None:
+def _prompt_pane(place: HerdrPlace, text: str, *, target: str, timeout: float,
+                 before_prompt: Callable[[], None] = lambda: None) -> None:
     """Submit text and require the selected pane to start a turn."""
     from scripts.herdr import herdr
 
     submission = herdr.TrackedPromptSubmission(lambda: None)
     try:
-        herdr.Herdr(place.session).prompt(
-            place.pane, text, target=target, proof=herdr.SubmitStarts(int(timeout * 1000)), on_submission=submission)
+        client = herdr.Herdr(place.session)
+        proof = herdr.SubmitStarts(int(timeout * 1000))
+        before_prompt()
+        client.prompt(place.pane, text, target=target, proof=proof, on_submission=submission)
     except (herdr_types.HerdrFailure, OSError) as error:
         if not submission.may_have_submitted:
             raise herdr.HerdrCommandNotStarted(str(error)) from error
@@ -5998,32 +6082,25 @@ class LegacyWorkerBatchPrompt:
     def record_target(self, worker: staff.StaffRow) -> None:
         with key_states(require_readable=True) as states:
             state = states.setdefault(self.key, {"last": {}})
-            if "legacy_worker_pane" in state:
-                raise ValueError("the legacy batch already has a pane attempt")
             state["legacy_worker_pane"] = LegacyWorkerPaneTarget(
                 worker=str(worker.id), session=str(worker.current_session))
-
-    def release_target(self) -> None:
-        with key_states(require_readable=True) as states:
-            _ = states.get(self.key, {"last": {}}).pop("legacy_worker_pane", None)
+            state["batch_submission"] = PreparedBatchSubmission(stage="prepared")
 
 
 class OrdinaryWorkerPrompt(Enum):
     SEND = "the prompt has no batch receipt"
 
 
-def recover_legacy_worker_prompt(key: str, target: LegacyWorkerPaneTarget) -> Result:
+def legacy_worker_prompt_received(key: str, target: LegacyWorkerPaneTarget) -> bool:
     try:
         membership = staff.local_snapshot()
         worker = membership.by_id(staff.StaffId(target["worker"]))
         if worker is not None:
             original = replace(worker, current_session=staff.StaffId(target["session"]))
-            if WorkerResultProbe(LegacyWorkerBatchPrompt(key).marker).received(original, membership):
-                record_once(key)
-                return Result("skipped", ONCE_ACCEPTED)
+            return WorkerResultProbe(LegacyWorkerBatchPrompt(key).marker).received(original, membership)
     except (OSError, ValueError, staff.StaffRefused):
         pass
-    return Result("pending", "the legacy worker prompt lacks a transcript receipt")
+    return False
 
 
 class UnverifiedWorkerResultTranscript(Enum):
@@ -6262,8 +6339,6 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                 status = prompt_client.readiness(state.pane)["agent_status"]
                 if status not in ordinary_states:
                     raise herdr_types.HerdrFailure(f"worker is {status.value}")
-                if isinstance(batch_prompt, LegacyWorkerBatchPrompt):
-                    batch_prompt.record_target(worker)
 
             submission = herdr.TrackedPromptSubmission(check_message_status)
             result_submission = herdr.TrackedPromptSubmission(require_idle)
@@ -6280,6 +6355,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
             if can_prompt:
                 fixed_message = isinstance(receipt, OrdinaryWorkerMessage) and isinstance(selection, FixedStaffLookup)
                 fixed_client = herdr.Herdr(herdr.shared_session()) if fixed_message else None
+                batch_target_saved = False
                 try:
                     prompt_client = fixed_client if fixed_client is not None else herdr.Herdr(herdr.shared_session())
                     if wait_for_idle:
@@ -6290,10 +6366,14 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                             return Result("failed", current.reason)
                     checking_target = True
                     prompt_text = review_text or text
+                    proof = herdr.SubmitStarts(int(timeout * 1000))
                     if isinstance(batch_prompt, LegacyWorkerBatchPrompt):
                         prompt_text += f"\n\n{batch_prompt.marker}"
+                        batch_prompt.record_target(worker)
+                        batch_target_saved = True
+                        mark_batch_submitting(batch_prompt.key)
                     prompt_client.prompt(state.pane, prompt_text, target=str(worker.current_session),
-                                         proof=herdr.SubmitStarts(int(timeout * 1000)), on_submission=on_submission)
+                                         proof=proof, on_submission=on_submission)
                     if isinstance(receipt, OrdinaryWorkerMessage):
                         if isinstance(batch_prompt, LegacyWorkerBatchPrompt):
                             record_once(batch_prompt.key)
@@ -6304,8 +6384,12 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                             checking_target or isinstance(error, _WorkerResultReadinessFailure)):
                         return WorkerResultNotReady("retry", reason)
                     if isinstance(receipt, OrdinaryWorkerMessage):
-                        if isinstance(batch_prompt, LegacyWorkerBatchPrompt) and isinstance(error, herdr.HerdrCommandNotStarted):
-                            batch_prompt.release_target()
+                        if isinstance(batch_prompt, LegacyWorkerBatchPrompt):
+                            if submission.may_have_submitted:
+                                return UncertainBatchDelivery("pending", reason)
+                            if batch_target_saved:
+                                retry_batch_submission(batch_prompt.key)
+                            return Result("failed", reason)
                         if submission.may_have_submitted:
                             return WorkerMessageUnconfirmed("failed",
                                 f"worker message delivery unconfirmed: {reason}. "
@@ -6447,7 +6531,7 @@ def batch_can_merge_urgent(batch: review_hold.ReservedMessageBatch) -> bool:
     if recover_once(batch.receipt) or not isinstance(once_relay_status(batch.receipt), ClaimGranted):
         return False
     state = read_key_states().get(batch.receipt, {"last": {}})
-    return "codex_batch_queue" not in state and "once_remote" not in state
+    return "once_remote" not in state
 
 
 def release_saved_batch(key: review_hold.BatchRecipientKey, selection: RecipientSelection,
@@ -6455,16 +6539,24 @@ def release_saved_batch(key: review_hold.BatchRecipientKey, selection: Recipient
                         urgent_id: str = "", legacy: bool = False) -> Result:
     at = now().timestamp()
     review_hold.record_resumed_producer_batches(key, at, STATE)
-    batch = review_hold.reserve_producer_batch(key, at, urgent_id=urgent_id)
-    if isinstance(batch, review_hold.NoReservedMessageBatch):
-        return Result("skipped", "no message batch is due")
-    accepted = False
+    review_hold.recover_batch_pause_transfer(key, hold, at)
+    result = Result("skipped", "no message batch is due")
+    while True:
+        batch = review_hold.reserve_producer_batch(key, at, urgent_id=urgent_id)
+        if isinstance(batch, review_hold.NoReservedMessageBatch):
+            return result
+        result = release_reserved_batch(key, selection, hold, batch, at, legacy=legacy)
+        if not isinstance(result, UncertainBatchDelivery):
+            return result
+
+
+def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: RecipientSelection,
+                           hold: review_hold.DirectorPauseHold | review_hold.NoDirectorPause,
+                           batch: review_hold.ReservedMessageBatch, at: float, *, legacy: bool) -> Result:
+    settlement = review_hold.BatchSettlement.RETRY
     try:
         if not legacy and review_hold.has_pending_urgent(key) and batch_can_merge_urgent(batch):
             batch = review_hold.merge_pending_urgent(key, batch)
-        if isinstance(hold, review_hold.DirectorPauseHold) and not recover_once(batch.receipt):
-            if "codex_batch_queue" in read_key_states().get(batch.receipt, {"last": {}}):
-                return Result("pending", "the earlier Codex batch lacks an acceptance receipt")
         summary = "Saved review messages" if legacy else "Messages for the producer"
         body = summary if isinstance(hold, review_hold.DirectorPauseHold) else review_hold.file_release(key, batch, at)
         options = Options(selection, "send.py", summary, batch.receipt, None, LocalOnly(), delivery_timeout(),
@@ -6475,10 +6567,13 @@ def release_saved_batch(key: review_hold.BatchRecipientKey, selection: Recipient
             result.outcome == "skipped" and is_once_accepted_skip(result.detail))
         if confirmed and not review_hold.producer_batch_waits_for_resume(key, batch):
             record_released_acceptances(batch.messages, staff_queue_key(staff.StaffId(key.value)), now().timestamp())
-        accepted = confirmed
+        if confirmed:
+            settlement = review_hold.BatchSettlement.ACCEPTED
+        elif isinstance(result, UncertainBatchDelivery):
+            settlement = review_hold.BatchSettlement.UNCERTAIN
         return result
     finally:
-        review_hold.settle_producer_batch(key, batch, now().timestamp(), accepted=accepted)
+        review_hold.settle_producer_batch(key, batch, now().timestamp(), settlement)
 
 
 def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableRecipient,
@@ -6504,6 +6599,10 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
             key=message.key or "", key_recipient=stable.value if message.key is not None else "",
             once_per_key=message.once_per_key)
         reservation = review_hold.reserved_batch(batch_key) if urgent and message.key else review_hold.NoReservedMessageBatch.EMPTY
+        if (isinstance(reservation, review_hold.ReservedMessageBatch)
+                and isinstance(once_relay_status(reservation.receipt), BatchSubmissionUnconfirmed)):
+            _ = release_producer_batch(batch_key)
+            reservation = review_hold.reserved_batch(batch_key)
         replace_reserved_key = (isinstance(reservation, review_hold.ReservedMessageBatch)
                                 and batch_can_merge_urgent(reservation))
         kept = review_hold.keep_producer_message(batch_key, saved, urgent=urgent,
@@ -6691,11 +6790,6 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     director = _receiving_director(route, recipient, member, membership)
     if isinstance(director, staff.StaffRow) and director.kind == "producer":
         message = replace(message, producer_repeat_aliases=(staff_queue_key(director.id),))
-    if batch_delivery and key is not None:
-        codex_target = read_key_states().get(key, {"last": {}}).get("codex_batch_queue")
-        if codex_target is not None and (
-                not isinstance(route, CodexSessionRecipient) or route.thread_id != codex_target["thread"]):
-            return Result("pending", "the earlier Codex batch lacks an acceptance receipt")
     pause_delivery = PauseDelivery.ORDINARY if options.urgent else _pause_delivery(message)
     keyed_pause = pause_delivery in (PauseDelivery.CONTINUATION, PauseDelivery.FOLLOWUP)
     if (not batch_delivery and pause_delivery is PauseDelivery.ORDINARY

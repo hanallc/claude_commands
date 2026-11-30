@@ -14,10 +14,10 @@ import os
 import sys
 from typing import cast
 
-from scripts.production import staff
-from scripts.message import sessions
 from scripts.agents import pane_record
 from scripts.herdr import pane_launch
+from scripts.message import review_hold, sessions
+from scripts.production import staff
 
 
 @dataclass(frozen=True)
@@ -135,6 +135,10 @@ def handle(payload: Mapping[str, object], environment: Mapping[str, str]) -> Cle
         return ClearIdentityResult.UNSTAFFED
     proof = prove(payload, environment)
     if payload.get("hook_event_name") != "SessionEnd":
+        owner = record.by_current_session(proof.old_id)
+        if owner is not None and proof.old_id != proof.new_id:
+            _ = review_hold.import_legacy_review(review_hold.BatchRecipientKey(str(owner.id)),
+                str(proof.old_id), release_now=owner.kind != "producer")
         try:
             _ = staff.update_current_session(proof.old_id, proof.new_id)
         except staff.StaffNotFound:

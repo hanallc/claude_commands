@@ -91,12 +91,13 @@ else:
         return [callback for callback in self.callbacks() if (self.root / f"{callback.unit}.timer").is_file()]
 
 
-def write_legacy_hold(root: Path, session: str, at: float) -> tuple[str, str]:
+def write_legacy_hold(root: Path, session: str, at: float, *, report_for: str = "") -> tuple[str, str]:
     """Write the two pending sections used by the former review hold."""
     path = root / ".local/state/adhoc_review/.holds" / f"{session}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    first = f"Legacy reserved report for {session}."
-    second = f"Legacy waiting report for {session}."
+    label = report_for or session
+    first = f"Legacy reserved report for {label}."
+    second = f"Legacy waiting report for {label}."
     _ = path.write_text(json.dumps({
         "last_activity": at,
         "reserved": [{"sender": "impl", "sent": at, "text": first, "native_id": "session:impl"}],
@@ -176,7 +177,7 @@ class ProducerBatchTests(unittest.TestCase):
         batch = self.reserve(released)
         assert isinstance(batch, review_hold.ProducerBatch)
         path = review_hold.held_file(BATCH_KEY)
-        path.mkdir()
+        path.mkdir(parents=True)
         with self.assertRaises(IsADirectoryError):
             _ = review_hold.file_release(BATCH_KEY, batch, released)
         path.rmdir()
@@ -194,7 +195,7 @@ class ProducerBatchTests(unittest.TestCase):
                       + "   First report.\n   More detail.", saved)
         self.assertIn("2. Pat · build\n   Sent: 07:00 UTC\n   Sender native id: codex:pat\n   Second report.", saved)
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        review_hold.settle_producer_batch(BATCH_KEY, batch, released + 2, accepted=True)
+        review_hold.settle_producer_batch(BATCH_KEY, batch, released + 2, review_hold.BatchSettlement.ACCEPTED)
         self.assertIs(self.reserve(released + 3), review_hold.NoProducerBatch.EMPTY)
 
     def test_typed_input_during_release_moves_only_the_next_batch(self) -> None:
@@ -208,7 +209,7 @@ class ProducerBatchTests(unittest.TestCase):
             review_hold.record_user_prompt(BATCH_KEY, FIRST_AT + 80)
         self.assertEqual(self.reserve(FIRST_AT + 81), batch)
         self.assertEqual(batch.messages, (first,))
-        review_hold.settle_producer_batch(BATCH_KEY, batch, FIRST_AT + 81, accepted=True)
+        review_hold.settle_producer_batch(BATCH_KEY, batch, FIRST_AT + 81, review_hold.BatchSettlement.ACCEPTED)
         self.assertIs(self.reserve(FIRST_AT + 139), review_hold.NoProducerBatch.EMPTY)
         later = self.reserve(FIRST_AT + 140)
         assert isinstance(later, review_hold.ProducerBatch)

@@ -173,6 +173,7 @@ class SavedBatchPauseTransfer:
     receipt: str
     resume_key: str
     messages: tuple[ReviewMessage, ...]
+    urgent_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -185,6 +186,7 @@ class RecipientBatchState:
     paused: tuple[SavedBatchPauseTransfer, ...] = ()
     legacy_sources: tuple[str, ...] = ()
     release_legacy: bool = False
+    uncertain: tuple[ReservedMessageBatch, ...] = ()
 
     @property
     def committed(self) -> tuple[ReviewMessage, ...]:
@@ -280,8 +282,13 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
     if timer_record:
         timer = ScheduledProducerTimer(str(timer_record["unit"]), ProducerReleaseTime(cast(float, timer_record["epoch"])))
     paused = tuple(SavedBatchPauseTransfer(str(item["receipt"]), str(item["resume_key"]),
-                       _read_messages(cast(list[dict[str, str | float | bool]], item["messages"])))
+                       _read_messages(cast(list[dict[str, str | float | bool]], item["messages"])),
+                       str(item.get("urgent_id", "")))
                    for item in cast(list[dict[str, object]], value.get("paused", [])))
+    uncertain = tuple(ReservedMessageBatch(str(item["id"]),
+                       _read_messages(cast(list[dict[str, str | float | bool]], item["messages"])),
+                       str(item.get("urgent_id", "")))
+                      for item in cast(list[dict[str, object]], value.get("uncertain", [])))
     saved = (*legacy, *messages)
     if _is_legacy_review(value):
         saved = tuple(item if item.message_id else replace(item, message_id=hashlib.sha256(
@@ -290,7 +297,7 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
     return RecipientBatchState(typed_at, saved, releasing,
                               value.get("ready") is True or value.get("release_pending") is True, timer, paused,
                               tuple(cast(list[str], value.get("legacy_sources", []))),
-                              value.get("release_legacy") is True)
+                              value.get("release_legacy") is True, uncertain)
 
 
 def _read_messages(messages: list[dict[str, str | float | bool]]) -> tuple[ReviewMessage, ...]:
@@ -314,7 +321,8 @@ def _write_state(path: Path, state: RecipientBatchState) -> None:
               if isinstance(timer, ScheduledProducerTimer) else None,
               "paused": [asdict(transfer) for transfer in state.paused],
               "legacy_sources": state.legacy_sources,
-              "release_legacy": state.release_legacy}
+              "release_legacy": state.release_legacy,
+              "uncertain": [asdict(batch) for batch in state.uncertain]}
     write_text_atomic(path, json.dumps(record), new_file_mode=0o600)
 
 
@@ -346,13 +354,14 @@ def import_legacy_review(key: BatchRecipientKey, session: str, *, release_now: b
                         typed = legacy.typed_at if isinstance(typed, NoTypedPrompt) else max(typed, legacy.typed_at)
                     seen = {item.message_id for item in state.saved if item.message_id}
                     messages = tuple(item for item in legacy.messages if not item.message_id or item.message_id not in seen)
-                    state = replace(state, typed_at=typed, messages=(*state.messages, *messages),
-                                    legacy_sources=(*state.legacy_sources, identity),
-                                    ready=state.ready or release_now, release_legacy=release_now)
-                    _write_state(path, state)
-                if not release_now:
-                    _schedule_pending(key, state, time())
-                    state = _read_state(path)
+                    updated = replace(state, typed_at=typed, messages=(*state.messages, *messages),
+                                      legacy_sources=(*state.legacy_sources, identity),
+                                      ready=state.ready or release_now, release_legacy=release_now)
+                    state = updated if release_now else _schedule_pending(key, updated, time())
+                    if state is updated:
+                        _write_state(path, state)
+                elif not release_now:
+                    state = _schedule_pending(key, state, time())
                 source.unlink(missing_ok=True)
         return state.release_legacy and bool(state.messages or isinstance(state.releasing, ReservedMessageBatch))
 
@@ -783,21 +792,28 @@ def _schedule(key: BatchRecipientKey, state: RecipientBatchState, release: Produ
     return scheduled
 
 
-def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: float) -> None:
+def _pause_transfer_needs_recovery(key: BatchRecipientKey, state: RecipientBatchState) -> bool:
+    from scripts.production import staff
+
+    return bool(state.paused) and not PauseFiles(staff.StaffId(key.value), state.paused[0].resume_key).path.exists()
+
+
+def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: float) -> RecipientBatchState:
     if state.release_legacy:
-        return
+        return state
     if isinstance(state.releasing, ReservedMessageBatch):
-        _ = _schedule(key, state, ProducerReleaseTime(at + 30))
-    elif state.ready:
-        _ = _schedule(key, state, ProducerReleaseTime(at))
-    else:
-        release = _release_time(state)
-        if isinstance(release, ProducerReleaseTime):
-            replace_elapsed = isinstance(state.timer, ScheduledProducerTimer) and state.timer.release.epoch < release.epoch
-            _ = _schedule(key, state, release, replace_active=replace_elapsed)
-        elif isinstance(state.timer, ScheduledProducerTimer):
-            _stop_timer(state.timer.unit)
-            _write_state(key.state_path, replace(state, timer=NoScheduledProducerTimer.UNSCHEDULED))
+        return _schedule(key, state, ProducerReleaseTime(at + 30))
+    if state.ready or _pause_transfer_needs_recovery(key, state):
+        return _schedule(key, state, ProducerReleaseTime(at))
+    release = _release_time(state)
+    if isinstance(release, ProducerReleaseTime):
+        replace_elapsed = isinstance(state.timer, ScheduledProducerTimer) and state.timer.release.epoch < release.epoch
+        return _schedule(key, state, release, replace_active=replace_elapsed)
+    if isinstance(state.timer, ScheduledProducerTimer):
+        _stop_timer(state.timer.unit)
+        state = replace(state, timer=NoScheduledProducerTimer.UNSCHEDULED)
+        _write_state(key.state_path, state)
+    return state
 
 
 def _start_release(command: list[str]) -> None:
@@ -821,10 +837,10 @@ def record_user_prompt(key: BatchRecipientKey, at: float) -> None:
         typed = at if isinstance(state.typed_at, NoTypedPrompt) else max(at, state.typed_at)
         state = replace(state, typed_at=typed, ready=ready)
         _write_state(path, state)
-        if ready or isinstance(state.releasing, ReservedMessageBatch):
+        if ready or isinstance(state.releasing, ReservedMessageBatch) or _pause_transfer_needs_recovery(key, state):
             _start_release(_release_command(key))
         else:
-            _schedule_pending(key, state, at)
+            _ = _schedule_pending(key, state, at)
 
 
 def deliver_at_session_start(key: BatchRecipientKey) -> None:
@@ -834,8 +850,9 @@ def deliver_at_session_start(key: BatchRecipientKey) -> None:
     with _locked(path):
         state = _read_state(path)
         at = time()
-        _schedule_pending(key, state, at)
-        if _ready(state, at) or isinstance(state.releasing, ReservedMessageBatch):
+        _ = _schedule_pending(key, state, at)
+        if (_ready(state, at) or isinstance(state.releasing, ReservedMessageBatch)
+                or _pause_transfer_needs_recovery(key, state)):
             _start_release(_release_command(key))
 
 
@@ -853,9 +870,10 @@ def producer_timer_fired(key: BatchRecipientKey, unit: str) -> None:
             return
         release = _release_time(state)
         at = time()
-        if not state.messages and isinstance(state.releasing, NoReservedMessageBatch):
+        recovering_pause = _pause_transfer_needs_recovery(key, state)
+        if not recovering_pause and not state.messages and isinstance(state.releasing, NoReservedMessageBatch):
             _stop_timer(unit)
-        elif isinstance(release, ProducerReleaseTime) and release.epoch > at and not state.ready:
+        elif not recovering_pause and isinstance(release, ProducerReleaseTime) and release.epoch > at and not state.ready:
             _ = _schedule(key, state, release, replace_active=True)
         elif not isinstance(timer, ScheduledProducerTimer) or timer.unit != unit:
             _write_state(path, replace(state, timer=ScheduledProducerTimer(unit, ProducerReleaseTime(at))))
@@ -925,10 +943,10 @@ def reserve_producer_batch(key: BatchRecipientKey, at: float, *,
     with _locked(path):
         state = _read_state(path)
         if isinstance(state.releasing, ReservedMessageBatch):
-            _schedule_pending(key, state, at)
+            _ = _schedule_pending(key, state, at)
             return state.releasing
         if not _ready(state, at):
-            _schedule_pending(key, state, at)
+            _ = _schedule_pending(key, state, at)
             return NoReservedMessageBatch.EMPTY
         urgent_id = urgent_id or next((item.message_id for item in reversed(state.messages)
                                        if item.text.startswith(URGENT_PREFIX)), "")
@@ -960,19 +978,29 @@ def merge_pending_urgent(key: BatchRecipientKey, batch: ReservedMessageBatch) ->
         return replacement
 
 
-def settle_producer_batch(key: BatchRecipientKey, batch: ReservedMessageBatch, at: float, *, accepted: bool) -> None:
+class BatchSettlement(Enum):
+    ACCEPTED = "the batch has an acceptance receipt"
+    RETRY = "the batch remains reserved"
+    UNCERTAIN = "the batch may have reached the recipient"
+
+
+def settle_producer_batch(key: BatchRecipientKey, batch: ReservedMessageBatch, at: float,
+                          settlement: BatchSettlement) -> None:
     path = key.state_path
     with _locked(path):
         state = _read_state(path)
         if any(transfer.receipt == batch.receipt for transfer in state.paused):
-            _schedule_pending(key, state, at)
+            _ = _schedule_pending(key, state, at)
             return
         if state.releasing != batch:
             raise ValueError("the producer batch reservation changed")
-        if accepted:
+        if settlement is BatchSettlement.UNCERTAIN:
+            state = replace(state, releasing=NoReservedMessageBatch.EMPTY, uncertain=(*state.uncertain, batch))
+            _write_state(path, state)
+        elif settlement is BatchSettlement.ACCEPTED:
             state = replace(state, releasing=NoReservedMessageBatch.EMPTY)
             _write_state(path, state)
-        _schedule_pending(key, state, at)
+        _ = _schedule_pending(key, state, at)
 
 
 def transfer_batch_to_pause(key: BatchRecipientKey, batch: ReservedMessageBatch, hold: DirectorPauseHold, at: float) -> None:
@@ -982,7 +1010,7 @@ def transfer_batch_to_pause(key: BatchRecipientKey, batch: ReservedMessageBatch,
         state = _read_state(path)
         if not any(transfer.receipt == batch.receipt for transfer in state.paused):
             resume_key = hold.followup_key if hold.sealed_path.exists() else hold.continuation_key
-            transfer = SavedBatchPauseTransfer(batch.receipt, resume_key, batch.messages)
+            transfer = SavedBatchPauseTransfer(batch.receipt, resume_key, batch.messages, batch.urgent_id)
             _write_state(path, replace(state, paused=(*state.paused, transfer),
                                        releasing=NoReservedMessageBatch.EMPTY))
         hold.keep_review(batch.messages, at)
@@ -999,6 +1027,31 @@ def complete_pause_transfers(files: PauseFiles, resume_key: str, at: float) -> N
         for transfer in _read_state(path).paused:
             if transfer.resume_key == resume_key:
                 hold.keep_review(transfer.messages, at)
+
+
+def recover_batch_pause_transfer(key: BatchRecipientKey, hold: DirectorPauseHold | NoDirectorPause, at: float) -> None:
+    """Recover a transfer under the caller's pause lock."""
+    path = key.state_path
+    if not path.exists():
+        return
+    with _locked(path):
+        state = _read_state(path)
+        if not _pause_transfer_needs_recovery(key, state):
+            return
+        if isinstance(hold, DirectorPauseHold):
+            resume_key = hold.followup_key if hold.sealed_path.exists() else hold.continuation_key
+            valid_keys = (hold.continuation_key, hold.followup_key)
+            transfers = tuple(item if item.resume_key in valid_keys else replace(item, resume_key=resume_key)
+                              for item in state.paused)
+            if transfers != state.paused:
+                _write_state(path, replace(state, paused=transfers))
+            for transfer in transfers:
+                hold.keep_review(transfer.messages, at)
+        elif isinstance(state.releasing, NoReservedMessageBatch):
+            transfer, *remaining = state.paused
+            batch = ReservedMessageBatch(transfer.receipt.removeprefix("producer-batch:"),
+                                         transfer.messages, transfer.urgent_id)
+            _write_state(path, replace(state, releasing=batch, paused=tuple(remaining)))
 
 
 def producer_batch_waits_for_resume(key: BatchRecipientKey, batch: ReservedMessageBatch) -> bool:
@@ -1024,4 +1077,4 @@ def record_resumed_producer_batches(key: BatchRecipientKey, at: float, directory
         if releasing != state.releasing or len(pending) != len(state.paused):
             state = replace(state, releasing=releasing, paused=tuple(pending))
             _write_state(path, state)
-            _schedule_pending(key, state, at)
+            _ = _schedule_pending(key, state, at)

@@ -1627,12 +1627,35 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertFalse(path.exists())
 
     def test_producer_delivery_moves_to_the_pause_before_the_continuation(self) -> None:
-        for index, trigger in enumerate(("timer", "normal", "urgent", "interrupted transfer", "interrupted follow-up")):
+        for index, trigger in enumerate(("timer", "normal", "urgent", "interrupted transfer", "interrupted follow-up",
+                                         "transfer stopped while paused", "transfer stopped before activation")):
             with self.subTest(trigger=trigger):
                 at = self.producer_batch()
                 self.assertEqual(self.send_producer(f"Report before the {trigger} pause.").outcome, "kept")
                 row = self.pause_producer(at + timedelta(seconds=index))
                 callback = FakeProducerTimers(self.root).callbacks()[-1]
+                if trigger.startswith("transfer stopped"):
+                    hold = review_hold.director_pause(row, directory=send.STATE)
+                    assert isinstance(hold, review_hold.DirectorPauseHold)
+                    hold_path = hold.path
+                    hold_path.unlink(missing_ok=True)
+                    stop_in_child(
+                        lambda: self.run_producer_callback(at + timedelta(seconds=60), callback),
+                        os, "replace", argument=1, matches=lambda dest: dest == hold_path, when="before")
+                    active = trigger == "transfer stopped before activation"
+                    if active:
+                        self.staff_rows["recipient"] = replace(row, paused=staff.Active())
+                    self.run_producer_callback(at + timedelta(seconds=90), callback)
+                    if not active:
+                        self.assertEqual(self.relayed, [])
+                        self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
+                    delivered, = self.relayed
+                    saved = self.batch_text(delivered) if active else self.continuation_file().read_text()
+                    self.assertEqual(saved.count(f"Report before the {trigger} pause."), 1)
+                    self.run_producer_callback(at + timedelta(seconds=120), callback)
+                    self.assertEqual(self.relayed, [delivered])
+                    self.relayed.clear()
+                    continue
                 if trigger == "interrupted follow-up":
                     self.check_interrupted_producer_followup(row, at, callback)
                     self.relayed.clear()
@@ -2805,6 +2828,23 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             delivered, = self.relayed
             self.assertEqual(self.batch_text(delivered).count(report), 1)
 
+        with self.subTest(checkpoint="first migration save"):
+            at += timedelta(minutes=3)
+            reports = write_legacy_hold(self.root, "recipient", at.timestamp())
+            key = review_hold.BatchRecipientKey("recipient")
+            with mock.patch.object(send, "now", return_value=at):
+                stop_in_child(lambda: review_hold.import_legacy_review(key, "recipient", release_now=False),
+                              review_hold, "_write_state", argument=1,
+                              matches=lambda state: isinstance(state, review_hold.RecipientBatchState)
+                              and any(item.text in reports for item in state.messages))
+            callback, = FakeProducerTimers(self.root).active_callbacks()
+            self.relayed.clear()
+            self.run_producer_callback(at + timedelta(minutes=1), callback)
+            self.run_producer_callback(at + timedelta(minutes=2), callback)
+            delivered, = self.relayed
+            for report in reports:
+                self.assertEqual(self.batch_text(delivered).count(report), 1)
+
     def test_producer_batch_recovers_keys_after_acceptance(self) -> None:
         at = self.producer_batch()
         args = ("--key", "producer-acceptance", "--repeat-minutes", "30")
@@ -2961,11 +3001,12 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(len(self.relayed), 1)
 
     def test_urgent_send_delivers_the_active_producer_batch_once(self) -> None:
-        for flag in ("argument", "prefix", "interrupted release", "lost Codex reply"):
+        for flag in ("argument", "prefix", "interrupted release", "lost Codex reply",
+                     "Codex prepared", "Codex prepared before thread change"):
             with self.subTest(flag=flag):
                 at = self.producer_batch()
-                if flag == "lost Codex reply":
-                    self.check_urgent_after_lost_codex_reply(at)
+                if "Codex" in flag:
+                    self.check_codex_batch_recovery(at, flag)
                     continue
                 self.assertEqual(self.send_producer("Report to include.").outcome, "kept")
                 self.assertEqual(self.relayed, [])
@@ -2985,43 +3026,61 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertEqual(self.relayed, [urgent])
                 self.relayed.clear()
 
-    def check_urgent_after_lost_codex_reply(self, at: datetime) -> None:
-        entry = daemon_session_row(self.daemon_owner(), "recipient", "Recipient")
+    def check_codex_batch_recovery(self, at: datetime, stop: str) -> None:
+        daemon = self.daemon_owner()
+        original = "recipient"
+        entry = daemon_session_row(daemon, original, "Recipient")
         (self.root / "sessions/recipient.json").unlink()
         inbox = self.root / "codex-batch-inbox.json"
-        _ = inbox.write_text("{}")
+        _ = inbox.write_text("[]")
+        report = f"Report for {stop}."
+        later = "Check the build after the lost reply."
+        key = review_hold.BatchRecipientKey(original)
 
         def queue(_daemon: codex_daemon.CodexDaemon, thread_id: str, text: str, *,
                   timeout: float, message_id: str) -> codex_daemon.QueueResult:
-            self.assertEqual(thread_id, "recipient")
             self.assertGreater(timeout, 0)
-            accepted = cast(dict[str, str], json.loads(inbox.read_text()))
-            if message_id in accepted:
-                self.assertEqual(accepted[message_id], text)
-            else:
-                accepted[message_id] = text
-                _ = inbox.write_text(json.dumps(accepted))
+            accepted = cast(list[list[str]], json.loads(inbox.read_text()))
+            accepted.append([thread_id, message_id, text])
+            _ = inbox.write_text(json.dumps(accepted))
             return codex_daemon.Queued()
 
         def deliver(body: str, *flags: str) -> send.Result:
             return send.send(local_options(["--to", "codex:recipient", "--from", "fixture", "--text", body, *flags]))
 
-        with (mock.patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([entry], [])) as observe,
               mock.patch.object(codex_daemon, "queue", side_effect=queue)):
-            self.assertEqual(deliver("Report accepted before the Codex reply.").outcome, "kept")
+            self.assertEqual(deliver(report).outcome, "kept")
             callback, = FakeProducerTimers(self.root).active_callbacks()
-            stop_in_child(lambda: self.run_producer_callback(at + timedelta(seconds=60), callback),
-                          codex_daemon, "queue")
-            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=75)):
-                self.assertEqual(deliver("Check the build after the lost reply.", "--urgent").outcome, "sent")
-            self.run_producer_callback(at + timedelta(seconds=90), callback)
-        accepted = cast(dict[str, str], json.loads(inbox.read_text()))
-        first, urgent = accepted.values()
+            release = partial(self.run_producer_callback, at + timedelta(seconds=60), callback)
+            thread = original
+            if stop == "lost Codex reply":
+                stop_in_child(release, codex_daemon, "queue")
+                with mock.patch.object(send, "now", return_value=at + timedelta(seconds=75)):
+                    self.assertEqual(deliver(later, "--urgent").outcome, "sent")
+            else:
+                stop_in_child(release, send, "mark_batch_submitting", when="before")
+                if stop == "Codex prepared before thread change":
+                    thread = "recipient-new-thread"
+                    self.staff_rows[original] = replace(self.staff_rows[original], current_session=staff.StaffId(thread))
+                    observe.return_value = roster.Roster([daemon_session_row(daemon, thread, "Recipient")], [])
+                self.run_producer_callback(at + timedelta(seconds=90), callback)
+            self.run_producer_callback(at + timedelta(seconds=120), callback)
+        accepted = cast(list[list[str]], json.loads(inbox.read_text()))
+        if stop == "lost Codex reply":
+            (first_thread, first_id, first), (urgent_thread, urgent_id, urgent) = accepted
+            self.assertNotEqual(first_id, urgent_id)
+            self.assertEqual(urgent_thread, thread)
+            self.assertEqual(urgent.count(later), 1)
+            self.assertNotIn("held message in", urgent)
+            state = cast(dict[str, object], json.loads(key.state_path.read_text()))
+            self.assertIn(report, json.dumps(state["uncertain"]))
+        else:
+            (first_thread, _, first), = accepted
+        self.assertEqual(first_thread, thread)
         notice = re.search(r'held message in ([^\n]+), under "([^"\n]+)"', first)
         assert notice is not None
-        self.assertEqual(Path(notice[1]).read_text().count("Report accepted before the Codex reply."), 1)
-        self.assertEqual(urgent.count("Check the build after the lost reply."), 1)
-        self.assertNotIn("held message in", urgent)
+        self.assertEqual(Path(notice[1]).read_text().count(report), 1)
 
     def test_urgent_producer_send_replaces_only_the_matching_key(self) -> None:
         first = self.producer_batch()
@@ -4537,6 +4596,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             ("exit-after-final-write-marker", "once relay after saving the final write marker"),
             ("exit-before-batch-write", "batch relay stopped before the final socket write"),
             ("exit-after-batch-acceptance", "batch relay stopped after the recipient saved the receipt"),
+            ("exit-before-batch-receipt", "batch relay stopped while the transcript write was pending"),
         ):
             with self.subTest(fault=fault), socket.socket(socket.AF_UNIX) as listener:
                 self.check_keyed_relay_retry(fault, detail, listener)
@@ -4552,16 +4612,28 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         address = f"session:{recipient}"
         review_rejection = fault == "review-rejection-timeout"
         stopped = fault.startswith("exit-")
-        batch_fault = fault in ("exit-before-batch-write", "exit-after-batch-acceptance")
+        delayed_receipt = fault == "exit-before-batch-receipt"
+        batch_fault = delayed_receipt or fault in ("exit-before-batch-write", "exit-after-batch-acceptance")
         options = local_options(["--to", address, "--key", fault, "--timeout", "3",
                                  "--from", "fixture", "--summary", "Notice", "--text", f"Notice for {fault}"]
                                 + (["--review-delivery"] if review_rejection else [])
                                 + (["--once-per-key"] if stopped else ["--repeat-minutes", "30"]))
         transcript = self.root / f"{recipient}.jsonl"
+        inbox = self.root / f"{recipient}.inbox"
+        batch_key = review_hold.BatchRecipientKey(recipient)
         if batch_fault:
             options = options._replace(review_delivery=True,
                 producer_release=send.LegacyReviewDelivery(review_hold.ReservedMessageBatch(fault, ())))
             _ = transcript.write_text("", encoding="utf-8")
+        if delayed_receipt:
+            row = self.staff_rows[recipient]
+            self.staff_rows[recipient] = replace(row, kind="producer", unit_type=staff.NotUnit())
+            _ = review_hold.keep_producer_message(batch_key,
+                review_hold.ReviewMessage("fixture", send.now().timestamp(), f"Notice for {fault}"), urgent=True)
+            with review_hold.pause_lock(row.id):
+                reserved = review_hold.reserve_producer_batch(batch_key, send.now().timestamp())
+            assert isinstance(reserved, review_hold.ReservedMessageBatch)
+            options = options._replace(key=reserved.receipt, producer_release=reserved)
 
         def transcript_locations(session: str) -> list[Path]:
             return [transcript] if session == recipient else []
@@ -4583,6 +4655,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         def launch(command: list[str], prompt: str, _timeout: float, _env: dict[str, str] | None,
                    _cwd: Path | None, *, fault: str = "") -> tuple[int | None, str, str]:
             target = cast(str, json.loads(next(line[6:] for line in prompt.splitlines() if line.startswith("- to: "))))
+            summary = cast(str, json.loads(next(line[11:] for line in prompt.splitlines() if line.startswith("- summary: "))))
             text = expected_relay_text(command)
             wire = relay_wire(text)
             with socket.socket(socket.AF_UNIX) as client, listener.accept()[0] as peer:
@@ -4590,7 +4663,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     client.settimeout(3)
                     client.connect(target[4:])
                 if fault not in ("empty-timeout", "accept"):
-                    self.assertEqual(approve_relay_call(command, target, STAND_IN, "Notice"), 0)
+                    self.assertEqual(approve_relay_call(command, target, STAND_IN, summary), 0)
                     client.sendall(wire[:-3] if fault in ("buffered-timeout", "exit", "command") else wire)
                     client.shutdown(socket.SHUT_WR)
                 if fault in ("", "confirmed-timeout", "forwarded-timeout", "review-rejection-timeout"):
@@ -4600,11 +4673,12 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     self.assertEqual(accepted[-1], wire)
                     if batch_fault:
                         record = {"type": "user", "message": {"role": "user", "content": text}}
-                        with transcript.open("a", encoding="utf-8") as output:
+                        store = inbox if delayed_receipt else transcript
+                        with store.open("a", encoding="utf-8") as output:
                             _ = output.write(json.dumps(record) + "\n")
                     peer.sendall(b"k")
                     self.assertEqual(client.recv(1), b"k")
-                    request_call = call(STAND_IN, target=target)
+                    request_call = call(STAND_IN, target=target, summary=summary)
                     if fault == "forwarded-timeout":
                         return None, stream(INIT, request_call), ""
                     if fault == "review-rejection-timeout":
@@ -4635,8 +4709,25 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                         with mock.patch.object(sessions, "transcript_locations",
                                                side_effect=transcript_locations):
                             checkpoint = "mark_direct_relay_write" if fault == "exit-before-batch-write" else "read_relay"
-                            stop_in_child(lambda: send.send(options), send, checkpoint,
-                                          when="after" if fault == "exit-before-batch-write" else "before")
+                            stop_in_child(lambda: send.send(options), send, checkpoint, when="before")
+                            if delayed_receipt:
+                                unconfirmed = send.release_producer_batch(batch_key)
+                                self.assertIsInstance(unconfirmed, send.UncertainBatchDelivery)
+                                audited = cast(dict[str, object], json.loads(batch_key.state_path.read_text()))
+                                self.assertIn(f"Notice for {fault}", json.dumps(audited["uncertain"]))
+                                record, = inbox.read_text(encoding="utf-8").splitlines()
+                                self.assertIn(f"Notice for {fault}", record)
+                                _ = transcript.write_text(record + "\n", encoding="utf-8")
+                                self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
+                                _ = review_hold.keep_producer_message(batch_key,
+                                    review_hold.ReviewMessage("fixture", send.now().timestamp(),
+                                                              "URGENT: A later group."), urgent=True)
+                                result = send.release_producer_batch(batch_key)
+                                self.assertEqual(result.outcome, "sent", result.detail)
+                                self.assertEqual(len(accepted), 1)
+                                self.assertIn(b"A later group.", accepted[0])
+                                self.assertEqual(send.read_queue(queue), [])
+                                return
                             retried = send.send(options)
                             self.assertEqual(retried.outcome, "sent" if fault == "exit-before-batch-write" else "skipped",
                                              retried.detail)
@@ -9456,6 +9547,54 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 self.assertIsInstance(cast(object, submit.call_args.kwargs["on_submission"]), herdr.TrackedPromptSubmission)
         prompts = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
         self.assertEqual([command[2] for command in prompts], ["w2:p1", "w2:p1"])
+        for stop in ("before pane input", "inside pane input"):
+            with self.subTest(stop=stop):
+                self.check_codex_pane_batch_recovery(row, observed, stop)
+
+    def check_codex_pane_batch_recovery(self, row: staff.StaffRow, observed: roster.Roster, stop: str) -> None:
+        world = self.fixture.world
+        world.locations["w2:p1"]["agent_status"] = "idle"
+        pane_run = world.run
+        thread = str(row.current_session)
+        key = review_hold.BatchRecipientKey(stop.replace(" ", "-"))
+        inbox = self.state / f"{key.value}.jsonl"
+
+        def run(*arguments: str, deadline: float = math.inf) -> str:
+            response = pane_run(*arguments, deadline=deadline)
+            if arguments[:2] == ("agent", "prompt"):
+                with inbox.open("a", encoding="utf-8") as output:
+                    _ = output.write(json.dumps(arguments[3]) + "\n")
+            return response
+
+        def release() -> send.Result:
+            with review_hold.pause_lock(staff.StaffId(key.value)):
+                return send.release_saved_batch(key, send.RosterLookup(f"codex:{thread}"),
+                                                review_hold.NoDirectorPause(), legacy=True)
+
+        at = send.now().timestamp()
+        reports = write_legacy_hold(Path.home(), thread, at)
+        self.assertTrue(review_hold.import_legacy_review(key, thread, release_now=True))
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(world, "run", side_effect=run)):
+            if stop == "before pane input":
+                stop_in_child(release, send, "mark_batch_submitting", when="before")
+                self.assertEqual(release().outcome, "sent")
+                expected = 1
+            else:
+                stop_in_child(release, world, "run", argument=1, matches=lambda verb: verb == "prompt")
+                result = release()
+                self.assertIsInstance(result, send.UncertainBatchDelivery)
+                state = cast(dict[str, object], json.loads(key.state_path.read_text()))
+                self.assertIn(reports[0], json.dumps(state["uncertain"]))
+                _ = write_legacy_hold(Path.home(), thread, at + 1)
+                self.assertTrue(review_hold.import_legacy_review(key, thread, release_now=True))
+                world.locations["w2:p1"]["agent_status"] = "idle"
+                self.assertEqual(release().outcome, "sent")
+                expected = 2
+            self.assertEqual(release().detail, "no message batch is due")
+        received = [cast(str, json.loads(line)) for line in inbox.read_text().splitlines()]
+        self.assertEqual(len(received), expected)
+        self.assertEqual(len(set(received)), expected)
 
     def test_codex_pane_failure_reports_the_herdr_error(self) -> None:
         row, observed = self.codex_agent()
@@ -9770,34 +9909,59 @@ class PaneWorkerMessageTests(unittest.TestCase):
                                             "--wait", "--until", "working", "--until", "blocked", "--timeout", "60000")])
                 self.assertFalse(any(command[:2] == ("agent", "wait") for command in self.fixture.world.commands))
                 self.assertEqual(send.pending(f"staff:{self.fixture.parent.id}"), "")
-        with self.subTest(status="stopped after legacy prompt"):
-            self.check_legacy_worker_prompt_recovery()
+        for stop in ("before legacy input", "inside legacy input", "after legacy receipt"):
+            with self.subTest(stop=stop):
+                self.check_legacy_worker_prompt_recovery(stop)
 
-    def check_legacy_worker_prompt_recovery(self) -> None:
+    def check_legacy_worker_prompt_recovery(self, stop: str) -> None:
         from scripts.production import worker_admission
 
         worker = self.row
         backend = staff.backend(worker)
         assert isinstance(backend, staff.ClaudeBackend)
         transcript = worker_admission.transcript_source(worker, backend)
-        reports = write_legacy_hold(Path.home(), str(worker.current_session), send.now().timestamp() - 60)
+        _ = transcript.write_text("", encoding="utf-8")
+        at = send.now().timestamp() - 60
+        reports = write_legacy_hold(Path.home(), str(worker.current_session), at, report_for=stop)
+        inbox = self.state / "worker-inbox.jsonl"
+        inbox.unlink(missing_ok=True)
         world = self.fixture.world
         world.locations["w1:p1"]["agent_status"] = "idle"
         world_run = world.run
 
         def run(*arguments: str, deadline: float = math.inf) -> str:
+            response = world_run(*arguments, deadline=deadline)
             if arguments[:2] == ("agent", "prompt"):
                 row = {"type": "user", "message": {"role": "user", "content": arguments[3]}}
-                with transcript.open("a", encoding="utf-8") as output:
+                target = inbox if stop == "inside legacy input" else transcript
+                with target.open("a", encoding="utf-8") as output:
                     _ = output.write(json.dumps(row) + "\n")
-            return world_run(*arguments, deadline=deadline)
+            return response
 
         def release() -> send.Result:
             return send.release_legacy_review(str(worker.current_session), staff.local_snapshot())
 
         with mock.patch.object(world, "run", side_effect=run):
-            stop_in_child(release, send, "record_once", when="before")
-            self.assertEqual(release(), send.Result("skipped", send.ONCE_ACCEPTED))
+            if stop == "before legacy input":
+                stop_in_child(release, send, "mark_batch_submitting", when="before")
+                self.assertEqual(release().outcome, "sent")
+            elif stop == "inside legacy input":
+                stop_in_child(release, world, "run", argument=1, matches=lambda verb: verb == "prompt")
+                self.assertIsInstance(release(), send.UncertainBatchDelivery)
+                (first,) = inbox.read_text().splitlines()
+                key = review_hold.BatchRecipientKey(str(worker.id))
+                state = cast(dict[str, object], json.loads(key.state_path.read_text()))
+                self.assertIn(reports[0], json.dumps(state["uncertain"]))
+                _ = write_legacy_hold(Path.home(), str(worker.current_session), at + 1, report_for="the later batch")
+                self.assertEqual(release().outcome, "sent")
+                self.assertEqual(release().detail, "no old review messages are due")
+                first_copy, next_copy = inbox.read_text().splitlines()
+                self.assertEqual(first_copy, first)
+                self.assertNotEqual(next_copy, first_copy)
+                return
+            else:
+                stop_in_child(release, send, "record_once", when="before")
+                self.assertEqual(release(), send.Result("skipped", send.ONCE_ACCEPTED))
             self.assertEqual(release().detail, "no old review messages are due")
         prompts = [line for line in worker_admission.transcript_entries(transcript, set())
                    if isinstance(line, str) and "held messages in " in line]
