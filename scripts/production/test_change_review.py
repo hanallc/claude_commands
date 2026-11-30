@@ -4074,8 +4074,31 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(run("backfill-items", "--list", str(self.path), "--open", "change-review/C76"),
                          (1, "", "backfill-items takes --owner and --open only with --write\n"))
         self.assertEqual(run("backfill-items", "--write", "--dry-run", "--list", str(self.path)),
-                         (1, "", "backfill-items takes one of --write or --dry-run\n"))
+                         (1, "", "backfill-items takes one of --write, --dry-run or --trial\n"))
         self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [])
+
+    def test_backfill_trial_maps_rows_and_writes_slices_without_a_list_write(self) -> None:
+        closed = the_list.add_change_item("Shields", owner=staff.StaffId(DEMO_ID), review_key="change-review/C76",
+                                          source="test", closing_words="Change review verdict: works")
+        named = the_list.add(KEEPER_ID, "Fonts", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = self.path.write_text(LIST.replace("| Change a font |", f"| Change a font, as in List {named.number} |")
+                                 + "| C71 | Failed check | not works | 2026-10-13 |\n")
+        folder = self.path.parent / "trial"
+        self.assertEqual(run("backfill-items", "--list", str(self.path), "--trial", str(folder), "--slices", "2"),
+                         (0, "change-review: 2 matched (1 reviews key, 1 row text), 2 left\n"
+                          + "2 matched, 2 left in 2 slices of 1 rows or fewer\n", ""))
+        self.assertEqual((folder / "trial.tsv").read_text().splitlines(), [
+            "key\tchange\tverdict\tcommits\titem\tmatch\tplan",
+            f"change-review/C76\tPanels keep shields\t\t\t{closed}\treviews key\tlink, item closed",
+            f"change-review/C77\tFonts redraw\t\t\t{named.id}\trow text\tlink, item open",
+            "change-review/C70\tOlder\tworks\t\t\t\tnew item, closed",
+            "change-review/C71\tFailed check\tnot works\t\t\t\tnew item, open"])
+        self.assertEqual([(folder / f"slice-{number}.tsv").read_text() for number in (1, 2)],
+                         ["key\tchange\tverdict\tcommits\titem\nchange-review/C70\tOlder\tworks\t\t\n",
+                          "key\tchange\tverdict\tcommits\titem\nchange-review/C71\tFailed check\tnot works\t\t\n"])
+        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 2)
+        self.assertEqual(run("backfill-items", "--list", str(self.path), "--trial", str(folder)),
+                         (1, "", "backfill-items takes --trial and --slices together\n"))
 
     def test_backfill_reports_links_and_verdicts_without_writing(self) -> None:
         first = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})

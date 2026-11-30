@@ -150,6 +150,18 @@ The row's routed owner owns the item. `--owner hanadocs=sdlc` gives the owner fo
 The command prints one line for each new item, then the count of each result.
 A second run makes no second item, because each new item holds its review key.
 
+```sh
+… backfill-items --trial <folder> --slices <n> [--list <path>] [--repo <directory>]
+```
+
+`--trial` maps each row to an existing List item or to a new item, and writes no List item (List 753).
+Each backfill action also links a row when its cells other than the title name one List item.
+`trial.tsv` holds every row with its item, its match and its plan:
+`link, item closed`, `link, item open`, `new item, closed` or `new item, open`.
+Each `slice-<n>.tsv` holds an equal share of the rows with no match, in list order.
+In each slice row, write a List item number such as `L698` or `new` in the `item` cell.
+The command prints the matched and left counts of each list, then the totals.
+
 ## Change images
 
 Every change review carries one image: a dark mode shot at desktop width, or `image --output <text file>` for terminal output.

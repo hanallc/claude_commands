@@ -5754,6 +5754,11 @@ def change_item_links() -> dict[str, tuple[str, ...]]:
     return result
 
 
+def closed_item_ids() -> frozenset[str]:
+    """Name the List items that are closed."""
+    return frozenset(row.item.id for row in scan_list_records() if row.item.state is ItemState.CLOSED)
+
+
 def reported_change_keys(keys: Collection[str]) -> frozenset[str]:
     """Name the change keys that a List report holds as its evidence."""
     wanted = frozenset(keys)

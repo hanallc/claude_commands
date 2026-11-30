@@ -3260,6 +3260,8 @@ Each report keeps its original evidence key in storage.
 `change_review.py backfill-items` reports the verdict and proposed List item from both tables without writing files.
 `backfill-items --write` makes a Closed List item for each unlinked row with a closed verdict, in one List write per item.
 `--open` names open rows that also get an item; other open rows wait. `--owner` sets the owner of a list with no routed owner.
+`backfill-items --trial <folder> --slices <n>` writes `trial.tsv` with each row's item, match and plan, and `slice-<n>.tsv` files with the unmatched rows for hand matching. It writes no List item.
+Backfill also links a row when its cells other than the title name one List item.
 Backfill can use an exact alias from `joined_rows`.
 It can also propose one explicit `List <n>` reference from the subject or body of a commit that matches the row title.
 It skips List references in trailers.
