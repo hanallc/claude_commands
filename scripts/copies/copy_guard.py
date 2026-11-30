@@ -1060,8 +1060,14 @@ def _runner_functions(tree: ast.Module) -> frozenset[FunctionDefinition] | None:
     names a counted function, since its execution passes its bindings to that function. An import from
     the copies module can bind its git function to any name, so then every function counts.
     """
+    # One walk: each node adds its names to the innermost function that holds it.
     definitions: list[FunctionDefinition] = []
-    for node in ast.walk(tree):
+    enclosing: dict[FunctionDefinition, FunctionDefinition] = {}
+    called: dict[FunctionDefinition, set[str]] = {}
+    named: dict[FunctionDefinition, set[str]] = {}
+    pending: list[tuple[ast.AST, FunctionDefinition | None]] = [(tree, None)]
+    while pending:
+        node, owner = pending.pop()
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             modules = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
                        else [node.module or "", *(f"{node.module}.{alias.name}" if node.module else alias.name
@@ -1069,27 +1075,30 @@ def _runner_functions(tree: ast.Module) -> frozenset[FunctionDefinition] | None:
             if any(module == name or module.startswith(name + ".") or name.startswith(module + ".")
                    for module in modules for name in GIT_MODULES):
                 return None
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if owner is not None:
+            if isinstance(node, ast.Name):
+                named[owner].add(node.id)
+            elif isinstance(node, ast.Attribute):
+                named[owner].add(node.attr)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                named[owner].add(node.name)
+            if isinstance(node, ast.Call):
+                called[owner].add(node.func.id if isinstance(node.func, ast.Name)
+                                  else node.func.attr if isinstance(node.func, ast.Attribute) else "")
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             definitions.append(node)
+            called[node], named[node] = set(), set()
+            if owner is not None:
+                enclosing[node] = owner
+            owner = node
+        pending.extend((child, owner) for child in ast.iter_child_nodes(node))
+    # A function's names include those of the functions inside it. Each inner function comes later in the list.
+    for definition in reversed(definitions):
+        if definition in enclosing:
+            called[enclosing[definition]] |= called[definition]
+            named[enclosing[definition]] |= named[definition]
     triggers = RUNNERS | {"copytree", "git"} | {definition.name for definition in definitions
                                                  if _git_forwarder(definition) is not None}
-    called: dict[FunctionDefinition, set[str]] = {}
-    named: dict[FunctionDefinition, set[str]] = {}
-    for definition in definitions:
-        calls: set[str] = set()
-        names: set[str] = set()
-        for node in ast.walk(definition):
-            if isinstance(node, ast.Name):
-                names.add(node.id)
-            elif isinstance(node, ast.Attribute):
-                names.add(node.attr)
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node is not definition:
-                names.add(node.name)
-            if isinstance(node, ast.Call):
-                calls.add(node.func.id if isinstance(node.func, ast.Name)
-                          else node.func.attr if isinstance(node.func, ast.Attribute) else "")
-        called[definition] = calls
-        named[definition] = names
     found = {definition for definition in definitions if called[definition] & triggers}
     while True:
         found_names = {definition.name for definition in found}
