@@ -195,7 +195,9 @@ user's next rebuild. No code change is needed when scopes expose `io.stat`.
 
 The index stores `steps.scope_resources` and the `samples` columns `slices`, `filesystem`, `jobserver` and `zram` as JSON text.
 A schema change rebuilds the derived index from immutable source logs; old rows have no
-current-use reading. Worktree verification uses a scratch `BUILDLOG_DIR`,
+current-use reading. The rebuild writes `<index name>.building` under its own lock,
+`<index name>.build-lock`, and commits each JSON lines file alone. It holds no `index.lock`,
+so updates of the older schema do not wait. It moves the file to the index name only when it is complete. Worktree verification uses a scratch `BUILDLOG_DIR`,
 never the live index that the installed copy uses: `index.open_for_update`
 deletes an index of another schema version.
 

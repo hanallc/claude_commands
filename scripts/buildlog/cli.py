@@ -149,6 +149,11 @@ def schema() -> int:
         for name, kind, about in columns:
             print(f"  {name.ljust(width)}  {kind.split()[0]:<7}  {about}")
         print()
+    print(f"TABLE gate_read_sets -- {index.READ_SETS_ABOUT}")
+    print("  id      INTEGER  gate_modules.folder_scans_set or gate_modules.content_reads_set")
+    print("  digest  BLOB     SHA-256 of value")
+    print("  value   TEXT     sorted JSON list")
+    print()
     print("VIEWS")
     for view, (about, _) in index.VIEWS.items():
         print(f"  {view}: {about}")
