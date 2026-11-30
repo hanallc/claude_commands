@@ -40,15 +40,15 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         self.environment["PYTHONPYCACHEPREFIX"] = str(self.root.parent / "bytecode")
         _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
         _ = (self.root / "direct.conf").write_text(
-            "# whole: 1..\nVERIFY_TOKEN_HOLD_SECONDS=3600\n"
-            + "# whole: 1..\nVERIFY_TOKEN_RENEW_SECONDS=60\n"
-            + "# whole: 1..\nTOKEN_GUARD_ATTEMPTS=200\n"
-            + "# whole: 1..\nTOKEN_GUARD_DELAY_MS=50\n"
-            + "VERIFY_RESULT_ENV_NAMES=NO_COLOR CLICOLOR CLICOLOR_FORCE FORCE_COLOR CI TZ LANG "
+            "# whole: 1..\nverify_token_hold_seconds=3600\n"
+            + "# whole: 1..\nverify_token_renew_seconds=60\n"
+            + "# whole: 1..\ntoken_guard_attempts=200\n"
+            + "# whole: 1..\ntoken_guard_delay_ms=50\n"
+            + "verify_result_env_names=NO_COLOR CLICOLOR CLICOLOR_FORCE FORCE_COLOR CI TZ LANG "
             + "LC_ALL LC_COLLATE LC_CTYPE LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME LC_ADDRESS "
             + "LC_IDENTIFICATION LC_MEASUREMENT LC_NAME LC_PAPER LC_TELEPHONE\n"
-            + "VERIFY_RESULT_ENV_PREFIXES=HANA_ WGPU_ BEVY_ INSTA_ TRACE_\n"
-            + "VERIFY_TEST_FIXED_ENV=TERM=xterm-256color COLORTERM=truecolor TERM_PROGRAM=verify COLUMNS=80 LINES=24\n",
+            + "verify_result_env_prefixes=HANA_ WGPU_ BEVY_ INSTA_ TRACE_\n"
+            + "verify_test_fixed_env=TERM=xterm-256color COLORTERM=truecolor TERM_PROGRAM=verify COLUMNS=80 LINES=24\n",
             encoding="utf-8",
         )
         mac_settings = (
@@ -337,6 +337,31 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         self.assertEqual(self.routing_record()["target"], "mac")
         self.assertGreater(self.routing_record()["hold_wait_s"], 0)
 
+    def test_pinned_mac_busy_decline_waits_in_its_episode_and_then_runs(self) -> None:
+        # The queue sees a free Mac, but another run takes the claim first. The pinned run waits.
+        free = self.runner_state / "mac-free"
+        process = self.start_verify("test", "sample", "--target", "mac", extra={
+            "TEST_RUNNER_BUSY_UNTIL": str(free), "TEST_RUNNER_MAC": "passed",
+            "TEST_RUNNER_STATUS": "0", "TEST_FREE_NOW_FREE": "1",
+            "TEST_PROVIDER_ALLOW_RUNNER_REFUSALS": "1",
+        })
+        self.addCleanup(self.stop_verify, process)
+        self.wait_for_path(self.runner_state / "placement-refusal.json", (process,))
+        busy = cast(dict[str, object], json.loads((self.runner_state / "placement-refusal.json").read_text()))
+        self.assertEqual(busy["reason"], "busy")
+        _ = free.write_text("free\n")
+        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, 0, output + errors)
+        self.assertNotIn("target mac refused", errors)
+        self.assertEqual(self.local_runs(), [])
+        events = self.runner_events()
+        self.assertGreaterEqual(len(events), 2)
+        # The assignment file name holds the episode, so the run kept its queue place.
+        files = {event["args"][event["args"].index("--assignment-file") + 1] for event in events}
+        self.assertEqual(len(files), 1, files)
+        self.assertEqual(self.last_call()["mac"], "passed_full")
+        self.assertEqual(self.routing_record()["target"], "mac")
+
     def test_policy_refusals_start_nothing(self) -> None:
         result, = self.parser_results([("test", "sample", "--env", "SHOTS")])
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
@@ -516,6 +541,33 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         self.assertEqual(self.runner_events(), [])
         self.assertEqual(self.local_runs(), [])
         self.assertEqual(self.last_call()["mac_reason"], "unreachable")
+
+    def test_mac_pass_published_during_placement_takes_no_run_slot(self) -> None:
+        passed = self.verify("test", "sample", "--mac", "why", extra={
+            "TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0"})
+        self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
+        cached, = self.saved_results()
+        contents = cached.read_bytes()
+        cached.unlink()
+        self.clear_observations()
+        fixture = caller_admission(self, self.root, self.environment)
+        handle = fixture.server.handle_request
+        requests: list[wire.VerifyRunSlotRequest] = []
+
+        def publish(request: wire.Request, connection: service.Connection | service.NoConnection = service.NO_CONNECTION
+                    ) -> list[wire.Reply]:
+            if isinstance(request, wire.PlacementRequest) and not cached.exists():
+                _ = cached.write_bytes(contents)
+            if isinstance(request, wire.VerifyRunSlotRequest):
+                requests.append(request)
+            return handle(request, connection)
+
+        with mock.patch.object(fixture.server, "handle_request", side_effect=publish):
+            reused = self.verify("test", "sample", "--mac", "why")
+        self.assertEqual(reused.returncode, 0, reused.stdout + reused.stderr)
+        self.assertIn("PASS (recorded)", reused.stdout)
+        self.assertFalse(requests)
+        self.assertEqual(self.runner_events(), [])
 
     def test_local_first_target_is_skipped_for_mac_only(self) -> None:
         config = self.root / "build_targets.conf"

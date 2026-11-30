@@ -1,4 +1,4 @@
-"""Seeded unit-status shell fixtures with static fake-host responses."""
+"""Run the unit-status shell with a shared checkout and private state for each test."""
 from __future__ import annotations
 
 from scripts.lib.checkout_test_support import copy_runtime
@@ -12,7 +12,6 @@ from collections.abc import Generator
 import json
 import os
 from pathlib import Path
-import runpy
 import shlex
 import shutil
 import socket
@@ -25,7 +24,6 @@ from unittest import mock
 
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.message.sessions_test_support import copy_session_modules
 from scripts.production import staff
 from scripts.production.staff_test_support import (
     fixture_member, isolated_staff_file, showrunner_relationship, unit_membership,
@@ -50,59 +48,6 @@ def _write_executable(path: Path, contents: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     _ = path.write_text(contents, encoding="utf-8")
     path.chmod(0o755)
-
-
-def run_fixture_python() -> None:
-    """Run the status command with process facts from the private process tree."""
-    from scripts.agents import detached_run_process
-    from scripts.herdr import herdr
-    from scripts.message import process_identity, process_table, relay_identity, session_records, sessions
-
-    root = Path(os.environ["HERDR_PROC"])
-    starts: dict[int, str] = {}
-    processes: dict[int, process_table.Process] = {}
-    for stat in root.glob("[0-9]*/stat"):
-        pid = int(stat.parent.name)
-        fields = stat.read_text().rsplit(")", 1)[1].split()
-        started = fields[19]
-        if not started:
-            raise AssertionError(f"No start for fixture process {pid}")
-        starts[pid] = started
-        arguments = (stat.parent / "cmdline").read_text().rstrip("\0").split("\0")
-        processes[pid] = process_table.Process(pid, int(fields[1]), arguments[0], shlex.join(arguments))
-
-    def fixture_start(pid: int) -> str:
-        try:
-            return starts[pid]
-        except KeyError as error:
-            raise AssertionError(f"No start for fixture process {pid}") from error
-
-    def check_process(pid: int, signal: int) -> None:
-        if signal != 0:
-            raise AssertionError("The status fixture only checks whether a process exists.")
-        if pid not in starts:
-            raise ProcessLookupError(pid)
-
-    def socket_reply(client: herdr.Herdr, method: str, **params: object) -> dict[str, object]:
-        if method != "pane.process_info":
-            raise AssertionError(f"Unexpected fixture socket request: {method}")
-        responses = cast(dict[str, CommandResponse], json.loads(Path(os.environ["FAKE_HERDR_RESPONSES"]).read_text()))
-        response = responses[f"--session {client.session} pane process-info --pane {params['pane_id']}"]
-        return herdr.json_object(herdr.decode_object(response["stdout"], "fixture response")["result"], "fixture result")
-
-    sys.argv = sys.argv[1:]
-    with (mock.patch.object(process_identity, "process_start", side_effect=starts.get),
-          mock.patch.object(relay_identity, "process_start", side_effect=starts.get),
-          mock.patch.object(session_records, "process_start", side_effect=starts.get),
-          mock.patch.object(sessions, "process_start", side_effect=fixture_start),
-          mock.patch.object(process_table, "snapshot", return_value=processes),
-          mock.patch.object(detached_run_process, "supervisor_records", return_value={}),
-          mock.patch.object(herdr.Herdr, "socket_request", new=socket_reply),
-          mock.patch.object(os, "kill", side_effect=check_process)):
-        if sys.argv[0] == "-":
-            exec(compile(sys.stdin.read(), "<stdin>", "exec"), {"__name__": "__main__"})
-        else:
-            _ = runpy.run_path(sys.argv[0], run_name="__main__")
 
 
 def publish_host(environment: dict[str, str], units: list[HostedUnit], pids: dict[str, int]) -> None:
@@ -134,58 +79,34 @@ def publish_host(environment: dict[str, str], units: list[HostedUnit], pids: dic
 
 class UnitStatusFixture(unittest.TestCase):
     fixture_parent: ClassVar[Path]
-    fixture_seed: ClassVar[Path]
-    fixture_case: ClassVar[Path]
+    fixture_checkout: ClassVar[Path]
     unit_ids: dict[str, staff.StaffId] = {}
 
     @classmethod
     @override
     def setUpClass(cls) -> None:
         cls.fixture_parent = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="unit-status-test-")))
-        cls.fixture_seed = cls.fixture_parent / "seed"
-        cls.fixture_case = cls.fixture_parent / "case"
-        root = cls.fixture_case
-        script = root / "scripts/production/unit_status.sh"
-        script.parent.mkdir(parents=True)
-        _ = shutil.copy2(SCRIPT, script)
+        cls.fixture_checkout = cls.fixture_parent / "checkout"
+        root = cls.fixture_checkout
         message = root / "scripts/message"
-        copy_session_modules(message)
-        _ = shutil.copy2(SCRIPT.parents[1] / "message/process_table.py", message / "process_table.py")
-        (root / "config").mkdir()
-        _ = shutil.copy2(SCRIPT.parents[2] / "config/session_retries.toml", root / "config/session_retries.toml")
-        _ = shutil.copy2(SCRIPT.parents[2] / "config/staff.conf", root / "config/staff.conf")
         _write_executable(message / "notifier.sh", 'print -r -- "$*" >> "$NOTIFIER_CALL_LOG"\nprint -r -- "$NOTIFIER_HEALTH_TEXT"\nexit "$NOTIFIER_HEALTH_EXIT"\n')
         hooks = root / "scripts/hooks"
         hooks.mkdir()
         _ = (hooks / "direct_run.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
-        for name in ("production_doc.py", "live_units.py", "showrunners.py", "unit_lookup.py", "session_staff.py", "session_labels.py", "unit_names.py", "staff.py", "session_pane.py", "unit_config.py", "store_owner.py"):
-            _ = shutil.copy2(SCRIPT.with_name(name), script.with_name(name))
-        (root / "scripts/agents").mkdir()
-        _ = shutil.copy2(SCRIPT.parents[1] / "agents/worker_lifecycle.py", root / "scripts/agents/worker_lifecycle.py")
-        (root / "scripts/herdr").mkdir()
-        for name in ("herdr.py", "herdr_types.py", "place.py", "pane_launch.py"):
-            _ = shutil.copy2(SCRIPT.parents[1] / "herdr" / name, root / "scripts/herdr" / name)
-        for name in ("pane_record.py", "remote.py"):
-            _ = shutil.copy2(SCRIPT.parents[1] / "agents" / name, root / "scripts/agents" / name)
-        _ = shutil.copytree(SCRIPT.parents[1] / "lib", root / "scripts/lib", dirs_exist_ok=True,
-                            ignore=shutil.ignore_patterns("__pycache__", "test_*"))
+        bytecode = cls.fixture_parent / "bytecode"
+        python = shlex.quote(sys.executable)
+        # The inline commands use private files and need no process patches.
         _write_executable(root / "scripts/lib/py",
-                          f"#!/bin/sh\nPYTHONPATH={shlex.quote(str(root))} exec {shlex.quote(sys.executable)} "
-                          + '-PS -m scripts.production.unit_status_test_support "$@"\n')
-        for name in ("sessions",):
-            (root / name).mkdir()
-        _ = (root / "herdr-responses.json").write_text(json.dumps({"default": {"code": 0, "stdout": ""}}))
+                          f"#!/bin/sh\nexport PYTHONDONTWRITEBYTECODE= PYTHONPYCACHEPREFIX={shlex.quote(str(bytecode))}\n"
+                          + f"export PYTHONPATH={shlex.quote(str(root))}\n"
+                          + f'if [ "$1" = - ]; then exec {python} -PS "$@"; fi\n'
+                          + f'exec {python} -PS -m scripts.production.unit_status_fixture_child "$@"\n')
         copy_runtime(root)
-        _ = shutil.copytree(root, cls.fixture_seed)
-        shutil.rmtree(root)
 
     @contextmanager
     def case_directory(self) -> Generator[Path]:
-        _ = shutil.copytree(self.fixture_seed, self.fixture_case)
-        try:
-            yield self.fixture_case
-        finally:
-            shutil.rmtree(self.fixture_case)
+        with tempfile.TemporaryDirectory(prefix="case-", dir=self.fixture_parent) as directory:
+            yield Path(directory)
 
     def run_statuses(
         self, marker: str | None, health_text: str, health_exit: int, *,
@@ -198,11 +119,13 @@ class UnitStatusFixture(unittest.TestCase):
         unreadable_registry: bool = False,
     ) -> tuple[tuple[str, ...], str | None, str]:
         with self.case_directory() as root, isolated_staff_file(
-            root / "staff.json", environment := {**os.environ, "XDG_CONFIG_HOME": str(root / "xdg-config")},
+            root / "staff.json", environment := {**os.environ, "XDG_CONFIG_HOME": str(root / "xdg-config"),
+                                                "CONF_DIR": str(self.fixture_checkout / "config")},
         ):
-            script = root / "scripts/production/unit_status.sh"
+            script = self.fixture_checkout / "scripts/production" / SCRIPT.name
             call_log = root / "notifier_calls"
             records = root / "sessions"
+            records.mkdir()
             responses_file = root / "herdr-responses.json"
             environment.update({
                 "HOME": str(root),
@@ -330,6 +253,3 @@ class UnitStatusFixture(unittest.TestCase):
             _ = path.write_text(output, encoding="utf-8")
             return status_blocks(path, units)
 
-
-if __name__ == "__main__":
-    run_fixture_python()

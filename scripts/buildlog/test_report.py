@@ -17,9 +17,11 @@ from dataclasses import FrozenInstanceError
 from datetime import UTC, date, datetime, timedelta
 from io import StringIO
 from pathlib import Path
-from typing import cast, override
+from typing import ClassVar, cast, override
 from unittest import mock
 from zipfile import ZipFile, Path as ZipPath
+
+from scripts.aws_target.ledger_test_support import account_fixture_path, install_cost_settings
 from scripts.buildlog.mac_natedev_test_support import mac_natedev_environment
 from scripts.buildlog.cli_probe_test_support import measure_cli_work
 
@@ -28,6 +30,7 @@ from scripts.buildlog import index
 from scripts.buildlog import mac_outcome
 from scripts.buildlog import moments, report, holds, health
 from scripts.buildlog.cgroup_test_support import GIB, slice_reading
+from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.buildlog import rust_release, sync
 from scripts.buildlog import store
@@ -36,8 +39,13 @@ from scripts.buildlog.test_holds import timed_hold_events, write_holder, write_m
 from scripts.buildlog.test_index import COORDINATION_VARIABLES, STAMP, Record, call, ci_job, ci_run, encode, local_day, point_root_at, sample, step
 from scripts.buildlog.test_record_rerun import refresh_machine_health
 from scripts.buildlog.test_memory_window import isolated_journal, configured_host_cli, configured_local_host
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
 HISTORY_STAMP = "2026-09-30T12:00:00Z"
+
+
+def write_edited_crate_maximum(folder: Path, maximum: int) -> None:
+    _ = write_config_fixture(folder / "buildlog.conf", f"report.max_edited_crates={maximum}\n")
 
 
 def table_cells(heading: str, rows: list[str]) -> list[dict[str, str]]:
@@ -70,7 +78,12 @@ class ReportSpeedTests(unittest.TestCase):
         _ = isolated_journal(self)
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {name: str(temporary / name) for name in COORDINATION_VARIABLES})))
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, mac_natedev_environment(temporary / "config"))))
+        configuration = temporary / "config"
+        install_cost_settings(account_fixture_path(temporary))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **mac_natedev_environment(configuration), "HOME": str(temporary),
+        })))
+        write_edited_crate_maximum(configuration, 3)
 
     def test_report_command_from_a_temporary_log_shows_lead_and_targets(self) -> None:
         with tempfile.TemporaryDirectory(prefix="buildlog-report-output-") as temporary:
@@ -114,6 +127,9 @@ class ReportSpeedTests(unittest.TestCase):
         self.assertIn("buildlog: USER_ZONE: 'Mars/Phobos' is not a zone name", result.stderr)
 
     def test_report_cli_work_grows_near_linearly_at_the_live_index_size(self) -> None:
+        call_count = 29_138
+        step_count = 36_462
+        stride = 4
         self.addCleanup(time.tzset)
         with tempfile.TemporaryDirectory(prefix="buildlog-report-") as temporary:
             root = Path(temporary) / "buildlog"
@@ -124,45 +140,54 @@ class ReportSpeedTests(unittest.TestCase):
                 time.tzset()
                 midnight = datetime.combine(datetime.now().date(), datetime.min.time()).astimezone(UTC)
                 path = root / "natedev" / "timing.jsonl"
+                quarter_path = Path(temporary) / "quarter.jsonl"
                 path.parent.mkdir(parents=True)
-                with path.open("wb") as output:
-                    for number in range(29_138):
+                timestamps: list[tuple[str, str]] = []
+                # Write both fixtures in one pass. Keep the quarter log outside the index root.
+                with path.open("wb") as full_log, quarter_path.open("wb") as quarter_log:
+                    for number in range(call_count):
                         at = midnight + timedelta(seconds=number * 2)
-                        stamp = at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-                        record = call(f"call-{number}", started_at=stamp,
-                                      ended_at=(at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+                        started_at = at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                        ended_at = (at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+                        timestamps.append((started_at, ended_at))
+                        record = call(f"call-{number}", started_at=started_at, ended_at=ended_at,
                                       wall_s=1, package=f"package-{number % 20}",
                                       unit_session=f"session-{number % 20}", worker="writer",
                                       target="natedev", hold_wait_s=0.4 if number % 100 == 0 else 0,
                                       token_wait_s=0, build_s=1)
                         if number % 100 == 0:
                             record.update(mac="passed", mac_reason="", mac_s=1)
-                        _ = output.write(encode(record))
-                    for number in range(36_462):
-                        call_number = number % 29_138
-                        at = midnight + timedelta(seconds=call_number * 2)
-                        _ = output.write(encode(step(
+                        row = encode(record)
+                        _ = full_log.write(row)
+                        if number % stride == 0:
+                            _ = quarter_log.write(row)
+                    for number in range(step_count):
+                        call_number = number % call_count
+                        started_at, ended_at = timestamps[call_number]
+                        row = encode(step(
                             f"step-{number}", call_id=f"call-{call_number}",
-                            started_at=at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-                            ended_at=(at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+                            started_at=started_at, ended_at=ended_at,
                             caller="verify", step=report.KIND_ORDER[number % len(report.KIND_ORDER)],
                             tree_key=f"tree-{call_number // 100}", duration_s=1, finished_s=0.5,
                             crates_compiled=1, mem_wait_s=0, tests_flaky=0,
                             mem_stall_some_s=0.2 if number % 100 == 0 else 0,
-                        )))
+                        ))
+                        _ = full_log.write(row)
+                        if number % stride == 0:
+                            _ = quarter_log.write(row)
                     hold_rows = timed_hold_events(midnight, datetime.now(UTC))
                     for hold_row in hold_rows:
-                        _ = output.write(encode(hold_row))
-                self.assertEqual(index.update(), 29_138 + 36_462 + len(hold_rows))
-                full_rows = path.read_bytes().splitlines(keepends=True)
-                # Preserve the distribution of timestamps, kinds and Mac results.
-                quarter_rows = full_rows[:29_138:4] + full_rows[29_138:65_600:4] + full_rows[65_600:]
-                # The full index is current, so only the quarter rows need a new index.
-                full_runs = [measure_cli_work("report", environment, len(full_rows)) for _ in range(3)]
-                _ = path.write_bytes(b"".join(quarter_rows))
+                        row = encode(hold_row)
+                        _ = full_log.write(row)
+                        _ = quarter_log.write(row)
+                quarter_size = len(range(0, call_count, stride)) + len(range(0, step_count, stride)) + len(hold_rows)
+                full_size = call_count + step_count + len(hold_rows)
+                self.assertEqual(index.update(), full_size)
+                full_runs = [measure_cli_work("report", environment, full_size) for _ in range(3)]
+                _ = quarter_path.replace(path)
                 _ = index.reindex()
-                runs = [[measure_cli_work("report", environment, len(quarter_rows)) for _ in range(3)], full_runs]
-                for size, measurements in zip((len(quarter_rows), len(full_rows)), runs, strict=True):
+                quarter_runs = [measure_cli_work("report", environment, quarter_size) for _ in range(3)]
+                for size, measurements in ((quarter_size, quarter_runs), (full_size, full_runs)):
                     for measured in measurements:
                         result = measured.result
                         self.assertEqual(result.returncode, 0, result.stderr)
@@ -173,8 +198,8 @@ class ReportSpeedTests(unittest.TestCase):
                         self.assertEqual(measured.work["launch_collections"], 1)
                         self.assertLessEqual(measured.work["statements"], 100)
                         self.assertLessEqual(measured.work["instructions"], size * 500)
-                baseline = min(run.work["cpu_seconds"] for run in runs[0])
-                full = min(run.work["cpu_seconds"] for run in runs[1])
+                baseline = min(run.work["cpu_seconds"] for run in quarter_runs)
+                full = min(run.work["cpu_seconds"] for run in full_runs)
                 self.assertLessEqual(full, baseline * 8, f"CLI CPU grew from {baseline} to {full} for four times the rows")
         time.tzset()
 
@@ -198,18 +223,34 @@ def token_holder(record_id: str, acquired_at: str, released_at: str, worker: str
 
 
 class ReportTests(unittest.TestCase):
+    initial_config: ClassVar[dict[str, bytes]]
     root: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     records: list[Record]  # pyright: ignore[reportUninitializedInstanceVariable]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary)
+            _ = mac_natedev_environment(config)
+            write_edited_crate_maximum(config, 3)
+            cls.initial_config = {path.name: path.read_bytes() for path in config.glob("*.conf")}
 
     @override
     def setUp(self) -> None:
         temporary = self.enterContext(tempfile.TemporaryDirectory())
         self.root = Path(temporary) / "buildlog"
+        config = self.root.parent / "config"
+        config.mkdir()
+        for name, contents in self.initial_config.items():
+            _ = (config / name).write_bytes(contents)
         _ = self.enterContext(mock.patch.object(store, "host_name", side_effect=configured_local_host))
         point_root_at(self, self.root)
         for host in ("natedev", "Mac"):
             _ = refresh_machine_health(self, host, self.root, self.root)
-        self.enterContext(mock.patch.dict(os.environ, {"HOME": temporary, **mac_natedev_environment(Path(temporary))}))
+        self.enterContext(mock.patch.dict(os.environ, {
+            "HOME": temporary, "BUILD_TARGETS_STATE_DIR": str(self.root.parent / "build-targets"),
+        }))
         _ = self.enterContext(mock.patch.object(subprocess, "run"))
         _ = self.enterContext(mock.patch.object(ci, "gh_get"))
         self.records = []
@@ -1201,7 +1242,10 @@ class ReportTests(unittest.TestCase):
                 self.assertTrue(any(line.startswith(f"| {label} | 1 |") for line in section), section)
                 self.assertTrue(any(line.startswith(f"| {other_label} | 0 |") for line in section), section)
                 with closing(index.read_only()) as connection:
-                    groups = report.profile_step_durations(connection, datetime(2026, 10, 2, tzinfo=UTC), datetime(2026, 10, 3, tzinfo=UTC))
+                    groups = report.profile_step_durations(
+                        connection, datetime(2026, 10, 2, tzinfo=UTC), datetime(2026, 10, 3, tzinfo=UTC),
+                        report.RebuildClasses(),
+                    )
                 self.assertEqual(groups[("nextest", "verify", label)], [20.0])
                 self.assertNotIn(("nextest", "verify", other_label), groups)
 
@@ -1223,7 +1267,10 @@ class ReportTests(unittest.TestCase):
         self.assertIn("| first build here (1–49 crates) | 0 | — | — | — | — | — |", section)
         self.assertIn("| hana | 1 | 10.0 s | 10.0 s | 10.0 s |", section)
         with closing(index.read_only()) as connection:
-            groups = report.profile_step_durations(connection, datetime(2026, 10, 2, tzinfo=UTC), datetime(2026, 10, 3, tzinfo=UTC))
+            groups = report.profile_step_durations(
+                connection, datetime(2026, 10, 2, tzinfo=UTC), datetime(2026, 10, 3, tzinfo=UTC),
+                report.RebuildClasses(),
+            )
         self.assertEqual(groups[("nextest", "verify", "edited crate (1–3 crates)")], [20.0])
         self.assertNotIn(("nextest", "verify", "first build here (1–49 crates)"), groups)
 
@@ -1236,24 +1283,68 @@ class ReportTests(unittest.TestCase):
         )
         self.write(
             self.root / "natedev" / "2026-10.jsonl",
+            cargo_build("before-change", started_at="2026-10-01T12:00:00Z", ended_at="2026-10-01T12:00:00Z",
+                        caller="verify", crates_compiled=4, duration_s=50.0,
+                        argv=["cargo", "nextest", "run", "--workspace", "--tests"]),
             cargo_build("warm-edited", caller="verify", argv=["cargo", "nextest", "run", "--workspace", "--bin", "hana", "-E", "package(warm)"]),
             cargo_build("warm-cascade", caller="verify", crates_compiled=4, duration_s=40.0, finished_s=20.0,
-                        argv=["cargo", "nextest", "run", "--workspace", "--tests"]),
+                        argv=["cargo", "nextest", "run", "--workspace", "--tests", "-E", "package(warm-cascade)"]),
             cargo_build("first-edited", caller="verify", target_dir="/fresh/one", duration_s=338.0, finished_s=300.0,
                         argv=["cargo", "nextest", "run", "--workspace", "--bin", "hana", "-E", "package(first)"]),
             cargo_build("first-cascade", caller="verify", target_dir="/fresh/two", crates_compiled=4, duration_s=711.0, finished_s=700.0),
         )
-        section = self.rebuilds_lines()
-        for prefix in ("| edited crate (1–3 crates) | 1 |", "| cascade (4–49 crates) | 1 |", "| first build here (1–49 crates) | 2 |"):
-            self.assertTrue(any(line.startswith(prefix) for line in section), section)
-        title = section.index("Edited-crate rebuilds by package (nextest):")
-        packages = [line for line in section[title + 1:] if line.startswith("|")]
-        self.assertEqual(packages[2:], ["| warm | 1 | 10.0 s | 10.0 s | 10.0 s |"])
-        with closing(index.read_only()) as connection:
-            groups = report.profile_step_durations(connection, datetime(2026, 10, 2, tzinfo=UTC), datetime(2026, 10, 3, tzinfo=UTC))
-        self.assertEqual(groups[("nextest", "verify", "edited crate (1–3 crates)")], [20.0])
-        self.assertEqual(groups[("nextest", "verify", "cascade (4–49 crates)")], [40.0])
-        self.assertCountEqual(groups[("nextest", "verify", "first build here (1–49 crates)")], [338.0, 711.0])
+        config = Path(os.environ["CONF_DIR"])
+        moment = moments.BuildMoment(datetime(2026, 10, 2, tzinfo=UTC), "fixture change", "all")
+        read_whole = conf.ConfigRead.whole
+        for maximum, maximum_after_read, edited_label, cascade_label, edited_times, cascade_times, p50_row in (
+            (3, 3, "edited crate (1–3 crates)", "cascade (4–49 crates)", [20.0], [40.0],
+             "| nextest | verify.sh (agents) | cascade (4–49 crates) | 1 | 50.0 s | 1 | 40.0 s | — |"),
+            (4, 4, "edited crate (1–4 crates)", "cascade (5–49 crates)", [20.0, 40.0], [],
+             "| nextest | verify.sh (agents) | edited crate (1–4 crates) | 1 | 50.0 s | 2 | 20.0 s | — |"),
+            (4, 3, "edited crate (1–4 crates)", "cascade (5–49 crates)", [20.0, 40.0], [],
+             "| nextest | verify.sh (agents) | edited crate (1–4 crates) | 1 | 50.0 s | 2 | 20.0 s | — |"),
+        ):
+            with self.subTest(maximum=maximum, maximum_after_read=maximum_after_read):
+                write_edited_crate_maximum(config, maximum)
+                reads = 0
+
+                def read_and_update(settings: conf.ConfigRead, key: str) -> int:
+                    nonlocal reads
+                    value = read_whole(settings, key)
+                    if key == "report.max_edited_crates":
+                        reads += 1
+                        if reads == 1 and maximum_after_read != maximum:
+                            write_edited_crate_maximum(config, maximum_after_read)
+                    return value
+
+                with (
+                    mock.patch.object(conf.ConfigRead, "whole", autospec=True, side_effect=read_and_update),
+                    mock.patch.object(moments, "MOMENTS", (moment,)),
+                ):
+                    text = self.render("2026-10-02")
+                section = self.section_lines(text, "### Rebuilds")
+                self.assertIn(p50_row, self.section_lines(text, "### Before and after"))
+                self.assertEqual(reads, 1)
+                for prefix in (f"| {edited_label} | {len(edited_times)} |",
+                               f"| {cascade_label} | {len(cascade_times)} |", "| first build here (1–49 crates) | 2 |"):
+                    self.assertTrue(any(line.startswith(prefix) for line in section), section)
+                title = section.index("Edited-crate rebuilds by package (nextest):")
+                packages = [line for line in section[title + 1:] if line.startswith("|")][2:]
+                expected_packages = ["| warm | 1 | 10.0 s | 10.0 s | 10.0 s |"]
+                if maximum == 4:
+                    expected_packages.insert(0, "| warm-cascade | 1 | 20.0 s | 20.0 s | 20.0 s |")
+                self.assertEqual(packages, expected_packages)
+                self.assertTrue(any(line.startswith(f"Source: warm nextest steps that compiled 1–{maximum} crates")
+                                    for line in section), section)
+                write_edited_crate_maximum(config, maximum)
+                with closing(index.read_only()) as connection:
+                    groups = report.profile_step_durations(
+                        connection, datetime(2026, 10, 2, tzinfo=UTC), datetime(2026, 10, 3, tzinfo=UTC),
+                        report.RebuildClasses(),
+                    )
+                self.assertCountEqual(groups[("nextest", "verify", edited_label)], edited_times)
+                self.assertEqual(groups.get(("nextest", "verify", cascade_label), []), cascade_times)
+                self.assertCountEqual(groups[("nextest", "verify", "first build here (1–49 crates)")], [338.0, 711.0])
 
     def test_unfinished_and_future_items_cannot_complete_the_historical_union(self) -> None:
         prefix = ["cargo", "nextest", "run", "--workspace"]
@@ -3338,7 +3429,11 @@ class PowerProfileTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "buildlog"
         point_root_at(self, self.root)
         self.addCleanup(time.tzset)
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"TZ": "UTC", "USER_ZONE": "UTC"})))
+        config = self.root.parent / "config"
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **config_environment(config), "TZ": "UTC", "USER_ZONE": "UTC",
+        })))
+        write_edited_crate_maximum(config, 3)
         # These fixtures exercise build/profile comparisons. Memory moments
         # have independent fixtures and must not change the profile assertions.
         _ = cast(object, self.enterContext(mock.patch.object(moments, "MOMENTS", tuple(

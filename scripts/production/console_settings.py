@@ -98,25 +98,31 @@ class InstalledSettings:
 
             @override
             def _resolve[Value](self, key: str, convert: Callable[[str], Value], *, warn: bool,
-                                recover_invalid: bool = True, allow_blank: bool = False,
-                                default: Value | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT
+                                default: Value | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
+                                allow_blank: bool = False, recover_invalid: bool = True,
+                                use_file_limits: bool = True,
+                                host_override: conf.HostOverride = conf.HostOverride.APPLIES
                                 ) -> conf.UsableLiveValue[Value] | conf.RecoveredValue[Value] | conf.UnavailableValue:
                 if installed_value(key, self.shared_keys):
                     if custom_values:
                         resolve = cast(Callable[..., conf.UsableLiveValue[Value] | conf.RecoveredValue[Value]
                                                | conf.UnavailableValue], self.shared._resolve)
                         return resolve(key, convert, warn=warn, recover_invalid=recover_invalid,
-                                       allow_blank=allow_blank, default=default)
-                    return self.shared._resolve(key, convert, warn=warn, recover_invalid=recover_invalid)
+                                       allow_blank=allow_blank, default=default, use_file_limits=use_file_limits,
+                                       host_override=host_override)
+                    return self.shared._resolve(key, convert, warn=warn, recover_invalid=recover_invalid,
+                                                use_file_limits=use_file_limits, host_override=host_override)
                 value = "<missing>"
                 try:
                     if not isinstance(self.page.settings, dict):
                         raise ValueError(self.page.settings.reason)
-                    setting = _setting(self.page.settings, key)
+                    setting = _setting(self.page.settings, key, host_override)
                     value = setting.value
+                    if not use_file_limits:
+                        return conf.UsableLiveValue(convert(value))
                     if allow_blank and not value and not setting.limit.startswith(("# whole:", "# range:", "# one of:")):
                         return conf.UsableLiveValue(convert(""))
-                    return conf.UsableLiveValue(_converted(setting, convert))
+                    return conf.UsableLiveValue(_converted(setting, convert, self.page.source, key))
                 except (OSError, UnicodeError, ValueError, ArithmeticError) as error:
                     if isinstance(error, _MissingKey) and not isinstance(default, conf.UseConfiguredValue):
                         return conf.UsableLiveValue(default)

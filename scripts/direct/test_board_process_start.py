@@ -120,10 +120,8 @@ class BoardProcessStartTests(unittest.TestCase):
                         self.assertEqual((lock / "holder").read_text(), "first")
                         self.assertIsNone(child.poll())
                 finally:
-                    try:
-                        process_group.send_process_group(child.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    if child.poll() is None:
+                        child.kill()
                     _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux exposes zombie state through proc")

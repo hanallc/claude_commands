@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff, staff_sources, session_staff
 from scripts.production.production_doc import ProductionDocument
-from scripts.production.staff_test_support import StaffTestCase, unit_membership
+from scripts.production.staff_test_support import DEFAULT_SHOWRUNNER_LOG, StaffTestCase, unit_membership
 from scripts.agents import pane_record, remote
 from scripts.herdr import herdr, pane_launch
 from scripts.production import showrunners
@@ -283,7 +283,7 @@ class StaffSourcesTests(StaffTestCase):
 
 
     def assert_no_system_inputs(self, inputs: list[str]) -> None:
-        # The test's own temp root may sit under /dev/shm (the gate sets TMPDIR there).
+        # The gate can set TMPDIR to a folder inside test-runs.
         root = f"{self.root}/"
         for path in inputs:
             if path.startswith(root):
@@ -825,6 +825,7 @@ class StaffSourcesTests(StaffTestCase):
     def test_member_result_is_explicit_and_uses_only_the_supplied_snapshot(self) -> None:
         showrunner, unit, _ = self.tree()
         _ = self.production("sdlc", "models")
+        showrunner = replace(showrunner, showrunner_log=staff.ShowrunnerLog(DEFAULT_SHOWRUNNER_LOG))
         record = staff.snapshot()
         missing = staff_sources.UnitMember("sdlc", "missing")
         with mock.patch.object(staff, "snapshot", side_effect=AssertionError("member reread the staff file")):
@@ -856,6 +857,7 @@ class StaffSourcesTests(StaffTestCase):
     def test_member_with_no_staff_id_matches_unit_by_short_name(self) -> None:
         showrunner, unit, _ = self.tree()
         _ = self.production("sdlc", "models")
+        showrunner = replace(showrunner, showrunner_log=staff.ShowrunnerLog(DEFAULT_SHOWRUNNER_LOG))
         self.pane("w1:p2", session_id="bae0b3d7-3d25-5a1f-9630-b7991a2f9721", environment={('' + 'SHOWRUNNER_' + 'UNIT'): "sdlc", ('' + 'SHOWRUNNER_' + 'UNIT_ID'): "models"})
         record = staff.snapshot()
         self.assertEqual(staff_sources.member(staff_sources.UnitMember("sdlc", "models"), record), staff_sources.MemberFound(unit))

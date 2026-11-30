@@ -17,9 +17,10 @@ import unittest
 from unittest import mock
 
 from scripts.direct import phase_wait_holder
-from scripts.direct.recorder_fixture import invoke_recorder
+from scripts.direct.recorder_fixture import invoke_recorder, record_wait_workers
 from scripts.direct.verify_token_wait_test_support import BOARD, VERIFY, VerifyTokenWaitFixture
-from scripts.direct.verify_hold_wait_test_support import VerifyHoldWaitFixture, recorded_holders, wait_for_verify_state, wait_rows
+from scripts.direct.holder_wait_test_support import recorded_holders, wait_rows
+from scripts.direct.verify_hold_wait_test_support import VerifyHoldWaitFixture, wait_for_verify_state
 from scripts.direct.verify_lint_scope_test_support import CARGO_STUB, SCRIPTS, TAPLO_STUB
 from scripts.build_queue.admission_test_support import PrivateHostEvidence, caller_admission, caller_provider_controls
 from scripts.lint.memory_test_support import write_config_fixture
@@ -282,7 +283,12 @@ class VerifyTokenHolderTests(VerifyTokenWaitFixture):
         real_sleep = shutil.which("sleep")
         if real_sleep is None:
             self.fail("The fixture needs sleep.")
+        runner = staff.caller_identity()
+        if runner:
+            record_wait_workers(self.root, board, self.environment, {"fixture-impl": "thread-impl"},
+                                runtime_ids={"fixture-impl": runner})
         environment = {**self.environment, "UNIT_RUN_DIR": str(board), "UNIT_TEAM_ROLE": "impl",
+                       "CODEX_THREAD_ID": runner or self.environment["CODEX_THREAD_ID"],
                        "TEST_POLL_ROOT": str(self.root), "BUILDLOG_MEM_POLL_S": "1",
                        "TEST_REAL_SLEEP": real_sleep}
         lease = subprocess.run(["bash", str(BOARD), "acquire", str(board), "fixture-first", "cargo",
@@ -630,9 +636,7 @@ def main():
     if inject:
         if os.environ["TEST_RACE_WITH_CLAIM"] == "0":
             return 1
-        paths = mac_test.state_paths("linux-box")
-        scope = mac_test.target_claim_scope(paths, str(root))
-        claim = mac_test.claim_path(paths, scope)
+        claim = mac_test.state_paths("mac").run
         claim.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(claim, os.environ["TEST_RACE_CLAIM_JSON"])
         (root / "reservation-raced").write_text(str(claim))
@@ -641,8 +645,7 @@ def main():
         with (root / "reservation-results").open("a") as output:
             output.write(str(status) + "\\n")
     if inject and status == 11:
-        # Temporary hold; queue 44ds (A busy Linux reservation gets no second assignment from old evidence) removes it.
-        # See verify.sh:3174 and admission_service.py:4250.
+        # Wait for the queue to read the claim before the caller returns to placement.
         wait_for_file(root / "reservation-observed")
     return status
 
@@ -663,7 +666,7 @@ class VerifyTargetWaitHolderTests(_RecordedHoldWaitFixture):
         local_wait = root / "target-local-wait.py"
         _ = local_wait.write_text(f"""import sys
 sys.path.insert(0, {str(VERIFY.parents[2])!r})
-from scripts.direct.verify_hold_wait_test_support import wait_for_target_holder
+from scripts.direct.holder_wait_test_support import wait_for_target_holder
 wait_for_target_holder(sys.argv[3])
 """)
         self.fixture.environment.update({"BUILD_TARGETS_SCRIPT": str(VERIFY.parents[1] / "build_targets/build_targets.py"),
@@ -738,16 +741,9 @@ if "--assignment-file" in arguments:''', 1)
             self.assertEqual(started, finished, snapshot)
         return snapshots
 
-    def test_pinned_linux_reservation_race_waits_only_with_a_live_claim(self) -> None:
+    def test_pinned_mac_reservation_race_waits_only_with_a_live_claim(self) -> None:
         _ = self.prepare_target_wait(pauses=1)
         root = self.fixture.root
-        settings = root / "linux-box.conf"
-        _ = write_config_fixture(settings, "offload=on\nhost=fake-linux\nkinds=test,check\nslots=1\n"
-                                 + f"probe_timeout_s={TARGET_PROBE_TIMEOUT_SECONDS}\n",
-                                 template="mac_test")
-        _ = (root / "build_targets.conf").write_text(
-            "targets=linux-box,natedev\nkind.linux-box=ssh\nplatform.linux-box=linux\n"
-            + "settings.linux-box=linux-box.conf\nkind.natedev=local\nplatform.natedev=linux\n")
         wrapper = root / "reservation-race.py"
         _ = wrapper.write_text(RESERVATION_RACE_TOOL)
         owner = self.claim(root / "race-owner.json", NEXT_SESSION)
@@ -755,15 +751,15 @@ if "--assignment-file" in arguments:''', 1)
                                          "TEST_RACE_CLAIM_JSON": json.dumps(owner)})
         with self.subTest(reservation="no live claim"):
             self.fixture.environment["TEST_RACE_WITH_CLAIM"] = "0"
-            refused = self.start("check", "sample", "--target", "linux-box", "--no-cache")
+            refused = self.start("check", "sample", "--target", "mac", "--no-cache")
             code, output = self.finish(refused)
             self.assertEqual(code, 2, output)
-            self.assertIn("target linux-box refused: admission changed", output)
+            self.assertIn("target mac refused: state", output)
             self.assertEqual(wait_rows(Path(self.fixture.environment["UNIT_RUN_DIR"])), [])
             self.assertEqual(self.fixture.runner_events(), [])
         with self.subTest(reservation="live claim"):
             self.fixture.environment["TEST_RACE_WITH_CLAIM"] = "1"
-            process = self.start("check", "sample", "--target", "linux-box", "--no-cache")
+            process = self.start("check", "sample", "--target", "mac", "--no-cache")
             admission = caller_admission(self.fixture, root, self.fixture.environment)
 
             def claim_observed() -> bool:
@@ -772,11 +768,11 @@ if "--assignment-file" in arguments:''', 1)
                                and isinstance(evidence.holder_claim, placement.ProviderClaimReference)
                                and evidence.holder_claim.claim_id == owner["claim_id"]
                                for key, reader in admission.server.host_readers.items()
-                               if key.destination.target == "linux-box")
+                               if key.destination.target == "mac")
 
             wait_for_verify_state(claim_observed, admission.state_dir, process, "the provider reading for the new claim")
             (root / "reservation-observed").touch()
-            expected = named_holder("slot", "linux-box", NEXT_SESSION)
+            expected = named_holder("slot", "mac", NEXT_SESSION)
             rows = self.pause(process, 1, expected)
             self.assertEqual(recorded_holders(rows), [expected])
             self.assertEqual((root / "reservation-results").read_text().splitlines(), ["11"])
@@ -972,7 +968,7 @@ class VerifyMemoryRouteHolderTests(_RecordedHoldWaitFixture):
         config = self.fixture.root / "lint.conf"
         _ = write_config_fixture(config, "mend=on\nfmt=on\nclippy=on\n")
         self.fixture.environment.update({"LINT_CONFIG_READER": str(SCRIPTS / "lint/lint_config.sh"),
-            "LINT_CONFIG_FILE": str(config), "LINT_SKIP_SWEEP": "1",
+            "CONF_DIR": str(config.parent), "LINT_SKIP_SWEEP": "1",
             "TEST_TAPLO_EVENTS": str(self.fixture.root / "taplo-events.jsonl"), "TEST_TAPLO_STATUS": "0",
             "TEST_RUNNER_MAC": "failed", "TEST_RUNNER_STATUS": "101"})
         process = self.start("lint", "sample")

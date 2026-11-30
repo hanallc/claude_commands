@@ -383,7 +383,7 @@ def run_check(candidate: Path, *, base: Path | Baseline = Baseline.ALL_FAULTS_AR
             print("Console check: no console.", flush=True)
             return ""
         chrome = browser_command()
-        limit = conf.read(candidate / "config/merge_gate.conf").number("console_render_seconds")
+        limit = conf.read(candidate / "config/gate.conf").number("console_render_seconds")
         cases = case_visits(candidate / CONSOLE_CASES)
         with tempfile.TemporaryDirectory(prefix="console-check-") as temporary:
             workspace = Path(temporary)

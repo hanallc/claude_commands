@@ -1,8 +1,8 @@
 """End a managed workload when its owner releases it."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from contextlib import ExitStack, closing, suppress
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import ExitStack, closing, contextmanager, suppress
 import ctypes
 import errno
 from functools import cache, partial
@@ -155,6 +155,28 @@ class ManagedProcess[Output: (str, bytes)]:
     def terminate(self) -> None:
         self.send_signal(signal.SIGTERM)
 
+    @contextmanager
+    def exit_watch(self) -> Generator[Callable[[float], None]]:
+        """Open an exit watch on the workload; a watch on an exited workload returns at once."""
+        from scripts.lib.process_group import watch_process_exit
+
+        wait_for_exit: Callable[[float], None] = _exited
+        with ExitStack() as watch:
+            if self.poll() is None:
+                # The guardian can reap the workload before the watch opens; a reused PID is in another session.
+                with suppress(ProcessLookupError):
+                    opened = watch.enter_context(watch_process_exit(self.pid, self.args))
+                    if os.getsid(self.pid) == self.session_id:
+                        wait_for_exit = opened
+            yield wait_for_exit
+
+    def stop(self, grace: float) -> None:
+        """Ask the workload group to stop, wait up to `grace` seconds, then end ownership."""
+        self.send_group_signal(signal.SIGTERM)
+        with suppress(subprocess.TimeoutExpired):
+            _ = self.wait(grace)
+        self.close()
+
     def communicate(self, *, timeout: float | None = None) -> tuple[Output, Output]:
         """Read the output pipes and wait for the workload."""
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -200,6 +222,10 @@ class ManagedProcess[Output: (str, bytes)]:
             _close_streams(self._guardian)
 
 
+def _exited(_timeout: float) -> None:
+    """Return at once for a watch that opened after the workload exited."""
+
+
 def _close_streams[Output: (str, bytes)](process: subprocess.Popen[Output]) -> None:
     for stream in (process.stdin, process.stdout, process.stderr):
         if stream is not None:
@@ -233,20 +259,22 @@ def _register_nested_guardian() -> int:
 @overload
 def launch(command: Sequence[str], *, cwd: Path | None = ..., env: Mapping[str, str] | None = ...,
            stdin: int | IO[bytes] | IO[str] | None = ..., stdout: int | IO[bytes] | IO[str] | None = ...,
-           stderr: int | IO[bytes] | IO[str] | None = ..., text: Literal[False] = ...) -> ManagedProcess[bytes]: ...
+           stderr: int | IO[bytes] | IO[str] | None = ..., text: Literal[False] = ...,
+           pass_fds: Sequence[int] = ..., bufsize: int = ...) -> ManagedProcess[bytes]: ...
 
 
 @overload
 def launch(command: Sequence[str], *, cwd: Path | None = ..., env: Mapping[str, str] | None = ...,
            stdin: int | IO[bytes] | IO[str] | None = ..., stdout: int | IO[bytes] | IO[str] | None = ...,
-           stderr: int | IO[bytes] | IO[str] | None = ..., text: Literal[True]) -> ManagedProcess[str]: ...
+           stderr: int | IO[bytes] | IO[str] | None = ..., text: Literal[True],
+           pass_fds: Sequence[int] = ..., bufsize: int = ...) -> ManagedProcess[str]: ...
 
 
 def launch(command: Sequence[str], *, cwd: Path | None = None, env: Mapping[str, str] | None = None,
            stdin: int | IO[bytes] | IO[str] | None = None, stdout: int | IO[bytes] | IO[str] | None = None,
-           stderr: int | IO[bytes] | IO[str] | None = None, text: bool = False,
-           ) -> ManagedProcess[bytes] | ManagedProcess[str]:
-    """Start a guardian and return after it acknowledges the workload."""
+           stderr: int | IO[bytes] | IO[str] | None = None, text: bool = False, pass_fds: Sequence[int] = (),
+           bufsize: int = -1) -> ManagedProcess[bytes] | ManagedProcess[str]:
+    """Start a guardian and return after it acknowledges the workload. The workload keeps each of `pass_fds`."""
     with _writer_lock:
         owner_read, descriptor = os.pipe()
         _writers.add(descriptor)
@@ -265,9 +293,9 @@ def launch(command: Sequence[str], *, cwd: Path | None = None, env: Mapping[str,
                 guardian = subprocess.Popen(
                     [sys.executable, "-I", "-S", str(Path(__file__).resolve()),
                      str(owner_read), str(status_write), str(result_write),
-                     json.dumps(caller_environment.get("LC_CTYPE")), *command],
-                    cwd=cwd, env=env, stdin=stdin, stdout=stdout, stderr=stderr, text=text,
-                    pass_fds=(owner_read, status_write) + ((result_write,) if result_write >= 0 else ()),
+                     json.dumps(caller_environment.get("LC_CTYPE")), json.dumps(list(pass_fds)), *command],
+                    cwd=cwd, env=env, stdin=stdin, stdout=stdout, stderr=stderr, text=text, bufsize=bufsize,
+                    pass_fds=(owner_read, status_write, *pass_fds) + ((result_write,) if result_write >= 0 else ()),
                     start_new_session=True,
                 )
             except (OSError, ValueError, TypeError):
@@ -303,6 +331,16 @@ def launch(command: Sequence[str], *, cwd: Path | None = None, env: Mapping[str,
             os.close(status_read)
             _close_streams(guardian)
         raise
+
+
+def run(command: Sequence[str], *, timeout: float, cwd: Path | None = None, env: Mapping[str, str] | None = None,
+        stdin: int | IO[bytes] | IO[str] | None = None, pass_fds: Sequence[int] = ()
+        ) -> subprocess.CompletedProcess[str]:
+    """Run a managed workload, capture its text output, and stop it at the timeout, as `subprocess.run` does."""
+    with launch(command, cwd=cwd, env=env, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, pass_fds=pass_fds) as workload:
+        output, errors = workload.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(list(command), workload.wait(0), output, errors)
 
 
 @final
@@ -523,7 +561,8 @@ def _watch_mac(owner_read: int, status_write: int, child: subprocess.Popen[bytes
                 os.close(descriptor)
 
 
-def _supervise(owner_read: int, status_write: int, command: Sequence[str], environment: dict[str, str]) -> int:
+def _supervise(owner_read: int, status_write: int, command: Sequence[str], environment: dict[str, str],
+               pass_fds: tuple[int, ...]) -> int:
     """Watch the owner pipe until the workload can be removed."""
     if select.select([owner_read], [], [], 0)[0] and not os.read(owner_read, 1):
         return 0
@@ -531,7 +570,7 @@ def _supervise(owner_read: int, status_write: int, command: Sequence[str], envir
         try:
             if sys.platform == "linux":
                 _enable_linux_subreaper()
-                child = subprocess.Popen(command, env=environment, process_group=0)
+                child = subprocess.Popen(command, env=environment, pass_fds=pass_fds, process_group=0)
                 watch = partial(_watch_linux, owner_read, status_write, child)
             else:
                 registrations, register = socket.socketpair(type=socket.SOCK_DGRAM)
@@ -542,13 +581,13 @@ def _supervise(owner_read: int, status_write: int, command: Sequence[str], envir
                 descriptor = register.fileno()
                 info = os.fstat(descriptor)
                 environment[_SESSION_REGISTRATION] = f"{descriptor}:{info.st_dev}:{info.st_ino}"
-                child = subprocess.Popen(command, env=environment, pass_fds=(descriptor,), process_group=0)
+                child = subprocess.Popen(command, env=environment, pass_fds=(descriptor, *pass_fds), process_group=0)
                 watch = partial(_watch_mac, owner_read, status_write, child, registrations)
         except OSError as error:
             _report(status_write, "error " + json.dumps([error.errno or errno.EIO, error.strerror, cast(object, error.filename)]))
             return 0
         # Keep the guardian from delaying workload stream EOF.
-        for descriptor in (0, 1, 2):
+        for descriptor in (0, 1, 2, *pass_fds):
             os.close(descriptor)
         _report(status_write, str(child.pid))
         watch()
@@ -557,8 +596,9 @@ def _supervise(owner_read: int, status_write: int, command: Sequence[str], envir
 
 def supervise(owner_read: int, status_write: int, result_write: int, launch_arguments: Sequence[str]) -> int:
     """Report the result of this guardian's cleanup to its parent guardian."""
-    encoded_lc_ctype, *command = launch_arguments
+    encoded_lc_ctype, encoded_pass_fds, *command = launch_arguments
     lc_ctype = cast(str | None, json.loads(encoded_lc_ctype))
+    pass_fds = tuple(cast(list[int], json.loads(encoded_pass_fds)))
     # Python startup can add or replace LC_CTYPE. Restore the caller's value for the workload.
     environment = dict(os.environ)
     if lc_ctype is None:
@@ -566,11 +606,11 @@ def supervise(owner_read: int, status_write: int, result_write: int, launch_argu
     else:
         environment["LC_CTYPE"] = lc_ctype
     if result_write < 0:
-        return _supervise(owner_read, status_write, command, environment)
+        return _supervise(owner_read, status_write, command, environment, pass_fds)
     os.set_inheritable(result_write, False)
     result = b"E"
     try:
-        status = _supervise(owner_read, status_write, command, environment)
+        status = _supervise(owner_read, status_write, command, environment, pass_fds)
         result = _CLEANUP_SUCCEEDED
         return status
     finally:

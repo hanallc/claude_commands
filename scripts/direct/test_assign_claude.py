@@ -18,11 +18,13 @@ from unittest.mock import patch
 from scripts.whoami.account_test_support import write_codex_auth
 from typing import ClassVar, cast
 
+from scripts.accounts import worker_names
 from scripts.direct import assign_claude_test_support as support
 from scripts.lib.test_models_registry import RegistryReadProbe
 from scripts.lib import models_registry, process_group, process_start, unit_runs
 from scripts.lib.socket_test_support import short_socket_directory
-from scripts.direct import worker_state
+from scripts.direct import phase_reservation, worker_state
+from scripts.direct.test_phase_reservation import make_fixture_worktree
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.production.cli_fixture import process_boundary
@@ -30,9 +32,9 @@ from scripts.production.cli_fixture import process_boundary
 
 def configure_pane_account(home: Path, notes: Path) -> None:
     """Give the child command a signed-in private worker account."""
-    configuration = home / ".claude/config"
-    configuration.mkdir(parents=True, exist_ok=True)
-    _ = (configuration / "accounts.json").write_text(json.dumps({"workers": "codex1"}))
+    state = worker_names.migrated_accounts_state(home)
+    state.file.parent.mkdir(parents=True, exist_ok=True)
+    _ = state.file.write_text(json.dumps({"workers": "codex1"}))
     notes.mkdir(parents=True, exist_ok=True)
     _ = (notes / "codex1.md").write_text("---\nlogin: worker@example.invalid\n---\n")
     account = home / ".codex"
@@ -174,7 +176,7 @@ class AssignClaudeLauncherWorkerTests(support.AssignClaudeLauncherFixture):
     def test_an_invalid_registry_wait_records_a_failed_pass_and_status(self) -> None:
         session = self.start_phase("invalid-registry-wait")
         _ = self.config_file.write_text(self.config_file.read_text().replace(
-            "CLAUDE_WORKER_REGISTER_WAIT_SECS=30", "CLAUDE_WORKER_REGISTER_WAIT_SECS=invalid"))
+            "claude_worker_register_wait_secs=30", "claude_worker_register_wait_secs=invalid"))
         result = self.worker_launch(session)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         finished, = self.launch_records(session, "pass_finished")
@@ -214,7 +216,7 @@ exec python3 -c ''' + shlex.quote(GROUP_STOP_READY) + "\n")
         session = self.start_phase("custom-models-path")
         environment = self.launch_environment(session)
         custom = self.root / "custom-models.conf"
-        _ = custom.write_text(Path(environment.pop("MODELS_CONFIG_FILE")).read_text())
+        _ = custom.write_text((Path(environment["CONF_DIR"]) / "models.conf").read_text())
         configuration = models_registry.launch_configuration({
             "MODELS_LAUNCH_CONFIGURATION": json.dumps([str(custom), custom.read_text()]),
         })
@@ -273,7 +275,7 @@ exec python3 -c ''' + shlex.quote(GROUP_STOP_READY) + "\n")
     def test_implementation_reads_one_registry_snapshot_across_its_child_processes(self) -> None:
         session = self.start_phase("registry-snapshot")
         environment = self.environment()
-        probe = RegistryReadProbe(self.root, Path(environment["MODELS_CONFIG_FILE"]))
+        probe = RegistryReadProbe(self.root, (Path(environment["CONF_DIR"]) / "models.conf"))
         result = self.run_assignment(self.assign_command(session), probe.environment(environment))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(probe.reads()), 1, probe.reads())
@@ -368,10 +370,27 @@ exec python3 -c ''' + shlex.quote(GROUP_STOP_READY) + "\n")
         environment, calls = self.claim_fixture(session, "clear")
         result = self.run_assignment(self.assign_command(session, "--phase", "3"), environment)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls.read_text().splitlines(), ["sid-director.phase-3 check reviewed.txt --json"])
+        self.assertEqual(calls.read_text().splitlines(), [f"{environment['CODEX_THREAD_ID']}.phase-3 check reviewed.txt --json"])
         state = (session / "phases/3/delegated_phase_reservation_state.json").read_text()
         self.assertIn('"r1"', state)
         self.assertEqual((session / "dispatch_events.txt").read_text().splitlines(), ["claim", "open"])
+
+    def test_phase_claim_retry_opens_claude_in_the_recorded_checkout(self) -> None:
+        session = self.start_phase("retry-claimed-checkout")
+        environment = self.environment()
+        with patch.dict(os.environ, environment, clear=True):
+            claimed = make_fixture_worktree(self.working_dir, "fixture", "p3")
+            result = subprocess.run(
+                [sys.executable, phase_reservation.__file__, "claim", "--session-dir", str(session),
+                 "--phase", "3", "--repo", str(claimed)], capture_output=True, text=True,
+                timeout=TEST_HANG_GUARD_SECS,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        directory = phase_reservation.phase_directory(session, "3")
+        self.assertEqual((directory / phase_reservation.WORKTREE_FILE).read_text().strip(), str(claimed))
+        retried = self.run_assignment(self.assign_command(session, "--phase", "3"), environment)
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertEqual((self.root / "launch_cwd.txt").read_text(), str(claimed))
 
     def test_refused_phase_claim_prevents_the_claude_worker_open(self) -> None:
         session = self.start_phase("claim-refused")
@@ -411,7 +430,7 @@ exec python3 -c ''' + shlex.quote(GROUP_STOP_READY) + "\n")
 
     def test_model_resolution_failure_preserves_the_previous_pass(self) -> None:
         session = self.start_phase("resolve-failed")
-        registry = self.root / ".claude/config/models.conf"
+        registry = self.root / "models.conf"
         _ = registry.write_text("invalid configuration\n")
         before = (session / "progress_history_state.json").read_bytes()
         result = self.checked_launch(session)

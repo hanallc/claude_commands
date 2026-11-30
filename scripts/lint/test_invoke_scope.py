@@ -11,13 +11,14 @@ import subprocess
 import tempfile
 import time
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from dataclasses import dataclass
 from typing import cast
 from unittest.mock import patch
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.nix_env_test_support import NixFixture
-from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.lint.memory_test_support import config_environment, memory_gate_shell_environment, write_config_fixture
 from scripts.lib import test_hang_guard
 
 from scripts.buildlog.cgroup_test_support import write_cgroup
@@ -27,6 +28,19 @@ from scripts.buildlog.test_memory_window import write_lint_config
 INVOKE = Path(__file__).with_name("invoke.sh")
 LINT_CONFIG_READER = INVOKE.with_name("lint_config.sh")
 OOM_SCORE_ADJ = "/proc/self/oom_score_adj"
+COPY_LEASE_DESCRIPTOR_VARIABLES = (
+    "COPIES_COMMAND_LEASE_FDS",
+    "COPIES_MIRROR_LEASE_FDS",
+    "DOC_COPY_LEASE_FD",
+    "NUMBERED_COPY_LOCK_FD",
+    "COPIES_STEP_SOURCE_LOCK_FD",
+)
+
+
+def invoke_test_environment() -> dict[str, str]:
+    """Omit the parent reservation and lease numbers because the fixture opens its own descriptors."""
+    return {name: value for name, value in memory_gate_shell_environment().items()
+            if name not in COPY_LEASE_DESCRIPTOR_VARIABLES}
 
 
 class VerifyTemporaryParentTests(NixFixture):
@@ -81,7 +95,7 @@ def configured_scope_command(root: Path, config: Path, *,
     result = BuildAdmissionTests(methodName="runTest").run_invoke(
         root, 'printf "%s" "$BUILDLOG_SCOPE_SH"', [], environment={
             "LINT_CONFIG_READER": str(reader),
-            "LINT_CONFIG_FILE": str(config), "CONF_DIR": str(Path(config).parent),
+            "CONF_DIR": str(config.parent),
         },
     )
     if result.returncode != 0:
@@ -126,7 +140,7 @@ class BuildOomScoreAdjReaderTests(unittest.TestCase):
     def read_config(self, config: Path, command: list[str]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             command, capture_output=True, text=True, check=False,
-            env={**os.environ, "HOME": str(config.parent), "LINT_CONFIG_FILE": str(config), "CONF_DIR": str(Path(config).parent),
+            env={**os.environ, "HOME": str(config.parent), "CONF_DIR": str(config.parent),
                  "PYTHONPATH": str(INVOKE.resolve().parents[1] / "lib/python_startup")},
             timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
         )
@@ -156,15 +170,32 @@ class BuildOomScoreAdjReaderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.assert_readers(Path(directory) / "lint.conf", 500, warns=False)
 
+    def test_shell_reads_and_writes_the_selected_lint_file(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fixture = root / "fixture/lint.conf"
+        live = root / ".claude/config/lint.conf"
+        _ = write_config_fixture(fixture, "mend=on\n")
+        _ = write_config_fixture(live, "mend=off\n")
+        command = (
+            'source "$1"; lint_config_enabled mend; _lint_config_set mend off; '
+            'unset CONF_DIR; if lint_config_enabled mend; then exit 1; fi; _lint_config_set mend on'
+        )
+        result = subprocess.run(["bash", "-euc", command, "lint-config-test", str(LINT_CONFIG_READER)],
+                                env={**os.environ, "HOME": str(root), "CONF_DIR": str(fixture.parent),
+                                     "LINT_CONFIG_FORCE": "0"},
+                                capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("mend=off\n", fixture.read_text())
+        self.assertIn("mend=on\n", live.read_text())
+
     def test_absent_key_uses_default_silently(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config = write_lint_config(Path(directory), 650, include_adjustment=False)
-            override = config.rename(config.with_name("override.conf"))
             reads = Path(directory) / "config-reads"
             _ = reads.write_text("")
             with patch.dict(os.environ, {"CONF_READ_LOG": str(reads)}):
-                self.assert_readers(override, 500, warns=False)
-            self.assertEqual(reads.read_text().splitlines(), [override.stem])
+                self.assert_readers(config, 500, warns=False)
+            self.assertEqual(reads.read_text().splitlines(), [config.stem])
 
     def test_python_reader_recovers_committed_values_and_refuses_without_history(self) -> None:
         from scripts.lint.memory_test_support import commit_config_fixture
@@ -338,7 +369,7 @@ times=(1000 1059 1060 1120 1121 1122 1182 1183)
 values=(100 50 50 49 50 200 99 100)
 index=0
 date() { printf "%s\\n" "${times[index]}"; }
-sleep() {
+buildlog_wait_sample_tick() {
     printf "%s:%s\\n" "$(cat "$maximum_path")" "$(cat "$near_peak_path")"
     index=$((index + 1))
     (( index < ${#times[@]} )) || exit 0
@@ -380,7 +411,7 @@ mv() {
     fi
 }
 rm() { return 1; }
-sleep() {
+buildlog_wait_sample_tick() {
     printf '%s\n' "$(cat "$maximum_path")"
     index=$((index + 1))
     (( index < ${#values[@]} )) || exit 0
@@ -407,10 +438,11 @@ buildlog_sample_anon "$1" "$2" "$$"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             shell: subprocess.Popen[str] = subprocess.Popen(
-                ["bash", "-c", 'source "$1"; parent=$BASHPID; buildlog_sample_anon "$2" "$3" "$parent" & printf "%s\\n" "$!"; wait',
-                 "sampler-test", str(INVOKE), str(root / "scope.cgroup"), str(root / "maximum")],
+                ["bash", "-c", 'source "$1"; ' +
+                 'coproc { buildlog_sample_anon "$2" "$3" "$4"; } >/dev/null; printf "%s\\n" "$!"; wait',
+                 "sampler-test", str(INVOKE), str(root / "scope.cgroup"), str(root / "maximum"), str(os.getpid())],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                env={**os.environ,
+                env={**invoke_test_environment(),
                      "BUILD_HOLD_DIR": str(root / "holders"),
                      "BUILD_HOLD_RELEASE_DIR": str(root / "release"),
                      "STAFF_FILE": str(root / "staff.json"),
@@ -449,7 +481,7 @@ buildlog_sample_anon "$1" "$2" "$$"
         if stat.exists():
             try:
                 return stat.read_text().rsplit(") ", 1)[1][0] != "Z"
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 return False
         return True
 
@@ -473,7 +505,7 @@ buildlog_sample_anon "$1" "$2" "$$"
             result = subprocess.run(
                 ["bash", "-c", shell, "sidecar-test", str(INVOKE), command],
                 capture_output=True, text=True, check=False,
-                env={**os.environ,
+                env={**invoke_test_environment(),
                      "BUILD_HOLD_DIR": str(root / "holders"),
                      "BUILD_HOLD_RELEASE_DIR": str(root / "release"),
                      "STAFF_FILE": str(root / "staff.json"),
@@ -492,6 +524,7 @@ class SweepRun:
     journal: str
 
 
+SWEEP_EVENTS = "started\nfinished\n"
 JOURNAL_WRITER = """#!/bin/sh
 printf '%s\\n' "$*" > "$SWEEP_TEST_JOURNAL.part"
 cat >> "$SWEEP_TEST_JOURNAL.part"
@@ -509,7 +542,47 @@ SWEEP_STAND_IN = ('invoke_sweep() { printf "started\\n" >&"$SWEEP_TEST_FD"; read
 
 
 class SweepStartupTests(unittest.TestCase):
-    def sweep_run(self, switch: str, systemd_cat: str = JOURNAL_WRITER) -> SweepRun:
+    def test_background_sweep_closes_planning_and_validation_leases(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / "runtime"
+            (runtime / "lint-sweep").mkdir(parents=True)
+            configuration = config_environment(root / "config")
+            ready = root / "ready"
+            os.mkfifo(ready)
+            read_fd = os.open(ready, os.O_RDWR)
+            self.addCleanup(os.close, read_fd)
+            command = """
+source "$1"
+planning_fd=$2
+validation_fd=$3
+[[ /dev/fd/$planning_fd -ef planning && /dev/fd/$validation_fd -ef validation ]] || exit 3
+NUMBERED_COPY_LOCK_FD=$validation_fd
+invoke_sweep() {
+    if [[ /dev/fd/$planning_fd -ef planning || /dev/fd/$validation_fd -ef validation ]]; then
+        printf 'inherited\n' > ready
+    else
+        printf 'closed\n' > ready
+    fi
+}
+sweep_after_step test-step
+"""
+            with ((root / "planning").open("w") as planning, (root / "validation").open("w") as validation,
+                  patch.dict(os.environ, {**invoke_test_environment(), **configuration, "HOME": directory, "TMPDIR": directory,
+                                         "XDG_RUNTIME_DIR": str(runtime), "BUILD_HOLD_DIR": str(root / "hold"),
+                                         "LINT_INVOKE_SOURCED": "", "LINT_SKIP_SWEEP": ""}, clear=True)):
+                leases = (planning.fileno(), validation.fileno())
+                environment = {**os.environ, "COPIES_COMMAND_LEASE_FDS": ",".join(map(str, leases))}
+                result = subprocess.run(("bash", "-c", command, "sweep-test", str(INVOKE), *map(str, leases)),
+                                        cwd=root, capture_output=True, text=True, check=False,
+                                        pass_fds=leases, env=environment)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            readable, _, _ = select.select([read_fd], [], [], test_hang_guard.TEST_HANG_GUARD_SECS)
+            self.assertTrue(readable, "the sweep did not report its descriptors")
+            self.assertEqual(os.read(read_fd, 4096), b"closed\n")
+
+    def sweep_run(self, switch: str, systemd_cat: str = JOURNAL_WRITER, *,
+                  stale_lease_variables: tuple[str, ...] = ()) -> SweepRun:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             tools = root / "bin"
@@ -524,11 +597,14 @@ class SweepStartupTests(unittest.TestCase):
             environment = config_environment(configuration)
             _ = write_config_fixture(configuration / "build_folders.conf", "patterns.legacy-stable={purpose}\n")
             reader, writer = os.pipe()
+            with patch.dict(os.environ, dict.fromkeys(stale_lease_variables, str(writer))):
+                caller_environment = invoke_test_environment()
             process = subprocess.Popen(
-                ["bash", "-c", f'source "$1"; {SWEEP_STAND_IN}; sweep_after_step test-step', "sweep-test", str(INVOKE)],
+                ["bash", "-c", 'source "$1"; exec 74>&2; VERIFY_EXIT_STDERR_FD=74; '
+                 + SWEEP_STAND_IN + "; sweep_after_step test-step", "sweep-test", str(INVOKE)],
                 cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 pass_fds=(writer,),
-                env={**os.environ, **environment, "HOME": directory, "TMPDIR": directory,
+                env={**caller_environment, **environment, "HOME": directory, "TMPDIR": directory,
                      "BUILD_HOLD_DIR": str(root / "holders"),
                      "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
                      "XDG_RUNTIME_DIR": str(root / "runtime"), "LINT_INVOKE_SOURCED": "",
@@ -552,14 +628,7 @@ class SweepStartupTests(unittest.TestCase):
                 # A read-write open does not wait for the reader; the line waits in the FIFO.
                 release_writer = os.open(release, os.O_RDWR)
                 _ = os.write(release_writer, b"go\n")
-                events = b""
-                while True:
-                    ready, _, _ = select.select([reader], [], [], max(0, deadline - time.monotonic()))
-                    self.assertTrue(ready, "sweep stand-in still holds its pipe")
-                    chunk = os.read(reader, 4096)
-                    if not chunk:
-                        break
-                    events += chunk
+                events = self.read_until_closed(reader, deadline)
                 if switch == "1":
                     self.assertFalse((root / "runtime" / "lint-sweep").exists())
                 # systemd-cat inherits the events pipe, so it has ended with the pipe.
@@ -572,21 +641,84 @@ class SweepStartupTests(unittest.TestCase):
                     _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
                 os.close(reader)
 
+    def read_until_closed(self, reader: int, deadline: float) -> bytes:
+        """Read the pipe until every writer closes it, or fail at the deadline."""
+        data = b""
+        while True:
+            ready, _, _ = select.select([reader], [], [], max(0, deadline - time.monotonic()))
+            self.assertTrue(ready, "the sweep still holds its pipe")
+            chunk = os.read(reader, 4096)
+            if not chunk:
+                return data
+            data += chunk
+
+    def forced_sweep_launches(self, state: str) -> str:
+        """Run a forced step, as verify.sh doc runs it, and return the commands its sweep starts.
+
+        The step carries the force both exported and as a call prefix, so the sweep sees both layers.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / "runtime"
+            (runtime / "lint-sweep").mkdir(parents=True)
+            tools = root / "bin"
+            tools.mkdir()
+            tool = tools / "systemd-cat"
+            _ = tool.write_text("#!/bin/sh\nexec cat >/dev/null\n")
+            tool.chmod(0o755)
+            lint_config = root / "config/lint.conf"
+            _ = write_config_fixture(lint_config, f"sweep={state}\n")
+            reader, writer = os.pipe()
+            try:
+                command = ('source "$1"; run_once() { printf "%s\\n" "${2##*/}" >&"$SWEEP_TEST_FD"; }; '
+                           "LINT_CONFIG_FORCE=1 sweep_after_step test-step")
+                result = subprocess.run(
+                    ("bash", "-c", command, "sweep-test", str(INVOKE)), cwd=root, capture_output=True,
+                    text=True, check=False, pass_fds=(writer,), timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
+                    env={**invoke_test_environment(), **config_environment(root / "config"), "HOME": directory,
+                         "TMPDIR": directory, "XDG_RUNTIME_DIR": str(runtime), "BUILD_HOLD_DIR": str(root / "hold"),
+                         "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "LINT_INVOKE_SOURCED": "",
+                         "LINT_SKIP_SWEEP": "", "LINT_CONFIG_FORCE": "1",
+                         "SWEEP_TEST_FD": str(writer)})
+                os.close(writer)
+                writer = -1
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                deadline = time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS
+                return self.read_until_closed(reader, deadline).decode()
+            finally:
+                if writer >= 0:
+                    os.close(writer)
+                os.close(reader)
+
+    def test_forced_step_starts_no_sweep_when_sweep_is_off(self) -> None:
+        self.assertEqual(self.forced_sweep_launches("off"), "")
+
+    def test_forced_step_starts_the_sweep_when_sweep_is_on(self) -> None:
+        self.assertEqual(self.forced_sweep_launches("on"), "sweep.py\n")
+
     def test_offload_switch_starts_no_detached_sweep(self) -> None:
         self.assertEqual(self.sweep_run("1"), SweepRun("", ""))
 
+    def assert_sweep_runs(self, switch: str, check: Callable[[SweepRun], None],
+                          systemd_cat: str = JOURNAL_WRITER) -> None:
+        check(self.sweep_run(switch, systemd_cat))
+        for variable in COPY_LEASE_DESCRIPTOR_VARIABLES:
+            with self.subTest(stale_lease_variable=variable):
+                run = self.sweep_run(switch, systemd_cat, stale_lease_variables=(variable,))
+                check(run)
+
     def test_without_offload_switch_the_detached_sweep_still_starts(self) -> None:
-        self.assertEqual(self.sweep_run("").events, "started\nfinished\n")
+        self.assert_sweep_runs("", lambda run: self.assertEqual(run.events, SWEEP_EVENTS))
 
     def test_switch_set_to_zero_keeps_detached_sweep_enabled(self) -> None:
-        self.assertEqual(self.sweep_run("0").events, "started\nfinished\n")
+        self.assert_sweep_runs("0", lambda run: self.assertEqual(run.events, SWEEP_EVENTS))
 
     def test_detached_sweep_lines_reach_the_journal(self) -> None:
-        self.assertEqual(self.sweep_run("").journal,
-                         "-t lint-sweep\nlint sweep: the floor took 1.0 GiB from /t/target\n")
+        journal = "-t lint-sweep\nlint sweep: the floor took 1.0 GiB from /t/target\n"
+        self.assert_sweep_runs("", lambda run: self.assertEqual(run, SweepRun(SWEEP_EVENTS, journal)))
 
     def test_sweep_finishes_when_the_journal_refuses_its_lines(self) -> None:
-        self.assertEqual(self.sweep_run("", JOURNAL_REFUSED), SweepRun("started\nfinished\n", ""))
+        self.assert_sweep_runs("", lambda run: self.assertEqual(run, SweepRun(SWEEP_EVENTS, "")), JOURNAL_REFUSED)
 
 
 class BuildAdmissionTests(unittest.TestCase):
@@ -609,7 +741,7 @@ sweep_after_step() { :; }
 '''
         return self.run_invoke(root, shell, [command], environment={
             "PATH": str(root) + os.pathsep + os.environ["PATH"],
-            "LINT_CONFIG_READER": str(LINT_CONFIG_READER), "LINT_CONFIG_FILE": str(config),
+            "LINT_CONFIG_READER": str(LINT_CONFIG_READER), "CONF_DIR": str(config.parent),
             "LINT_INVOKE_SOURCED": "", "BUILDLOG_MEM_RESERVATION": "",
             "CARGO_MAKEFLAGS": "cargo-pool", "MAKEFLAGS": "make-pool", "MFLAGS": "m-pool",
         })
@@ -668,7 +800,7 @@ sweep_after_step() { :; }
     ) -> subprocess.CompletedProcess[str]:
         command = ["bash", "-c", 'set -euo pipefail; source "$1"; shift; ' + shell,
                    "admission-test", str(INVOKE), *arguments]
-        isolated = {**os.environ,
+        isolated = {**invoke_test_environment(),
                  "HOME": str(root), "TMPDIR": str(root),
                  "BUILDLOG_DIR": str(root / "buildlog"),
                  "BUILD_HOLD_DIR": str(root / "holders"),
@@ -772,74 +904,6 @@ run_once cargo check --workspace
             self.assertIn("target command ran\n", result.stdout)
             self.assertEqual(result.stderr, "")
             self.assertFalse((root / "buildlog").exists())
-
-    def test_cargo_seed_runs_after_admission_and_stays_in_the_step_log(self) -> None:
-        shell = r'''
-events="$TMPDIR/events"
-build_hold_wait_local() { :; }
-build_hold_check_local() {
-    echo hold >> "$events"
-    if [[ "${SEED_OUTPUT:-}" == block && -f "$TMPDIR/seed-started" ]]; then return 2; fi
-}
-buildlog_begin() { BUILDLOG_START="" BUILDLOG_PEAK=""; }
-buildlog_wait_for_memory() {
-    echo admission >> "$events"
-    BUILDLOG_MEM_WAIT_S=0 BUILDLOG_MEM_OUTCOME="$1"
-}
-cargo_seed_before_step() {
-    echo seed >> "$events"
-    touch "$TMPDIR/seed-started"
-    if [[ "${SEED_OUTPUT:-}" == yes ]]; then
-        echo "cargo seed: donor=fixture distance=1 bytes=10 seconds=0.001"
-    fi
-}
-cargo_seed_needed() { return 0; }
-buildlog_exec() { echo cargo >> "$events"; }
-buildlog_release_memory() { echo release >> "$events"; }
-buildlog_end() { cp "$2" "$TMPDIR/recorded"; }
-sweep_after_step() { :; }
-run_once "$1"
-'''
-        for admission, notice, status, events in (
-            ("Granted", "yes", 0, ["admission", "hold", "seed", "hold", "cargo", "release"]),
-            ("Granted", "no", 0, ["admission", "hold", "seed", "hold", "cargo", "release"]),
-            ("Granted", "block", 2, ["admission", "hold", "seed", "hold", "release"]),
-            ("LeftQueue", "no", 75, ["admission", "release"]),
-        ):
-            with self.subTest(admission=admission, notice=notice), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                result = self.run_invoke(root, shell, [admission], environment={"SEED_OUTPUT": notice})
-                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
-                self.assertEqual((root / "events").read_text().splitlines(), events)
-                if status == 0:
-                    self.assertEqual("cargo seed: donor=fixture" in (root / "recorded").read_text(), notice == "yes")
-
-    def test_warm_cargo_skips_seed_helper_when_a_build_directory_is_known(self) -> None:
-        shell = r'''
-OSTYPE=linux-gnu
-BUILD_FOLDERS_SCRIPT="$TMPDIR/build_folders.py"
-touch "$TMPDIR/cargo_seed.py"
-cargo_seed_needed "$@"
-'''
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            warm = root / "warm"
-            warm.mkdir()
-            other = root / "other"
-            other.mkdir()
-            for output, path, arguments, expected in (
-                ("", str(warm), ["cargo", "check"], 1),
-                ("", str(warm), ["env", "RUSTC_WRAPPER=", "cargo", "check"], 1),
-                (f"digest\t{root}\t{root / 'target'}\t{warm}", "", ["cargo", "check"], 1),
-                (f"digest\t{other}\t{other / 'target'}\t{warm}", "", ["cargo", "check"], 0),
-                ("", str(warm), ["cargo", "check", "--config", "build.build-dir='new'"], 0),
-                ("", str(root / "absent"), ["cargo", "check"], 0),
-            ):
-                with self.subTest(arguments=arguments, path=path):
-                    result = self.run_invoke(root, shell, arguments, cwd=root, environment={
-                        "CARGO_BUILD_BUILD_DIR": path, "BUILDLOG_OUTPUT_ROOTS": output,
-                    })
-                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
     def test_taplo_does_not_compile_and_existing_command_classification_is_preserved(self) -> None:
         cases = [

@@ -9,10 +9,10 @@ from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.copies import copies
 from scripts.lib import conf
-from scripts.lib.build_slots_test_support import private_slot_config
+from scripts.lib.build_copies_test_support import private_copy_config
 from unittest import mock
 
-from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, config_environment, write_config_fixture
 
 import json
 import os
@@ -148,7 +148,8 @@ class VerifyDocFixture(unittest.TestCase):
         self.executable(tools / "cargo", CARGO_STUB)
         self.executable(tools / "rustc", '#!/bin/sh\nprintf "rustc fixture\\n"\n')
         _ = (self.root / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         for name in ("ssh", "rsync", "scp", "gh", "systemd-run"):
             self.executable(tools / name, "#!/bin/sh\nexit 99\n")
         write_unconfigured_berth(tools)
@@ -192,17 +193,17 @@ class VerifyDocFixture(unittest.TestCase):
             "BUILD_HOLD_DIR": str(self.root / "build-hold"),
             "LINT_CONFIG_READER": str(SCRIPTS / "lint/lint_config.sh"),
             "LINT_SKIP_SWEEP": "1",
-            "LINT_CONFIG_FILE": str(self.config), **config_environment(self.root),
+            **config_environment(self.root),
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
         })
-        private = private_slot_config(self.root, repository=self.repo.name)
-        slot_settings = private.settings.read_text().splitlines(keepends=True)
+        private = private_copy_config(self.root)
+        copy_settings = private.settings.read_text().splitlines(keepends=True)
         for key, value in (("locks.probe_wait_seconds", "0.25"), ("locks.probe_retry_seconds", "1")):
             line, _ = conf.editable_line(private.settings, key)
-            slot_settings[line] = f"{key}={value}\n"
-        _ = private.settings.write_text("".join(slot_settings))
-        _ = write_config_fixture(Path(private.environment["COPIES_CONFIG"]), "git_timeout_seconds=600\n")
+            copy_settings[line] = f"{key}={value}\n"
+        _ = private.settings.write_text("".join(copy_settings))
         configuration = Path(self.environment["CONF_DIR"])
+        _ = write_config_fixture(configuration / "copies.conf", "git_timeout_seconds=600\n")
         _ = shutil.copy2(private.settings, configuration / "build_folders.conf")
         self.environment.update({key: value for key, value in private.environment.items() if key != "CONF_DIR"})
         with mock.patch.dict(os.environ, self.environment, clear=True):
@@ -211,6 +212,7 @@ class VerifyDocFixture(unittest.TestCase):
         # the real shim's cache hit instead of revalidating Python every call.
         seed_interpreter_cache(self.root / "cache")
         _ = self.git("init", "-q", "-b", "test")
+        _ = self.git("remote", "add", "origin", "https://example.invalid/workspace.git")
         _ = self.git("add", "-A")
         _ = self.git("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
                      "commit", "-q", "-m", "base")
@@ -243,7 +245,7 @@ class VerifyDocFixture(unittest.TestCase):
         _ = write_config_fixture(settings, f"offload=on\nlinux_only.{self.repo.name}=\n", template="mac_test")
         _ = (self.root / "build_targets.conf").write_text(
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
-            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\n")
+            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\n" + UNREACHABLE_WAIT_FIXTURE)
         self.environment["MAC_TEST_CONFIG"] = str(settings)
         self.environment["CONF_DIR"] = str(Path(settings).parent)
         self.environment["MAC_IDLE_STATE_DIR"] = str(self.root / "mac-idle")

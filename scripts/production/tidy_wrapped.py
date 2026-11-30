@@ -15,20 +15,23 @@ import shutil
 import stat
 import sys
 from collections.abc import Generator
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from scripts.lib import atomic_file  # noqa: E402
-from scripts.production import investigation, record_store, showrunners, staff, unit_lookup  # noqa: E402
+from scripts.production import investigation, log_backup, record_store, showrunners, staff, unit_lookup  # noqa: E402
+from scripts.build_queue import admission_records  # noqa: E402
 from scripts.copies import copies  # noqa: E402
 from scripts.production.production_doc import WRAPPED  # noqa: E402
 from scripts.production.proposals_folder import issues_folder  # noqa: E402
-from scripts.review_links import new_item_dialog  # noqa: E402
+from scripts.review_links import new_item_dialog, reply_proofs, reply_tokens, review_later  # noqa: E402
 
 if TYPE_CHECKING:
     from scripts.production.update_registration import QuestionStaff
+    from scripts.review_links.review_submissions import SubmissionMove
 
 STATE_DIR = Path(os.environ.get("SHOWRUNNER_STATE_DIR") or Path.home() / ".local/state/showrunner")
 NOTIFIER_STATE_DIR = Path(os.environ.get("NOTIFIER_STATE_DIR") or Path.home() / ".local/state/notifier")
@@ -48,6 +51,10 @@ def owned_paths(owner: staff.StaffRow) -> tuple[Path, ...]:
             STATE_DIR / "reports" / f"{identity}.json", STATE_DIR / identity)
 
 
+def wrap_unit_records(owner: staff.StaffId) -> Path:
+    return showrunners.SHOWRUNNER_STATE_DIR / owner / "wrap_units"
+
+
 def can_hold_questions(document: Path) -> bool:
     """Check for question storage before reading the staff record."""
     folder = issues_folder(document)
@@ -57,48 +64,111 @@ def can_hold_questions(document: Path) -> bool:
 
 
 @dataclass(frozen=True)
+class PreparedReviewNote:
+    """The destination note and any proof to save before publication."""
+
+    content: bytes = field(repr=False)
+    proof: reply_proofs.NoteProof = field(default_factory=reply_proofs.NoteProof, repr=False)
+    fields: tuple[str, ...] = ()
+
+
+def _prepare_review_note(content: bytes, kind: new_item_dialog.SubmissionKind) -> PreparedReviewNote:
+    layout = (reply_proofs.ProofNoteLayout.QUESTION if kind == new_item_dialog.SubmissionKind.QUESTION
+              else reply_proofs.ProofNoteLayout.SUBMISSION)
+    removal = reply_proofs.prepare_note_removal(content.decode(), layout)
+    return PreparedReviewNote(removal.content.encode(), removal.proof, removal.fields)
+
+
+@dataclass(frozen=True)
 class ReviewRecordMove:
     """One user filing and its destination under the parent showrunner."""
 
     source: Path
     target: Path
+    source_owner: staff.StaffId
     owner: staff.StaffId
     identity: str
     kind: new_item_dialog.SubmissionKind
     submission: new_item_dialog.ReviewSubmission
-    content: bytes
+    source_digest: str
+    note: PreparedReviewNote
+    accepted_target: bytes = field(repr=False)
+    source_content: bytes = field(repr=False)
+    source_fields: tuple[str, ...]
 
     @classmethod
-    def plan(cls, source: Path, target: Path, owner: staff.StaffId, identity: str,
+    def plan(cls, source: Path, target: Path, source_owner: staff.StaffId, owner: staff.StaffId, identity: str,
              kind: new_item_dialog.SubmissionKind, submission: new_item_dialog.ReviewSubmission) -> ReviewRecordMove:
-        field = b"production_id" if kind == new_item_dialog.SubmissionKind.QUESTION else b"owner"
-        value = owner.encode() if field == b"production_id" else b'"' + owner.encode() + b'"'
+        field = "production_id" if kind == new_item_dialog.SubmissionKind.QUESTION else "owner"
+        value = owner if field == "production_id" else f'"{owner}"'
         content = source.read_bytes()
-        header_start = content.index(b"\n") + 1
-        fence = re.search(rb"(?m)^---\r?$", content[header_start:])
-        if fence is None:
-            raise TidyRefused(f"{source}: the record has no closing header fence")
-        end = header_start + fence.start()
-        header, count = re.subn(rb"(?m)^" + field + rb": [^\r\n]*", field + b": " + value, content[:end])
+        text = content.decode()
+        _, end = reply_proofs.note_header_bounds(text)
+        header, count = re.subn(rf"(?m)^{field}: [^\r\n]*", f"{field}: {value}", text[:end])
         if count != 1:
             raise TidyRefused(f"{source}: the record has no unique owner field")
-        return cls(source.resolve(), target.parent.resolve() / target.name, owner, identity, kind, submission,
-                   header + content[end:])
+        accepted_target = (header + text[end:]).encode()
+        note = _prepare_review_note(accepted_target, kind)
+        return cls(source.resolve(), target.parent.resolve() / target.name, source_owner, owner, identity, kind,
+                   submission, sha256(content).hexdigest(), note, accepted_target, content, note.fields)
+
+    def keep_target(self, content: bytes, submission: new_item_dialog.ReviewSubmission) -> ReviewRecordMove:
+        """Keep changes to the destination and carry over proof for the same wait."""
+        note = _prepare_review_note(content, self.kind)
+        proof = note.proof
+        if (isinstance(proof.reply, reply_tokens.MissingReplyProof)
+                and submission.reply_wait_revision == self.submission.reply_wait_revision):
+            proof = replace(proof, reply=self.note.proof.reply)
+        if isinstance(proof.request, reply_proofs.NoStaffQuestionRequest):
+            proof = replace(proof, request=self.note.proof.request)
+        return replace(self, submission=submission, note=replace(note, proof=proof), accepted_target=content)
+
+    def _matches_target(self, content: bytes) -> bool:
+        if content in (self.note.content, self.accepted_target):
+            return True
+        if self.note.proof == reply_proofs.NoteProof():
+            return False
+        try:
+            candidate = _prepare_review_note(content, self.kind)
+            return (candidate.content, candidate.proof) == (self.note.content, self.note.proof)
+        except (TidyRefused, ValueError):
+            return False
 
     def check_collision(self, occupied: set[Path]) -> None:
         if self.source == self.target or occupied - {self.target} or (os.path.lexists(self.target) and not (
-                self.target.is_file() and not self.target.is_symlink() and self.target.read_bytes() == self.content)):
+                self.target.is_file() and not self.target.is_symlink()
+                and self._matches_target(self.target.read_bytes()))):
             raise TidyRefused(f"{self.identity}: ID collision in {self.owner}'s store; kept {self.source}")
 
     @contextmanager
+    def publish_proofs(self) -> Generator[None]:
+        proof = self.note.proof
+        with ExitStack() as publications:
+            if not isinstance(proof.reply, reply_tokens.MissingReplyProof):
+                identity = self.submission.proof_identity(self.identity)
+                _ = publications.enter_context(
+                    reply_proofs.publishing(identity, reply_proofs.NoteProof(reply=proof.reply), moving=True))
+            if not isinstance(proof.request, reply_proofs.NoStaffQuestionRequest):
+                staff_question = reply_proofs.StaffQuestionIdentity(self.owner, self.identity)
+                _ = publications.enter_context(
+                    reply_proofs.publishing(staff_question, reply_proofs.NoteProof(request=proof.request), moving=True))
+            yield
+
+    @contextmanager
     def publish_record(self, numbers: record_store.LockedRecordNumbers) -> Generator[None]:
-        with numbers.write(self.target, self.identity, self.owner, new_record=True):
-            if os.path.lexists(self.target):
+        exists = os.path.lexists(self.target)
+        with numbers.write(self.target, self.identity, self.owner, new_record=not exists):
+            if exists:
                 self.check_collision(set())
+                if self.target.read_bytes() != self.note.content:
+                    mode = stat.S_IMODE(self.target.stat().st_mode)
+                    atomic_file.write_bytes_atomic(self.target, self.note.content, mode=mode)
+                atomic_file.sync_folder(self.target.parent)
+                atomic_file.sync_folder(self.target.parent.parent)
                 yield
                 return
             mode = stat.S_IMODE(self.source.stat().st_mode)
-            with atomic_file.prepared_replacement(self.target, self.content, mode=mode) as temporary:
+            with atomic_file.prepared_replacement(self.target, self.note.content, mode=mode) as temporary:
                 try:
                     os.link(temporary, self.target)
                 except FileExistsError as error:
@@ -113,7 +183,8 @@ class ReviewRecordMove:
                         atomic_file.sync_folder(self.target.parent)
                     raise
 
-    def apply(self, numbers: record_store.LockedRecordNumbers) -> None:
+    def location(self) -> SubmissionMove:
+        """Keep the first native path with the current destination."""
         from scripts.review_links import review_submissions
 
         request_id = self.submission.request_id
@@ -123,31 +194,115 @@ class ReviewRecordMove:
         if isinstance(hint, review_submissions.UnreadableRequestFile):
             raise hint.error
         original = self.source
+        browser_token_digest = ""
         if isinstance(hint, review_submissions.NativeSubmissionDestination):
             if (hint.address != address or hint.id != self.identity
                     or hint.payload_hash != self.submission.request_digest):
                 raise TidyRefused(f"{self.identity}: the Review receipt disagrees with {self.source}")
             original = hint.original_path
+            browser_token_digest = hint.browser_token_digest
         elif (isinstance(hint, review_submissions.PendingFiling)
               and hint.payload_hash != self.submission.request_digest):
             raise TidyRefused(f"{self.identity}: the pending Review request disagrees with {self.source}")
-        destination = review_submissions.NativeSubmissionDestination(
+        return review_submissions.SubmissionMove(
             self.identity, self.kind, recipient, request_id, self.submission.request_digest,
-            self.target, original, self.owner)
-        folder = review_submissions.image_folder(self.submission).parent
+            self.target, original, self.owner, self.source, self.source_owner,
+            review_submissions.MoveContentDigests(self.source_digest, sha256(self.note.content).hexdigest()),
+            browser_token_digest=browser_token_digest,
+            has_capture_intent=isinstance(self.submission.capture_intent, new_item_dialog.DeferredCaptureIntent))
+
+    def apply(self, numbers: record_store.LockedRecordNumbers, later: Path, journal: Path,
+              destination: SubmissionMove, run: reply_proofs.ProofMoveRun) -> None:
+        from scripts.review_links import review_submissions
+
+        folder = journal.parent
         receipt, pending = folder / "receipt.json", folder / "pending.json"
-        with (self.publish_record(numbers),
-              record_store.keep_file_on_error(receipt),
-              record_store.keep_file_on_error(pending),
-              record_store.keep_file_on_error(self.source)):
-            review_submissions._write_location(receipt, destination)  # pyright: ignore[reportPrivateUsage]
-            pending.unlink(missing_ok=True)
-            atomic_file.sync_folder(folder)
-            self.source.unlink()
-            atomic_file.sync_folder(self.source.parent)
+        moves_later = self.kind != new_item_dialog.SubmissionKind.QUESTION
+        run.backup(self.source, self.source_content, self.source_fields)
+        target_fields: tuple[str, ...] = ()
+        if self.target.is_file():
+            original_target = self.target.read_bytes()
+            target_fields = _prepare_review_note(original_target, self.kind).fields
+            run.backup(self.target, original_target, target_fields)
+        with self.publish_proofs():
+            run.record_rewrite((self.source, self.source_fields), (self.target, target_fields))
+            with (self.publish_record(numbers),
+                  record_store.keep_file_on_error(receipt),
+                  record_store.keep_file_on_error(pending),
+                  record_store.keep_file_on_error(self.source),
+                  record_store.keep_file_on_error(later) if moves_later else nullcontext()):
+                if self.target.read_bytes() != self.note.content:
+                    raise OSError("Cannot verify the transferred Review note.")
+                review_submissions._write_location(receipt, destination)  # pyright: ignore[reportPrivateUsage]
+                pending.unlink(missing_ok=True)
+                atomic_file.sync_folder(folder)
+                if moves_later:
+                    review_later.move_locked(later, f"investigation/{self.source_owner}/{self.identity}",
+                                            f"investigation/{self.owner}/{self.identity}")
+                self.source.unlink()
+                atomic_file.sync_folder(self.source.parent)
+        _finish_move(journal)
 
 
-def keep_open_review_items(owner: staff.StaffRow, units: tuple[staff.StaffRow, ...], document: Path,
+def _finish_move(journal: Path) -> None:
+    """Keep the original delivery path after the native transfer completes."""
+    os.replace(journal, journal.with_name("moved.json"))
+    atomic_file.sync_folder(journal.parent)
+
+
+def recover_review_moves(root: Path) -> None:
+    """Resume native transfers interrupted before the old copy was removed."""
+    from scripts.production import update_registration as questions
+    from scripts.review_links import review_submissions as submissions
+
+    run = reply_proofs.ProofMoveRun(False, record_store.configured_review_vaults)
+    for journal in submissions.pending_submission_moves(root):
+        try:
+            move = submissions._read_request_file(journal, journal.parent.name)  # pyright: ignore[reportPrivateUsage]
+            if isinstance(move, submissions.NoRequestFile):
+                continue
+            if not isinstance(move, submissions.SubmissionMove):
+                raise TidyRefused("The Review move is invalid.")
+            owners = (move.source_owner, move.owner)
+            with (review_later.locked() as later, investigation.recipient_locks(*owners),
+                  questions.wrap_question_locks(*owners)):
+                if submissions._read_request_file(journal, journal.parent.name) != move:  # pyright: ignore[reportPrivateUsage]
+                    continue
+                target = submissions._read_native_submission(move.address, move.path, move.owner)  # pyright: ignore[reportPrivateUsage]
+                source = submissions._read_native_submission(move.address, move.source, move.source_owner)  # pyright: ignore[reportPrivateUsage]
+                for found in (source, target):
+                    if isinstance(found, submissions.LocatedSubmission) and (
+                            found.destination.id, found.destination.payload_hash) != (move.id, move.payload_hash):
+                        raise TidyRefused(f"{move.id}: the native record does not match the move")
+                if isinstance(source, submissions.NoNativeSubmission):
+                    if not isinstance(target, submissions.LocatedSubmission) or os.path.lexists(move.source):
+                        raise TidyRefused(f"{move.id}: the move has no verified remaining copy")
+                    atomic_file.sync_folder(move.source.parent)
+                    _finish_move(journal)
+                    continue
+                plan = ReviewRecordMove.plan(move.source, move.path, move.source_owner, move.owner,
+                                             move.id, move.kind, source.details)
+                if isinstance(target, submissions.LocatedSubmission):
+                    if move.path.is_symlink():
+                        raise TidyRefused(f"{move.id}: the Review move destination is a symbolic link")
+                    if isinstance(move.digests, submissions.MissingMoveDigests):
+                        raise TidyRefused(f"{move.id}: the move has missing content digests; kept both copies")
+                    target_content = move.path.read_bytes()
+                    if sha256(target_content).hexdigest() == move.digests.destination:
+                        plan = replace(plan, accepted_target=target_content)
+                    elif plan.source_digest == move.digests.source:
+                        plan = plan.keep_target(target_content, target.details)
+                    elif target_content != plan.note.content or plan.note.proof == reply_proofs.NoteProof():
+                        raise TidyRefused(f"{move.id}: both copies changed; kept both copies")
+                numbers = (questions.question_numbers() if move.kind == new_item_dialog.SubmissionKind.QUESTION
+                           else investigation.investigation_numbers())
+                with numbers as locked:
+                    plan.apply(locked, later, journal, move, run)
+        except (TidyRefused, OSError, ValueError, investigation.InvestigationError, questions.RegistrationFailure) as error:
+            print(f"Review move {journal}: {error}", file=sys.stderr)
+
+
+def keep_open_review_items(owner: staff.StaffRow, units: tuple[staff.StaffId, ...], document: Path,
                            identities: QuestionStaff) -> None:
     """Move the open user filings before closing records or clearing state."""
     from scripts.production import update_registration as questions
@@ -160,19 +315,20 @@ def keep_open_review_items(owner: staff.StaffRow, units: tuple[staff.StaffRow, .
     if parent is None and not units:
         return
     target = owner if parent is None else parent
-    sources = (*(() if parent is None else (owner,)), *units)
+    sources = (*(() if parent is None else (owner.id,)), *units)
     assert isinstance(target.doc, (staff.LiveDoc, staff.WrappedDoc))
-    with (investigation.recipient_locks(target.id, *(row.id for row in sources)),
-          questions.wrap_question_locks(target.id, *(row.id for row in sources))):
+    with (review_later.locked() as later,
+          investigation.recipient_locks(target.id, *sources),
+          questions.wrap_question_locks(target.id, *sources)):
         moves: list[ReviewRecordMove] = []
-        for row in sources:
-            for path, item in investigation.open_review_investigations(row.id):
+        for source in sources:
+            for path, item in investigation.open_review_investigations(source):
                 assert isinstance(item.submission, new_item_dialog.ReviewSubmission)
                 moves.append(ReviewRecordMove.plan(path, investigation.folder(target.id) / f"{item.id}.md",
-                                                   target.id, item.id, new_item_dialog.SubmissionKind(item.kind.value),
+                                                   source, target.id, item.id, new_item_dialog.SubmissionKind(item.kind.value),
                                                    item.submission))
-            records = (questions.question_records_for_document(document, identities, strict=True) if row.id == owner.id
-                       else questions.question_records_for_owner(row.id, statuses=("open",), strict=True))
+            records = (questions.question_records_for_document(document, identities, strict=True) if source == owner.id
+                       else questions.question_records_for_owner(source, statuses=("open",), strict=True))
             for record in records:
                 if not questions.pending_review_reply(record):
                     continue
@@ -184,18 +340,21 @@ def keep_open_review_items(owner: staff.StaffRow, units: tuple[staff.StaffRow, .
                 if re.fullmatch(r"Q[1-9][0-9]*", identity) is None:
                     raise TidyRefused(f"{record.path}: the sent Question has no stored ID")
                 moves.append(ReviewRecordMove.plan(record.path, questions.review_question_path(folder, details.request_id),
-                                                   target.id, identity, new_item_dialog.SubmissionKind.QUESTION, details))
+                                                   source, target.id, identity, new_item_dialog.SubmissionKind.QUESTION, details))
         if not moves:
             return
-        apply_review_moves(moves, target.doc.path, identities)
+        apply_review_moves(moves, target.doc.path, identities, later)
 
 
-def apply_review_moves(moves: list[ReviewRecordMove], parent_doc: Path, identities: QuestionStaff) -> None:
+def apply_review_moves(moves: list[ReviewRecordMove], parent_doc: Path, identities: QuestionStaff, later: Path) -> None:
     """Check all IDs before changing a native record."""
     from scripts.production import update_registration as questions
+    from scripts.review_links import review_submissions
 
     owner = moves[0].owner
-    with investigation.investigation_numbers() as investigation_numbers, questions.question_numbers() as question_numbers:
+    run = reply_proofs.ProofMoveRun(False, record_store.configured_review_vaults)
+    with (investigation.investigation_numbers() as investigation_numbers,
+          questions.question_numbers() as question_numbers):
         occupied: dict[tuple[record_store.RecordKind, str], set[Path]] = {}
         if any(move.kind == new_item_dialog.SubmissionKind.QUESTION for move in moves):
             for record in questions.question_records_for_document(parent_doc, identities, strict=True):
@@ -210,7 +369,12 @@ def apply_review_moves(moves: list[ReviewRecordMove], parent_doc: Path, identiti
             move.check_collision(paths)
             paths.add(move.source)
         for move in moves:
-            move.apply(question_numbers if move.kind == new_item_dialog.SubmissionKind.QUESTION else investigation_numbers)
+            destination = move.location()
+            journal = review_submissions.image_folder(move.submission).parent / "move.json"
+            review_submissions._write_location(journal, destination)  # pyright: ignore[reportPrivateUsage]
+            atomic_file.sync_folder(journal.parent.parent)
+            numbers = question_numbers if move.kind == new_item_dialog.SubmissionKind.QUESTION else investigation_numbers
+            move.apply(numbers, later, journal, destination, run)
 
 
 def tidy(production_name: str, document: Path | None = None, *, identities: QuestionStaff | None = None) -> list[Path]:
@@ -219,12 +383,20 @@ def tidy(production_name: str, document: Path | None = None, *, identities: Ques
 
     identities = identities if identities is not None else QuestionStaff.read()
     row = identities.owner(document) if document is not None else showrunners.owner_for(production_name, identities.record)
+    try:
+        log_backup.preserve_legacy_logs(STATE_DIR, row.id)
+    except OSError as error:
+        raise TidyRefused(f"cannot preserve legacy LOG backups: {error}") from error
     paths = owned_paths(row)
-    units = () if document is None else tuple(identities.record.find(kind="unit", parent=row.id))
+    units: set[staff.StaffId] = set()
     if document is not None:
+        units.update(unit.id for unit in identities.record.find(kind="unit", parent=row.id))
+        # The saved branch records also name units that wrap already removed.
+        units.update(identity for path in wrap_unit_records(row.id).glob("*.json")
+                     if identities.record.by_id(identity := staff.StaffId(path.stem)) is None)
         try:
-            keep_open_review_items(row, units, document, identities)
-        except (investigation.InvestigationError, RegistrationFailure, new_item_dialog.SubmissionError) as error:
+            keep_open_review_items(row, tuple(sorted(units)), document, identities)
+        except (investigation.InvestigationError, RegistrationFailure, record_store.SubmissionError) as error:
             raise TidyRefused(str(error)) from error
     if document is not None and can_hold_questions(document):
         try:
@@ -236,11 +408,11 @@ def tidy(production_name: str, document: Path | None = None, *, identities: Ques
                     paths = (*paths[:-1], *(path for path in directory.iterdir() if path != folder.path))
         except staff.StaffRefused as error:
             raise TidyRefused(str(error)) from error
-    owners = {str(member.id) for member in (row, *units)}
+    owners = {row.id, *units}
     try:
         for owner in sorted(owners):
             copies.remove_trees(owner)
-    except copies.CopyError as error:
+    except admission_records.CopyError as error:
         raise TidyRefused(str(error)) from error
     roots = {root for kind in record_store.RecordKind
              for root in record_store.staff_store_folders(kind, members=identities.record)}

@@ -327,7 +327,7 @@ def read_run_states(*, record: staff.StaffSnapshot | None = None) -> RunStates:
         row = unit_runs.run_owner(first, record)
         if isinstance(row, unit_runs.RunOwnerUnrecorded) or isinstance(row.worktree, staff.WorktreeUnfilled):
             continue
-        worktree = str(row.worktree.path)
+        worktree = str(row.worktree.path.resolve())
         started = first.get("run_started_at")
         at = float(started) if isinstance(started, (int, float)) and not isinstance(started, bool) else 0.0
         if worktree not in newest or at > newest[worktree].at:
@@ -339,7 +339,7 @@ def read_run_states(*, record: staff.StaffSnapshot | None = None) -> RunStates:
         if isinstance(row.run, staff.OpenRun) and not isinstance(row.worktree, staff.WorktreeUnfilled):
             if unit_runs.run_is_open(row.run.path):
                 path = directory / f"{row.run.path.name}.jsonl"
-                records[str(row.worktree.path)] = RunRecord(path, UnitState.RUNNING)
+                records[str(row.worktree.path.resolve())] = RunRecord(path, UnitState.RUNNING)
     return RunStates(records)
 
 
@@ -925,24 +925,27 @@ def labeled_sessions(production_name: str, *, record: staff.StaffSnapshot | None
 
 def _selected_unit(production_name: str, name: str, *, record: staff.StaffSnapshot | None = None,
                    sources: MemberSources | None = None,
-                   running: Sequence[SessionRecord] | None = None) -> tuple[LabeledProductions, str]:
+                   running: Sequence[SessionRecord] | None = None,
+                   registry: sessions.RegistryRead | None = None) -> tuple[LabeledProductions, str]:
     record = record if record is not None else staff.snapshot()
     sources = sources if sources is not None else member_sources()
     selected = sources.member(UnitMember(production_name, name), record)
-    marked = observed_session_labels(record=record, running=running)
+    marked = (observed_session_labels(record=record, running=running) if registry is None
+              else observed_session_labels(record=record, running=running, registry=registry))
     if isinstance(selected, MemberFound):
         found = retained_session_labels(marked, selected.row, production_name, record=record, sources=sources)
         return found, selected.row.name
     return group_labeled_sessions(marked, record=record, sources=sources), name
 
 
-def checked_unit(production_name: str, name: str, *, record: staff.StaffSnapshot | None = None) -> UnitOwner:
+def checked_unit(production_name: str, name: str, *, record: staff.StaffSnapshot | None = None,
+                 registry: sessions.RegistryRead | None = None) -> UnitOwner:
     """Read the selected unit with fresh owner evidence."""
     from scripts.herdr import herdr
 
     try:
         with herdr.process_action():
-            found, label = _selected_unit(production_name, name, record=record)
+            found, label = _selected_unit(production_name, name, record=record, registry=registry)
     except OSError as error:
         return UnknownUnit(str(error))
     return found.checked_unit(production_name, label)

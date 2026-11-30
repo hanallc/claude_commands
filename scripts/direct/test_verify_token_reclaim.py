@@ -1,12 +1,18 @@
 """Real verify.sh token reclaim behavior."""
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager
 import json
+from pathlib import Path
 import subprocess
 from typing import cast
+from unittest.mock import patch
+
+from scripts.direct import verify_token_wait_test_support
 from scripts.direct.verify_token_wait_test_support import BOARD, VERIFY
 from scripts.direct.verify_token_ownership_test_support import VerifyTokenOwnershipFixture
-from scripts.lib.process_supervisor import launch
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -95,22 +101,31 @@ exit 0
             if first.stderr is not None:
                 first.stderr.close()
 
+    @contextmanager
+    def running_reclaim_holder(self, board: Path) -> Generator[tuple[ManagedProcess[bytes], int]]:
+        first = self.enterContext(launch(["bash", str(VERIFY), "check", "sample"], cwd=self.root,
+                                         env=self.blocked_step_environment(board), stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL))
+        self.started_groups.add(first.pid)
+        try:
+            self.wait_for_running(self.root / "step-waiting", first)
+            step_group = self.owned_step_group(board)
+            self.started_groups.add(step_group)
+            try:
+                with self.verified_step_cleanup(first.pid, step_group):
+                    yield first, step_group
+            finally:
+                self.end_group(step_group)
+        finally:
+            self.end_group(first.pid)
+            _ = first.wait(timeout=TEST_HANG_GUARD_SECS)
+
     def test_reclaim_stops_old_build_before_next_build(self) -> None:
         board = self.root / "board"
-        first_environment = {**self.environment, "UNIT_RUN_DIR": str(board),
-                             "UNIT_TEAM_ROLE": "first", "TEST_BLOCK": "1"}
         second_environment = {**self.environment, "UNIT_RUN_DIR": str(board),
                               "UNIT_TEAM_ROLE": "second", "TEST_RECLAIM_CHECK": "1"}
-        first = self.enterContext(launch(["bash", str(VERIFY), "check", "sample"], cwd=self.root,
-                                 env=first_environment, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL))
-        try:
-            self.wait_for_running((self.root / "running"), first)
+        with self.running_reclaim_holder(board) as (first, step_group):
             self.assertTrue((self.root / "running").exists())
-            step_record = cast(dict[str, object], json.loads(
-                (board / "locks" / "cargo.d" / "owned").read_text()))
-            step_group = cast(int, step_record["group"])
-            self.started_groups.add(step_group)
             self.assertNotEqual(step_group, first.pid)
             first.kill()
             _ = first.wait(timeout=TEST_HANG_GUARD_SECS)
@@ -118,8 +133,19 @@ exit 0
             self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
             self.assertEqual(self.live_owned_processes(first), [])
             self.assertEqual(self.live_group_processes(step_group), [])
-        finally:
-            self.end_group(first.pid)
+
+    def test_cleanup_stops_reparented_step_after_verify_exits(self) -> None:
+        with (ExitStack() as fallback,
+              patch.object(verify_token_wait_test_support, "TEST_HANG_GUARD_SECS", 5)):
+            with self.running_reclaim_holder(self.root / "board") as (first, step_group):
+                # Release the processes if the regression check fails.
+                fallback.enter_context(self.verified_step_cleanup(first.pid, step_group))
+                step_pid = int((self.root / "cargo-pid").read_text())
+                first.kill()
+                _ = first.wait(timeout=TEST_HANG_GUARD_SECS)
+                self.assertIn(step_pid, self.live_group_processes(step_group))
+            self.assertEqual(self.live_group_processes(first.pid), [])
+            self.assertEqual(self.live_group_processes(step_group), [])
 
     def test_old_cleanup_keeps_the_new_grant_in_a_reused_wait_folder(self) -> None:
         memory_gate = VERIFY.parent.parent / "lint/memory_gate.sh"

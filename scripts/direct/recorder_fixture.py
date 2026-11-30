@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.direct import pass_record as pass_recorder
+
 from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
 from scripts.lib.checkout_test_support import copy_runtime
 
@@ -23,10 +25,9 @@ import unittest
 from typing import ClassVar, cast, override
 from unittest.mock import patch
 
-# Initialize dependencies before invoke_cli swaps HOME. The recorder currently
-# imports user_zone eagerly; its production integrations remain real children.
+# Initialize the registry before invoke_cli swaps HOME.
 from scripts.direct import progress_history
-from scripts.lib import models_registry, user_zone
+from scripts.lib import models_registry
 from scripts.lib.test_models_registry import write_registry
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production import session_staff, staff
@@ -34,14 +35,16 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 
 
 def record_wait_workers(root: Path, session: Path, environment: dict[str, str],
-                        workers: Mapping[str, str]) -> None:
+                        workers: Mapping[str, str], *, runtime_ids: Mapping[str, str] | None = None) -> None:
     """Publish private staff references before the recorder attributes a wait."""
     with isolated_staff_file(root / "staff.json", environment):
         owner = fixture_member("showrunner", name="wait-owner")
         parent = fixture_member("unit", name="wait", parent=owner.id,
                                 runtime_id=fixture_runtime_id("fixture-director"),
                                 worktree=staff.PresentWorktree("natedev", root))
-        entries = {name: {"staff_id": fixture_worker(name, parent.id, runtime_id=fixture_runtime_id(identity)).id}
+        identities = runtime_ids or {}
+        entries = {name: {"staff_id": fixture_worker(name, parent.id,
+                    runtime_id=identities.get(name) or fixture_runtime_id(identity)).id}
                   for name, identity in workers.items()}
     session.mkdir(parents=True, exist_ok=True)
     for name, entry in entries.items():
@@ -91,7 +94,8 @@ class LauncherFixture(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         # Private files and Git objects/index/refs: mutations never reach another test.
-        _ = shutil.copytree(self.fixture_seed, self.root, dirs_exist_ok=True)
+        # cp makes the tree of shutil.copytree (links followed; mode and times kept) at less than half its CPU.
+        _ = subprocess.run(["cp", "-RLp", f"{self.fixture_seed}/.", str(self.root)], check=True)
         self.history_dir = self.root / "history"
         self.working_dir = self.root / "project"
         self.config_file = self.root / "direct.conf"
@@ -108,8 +112,7 @@ class LauncherFixture(unittest.TestCase):
                            check=True, capture_output=True, text=True)
         self.config_file = self.root / "direct.conf"
         _ = self.config_file.write_text("\n".join(configuration), encoding="utf-8")
-        registry_file = self.root / ".claude/config/models.conf"
-        registry_file.parent.mkdir(parents=True)
+        registry_file = self.root / "models.conf"
         _ = write_registry(registry_file, base_text=registry)
         self.prompt_file = self.root / prompt_name
         _ = self.prompt_file.write_text(prompt, encoding="utf-8")
@@ -169,7 +172,7 @@ def prepare_launcher_runtime(root: Path) -> tuple[Path, Path, Path]:
     _ = (root / ".claude.json").write_text('{"oauthAccount":{"emailAddress":"worker@example.invalid"}}')
     for name in ("models_config.sh", "claude_account.sh", "heartbeat.sh", "heartbeat_watch.sh", "worker_lifecycle.py"):
         _ = shutil.copy2(source / "agents" / name, agents / name)
-    for name in ("assign.sh", "assign.py", "assign_claude.py", "claude_worker.py", "assign_gate.py", "workers.py", "end_session.sh", "remove_run_scratch.py", "worker_name.sh", "worker_state.py", "progress_history.py", "plan_history.py",
+    for name in ("assign.sh", "assign.py", "assign_claude.py", "claude_worker.py", "assign_gate.py", "workers.py", "end_session.sh", "remove_run_scratch.py", "worker_name.sh", "worker_state.py", "progress_history.py", "pass_record.py", "plan_history.py",
                  "phase_reservation.py", "recorder_state.py", "findings.py", "board.sh", "file_lock.sh"):
         _ = shutil.copy2(source / "direct" / name, direct / name)
     return direct, agents, lib
@@ -177,7 +180,7 @@ def prepare_launcher_runtime(root: Path) -> tuple[Path, Path, Path]:
 
 def configure_launcher_fixture(launcher: Path) -> None:
     """Keep legacy recorder calls and bounded fixture heartbeats in one place."""
-    recorder = launcher.with_name("progress_history.py")
+    recorder = launcher.with_name("pass_record.py")
     _ = recorder.write_text(recorder.read_text().replace(
         "from __future__ import annotations\n",
         "from __future__ import annotations\n" + LEGACY_RECORDER_ARGUMENTS, 1,
@@ -191,7 +194,7 @@ def launcher_environment(root: Path) -> dict[str, str]:
     environment = {name: value for name, value in os.environ.items() if not name.startswith("HERDR_")}
     environment.update(MODELS_CONFIG_PUBLISH="0", HOME=str(root), XDG_CACHE_HOME=str(root / "cache"),
                        UNIT_WORKER_POLL_SECS="0.01", UNIT_SYNC_WRITES="0",
-                       TEST_LEGACY_LAUNCH="1", MODELS_CONFIG_FILE=str(root / ".claude/config/models.conf"),
+                       TEST_LEGACY_LAUNCH="1",
                        UNIT_HISTORY_DIR=str(root / "history"), CONF_DIR=str(root),
                        TZ="UTC", USER_ZONE="UTC")
     seed_interpreter_cache(root / "cache")
@@ -217,6 +220,7 @@ def communicate_launcher(process: subprocess.Popen[str], timeout: float = test_h
 def invoke_recorder(arguments: Sequence[str], environment: Mapping[str, str],
                     cwd: Path, *, check: bool = False) -> subprocess.CompletedProcess[str]:
     home = Path(environment["HOME"])
+    recorder = pass_recorder if arguments and arguments[0] in ("check-launch", "start-pass", "finish-pass") else progress_history
 
     def main() -> int:
         if arguments and arguments[0] == "start-pass" and "--worker-name" in arguments and "--worker-id" not in arguments:
@@ -226,20 +230,11 @@ def invoke_recorder(arguments: Sequence[str], environment: Mapping[str, str],
             matches = [row for row in session_staff.run_workers(state, staff.local_snapshot()) if row.name == name]
             if len(matches) == 1:
                 sys.argv.extend(("--worker-id", matches[0].id))
-        progress_history.main()
+        recorder.main()
         return 0
 
-    progress_history._config_digest.cache_clear()  # pyright: ignore[reportPrivateUsage]
-    try:
-        with (
-            patch.dict(os.environ, {"CONF_DIR": environment.get("CONF_DIR", str(home / ".claude/config"))}),
-            patch.object(models_registry, "DEFAULT_PATH", home / ".claude/config/models.conf"),
-            patch.object(user_zone, "CONF", Path(environment.get("USER_ZONE_CONF") or
-                                               str(Path(user_zone.__file__).parents[2] / "config/user_zone.conf"))),
-        ):
-            result = invoke_cli(progress_history, main, list(arguments), environment, cwd)
-    finally:
-        progress_history._config_digest.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    with patch.object(models_registry, "DEFAULT_PATH", home / ".claude/config/models.conf"):
+        result = invoke_cli(recorder, main, list(arguments), environment, cwd)
     if check:
         result.check_returncode()
     return result

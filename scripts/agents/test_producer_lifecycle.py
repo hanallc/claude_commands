@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from collections.abc import Generator
@@ -18,12 +19,13 @@ from scripts.agents import pane_record, producer_creation, producer_lifecycle, r
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture
 from scripts.herdr import herdr, pane_launch
 from scripts.lib import models_registry
+from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import roster, sessions
 from scripts.production import staff, the_list, update_registration
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, legacy_producer_fixture
 
 SUBMIT_OPENING = herdr.Herdr.submit_opening_prompt
 OPENING_TEXT = script_prompt("Read ~/rust/hanadocs/dwight/README.md, then run /producer:produce.")
@@ -91,6 +93,31 @@ def retain_producer_pane(row: staff.StaffRow) -> None:
 
 
 class CreateProducerTests(unittest.TestCase):
+    def test_add_producer_writes_media_rules(self) -> None:
+        with producer_first_fixture("claude") as world:
+            root = world.folder.parent
+            environment = fixture_git_environment(world.case.root)
+            _ = subprocess.run(["git", "-C", str(root), "init", "-q"], env=environment, check=True)
+            registry = world.case.root / "configuration/models.conf"
+            _ = write_registry(registry, {"producer_defaults": {"model": "claude:fable:high"},
+                                          "producers": {"dwight": None}}, update=True)
+            ignore = world.folder / ".gitignore"
+            _ = ignore.write_bytes(b"# Keep this user rule.\r\nprivate.md\r\n")
+            with (patch.object(roster, "roster", return_value=roster.Roster([], [])),
+                  opening_transcript(world, [])):
+                code, _, errors = command("add-producer", "dwight", "--job", "Fixture job")
+                self.assertEqual(code, 0, errors)
+                first = ignore.read_bytes()
+                self.assertEqual(command("add-producer", "dwight", "--job", "Fixture job")[0], 0)
+            self.assertEqual(ignore.read_bytes(), first)
+            self.assertTrue(first.startswith(b"# Keep this user rule.\r\nprivate.md\r\n"))
+            result = subprocess.run(
+                ["git", "-C", str(root), "check-ignore",
+                 "dwight/nested/shot.PNG", "dwight/nested/demo.mp4", "outside/nested/demo.mp4", "dwight/note.md"],
+                env=environment, check=True, text=True, capture_output=True,
+            )
+            self.assertEqual(result.stdout.splitlines(), ["dwight/nested/shot.PNG", "dwight/nested/demo.mp4"])
+
     def test_remote_creation_retry_uses_the_saved_name(self) -> None:
         with producer_first_fixture("claude") as world:
             registry = world.case.root / "configuration/models.conf"
@@ -325,13 +352,13 @@ class ProducerLifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.config = self.root / "configuration"
-        _ = write_config_fixture(self.config / "staff.conf", f"PRODUCER_FOLDER_ROOT={self.root / 'documents'}\n")
+        _ = write_config_fixture(self.config / "staff.conf", f"producer_folder_root={self.root / 'documents'}\n")
         self.registry = self.config / "models.conf"
         _ = write_registry(self.registry, {"producer_defaults": {"model": "claude:sonnet:high"},
                                           "producers": {"morty": "claude:opus:high", "dwight": "claude:sonnet:high"}})
         _ = cast(object, self.enterContext(patch.dict(os.environ, {**config_environment(self.config),
             "HOME": str(self.root), "STAFF_FILE": str(self.root / "staff.json"),
-            "SHOWRUNNER_STATE_DIR": str(self.root / "state"), "MODELS_CONFIG_FILE": str(self.registry),
+            "SHOWRUNNER_STATE_DIR": str(self.root / "state"), "CONF_DIR": str(self.registry.parent),
             "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "1"})))
         _ = cast(object, self.enterContext(patch.object(pane_record, "RECORD_DIR", self.root / "panes")))
         _ = cast(object, self.enterContext(patch.object(roster, "roster", return_value=roster.Roster([], []))))
@@ -452,10 +479,11 @@ class ProducerLifecycleTests(unittest.TestCase):
                 self.assertIn("handoff.md exists", output)
             self.assertEqual(send.call_count, 1)
 
-    def test_retirement_requests_handoff_once_moves_open_items_and_restores_the_same_session(self) -> None:
+    def test_retirement_requests_handoff_once_moves_open_items_and_removes_the_record(self) -> None:
         row, morty = self.producer("dwight"), self.producer("morty")
         owner = fixture_member("showrunner", name="show")
         destination = self.producer("director")
+        _ = write_config_fixture(self.config / "console.conf", f"page.list.owner={morty.id}\n")
         opened = the_list.add(morty.id, "Open work", owner=owner.id, source="fixture", changes={"producer": row.id})
         closed = the_list.add(morty.id, "Closed work", owner=owner.id, source="fixture", changes={"producer": row.id})
         closed = the_list.close(morty.id, closed.id, "Done", source="fixture")
@@ -510,7 +538,8 @@ class ProducerLifecycleTests(unittest.TestCase):
               patch.object(herdr.Herdr, "scan_row_panes", return_value=herdr.RowPaneScan({row.id: [pane]}, [])) as scan,
               patch.object(herdr, "shared_session", return_value="fixture"),
               patch.object(herdr.Herdr, "close_tab_confirmed", return_value=True) as close_tab,
-              patch.object(shutdown_record, "remove_started") as forget):
+              patch.object(shutdown_record, "remove_started") as forget,
+              patch.object(staff, "require_stopped")):
             send.side_effect = RuntimeError("fixture refused the handoff notice")
             self.assertIn("refused the handoff notice", command("retire", row.name, "--to", destination.name)[2])
             send.side_effect = None
@@ -571,15 +600,14 @@ class ProducerLifecycleTests(unittest.TestCase):
             self.assertEqual(staff.snapshot().by_path(row.name), row)
             self.assertEqual(self.profile(row.name), "claude:sonnet:high")
             send.side_effect = None
-            self.assertEqual(command("retire", row.name, "--to", destination.name)[0], 0)
-            self.assertEqual(command("retire", row.name, "--to", destination.name)[0], 0)
+            result = command("retire", row.name, "--to", destination.name)
+            self.assertEqual(result[0], 0, result)
             self.assertEqual(the_list.load(morty.id, opened.id), before_retry)
             self.assertEqual(stop.call_count, 4)
             self.assertEqual(close_tab.call_count, 1)
             self.assertEqual(send.call_count, 6)
         retired = staff.snapshot()
-        self.assertEqual(retired.by_id(row.id), staff.StaffRow.from_json({
-            **row.to_json(), "retired_producer": "claude:sonnet:high"}))
+        self.assertIsNone(retired.by_id(row.id))
         self.assertIsNone(retired.by_path(row.name))
         self.assertIsNone(retired.by_member_reference(row.id))
         self.assertIsNone(staff.local_by_current_session(row.current_session))
@@ -593,14 +621,66 @@ class ProducerLifecycleTests(unittest.TestCase):
             moved_late = the_list.load(morty.id, late.id)
             self.assertEqual((moved_late.producer, moved_late.log[-1].source), (destination.id, "agents retire"))
         self.assertEqual(the_list.load(morty.id, closed.id), closed)
-        self.assertIn("dwight | Closed work", the_list.table(morty.id, include_closed=True))
+        self.assertIn("Closed work", the_list.table(morty.id, include_closed=True))
 
-        def resume(identity: str, *, why: str, to: str | None) -> stop_resume.ClaudeUp:
-            del why, to
-            self.assertEqual(staff.snapshot().by_path(row.name), row)
-            self.assertEqual(self.profile(row.name), "claude:sonnet:high")
-            return stop_resume.ClaudeUp(identity, "restored-tab", "claude3")
 
-        with patch.object(stop_resume, "resume", side_effect=resume) as launch:
-            self.assertEqual(command("resume", row.name, "--retired")[0], 0)
-        launch.assert_called_once_with(row.id, why="resumed by name", to=None)
+    def test_retirement_removes_an_old_producer_record_without_a_handoff(self) -> None:
+        row = self.producer("dwight")
+        marked = legacy_producer_fixture(row.id, "claude:sonnet:high")
+        self.assertTrue(marked.awaits_legacy_removal)
+        self.assertEqual(staff.snapshot().by_id(row.id), marked)
+        with patch.object(stop_resume, "_resume_once") as launch:
+            resumed = stop_resume.resume(row.name)
+        self.assertEqual(resumed, stop_resume.ResumeFailed(
+            row.name, f"{row.name}: old retirement record. Use agents retire {row.id} to remove the record."))
+        launch.assert_not_called()
+        with (patch.object(producer_lifecycle, "_machinery_stop") as stop,
+              patch.object(staff, "require_stopped")):
+            code, output, errors = command("retire", row.name)
+        self.assertEqual((code, output, errors), (0, "dwight: retired\n", ""))
+        stop.assert_called_once_with(marked)
+        self.assertIsNone(staff.snapshot().by_id(row.id))
+        self.assertIsNone(self.profile(row.name))
+
+    def test_producer_retirement_retries_receipt_cleanup_after_staff_removal(self) -> None:
+        row = self.producer("dwight")
+        _ = legacy_producer_fixture(row.id, "claude:sonnet:high")
+        receipts = pane_record.record_directory()
+        receipt = receipts / f".producer-retire-{row.id}"
+        handoff = receipts / f".producer-handoff-{row.id}"
+        handoff.parent.mkdir(parents=True, exist_ok=True)
+        _ = handoff.write_text("{}\n", encoding="utf-8")
+        unlink = Path.unlink
+
+        def fail_unlink(path: Path, missing_ok: bool = False) -> None:
+            if path == handoff:
+                raise PermissionError("fixture receipt unlink failed")
+            unlink(path, missing_ok=missing_ok)
+
+        with (patch.object(producer_lifecycle, "_machinery_stop"),
+              patch.object(staff, "require_stopped"),
+              patch.object(Path, "unlink", fail_unlink)):
+            code, output, errors = command("retire", row.name)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("fixture receipt unlink failed", errors)
+        self.assertIsNone(staff.snapshot().by_id(row.id))
+        self.assertTrue(handoff.exists())
+        self.assertTrue(receipt.exists())
+        unrelated = receipts / ".producer-retire-unrelated"
+        _ = unrelated.write_text("{broken", encoding="utf-8")
+        self.assertEqual(command("retire", row.name), (0, "dwight: retired\n", ""))
+        self.assertFalse(handoff.exists())
+        self.assertFalse(receipt.exists())
+        self.assertEqual(unrelated.read_text(encoding="utf-8"), "{broken")
+
+
+    def test_producer_retirement_can_skip_handoff_for_a_clone(self) -> None:
+        row = self.producer("dwight")
+        with (patch.object(producer_lifecycle, "requires_handoff", return_value=False) as requires,
+              patch.object(producer_lifecycle, "_machinery_stop") as stop,
+              patch.object(staff, "require_stopped")):
+            code, output, errors = command("retire", row.name)
+        self.assertEqual((code, output, errors), (0, "dwight: retired\n", ""))
+        requires.assert_called_once_with(row)
+        stop.assert_called_once_with(row)
+        self.assertIsNone(staff.snapshot().by_id(row.id))

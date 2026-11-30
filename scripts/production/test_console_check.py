@@ -86,7 +86,7 @@ class ConsoleCheckTests(unittest.TestCase):
         self.candidate = root / "candidate"
         config = self.candidate / "config"
         config.mkdir(parents=True)
-        for name in ("merge_gate", "review_links", "statusline"):
+        for name in ("gate", "review_links", "statusline"):
             _ = shutil.copyfile(REPOSITORY / f"config/{name}.conf", config / f"{name}.conf")
         _ = shutil.copytree(self.scripts, self.candidate / "scripts", copy_function=os.link)
         module = "scripts.production.test_console_fixtures"

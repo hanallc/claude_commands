@@ -619,6 +619,24 @@ raise SystemExit(23)
         self.assertEqual(child.returncode, -signal.SIGTERM)
         self.assertEqual(os.getsid(child.session_id), child.session_id)
 
+    def test_workload_keeps_a_passed_descriptor_that_the_guardian_closes(self) -> None:
+        read_end, write_end = os.pipe()
+        try:
+            with launch([sys.executable, "-c", "import os, sys; os.write(int(sys.argv[1]), b'x')", str(write_end)],
+                        pass_fds=(write_end,)) as workload:
+                os.close(write_end)
+                write_end = -1
+                self.assertEqual(workload.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+                self.assertTrue(select.select([read_end], [], [], TEST_HANG_GUARD_SECS)[0])
+                self.assertEqual(os.read(read_end, 1), b"x")
+                # EOF proves that the guardian keeps no copy of the passed descriptor.
+                self.assertTrue(select.select([read_end], [], [], TEST_HANG_GUARD_SECS)[0])
+                self.assertEqual(os.read(read_end, 1), b"")
+        finally:
+            os.close(read_end)
+            if write_end >= 0:
+                os.close(write_end)
+
     def test_startup_failure_reports_the_failed_executable(self) -> None:
         with self.assertRaises(FileNotFoundError) as failure:
             _ = process_supervisor.launch(["/nonexistent/workload-fixture"])

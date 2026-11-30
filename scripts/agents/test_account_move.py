@@ -27,13 +27,14 @@ from scripts.production import showrunners
 from scripts.production.staff_test_support import fixture_member, recorded_showrunner
 from scripts.whoami import account
 from scripts.whoami import agent_accounts
-from scripts.accounts import accounts, refusals
+from scripts.accounts import accounts, moves, refusals
 from scripts.accounts.home_test_support import scratch_accounts_config
-from scripts.accounts.move_test_support import FakeSessionMoves, MoveCall
+from scripts.accounts.move_test_support import FakeSessionMoves, MoveCall, write_claude_move_credentials
 from scripts.agents import stop_resume
 from scripts.agents.test_restart import showrunner, top_level, unit
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.agents.test_support import write_machine_config
+from scripts.lint.memory_test_support import write_config_fixture
 
 # Hang guard: natedev reached load 136 on 2026-10-29; scheduling delays are not failures.
 HANG_GUARD_SECONDS = 300
@@ -47,8 +48,9 @@ class AccountMoveTests(ShutdownTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
-        _ = self.enterContext(scratch_accounts_config())
-        write_machine_config(Path(os.environ["CONF_DIR"]))
+        config = self.enterContext(scratch_accounts_config())
+        write_machine_config(config)
+        _ = write_config_fixture(config / "staff.conf", "producer_workspace=producers\n")
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         notes = self.root / "notes"
         notes.mkdir()
@@ -159,6 +161,7 @@ class AccountMoveTests(ShutdownTestCase):
         _ = (accounts.account_dir(label) / ".claude.json").write_text(json.dumps({
             "oauthAccount": {"emailAddress": login},
         }), encoding="utf-8")
+        write_claude_move_credentials(accounts.account_dir(label))
 
 
     def live_registry(self) -> list[sessions.SessionRecord]:
@@ -171,6 +174,15 @@ class AccountMoveTests(ShutdownTestCase):
                 path.read_bytes() if path.is_file() else "directory"
                 for path in self.root.rglob("*")}
 
+    def disk_state_outside_moves(self) -> dict[str, bytes | str]:
+        """Give the disk state without the Moves card records and the empty move lock files."""
+        state = moves.store_file().parent.relative_to(self.root)
+        records = str(state / "move-progress")
+        return {path: value for path, value in self.disk_state().items()
+                if not (path == records or path.startswith(records + "/")
+                        or (value == "directory" and records.startswith(path + "/"))
+                        or (path.startswith(f"{state}/move-") and path.endswith(".lock") and value == b""))}
+
 
     def cli(self, session: str = "move-id", target: str = "claude3") -> tuple[int, str, str]:
         output, error = io.StringIO(), io.StringIO()
@@ -180,7 +192,7 @@ class AccountMoveTests(ShutdownTestCase):
 
 
     def refuses_without_change(self, cause: str, *, session: str = "move-id", target: str = "claude3") -> None:
-        before = self.disk_state()
+        before = self.disk_state_outside_moves()
         environment = dict(os.environ)
         with (
             patch.object(subprocess, "run") as process,
@@ -192,7 +204,7 @@ class AccountMoveTests(ShutdownTestCase):
         self.assertEqual(output, "")
         self.assertEqual(len(error.splitlines()), 1)
         self.assertIn(cause, error)
-        self.assertEqual(self.disk_state(), before)
+        self.assertEqual(self.disk_state_outside_moves(), before)
         self.assertEqual(dict(os.environ), environment)
         process.assert_not_called()
         launch.assert_not_called()
@@ -206,7 +218,7 @@ class AccountMoveTests(ShutdownTestCase):
         self.assertEqual((status, output), (0, ""))
         self.assertEqual(error, "accounts: anomaly: remote-only: no saved session was found\n")
         moved.assert_called_once_with(["remote-only"], "claude3", why="finish account move", cause="by hand",
-                                      source_accounts={})
+                                      source_accounts={}, user_command=True)
 
     def test_stopped_move_keeps_pending_outcome_then_rerun_reaches_resume(self) -> None:
         with (patch.object(inventory, "listing", return_value=[]),
@@ -227,7 +239,6 @@ class AccountMoveTests(ShutdownTestCase):
         environment = {
             "HOME": str(self.root),
             "STAFF_FILE": os.environ["STAFF_FILE"],
-            "STAFF_CONFIG": os.environ["STAFF_CONFIG"],
             "PATH": os.defpath,
             "CONF_DIR": os.environ["CONF_DIR"],
             "AGENT_NOTES_DIR": str(self.root / "notes"),
@@ -268,9 +279,13 @@ class AccountMoveTests(ShutdownTestCase):
 
 
     def test_target_with_exhausted_window_and_credits_can_still_be_previewed(self) -> None:
+        _ = write_config_fixture(accounts.accounts_config_file(), "claude_credit_accounts=claude3\n")
         at = datetime.now(timezone.utc)
         reading = refusals.FreshReading(refusals.ReadingWindow(0, refusals.NoResetKnown(), at),
-            refusals.ReadingWindow(0, refusals.NoResetKnown(), at), "5.00")
+            refusals.ReadingWindow(0, refusals.NoResetKnown(), at), "",
+            claude_credits=agent_accounts.ClaudeCreditUsage(
+                agent_accounts.ClaudeProviderCreditUse.ENABLED, balance_usd=5.0,
+                credits_can_pay=agent_accounts.ClaudeCreditsCanPay.YES))
         output, error = io.StringIO(), io.StringIO()
         before = self.disk_state()
         with (patch.object(refusals, "stored_reading", return_value=reading),
@@ -306,7 +321,7 @@ class AccountMoveTests(ShutdownTestCase):
             result = accounts.move_group("showrunners", "claude3", why="manual group move")
         self.assertIsInstance(result, accounts.GroupMoveStarted)
         self.assertEqual(self.moves.calls, [MoveCall(identity, "claude3", "manual group move") for identity in ("first", "second")])
-        self.assertEqual(self.moves.batches, [["first", "second"]])
+        self.assertEqual(self.moves.batches, [["first", "second", "already"]])
         self.assertEqual(accounts.group_accounts().get("showrunners"), "claude3")
         assert isinstance(result, accounts.GroupMoveStarted)
         self.assertEqual(sum("Claude is up on" in line for line in result.stdout.splitlines()), 2)
@@ -331,7 +346,7 @@ class AccountMoveTests(ShutdownTestCase):
                     row = staff.set_home(row.id, staff.SessionHome(self.root / ".claude3"))
                     self.moves.failures[row.id] = "live process account is unreadable"
                 family = "codex:gpt-test:high" if state == "control codex" else "claude:opus:max"
-                registry = write_registry(self.root / "producer-models.conf", {"producers": {row.name: family}})
+                _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producers": {row.name: family}})
                 live = [accounts.LiveGroupMember(identity, row.name, "producers", self.root / ".claude1")] if state == "interrupted" else []
                 move = self.moves.move
                 def start(session: str, target: str, *, why: str) -> stop_resume.MoveResult:
@@ -348,7 +363,6 @@ class AccountMoveTests(ShutdownTestCase):
                 with (patch.object(staff, "local_snapshot", side_effect=lambda: staff.StaffSnapshot((row,))),
                       patch.object(self.moves, "move", side_effect=start),
                       patch.object(remote, "other_machine", return_value="mac"),
-                      patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
                       patch("scripts.accounts.accounts._read_local_role_sessions",
                             side_effect=producer_roles)):
                     if state in ("interrupted", "early exit after home write"):
@@ -388,7 +402,8 @@ class AccountMoveTests(ShutdownTestCase):
                   stop_resume.SessionNotFound("missing")]) as batch):
             outcomes = accounts.move_sessions(("failed", "ok", "worker", "missing"), "claude3", why="retry")
         batch.assert_called_once_with(["failed", "ok", "worker", "missing"], "claude3", why="retry", cause="by hand",
-                                      source_accounts={"failed": "claude1", "ok": "claude1", "worker": "claude1"})
+                                      source_accounts={"failed": "claude1", "ok": "claude1", "worker": "claude1"},
+                                      user_command=False)
         self.assertEqual([accounts.move_result_line(item) for item in outcomes], [
             "failed: not moved: stop refused", "ok: Claude is up on claude3 in w1:p1 (0.0 s)",
             "worker: Claude is up on claude3 in w1:p1 (0.0 s)"])
@@ -493,7 +508,7 @@ class AccountMoveTests(ShutdownTestCase):
                         return refusals.FreshReading(refusals.ReadingWindow(50,
                             refusals.KnownReset(at + timedelta(days=days)), at), refusals.NoWindow(), "")
 
-                    before = self.disk_state()
+                    before = self.disk_state_outside_moves()
                     with (patch.object(refusals, "stored_reading", side_effect=reading),
                           patch.object(refusals, "stored_reading_with_age", side_effect=reading),
                           patch.object(subprocess, "run") as process):
@@ -507,7 +522,8 @@ class AccountMoveTests(ShutdownTestCase):
                     else:
                         self.assertIn("; no claude account has room; the earliest reset is", output + error)
                     self.assertNotIn("pick", output + error)
-                    self.assertEqual(self.disk_state(), before)
+                    self.assertEqual(self.disk_state_outside_moves(), before)
+                    self.assertIn("claude3", [progress.target for progress in moves.read_move_progress()])
                     process.assert_not_called()
 
 

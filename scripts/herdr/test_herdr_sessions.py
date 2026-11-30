@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from scripts.lint.memory_test_support import copy_config_file_fixture
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 from scripts.herdr import herdr_types
 
+import fcntl
 import io
 import json
 import os
@@ -14,6 +16,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from scripts.lib import autocompact, models_registry
 from scripts.lib.script_envelope import script_prompt
 
 from datetime import datetime, timezone
@@ -31,6 +34,7 @@ from scripts.production import showrunners
 from scripts.accounts import accounts
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff, fake_unit_host
 from scripts.message import sessions as runtime_sessions
 from scripts.production.staff_test_support import isolated_staff_file, showrunner_relationship, unit_membership
@@ -549,39 +553,61 @@ class HerdrSessionsTests(unittest.TestCase):
             self.assertNotIn("Traceback", error)
         self.assertEqual(self.commands(), [])
 
-    def test_remote_attach_focuses_the_hosts_tab_then_attaches_its_shared_session(self) -> None:
-        self.respond([], error="local sessions unreadable")
-        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["ssh"], 0, "desk\n", "")) as remote, \
-                patch.object(os, "execvp", side_effect=SystemExit(0)) as execute:
-            with self.assertRaises(SystemExit) as replaced:
-                _ = self.call("attach-remote", "user@mac", "writing")
-        self.assertEqual(replaced.exception.code, 0)
-        remote.assert_called_once_with(
-            ["ssh", "user@mac", "~/.claude/scripts/lib/py", "~/.claude/scripts/herdr/herdr_sessions.py", "focus", "writing"],
-            capture_output=True, text=True, check=False, timeout=15,
-        )
+    def test_remote_attach_restores_under_lock_then_runs_the_local_client(self) -> None:
         binary = os.environ["HERDR_BIN"]
-        execute.assert_called_once_with(binary, [binary, "--remote", "user@mac", "--session", "desk"])
+        fixture_run = subprocess.run
+        lock = self.root / "config/herdr/sessions/agents/reboot.lock"
+        name = "writing tools"
+
+        def submit(client: herdr.Herdr) -> subprocess.CompletedProcess[str]:
+            with lock.open("r") as held, self.assertRaises(BlockingIOError):
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.respond(["agents"], tabs=(name,))
+            replies = cast(dict[str, CommandResponse], json.loads(self.responses.read_text()))
+            replies["--session agents status server"] = {"stdout": "status: running\n", "code": 0}
+            write_text_atomic(self.responses, json.dumps(replies))
+            return subprocess.CompletedProcess(client.argv("server"), 0, "", "")
+
+        def run(command: list[str], *, capture_output: bool, text: bool, check: bool, timeout: float,
+                env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            if command[0] == binary:
+                return fixture_run(command, capture_output=capture_output, text=True, check=check, timeout=timeout, env=env)
+            self.assertTrue(text)
+            self.assertGreater(timeout, herdr_sessions.SERVER_RESTORE_TIMEOUT_MS / 1000)
+            self.assertEqual(command, ["ssh", "user@mac", "~/.claude/scripts/lib/py",
+                "~/.claude/scripts/herdr/herdr_sessions.py", "focus", "'writing tools'"])
+            code, output, errors = self.call("focus", name)
+            return subprocess.CompletedProcess(command, code, output, errors)
+
+        def attach(_binary: str, _arguments: list[str]) -> None:
+            self.assertEqual(self.commands()[-3:], self.focused("w1:t1"))
+            raise SystemExit(0)
+
+        with (patch.object(subprocess, "run", side_effect=run),
+              patch.object(herdr, "_submit_server", side_effect=submit) as server,
+              patch.object(herdr, "_server_unit_active", return_value=True),
+              patch.object(os, "execvp", side_effect=attach) as execute):
+            with self.assertRaises(SystemExit) as replaced:
+                _ = self.call("attach-remote", "user@mac", name)
+        self.assertEqual(replaced.exception.code, 0)
+        server.assert_called_once()
+        execute.assert_called_once_with(binary, [
+            binary, "--remote", "user@mac", "--session", "agents", "--remote-keybindings", "local"])
+
+    def test_remote_attach_stops_when_the_remote_reboot_lock_refuses_focus(self) -> None:
+        diagnostic = "A reboot is running; wait for it to end.\n"
+        with (patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["ssh"], 1, "", diagnostic)),
+              patch.object(os, "execvp") as execute):
+            self.assertEqual(self.call("attach-remote", "mac", "writing"),
+                             (1, "", f"herdr_sessions: mac: {diagnostic}"))
+        execute.assert_not_called()
         self.assertEqual(self.commands(), [])
 
     def test_remote_attach_exec_failure_names_its_host(self) -> None:
-        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["ssh"], 0, "agents\n", "")), \
-                patch.object(os, "execvp", side_effect=OSError("attach failed")):
+        with (patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["ssh"], 0, "agents\n", "")),
+              patch.object(os, "execvp", side_effect=OSError("attach failed"))):
             self.assertEqual(self.call("attach-remote", "mac", "writing"),
                              (1, "", "herdr_sessions: mac: attach failed: attach failed\n"))
-        self.assertEqual(self.commands(), [])
-
-    def test_remote_attach_never_executes_after_a_failed_or_empty_lookup(self) -> None:
-        for status, output, diagnostic in (
-                (1, "agents\n", "remote focus failed"),
-                (0, " \n", "remote session is unknown")):
-            with (self.subTest(status=status),
-                  patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
-                      ["ssh"], status, output, "remote focus failed")),
-                  patch.object(os, "execvp") as execute):
-                self.assertEqual(self.call("attach-remote", "mac", "writing"),
-                                 (1, "", f"herdr_sessions: mac: {diagnostic}\n"))
-                execute.assert_not_called()
         self.assertEqual(self.commands(), [])
 
     def test_help_explains_remote_list_and_attach(self) -> None:
@@ -608,13 +634,24 @@ class HerdrSessionsTests(unittest.TestCase):
                 _ = self.call("attach", "target")
         self.assertEqual(replaced.exception.code, 0)
         binary = os.environ["HERDR_BIN"]
-        execute.assert_called_once_with(binary, [binary, "session", "attach", "agents"])
+        execute.assert_called_once_with(binary, [binary, "--session", "agents", "client"])
         self.assertEqual(self.commands(), [["--session", "default", "session", "list", "--json"],
                                            ["--session", "agents", "pane", "list"],
                                            ["--session", "agents", "pane", "list"],
                                            ["--session", "agents", "pane", "process-info", "--pane", "w1:p1"],
                                            ["--session", "agents", "pane", "process-info", "--pane", "w1:p2"],
                                            *self.focused("w1:t2")])
+
+    def test_attach_cannot_restore_a_server_during_reboot(self) -> None:
+        lock = herdr.reboot_lock_path()
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        with (lock.open("a") as held, patch.object(herdr, "live_sessions", return_value=[]),
+              patch.object(herdr, "run_program") as command, patch.object(os, "execvp") as execute):
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.call("attach", "target"),
+                             (1, "", "A reboot is running; wait for it to end.\n"))
+        command.assert_not_called()
+        execute.assert_not_called()
 
     def test_focus_shows_the_named_tab_and_prints_the_shared_session(self) -> None:
         for shown in (None, "old-member-title"):
@@ -680,7 +717,7 @@ class HerdrSessionsTests(unittest.TestCase):
             ["--session", "agents", "pane", "list"], ["--session", "agents", "pane", "list"],
             ["--session", "agents", "pane", "process-info", "--pane", "w1:p1"],
             *self.focused("w1:t1"),
-            ["session", "attach", "agents"],
+            ["--session", "agents", "client"],
         ])
 
     def test_herdr_failure_returns_unreadable_status(self) -> None:
@@ -752,6 +789,7 @@ class StandaloneLaunchTests(unittest.TestCase):
     responses_path: Path = Path()
     responses: dict[str, CommandResponse | list[CommandResponse]] = {}
     attachments: list[tuple[str, list[str]]] = []
+    launches: list[list[str]] = []
 
     @override
     def setUp(self) -> None:
@@ -772,12 +810,22 @@ class StandaloneLaunchTests(unittest.TestCase):
             "HERDR_PROC": str(self.proc), "FAKE_HERDR_LOG": str(self.log),
             "FAKE_HERDR_RESPONSES": str(self.responses_path),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
+            "MODELS_CONFIG_FILE": str(write_registry(self.root / "models.conf")),
         }, clear=True))
         _ = self.enterContext(fake_unit_host.private_process_registry())
-        _ = self.enterContext(patch.object(herdr.Herdr, "run_in_pane"))
+        self.launches = []
+        _ = self.enterContext(patch.object(herdr.Herdr, "run_in_pane", side_effect=self.run_in_pane))
+        original_result = herdr.Herdr.result
+
+        def result(client: herdr.Herdr, *arguments: str, **options: float) -> dict[str, object]:
+            if arguments[:2] == ("agent", "get") and arguments[2] != "w1:p1":
+                raise herdr_types.HerdrFailure("fixture agent is absent", "agent_not_found")
+            return original_result(client, *arguments, **options)
+
+        _ = self.enterContext(patch.object(herdr.Herdr, "result", autospec=True, side_effect=result))
         configuration = self.enterContext(scratch_accounts_config())
-        _ = (configuration / "script_prompts.conf").write_text(
-            (Path(__file__).resolve().parents[2] / "config/script_prompts.conf").read_text())
+        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/script_prompts.conf",
+                                     configuration / "script_prompts.conf")
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {"CLAUDE_CONFIG_DIR": ""}))
         self.responses = {"default": {"stdout": json.dumps({"result": {
             "workspaces": [], "workspace": {"workspace_id": "w1"}, "root_pane": {"pane_id": "w1:p1"}, "tab": {"tab_id": "w1:t1"}, "tabs": [], "panes": [],
@@ -803,7 +851,8 @@ class StandaloneLaunchTests(unittest.TestCase):
         ]
         before = [{"pane_id": f"w9:p{index}", "label": label, "workspace_id": "w9", "tab_id": f"w9:t{index}"}
                   for index, label in enumerate(tabs, 1)]
-        opened = {"pane_id": "w1:p1", "label": "opened", "workspace_id": "w1", "tab_id": "w1:t1"}
+        opened = {"pane_id": "w1:p1", "label": "opened", "workspace_id": "w1", "tab_id": "w1:t1",
+                  "terminal_id": "fixture-terminal"}
         self.responses[f"--session {name} pane list"] = [
             {"stdout": json.dumps({"result": {"panes": panes}}), "code": 0} for panes in (before, [*before, opened])]
         for pane in [*before, opened]:
@@ -812,6 +861,10 @@ class StandaloneLaunchTests(unittest.TestCase):
             fixture_runtime_id("standalone-" + str(pane["label"])), str(self.root), {},
             ["claude", "-n", str(pane["label"])], kind="claude") for pane in before}
         pane_launch.save(pane_launch.record_directory() / f"{name}.json", entries, record=staff.StaffSnapshot(()))
+        self.responses["--session agents agent get w1:p1"] = CommandResponse(code=0, stdout=json.dumps({
+            "result": {"agent": {"terminal_id": "fixture-terminal", "agent": "claude", "agent_status": "idle"}}}))
+        self.responses["--session agents pane read w1:p1 --source visible --format ansi"] = CommandResponse(
+            code=0, stdout="────────\n❯ \n────────")
         self.save()
         pid = len(list(self.proc.glob("[0-9]*"))) + 100
         process = self.proc / str(pid)
@@ -832,8 +885,16 @@ class StandaloneLaunchTests(unittest.TestCase):
     def commands(self) -> list[list[str]]:
         return [cast(list[str], json.loads(line)) for line in self.log.read_text().splitlines()] if self.log.exists() else []
 
+    def run_in_pane(self, pane: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:
+        if exit_marker:
+            self.assertEqual((pane, terminal), ("w1:p1", "fixture-terminal"))
+            self.assertEqual(command[:3], [str(Path(herdr.nix_env.__file__).resolve()), "exec-claude", "--prepared"])
+            separator = command.index("--")
+            self.assertEqual(command[separator + 1], "claude")
+            self.launches.append(command[separator + 2:])
+
     def agent_starts(self) -> list[list[str]]:
-        return [command for command in self.commands() if command[2:4] == ["agent", "start"]]
+        return self.launches
 
     def tab_opened(self, title: str) -> None:
         """Open one tab in its named workspace within the shared session."""
@@ -856,6 +917,18 @@ class StandaloneLaunchTests(unittest.TestCase):
         }))
         return directory
 
+
+    def test_start_and_resume_refuse_before_herdr_when_reboot_holds_the_lock(self) -> None:
+        lock = herdr.reboot_lock_path()
+        lock.parent.mkdir(parents=True)
+        with lock.open("a") as external:
+            fcntl.flock(external, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for arguments in (("start", "--name", "solo"), ("resume", "solo", "--session-id", "saved")):
+                with self.subTest(arguments=arguments):
+                    self.assertEqual(self.call(*arguments, "--cwd", str(self.root)),
+                                     (1, "A reboot is running; wait for it to end.\n"))
+        self.assertEqual(self.commands(), [])
+        self.assertEqual(self.attachments, [])
 
     def test_launch_server_failure_prints_only_its_message(self) -> None:
         message = f"herdr server for agents did not start; see {self.root}/herdr-server.log"
@@ -882,8 +955,8 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.destination(tabs=("other",))
         self.assertEqual(self.call("start", "--name", "solo", "--cwd", str(self.root), "--", "--model", "opus"), (0, ""))
         start, = self.agent_starts()
-        self.assertEqual(start[:5], ["--session", "agents", "agent", "start", "solo"])
-        self.assertEqual(start[start.index("--") + 1:], ["--model", "opus", "-n", "solo"])
+        self.assertIn(["--session", "agents", "agent", "rename", "w1:p1", "solo"], self.commands())
+        self.assertEqual(start, ["--model", "opus", "-n", "solo"])
         self.tab_opened("solo")
         self.assertEqual(self.commands()[-2:], [["--session", "agents", "workspace", "focus", "w1"],
                                                 ["--session", "agents", "tab", "focus", "w1:t1"]])
@@ -892,7 +965,7 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.assertFalse(any("CLAUDE_CONFIG_DIR=" in value for value in workspace))
         self.assertFalse(any(command[2:4] in (["agent", "prompt"], ["pane", "send-keys"]) for command in self.commands()))
         binary = os.environ["HERDR_BIN"]
-        self.assertEqual(self.attachments, [(binary, [binary, "session", "attach", "agents"])])
+        self.assertEqual(self.attachments, [(binary, [binary, "--session", "agents", "client"])])
 
     def test_start_and_resume_reruns_open_no_second_tab(self) -> None:
         self.destination()
@@ -902,7 +975,8 @@ class StandaloneLaunchTests(unittest.TestCase):
                 member = fixture_member("showrunner", name=title)
                 pane_reads = self.commands().count(["--session", "agents", "pane", "list"])
                 opened: dict[str, object] = {"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1",
-                                             "label": title, "agent_session": {"value": member.current_session}}
+                                             "label": title, "terminal_id": "fixture-terminal",
+                                             "agent_session": {"value": member.current_session}}
                 pane_lists: list[list[dict[str, object]]] = [list[dict[str, object]]() for _ in range(pane_reads + 2)] + [[opened]]
                 self.responses["--session agents pane list"] = [
                     CommandResponse(code=0, stdout=json.dumps({"result": {"panes": panes}}))
@@ -924,7 +998,7 @@ class StandaloneLaunchTests(unittest.TestCase):
                     self.assertEqual(self.call(*arguments),
                         (1, f"herdr_sessions: would start a second copy of running session {member.current_session}\n"))
                 added = self.commands()[len(before):]
-                self.assertFalse(any(command[2:4] in (["workspace", "create"], ["tab", "create"], ["agent", "start"])
+                self.assertFalse(any(command[2:4] in (["workspace", "create"], ["tab", "create"], ["agent", "rename"])
                                      for command in added))
                 self.assertEqual(len(self.agent_starts()), starts_before + 1)
 
@@ -942,7 +1016,7 @@ class StandaloneLaunchTests(unittest.TestCase):
         second = herdr.generated_session_name(self.root.name, "2")
         self.destination(tabs=(first,))
         self.assertEqual(self.call("start", "--cwd", str(self.root)), (0, ""))
-        self.assertEqual([command[4] for command in self.agent_starts()], [second])
+        self.assertEqual(self.agent_starts(), [["-n", second]])
         self.tab_opened(second)
 
     def test_resume_named_account_sends_multiline_file_once_and_preserves_arguments(self) -> None:
@@ -965,8 +1039,6 @@ class StandaloneLaunchTests(unittest.TestCase):
             self.assertEqual((pid, kind), (101, "claude"))
             return herdr.NativeAgentProcess(herdr.EnvironmentThread("recorded-id"), "fixture-start", {})
         _ = self.enterContext(patch.object(herdr, "native_process", side_effect=native_process))
-        self.responses["--session agents agent get w1:p1"] = CommandResponse(code=0, stdout=json.dumps({
-            "result": {"agent": {"agent_status": "idle"}}}))
         self.responses["--session agents pane read w1:p1 --source visible --format ansi"] = CommandResponse(
             code=0, stdout="────────\n❯ \n────────")
         # This fixture turn is written by the fake command, after launch, not before it.
@@ -994,7 +1066,7 @@ class StandaloneLaunchTests(unittest.TestCase):
             self.assertEqual(self.call(*arguments), (0, ""))
         self.assertEqual(reads.count(prompt), 1)
         start, = self.agent_starts()
-        self.assertEqual(start[start.index("--") + 1:], ["--model", "opus", "--remote-control", "kept name", "--settings", '{"x":true}', "--resume", "recorded-id", "-n", "solo"])
+        self.assertEqual(start, ["--model", "opus", "--remote-control", "kept name", "--settings", '{"x":true}', "--resume", "recorded-id", "-n", "solo"])
         prompts = [command for command in self.commands() if command[2:4] == ["agent", "prompt"]]
         self.assertEqual(prompts, [["--session", "agents", "agent", "prompt", "w1:p1", script_prompt("first line\nsecond line\n")]])
         self.tab_opened("solo")
@@ -1002,6 +1074,114 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.assertIn(f"CLAUDE_CONFIG_DIR={directory}", workspace)
         self.assertIn(f"CLAUDE_CODE_REMOTE_MEMORY_DIR={self.root / 'home/.claude'}", workspace)
         self.assertIn("HERDR_AGENT_PANE=1", workspace)
+
+    def test_resume_uses_the_registered_window_unless_the_caller_supplies_one(self) -> None:
+        identity = fixture_runtime_id("registered-producer")
+        _ = fixture_member("producer", name="producer", runtime_id=identity)
+        registry = write_registry(self.root / "models.conf", {"compact_windows": {"producer": "300000"}})
+        for explicit, expected in (((), ["--autocompact", "300000"]),
+                                   (("--autocompact", "auto"), ["--autocompact", "auto"]),
+                                   (("--autocompact=200000",), ["--autocompact=200000"])):
+            with self.subTest(explicit=explicit), patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
+                self.destination()
+                self.log.unlink(missing_ok=True)
+                self.launches.clear()
+                self.assertEqual(self.call("resume", "producer", "--session-id", identity,
+                                           "--cwd", str(self.root), "--", *explicit), (0, ""))
+                start, = self.agent_starts()
+                self.assertEqual(start,
+                                 [*expected, "--resume", identity, "-n", "producer"])
+
+    def test_resume_standalone_session_has_no_role_window(self) -> None:
+        identity = fixture_runtime_id("registered-session")
+        _ = staff.create_session("solo", identity, staff.SessionLaunchFolder("natedev", self.root),
+                                 staff.SessionHome(self.root / "home/.claude"))
+        _ = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]), {"compact_windows": {"session": "300000"}})
+        self.destination()
+
+        code, errors = self.call("resume", "solo", "--session-id", identity, "--cwd", str(self.root))
+
+        self.assertEqual(code, 0, errors)
+        start, = self.agent_starts()
+        self.assertEqual(start, ["--resume", identity, "-n", "solo"])
+        self.assertEqual(errors, "")
+
+    def test_resume_keeps_the_model_when_the_unit_window_is_unavailable(self) -> None:
+        unit = unit_membership("sdlc", "resume-window")
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        for readable in (True, False):
+            with self.subTest(readable=readable):
+                self.destination()
+                self.log.unlink(missing_ok=True)
+                self.launches.clear()
+                if not readable:
+                    registry.unlink()
+                    registry.mkdir()
+                code, errors = self.call("resume", "resume-window", "--session-id", unit.current_session,
+                                         "--cwd", str(self.root), "--", "--model", "native-model")
+                self.assertEqual(code, 0, errors)
+                start, = self.agent_starts()
+                self.assertEqual(start,
+                    ["--model", "native-model", "--resume", unit.current_session, "-n", "resume-window"])
+                if readable:
+                    self.assertEqual(errors, "")
+                else:
+                    anomaly, = errors.splitlines()
+                    self.assertTrue(anomaly.startswith("anomaly: cannot read the model registry:"))
+                    self.assertIn(str(registry), anomaly)
+
+    def test_resume_keeps_the_saved_unit_window_when_the_registry_is_unreadable(self) -> None:
+        unit = unit_membership("sdlc", "resume-window")
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        registry.unlink()
+        registry.mkdir()
+        autocompact.record(unit.current_session, "300000")
+        self.destination()
+
+        code, errors = self.call("resume", "resume-window", "--session-id", unit.current_session,
+                                 "--cwd", str(self.root), "--", "--model", "native-model")
+        self.assertEqual(code, 0, errors)
+        anomaly, = errors.splitlines()
+        self.assertTrue(anomaly.startswith("anomaly: cannot read the model registry:"))
+        self.assertIn(str(registry), anomaly)
+        start, = self.agent_starts()
+        self.assertEqual(start,
+            ["--model", "native-model", "--autocompact", "300000", "--resume",
+             unit.current_session, "-n", "resume-window"])
+
+    def test_resume_uses_the_same_snapshot_for_the_window_and_model(self) -> None:
+        unit = unit_membership("sdlc", "resume-window")
+        caller_registry = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]), {
+            "claude.families": {"test-alias": "caller-model"}, "compact_windows": {"unit": "200000"},
+        })
+        target_registry = write_registry(self.root / "target-models.conf", {
+            "claude.families": {"test-alias": "original-model"}, "compact_windows": {"unit": "300000"},
+        })
+        read = models_registry.registry_text
+
+        def load_target(folder: Path, base_env: dict[str, str]) -> herdr.nix_env.Loaded:
+            self.assertEqual(folder, self.root)
+            self.assertEqual(base_env["MODELS_CONFIG_FILE"], str(caller_registry))
+            return herdr.nix_env.Loaded({**base_env, "MODELS_CONFIG_FILE": str(target_registry)}, self.root / ".envrc")
+
+        def change_registry(path: Path | None = None) -> str:
+            snapshot = read(path)
+            _ = write_registry(target_registry, {"claude.families": {"test-alias": "changed-model"},
+                                                 "compact_windows": {"unit": "100000"}}, update=True)
+            return snapshot
+
+        self.destination()
+        with (patch.object(herdr.nix_env, "ensure", side_effect=load_target) as load,
+              patch.object(models_registry, "registry_text", side_effect=change_registry) as registry_read):
+            self.assertEqual(self.call("resume", "resume-window", "--session-id", unit.current_session,
+                                       "--cwd", str(self.root), "--", "--model=test-alias"), (0, ""))
+        load.assert_called_once()
+        registry_read.assert_called_once_with(target_registry)
+        start, = self.agent_starts()
+        self.assertEqual(start,
+            ["--model=original-model", "--autocompact", "300000", "--resume",
+             unit.current_session, "-n", "resume-window"])
+        self.assertFalse(any("MODELS_LAUNCH_CONFIGURATION" in argument for argument in start))
 
     def test_resume_without_prompt_or_attach_leaves_user_input_untouched(self) -> None:
         self.destination()

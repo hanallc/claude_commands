@@ -30,6 +30,7 @@ from scripts.style import style_proposals
 from scripts.production import proposal_issue
 
 from scripts.lib import berth_board
+from scripts.lib.git_test_support import fixture_git_environment
 from scripts.style import fake_fmt
 from scripts.style.style_child_test_support import style_cli_command, unqueued_style_children
 from scripts.style.style_reader_test_support import oracle_reader
@@ -40,9 +41,11 @@ from scripts.style import style_rules
 from scripts.production import staff, unit_config
 from scripts.production.cli_fixture import invoke_cli, process_boundary_for_case
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_unit_location, isolated_staff_file, recorded_showrunner
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
 REAL_RUN = subprocess.run
+PYTHON_LAUNCHER = str(Path(__file__).resolve().parents[1] / "lib/py")
 CLASS_RULES = (
     "module-structure",
     "types-live-with-their-behavior",
@@ -96,18 +99,20 @@ def run_style_command(root: Path, case: unittest.TestCase, command: list[str], *
                       encoding: str | None = None, errors: str | None = None,
                       input: str | None = None, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     """Run supported style commands directly and preserve required child processes."""
-    environment = dict(os.environ) if env is None else env
     directory = Path.cwd() if cwd is None else Path(cwd)
     module = None
     arguments = command[2:]
-    if command[0] == str(Path(__file__).resolve().parents[1] / "lib/py") and len(command) > 1:
+    if command[0] == PYTHON_LAUNCHER and len(command) > 1:
         module = next((item for item in (style_plan, style_ledger, style_footprint, proposal_issue)
                        if Path(command[1]) == Path(item.__file__ or "")), None)
     if module is style_plan and process_boundary_for_case(case):
         command = style_cli_command(Path(command[1]), *arguments)
         module = None
-    executable = Path(shutil.which(command[0], path=environment.get("PATH")) or command[0])
-    if executable.parent == root / "bin" and executable.name in fake_fmt.NAMES:
+    executable = Path(command[0])
+    if executable.name in fake_fmt.NAMES:
+        search_path = os.environ.get("PATH") if env is None else env.get("PATH")
+        executable = Path(shutil.which(command[0], path=search_path) or command[0])
+    if executable.name in fake_fmt.NAMES and executable.parent == root / "bin":
         module = ModuleType("style_plan_formatter_fixture")
         module.__file__ = str(executable)
         arguments = command[1:]
@@ -132,6 +137,8 @@ def run_style_command(root: Path, case: unittest.TestCase, command: list[str], *
         return REAL_RUN(command, capture_output=capture_output, text=text, check=check, cwd=cwd, env=env,
                         stdin=stdin, stdout=stdout, stderr=stderr, encoding=encoding, errors=errors,
                         input=input, timeout=timeout)
+    # Copy the environment only for an in-process command. A git call takes the real run and needs no copy.
+    environment = dict(os.environ) if env is None else env
     result = invoke_cli(cast(ModuleType, module), main, arguments, environment, directory)
     if not capture_output:
         if stdout != subprocess.DEVNULL:
@@ -172,7 +179,13 @@ class StylePlanFixture(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
-        cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
+        fixture_parent = Path(tempfile.mkdtemp(prefix="style-plan-fixture-")).resolve()
+        cls.addClassCleanup(shutil.rmtree, fixture_parent)
+        environment = fixture_git_environment(fixture_parent)
+        for key in ("BASH_ENV", "RIPGREP_CONFIG_PATH"):
+            _ = environment.pop(key, None)
+        _ = cast(object, cls.enterClassContext(mock.patch.dict(os.environ, environment, clear=True)))
+        cls.template_repo = fixture_parent / "sample"
         cls.template_repo.mkdir()
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo
@@ -191,6 +204,10 @@ class StylePlanFixture(unittest.TestCase):
 
         cls.fixture_root = cls.template_repo.parent / "case"
         cls.snapshot = cls.template_repo.parent / "snapshot"
+        cls.fixture_root.mkdir()
+        cls.fixture_environment = copies_environment(cls.fixture_root)
+        with private_class_catalog(fixture_parent):
+            cls.fixture_classes = mechanical_classes.classes()
         fixture = cls(methodName="runTest")
         try:
             fixture.build_fixture()
@@ -201,20 +218,21 @@ class StylePlanFixture(unittest.TestCase):
 
     fixture_root: ClassVar[Path] = Path()
     snapshot: ClassVar[Path] = Path()
+    fixture_environment: ClassVar[dict[str, str]] = {}
+    fixture_classes: ClassVar[tuple[mechanical_classes.MechanicalClass, ...]] = ()
 
     @override
     def setUp(self) -> None:
-        _ = shutil.copytree(self.snapshot, self.fixture_root, symlinks=True)
+        self.fixture_root.mkdir()
         self.addCleanup(shutil.rmtree, self.fixture_root)
+        _ = shutil.copytree(self.snapshot, self.fixture_root, symlinks=True, dirs_exist_ok=True)
         self.configure_fixture()
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.run_command))
 
     def configure_fixture(self) -> None:
         _ = self.enterContext(oracle_reader())
         _ = self.enterContext(unqueued_style_children())
-        with private_class_catalog(self.fixture_root.parent):
-            listed = mechanical_classes.classes()
-        _ = self.enterContext(mock.patch.object(mechanical_classes, "classes", return_value=listed))
+        _ = self.enterContext(mock.patch.object(mechanical_classes, "classes", return_value=self.fixture_classes))
         self.root = self.fixture_root
         self.pending_judge_tickets = frozenset()
         _ = self.enterContext(mock.patch.object(Path, "home", return_value=self.root))
@@ -226,24 +244,15 @@ class StylePlanFixture(unittest.TestCase):
         self.plan = self.unit / "docs/style-production/units/names-unit.md"
         self.tip = self.template_tip
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            **copies_environment(self.root),
+            **self.fixture_environment,
             "HOME": str(self.root),
             "STYLE_LEDGER_STATE_DIR": str(self.root / "state"),
-            "HERDR_BIN": "/nonexistent/herdr",
+            "HERDR_BIN": MISSING_HERDR_BIN,
             "STYLE_HISTORY_NATE_STYLE_DIR": str(self.rule_dir.parent),
             fake_fmt.STATE: str(self.root / "fmt"),
             "PATH": str(self.root / "bin") + os.pathsep + os.environ.get("PATH", ""),
         })))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
-        _ = recorded_showrunner("sample", self.repo / "docs/product-production.md")
-        owner = recorded_showrunner("sample-style", self.doc, "sample")
-        _ = fixture_unit_location(owner, "names", self.unit)
-        members = staff.initial_snapshot().find(kind="unit", parent=owner.id)
-        for name in ("judging", "modules", "types", "values", "judge-values"):
-            if not any(row.name == name for row in members):
-                _ = fixture_member("unit", name=name, parent=owner.id,
-                    runtime_id=fixture_runtime_id("planner-owner:" + name),
-                    worktree=staff.RemovedWorktree("natedev", self.root / ("unused-" + name)))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.rule_dir.parent))
         _ = self.enterContext(mock.patch.object(berth_board, "read_board", return_value=self.board()))
         _ = self.enterContext(mock.patch.object(style_proposals, "renumber"))
@@ -260,6 +269,15 @@ class StylePlanFixture(unittest.TestCase):
     def build_fixture(self) -> None:
         _ = shutil.copytree(self.template_repo, self.fixture_root / "sample", symlinks=True)
         self.configure_fixture()
+        _ = recorded_showrunner("sample", self.repo / "docs/product-production.md")
+        owner = recorded_showrunner("sample-style", self.doc, "sample")
+        _ = fixture_unit_location(owner, "names", self.unit)
+        members = staff.initial_snapshot().find(kind="unit", parent=owner.id)
+        for name in ("judging", "modules", "types", "values", "judge-values"):
+            if not any(row.name == name for row in members):
+                _ = fixture_member("unit", name=name, parent=owner.id,
+                    runtime_id=fixture_runtime_id("planner-owner:" + name),
+                    worktree=staff.RemovedWorktree("natedev", self.root / ("unused-" + name)))
         self.rule_dir.mkdir(parents=True)
         fake_fmt.install(self.root / "bin", self.root / "fmt")
         _ = self.git("worktree", "add", "-q", "-b", "style/main", str(self.style))
@@ -269,9 +287,9 @@ class StylePlanFixture(unittest.TestCase):
         self.doc = self.style / "docs/sample-style-production.md"
         parent = self.repo / "docs/product-production.md"
         parent.parent.mkdir(parents=True)
-        _ = parent.write_text(self.production("main", self.repo, ""))
+        _ = parent.write_text(self.production("main"))
         self.doc.parent.mkdir(parents=True)
-        _ = self.doc.write_text(self.production("style/main", self.style, str(parent)))
+        _ = self.doc.write_text(self.production("style/main"))
         self.style_units()
         self.plan = self.unit / "docs/style-production/units/names-unit.md"
         self.plan.parent.mkdir(parents=True)
@@ -280,10 +298,10 @@ class StylePlanFixture(unittest.TestCase):
         showrunner_plan.parent.mkdir(parents=True)
         _ = showrunner_plan.write_text(self.plan_header() + "Showrunner copy differs.\n")
 
-    def production(self, branch: str, checkout: Path, _parent: str) -> str:
+    def production(self, branch: str) -> str:
         return "\n".join([
-            "# Production", f"- **Merge branch:** {branch}", f"- **Showrunner checkout:** {checkout}",
-            "- **Log:** docs/log.md", "- **Branch point:** main", "- **Kind:** style", "",
+            "# Production", f"- **Merge branch:** {branch}",
+            "- **Branch point:** main", "- **Kind:** style", "",
         ])
 
     def style_units(self, assignments: tuple[StyleUnitAssignment, ...] = DEFAULT_STYLE_ASSIGNMENTS) -> None:

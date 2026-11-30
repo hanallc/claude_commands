@@ -10,36 +10,132 @@ Callers handle `ProcessLookupError` when the group has ended.
 Shell callers use their checkout's helper through `scripts/lib/py`.
 The helper returns exit 3 for a missing group and exit 2 for refusal or failure.
 `test_process_group.unguarded_group_signals` checks Python references, embedded scripts, and shell commands for unguarded signals.
+`run_process_group(command, timeout=..., env=...)` runs a command in its own group and returns its text output.
+It waits up to the timeout for the command to exit, then stops the whole group.
+After a timeout it stops the group and raises `subprocess.TimeoutExpired` with the output.
+Output goes to temporary files, so a helper process that keeps the output open cannot delay the result.
+Bytes that are not UTF-8 decode as replacement characters.
+`stop_process_group(process)` sends TERM, then KILL, to the group of a `start_new_session` child and closes its pipes.
+Every headless Firefox and Chrome run starts with `run_process_group`, or with `Popen(start_new_session=True)` and ends with `stop_process_group`.
+On macOS the gate has no subreaper, and its group kill does not reach a browser group when it stops a module during a browser run.
+The Node proof `memory_page_proof.mjs` starts Chrome, so its tests start Node with `run_process_group`.
+A browser leaves helper processes after its own exit or a timeout, and a plain `subprocess.run` stops only the leader.
 
 ## Session commands
 
 The `/agents` skill uses the `agents` program.
 `agents` and `agents help` print the same usage and return status 0.
-The public commands are `help`, `status`, `pause`, `exit`, `resume`, `restart`, and `stop`.
+The public commands include `help`, `status`, `pause`, `exit`, `resume`, `clone`, `restart`, and `stop`.
 `agents status [ACCOUNT] [--json] [--here]` reports live sessions.
 `agents stop SESSION` stops the selected session and its workers.
+SESSION is a staff id, a session id, a unique name, or a staff path.
+A staff path is the full path, such as `hana/assembly/fix2`, or a path under a showrunner, such as `assembly/fix2`.
+A unit path stops the unit and its workers.
+A path that matches no staff row goes to the native session stop, which can match a saved session name such as `review/x`.
+A path that matches more than one staff row stops nothing and returns status 2 with the matching paths.
 Add `--dry-run` to print their names without stopping them.
 `agents` runs `scripts/agents/shutdown.py`.
 All lifecycle scripts use `scripts/agents/`.
 
-`agents pause NAME --why TEXT` stops the workers now.
+`agents clone NAME NEW_NAME` forks a live conversation on the source machine.
+Use a staff name, saved launch name, staff ID, or native session ID.
+The command refuses a saved launch name that matches multiple sessions on this machine.
+The command requires one proved pane and opens the clone after its source tab on the same Herdr server.
+The live pane must show the current model and effort.
+For Codex, show Model with Reasoning in the status line.
+Claude uses `--resume --fork-session`.
+Codex uses `codex fork`.
+The first prompt names both sessions and asks the clone to wait for a request addressed to it.
+The command refuses occupied names and reserved message addresses.
+The fork uses the source account environment.
+An absent `CLAUDE_CONFIG_DIR` stays absent.
+Resume and restart keep the saved implicit Claude home unless an explicit account is selected.
+The command verifies the fork before it saves the launch or adds a root `session` row.
+It saves the launch before the staff write.
+A definite refusal closes only the fork terminal.
+The staff owner checks the name and ID together before it creates the row.
+The row stores the launch folder and account for ordinary restart and resume.
+Messages to each name resolve to that session's native ID.
+
+`agents pause NAME [--keep-workers] --why TEXT` pauses a director.
 The director finishes its current turn and holds at the prompt.
+By default, pause stops the workers.
+With `--keep-workers`, the workers continue their current work.
+The command refuses `--keep-workers` for Codex directors and offers the default pause.
+Codex support needs a runtime check that proves the hook through the worker result route.
+It reports each refusal and pauses the other selected directors.
 `agents exit NAME --why TEXT` stops the director and its workers.
 Both commands preserve the staff rows, tabs, and shells.
 Add `--finish-step` to wait for the workers' current tasks before stopping them.
 The staff row records the time, caller, and reason under `paused` or `exited`.
 The board shows that state.
-`agents pause --production SHOWRUNNER [--except UNIT ...] --why TEXT` selects units within one production.
+The pause record includes `keep_workers` when pause keeps the workers.
+`agents status` names the kept workers with open agent panes.
+JSON status lists the names under `kept_workers`.
+`agents pause --production SHOWRUNNER [--except UNIT ...] [--keep-workers] --why TEXT` selects units within one production.
 `agents resume --production SHOWRUNNER` resumes its units.
-Resume removes a pause record and sends a running director one continuation message.
+It reports each held row and its holder when known.
+It resumes the available rows and returns exit 2 if a row lock blocks a resume.
+The receiving machine uses one pause lock per unit, showrunner, or producer for hold changes.
+Director deliveries, queue drains, and producer batch releases use the same lock.
+1. Resume takes the staff row operation lock. Each hold change then takes the pause lock before the staff record lock.
+2. A keyed send takes its delivery lock before the pause lock. It takes the message state lock to save delivery evidence.
+3. An ordinary send takes the pause lock before it reads or writes message state.
+4. A producer batch release takes the pause lock before it reserves the batch.
+
+If the Mac is the remote receiving machine, the staff CLI forwards the hold change to it.
+The Mac takes the pause lock, then asks the owner to write the staff record.
+The hold commands use the staff record lock and bypass the staff operation lock.
+The hold saves normal messages, urgent messages, and worker results in one open file per director.
+Queue drains and producer batch releases transfer waiting reports to the same file.
+Both queue drains use the message's saved ID to prevent a second copy in the hold after an interrupted drain.
+A printed queue drain delivers at least once. A stop after output and before row removal can print a row twice. Only older senders queue continuations for this path.
+If the native queue drain cannot read the staff record, it raises the read error and leaves its rows in place.
+The sender releases the pause lock before it sends a failed lookup notice.
+Resume omits socket replies with a delivery receipt and leaves unconfirmed replies for the socket drain to archive.
+The sender reports the file path with `KEPT`.
+The pause notice can reach a paused director.
+The keyed continuation and follow-up require an active director. The sender delivers both directly.
+Resume saves the pending message and clears the pause in one staff write before calling the sender.
+The sender moves queued reports and due producer batches into the hold under the pause lock.
+It seals the batch before delivery and names the sealed file in the continuation.
+The director stays held until the continuation has an acceptance receipt, including after a crash before transport.
+After acceptance, the sender uses a second key to send one notice for reports that arrived after the seal.
+A retry checks each receipt and sends only the notice that still needs delivery.
+A retry recovers the pending continuation even when the director is active.
+When the required messages have acceptance receipts, resume clears its pending record.
+A remote send saves its destination before delivery.
+A retry checks the remote receipt before it looks for a live director.
+A lost reply keeps the resume pending until the sender can confirm acceptance.
+A retry can reclaim a relay if its owner exits before the relay records `relay-unconfirmed`.
+Resume skips worker restoration for a director paused with `--keep-workers`.
 A paused director on the other machine gets the continuation message without a local liveness read.
 The machine comes from its worktree or its showrunner document.
 A stopped paused director starts through the shared resume path, including its requested `--to` account.
-Queued or failed delivery restores the same pause record and returns failure.
-A failed start or a start exception also restores the pause record.
+Start a stopped paused director from another pane so the command can send its continuation after the start.
+With `--keep-workers`, resume requires a live staff recipient for its continuation.
+If the socket is unavailable, the send fails.
+Definite continuation failure restores the same pause record.
+The next continuation includes the held messages and any messages saved after the pause returns.
+Uncertain delivery keeps the pending resume for a retry.
+A new pause keeps the key and file for a sealed continuation that still needs a receipt or a follow-up.
+The next resume uses the same key.
+A manual pause clear or an exit saves a pending continuation when the director has held messages.
+The command starts the exited director before it sends that continuation.
+Start an exited director with held messages from another pane.
+A failed start leaves the hold record in place.
+The prompt hook records the producer's typed input even when the pause lock is busy.
+
+#### Continuation crash limits
+
+If Claude Code cannot confirm a keyed input write, the sender keeps the continuation or follow-up pending.
+
+1. A retry after `relay-unconfirmed` keeps the notice pending. A stopped relay can retry before it records uncertainty for the final part of the frame.
+2. A director can move after the sender saves a remote destination and before it runs SSH. The resume stays pending at the saved destination.
+
+A pending resume exits non-zero and keeps its record.
 Resume starts an exited director through the shared role-account path and removes its exit record after success.
-The prompt hook retains a paused director's hold for every prompt source.
-It adds context without blocking or removing the message.
+The Claude prompt hook adds the hold instruction to prompts that reach a paused director, including the pause notice.
 An own-pane resume resolves the agent executable before it removes the exit record.
 It executes that path directly. A missing executable retains the exit record.
 The stop hook skips the automatic continuation for that director.
@@ -82,7 +178,8 @@ A Codex thread name is display text and selects no conversation.
 Unknown names return status 1.
 They list up to five close names from local units and showrunners when available.
 Ambiguous names return status 1 with up to five matching members.
-A remote member returns status 1 with its machine name.
+The command forwards a remote staff row to its configured workstation over SSH.
+The command returns status 1 when the row's machine is unknown or unreachable.
 A running session returns status 0 with an `unchanged` line that names its current account.
 Resume does not stop or move a running session.
 Unknown Codex process evidence prints an anomaly and does not block resume.
@@ -91,7 +188,7 @@ Without process evidence, its account remains unknown.
 Unknown process evidence without a pane that reports the id can allow a second process on the same conversation.
 A unit pane at its shell permits resume when no remaining process blocks it.
 Direct resume and watchdog recovery use the same wait while non-agent processes block the pane.
-`HOLDER_EXIT_SECONDS` in `config/shutdown.conf` allows 5 seconds by default.
+`holder_exit_seconds` in `config/shutdown.conf` allows 5 seconds by default.
 A live agent in the holder list causes an immediate refusal.
 The `no foreground agent` refusal lists each blocking command and its position relative to the shell tree.
 The default reason is `resumed by name`.
@@ -121,14 +218,14 @@ The pane receives one opening message after identity confirmation.
 
 Resume, restart and account moves start a session in its own pane.
 The own pane is a pane that runs the member, else the newest pane whose launch record names the member and no other member runs in.
-`herdr.saved_row_tab` waits within `OWN_PANE_SHELL_SECONDS` (`config/shutdown.conf`) for that pane to reach the shell, then reuses it.
+`herdr.saved_row_tab` waits within `own_pane_shell_seconds` (`config/shutdown.conf`) for that pane to reach the shell, then reuses it.
 When the wait ends first, the start is refused with one line.
 The line names the session, its own pane and `agents resume <name>`, and the session stays stopped.
 A new tab opens only for a session with no own pane.
-A producer whose own pane is outside `PRODUCER_WORKSPACE`, or shares its tab, gets a new tab in that workspace with no wait.
+A producer whose own pane is outside `producer_workspace`, or shares its tab, gets a new tab in that workspace with no wait.
 A restart never splits a pane beside a worker.
 `stop_resume._resume_once` and `restart.start_row` use `herdr.row_workspace` for new tabs.
-Producers use `PRODUCER_WORKSPACE` from `config/staff.conf`, normally `producers`.
+Producers use `producer_workspace` from `config/staff.conf`, normally `producers`.
 Other rows use their parent showrunner's workspace, the entry name, or the shared session.
 A role account change does not update an existing pane shell's `resume` alias.
 Each agent launch prepares the pane aliases through `herdr.agent_alias_script(kind)` for its selected family.
@@ -173,70 +270,213 @@ Delegated callers and sessions proved live on the target write nothing.
 
 A resume in the same pane skips the source close check.
 A resume in a different pane checks that the source contains no other work before it closes the source.
-A layout scan retains a pane without a notice when a new Claude process in its foreground group lacks arguments during `START_SECONDS`.
+A layout scan retains a pane without a notice when a new Claude process in its foreground group lacks arguments during `start_seconds`.
 If the arguments stay unreadable after that period, the next scan reports unknown evidence once per scan run.
 
 The notes timer delegates account moves to this detached batch before any stop.
-An automatic move (cause `auto`, `refusal` or `credits off`) reads the admission queue and verify records before any stop.
-A session with a running, waiting or cloud build step keeps its process and queue place.
-A live verify call also prevents a move while it waits for the cargo token or enters the queue.
-The reader checks each verify PID and saved start time.
-Unreadable queue, verify record or process evidence defers the move without a stop.
-Free sessions move first.
-The detached batch waits for build owners.
-The batch checks ownership every `MOVE_BUILD_POLL_SECONDS` and moves an owner after its steps end.
-At `MOVE_BUILD_WAIT_MINUTES`, remaining owners receive a deferred result and keep their processes.
+A move stops each session at once, even during a build step, a queued run, a verify call, or a Bash tool shell.
+The resumed session must do its interrupted work again.
 A later group account selection applies to the next stop attempt.
-A later `refusal_watch` check retries the move after the build ends.
-A move by hand does not read build ownership.
-The batch writes its wait lines to its move log.
+The batch writes its output to its move log.
 The supervisor needs a restart request; an exited child alone does not cause a restart.
 A saved launch keeps its conversation marks but cannot replace an explicit destination account.
 The batch includes the existing stay observation before it records a confirmed or failed move outcome.
 
-The staff row lock covers each member through its build wait, stop, and resume.
-The batch verifies each reference and reads the current conversation while it holds the row lock.
-If a native session gains a staff row, the batch acquires the staff row lock before it acts.
+Each move and unit attachment acquires the native session lock first.
+If the session has a staff row, the operation also acquires that row lock.
+The move holds both locks through its stop and resume.
+Attachment refuses while a move holds either lock.
+The batch verifies each reference and reads the current conversation while it holds the locks.
 References to the same member share one move and receive the same result.
-Each build check uses the current conversation.
-The batch reports a move to the same account as in progress.
-Other busy rows remain pending while the batch moves available members.
-The pending result is final for the batch and gives the user a retry command.
-The batch omits busy members from both the self-move and build handoffs.
+Only a user command sets the user-command flag:
+
+- `accounts.py move <session>`
+- `accounts.py move <group> <claudeN>`
+- `accounts.py move workers <label>` without `--follow-role`
+- `accounts.py swap`
+- `stop_resume.py retry`, the retry command of a pending move
+- the batch command that a user command gives at its limit; it carries `--user-command`
+
+A detached `move workers --follow-role` run gets the cause and the flag of the swap that started it.
+The move cause is only a label for the move journal; it does not set the flag.
+A user command takes a row that another operation holds:
+
+1. The command moves the free rows at once, and keeps no lock on a held row.
+2. A row is held when another process holds its row lock, or when it is in the restart record while a restart is active.
+3. The command joins the row's queue at its first try. The queue records its PID and process start.
+4. The first hand move in the queue can claim a held row. A later hand move waits for it.
+5. An automatic move checks its claim before the stop. If a hand move replaced it, the automatic move skips the row.
+6. The command tries the held rows after each poll and moves a row when it becomes free.
+
+A user claim is live while the process that wrote it lives, or while that process cannot be read.
+A command that cannot read its own process start after two reads records no start.
+Such a claim is live while its pid exists.
+An automatic move never takes a row while a live user claim is current.
+It drops that row as `not moved: a newer move ran` at once and does not wait.
+The claim of a killed command does not stop an automatic move.
+Each check and write of a request file holds the `latest-requests.lock` file beside the request folder.
+Plain reads, such as the ownership check of the detached child and the list of pending moves, do not take the lock.
+The `latest-requests.lock` file also protects changes to the hand move queue.
+An automatic move cannot replace a live hand move claim or pass a live hand move in the queue.
+
+The restart record check keeps the move out of the gap between the stop and the start of a restart.
+The restart record is the shared list of rows to restart, and it can keep rows that an earlier stop saved.
+While any restart is active, a user command waits for each row in the record, and an automatic move reports it as busy.
+A hand move starts its `move.stuck_seconds` timer when it first records a held row. The default is 60 seconds.
+A detached hand move requires the parent's monotonic deadline from `--move-deadline`.
+If the parent finds no held row, it sets the deadline at handoff.
+A detached automatic move takes no deadline.
+The child takes every claim before it confirms readiness. The parent cleans up untaken claims if the handoff fails.
+On the Mac, the child waits for the parent to acknowledge readiness before it starts a move.
+If a hand move includes a held row and the caller, the parent transfers the batch before it reads source accounts.
+The child starts the watch when it records a held row and keeps the parent's deadline.
+A separate deadline check can prove and signal holders while the move prepares or starts a free row.
+The watch drops a row as soon as the move takes it.
+Before each signal, the watch checks that the move still waits for the row.
+The row lock record and the restart holder record include the PID, command, and process start.
+The move can signal a restart only if it has a valid holder record and still holds the selected row.
+Between stop and start, the restart holds a separate lock for each row it stopped. It releases that lock when it takes or refuses the row for start.
+A holder record error reports one anomaly. The restart continues.
+On Linux, the move checks the lock file's device and inode, write access, and the `flock` entry in `/proc`.
+Linux sends each signal through a pidfd.
+On the Mac, the move checks the descriptor with `lsof`. It needs a matching live record when `lsof` gives no lock state.
+On the Mac, a short gap remains between the process start check and the signal.
+The move excludes its own process and descendants. Readers and processes that only wait for the lock do not qualify.
+The move sends `SIGTERM` to all proved holders before one wait of `kill_grace_seconds`.
+After the wait, the move sends `SIGKILL` only to a process that still holds a proved lock.
+If it sends no `SIGKILL`, the move checks the same process for exit again.
+Each confirmed holder exit lets the move retry that row for up to `upkeep_row_wait_seconds`.
+The move retries recovered rows one at a time. The holder check can continue while a recovered row starts.
+Once the move confirms the target account, it removes the recovered restart entry under the row lock it holds.
+This includes a row that was already on the target account.
+If removal fails, the move reports the row and the restart record path.
+If the move cannot end a proved holder or take the row, it reports the holder when known and gives a retry command.
+A retry keeps the pending request and gives the retry command.
+When the command ends, it ends each of its claims, also after an interrupt in the first pass:
+
+- It removes the claim of each row that it never took.
+- A successful move removes its request.
+- It keeps any other request as a plain request for a retry, for example after a stop failure or a refused destination.
+  A plain request does not stop an automatic move.
+- After a failed handoff, it keeps each request as a plain request for a retry.
+
+When the caller is in the batch, the detached child takes the held rows with the same rules.
+The parent waits up to 15 seconds for the child to confirm its start.
+Before the child confirms, it writes its own pid and process start into each claim of its parent.
+So each claim stays live through the handoff.
+An automatic move never waits for a busy row and never writes a request for it, also when its cause is "by hand".
+It reports a move to the same account as in progress.
+Other busy rows remain pending while the batch moves available members, and the pending result gives a retry command.
+The batch omits busy members from the self-move handoff.
 Each attempt reads the member's live account while it holds the row lock.
+If the read fails, the batch leaves the request file and writes no journal request.
+For a live source, the stop must prove the same PID and start time before it records the request.
+If the request append fails, the batch refuses that member before sending a stop signal.
 The batch reads the current role map for a group move.
 A single-session move uses the explicit account.
 The batch keeps a member running when its live account matches the target.
-The batch validates the Claude destination again after build waits and before it sends stop signals.
-A refused destination leaves the members running and goes in the batch result.
-The handoff carries the group name or explicit account and the results already collected.
-The child saves and reports the carried failures even if a startup read fails.
+The batch validates the Claude destination again after the warning and before launch preparation.
+A Claude destination needs a real account directory and a matching local sign-in.
+The sign-in needs an unexpired refresh token or an unexpired access token if only that token is present.
+A refused destination leaves the members running and keeps their request files.
+A user command keeps them as plain requests.
+The handoff carries the request ID, target, and native session references.
+Before a stop or handoff, the parent writes the new request ID and target under the session locks.
+It writes one file per native session in `latest-requests` beside the move journal.
+The key stays the same when a session gains or loses a staff row.
+The mover checks the request ID under the locks before it stops the member.
+A detached child checks that it owns the request before it reports a member outcome.
+A superseded move reports `not moved: a newer move ran`.
+Success removes the move's own file under the locks.
+Failure leaves the file for retry.
+Each explicit group request checks all members, including members that appear to be on the target.
+If the live account matches the target, the request clears the earlier file under the native lock.
+A busy lock makes an automatic move report the row as pending.
+A user command waits for the row, and at its limit it prints a fresh `batch --target` command for an explicit target.
+For a group request, it prints `batch --group` so the batch reads the current group target under the session lock.
+The batch creates the default `move.log` directory and its parents before it opens the log.
+`retry` can run only a saved request.
+`result` and `retry` check live accounts under the session locks.
+When another operation holds the row, `result` reports the busy row, and `retry` waits for the row like any user command.
+They remove requests for members already on their target, including after `shutdown resume --to`.
+They remove a missing session's request only when a fresh read proves absence.
+Unknown liveness keeps the request and reports the cause.
+Both commands name each file with a decode error and continue with valid files.
+Legacy reports supply display data only.
+Both commands show a fresh batch command for an off-target legacy member.
+The command uses `--group` when the legacy report names a group.
+`retry` starts a new move for each saved request that still needs a move.
+The journal writer rolls back an incomplete append before it releases the journal lock.
 The refusal watcher reads the row lock, and the unit watchdog holds it through recovery.
 
 The batch keeps the showrunner notices and sends one phone push for the members that still need help.
-The push shows qualified names and gives a short command to retry the batch.
+The push shows qualified names and gives a short command to retry pending moves.
 If the names and the phone footer exceed the push limit, the message gives a command to read the full list.
-The saved batch result holds every pending name and its fixed reference.
-The sender uses the same key for retries of the batch.
-`MOVE_ALERT_REPEAT_MINUTES` sets the repeat window to 1,440 minutes by default.
-A standalone resume failure still sends its own keyed push.
+The group and target identify the phone push for repeat suppression.
+`move_alert_repeat_minutes` sets the repeat window to 1,440 minutes by default.
+A standalone resume failure uses a keyed `shutdown.restart_failed` push.
+For a unit under watchdog recovery, the watchdog keeps the pending push with the outage.
+A failed detached start sends the push with its original key.
+A confirmed start clears the pending push.
 Each completed member records its outcome without waiting for other resumes.
 An early exit or failed resume uses the existing showrunner failure report.
 
-Retirement, checkout moves, running-session attach and nix-shell healing use this API.
-Retirement reads process facts with the reader for the host that owns the worktree.
-Retirement keeps the recorded pane address and its terminal identity before cleanup.
-The remote retirement journal keeps both identities for completion retries.
-Cleanup excludes only that pane's proved idle shell from the remaining processes.
-After successful retirement, it closes that pane as its last step on the pane's machine.
-It sends no signal to that shell.
-A pane already gone needs no second close.
-Foreground work inside the worktree keeps the process refusal.
-Foreground work outside the worktree keeps the pane open and produces one anomaly line.
-A failed retirement closes no pane.
-Herdr refuses a changed terminal and keeps the new pane and its launch record.
-Retirement reports that mismatch without changing its result.
-The confirmed close retires the pane launch record.
+Retirement, checkout moves, running-session attach, and nix-shell healing use this API.
+Retirement reads process facts on the worktree host.
+Active retirement saves the pane address and terminal ID in a cleanup journal before it removes the staff rows.
+A retry uses the journal to finish checkout and pane cleanup.
+Cleanup excludes the proved idle shell from the process check.
+It closes the idle pane as the last step on the pane's machine.
+Foreground work inside the worktree prevents checkout removal.
+Foreground work outside the worktree keeps the pane open and produces a cleanup report.
+If a new terminal uses the saved pane ID, cleanup keeps the new terminal and its launch record.
+Cleanup continues when it proves that the saved shell is gone.
+If shell identity is uncertain, the journal stays for retry.
+A confirmed close removes the saved pane launch record.
+
+`agents resume NAME` refuses a retired unit before dispatch and gives `agents retire STAFF_ID` to remove its record.
+`agents retire STAFF_ID` removes a retired unit record only when its local and origin branch tips are merged or absent.
+Removal of an old staff record preserves files and Git refs.
+If a replacement terminal uses the saved pane address, the command reports an anomaly and keeps that terminal open.
+The staff authority checks checkout absence and compares the origin tip immediately before it publishes the staff change.
+These checks share half the staff operation lock wait limit.
+If a check fails or a member lock is busy, retirement keeps the rows and gives the retry command.
+The staff write removes the unit and worker rows and records a copy cleanup receipt.
+The receipt reserves the removed staff IDs and native session IDs.
+The worktree host locks the removed members' slots and confirms the receipt with the authority before it removes copies.
+Copy publication uses the same slots to check the staff record before it writes a copy record.
+The copy registry routes removal for registered remote mirrors with the receipt token.
+The command clears the receipt after all removals succeed.
+If a copy is busy or removal is unconfirmed, the command reports cleanup pending and gives the retry command.
+A retry by staff ID resumes the receipt without a journal or a production checkout.
+A request with an older token reports that it was superseded and keeps the current receipt.
+A retry with no receipt reports current absence and can remove a remaining old journal.
+Showrunner retirement completes pending copy cleanup for its retired units before it removes the showrunner.
+
+`agents retire NAME` retires a showrunner when no active unit or child showrunner reports to it.
+The command names each unit to retire or transfer and each child showrunner to detach or retire.
+Use a staff ID when a unit and a showrunner have the same name.
+The command removes old retired unit records before it removes their showrunner.
+It checks the branch tips for each old record and keeps the Git refs and folders.
+A failed check keeps the showrunner and names the old unit.
+The staff writer removes the showrunner and its direct workers in the same transaction that records the cleanup receipt.
+The receipt records the session host. The command refuses if it cannot identify the host.
+Before any staff write, the session host checks the live process in each pane.
+For a worker, the publication must match the live process PID and start.
+If ownership is unclear, the command names the panes to close before retirement can proceed.
+The journal saves each proved terminal ID, shell identity, and original publication.
+The session host stops those conversations and finds each saved terminal on its Herdr server.
+It closes each matching idle shell, including one at a new pane address.
+It reports each replacement terminal and leaves it open.
+An unreadable pane list or unproved shell keeps the journal and receipt.
+The journal records the stop's exact publication before the stop writes it.
+After closure or proved absence, cleanup removes the original publication or a matching stop publication.
+Cleanup keeps a publication that a replacement writes.
+Cleanup removes the restart entries outside the staff write transaction.
+Cleanup clears the receipt after it removes the restart entries and update timer.
+Retry with the showrunner's staff ID to continue cleanup on its session host.
+The command keeps the production document, merge branch, and conversation files.
+
 Unit rename closes the unit's own pane after its ownership checks.
 A pane already gone counts as closed.
 Checkout moves stop before moving files and resume afterward.
@@ -257,11 +497,18 @@ A completed recovery rerun restores the workers again.
 `resume morty`, `resume brain`, and `resume dwight` use `stop_resume.resume`.
 Account moves and restart share the same resume arguments, account selection, and pane launch code.
 Each producer uses its own tab in the `producers` workspace of the shared herdr session.
-`config/staff.conf` supplies the workspace through `PRODUCER_WORKSPACE`.
+`config/staff.conf` supplies the workspace through `producer_workspace`.
 `restart.producer_launch(row)` resumes `row.current_session` with the producer's configured settings.
 `restart.producer_resume(row, entry)` preserves saved launch options through `pane_record.configured_resume_arguments`.
 It takes the family, model, and effort from the current producer settings.
-`pane_launch` reads `--effort` as an option with a value.
+`pane_launch` reads `--effort` and `--autocompact` as options with a value.
+
+Claude launches use the auto-compact window for producer, showrunner, unit, or worker from `[compact_windows]` in `config/models.conf`.
+The role window applies on start, restart, account move, relaunch, transfer, and resume.
+The unit session's recorded window takes precedence over its role setting.
+An absent key or the value `auto` leaves the window to Claude.
+The context hook reads the nearest Claude ancestor's window first.
+It then checks `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and `autoCompactWindow` in `settings.json`, in that order.
 
 When the configured family matches the current session, a named resume uses that session.
 When the family changes, `stop_resume._resume_once` uses the first-start path.
@@ -326,6 +573,12 @@ A Claude compaction summary is one block. A Codex compaction summary is encrypte
 The reader finds transcripts through `scripts/lib/transcripts.py` and reads from the end of the file in windows that double.
 `config/catch_up.conf` sets the default block count, the characters kept from one message, the tool line length and the first read window. Times use the user's zone.
 
+`scripts/agents/catch_up.py NATIVE_ID --user-prompts --near ISO_TIME [--minutes N]` reads typed prompts from the saved transcript.
+`near_minutes` in `config/catch_up.conf` sets the default window on each side of `ISO_TIME` to 10 minutes.
+If `ISO_TIME` has no offset, the reader uses the user's time zone.
+The reader prints each prompt in full with its time in the user's zone, in `%m-%d %H:%M:%S` format.
+It skips tool results, hook text, system reminders and messages from other sessions.
+
 ### Create a producer
 
 `agents add-producer NAME` reads `producer_defaults.model` from `config/models.conf`.
@@ -362,16 +615,14 @@ The retirement receipt keeps the profile, session id, and notices.
 The command records notice delivery after the send succeeds.
 A retry refuses if the producer has a different session id.
 The command removes the producer key after a final read confirms that no open List items remain assigned to the producer.
-The staff row keeps the profile in `retired_producer`.
-Active staff lookups omit retired producers.
-The fixed-id lookup supplies their names for closed List items.
-`agents resume NAME --retired` restores the profile, clears the mark and resumes the same conversation.
+The command removes the staff record and keeps the conversation files and document folder.
+A producer clone skips the handoff.
 
 ### First start
 
 `ProducerFirstStart(name, folder)` represents a configured producer before staff admission.
 It is separate from an admitted `StaffRow`.
-`PRODUCER_FOLDER_ROOT` in `config/staff.conf` defaults to `~/rust/hanadocs`.
+`producer_folder_root` in `config/staff.conf` defaults to `~/rust/hanadocs`.
 The first start requires `<root>/<name>/README.md`.
 Dwight uses `~/rust/hanadocs/dwight/README.md`.
 
@@ -478,6 +729,16 @@ A shell with another session's retained launch stays unchanged; recovery opens a
 A registry error during pending admission returns `ResumeFailed` and preserves the record.
 Without pending admission, a registry error permits the generic resume lookup.
 The [upkeep service](herdr-restore.md#restore-services) recovers admitted producers after server loss or reboot.
+`agents stop NAME`, `agents stop --all`, and local producer exit save an exit hold before the stop.
+If the stop fails, the command restores the previous hold.
+A remote producer exit saves a pause before the stop and changes it to an exit hold after confirmation.
+If the exit hold write fails, the pause keeps the producer stopped.
+The staff row stores the hold. The restart record keeps the producer's fixed ID for `agents restart`.
+Upkeep checks the hold under the producer's row lock. It reports the skipped producer once per run.
+`agents resume` and `agents restart` clear the hold after the producer starts or a live process confirms it already runs.
+Resume in the producer's own pane clears the hold before `execvpe`, so upkeep can retry if the new agent exits.
+A saved restart ID alone does not block upkeep. A crash without an exit hold remains eligible for recovery.
+Accepted limit: a storage fault after the hold write (a failed directory sync, or an unreadable staff record during rollback) can leave a running producer with a hold. Upkeep then does not recover it after a crash; `agents resume NAME` clears the hold.
 
 ## Worker resume results
 
@@ -521,6 +782,23 @@ Closed idle workers stay closed until their next assignment.
 `scripts/whoami/quota_state.py` is a leaf module, so restart, resume and worker code never import `quota_alert`.
 A missing or unreadable state reads as off.
 In no-worker mode, `worker.restore` prints `<worker>: not resumed: no-worker mode` for each Codex worker it would start or resume, and leaves it stopped.
+The quota watcher checks every Codex account at weekly zero with credits off.
+The quota pass holds the workers move run lock through each stop.
+It skips the stop if it cannot take the lock without waiting.
+On Linux, the quota pass selects Codex processes and their descendants by the directory identity of `CODEX_HOME` in the process root.
+If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
+It verifies each pinned process's account home, lifetime, and Codex tree before it sends any signals.
+It sends SIGKILL to each verified process.
+One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
+Before the first signal, the quota pass saves the account's staff workers, their open passes, and the selected process lifetimes.
+It holds each available worker lock through the stop.
+It includes workers with busy locks in the cleanup request and continues the stop.
+The quota pass uses Herdr to check process ownership after it sends all signals for all accounts.
+If Herdr cannot prove ownership, the worker stays unresolved for a later pass.
+Each worker's cleanup can start once its recorded processes have exited.
+The cleanup checks each worker's account, session, and open pass under the worker lock.
+An unknown backend or unreadable pass keeps that worker's request open for a later check.
+The cleanup records completion after success. A later quota pass retries incomplete cleanup.
 In no-worker mode, no command starts new worker work. Each refuses with exit 2 and the `quota_state.NO_WORKER_START` text:
 - `assign.sh`, before it writes run state;
 - `worker.py add` and `worker.py assign`;
@@ -539,7 +817,13 @@ Restore holds the dispatch lock across the record read, receipt read, and prompt
 Restore, named resume, and director notes use one receipt rule.
 An unsubmitted dispatch keeps the saved assign command and its saved prompt path.
 Director notes reuse shared dispatch history reads.
-A DONE line or a finished record closes the dispatch and suppresses its resume note and step.
+A matching DONE or a finished record suppresses the resume step for that pass.
+A later detached result from that pass still requires another matching DONE.
+Resume checks the later result records in the run that owns the dispatch.
+Resume preserves DONE when every later result belongs to another pass.
+Resume reports each unreadable record once. An unreadable record for a later result keeps that worker's transcript receipt.
+Restore uses the worker pane with the proved native identity for its continuation.
+It checks that the worker is idle. The prompt checks the native identity again before it sends input.
 The decision reads the record and transcript once per worker and uses the restart's shared run index.
 
 ## Launch names
@@ -594,6 +878,13 @@ These scoped stops preserve other saved rows.
 A live session without a staff row prints one anomaly line. Stop does not save it.
 `agents restart --all` uses the same selection and stop loop, then resumes the selected rows.
 It keeps only the row IDs whose starts failed.
+Before it stops a worker, restart checks the settings for that worker's assigned role.
+If the settings are invalid or unreadable, restart reports the role error and leaves the worker running.
+Restart checks the worker's current role under its row lock. If the role changed, restart leaves the worker running.
+Other selected rows continue through stop and restart.
+Worker restore uses the checked policy if the role still matches.
+A role write between the last restart check and restore can make restore refuse and leave the worker stopped.
+If this rare race occurs, a later restore recovers the worker when its role and the role's settings are valid.
 
 `agents restart ACCOUNT --all` selects live rows on that Claude or Codex account.
 It reads the account from each observed process environment.
@@ -631,7 +922,52 @@ An unreadable native identity in a retained pane excludes that pane from placeme
 It does not abort another row's launch.
 
 `agents restart` resumes the saved rows that do not run.
-A running row prints `unchanged`.
+`agents restart` and `agents stop --all` print the log path first.
+The commands keep the full report under `shutdown_state_root()/logs` and retain the files.
+A command that stops its caller continues in a detached process.
+The parent gives the detached process access to the open log file.
+The detached process fixes the selected staff IDs before it attempts the claim.
+The report uses these IDs for its session count.
+The detached process creates a claim file before it stops any session.
+On Linux, the detached process confirms the claim to `systemd-run`.
+On macOS, the detached process confirms the claim through a pipe.
+The parent tries to create the same claim file after the launcher returns.
+If the child claims the log, the parent prints one line with the log path and the background status.
+The child writes a failure report if a step fails after it claims the log.
+If SIGKILL or power loss leaves only the log path, run `agents restart` again.
+The failure report names each selected session and records its known result.
+The detached process writes and flushes the full list of sessions before it stops any session.
+If the parent claims the log, it reports the count, the cause, and the step in the terminal and the log.
+A child that starts after the parent claims the log exits without stopping any session.
+If a report write fails, the child tries the same log again and returns a nonzero status.
+If the second write fails, the child writes the full report to stderr.
+The Linux user service sends stderr to the journal.
+Its final line includes the names and steps for unresolved sessions from the first process.
+If log setup fails, the first line gives the path and the rest of the report still appears.
+If the command needs to detach, the report gives the repair for the log error.
+For an unknown log error, Nate sends the error to the efficiency unit.
+The report counts confirmed sessions out of the total, including workers.
+Restart counts sessions that resumed and sessions that already run.
+Dry runs show the count and list sessions without making changes.
+Each unresolved session gets one line with its name, the reason, and who does the next step.
+A worker line also names its owner.
+The final line gives the open steps for the directors and Nate.
+If there are no steps, the final line says `Nothing for you to do.`
+Restart keeps entries that need another restore attempt.
+Restart reads the dispatch state and live detached runs by worker staff ID.
+Restart counts a worker as back when it needs no resume message or when restart sends the message.
+Restart sends a required resume message before it tries to recover the worker's completion.
+If recovery fails after the resume, the worker counts as back and the report gives the director's step.
+If removing a saved entry fails, the report names the session and gives Nate's step.
+Restart removes only worker entries that it resolves.
+Run `worker.py restore` in the owner session to see completed dispatches in open phases.
+
+Herdr upkeep skips row work while a stop or restart holds the activity lock.
+Saved rows can remain after the activity lock closes.
+Stop pauses upkeep and waits for its producer row locks before reading fresh staff and liveness data.
+The `upkeep_row_wait_seconds` setting in `config/shutdown.conf` limits the wait.
+If the time expires, the report names the row and gives the command to run again.
+
 A restarted unit director or showrunner gets one continuation message in its current conversation.
 The shared resume message builder supplies the text.
 The default cause is "agents restart ran".
@@ -687,10 +1023,10 @@ The terminal, process, or composer can still change between the last check and t
 The launch deadline limits the pane queries and both transport calls.
 The prompt transport uses the remaining time after its process starts.
 If Herdr declines to send a resume prompt, the anomaly tells the operator to check the retained pane and send the prompt by hand.
-For a Claude launch with an opening prompt, restart uses the greater of `START_SECONDS` and `OPENING_PROMPT_SECONDS`.
+For a Claude launch with an opening prompt, restart uses the greater of `start_seconds` and `opening_prompt_seconds`.
 `config/shutdown.conf` sets these limits to 20 seconds and 90 seconds.
 The operation deadline can reduce either limit.
-Other launches use `START_SECONDS`.
+Other launches use `start_seconds`.
 The launch limit covers the start, input readiness, and proof of the opening prompt's user turn.
 The separate resume check then requires an assistant turn or tool call.
 The cursor skips complete historical records without parsing their JSON.
@@ -704,17 +1040,12 @@ A Claude transcript missing from the current read also makes the transcript unre
 A matching user turn followed by an assistant turn or tool call confirms resumed work.
 All checked directors share one deadline.
 The check ends as soon as every director resumes.
-At the deadline, each failed check prints one of these lines:
-
-- `<name>: restart check: no continuation message`
-- `<name>: restart check: no work after the continuation message`
-- `<name>: restart check: transcript unreadable`
-
-The check then prints `restart check: <passed> of <checked> directors resumed`.
-The check prints nothing when it checks no director.
+After the deadline, the report names each director whose check failed.
+The reason can be a missing continuation message, no work after the message, or an unreadable transcript.
+The director checks the continuation message.
 It skips held directors, unchanged rows, failed starts, workers, producers, dry runs, and stop-only commands.
 It does not change the exit code, restart record, or staff.
-config/shutdown.conf sets RESUME_CHECK_SECONDS=180 and RESUME_CHECK_INTERVAL_SECONDS=5.
+config/shutdown.conf sets resume_check_seconds=180 and resume_check_interval_seconds=5.
 
 A paused or exited director stays stopped and keeps its hold record and restart entry.
 A running row gets no continuation message.
@@ -724,9 +1055,8 @@ A row leaves the saved list when it starts or already runs.
 `stop_resume.resume` removes a row after a confirmed start while it holds the row lock.
 Upkeep, account moves, watchdog recovery, and named resume share this removal.
 Named resume also removes a row after a successful continuation message.
-Retired recovery removes a row after it proves the resumed native session.
 These removals and restart cleanup occur before the row locks release.
-Native resume, continuation messages, restart, retired recovery, and pruning use `shutdown_record.remove_started`.
+Native resume, continuation messages, restart, and pruning use `shutdown_record.remove_started`.
 A failed start adds the row to the list.
 A refused row lock changes no saved row.
 `--only` leaves other saved rows on the list.
@@ -741,9 +1071,10 @@ The record stores no session facts, progress, claims, recovery states, or pane p
 The record holds only rows that a restart starts:
 - `stop --all` and scoped `held-sessions` save no worker that `worker.restore` would not start.
 - `worker.not_restored` names that worker: a Codex worker in no-worker mode, or a worker with no active dispatch and no detached run.
-- `restart` removes a saved id with no staff row, or a saved worker that `worker.not_restored` names, with one anomaly line: `<name>: restart anomaly: <reason>; removed from the restart record`.
+- `restart` removes a saved id with no staff row or a saved worker that `worker.not_restored` names.
+- The report names the removed entry and gives the reason.
 - `restart --dry-run` prints the same line with `would leave the restart record` and changes nothing.
-- `staff.retire`, a worker pane close in `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove the id with `shutdown_record.forget`.
+- Staff removal, `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove IDs with `shutdown_record.forget`.
 - An id stays only after a failure that a retry can fix, such as an unreadable dispatch record.
 `shutdown_record.update` holds the record lock for each change.
 Unscoped `held-sessions` prunes confirmed live entries after a complete liveness read.
@@ -778,6 +1109,8 @@ A composer with a draft waits until the deadline without changes to the draft.
 Worker restore shares the command's run index and Codex snapshot through stopped-worker startup.
 Restore uses `worker_panes.worker_run` for run selection and fallback.
 Stop selects workers from their current staff parent.
+An owner restart excludes each worker whose role check failed from both stop and restore.
+An explicit stop without restart can stop workers with invalid role settings.
 
 An unconfirmed worker stop needs targeted proof of process absence before restart can launch that worker.
 Live or unknown evidence leaves the worker pending.
@@ -840,8 +1173,9 @@ A stopped worker's result goes to its parent. A stopped parent's result waits in
 A bare call from a Claude director stays attached.
 `assign.sh` does not detach the commands that its worker starts later.
 
-A merge gate in a Claude background shell has no proved survival.
-`copies.py run` starts the gate attached, and `merge_gate.py` stops its module groups on TERM or HUP.
+Survival of a gate run in a Claude background shell is unproved.
+`copies.py run` starts the gate in attached mode.
+`gate.py` stops its module groups on TERM or HUP.
 Before another run, check for a complete saved gate result.
 Put a gate that must survive a restart in a detached run.
 
@@ -853,3 +1187,55 @@ A surviving run keeps its memory queue place and its age.
 A new process does not take over the place of a dead waiter.
 
 A session restart is not a machine restart. A reboot or power-off can end local supervisors and waiting processes.
+
+## Reboot
+
+Run `agents reboot` from a terminal outside Herdr. The command refuses inside a Herdr pane.
+The shared Herdr session must have the name `agents`.
+
+1. Save and stop the local sessions through `agents stop --all`.
+2. Stop Herdr only when a fresh read finds no live or unidentified agent.
+3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/session_move.py`.
+4. Restore the server and the saved sessions through `agents restart`.
+
+The server stop uses `herdr --session agents server stop`.
+
+Before the first step, the command runs `session_move.py --dry-run` through the same Python shim.
+The plan gives the size of idle folders and counts live folders to size after the stop.
+Use `agents reboot --dry-run` to see the plan without running the four steps.
+If session move returns an error, the plan reports that it is incomplete and omits the totals. The dry run returns status 1.
+
+The reboot holds the Herdr upkeep job lock across the four steps and releases it on failure.
+The reboot also holds `reboot.lock` exclusively beside the shared Herdr server socket across the four steps.
+The common Herdr launcher takes a shared lock before it creates a pane.
+The direct Herdr start for a producer reservation takes the same lock.
+A lock refusal reports that a reboot is running.
+Nested starts in one process use the same open lock file, including starts in the reboot's restart step.
+The Herdr server start functions take the same shared lock before they can start a server.
+Manual starts through a pane command, `accounts.py exec`, `cli_agent.sh`, or native Herdr can bypass the lock.
+A shell wrapper can start an agent after a resume times out, and a fork without exec can retain the lock.
+All staff tooling shares one `XDG_CONFIG_HOME`, because a process with a different config home locks a different file.
+A slow Ghostty window or pending Linux service can start the server after its shared lock closes and reboot takes the exclusive lock.
+A remote attach started during a reboot can start the server through the Herdr SSH bridge without the lock. Attach after the reboot prints its Attach line.
+The `agents resume` command holds the lock while it changes staff or recovery records.
+The direct resume API also holds the lock for starts in an existing pane.
+The `agents restart` and `agents move` commands hold the lock while they save restart or move records.
+The `agents add-producer` and `agents transfer` commands hold the lock while they change producer state.
+Dry runs can read state during a reboot.
+A failed stop, server stop, or restart leaves the next step in `agents/reboot/reboot.json` under the user state folder.
+Run `agents reboot` again to continue at that step.
+A retry at the server stop checks for resumed sessions. Step 1 saves and stops those sessions and keeps the earlier restart entries.
+If an interrupt ends the reboot, the report lists the saved sessions that still need a restart.
+A folder move failure permits restart to proceed.
+The final report names the failed copy folder if available and assigns the move failure to the verify owner.
+
+The first output line gives the log path in the folder set by `reboot_log_folder`.
+The default log folder is `~/.local/state/agents/reboot/`.
+The command adds the time to each log line. It keeps older logs and sets `latest.log` to the most recent run.
+A terminal shows each step on one line with an elapsed time and a spinner.
+Stop and restart progress includes the current session name.
+The report counts completed sessions and reads the current total under one lock.
+Output to a pipe uses one line for each name and omits the spinner.
+The move step shows the `session_move` summary. The per-folder refusal details go to the log.
+The report names sessions or workers that need a step and says whether Nate must act.
+The last line gives the command `herdr session attach agents`.

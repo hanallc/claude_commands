@@ -22,6 +22,7 @@ from scripts.production.staff_test_support import (
     fixture_member, fixture_runtime_id, isolated_staff_file,
 )
 from scripts.lib import test_hang_guard
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 NOW = datetime(2026, 10, 12, 19, 8, 41, tzinfo=timezone.utc)
 LATER = datetime(2026, 10, 13, 1, 2, 3, tzinfo=timezone.utc)
@@ -49,7 +50,7 @@ class RecordTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         checkout = self.root / "checkout"
-        checkout.mkdir()
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
         _ = (checkout / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
         _ = (checkout / "Cargo.lock").write_text(
             'version = 4\n[[package]]\nname = "bevy_ecs"\nversion = "0.19.1"\n'
@@ -58,15 +59,14 @@ class RecordTests(unittest.TestCase):
         doc = checkout / "demo-production.md"
         _ = doc.write_text(
             "# Demo\n\n- **Merge branch:** demo\n"
-            + f"- **Showrunner checkout:** {checkout}\n"
-            + "- **Log:** log.md\n- **User zone:** America/New_York\n",
+            + "- **User zone:** America/New_York\n",
             encoding="utf-8",
         )
         self.current_pins = pins.Pins(("0.19.1",), frozenset({"bevy_ecs"}),
                                       (dependent("alpha"), dependent("zeta")))
         _ = cast(object, self.enterContext(mock.patch.dict(
             os.environ, {"BEVY_UPGRADE_STATE_DIR": str(self.root / "state"),
-                         "HERDR_BIN": "/nonexistent/herdr", "HOME": str(self.root)},
+                         "HERDR_BIN": MISSING_HERDR_BIN, "HOME": str(self.root)},
         )))
 
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))

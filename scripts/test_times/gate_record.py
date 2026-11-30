@@ -1,12 +1,16 @@
 """Read module times and append gate runs to the build log."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 import hashlib
+import io
 import json
 import math
+import os
 import sqlite3
+import stat
 import statistics
 from pathlib import Path
 import sys
@@ -14,6 +18,8 @@ import time
 from typing import Final, Literal, NotRequired, TypedDict, cast, get_args
 
 from scripts.lib import conf
+from scripts.lib.boot_identity import boot_identity
+from scripts.lib.process_start import Started, process_start
 
 
 TestStatus = Literal["pass", "fail", "error", "skip", "expected_failure", "unexpected_success"]
@@ -40,7 +46,7 @@ class ModuleTimes(TypedDict):
     tests: list[TestTime]
 
 
-# The (suite, module) of the merge gate's type-check job, which runs no tests.
+# The (suite, module) of the gate job that only checks types.
 TYPE_CHECK_JOB: Final = ("types", "basedpyright")
 
 
@@ -75,8 +81,34 @@ class SuiteRun(TypedDict):
     status: int
 
 
+GateEnd = Literal["normal", "red", "sigterm"]
+
+
+class GateFolderOwner(TypedDict):
+    pid: int
+    process_start: NotRequired[str]
+    boot_id: NotRequired[str]
+
+
+class GateFolderStart(GateFolderOwner):
+    folder: str
+    sha: str
+    branch: str
+    step: str
+
+
+class GateFolderEnd(GateFolderOwner):
+    suite_folders: list[str]
+    end: GateEnd
+
+
 class GateRun(TypedDict):
     vcpus: NotRequired[int]
+    pid: NotRequired[int]
+    process_start: NotRequired[str]
+    boot_id: NotRequired[str]
+    suite_folders: NotRequired[list[str]]
+    end: NotRequired[GateEnd]
     step: str
     dirty_paths: list[str]
     dirty_path_count: int
@@ -317,7 +349,7 @@ def kept_tests(times: ModuleTimes, slow_test_s: float) -> list[TestTime]:
 
 
 def slow_test_s() -> float:
-    return conf.read("test_times").number("SLOW_TEST_S")
+    return conf.read("test_times").number("slow_test_s")
 
 
 def module_runs(executions: Sequence[Execution], slow_test_s: float) -> list[ModuleRun]:
@@ -356,10 +388,15 @@ def module_runs(executions: Sequence[Execution], slow_test_s: float) -> list[Mod
     return modules
 
 
-def report_not_written(error: BaseException) -> None:
-    """Report a failed record on one line."""
+def _report_record_error(message: str, error: BaseException) -> None:
     detail = " ".join(str(error).splitlines())
-    print(f"gate run not written: {detail}", file=sys.stderr)
+    with suppress(OSError, ValueError):
+        print(f"{message}: {detail}", file=sys.stderr, flush=True)
+
+
+def report_not_written(error: BaseException, *, record_name: str = "gate run") -> None:
+    """Report a failed record on one line."""
+    _report_record_error(f"{record_name} not written", error)
 
 
 def keep_failure_logs(record_id: str, host: str, epoch: float, modules: Sequence[ModuleRun],
@@ -372,7 +409,7 @@ def keep_failure_logs(record_id: str, host: str, epoch: float, modules: Sequence
     failures = [(module, job) for module, job in zip(modules, executions, strict=True)
                 if job.status != 0 and not job.restart]
     if failures:
-        limit = conf.read("test_times").whole("GATE_FAILURE_LOG_KIB") * 1024
+        limit = conf.read("test_times").whole("gate_failure_log_kib") * 1024
         for module, job in failures:
             data = job.output.encode("utf-8")
             cut = max(0, len(data) - limit)
@@ -387,6 +424,7 @@ def keep_failure_logs(record_id: str, host: str, epoch: float, modules: Sequence
 
 def write_gate_run(run: GateRun, executions: Sequence[Execution]) -> None:
     """Append one gate record without failing the caller."""
+    row_written = False
     try:
         # This import keeps gate_record free of an import cycle with index.py.
         from scripts.buildlog import record, store
@@ -397,9 +435,207 @@ def write_gate_run(run: GateRun, executions: Sequence[Execution]) -> None:
                                 "id": record.new_id(host, epoch), "host": host, **run,
                                 "tests_run": sum(module["tests_run"] for module in run["modules"])}
         keep_failure_logs(entry["id"], host, epoch, run["modules"], executions)
-        store.append_line(store.host_file(host, epoch), entry)
+        with store.locked_append(store.host_file(host, epoch)) as handle:
+            store.append_locked(handle, entry)
+            row_written = True
     except Exception as error:
+        if row_written:
+            _report_record_error("gate run sync failed", error)
+            return
         report_not_written(error)
+        if "pid" in run and "suite_folders" in run and run["suite_folders"] and "end" in run:
+            end: GateFolderEnd = {"pid": run["pid"], "suite_folders": run["suite_folders"], "end": run["end"]}
+            if "process_start" in run:
+                end["process_start"] = run["process_start"]
+            if "boot_id" in run:
+                end["boot_id"] = run["boot_id"]
+            write_gate_folder_event(end, report_failure=False)
+
+
+def write_gate_folder_event(event: GateFolderStart | GateFolderEnd, *, report_failure: bool = True) -> None:
+    """Append a folder start or an end without timing history."""
+    kind = "gate_folder_start" if "folder" in event else "gate_folder_end"
+    try:
+        from scripts.buildlog import record, store
+
+        epoch = time.time()
+        host = store.host_name()
+        store.append_line(store.host_file(host, epoch), {
+            "kind": kind, "v": record.RECORD_VERSION, "id": record.new_id(host, epoch),
+            "host": host, "at": store.utc_iso(epoch), **event,
+        })
+    except Exception as error:
+        if report_failure:
+            report_not_written(error, record_name=kind)
+
+
+@dataclass(frozen=True)
+class _GateLeaseOwner:
+    """Identify a process on one boot."""
+
+    pid: int
+    process_start: str
+    boot_id: str
+
+
+def _lease_owner(fields: Mapping[str, object]) -> _GateLeaseOwner | None:
+    pid, start, boot = fields.get("pid"), fields.get("process_start"), fields.get("boot_id")
+    if type(pid) is int and pid > 0 and isinstance(start, str) and start and isinstance(boot, str) and boot:
+        return _GateLeaseOwner(pid, start, boot)
+    return None
+
+
+GateFolderOutcome = GateEnd | Literal["running", "killed", "no record"]
+
+
+class GateFolderStatus(TypedDict):
+    folder: str
+    pid: int | None
+    sha: NotRequired[str]
+    step: NotRequired[str]
+    end: GateFolderOutcome
+
+
+class _FolderLogChanged(OSError):
+    def __init__(self, path: Path) -> None:
+        super().__init__(f"log changed during the read ({str(path)!r})")
+
+
+def _folder_log_rows(path: Path) -> Iterator[dict[str, object]]:
+    """Read the complete prefix of a log without holding a lock."""
+    try:
+        handle = path.open("rb")
+    except FileNotFoundError:
+        return
+    with handle:
+        descriptor = handle.fileno()
+        before = os.fstat(descriptor)
+        remaining = before.st_size
+        # Log writers can cut the unfinished tail. Each observed newline protects its prefix.
+        while remaining:
+            offset = max(0, remaining - io.DEFAULT_BUFFER_SIZE)
+            block = os.pread(descriptor, remaining - offset, offset)
+            if len(block) != remaining - offset:
+                raise _FolderLogChanged(path)
+            if (newline := block.rfind(b"\n")) >= 0:
+                remaining = offset + newline + 1
+                break
+            remaining = offset
+        had_unfinished_tail = remaining < before.st_size
+        while remaining:
+            line = handle.readline(remaining)
+            if not line.endswith(b"\n"):
+                raise _FolderLogChanged(path)
+            remaining -= len(line)
+            try:
+                row = cast(object, json.loads(line.decode("utf-8")))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if isinstance(row, dict):
+                yield cast(dict[str, object], row)
+        try:
+            named = path.stat()
+        except FileNotFoundError as error:
+            raise _FolderLogChanged(path) from error
+        after = os.fstat(descriptor)
+        if ((named.st_dev, named.st_ino) != (before.st_dev, before.st_ino)
+                or min(named.st_size, after.st_size) < before.st_size
+                or (had_unfinished_tail and after.st_mtime_ns != before.st_mtime_ns)):
+            raise _FolderLogChanged(path)
+
+
+def _matches_leased_folder(folder: Path, fields: Mapping[str, object]) -> bool:
+    device, inode = fields.get("device"), fields.get("inode")
+    if type(device) is not int or type(inode) is not int:
+        return False
+    try:
+        info = folder.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and (device, inode) == (info.st_dev, info.st_ino)
+
+
+def gate_folder_status(root: Path) -> list[GateFolderStatus]:
+    """Join direct suite folders to the local host log without changing either."""
+    from scripts.buildlog import store
+    from scripts.lib.build_folders import gate_folder_lease_fields
+
+    root = root.expanduser().resolve()
+    statuses: list[GateFolderStatus] = []
+    candidates: dict[tuple[str, _GateLeaseOwner], GateFolderStatus] = {}
+    for folder in sorted(root.iterdir()):
+        if not folder.name.startswith(("g-", "t-")) or folder.is_symlink() or not folder.is_dir():
+            continue
+        try:
+            fields = gate_folder_lease_fields(folder, root)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as error:
+            print(f"cannot read the lease for {folder}: {error}", file=sys.stderr)
+            fields = {}
+        pid = fields.get("pid")
+        status: GateFolderStatus = {"folder": str(folder), "pid": pid if type(pid) is int else None, "end": "no record"}
+        statuses.append(status)
+        owner = _lease_owner(fields)
+        if owner is not None and _matches_leased_folder(folder, fields):
+            candidates[str(folder), owner] = status
+    if not candidates:
+        return statuses
+
+    current_boot = ""
+    with suppress(OSError, ValueError):
+        current_boot = boot_identity()
+    live: set[_GateLeaseOwner] = set()
+    for owner in {owner for _, owner in candidates}:
+        if owner.boot_id == current_boot:
+            start = process_start(owner.pid)
+            if isinstance(start, Started) and start.start == owner.process_start:
+                live.add(owner)
+
+    ends: dict[tuple[str, _GateLeaseOwner], GateEnd] = {}
+    host_logs = store.root() / store.host_name()
+    for path in sorted(host_logs.glob("[0-9][0-9][0-9][0-9]-[0-9][0-9].jsonl")):
+        for row in _folder_log_rows(path):
+            kind = row.get("kind")
+            if kind not in ("gate_folder_start", "gate_run", "gate_folder_end"):
+                continue
+            owner = _lease_owner(row)
+            if owner is None:
+                continue
+            if kind == "gate_folder_start":
+                folder, sha, step = row.get("folder"), row.get("sha"), row.get("step")
+                if isinstance(folder, str) and isinstance(sha, str) and isinstance(step, str):
+                    if (candidate := candidates.get((folder, owner))) is not None:
+                        candidate.update(sha=sha, step=step)
+            else:
+                folders, end = row.get("suite_folders"), row.get("end")
+                if isinstance(folders, list) and end in ("normal", "red", "sigterm"):
+                    for folder in cast(list[object], folders):
+                        if isinstance(folder, str) and (folder, owner) in candidates:
+                            ends[folder, owner] = end
+    for key, candidate in candidates.items():
+        if "sha" not in candidate:
+            continue
+        if (end := ends.get(key)) is not None:
+            candidate["end"] = end
+            continue
+        candidate["end"] = "running" if key[1] in live else "killed"
+    return statuses
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Read suite folders and their gate outcomes.")
+    _ = parser.add_argument("root", type=Path, help="suite parent")
+    args = parser.parse_args(argv)
+    try:
+        for status in gate_folder_status(cast(Path, args.root)):
+            print(json.dumps(status))
+    except (OSError, ValueError) as error:
+        print(f"gate folder status: {error}", file=sys.stderr)
+        return 1
+    return 0
 
 
 @dataclass(frozen=True)
@@ -424,6 +660,42 @@ class ReadGateTimeLimit:
 READ_GATE_TIME_LIMIT: Final = ReadGateTimeLimit()
 
 
+class _GateHistoryMedian:
+    """Take the median of the selected wall times at their stored precision."""
+
+    def __init__(self) -> None:
+        self.walls: list[float] = []
+
+    def step(self, wall_s: float) -> None:
+        self.walls.append(float(wall_s))
+
+    def finalize(self) -> float:
+        return statistics.median(self.walls)
+
+
+# The indexer copies the run's start time and ID into each module row.
+_TARGETED_GATE_HISTORY_SQL = """WITH RECURSIVE requested AS MATERIALIZED (
+    SELECT key AS position, json_extract(value, '$[0]') AS suite, json_extract(value, '$[1]') AS module
+    FROM json_each(:keys)
+), history(position, median) AS (
+    VALUES (-1, 0.0)
+    UNION ALL
+    SELECT requested.position, (
+        SELECT gate_history_median(wall_s) FROM (
+            SELECT m.wall_s FROM gate_modules AS m
+            CROSS JOIN gate_runs AS r ON r.id = m.run_id
+            WHERE m.suite = requested.suite AND m.module = requested.module
+              AND m.status = 0 AND m.restart = '' AND m.wall_s > 0
+              AND r.vcpus = :vcpus AND r.status = 0 AND r.aborted = 0 AND r.selection != 'reused'
+            ORDER BY m.started_at DESC, m.run_id DESC, m.attempt DESC LIMIT :count
+        )
+    )
+    FROM history JOIN requested ON requested.position = history.position + 1
+    WHERE history.median IS NOT NULL
+)
+SELECT position, median FROM history WHERE position >= 0"""
+
+
 def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequence[str],
                        jobs: int, targeted: bool) -> GateTimeLimit | NoGateTimeLimit:
     """Use passing records from the same vCPU count and the configured history size.
@@ -432,31 +704,58 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
     shared natedev run with the same vCPU count runs fewer jobs and takes longer.
     A full run counts only when it ran test modules: a run of the type check alone is shorter.
     """
-    factor = conf.read("merge_gate").number("GATE_TIME_LIMIT_FACTOR")
-    count = conf.read("test_times").whole("TOP_RUNS")
+    factor = conf.read("gate").number("gate_time_limit_factor")
+    count = conf.read("test_times").whole("slowest.claude_commands.runs")
     if not targeted:
         walls = [float(row[0]) for row in cast(list[tuple[float]], connection.execute(
             """SELECT wall_s FROM gate_runs
                WHERE vcpus = ? AND max_jobs = ? AND status = 0 AND aborted = 0
-                 AND selection = 'full' AND step = 'merge-gate' AND wall_s > 0 AND modules_run > 0
+                 AND selection = 'full' AND step = 'gate' AND wall_s > 0 AND modules_run > 0
                ORDER BY started_at DESC, id DESC LIMIT ?""", (vcpus, jobs, count)).fetchall())]
         if walls:
             return GateTimeLimit(factor * statistics.median(walls))
         return NoGateTimeLimit(f"no passing full gate history for {vcpus} vCPUs at {jobs} jobs")
+    names = [path.removeprefix("scripts/") for path in modules]
+    keys = [name.split("/", 1) for name in names]
+    # SQLite accepts a float result. The type stub permits only int here.
+    connection.create_aggregate("gate_history_median", 1, _GateHistoryMedian)  # pyright: ignore[reportArgumentType]
+    rows = dict(cast(list[tuple[int, float | None]], connection.execute(
+        _TARGETED_GATE_HISTORY_SQL, {"vcpus": vcpus, "count": count, "keys": json.dumps(keys)}).fetchall()))
     medians: list[float] = []
-    for path in modules:
-        name = path.removeprefix("scripts/")
-        suite, module = name.split("/", 1)
-        walls = [float(row[0]) for row in cast(list[tuple[float]], connection.execute(
-            """SELECT m.wall_s FROM gate_modules m JOIN gate_runs r ON r.id = m.run_id
-               WHERE r.vcpus = ? AND r.status = 0 AND r.aborted = 0
-                 AND r.selection != 'reused' AND m.status = 0 AND m.restart = ''
-                 AND m.suite = ? AND m.module = ? AND m.wall_s > 0
-               ORDER BY r.started_at DESC, r.id DESC, m.attempt DESC LIMIT ?""",
-            (vcpus, suite, module, count)).fetchall())]
-        if not walls:
+    for position, name in enumerate(names):
+        median = rows[position]
+        if median is None:
             return NoGateTimeLimit(f"no passing module history for {name} on {vcpus} vCPUs")
-        medians.append(statistics.median(walls))
+        medians.append(median)
     if medians:
         return GateTimeLimit(factor * max(max(medians), sum(medians) / jobs))
     return NoGateTimeLimit(f"no passing module history for {vcpus} vCPUs")
+
+
+_MODULE_SECONDS_SQL = """SELECT requested.suite || '/' || requested.module, (
+    SELECT gate_history_median(wall_s) FROM (
+        SELECT m.wall_s FROM gate_modules AS m
+        WHERE m.suite = requested.suite AND m.module = requested.module
+          AND m.status = 0 AND m.restart = '' AND m.wall_s > 0 AND m.src LIKE :source
+        ORDER BY m.started_at DESC, m.run_id DESC, m.attempt DESC LIMIT :count
+    )
+)
+FROM (SELECT json_extract(value, '$[0]') AS suite, json_extract(value, '$[1]') AS module FROM json_each(:keys)) AS requested"""
+
+
+def module_seconds(connection: sqlite3.Connection, modules: Sequence[str], place: str) -> dict[str, float]:
+    """Give each module its median passing wall time from the runs of one build log place.
+
+    The gate starts the slowest recorded module first. A module with no passing history is absent.
+    """
+    count = conf.read("test_times").whole("slowest.claude_commands.runs")
+    keys = [path.removeprefix("scripts/").split("/", 1) for path in modules]
+    # SQLite accepts a float result. The type stub permits only int here.
+    connection.create_aggregate("gate_history_median", 1, _GateHistoryMedian)  # pyright: ignore[reportArgumentType]
+    rows = cast(list[tuple[str, float | None]], connection.execute(
+        _MODULE_SECONDS_SQL, {"source": f"{place}/%", "count": count, "keys": json.dumps(keys)}).fetchall())
+    return {key: seconds for key, seconds in rows if seconds is not None}
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

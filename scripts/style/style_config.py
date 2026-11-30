@@ -10,7 +10,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import cast, get_args
 
-from scripts.production import production_doc, staff
+from scripts.production import production_doc, session_staff, staff
 from scripts.lib import conf
 from scripts.style import rules
 
@@ -149,8 +149,8 @@ def read_config(doc: Path) -> StyleRepositoryConfig:
     try:
         lines = doc.read_text(encoding="utf-8").splitlines()
         assignments = _assignments(lines)
-        receiving_branch = production_doc.production_field(lines, "Merge branch")
-        checkout = Path(production_doc.production_field(lines, "Showrunner checkout")).expanduser().resolve()
+        location = session_staff.production_merge_git(doc, lines)
+        checkout, receiving_branch = location.folder, location.branch
         if production_doc.optional_field(lines, "Kind") == production_doc.FieldPresent("style"):
             branch_point = production_doc.production_field(lines, "Branch point").removeprefix("refs/heads/")
             route = StyleShowrunnerRoute(receiving_branch, branch_point, doc, checkout)
@@ -159,6 +159,15 @@ def read_config(doc: Path) -> StyleRepositoryConfig:
         return StyleRepositoryConfig(assignments, route)
     except (OSError, UnicodeError, production_doc.Refusal) as error:
         raise StyleConfigError(f"{doc}: {error}") from error
+
+
+def proposals_folder(doc: Path) -> Path:
+    """Resolve the proposals folder from the live document."""
+    lines = doc.read_text(encoding="utf-8").splitlines()
+    folder = Path(production_doc.production_field(lines, "Proposals")).expanduser()
+    if folder.is_absolute():
+        return folder
+    return session_staff.showrunner_folder(doc) / folder
 
 
 def config_for_unit(unit: str | staff.StaffRow, record: staff.StaffSnapshot) -> StyleRepositoryConfig:

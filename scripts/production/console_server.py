@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
-from functools import partial
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
@@ -22,7 +21,7 @@ import time
 from scripts.disks import disks_page, measure
 from scripts.lib import conf, file_lock
 from scripts.production import change_review
-from scripts.review_links import accounts_page, change_browser, change_page, console, review_items, review_page, serve
+from scripts.review_links import accounts_page, change_browser, change_page, console, review_page, serve
 
 
 class ReadyPage(TypedDict):
@@ -112,7 +111,6 @@ def configure_legacy_reads() -> None:
         return disks_page.MeasureRequest(disks_page.MeasureStart.CURRENT, generation)
 
     change_page.console_folder = console_folder
-    review_items.read = partial(review_items.read, assign_ids=False)
     disks_page.start_measure = read_measure
 
 
