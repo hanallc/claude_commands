@@ -8697,34 +8697,36 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
             self.assertLess(timed_key, dated_key)
 
     def test_linked_reviews_share_one_current_read_and_link_to_the_review_cards(self) -> None:
-        def change(identity: str, state: review_items.ReviewState) -> review_items.ReviewItem:
+        reviews: list[review_items.ReviewItem] = []
+
+        def change(identity: str, state: review_items.ReviewState = review_items.ReviewState.OPEN,
+                   *, later: bool = False) -> str:
             source = review_items.ChangeSource(self.root / "changes.md", {"#": identity},
                 change_routing.ChangeAssignment(change_routing.ShowrunnerOwnChange(OWNER.id, OWNER.name), self.root / "sdlc.md"),
                 delivery_state.DeliverySlots(delivery_state.NoDelivery(), delivery_state.NoDelivery()))
-            return review_items.ReviewItem("sdlc/" + identity, identity, review_items.ReviewType.CHANGE,
-                OWNER.id, OWNER.id, "Check " + identity, state, review_items.ReviewTimes(NOW, NOW), (), (), source)
+            times = review_items.ReviewTimes(NOW, NOW, NOW + timedelta(days=1)) if later else review_items.ReviewTimes(NOW, NOW)
+            key = "sdlc/" + identity
+            reviews.append(review_items.ReviewItem(key, identity, review_items.ReviewType.CHANGE,
+                OWNER.id, OWNER.id, "Check " + identity, state, times, (), (), source))
+            return key
 
-        ready = (change("C1", review_items.ReviewState.OPEN), change("C2", review_items.ReviewState.OPEN))
-        waiting = change("C3", review_items.ReviewState.WAITING)
-        done = change("C4", review_items.ReviewState.DONE)
-        later = replace(change("C5", review_items.ReviewState.OPEN),
-                        times=review_items.ReviewTimes(NOW, NOW, NOW + timedelta(days=1)))
         question = investigation.file(OWNER.id, "Find the cause", "Why did it stop?", waiting_why='The owner must complete the investigation.')
         _ = investigation.answer(OWNER.id, question.id, "The cause is known.")
         answer = review_items.investigation_items(staff.snapshot())[0]
-        reviews = [*ready, waiting, done, later, answer]
+        waiting, done = review_items.ReviewState.WAITING, review_items.ReviewState.DONE
         cases = (
-            ((ready[0].key, ready[1].key), "2 changes for you"),
-            ((ready[0].key, answer.key), "2 reviews for you"),
-            ((waiting.key, done.key, "missing/C9"), "1 review waiting on others"),
-            ((waiting.key, later.key), "2 reviews waiting on others"),
+            ((change("C1"), change("C2")), "2 changes for you"),
+            ((change("C3"), answer.key), "2 reviews for you"),
+            ((change("C4", waiting), change("C5", done), "missing/C9"), "1 review waiting on others"),
+            ((change("C6", waiting), change("C7", later=True)), "2 reviews waiting on others"),
             ((answer.key,), "1 review for you"),
-            ((done.key,), "Reviews done — decide: close, keep or park"),
-            (("missing/C9",), list_page.REVIEW_UNAVAILABLE),
+            ((change("C8", done),), "Reviews done — decide: close, keep or park"),
+            (("missing/C10",), list_page.REVIEW_UNAVAILABLE),
             ((), ""),
-            ((later.key,), "1 review waiting on others"),
-            ((ready[0].key, waiting.key, done.key), "1 change for you"),
+            ((change("C9", later=True),), "1 review waiting on others"),
+            ((change("C10"), change("C11", waiting), change("C12", done)), "1 change for you"),
         )
+        reviews.append(answer)
         items: list[the_list.ListItem] = []
         for index, (identities, _) in enumerate(cases):
             item = self.add(f"Review group {index}")
@@ -9574,7 +9576,7 @@ window.fetch=async url=>{
         counts_only = list_page.render(root, defer_counts=True, review_records={}).decode()
         stable = self.add("Keep the unchanged row usable")
         changed = the_list.link(MORTY.id, changed.id, ("sdlc/C1",), source="morty")
-        stable = the_list.link(MORTY.id, stable.id, ("sdlc/C1",), source="morty")
+        stable = the_list.link(MORTY.id, stable.id, ("sdlc/C2",), source="morty")
         markup = list_page.render(root, defer_counts=True,
                                   review_records=list_page.LinkedReviewRead.AFTER_RENDER).decode()
         renewed = the_list.update(MORTY.id, changed.id, {"title": "Show the new title"}, source="morty")

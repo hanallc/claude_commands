@@ -52,7 +52,7 @@ class UnitTransferTests(UnitTransferFixture):
             _ = self.git("switch", "-c", "main")
             live = self.giving / "docs/plans" / f"other-production{LIVE_DOCUMENT_SUFFIX}"
             self.write(live, self.production_doc("other", self.receiving)
-                       + f"- **Repository:** `{self.giving}`\n- **{MERGE_CHECKOUT_FIELD}:** `{self.giving}`\n")
+                       + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.receiving}`\n")
             _ = staff.set_doc(receiving.id, staff.LiveDoc("natedev", live))
             refused = self.transfer("apply")
             self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)

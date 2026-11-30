@@ -52,7 +52,7 @@ from scripts.direct.progress_history import load_events  # noqa: E402
 from scripts.lib import urgency, file_lock  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 
-from scripts.production import issues, record_store  # noqa: E402
+from scripts.production import investigation, issues, record_store  # noqa: E402
 from scripts.production.proposals_folder import owner_docs, scope_docs  # noqa: E402
 from scripts.production import change_routing, delivery_state, session_staff, showrunner_tree, showrunners, staff, unit_config, unit_lookup
 from scripts.production.production_doc import (
@@ -306,13 +306,13 @@ def _reviewed_merge_refs_by_doc(repo: Path, productions: Callable[[], Iterable[P
     refs: dict[Path, str] = {}
     for doc in docs:
         try:
-            lines = doc.read_text(encoding="utf-8").splitlines()
             if list_path(doc, record=record) is None:
                 continue
-            where = Path(production_field(lines, "Repository")).expanduser()
-            if common_git_directory(where) != common:
+            lines = doc.read_text(encoding="utf-8").splitlines()
+            location = session_staff.production_merge_git(doc, lines)
+            if common_git_directory(location.repository) != common:
                 continue
-            branch = production_field(lines, "Merge branch")
+            branch = location.branch
             if f"refs/remotes/origin/{branch}" in available:
                 refs[doc] = f"origin/{branch}"
         except (OSError, UnicodeError, ValueError, Refusal, ChangeReviewError):
@@ -1080,14 +1080,10 @@ def _join_list_changes(source: Path, destination: Path, root: Path, *, backup: b
     updates.update(_joined_row_files(joined.names, report))
     retained = joined.names.rows[source]
     incoming = joined.names.rows[destination]
-    duplicate_rows = set(retained.values()).intersection(incoming.values())
-    moved_rows = set(retained.values()) | {current for previous, current in incoming.items() if current != previous}
     prefix = joined.names.destination_key
-    primary = {prefix + row["#"]: row[ITEM] for row in _changes(joined.text)
-               if row["#"] in moved_rows and row.get(ITEM)}
-    original_keys = {prefix + current: f"{_owner(source)}/{previous}" for previous, current in retained.items()
-                     if current in duplicate_rows}
-    updates.update(_list_items_api().remap_change_item_keys(joined.names, primary, original_keys, locks))
+    original_keys = {prefix + current: prefix + previous for previous, current in incoming.items() if previous != current}
+    original_keys.update({prefix + current: f"{_owner(source)}/{previous}" for previous, current in retained.items()})
+    updates.update(_list_items_api().remap_change_item_keys(joined.names, original_keys, locks))
     updates[destination] = joined.text.encode()
     if backup or new is not None:
         stamp = datetime.now().strftime("%Y%m%dT%H%M%S%f")
@@ -2036,23 +2032,19 @@ class Tree:
             if isinstance(paths, EnrolledReviewCheckouts):
                 repositories = paths.repositories
             else:
-                legacy: list[Path] = []
                 try:
-                    legacy.append(Path(production_field(lines, "Repository")).expanduser())
+                    location = session_staff.showrunner_git(doc)
                 except Refusal:
-                    pass
-                try:
-                    legacy.append(session_staff.showrunner_folder(doc))
-                except Refusal:
-                    pass
-                repositories = tuple(legacy)
+                    continue
+                repositories = tuple(dict.fromkeys((location.repository, location.folder)))
+            try:
+                branch = session_staff.production_merge_git(doc, lines).branch
+            except Refusal:
+                continue
             for repo in repositories:
                 if repo not in self.repos:
                     self.repos.append(repo)
-                try:
-                    _ = self.targets.setdefault((repo, production_field(lines, "Merge branch")), doc)
-                except Refusal:
-                    pass
+                _ = self.targets.setdefault((repo, branch), doc)
 
     def landed_on(self, repo: Path, sha: str) -> Path | None:
         """The production whose merge branch has the commit on its first-parent line: where it merged.
@@ -2185,12 +2177,13 @@ class _ListItemsAPI(Protocol):
 
     def add_change_item(self, title: str, *, owner: staff.StaffId, review_key: str, source: str) -> str: ...
 
-    def file_change_verdict_report(self, identity: str, key: str, words: str, *, title: str) -> object: ...
+    def file_change_verdict_report(self, saved_identity: str, key: str, words: str, *, title: str
+                                   ) -> investigation.ListDestination | investigation.NoListDestination: ...
 
     def apply_linked_change_fault(self, keeper: staff.StaffId, identity: str, key: str, attempt: str, words: str) -> None: ...
 
     def remap_change_item_keys(self, names: change_routing.ListRowRemap,
-                               primary: Mapping[str, str], original_keys: Mapping[str, str],
+                               original_keys: Mapping[str, str],
                                locks: ExitStack | None) -> dict[Path, bytes]: ...
 
 
@@ -2352,11 +2345,20 @@ def backfill_items(paths: Sequence[Path], repo: Path) -> list[str]:
     return report
 
 
+def split_row_key(key: str) -> tuple[str, str] | None:
+    """Read the owner and row from a change review key."""
+    owner, separator, row = key.rpartition("/")
+    if not separator or not owner or "/" in owner or not _NUMBER.fullmatch(f"| {row} |"):
+        return None
+    return owner, row
+
+
 def linked_item(key: str) -> str:
     """Read the primary List item saved with a change review key."""
-    owner, separator, row = key.rpartition("/")
-    if not separator or not owner or "/" in owner or not _NUMBER.match(f"| {row} |"):
+    parts = split_row_key(key)
+    if parts is None:
         return ""
+    owner, row = parts
     folder = change_routing.lists_directory_if_configured()
     if folder is None:
         return ""
@@ -2732,12 +2734,15 @@ def _verdict_write(
             cells[IMAGE] = ""
         if superseded:
             append_row_review_log(cells, review_events.ReviewLog(datetime.now(user_zone()), "nate", superseded))
-        _move_to_reviewed(path, lines, cells, verdict, day)
-        if file_linked_report and (identity := _plain(cells.get(ITEM, ""))):
+        if file_linked_report:
             outcome, _, words = verdict.partition(":")
             if outcome.strip().casefold() == "not works":
                 title = " ".join(_plain(cells.get("Change", "")).split())
-                _ = _list_items_api().file_change_verdict_report(identity, f"{_owner(path)}/{row}", words.strip(), title=title)
+                destination = _list_items_api().file_change_verdict_report(
+                    _plain(cells.get(ITEM, "")), f"{_owner(path)}/{row}", words.strip(), title=title)
+                if isinstance(destination, investigation.ListDestination):
+                    cells[ITEM] = f"L{destination.number}"
+        _move_to_reviewed(path, lines, cells, verdict, day)
         return VerdictRecorded(row_merge(cells))
 
     def after() -> None:
@@ -3026,6 +3031,18 @@ def record_review_log(path: Path, row: str, words: str, production: Path, who: s
     _edit(path, production, now.date(), lambda lines: _append_review_log(
         path, lines, row, event, legacy=legacy, before=before),
           lambda _: f"review {row}")
+
+
+def save_item_link(path: Path, row: str, identity: str, production: Path) -> None:
+    """Save the item that holds the pending row's review key."""
+    def write(lines: list[str]) -> None:
+        _add_column(path, lines, SECTION, ITEM)
+        columns, index = _to_review(path, lines, row)
+        cells = dict(zip(columns, _cells(lines[index])))
+        cells[ITEM] = _cell(identity)
+        lines[index] = _row(path, columns, cells) + "\n"
+
+    _edit(path, production, today(), write, lambda _: f"link {row} to {identity}")
 
 
 def set_row_kind(path: Path, row: str, kind: str, production: Path) -> str:
@@ -4235,7 +4252,8 @@ def _run(options: CommandLine) -> int:
             selection = (CompletedStep(_words("merged", options.merged), _words("step", options.step))
                          if options.action == "live" else ReadinessScan())
             production = production_doc(options.production)
-            branch = options.merge_branch or production_field(production.read_text(encoding="utf-8").splitlines(), "Merge branch")
+            branch = options.merge_branch or session_staff.production_merge_git(
+                production, production.read_text(encoding="utf-8").splitlines()).branch
             rows = list_ready(Path(options.repo), production, branch,
                               review_list=Path(options.list).expanduser() if options.list else None,
                               selection=selection)
@@ -4269,7 +4287,7 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("--hold", action="append")
     try:
         return _run(cast(CommandLine, parser.parse_args(argv)))
-    except (ChangeReviewError, OSError, ValueError) as error:
+    except (ChangeReviewError, OSError, Refusal, ValueError) as error:
         print(error, file=sys.stderr)
         return 1
 

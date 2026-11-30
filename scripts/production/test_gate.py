@@ -1690,8 +1690,10 @@ gate.run_gate_suites = fail_suites
                       result.stderr)
 
     def test_a_production_without_a_list_still_merges_a_checkpoint_with_its_line(self) -> None:
-        doc = self.root / "production.md"
-        self.write(doc, "# p\n\n- **Merge branch:** `integration`\n")
+        doc = self.checkout / "production.md"
+        with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+            _ = stream.write(f"\n/{doc.name}\n")
+        self.write(doc, "# Production\n")
         _ = self.review_producer(doc)
         checkpoint = self.checkpoint_commit("checkpoint(fixture): grid fades\n\nChange-Review: none — the gate script")
         result = self.run_gate("--promote", "--production", "fixture-showrunner", checkpoint=checkpoint)

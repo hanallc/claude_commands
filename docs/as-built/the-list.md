@@ -34,7 +34,9 @@ If List filing fails, the user can submit the verdict again.
 The source key identifies one List report across retries.
 A change review row stores its primary List item number in its Item cell.
 The change review writer saves the row key in that item's `reviews` field.
-When publication creates an item, the same List write removes its review key from other items.
+A change review row key belongs to at most one List item.
+When a writer assigns that key, the same List write removes it from all other items.
+When a Review action files on the new holder, it updates the saved `Item` cell.
 A join records that it moved the List links for an old key.
 Publication can then reuse a link added after the join.
 The link can point to an open or Closed item.
