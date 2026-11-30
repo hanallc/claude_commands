@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from scripts.production import staff
 
 NO_READ_DEADLINE = 2**63 - 1
-REVIEW_COUNTS_VERSION = "review-counts=5"
+REVIEW_CACHE_FORMAT = "review-cache=2"
 
 
 class RenderSources:
@@ -112,13 +112,20 @@ def read_branch(payload: dict[str, object], pwd: str, role: str) -> RenderRead[s
     return RenderRead(current_branch(payload, pwd, sources) if role == "unit-director" else "", sources)
 
 
-def read_adhoc(session_id: str) -> RenderRead[str]:
+def read_adhoc(session_id: str, members: staff.StaffSnapshot) -> RenderRead[str]:
+    """The review count of the session, named by the staff id in the record this render already read."""
     sources = RenderSources()
     value = ""
     if session_id and Path(session_id).name == session_id and not session_id.startswith("."):
+        from scripts.message import review_hold
         from scripts.statusline import adhoc_items
 
-        path = Path.home() / ".local/state/adhoc_review" / session_id
+        row = members.by_current_session(session_id)
+        try:
+            path = review_hold.count_file(review_hold.ReviewKey(session_id if row is None else str(row.id)))
+        except ValueError:
+            sources.complete = False
+            return RenderRead(value, sources)
         sources.watch(path)
         try:
             value = adhoc_items.read_row(path)
@@ -194,14 +201,14 @@ def state_directory() -> Path:
 
 
 def cached_review_row(cache: Path, source: str, sources: RenderSources, *, allow_stale: bool = False) -> str | None:
-    """Read a Review row from the current count version."""
+    """Read a Review row with the current format tag."""
     try:
         with cache.open(encoding="utf-8") as stored:
             observed = os.fstat(stored.fileno())
             lines = stored.read().splitlines()
     except (OSError, UnicodeError):
         return None
-    if len(lines) < 3 or lines[-1] != REVIEW_COUNTS_VERSION:
+    if len(lines) < 3 or lines[-1] != REVIEW_CACHE_FORMAT:
         return None
     if allow_stale:
         return lines[0]
@@ -396,7 +403,7 @@ def render_status(*, remote: bool) -> None:
     pwd = next((value for option, name, value in zip(sys.argv, sys.argv[1:], sys.argv[2:])
                 if option == "--arg" and name == "pwd"), os.getcwd())
     branch = read_branch(payload, pwd, role)
-    adhoc = read_adhoc(session_id)
+    adhoc = read_adhoc(session_id, members.value)
     actions = read_actions(remote=remote)
     if actions.value.refresh_due:
         from scripts.lib import conf

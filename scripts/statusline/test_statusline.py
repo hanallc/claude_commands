@@ -909,10 +909,10 @@ class ForYouStatusTests(unittest.TestCase):
 
     def test_review_and_for_you_show_separate_rows_with_both_rebuilds(self) -> None:
         rebuilds = rebuild_row.rebuild_names(("natedev", "mac", "natedev"))
-        lines = status_lines({"session_id": "sid"}, counts="sid Review: 1 question, 2 changes, 1 investigation",
+        lines = status_lines({"session_id": "sid"}, counts="sid Review: 1 question, 2 changes",
                              adhoc="3 adhoc items", for_you="0", rebuild=rebuilds)
         plain = [ANSI.sub("", line) for line in lines]
-        self.assertIn("Review: 3 adhoc items, 1 question, 2 changes, 1 investigation", plain)
+        self.assertIn("Review: 3 adhoc items, 1 question, 2 changes", plain)
         self.assertIn("For you: rebuild natedev, rebuild mac", plain)
 
     def test_rebuild_and_other_action_share_the_for_you_row(self) -> None:
@@ -1203,7 +1203,7 @@ class RoleTests(ConfiguredShellTests):
         for row in rows:
             source = f"source=unit:{row.id}\n" if row.kind == "unit" else ""
             _ = (folder / row.id).write_text(
-                f"\n9999999999\n{source}{assignment.REVIEW_COUNTS_VERSION}\n", encoding="utf-8")
+                f"\n9999999999\n{source}{assignment.REVIEW_CACHE_FORMAT}\n", encoding="utf-8")
 
     def first_line(self, session_id: str = "aaaa-1111", **marks: str) -> str:
         return ANSI.sub("", self.command_lines({"session_id": session_id}, **marks)[0])
@@ -1240,11 +1240,11 @@ class RoleTests(ConfiguredShellTests):
         state = self.home / ".local/state/showrunner"
         self.seed_empty_counts(record, state)
         _ = (state / "counts" / UNIT.id).write_text(
-            f"Review: 2 questions\n9999999999\nsource=unit:{UNIT.id}\n{assignment.REVIEW_COUNTS_VERSION}\n",
+            f"Review: 2 questions\n9999999999\nsource=unit:{UNIT.id}\n{assignment.REVIEW_CACHE_FORMAT}\n",
             encoding="utf-8")
         self.timer(f"showrunner-{OWNER.id}", f"session:{OWNER.current_session}")
         _ = (state / "counts" / OWNER.id).write_text(
-            f"Review: 3 proposals\n9999999999\n{assignment.REVIEW_COUNTS_VERSION}\n", encoding="utf-8")
+            f"Review: 3 proposals\n9999999999\n{assignment.REVIEW_CACHE_FORMAT}\n", encoding="utf-8")
         seed_rebuild_cache(self.home, self.runtime / "config/statusline.conf", "rebuild mac")
         (self.home / ".git").mkdir()
         _ = (self.home / ".git/HEAD").write_text("ref: refs/heads/cached-branch\n", encoding="utf-8")
@@ -1427,7 +1427,7 @@ class RoleTests(ConfiguredShellTests):
                         requested_by="sdlc", reason="Login", waits="Release", concerns="console", dedupe_key="access")
                 elif reason == "review":
                     _ = (state / "counts" / UNIT.id).write_text(
-                        f"Review: 5 proposals\n9999999999\nsource=unit:{UNIT.id}\n{assignment.REVIEW_COUNTS_VERSION}\n",
+                        f"Review: 5 proposals\n9999999999\nsource=unit:{UNIT.id}\n{assignment.REVIEW_CACHE_FORMAT}\n",
                         encoding="utf-8")
                 elif reason == "branch":
                     _ = (self.home / ".git/HEAD").write_text("ref: refs/heads/updated-branch\n", encoding="utf-8")
@@ -1455,6 +1455,15 @@ class RoleTests(ConfiguredShellTests):
                 for identity in ("other-session", ""):
                     other = self.command_lines({"session_id": identity}, shell=shell)
                     self.assertNotIn("Review:", "\n".join(other))
+
+    def test_a_cleared_session_shows_the_count_kept_under_its_staff_id(self) -> None:
+        cleared = replace(UNIT, current_session=staff.StaffId("4f1d2c3b-5a69-4e7f-8d0c-1b2a3c4d5e6f"))
+        _ = self.write_staff(OWNER, cleared, WORKER)
+        path = self.home / ".local/state/adhoc_review" / UNIT.id
+        path.parent.mkdir(parents=True)
+        _ = path.write_text("3", encoding="utf-8")
+        lines = self.command_lines({"session_id": cleared.current_session})
+        self.assertIn("Review: 3 adhoc items", [ANSI.sub("", line) for line in lines])
 
     def test_shell_rejects_a_cached_branch_when_a_parent_git_link_appears(self) -> None:
         parent = self.home / "parent"
@@ -1952,12 +1961,14 @@ class CountsRowTests(ConfiguredShellTests):
                       followups=[{"followup": "Check the layout", "reply": "The layout fits."}])
         _ = path.write_text(f"{header}registration: {json.dumps(fields)}\n{body}")
         self.cache.parent.mkdir(parents=True, exist_ok=True)
-        _ = self.cache.write_text(f"Review: 1 question\n9999999999\n{path}\n")
+        for old_tag in ("", "review-cache=1\n", "review-counts=5\n"):
+            with self.subTest(old_tag=old_tag):
+                _ = self.cache.write_text(f"Review: 1 question\n9999999999\n{path}\n{old_tag}")
 
-        self.assertFalse(any(line.startswith("Review:") for line in self.lines()))
-        line, due, *sources = self.cache.read_text().splitlines()
-        self.assertEqual((line, due), ("", ""))
-        self.assertEqual(sources[-1], assignment.REVIEW_COUNTS_VERSION)
+                self.assertFalse(any(line.startswith("Review:") for line in self.lines()))
+                line, due, *sources = self.cache.read_text().splitlines()
+                self.assertEqual((line, due), ("", ""))
+                self.assertEqual(sources[-1], assignment.REVIEW_CACHE_FORMAT)
 
     def test_each_count_in_the_row_is_bold_inside_its_fixture_color(self) -> None:
         _ = self.ledger.write_text("- 2026-10-16 Idea (idea.md) — proposed\n", encoding="utf-8")
@@ -2004,7 +2015,15 @@ class CountsRowTests(ConfiguredShellTests):
                 item = investigation.mark_read(owner.id, item.id)
             return item
 
-    def test_investigations_count_the_showrunner_and_its_units_only(self) -> None:
+    def test_a_producer_with_only_an_answered_investigation_has_no_review_row(self) -> None:
+        record = self.home / ".local/state/staff/staff.json"
+        _ = record.write_text(staff_text(PRODUCER), encoding="utf-8")
+        _ = self.file_investigation(PRODUCER, answered=True)
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.assertFalse(any(line.startswith("Review:") for line in self.lines(PRODUCER.current_session, shell=shell)))
+
+    def test_footer_omits_investigations_for_a_showrunner_unit_and_producer(self) -> None:
         doc = self.home / "docs/plans/show-production.md"
         child = replace(OWNER, id=staff.StaffId("8895d721-c144-467b-a5c6-3de002566337"), name="child",
                         parent=staff.ReportsTo(OWNER.id), current_session=staff.StaffId("8895d721-c144-467b-a5c6-3de002566337"))
@@ -2019,16 +2038,16 @@ class CountsRowTests(ConfiguredShellTests):
             _ = self.file_investigation(excluded, answered=True)
         for shell in SHELLS:
             with self.subTest(shell=shell):
-                self.assertEqual(self.lines(shell=shell)[-1], "Review: 2 investigations")
-                self.assertEqual(self.lines(UNIT.current_session, shell=shell)[-1], "Review: 1 investigation")
-                self.assertEqual(self.lines(PRODUCER.current_session, shell=shell)[-1], "Review: 1 investigation")
+                for identity in (OWNER.current_session, UNIT.current_session, PRODUCER.current_session):
+                    with self.subTest(session=identity):
+                        self.assertFalse(any(line.startswith("Review:") for line in self.lines(identity, shell=shell)))
         sources = self.cache.read_text().splitlines()[2:]
         state = self.home / ".local/state/showrunner"
-        self.assertIn(str(state / OWNER.id / "investigations"), sources)
-        self.assertIn(str(state / UNIT.id / "investigations"), sources)
+        self.assertNotIn(str(state / OWNER.id / "investigations"), sources)
+        self.assertNotIn(str(state / UNIT.id / "investigations"), sources)
         self.assertNotIn(str(state / child.id / "investigations"), sources)
 
-    def test_investigation_cache_refreshes_for_new_records_and_read_answers(self) -> None:
+    def test_footer_cache_ignores_new_investigation_records_and_read_answers(self) -> None:
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 self.assertFalse(any(line.startswith("Review:") for line in self.lines(shell=shell)))
@@ -2038,32 +2057,33 @@ class CountsRowTests(ConfiguredShellTests):
                 self.assertFalse(any(line.startswith("Review:") for line in self.lines(shell=shell)))
                 self.assertEqual(self.cache.stat().st_mtime_ns, built)
                 other = self.file_investigation(OWNER, answered=True)
-                self.assertEqual(self.lines(shell=shell)[-1], "Review: 1 investigation")
+                self.assertFalse(any(line.startswith("Review:") for line in self.lines(shell=shell)))
                 with patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.home / ".local/state/showrunner")}):
                     _ = investigation.answer(OWNER.id, item.id, "The cause is known.")
                     _ = investigation.mark_read(OWNER.id, item.id)
-                    self.assertEqual(self.lines(shell=shell)[-1], "Review: 1 investigation")
+                    self.assertFalse(any(line.startswith("Review:") for line in self.lines(shell=shell)))
                     _ = investigation.mark_read(OWNER.id, other.id)
                 self.assertFalse(any(line.startswith("Review:") for line in self.lines(shell=shell)))
+                self.assertEqual(self.cache.stat().st_mtime_ns, built)
 
-    def test_investigation_counts_follow_questions_in_the_line(self) -> None:
-        self.assertEqual(footer_counts.counts_line(footer_counts.FooterCounts(questions=1, investigations=2, changes=3)),
-                         "Review: 1 question, 2 investigations, 3 changes")
-        self.assertEqual(footer_counts.total([footer_counts.FooterCounts(investigations=1),
-                                             footer_counts.FooterCounts(investigations=2)]).investigations, 3)
+    def test_questions_precede_changes_in_the_combined_footer_counts(self) -> None:
+        counts = footer_counts.total([footer_counts.FooterCounts(questions=1, changes=3),
+                                      footer_counts.FooterCounts(questions=2)])
+        self.assertEqual(counts.questions, 3)
+        self.assertEqual(footer_counts.counts_line(counts), "Review: 3 questions, 3 changes")
 
-    def test_a_showrunner_without_a_document_counts_and_watches_its_investigations(self) -> None:
+    def test_a_showrunner_without_a_document_ignores_its_investigations(self) -> None:
         _ = (self.home / ".local/state/staff/staff.json").write_text(staff_text(OWNER, UNIT))
         _ = self.file_investigation(UNIT, answered=True)
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 self.assertFalse(any(line.startswith("Review:") for line in self.lines(shell=shell)))
                 item = self.file_investigation(OWNER, answered=True)
-                self.assertEqual(self.lines(shell=shell)[-1], "Review: 1 investigation")
+                self.assertFalse(any(line.startswith("Review:") for line in self.lines(shell=shell)))
                 path = self.home / ".local/state/showrunner" / OWNER.id / "investigations"
                 sources = self.cache.read_text().splitlines()[2:]
-                self.assertIn(str(path), sources)
-                self.assertIn(str(path / f"{item.id}.md"), sources)
+                self.assertNotIn(str(path), sources)
+                self.assertNotIn(str(path / f"{item.id}.md"), sources)
                 (path / f"{item.id}.md").unlink()
 
 
@@ -2105,7 +2125,8 @@ class CountsRowTests(ConfiguredShellTests):
         other_cache = self.cache.with_name(other.id)
         self.cache.parent.mkdir(parents=True, exist_ok=True)
         for cache in (self.cache, other_cache):
-            _ = cache.write_text(f"Review: 99 proposals\n\n{record}\n{doc}\n")
+            source = f"source=unit:{other.id}\n" if cache == other_cache else ""
+            _ = cache.write_text(f"Review: 99 proposals\n\n{record}\n{doc}\n{source}{assignment.REVIEW_CACHE_FORMAT}\n")
             os.utime(cache, ns=(1, 1))
         explicit_session = unit.to_json()
         default_session = explicit_session.copy()
@@ -2162,6 +2183,16 @@ class CountsRowTests(ConfiguredShellTests):
         self.assertEqual(len(self.lines()), 1)
         self.assertEqual(self.cache.read_text(encoding="utf-8").splitlines()[:2], ["", ""])
 
+    def test_an_old_cache_with_investigations_and_no_deadline_shows_no_review_row(self) -> None:
+        self.cache.parent.mkdir(parents=True)
+        record = self.home / ".local/state/staff/staff.json"
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                _ = self.cache.write_text(f"Review: 17 investigations\n\n{record}\n", encoding="utf-8")
+                self.assertFalse(any(line.startswith("Review:") for line in self.lines(shell=shell)))
+                line, due, *_, format_tag = self.cache.read_text(encoding="utf-8").splitlines()
+                self.assertEqual((line, due, format_tag), ("", "", assignment.REVIEW_CACHE_FORMAT))
+
     def test_assignment_refreshes_counts_in_its_process_and_reuses_the_cache(self) -> None:
         from scripts.agents import pane_record
 
@@ -2193,12 +2224,14 @@ class CountsRowTests(ConfiguredShellTests):
                     child.assert_not_called()
                     if reading == "cached":
                         self.assertEqual(sum(call.args[0] == self.cache for call in opened.call_args_list), 1)
-                    for path in self.cache.read_text(encoding="utf-8").splitlines()[2:-1]:
+                    *paths, format_tag = self.cache.read_text(encoding="utf-8").splitlines()[2:]
+                    self.assertEqual(format_tag, assignment.REVIEW_CACHE_FORMAT)
+                    for path in paths:
                         self.assertTrue(Path(path).is_relative_to(self.home), path)
 
             for damage, due in (("text", "damaged"), ("too many digits", "9" * 5000)):
-                _ = self.cache.write_text(
-                    f"Review: 99 questions\n{due}\n{assignment.REVIEW_COUNTS_VERSION}\n", encoding="utf-8")
+                _ = self.cache.write_text(f"Review: 99 questions\n{due}\n{assignment.REVIEW_CACHE_FORMAT}\n",
+                                          encoding="utf-8")
                 before = refresh.call_count
                 with self.subTest(deadline=damage), \
                         patch.object(sys, "stdin", io.StringIO(json.dumps({"session_id": OWNER.current_session}))), \
@@ -2213,13 +2246,15 @@ class CountsRowTests(ConfiguredShellTests):
                     child.assert_not_called()
 
             _ = Path(environment["STAFF_FILE"]).write_text(staff_text(OWNER, UNIT), encoding="utf-8")
-            for owner, writer, expected in (
-                    (UNIT, "write_unit", ""),
-                    (OWNER, "write", f"{OWNER.current_session} Review: 99 questions\n")):
+            current = "Review: 99 questions\n0\n"
+            tag = f"{assignment.REVIEW_CACHE_FORMAT}\n"
+            for owner, writer, cached, expected in (
+                    (UNIT, "write_unit", f"{current}source=unit:{UNIT.id}\n{tag}", ""),
+                    (OWNER, "write", current + tag, f"{OWNER.current_session} Review: 99 questions\n"),
+                    (OWNER, "write", "Review: 17 investigations\n\n", "")):
                 cache = self.cache.with_name(owner.id)
-                _ = cache.write_text(
-                    f"Review: 99 questions\n0\n{assignment.REVIEW_COUNTS_VERSION}\n", encoding="utf-8")
-                with self.subTest(failed_refresh=owner.kind), \
+                _ = cache.write_text(cached, encoding="utf-8")
+                with self.subTest(failed_refresh=owner.kind, row=cached.splitlines()[0]), \
                         patch.object(counts_row, writer, side_effect=staff.StaffRefused("fixture refusal")), \
                         patch.object(sys, "stdin", io.StringIO(json.dumps({"session_id": owner.current_session}))), \
                         patch.object(sys, "argv", ["assignment.py", "--arg", "pwd", str(self.home)]):
@@ -2261,6 +2296,7 @@ class CountsRowTests(ConfiguredShellTests):
                 self.assertEqual(line, "")
                 self.assertEqual(due, str(now + 7))
                 self.assertEqual(sources[:-1], [str(instance / "conf"), str(record)])
+                self.assertEqual(sources[-1], assignment.REVIEW_CACHE_FORMAT)
                 self.assertEqual(self.lines()[-1], "Review: 1 question, 1 proposal")
                 self.assertEqual(cache.read_text(encoding="utf-8").splitlines()[:2],
                                  ["Review: 1 question, 1 proposal", ""])
@@ -2686,9 +2722,9 @@ class CountsRowTests(ConfiguredShellTests):
                     os.utime(path, ns=(source_time, source_time))
                 with patch.dict(os.environ, environment), patch.object(time, "time_ns", return_value=read_started):
                     cache = counts_row.write(instance)
-                line, due, *sources = cache.read_text(encoding="utf-8").splitlines()
-                self.assertEqual((line, due), ("", ""))
-                self.assertEqual(set(sources[:-1]), {str(path) for path in expected})
+                line, due, *sources, format_tag = cache.read_text(encoding="utf-8").splitlines()
+                self.assertEqual((line, due, format_tag), ("", "", assignment.REVIEW_CACHE_FORMAT))
+                self.assertEqual(set(sources), {str(path) for path in expected})
                 built = cache.stat().st_mtime_ns
                 self.assertFalse(any(line.startswith("Review:") for line in self.lines()))
                 self.assertEqual(cache.stat().st_mtime_ns, built)

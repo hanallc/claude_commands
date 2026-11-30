@@ -111,6 +111,9 @@ If the configured owner is unavailable, the corner shows the default recipient.
 An item for a unit goes to its showrunner.
 Showrunner and producer owners receive their items directly.
 The page owner button names the default recipient and opens one shared dialog.
+Settings uses the shared owner corner and New item dialog.
+`page.settings.owner` names morty in the shipped config.
+The New item dialog captures Settings as `/console/settings.html`.
 The dialog offers Bug, Question, Feedback, Proposal, Investigation, Enhancement, and Scheduled.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.
 For a new draft, **To** selects the page owner or the showrunner who receives items for that unit.
@@ -1233,6 +1236,7 @@ The menu has three presets.
 A preset click calculates the deadline and hides the item at once.
 **Pick a date…** shows a calendar and a time field in the same menu.
 Review Later and List Park share the date and time picker in `record_table.py`.
+The shared menu and picker use the width of their contents up to the viewport limit.
 Later presets and date Save send words from the box to the record owner.
 Mark read on an Investigation or Bug sends words from the box to the record owner.
 If delivery fails, the card keeps the words and offers **Retry**.
@@ -2181,6 +2185,8 @@ The server clears that claim without a failure notice.
 If the server cannot start the send for another reason, it clears the claim and logs the error.
 Remove closes the item through `the_list.close` with source `the_list.PAGE_SOURCE`.
 Remove sits at the left edge of the open row above the four-line text box.
+Studio cancels native submission of its feedback forms before the script binds.
+The script blocks clicks in hidden rows and collapsed details.
 Remove saves the exact text from the box as closing words and adds it after the removal line in the notice.
 A blank box uses the short Studio notice and the default closing words.
 Remove accepts a retry if trimming its reason gives the reason in an older receipt.
@@ -2303,6 +2309,12 @@ A Go next-step notice names the item's producer as its recipient.
 The existing sender delivers the notice with its retry and alert rules.
 A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
+Console words use the urgent send route, so they pass a session's review hold.
+A kept message, a queued message, a send with no result header and a busy key leave delivery unconfirmed.
+A question send that stays unconfirmed retries later.
+A Change verdict send that stays unconfirmed after the last try is a failure that alerts.
+A List notice that stays unconfirmed waits for confirmation and recovers.
+A refusal before transport is a failure on every path.
 Tell keeps the parking time.
 Tell moves a Waiting for nate or Delivered item to Working in the same write that saves the feedback.
 Remove hides the item at once and closes it when the save succeeds.
@@ -2348,6 +2360,7 @@ Action messages add box text under `Nate's words:`. An empty box leaves the mess
 For Tell, the recipient is the producer named when the page renders the form.
 For Remove and ordinary Park or Unpark, the recipient of the existing notice is the record keeper.
 Park, Unpark, and Make top priority send words from the box to the producer.
+During a send, Make top priority saves only the priority and is available only if the send keeps the item open.
 For a Mark read notice, the recipient is the item's producer when the notice saves.
 Under the lock, each action checks the request ID against the saved actions.
 A retry of a saved action changes no item fields and saves no second notice.
@@ -2584,7 +2597,9 @@ Each other open item of an active producer has the **Make top priority** button.
 An item of a retired or unknown producer has no priority button or flag.
 `list_page.top_button` places the priority button beside Remove and Mark read in the shared form.
 **Make top priority** posts `top` and replaces the producer's top item.
-The refresh after the save moves the flag and the band.
+The save reply updates the band at once.
+The next refresh updates the flag and the signed form.
+If another send uses the card, Studio waits for that send before it refreshes.
 **Clear top priority** posts `clear-top` and keeps the unsent words.
 The command `the_list.py top-priority --id L1 --clear` clears the priority from item L1.
 The Studio form signs the producer and the priority revision it displays.
@@ -3556,12 +3571,17 @@ The page adds bottom scroll space and scroll padding from the top of the stack t
 A linked Review card reduces its height by the same amount.
 The card body scrolls when it has enough space between the header and footer.
 The full card scrolls when the body cannot fit between them.
-Closing a sending frame removes its toast.
+Closing the List item from the New version loaded notice hides its frame while the send finishes.
+The console keeps Undo available for the rest of the hold.
+Close and Escape both return focus to the notice link.
+The server releases an accepted hold when its timer expires, even after a reload.
 The page removes the scroll space from frames that close or when no toast is visible.
 The toast uses the console colors.
 The toast moves to the top open modal dialog, or to the page, so no dialog covers it or makes it inert.
 The toast stays clear for the first half of the time and then fades out. The bar becomes shorter over the full time.
-Images, Review, and List hide the item while the Undo toast is available.
+Images, Review, and List usually hide the item while the Undo toast is available.
+A Studio row hides when the Tell Undo toast appears.
+Escape closes an open Studio row when focus is in the row. Menus and dialogs handle their own Escape keys.
 A Response follow-up in a List dialog stays open until the Undo toast appears.
 The Review save response uses the Boolean `words_saved` to confirm that it saved the submitted words.
 A confirmed send clears only the draft that it sent.
