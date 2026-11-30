@@ -3042,7 +3042,8 @@ See [Synchronous verify helpers](build-targets.md#synchronous-verify-helpers) fo
 
 A drag acts like a bump: main's claim rules run on the shared order.
 
-Use the three-line handle on the Builds page to move a natedev wait to any place in the list.
+Use the three-line handle on the Builds page to move a wait to any place in the list.
+A wait of a natedev caller can move, whichever host it waits for, the Mac included (List 836).
 To use the keyboard, press Space on the handle, press an arrow key, then press Enter.
 Press Escape to cancel.
 The numbers show queue positions.

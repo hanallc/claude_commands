@@ -3161,14 +3161,20 @@ class AdmissionServer:
         return self.move_line
 
     def _movable_wait_ids(self, *, check_owners: bool = False) -> set[str]:
+        """A waiting row of a natedev caller can move, whichever host it waits for (List 836)."""
         movable = {waiting.row.get("move_id", "") for episode, waiting in self.waiters.items()
             if episode not in self.current_assignments and waiting.row.get("move_id")
             and (not check_owners or
                 self.proc.owner_start(waiting.request.owner.pid) == LiveOwnerIdentity(waiting.request.owner.start_time))
-            and ((request := self.placement_requests.get(episode)) is None
-                 or (request.owner.host == self.host
-                     and isinstance(self._local_placement_eligibility(request),
-                                    (placement.AllowedHost, placement.EvidenceNeeded))))}
+            and ((request := self.placement_requests.get(episode)) is None or request.owner.host == self.host)}
+        # A wait for another host only has no local waiter. Its place still moves.
+        for request in self.placement_requests.values():
+            if (request.episode in self.waiters or request.owner.host != self.host
+                    or not self._placement_waiting(request)):
+                continue
+            place = self.places.get(_place_key(request.owner, request.since))
+            if place is not None and place.episode == request.episode and place.move_id:
+                movable.add(place.move_id)
         if self.lost_move_ids:
             movable.difference_update(self.lost_move_ids)
         return movable
