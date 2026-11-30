@@ -38,7 +38,7 @@ from uuid import UUID
 
 from scripts.lib import (
     build_copies, build_folder_lock, build_folders, cancellation, conf, copy_record, file_lock, git_index, git_rescue,
-    machines, process_group, process_start, scratch, session_folder,
+    process_group, process_start, scratch, session_folder,
 )
 from scripts.lib.command_locks import COMMAND_LOCKS as COMMAND_LOCKS
 from scripts.lib.copy_record import (
@@ -2919,7 +2919,9 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
             if targets.names and not launches_copy_gate(command):
                 # Only the copy's own gate script takes the prepared handoff, so another gate cannot take AWS.
                 direct = first_step.direct_gate_targets(targets.names)
-                outside_only = f"a gate outside the copy requires {machines.home_machine()} or mac-linux"
+                # The Hana guest image runs copies.py without this module; only the home machine reaches this path.
+                from scripts.lib.machines import home_machine
+                outside_only = f"a gate outside the copy requires {home_machine()} or mac-linux"
                 if not direct:
                     raise CopyError(outside_only.capitalize())
                 targets = targets.restrict(direct, outside_only)
