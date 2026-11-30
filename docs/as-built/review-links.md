@@ -2579,6 +2579,7 @@ If the asker tries to close it outside **Working**, the List says “Close a que
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
 When the recipients differ, each button names its recipient.
 The browser keeps those words until it receives confirmation of the save.
+If Studio confirms a refusal, it keeps the draft and says that the words were not sent.
 The saved request keeps one delivery record so a retry sends the same words only once.
 The List checks question state changes when it saves the item.
 The Park control for a Working question shows the parking choices and omits the schedule fields.
@@ -3524,6 +3525,11 @@ If the server cannot write the undone mark, the Undo answers 503 and the send st
 A page can read a result again until the sweep deletes it, 10 minutes after the send.
 A New item that waited through a restart gets the stale token answer. The Studio shows it.
 Other pages load a new token and send again, with a new Undo time.
+Studio checks the signed keeper, item and request before it accepts an Undo hold.
+At release, the server uses the hold ID to commit the saved Studio request.
+The release uses the token check from hold admission.
+It still checks the current item state and action requirements.
+Studio refreshes a form that uses an expired key and keeps its draft.
 The `.review-link-` prefix keeps the folder private: a GET of a saved request gets 404.
 An undo needs the console host and origin, as other POST requests do.
 
