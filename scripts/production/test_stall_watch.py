@@ -272,7 +272,7 @@ class StallWatchTests(unittest.TestCase):
             "rca": "# range: 0.001..\nsend_seconds=300\n",
             "staff": ("# range: 0.001..\noperation_lock_seconds=30\n# range: 0.001..\nremote_seconds=20\n"
                       + f"producer_workspace=producers\nproducer_folder_root={self.root / 'producers'}\n"),
-            "shutdown": "# range: 5e-324..\nstart_seconds=20\n# range: 5e-324..\nstay_seconds=10\n",
+            "shutdown": "# range: 5e-324..\nstart_seconds=20\n# range: 5e-324..\nstay_seconds=0.001\n",
         }
         for name, contents in configuration.items():
             _ = (self.root / f"{name}.conf").write_text(contents)
@@ -609,6 +609,7 @@ with socket.socket(socket.AF_UNIX) as sock:
         for history in runs.iterdir():
             if history not in histories:
                 history.unlink()
+        membership: staff.StaffSnapshot | None = None
         for history, events in sorted(histories.items()):
             name = history.stem
             contents = "".join(json.dumps(event) + "\n" for event in events).encode()
@@ -625,20 +626,27 @@ with socket.socket(socket.AF_UNIX) as sock:
                 candidate = cast(dict[str, object], main_agent).get("session_id")
                 if isinstance(candidate, str):
                     session = candidate
-            membership = staff.local_snapshot()
+            if membership is None:
+                membership = staff.local_snapshot()
             owner = membership.by_current_session(session)
             run_state: dict[str, object] = {"history_file": str(history)}
             if owner is not None and isinstance(owner.parent, staff.ReportsTo):
                 parent = membership.by_id(owner.parent.id)
                 assert parent is not None
                 run_state[unit_runs.OWNER_FIELD] = owner.id
-            _ = (folder / unit_runs.STATE_FILE).write_text(json.dumps(run_state))
-            if owner is not None:
-                if any(event.get("event_type") == "run_finished" for event in events):
-                    if isinstance(owner.run, staff.OpenRun):
-                        _ = staff.clear_run(owner.id, folder)
-                elif owner.run != staff.OpenRun(folder):
-                    _ = staff.set_run(owner.id, staff.OpenRun(folder))
+            state = folder / unit_runs.STATE_FILE
+            contents = json.dumps(run_state).encode()
+            if not state.exists() or state.read_bytes() != contents:
+                _ = state.write_bytes(contents)
+            if owner is None:
+                continue
+            if any(event.get("event_type") == "run_finished" for event in events):
+                if isinstance(owner.run, staff.OpenRun):
+                    _ = staff.clear_run(owner.id, folder)
+                    membership = None
+            elif owner.run != staff.OpenRun(folder):
+                _ = staff.set_run(owner.id, staff.OpenRun(folder))
+                membership = None
 
     def run_tick(self, at: float, *, real_ps: bool, subprocess_cli: bool) -> subprocess.CompletedProcess[str]:
         environment = {**self.environment, "STALL_WATCH_NOW_EPOCH": str(at)}
@@ -1130,11 +1138,13 @@ runpy.run_path(str(script), run_name='__main__')
 
     def test_a_herdr_unit_is_watched_through_a_joined_400_line_read(self) -> None:
         self.panes["unit-one"].update(session="native", label="native")
-        first = self.tick(START, subprocess_cli=True)
+        first = self.tick(START)
+        log = self.root / "herdr.log"
+        log.unlink(missing_ok=True)
         second = self.tick(START + 300, subprocess_cli=True)
         self.assertEqual((first.returncode, second.returncode), (0, 0), first.stderr + second.stderr)
         self.assertEqual(len(self.sent()), 2)
-        calls = (self.root / "herdr.log").read_text().splitlines()
+        calls = log.read_text().splitlines()
         self.assertIn(json.dumps(["--session", "native", "pane", "read", "w1:p1", "--source",
                                   "recent-unwrapped", "--lines", "400"]), calls)
 
