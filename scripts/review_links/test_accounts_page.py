@@ -2171,8 +2171,8 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
 
         table = markup.split('aria-label="Accounts"', 1)[1].split("</table>", 1)[0]
         lines = table.split("<tbody>", 1)[1].split("</tr>")[:-1]
-        expected = (("10.0%", "Sun 11-15 16:00 EST"), ("10.0%", "Sun 11-15 16:00 EST"), ("—", "—"), ("—", "—"),
-                    ("15.0%", "Sun 11-15 14:00 EST"), ("5.0%", "Sun 11-15 22:00 EST"))
+        expected = (("10.0%", "16:00"), ("10.0%", "16:00"), ("—", "—"), ("—", "—"),
+                    ("15.0%", "14:00"), ("5.0%", "22:00"))
         for row, line, (rate, empty) in zip(rows, lines, expected, strict=True):
             with self.subTest(account=row.label):
                 cells = cast(list[str], re.findall(r'<td[^>]*>(.*?)</td>', line, re.S))
@@ -2206,8 +2206,25 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
 
         claude1 = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
         self.assertIn("2.0%</td>", claude1)
-        self.assertIn(f'<time datetime="{(AT + timedelta(hours=15)).isoformat()}" '
-                      + 'title="At this rate, quota lasts until the weekly reset.">Mon 11-16 06:00 UTC</time>', claude1)
+        self.assertIn(f'<time datetime="{(AT + timedelta(hours=15)).isoformat()}" class="default" '
+                      + 'title="At this rate, quota lasts until the weekly reset.">Mon 06:00</time>', claude1)
+
+    def test_empty_at_uses_the_weekly_reset_format_and_left_color(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        for after, expected, left, tone in ((timedelta(hours=12), "22:00", 7, "error"),
+                                            (timedelta(days=6), "Sat 10:00", 18, "warning"),
+                                            (timedelta(days=7), "22 Nov", 60, "default")):
+            with self.subTest(after=after, left=left):
+                at = AT + after
+                row = replace(status_row("codex1"), tool="codex", resets_at=at, weekly_left_percent=left)
+                reading = accounts.StatusReading((row,), (), (), ZoneInfo("America/New_York"), AT)
+                with patch.object(run_out, "weekly_run_out", return_value=run_out.RunOutAt(at)):
+                    markup = accounts_page.board(reading)
+                line = markup.split('data-account-row="codex1"', 1)[1].split("</tr>", 1)[0]
+                self.assertIn(f'<span class="{tone}">{left}%</span>', line)
+                self.assertIn(f'<td class="left"><time datetime="{at.isoformat()}" class="{tone}" '
+                              + f'title="At this rate, quota lasts until the weekly reset.">{expected}</time></td>', line)
+                self.assertIn(f">{expected}</span></span></td>", line)
 
     def test_claude_empty_time_uses_credit_spend_with_both_switches_on(self) -> None:
         lookback = timedelta(minutes=48)
@@ -2273,10 +2290,10 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertIn('title="The weekly quota is used up."', codex1)
         self.assertNotIn("<time", codex1)
         self.assertIn("600.0 credits</td>", codex2)
-        self.assertIn(f'<time datetime="{(AT + timedelta(hours=2)).isoformat()}">Sun 11-15 17:00 UTC</time>', codex2)
+        self.assertIn(f'<time datetime="{(AT + timedelta(hours=2)).isoformat()}" class="error">17:00</time>', codex2)
         self.assertEqual(rendered_sort_orders(markup, "accounts")["empty at"], [1, 0])
 
-    def test_credit_rate_uses_the_store_time_and_shows_the_date_past_reset(self) -> None:
+    def test_credit_rate_uses_the_store_time_and_shows_a_forecast_past_reset(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
         row = replace(status_row("codex2"), tool="codex", weekly_left_percent=0, use_credits=True,
                       credits=1100, credit_read_at=AT - timedelta(minutes=5), resets_at=AT + timedelta(hours=1))
@@ -2292,8 +2309,8 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         codex2 = markup.split('data-account-row="codex2"', 1)[1].split("</tr>", 1)[0]
         self.assertIn('to Sun 11-15 14:55 UTC.">109.1 credits</td>', codex2)
         empty_at = AT + timedelta(hours=10, minutes=5)
-        self.assertIn(f'<time datetime="{empty_at.isoformat()}" '
-                      + 'title="At this rate, paid credits last until the weekly reset.">Mon 11-16 01:05 UTC</time>', codex2)
+        self.assertIn(f'<time datetime="{empty_at.isoformat()}" class="error" '
+                      + 'title="At this rate, paid credits last until the weekly reset.">Mon 01:05</time>', codex2)
 
     def test_zero_paid_credits_show_an_empty_balance_tooltip(self) -> None:
         row = replace(status_row("codex2"), tool="codex", weekly_left_percent=0, use_credits=True,
@@ -2340,7 +2357,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         line = self._rate_after_units_move(partial=True)
         self.assertIn('title="Partial data: 10 min of readings since Sun 11-15 09:50 EST, '
                       + 'mixed with last known good 12.0%/hour from units on claude1.">15.0%</td>', line)
-        self.assertIn(">Sun 11-15 16:24 EST</time>", line)
+        self.assertIn(">16:24</time>", line)
 
     def test_rate_counts_the_final_pair_when_weekly_quota_reaches_zero(self) -> None:
         lookback = 40
@@ -2371,7 +2388,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         line = self._rate_after_units_move(partial=False, history=(move,))
         self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 09:50 EST.">12.0%</td>',
                       line)
-        self.assertIn(">Sun 11-15 18:20 EST</time>", line)
+        self.assertIn(">18:20</time>", line)
 
     def test_first_automatic_move_can_name_its_source_in_the_rate_tooltip(self) -> None:
         lookback = 43
@@ -2392,7 +2409,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
               patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
             markup = accounts_page.page().decode()
         self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC."', markup)
-        self.assertIn(">Sun 11-15 23:20 UTC</time>", markup)
+        self.assertIn(">23:20</time>", markup)
 
     def test_console_refusal_does_not_hide_the_automatic_move_source(self) -> None:
         lookback = 40
@@ -2474,7 +2491,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         history_path.assert_called_once_with()
         self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
                       markup)
-        self.assertIn(">Sun 11-15 23:20 UTC</time>", markup)
+        self.assertIn(">23:20</time>", markup)
 
     def test_role_move_with_no_members_carries_the_source_rate(self) -> None:
         line = self._rate_after_units_move(partial=False)
@@ -2670,7 +2687,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(lines[0].count('title="No usage rate is available."'), 2)
         self.assertNotIn("<time", lines[0])
         self.assertIn(">6.0%</td>", lines[1])
-        self.assertIn("Mon 11-16 07:20 UTC", lines[1])
+        self.assertIn(">Mon 07:20</time>", lines[1])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_an_open_page_reloads_for_a_newer_script_after_a_visible_edit_or_save_ends(self) -> None:
@@ -3049,6 +3066,35 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         page = rendered.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_role_sort_preserves_the_empty_at_color(self) -> None:
+        row = replace(status_row("claude1"), roles=("units", "showrunners"), weekly_left_percent=18)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        forecast = run_out.RunOutAt(AT + timedelta(hours=3))
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(run_out, "weekly_run_out", return_value=forecast)):
+            rendered = accounts_page.page().decode()
+        probe = '''<script>
+const failures=[];
+try{
+ const table=document.querySelector('[data-sort-table="accounts"] table');
+ const [units,showrunners]=table.tBodies[0].rows;
+ const forecast=row=>row.cells[6].querySelector('time');
+ const color=node=>getComputedStyle(node).color;
+ const orange=color(units.cells[3].querySelector('.warning'));
+ if(color(forecast(units))!==orange) failures.push('The initial forecast must match the left color.');
+ table.querySelector('[data-account-sort="role"]').click();
+ if(table.tBodies[0].rows[0]!==showrunners || forecast(units) || forecast(showrunners)?.textContent!=='18:00'){
+  failures.push('The forecast must move to the showrunners row.');
+ }else if(color(forecast(showrunners))!==orange){
+  failures.push('The forecast must keep the left color after the sort.');
+ }
+}catch(error){failures.push(String(error));}
+fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+</script>'''
+        page = rendered.replace("</body>", probe + "</body>")
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")

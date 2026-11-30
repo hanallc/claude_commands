@@ -935,9 +935,11 @@ class MergeGateFixture(unittest.TestCase):
         review = Path(self.environment["HOME"]) / "rust/hanadocs/change-review/change-review - fixture-showrunner.md"
         self.write(review, "## To review\n\n| # | Change | Merged | On the Mac build | How to check |\n"
                    + "| --- | --- | --- | --- | --- |\n| C7 | old | 2026-10-14 | yes | - |\n")
-        doc = self.root / "production.md"
+        doc = self.checkout / "production.md"
+        with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+            _ = stream.write(f"\n/{doc.name}\n")
         self.write(doc, f"# p\n\n## Production Context\n\n- **Change review:** `{review}`\n"
-                   + f"- **Repository:** `{self.checkout}`\n- **Showrunner checkout:** `{self.checkout}`\n"
+                   + f"- **Repository:** `{self.checkout}`\n"
                    + "- **Merge branch:** `integration`\n")
         with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
             _ = fixture_member("showrunner", name="fixture-showrunner", doc=staff.LiveDoc(remote.local_machine(), doc))

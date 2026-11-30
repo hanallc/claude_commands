@@ -5549,10 +5549,8 @@ def _read_ok(row: StatusRow, reading: StatusReading, *, account_config: conf.Con
             and row.read_outcome in (agent_accounts.UsageReadOutcome.OK, agent_accounts.UsageReadOutcome.HELD))
 
 
-def _reset_text(at: datetime | StatusUnavailable, zone: tzinfo, now: datetime) -> str:
-    """The clock today, the weekday and clock within six days, or the day and month."""
-    if isinstance(at, StatusUnavailable):
-        return ""
+def compact_account_time(at: datetime, zone: tzinfo, now: datetime) -> str:
+    """Show the time today, the weekday and time within six days, or the day and month."""
     local = at.astimezone(zone)
     days = abs((local.date() - now.astimezone(zone).date()).days)
     if days > 6:
@@ -5575,7 +5573,8 @@ def _account_board_rows(row: StatusRow, reading: StatusReading, *, account_confi
     known = not isinstance(weekly, (StatusUnavailable, WeeklyNotReadSince))
     tone: BoardTone = "default" if not known else "error" if weekly < 10 else "warning" if weekly < 25 else "default"
     left = f"{round(weekly)}%" if known else "—"
-    reset = _reset_text(row.resets_at, reading.zone, reading.checked_at)
+    reset = (compact_account_time(row.resets_at, reading.zone, reading.checked_at)
+             if isinstance(row.resets_at, datetime) else "")
     balance = ("" if isinstance(row.credits, StatusUnavailable) else "unlimited" if row.credits == "unlimited"
                else f"{row.credits:,.0f}")
     dot: BoardTone = "success" if _read_ok(row, reading, account_config=account_config) else "error"

@@ -75,7 +75,7 @@ from scripts.production.staff_test_support import (
 )
 from scripts.agents import shutdown, remote, stop_resume, restart, pane_record as staff_pane_record, pane_record, producer_transfer
 from scripts.agents.stop_results import StopResult
-from scripts.worktree import worktree_records, worktrees
+from scripts.worktree import worktree_links, worktree_records, worktrees
 
 from scripts.production import rename_test_support as support
 from scripts.production.rename_test_support import (
@@ -1171,8 +1171,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.worktree = self.root / "alpha-wt"
         self.doc = self.checkout / "alpha-production.md"
         _ = self.doc.write_text(
-            "# Production\n\n- **Merge branch:** main\n"
-            + f"- **Showrunner checkout:** {self.checkout}\n- **Log:** log.md\n",
+            "# Production\n\n- **Merge branch:** main\n- **Log:** log.md\n",
             encoding="utf-8")
         _ = git(self.checkout, "add", "-A")
         _ = git(self.checkout, "commit", "-q", "-m", "production")
@@ -1287,7 +1286,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.transcript(self.worktree)
 
     def transcript(self, cwd: Path) -> None:
-        folder = self.config / "projects" / unit_move.project_folder(str(cwd))
+        folder = self.config / "projects" / worktree_links.project_folder(cwd)
         folder.mkdir(parents=True, exist_ok=True)
         _ = (folder / f"{DIRECTOR}.jsonl").write_text(json.dumps({"entrypoint": "cli", "cwd": str(cwd)}) + "\n")
 
@@ -2035,7 +2034,7 @@ fi
 
     def outside_director(self) -> Path:
         self.claude = []
-        old = self.config / "projects" / unit_move.project_folder(str(self.worktree)) / f"{DIRECTOR}.jsonl"
+        old = self.config / "projects" / worktree_links.project_folder(self.worktree) / f"{DIRECTOR}.jsonl"
         old.unlink()
         folder = self.root / "original-checkout"
         self.transcript(folder)
@@ -2043,7 +2042,7 @@ fi
 
     def test_retirement_keeps_the_transcript_in_its_original_folder(self) -> None:
         folder = self.outside_director()
-        transcript = self.config / "projects" / unit_move.project_folder(str(folder)) / f"{DIRECTOR}.jsonl"
+        transcript = self.config / "projects" / worktree_links.project_folder(folder) / f"{DIRECTOR}.jsonl"
         old = self.root / "old-checkout"
         _ = transcript.write_text("\n".join(json.dumps({"cwd": str(cwd)})
                                             for cwd in (old, old, folder, folder)) + "\n")
@@ -2286,8 +2285,7 @@ class ResumeUnitTests(ShutdownRepositoryFixture):
             _ = git(self.checkout, "config", *setting)
         self.worktree = self.root / "alpha-wt"
         self.doc = self.checkout / "alpha-production.md"
-        _ = self.doc.write_text("# Production\n\n- **Merge branch:** main\n"
-                                + f"- **Showrunner checkout:** {self.checkout}\n- **Log:** log.md\n", encoding="utf-8")
+        _ = self.doc.write_text("# Production\n\n- **Merge branch:** main\n- **Log:** log.md\n", encoding="utf-8")
         _ = git(self.checkout, "add", "-A")
         _ = git(self.checkout, "commit", "-q", "-m", "production")
         _ = git(self.checkout, "push", "-q", "origin", "main")
@@ -2345,7 +2343,7 @@ class ResumeUnitTests(ShutdownRepositoryFixture):
 
     def transcript(self, config: Path, cwd: Path | None = None) -> None:
         cwd = self.worktree if cwd is None else cwd
-        folder = config / "projects" / unit_move.project_folder(str(cwd))
+        folder = config / "projects" / worktree_links.project_folder(cwd)
         folder.mkdir(parents=True, exist_ok=True)
         _ = (folder / f"{DIRECTOR}.jsonl").write_text(json.dumps({"entrypoint": "cli", "cwd": str(cwd)}) + "\n", encoding="utf-8")
 
@@ -2721,7 +2719,7 @@ class ResumeUnitTests(ShutdownRepositoryFixture):
                 self.assertEqual(self.doc.read_bytes(), before)
 
     def test_parked_session_survives_newer_worker_transcripts(self) -> None:
-        older = self.configs[0] / "projects" / unit_move.project_folder(str(self.worktree)) / "older.jsonl"
+        older = self.configs[0] / "projects" / worktree_links.project_folder(self.worktree) / "older.jsonl"
         _ = older.write_text(json.dumps({"entrypoint": "cli", "cwd": str(self.worktree)}) + "\n")
         os.utime(older, (1, 1))
         worker = older.with_name("worker.jsonl")
@@ -2761,7 +2759,7 @@ class ResumeUnitTests(ShutdownRepositoryFixture):
         self.assertTrue(self.worktree.is_dir())
 
     def test_renamed_transcript_keeps_the_staff_resume_folder(self) -> None:
-        transcript = self.configs[0] / "projects" / unit_move.project_folder(str(self.worktree)) / f"{DIRECTOR}.jsonl"
+        transcript = self.configs[0] / "projects" / worktree_links.project_folder(self.worktree) / f"{DIRECTOR}.jsonl"
         old = self.root / "alpha-old-wt"
         _ = transcript.write_text("\n".join(json.dumps({"cwd": str(cwd)})
                                             for cwd in (old, old, self.worktree, self.worktree)) + "\n")
@@ -2773,7 +2771,7 @@ class ResumeUnitTests(ShutdownRepositoryFixture):
         self.assertEqual(len(self.calls), 1)
 
     def test_resume_ignores_the_transcript_folder_and_recorded_cwd(self) -> None:
-        transcript = self.configs[0] / "projects" / unit_move.project_folder(str(self.worktree)) / f"{DIRECTOR}.jsonl"
+        transcript = self.configs[0] / "projects" / worktree_links.project_folder(self.worktree) / f"{DIRECTOR}.jsonl"
         _ = transcript.write_text(json.dumps({"cwd": str(self.root / "alpha-old-wt")}) + "\n")
         before = transcript.read_bytes(), transcript.stat().st_mtime_ns
         self.assert_resumed(*self.resume())
@@ -3415,11 +3413,9 @@ class ProductionRenameTests(support.ProductionRenameFixture):
             with excludes.open("a", encoding="utf-8") as output:
                 for path in (source, log):
                     _ = output.write(f"\n/{path.relative_to(self.checkout).as_posix()}\n")
-            self.write(source, legacy.read_text().replace(
-                f"- **Showrunner checkout:** `{self.checkout}`",
-                f"- **Showrunner checkout:** `{integration}`\n"
-                + f"- **Repository:** `{self.checkout}`\n"
-                + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`"))
+            self.write(source, legacy.read_text()
+                       + f"- **Repository:** `{self.checkout}`\n"
+                       + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`\n")
             if form == "migrated":
                 production_admission.record_verified_move(read_production(owner), source)
             owner = staff.set_doc(owner.id, staff.LiveDoc(machine, source))
@@ -4688,7 +4684,6 @@ class UnitRenameTests(UnitRenameFixture):
                         self.write(document, document.read_text() + "\n".join((
                             "", "## Production Context", "",
                             f"- **Merge branch:** `{final_branch}`",
-                            f"- **Showrunner checkout:** `{destination}`",
                             "- **Log:** `production.log`", "",
                         )))
                         content = document.read_bytes()

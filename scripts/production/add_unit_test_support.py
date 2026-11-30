@@ -578,7 +578,6 @@ def submit_command(argv):
     def production_doc(self, merge_branch: str = "build-followups") -> str:
         return ("# Production\n\n"
                 f"- **Merge branch:** `{merge_branch}` — unit checkpoints merge here\n"
-                f"- **Showrunner checkout:** `{self.checkout}`\n"
                 "- **Log:** `docs/plans/build-followups-log.md` — git-excluded\n"
                 "- **User zone:** America/Los_Angeles — reports use PDT\n")
 
