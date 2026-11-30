@@ -56,6 +56,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lib.fsync_test_support import fsync_skipped
+from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.message.repeat_guard_test_support import install_guard_test_budget
 from scripts.production import staff, session_staff, test_worker, unit_lookup, worker, worker_admission
@@ -354,6 +355,217 @@ class DetachedRunsTests(unittest.TestCase):
     def supervise(self, path: Path) -> detached_runs.RunRecord:
         self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
         return cast(detached_runs.RunRecord, json.loads(path.read_text(encoding="utf-8")))
+
+    @staticmethod
+    def stamp_pin(pin: Path, original: Path) -> None:
+        _ = (pin / ".verify-source").write_bytes(os.fsencode(original) + b"\0" + b"a" * 40 + b"\0")
+
+    @contextlib.contextmanager
+    def pin_handoff(self, pin: Path) -> Generator[int]:
+        _ = (pin / ".verify-owner").write_text(f"{os.getpid()}\n")
+        with ForkChildren() as children:
+            reader, writer = children.pipe()
+            with patch.dict(os.environ, {detached_runs.PIN_READY_FD: str(os.dup(writer))}):
+                yield reader
+
+    def test_detached_verify_uses_its_script_copy_through_delivery(self) -> None:
+        original = self.root / "installed"
+        pin = self.root / "verify-scripts.fixture"
+        entry = Path("scripts/direct/verify.sh")
+        pinned_verify = pin / entry
+        pinned_verify.parent.mkdir(parents=True)
+        _ = pinned_verify.write_text("printf 'pinned Verify\\n'\n", encoding="utf-8")
+        current_verify = original / entry
+        current_verify.parent.mkdir(parents=True)
+        _ = current_verify.write_text("exit 91\n", encoding="utf-8")
+        command = ["bash", str(current_verify), "check"]
+        self.stamp_pin(pin, original)
+
+        def deliver_pinned_result(path: Path) -> int:
+            self.assertTrue(pinned_verify.is_file())
+            self.assertTrue((pin / ".detached").is_file())
+            return deliver_in_fixture(path)
+
+        with (patch.dict(os.environ, {"VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(original),
+                                      "VERIFY_SCRIPT_COMMIT": "a" * 40}),
+              patch.object(detached_runs, "__file__", str(pin / "scripts/agents/detached_runs.py")),
+              patch.object(detached_runs, "_launch_pinned_supervisor", return_value=SimpleNamespace(pid=4321)),
+              patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_pinned_result)):
+            _, _ = self.start(command)
+            path, = (self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
+            with self.pin_handoff(pin) as ready:
+                record = self.supervise(path)
+                self.assertEqual(os.read(ready, 1), b"1")
+        self.assertEqual(record["command"], command)
+        self.assertEqual(record.get("exit_code"), 0)
+        self.assertIn("pinned Verify", Path(record["log"]).read_text(encoding="utf-8"))
+        self.assertFalse(pin.exists())
+
+    def test_verify_supervisor_removes_its_copy_if_the_record_cannot_be_read(self) -> None:
+        original = self.root / "installed"
+        pin = self.root / "verify-scripts.fixture"
+        pin.mkdir()
+        self.stamp_pin(pin, original)
+        command = ["bash", str(original / "scripts/direct/verify.sh"), "check"]
+        with (patch.dict(os.environ, {"VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(original),
+                                      "VERIFY_SCRIPT_COMMIT": "a" * 40}),
+              patch.object(detached_runs, "__file__", str(pin / "scripts/agents/detached_runs.py"))):
+            record = self.record(command)
+            record.unlink()
+            with self.pin_handoff(pin), self.assertRaisesRegex(SystemExit, "is not a run record"):
+                _ = detached_runs.main(["supervise", str(record)])
+        self.assertFalse(pin.exists())
+
+    def test_verify_supervisor_reports_the_copy_when_cleanup_cannot_lock(self) -> None:
+        original = self.root / "installed"
+        pin = self.root / "verify-scripts.fixture"
+        pin.mkdir()
+        self.stamp_pin(pin, original)
+        record = self.record(["bash", str(original / "scripts/direct/verify.sh"), "check"])
+        real_flock = fcntl.flock
+
+        for interrupted in (False, True):
+            def refuse_cleanup(lock: IO[str], operation: int) -> None:
+                if Path(lock.name).name != ".sweep-lock":
+                    real_flock(lock, operation)
+                elif interrupted:
+                    signal.raise_signal(signal.SIGTERM)
+                else:
+                    raise OSError("lock refused")
+
+            with (self.subTest(interrupted=interrupted),
+                  patch.dict(os.environ, {"VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(original),
+                                         "VERIFY_SCRIPT_COMMIT": "a" * 40}),
+                  patch.object(detached_runs, "__file__", str(pin / "scripts/agents/detached_runs.py")),
+                  patch.object(detached_runs, "_supervise", return_value=0),
+                  patch.object(fcntl, "flock", new=refuse_cleanup),
+                  contextlib.redirect_stderr(io.StringIO()) as errors,
+                  self.pin_handoff(pin)):
+                if interrupted:
+                    with self.assertRaises(detached_runs.SupervisorCancelled) as stopped:
+                        _ = detached_runs.main(["supervise", str(record)])
+                    self.assertEqual(stopped.exception.code, 143)
+                    cause = "cleanup interrupted by SIGTERM"
+                else:
+                    self.assertEqual(detached_runs.main(["supervise", str(record)]), 0)
+                    cause = "cleanup lock or removal failed: lock refused"
+                self.assertTrue((pin / ".detached").is_file())
+                self.assertEqual(errors.getvalue(), f"kept for a manual removal list: {pin} (verify, {cause})\n")
+
+    def test_verify_launcher_exit_before_supervise_leaves_cleanup_with_verify(self) -> None:
+        original = self.root / "installed"
+        pin = self.root / "verify-scripts.fixture"
+        launcher = pin / "scripts/lib/py"
+        launcher.parent.mkdir(parents=True)
+        _ = launcher.write_text("#!/bin/sh\nexit 91\n")
+        launcher.chmod(0o700)
+        self.stamp_pin(pin, original)
+        _ = (pin / ".verify-owner").write_text(f"{os.getpid()}\n")
+        command = ["bash", str(original / "scripts/direct/verify.sh"), "check"]
+        with (patch.dict(os.environ, {"VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(original),
+                                      "VERIFY_SCRIPT_COMMIT": "a" * 40}),
+              patch.object(detached_runs, "__file__", str(pin / "scripts/agents/detached_runs.py")),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            status = detached_runs.main(["start", "--session-dir", str(self.session), "--to", WORKER, "--", *command])
+        self.assertEqual(status, detached_runs.PINNED_SUPERVISOR_START_FAILED, errors.getvalue())
+        self.assertFalse((pin / ".detached").exists())
+        self.assertFalse(list((self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.json")))
+        verify = Path(__file__).resolve().parents[1] / "direct/verify.sh"
+        cleanup = shell_functions(verify, "finish_verify_script_pin") + 'VERIFY_OWNED_PIN=$1; finish_verify_script_pin\n'
+        _ = subprocess.run(["bash", "-c", cleanup, "verify", str(pin)], check=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertFalse(pin.exists())
+
+    def test_pinned_verify_starts_once_if_the_parent_cannot_write_the_pid(self) -> None:
+        original = self.root / "installed"
+        pin = self.root / "verify-scripts.fixture"
+        entry = Path("scripts/direct/verify.sh")
+        source = Path(__file__).resolve().parents[2]
+        _ = shutil.copytree(source / "scripts", pin / "scripts", symlinks=True,
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        self.stamp_pin(pin, original)
+        script = pin / entry
+        runs = self.root / "verify-invocations"
+        _ = script.write_text('printf "detached\n" >> "$1"\n')
+        _ = (pin / ".verify-owner").write_text(f"{os.getpid()}\n")
+        launcher = pin / "scripts/lib/py"
+        pinned_supervisor = pin / "scripts/agents/detached_runs.py"
+        _ = launcher.write_text(f"#!{sys.executable} -I\n"
+            + f"import sys; sys.path.insert(0, {str(pin)!r})\n"
+            + "from scripts.agents import detached_runs\n"
+            + "detached_runs.deliver = lambda _record, _result: 'fixture delivery'\n"
+            + "detached_runs.deliver_in_fresh_process = lambda path: detached_runs.main(['deliver', str(path)])\n"
+            + "raise SystemExit(detached_runs.main(sys.argv[2:]))\n")
+        launcher.chmod(0o700)
+        start_process = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
+        supervisors: list[subprocess.Popen[bytes]] = []
+
+        def launch(arguments: list[str], **options: object) -> subprocess.Popen[bytes]:
+            process = start_process(arguments, **options)
+            if arguments[0] == str(launcher):
+                supervisors.append(process)
+                self.addCleanup(process.wait, timeout=TEST_HANG_GUARD_SECS)
+                self.addCleanup(process.kill)
+            return process
+
+        def fail_pid_write(path: Path, contents: str) -> None:
+            row = cast(dict[str, object], json.loads(contents))
+            if row["status"] == "running" and row["pid"]:
+                raise OSError("fixture PID write failure")
+            write_text_atomic(path, contents)
+
+        with (patch.dict(os.environ, {"VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(original),
+                                      "VERIFY_SCRIPT_COMMIT": "a" * 40}),
+              patch.object(detached_runs, "__file__", str(pinned_supervisor)),
+              patch.object(subprocess, "Popen", side_effect=launch),
+              patch.object(detached_runs, "write_text_atomic", side_effect=fail_pid_write),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            status = detached_runs.main(["start", "--session-dir", str(self.session), "--to", WORKER,
+                                        "--", "bash", str(original / entry), str(runs)])
+            logs = (self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.log")
+            self.assertEqual(status, detached_runs.PINNED_SUPERVISOR_PID_WRITE_FAILED,
+                             errors.getvalue() + "".join(log.read_text() for log in logs))
+            self.assertIn("fixture PID write failure", errors.getvalue())
+            finish = shell_functions(source / entry, "finish_verify_detach")
+            attached = 'finish_verify_detach "$1"\nprintf "attached\n" >> "$2"\n'
+            result = subprocess.run(["bash", "-c", finish + attached, "verify", str(status), str(runs)],
+                                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, status, result.stderr)
+        supervisor, = supervisors
+        record, = (self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
+        log = record.with_suffix(".log")
+        self.assertEqual(supervisor.wait(timeout=TEST_HANG_GUARD_SECS), 0, log.read_text())
+        self.assertEqual(runs.read_text().splitlines(), ["detached"])
+        self.assertFalse(pin.exists())
+
+    def test_verify_supervisor_signals_remove_its_copy(self) -> None:
+        original = self.root / "installed"
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(number=number), ForkChildren() as children:
+                pin = self.root / "verify-scripts.fixture"
+                pin.mkdir()
+                self.stamp_pin(pin, original)
+                _ = (pin / ".verify-owner").write_text(f"{os.getpid()}\n")
+                record = self.record(["bash", str(original / "scripts/direct/verify.sh"), "check"])
+                reader, writer = children.pipe()
+
+                def supervise_pin() -> int:
+                    with (patch.dict(os.environ, {"VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(original),
+                                                  "VERIFY_SCRIPT_COMMIT": "a" * 40,
+                                                  detached_runs.PIN_READY_FD: str(writer)}),
+                          patch.object(detached_runs, "__file__", str(pin / "scripts/agents/detached_runs.py"))):
+                        return detached_runs.main(["supervise", str(record)])
+
+                with (record.parent / ".start.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    supervisor = children.start(supervise_pin, pass_fds=(writer,), close_fds=(lock.fileno(),))
+                    self.assertTrue(select.select([reader], [], [], TEST_HANG_GUARD_SECS)[0])
+                    self.assertEqual(os.read(reader, 1), b"1")
+                    self.assertTrue((pin / ".detached").exists())
+                    self.assertFalse((pin / ".verify-owner").exists())
+                    os.kill(supervisor.pid, number)
+                    result = supervisor.result()
+                    self.assertEqual(result.returncode, 128 + number, result.stderr)
+                self.assertFalse(pin.exists())
 
     def test_supervisor_keeps_completion_when_the_command_changes_its_module(self) -> None:
         module_name = "_fixture_detached_completion"
@@ -1708,7 +1920,9 @@ sys.exit(1)
     @unittest.skipUnless(process_stop.supported(), "pidfd stop needs Linux")
     def test_slice_stop_waits_for_nested_step_scopes(self) -> None:
         for outcome in ("TERM", "KILL", "scan error", "resume", "EPERM", "still populated",
-                        "natural", "cleanup interrupted", "unreadable", "missing", "replaced"):
+                        "natural", "cleanup interrupted", "unreadable", "missing", "replaced",
+                        "Builds KILL", "gate at Builds freeze", "gate before Builds KILL",
+                        "gate joins after the KILL check", "gate during Builds recovery", "hold already owns stop"):
             with self.subTest(outcome=outcome), contextlib.ExitStack() as descriptors:
                 path = self.record(["fixture command"])
                 proc = self.root / f"proc-{outcome}"
@@ -1722,17 +1936,22 @@ sys.exit(1)
                 step.mkdir()
                 events = run_slice / "cgroup.events"
                 kill = run_slice / "cgroup.kill"
+                freezer = run_slice / "cgroup.freeze"
                 _ = (run_slice / "cgroup.procs").write_text("")
                 _ = (command_scope / "cgroup.procs").write_text("701\n")
                 _ = (step / "cgroup.procs").write_text("702\n")
                 _ = events.write_text("populated 1\n")
                 _ = kill.write_text("0\n")
+                _ = freezer.write_text("0\n")
                 for pid, start, name in ((701, "11", command_scope.name), (702, "22", step.name)):
                     directory = proc / str(pid)
                     directory.mkdir(parents=True)
                     fields = ["S", "1", str(pid), str(pid), *(["0"] * 15), start]
                     _ = (directory / "stat").write_text(f"{pid} (test process) " + " ".join(fields))
                     _ = (directory / "cgroup").write_text(f"0::{relative}/{name}\n")
+                    _ = (directory / "cmdline").write_bytes(b"python3\0-m\0unittest\0")
+                step_command = proc / "702/cmdline"
+                hold_request = "1" * 32
                 self.update_record(path, kind="python-tests", command_pid=701, command_group=701,
                                    command_started="11", pane_dispatch_id="")
                 root = Path(__file__).resolve().parents[2]
@@ -1758,6 +1977,13 @@ sys.exit(1)
                     _ = (step / "cgroup.procs").write_text("unreadable\n")
                 if outcome == "resume":
                     self.update_record(path, stop_reason="fixture stop", stop_pass_requested=True)
+                if outcome == "gate during Builds recovery":
+                    self.update_record(path, stop_reason=detached_runs.BUILDS_STOP_REASON_PREFIX + 'fixture"',
+                                       stop_pass_requested=True, pending_hold_stop_requests=[hold_request])
+                    _ = step_command.write_bytes(b"python3\0/fixture/gate.py\0--affected\0")
+                if outcome == "hold already owns stop":
+                    self.update_record(path, stop_reason="fixture hold", stop_pass_requested=True,
+                                       pending_hold_stop_requests=[hold_request])
                 now = 0.0
                 interrupted = False
 
@@ -1767,8 +1993,15 @@ sys.exit(1)
                     _ = descriptors.callback(os.close, write)
                     return read
 
-                def term(_descriptor: int, number: int) -> None:
+                def send(_descriptor: int, number: int) -> None:
                     nonlocal interrupted
+                    if number == signal.SIGKILL:
+                        self.assertIn(outcome, ("Builds KILL", "gate joins after the KILL check"))
+                        self.assertEqual(freezer.read_text(), "1\n")
+                        self.assertIn("frozen 1", events.read_text())
+                        if outcome == "Builds KILL":
+                            _ = events.write_text("populated 0\nfrozen 1\n")
+                        return
                     self.assertEqual(number, signal.SIGTERM)
                     saved = worker_lifecycle.read_json_object(path)
                     self.assertNotIn("finished_at", saved)
@@ -1784,6 +2017,9 @@ sys.exit(1)
                         interrupted = True
                         raise SystemExit("fixture supervisor died during cleanup")
                     self.assertEqual(kill.read_text(), "0\n")
+                    if outcome in ("Builds KILL", "gate before Builds KILL", "gate joins after the KILL check"):
+                        self.assertEqual(freezer.read_text(), "1\n")
+                        self.assertIn("frozen 1", events.read_text())
                     if outcome == "EPERM":
                         raise PermissionError("fixture denies TERM")
                     if outcome in ("natural", "TERM", "unreadable"):
@@ -1794,31 +2030,122 @@ sys.exit(1)
                     now += seconds
                     with path.with_suffix(".record.lock").open("a") as lock:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if outcome == "gate before Builds KILL":
+                        self.assertEqual(freezer.read_text(), "0\n")
+                        _ = step_command.write_bytes(b"python3\0/fixture/gate.py\0--affected\0")
                     if outcome in ("KILL", "scan error", "resume", "cleanup interrupted") and kill.read_text() == "1\n":
                         self.assertNotIn("finished_at", worker_lifecycle.read_json_object(path))
                         _ = events.write_text("populated 0\n")
 
                 write = os.write
                 kill_stat = kill.stat()
+                freezer_stat = freezer.stat()
 
                 def write_kill(descriptor: int, data: bytes) -> int:
-                    if os.path.samestat(os.fstat(descriptor), kill_stat):
+                    identity = os.fstat(descriptor)
+                    if os.path.samestat(identity, freezer_stat):
+                        populated = events.read_text().splitlines()[0]
+                        _ = events.write_text(f"{populated}\nfrozen {data.decode()}")
+                        if data == b"1\n" and outcome == "gate at Builds freeze":
+                            _ = step_command.write_bytes(b"python3\0/fixture/gate.py\0--affected\0")
+                    if os.path.samestat(identity, kill_stat):
                         self.assertGreaterEqual(now, 2.0)
                         if outcome == "EPERM":
                             raise PermissionError("fixture denies KILL")
                     return write(descriptor, data)
 
+                pread = os.pread
+                events_stat = events.stat()
+                kill_reads = 0
+
+                def read_events(descriptor: int, size: int, offset: int) -> bytes:
+                    nonlocal kill_reads
+                    data = pread(descriptor, size, offset)
+                    if (now >= 2.0 and b"frozen 1\n" in data
+                            and os.path.samestat(os.fstat(descriptor), events_stat)):
+                        kill_reads += 1
+                        # Let a gate join after the last check of the frozen slice.
+                        if kill_reads == 2:
+                            late_gate = proc / "703"
+                            late_gate.mkdir()
+                            _ = (late_gate / "cmdline").write_bytes(b"python3\0/fixture/gate.py\0--affected\0")
+                            _ = (step / "cgroup.procs").write_text("702\n703\n")
+                    return data
+
+                if outcome == "gate joins after the KILL check":
+                    _ = descriptors.enter_context(patch.object(os, "pread", side_effect=read_events))
                 with (patch.object(detached_run_process, "supervises", return_value=False),
                       patch.object(process_stop, "PROC", proc),
                       patch.object(process_stop, "CGROUP_ROOT", cgroups),
+                      patch.object(process_stop, "release_slice"),
                       patch.object(detached_runs, "_scope_stop_graces", return_value=(2.0, 3.0)),
                       patch.object(time, "monotonic", side_effect=lambda: now),
                       patch.object(process_stop, "_wait_slice_event", side_effect=advance),
                       patch.object(os, "pidfd_open", side_effect=open_pidfd),
-                      patch.object(signal, "pidfd_send_signal", side_effect=term) as send_term,
+                      patch.object(signal, "pidfd_send_signal", side_effect=send) as send_term,
                       patch.object(os, "write", side_effect=write_kill),
                       contextlib.redirect_stdout(io.StringIO()),
                       contextlib.redirect_stderr(io.StringIO()) as stderr):
+                    if outcome == "hold already owns stop":
+                        self.assertFalse(detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice"))
+                        saved = worker_lifecycle.read_json_object(path)
+                        self.assertEqual(saved["stop_reason"], "fixture hold")
+                        self.assertEqual(saved["pending_hold_stop_requests"], [hold_request])
+                        self.assertNotIn("stop_notice_id", saved)
+                        send_term.assert_not_called()
+                        continue
+                    if outcome == "gate joins after the KILL check":
+                        with self.assertRaisesRegex(detached_runs.BuildsSliceProcessSurvived, "Still running after Kill: pid 703"):
+                            _ = detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice")
+                        self.assertEqual(send_term.call_args_list,
+                                         [call(ANY, signal.SIGTERM), call(ANY, signal.SIGKILL)])
+                        self.assertEqual(kill.read_text(), "0\n")
+                        self.assertIn("703\n", (step / "cgroup.procs").read_text())
+                        self.assertEqual(freezer.read_text(), "0\n")
+                        self.assertNotIn("stop_pass_requested", worker_lifecycle.read_json_object(path))
+                        continue
+                    if outcome in ("Builds KILL", "gate at Builds freeze", "gate before Builds KILL",
+                                   "gate during Builds recovery"):
+                        if outcome == "Builds KILL":
+                            self.assertTrue(detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice"))
+                            self.assertEqual(send_term.call_args_list,
+                                             [call(ANY, signal.SIGTERM), call(ANY, signal.SIGKILL)])
+                            self.assertEqual(kill.read_text(), "0\n")
+                            self.assertTrue(process_stop.slice_has_ended(published))
+                        elif outcome == "gate at Builds freeze":
+                            self.assertEqual(step_command.read_bytes(), b"python3\0-m\0unittest\0")
+                            with self.assertRaises(detached_runs.BuildsSliceStopRefused):
+                                _ = detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice")
+                            send_term.assert_not_called()
+                        elif outcome == "gate before Builds KILL":
+                            with self.assertRaises(detached_runs.BuildsSliceStopRefused):
+                                _ = detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice")
+                            send_term.assert_called_once_with(ANY, signal.SIGTERM)
+                        else:
+                            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+                            send_term.assert_not_called()
+                        if outcome != "Builds KILL":
+                            self.assertEqual(kill.read_text(), "0\n")
+                            self.assertFalse(process_stop.slice_has_ended(published))
+                            saved = worker_lifecycle.read_json_object(path)
+                            self.assertEqual(saved["scope_error"], detached_runs.BUILDS_SLICE_STOP_REFUSAL)
+                            self.assertIn("frozen 0\n", events.read_text())
+                            if outcome == "gate during Builds recovery":
+                                self.assertIs(saved["stop_pass_requested"], True)
+                                self.assertEqual(saved["pending_hold_stop_requests"], [hold_request])
+                                self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+                                _ = events.write_text("populated 0\n")
+                                self.assertEqual(detached_runs.reap_orphans(str(self.session)), [path.stem])
+                                finished = worker_lifecycle.read_json_object(path)
+                                self.assertEqual(finished["status"], "finished")
+                                self.assertEqual(finished["hold_stop_requests"], [hold_request])
+                                self.assertNotIn("pending_hold_stop_requests", finished)
+                                self.assertNotIn("stop_pass_requested", finished)
+                                send_term.assert_not_called()
+                            else:
+                                self.assertNotIn("stop_pass_requested", saved)
+                        self.assertEqual(freezer.read_text(), "0\n")
+                        continue
                     if outcome in ("missing", "replaced"):
                         _ = events.write_text("populated 0\n")
                         _ = run_slice.rename(run_slice.with_name(slice_name + ".old"))

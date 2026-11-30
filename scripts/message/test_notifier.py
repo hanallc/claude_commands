@@ -94,9 +94,10 @@ class NotifierTests(unittest.TestCase):
         self.record("sid-1")
 
     def scheduled_owner(self) -> tuple[staff.StaffRow, Path]:
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
         doc = self.root / "production.md"
         _ = doc.write_text(f"# Production — demo\n\n## Production Context\n\n"
-                           + f"- **Merge branch:** main\n- **Showrunner checkout:** `{self.root}`\n"
+                           + "- **Merge branch:** main\n"
                            + "- **Log:** production.log\n- **Updates:** every 2 minutes\n")
         owner = recorded_showrunner("demo", doc)
         self.record(owner.current_session)

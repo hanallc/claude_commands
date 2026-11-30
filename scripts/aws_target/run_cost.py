@@ -116,7 +116,8 @@ def gate_runs(book: ledger.CostLedger, start: datetime, end: datetime, home: str
     return runs_from_rows(book.launches(), start, end, home)
 
 
-def runs_from_rows(rows: Sequence[dict[str, object]], start: datetime, end: datetime, home: str) -> GateRuns:
+def runs_from_rows(rows: Sequence[Mapping[str, object]], start: datetime, end: datetime, home: str, *,
+                   include_fallbacks: bool = True) -> GateRuns:
     launched = {str(row.get('attempt', '')): row for row in rows if row.get('result') == 'launched' and 'mode' in row}
     runs: list[FinishedGateRun] = []
     fallbacks: list[tuple[datetime, dict[str, object]]] = []
@@ -128,8 +129,8 @@ def runs_from_rows(rows: Sequence[dict[str, object]], start: datetime, end: date
         mode = row.get('mode')
         if isinstance(mode, str):
             mode = _run_kind(mode)
-        if row.get('result') == 'fallback':
-            fallbacks.append((at, {**row, 'mode': mode} if isinstance(mode, str) else row))
+        if include_fallbacks and row.get('result') == 'fallback':
+            fallbacks.append((at, {**row, 'mode': mode} if isinstance(mode, str) else dict(row)))
         if 'mode' not in row:
             omitted += 1
         elif row.get('result') == 'finished':
@@ -561,17 +562,19 @@ def gate_launch_history(directory: Path, now: float, window_seconds: int) -> tup
 @dataclass(frozen=True)
 class PlacementRunHistory:
     """Launch rows for capacity checks and run evidence for placement pricing."""
-    launch_rows: tuple[dict[str, object], ...]
+    launch_rows: tuple[Mapping[str, object], ...]
     evidence: RunEvidence
 
 
-def read_placement_run_history(directory: Path, now: float, values: conf.ConfigRead,
+def read_placement_run_history(source: Path | ledger.GateSpendingSnapshot, now: float, values: conf.ConfigRead,
                                policy: conf.ConfigRead, home: str) -> PlacementRunHistory:
     """Read the launch window once and build evidence for the run window."""
     max_age = policy.whole('price_max_age_seconds')
     cooldown = values.whole('capacity_cooldown_seconds')
     days = policy.whole('run_cost_days')
-    rows = gate_launch_history(directory, now, max(max_age, cooldown, days * 86400))
+    window = max(max_age, cooldown, days * 86400)
+    rows = (gate_launch_history(source, now, window) if isinstance(source, Path)
+            else tuple(source.recent_launches(now - window, now)))
     end = datetime.fromtimestamp(now, UTC)
     return PlacementRunHistory(rows, run_evidence(rows, end - timedelta(days=days), end, home))
 
@@ -674,11 +677,11 @@ def read_gate_run_history(book: ledger.CostLedger, start: datetime, end: datetim
     return GateRunHistory(runs, _run_evidence(runs, rows, start, end, home))
 
 
-def run_evidence(rows: Sequence[dict[str, object]], start: datetime, end: datetime, home: str) -> RunEvidence:
-    return _run_evidence(runs_from_rows(rows, start, end, home).runs, rows, start, end, home)
+def run_evidence(rows: Sequence[Mapping[str, object]], start: datetime, end: datetime, home: str) -> RunEvidence:
+    return _run_evidence(runs_from_rows(rows, start, end, home, include_fallbacks=False).runs, rows, start, end, home)
 
 
-def _run_evidence(runs: Sequence[FinishedGateRun], rows: Sequence[dict[str, object]],
+def _run_evidence(runs: Sequence[FinishedGateRun], rows: Sequence[Mapping[str, object]],
                   start: datetime, end: datetime, home: str) -> RunEvidence:
     by_region: dict[tuple[str, str, str], list[Decimal]] = defaultdict(list)
     by_type: dict[tuple[str, str], list[Decimal]] = defaultdict(list)

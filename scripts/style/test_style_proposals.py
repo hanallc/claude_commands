@@ -1146,9 +1146,9 @@ class StyleProposalsTests(unittest.TestCase):
 
     def test_an_approved_style_decision_leaves_the_footer_count(self) -> None:
         # The staff row owns the document.
-        doc = self.repo / ".git/decision-review.md"
+        doc = self.repo / ".fixture-decision-review.md"
         _ = doc.write_text(f"# Style\n- **Kind:** style\n- **Branch point:** main\n- **Proposals:** {self.proposals}\n"
-                           + f"- **Merge branch:** style/main\n- **Showrunner checkout:** {self.repo}\n", encoding="utf-8")
+                           + "- **Merge branch:** style/main\n", encoding="utf-8")
         write_style_units(doc)
         owner = proposal_issue.staff_reference("sample-style", "showrunner")
         _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), doc))
@@ -1199,10 +1199,10 @@ class StyleProposalsTests(unittest.TestCase):
         """A standing style production with a live unit of each family in staff, and the always approved rule."""
         _ = (self.catalog / "always.md").write_text("---\ntier: C\nfamily: names\ninput_scope: file\napproval: always\n---\n# Rule\n")
         actor = "sample-style" if kind == "style" else "cargo-liner"
-        doc = self.root / f"{actor}/docs/{actor}-production.md"
+        doc = self.repo / f"docs/{actor}-production.md"
         doc.parent.mkdir(parents=True, exist_ok=True)
         _ = doc.write_text(f"# Style\n- **Kind:** {kind}\n- **Merge branch:** style/main\n"
-                           + f"- **Branch point:** main\n- **Showrunner checkout:** {self.repo}\n")
+                           + "- **Branch point:** main\n")
         assignments = (style_config.StyleUnitAssignment(unit_name, add_style.FAMILIES),) if unit_name else tuple(
             style_config.StyleUnitAssignment(f"sample-style-{family}", (family,)) for family in add_style.FAMILIES)
         write_style_units(doc, assignments)
@@ -1414,7 +1414,7 @@ class StyleProposalsTests(unittest.TestCase):
                     self.assertEqual(fields["unit"], [owner])
                     self.assertEqual(fields["approved_in"], [proposal_issue.staff_reference(actor, "showrunner").id])
                     self.assertEqual(fields["proposed_by"], [proposal_issue.staff_reference(actor, "showrunner").id])
-                    doc = self.root / f"{actor}/docs/{actor}-production.md"
+                    doc = self.repo / f"docs/{actor}-production.md"
                     self.assertEqual(set(style_proposals.family_units(doc).values()), {owner})
                     self.assertEqual(set(style_proposals.family_units(doc)), set(add_style.FAMILIES))
                     issue.unlink()
