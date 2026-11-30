@@ -30,6 +30,7 @@ import json
 import math
 import os
 import re
+import resource
 import select
 import shlex
 import signal
@@ -4330,6 +4331,8 @@ class MacOutputRemoval(Enum):
     REPOSITORY_BUSY = "a run or claim prevents further removal in this repository"
 
 
+# Tests keep scratch checkouts in CARGO_TARGET_TMPDIR. The trim keeps that folder: the guard never removes Git work.
+MAC_TARGET_TMP_DIR = "tmp"
 MAC_LOOSE_CARGO_DIRS = (FINGERPRINT_DIR, "build", "deps", INCREMENTAL_DIR)
 
 
@@ -4479,6 +4482,9 @@ def observe_mac_output(output: MacBuildOutput) -> MacOutputObservation:
             folder_info = os.fstat(descriptor)
             if folder_info.st_dev != checked.info.st_dev or removal_guard.mount_id(descriptor) != checked.mount:
                 raise removal_guard.Refused(removal_guard.RefusalReason.MOUNT, str(path.parent / directory))
+            if directory == os.path.join(path.name, MAC_TARGET_TMP_DIR):
+                folders.clear()
+                continue
             if any(name.casefold() in (GIT_DIR, "cargo.toml") for name in (*folders, *files)):
                 raise removal_guard.ChangedEntry("the output contains a source checkout")
             observed_folder = path.parent / directory
@@ -4668,6 +4674,23 @@ def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bud
     return MacTrimOutcome(ConfirmedDeletion(freed, failures, removed), left)
 
 
+def raise_mac_open_file_limit() -> None:
+    """Let the trim hold every directory of a large group open: a Mac process starts with 256 open files."""
+    if sys.platform != "darwin":
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    try:
+        reading = subprocess.run(["sysctl", "-n", "kern.maxfilesperproc"], capture_output=True, text=True,
+                                 check=True).stdout.strip()
+    except subprocess.SubprocessError as error:
+        raise OSError(f"cannot read kern.maxfilesperproc: {removal_guard.single_line(error)}") from error
+    if not reading.isdecimal():
+        raise OSError(f"invalid kern.maxfilesperproc: {reading!r}")
+    ceiling = int(reading) if hard == resource.RLIM_INFINITY else min(hard, int(reading))
+    if soft < ceiling:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (ceiling, hard))
+
+
 def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_settings: conf.ConfigRead) -> int:
     """Trim only the registered mirror that the caller still leases."""
     try:
@@ -4681,6 +4704,7 @@ def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_setti
         if not marker.is_file() or marker.is_symlink():
             print(display_field(f"missing or invalid mirror mark (kept {target})"))
             return 1
+        raise_mac_open_file_limit()
         with ExitStack() as mirror_lease:
             try:
                 _ = mirror_lease.enter_context(build_folders.mac_mirror_hold(checkout, build_folders.MacMirrorHold.UPGRADE))
