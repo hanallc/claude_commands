@@ -12526,6 +12526,12 @@ class VerifyRunSlotTests(unittest.TestCase):
             self.assertFalse(fixture.server.verify_run_slots)
 
 
+def run_place_of(run: wire.RunIdentity, request: wire.AdmitRequest) -> wire.RunPlace:
+    """The run place that a request's first step records, with the caller's session and folder."""
+    return wire.RunPlace(run, request.since, request.owner,
+                         session_id=request.identity.session_id, folder=request.identity.folder)
+
+
 class RunPlaceTests(unittest.TestCase):
     def reading(self, fixture: AdmissionFixture) -> records.QueueRead:
         reply, = fixture.server.handle_request(wire.ViewRequest())
@@ -12761,7 +12767,7 @@ class RunPlaceTests(unittest.TestCase):
             _ = fixture.finish_step(first, end_owner=True)
             fixture.clock.advance(2)
             state = service.read_state(fixture.state_dir)
-            self.assertEqual(list(state.run_places.values()), [wire.RunPlace(run, first.since, first.owner)])
+            self.assertEqual(list(state.run_places.values()), [run_place_of(run, first)])
             self.assertFalse(state.reservations)
             self.assertFalse(state.places)
             fixture.restart()
@@ -13055,7 +13061,7 @@ assert not hasattr(place, 'repository')
                 self.assertEqual(row["order_since"], request.since)
             self.assertEqual(fixture.queue_pids(), [ordinary.owner.pid, *(request.owner.pid for request in requests)])
             self.assertEqual(list(service.read_state(fixture.state_dir).run_places.values()),
-                             [wire.RunPlace(run, first.since, first.owner)])
+                             [run_place_of(run, first)])
 
     def test_restart_drops_a_run_that_ended_while_the_service_was_stopped(self) -> None:
         with AdmissionFixture() as fixture:
@@ -13090,10 +13096,10 @@ assert not hasattr(place, 'repository')
                     self.assertEqual(wire.parse_request(wire.encode_request(message)), message)
             _ = fixture.server.handle_request(request)
             state = service.read_state(fixture.state_dir)
-            self.assertEqual(list(state.run_places.values()), [wire.RunPlace(run, request.since, request.owner)])
+            self.assertEqual(list(state.run_places.values()), [run_place_of(run, request)])
             self.assertEqual(wire.parse_record(wire.encode_record(state), service.ServiceState), state)
             for value, schema in ((run, wire.RunIdentity), (wire.NoRun(), wire.NoRun),
-                                  (wire.RunPlace(run, request.since, request.owner), wire.RunPlace)):
+                                  (run_place_of(run, request), wire.RunPlace)):
                 self.assertEqual(codec.parse_snapshot_value(codec.snapshot_value(value), schema), value)
             fixture.restart()
             self.assertEqual(service.read_state(fixture.state_dir), state)

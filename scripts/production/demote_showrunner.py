@@ -33,7 +33,6 @@ class Step(IntEnum):
     QUESTIONS_MOVED = 3
     STOPPED = 4
     CONVERTED = 5
-    DOCUMENTED = 6
     STARTED = 7
     PLACED = 8
     CLEANED = 9
@@ -154,6 +153,12 @@ def save(path: Path, fields: dict[str, object], step: Step) -> None:
     write_text_atomic(path, json.dumps(fields) + "\n")
 
 
+def saved_step(fields: dict[str, object]) -> Step:
+    value = int(str(fields["step"]))
+    # Older journals used step 6 for the parent document update.
+    return Step.CONVERTED if value == 6 else Step(value)
+
+
 def move_questions(request: Demotion) -> None:
     identities = update_registration.QuestionStaff.read()
     child, parent = request.child, request.parent
@@ -175,50 +180,6 @@ def move_questions(request: Demotion) -> None:
                 keys.add(key)
         update_registration.write_open_entries(parent, destination, identities)
         update_registration.write_open_entries(child, [item for item in source if "question" not in item], identities)
-
-
-def unit_document(request: Demotion) -> None:
-    """Commit the unit row on the parent's merge branch."""
-    parent = request.parent
-    lines = parent.doc.read_text(encoding="utf-8").splitlines()
-    heading = next((i for i, line in enumerate(lines) if line.strip() == "## Units"), len(lines))
-    if heading == len(lines):
-        lines.extend(["", "## Units", "", "| Unit | Worktree | Branch | Plan |", "| --- | --- | --- | --- |"])
-        heading += 1
-    end = next((i for i in range(heading + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
-    table = [i for i in range(heading + 1, end) if lines[i].startswith("|")]
-    if not table:
-        lines[end:end] = ["", "| Unit | Worktree | Branch | Plan |", "| --- | --- | --- | --- |", ""]
-        table = [end + 1, end + 2]
-    headers = [cell.strip() for cell in lines[table[0]].strip("|").split("|")]
-    rows = [[cell.strip() for cell in lines[i].strip("|").split("|")] for i in table[2:]]
-    for title in ("Unit", "Worktree", "Branch", "Plan"):
-        if title not in headers:
-            headers.append(title)
-    values = {"Unit": request.child.name, "Worktree": str(request.worktree), "Branch": request.branch,
-              "Plan": str(request.plan.relative_to(request.worktree))}
-    if isinstance(request.port, unit_config.AppPort):
-        if "Port" not in headers:
-            headers.append("Port")
-        values["Port"] = str(request.port.number)
-    elif "Port" in headers:
-        values["Port"] = ""
-    unit_index = headers.index("Unit")
-    selected = next((row for row in rows if len(row) > unit_index and row[unit_index].strip("`") == request.child.name), None)
-    if selected is None:
-        selected = list[str]()
-        rows.append(selected)
-    selected.extend([""] * (len(headers) - len(selected)))
-    for title, value in values.items():
-        selected[headers.index(title)] = value
-    rendered = ["| " + " | ".join(headers) + " |", "| " + " | ".join("---" for _ in headers) + " |",
-                *("| " + " | ".join(row + [""] * (len(headers) - len(row))) + " |" for row in rows)]
-    lines[table[0]:table[-1] + 1] = rendered
-    text = "\n".join(lines) + "\n"
-    if text != parent.doc.read_text(encoding="utf-8"):
-        write_text_atomic(parent.doc, text)
-    if not staff.declares_merge_checkout(lines):
-        _ = add_unit.commit_paths(parent, [parent.doc], f"production({parent.name}): add unit {request.child.name}")
 
 
 def launch(request: Demotion) -> int:
@@ -297,7 +258,7 @@ def finish_demotion(child: staff.StaffRow, doc: Path, parent: Production, plan: 
 
 
 def apply(request: Demotion, path: Path, fields: dict[str, object]) -> int:
-    completed = Step(int(str(fields["step"])))
+    completed = saved_step(fields)
     if completed < Step.DETACHED:
         if showrunners.main(["detach", request.child.name]) != 0:
             return 1
@@ -323,9 +284,6 @@ def apply(request: Demotion, path: Path, fields: dict[str, object]) -> int:
         _ = staff.change_director(request.child.owner.id, staff.UnitRole(request.child.name, request.parent.owner.id,
                                  staff.PresentWorktree(remote.local_machine(), request.worktree), request.unit_type))
         save(path, fields, Step.CONVERTED)
-    if completed < Step.DOCUMENTED:
-        unit_document(request)
-        save(path, fields, Step.DOCUMENTED)
     if completed < Step.STARTED:
         try:
             started = launch(request)
@@ -370,7 +328,7 @@ def _main(argv: list[str]) -> int:
     if path.exists():
         add_unit.require_merge_branch(parent)
         fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
-        if Step(int(str(fields["step"]))) == Step.PLACED:
+        if saved_step(fields) == Step.PLACED:
             source = staff.StaffRow.from_json(fields["source"])
             row = record.by_id(source.id)
             if row is None or row.kind != "unit" or row.parent != staff.ReportsTo(parent.owner.id):
