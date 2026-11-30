@@ -426,7 +426,7 @@ class ImagesTests(ImagesFixture):
         source = images.render(self.status).decode()
         self.assertIn('</h1><p class="page-status"', source)
         self.assertLess(source.index('data-page-status '), source.index('<div data-image-layout'))
-        assert_status_states(self, source, 0)
+        assert_status_states(self, source, conf.read("review_links").number("page_refresh_seconds"))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_updates_keep_zoom_and_feedback_working_after_an_older_script_reloads(self) -> None:
