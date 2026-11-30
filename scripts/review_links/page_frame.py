@@ -1516,8 +1516,14 @@ function createSendToast(){
  toast.dataset.sendUndo='';toast.append(text);view.getSendUndoStack().append(toast);
  return {host,view,toast,text};
 }
+// The countdown starts now. A busy page can otherwise start it at an older frame time, so it ends early.
+function startSendCountdown(animation,view){
+ animation.startTime=view.performance.now();
+ return animation;
+}
 function fadeSendToast(toast,duration){
- return toast.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],{duration,easing:'linear',fill:'forwards'});
+ const view=toast.ownerDocument.defaultView;
+ return startSendCountdown(toast.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],{duration,easing:'linear',fill:'forwards'}),view);
 }
 function filedReceiptText(response,result,filedReceipt){
  return response?.ok && result && !result.send_failure && filedReceipt?.(result);
@@ -1602,7 +1608,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    resolve(reportResult);
   },()=>{});
   if(!canUndo) return;
-  const shrink=bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing);
+  const shrink=startSendCountdown(bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing),view);
   button.addEventListener('click',async()=>{
    button.disabled=true;countdown.pause();shrink.pause();
    const signal=saved || resumable ? undoRequestSignal() : undefined;

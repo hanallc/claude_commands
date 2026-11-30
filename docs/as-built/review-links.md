@@ -3657,6 +3657,7 @@ Only the owner can read the folder and its files. The server answers 202 with `X
 The 202 body gives the hold ID and the remaining Undo time in `seconds`.
 The server allows a one-second grace period for late Undo requests.
 After a visible Undo window, the browser waits for the remaining grace period before it reads the result.
+The page sets the countdown start time to the time it shows the toast. A busy page could otherwise start the countdown at an older frame time, so the countdown ends before its Undo time.
 If the reply gives zero Undo time, the browser reads the result at once and allows for any remaining grace in the deadline.
 The result reads and retry delays share the request timeout from the page or dialog settings.
 Nothing is saved and nothing is sent before the time ends.
