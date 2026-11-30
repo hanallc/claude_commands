@@ -3431,7 +3431,7 @@ renderWalk = reading => { painted = reading; };
             "[tipText('queued', data)[0], tipText('wait:fixture-wait-0', data)[1]]",
             {"ram": small, "waiters": [{"name": "fixture", "need": 0.03,
                                         "free": small_bytes / GIB, "first_in_line": True}]}),
-            ["Queued builds  <0.1 GiB", "Waits for  its turn"])
+            ["Queued builds  <0.1 GiB", "Waits for  its turn\nNeeds  <0.1 GiB"])
         empty = {**RAM_FIXTURE, "build_tools_bytes": 0, "queued_builds_bytes": 0, "rust_analyzer_bytes": 0,
                  "sccache_bytes": 0, "other_build_tools_bytes": 0}
         self.assertEqual(self.page_expression("[tipText('tools', data), tipText('g-builds', data)]", {"ram": empty}),
