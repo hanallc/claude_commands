@@ -183,6 +183,9 @@ class RunPlace:
     move_id: str = ""
     repository: str = ""
     unit_place: UnitPlace | OutsideUnitRules = field(default=OUTSIDE_UNIT_RULES, kw_only=True)
+    # The caller of the run's first step. A kept place of the run names it.
+    session_id: str = field(default="", kw_only=True)
+    folder: str = field(default="", kw_only=True)
 
 
 @dataclass(frozen=True)

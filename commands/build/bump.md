@@ -11,7 +11,7 @@ When natemerge uses nate's standing permission, pass `--words "natemerge can bum
 A session must supply `--words` for a bump or clear.
 A plain shell without `--words` records "typed by nate in a plain shell".
 
-`<position|session|folder>` selects a waiting step and records a bump for its unit.
+`<position|session|folder>` selects a waiting step or a kept place and records a bump for its unit.
 `clear` records a request to empty the priority list.
 `clear <unit>` records a request to remove one unit.
 The command prints `recorded` and the record id.
