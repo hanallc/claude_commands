@@ -651,12 +651,13 @@ def _usage_rate_title(rate: run_out.PageUsageRate | run_out.CreditUsageRate, zon
     return ""
 
 
-def _empty_cell(run_out_time: run_out.RunOut, zone: tzinfo, now: datetime, *, title: str = "") -> str:
+def _empty_cell(run_out_time: run_out.RunOut, zone: tzinfo, now: datetime, *,
+                tone: accounts.BoardTone, title: str = "") -> str:
     if isinstance(run_out_time, run_out.RunOutAt):
         empty = run_out_time.at
         label = accounts.compact_account_time(empty, zone, now)
         tooltip = f' title="{html.escape(title, quote=True)}"' if title else ""
-        return f'<time datetime="{empty.isoformat()}"{tooltip}>{label}</time>'
+        return f'<time datetime="{empty.isoformat()}" class="{tone}"{tooltip}>{label}</time>'
     reasons = {
         run_out.RunOutWithoutTime.NO_USAGE_RATE: "No usage rate is available.",
         run_out.RunOutWithoutTime.NO_CURRENT_BALANCE: "No current weekly reading is available.",
@@ -769,8 +770,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         if row.tool == "claude":
             claude_empty = _claude_empty_forecast(row, empty, empty_title, rate_inputs, reset)
             empty, empty_title = claude_empty.empty, claude_empty.title
-        empty_text = _empty_cell(empty, reading.zone, now, title=empty_title)
-        empty_class = f"left {left_tone}" if isinstance(empty, run_out.RunOutAt) else "left"
+        empty_text = _empty_cell(empty, reading.zone, now, tone=left_tone, title=empty_title)
         rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
         rate_title = _usage_rate_title(forecast, reading.zone)
         credit_sort = row.credits
@@ -810,7 +810,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             _cell(f'<span title="{dot}" aria-label="{dot}">{_spans(cells["dot"])}</span>')
             + f'<td class="left" data-account-name>{name}</td>'
             + _cell(_swatch(cells["label"])) + _cell(left, "right") + _cell(fable_text, "right")
-            + _cell(rate_text, "right", title=rate_title) + _cell(empty_text, empty_class)
+            + _cell(rate_text, "right", title=rate_title) + _cell(empty_text)
         )
         enabled = (_credit_switch(label, credit_use) if live_settings.is_credit_account_label(label, row.tool)
                    else _spans(cells["enabled"]))

@@ -89,8 +89,8 @@ As readings arrive, the page gives more weight to the measured rate.
 The **empty at** cell uses the displayed rate and a current weekly balance.
 The cell uses the time format of **weekly reset** and the color of **left** in its row.
 When paid credits are enabled and Codex has a current weekly balance of 0%, both forecast columns use credits.
-If the forecast reaches or passes the weekly reset, the date stays visible.
-The tooltip says which balance lasts until the reset.
+If the forecast reaches or passes the weekly reset, the tooltip says which balance lasts until the reset.
+A forecast for today shows only the time, even after the weekly reset time.
 
 In a terminal:
 

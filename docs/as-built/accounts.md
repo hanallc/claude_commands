@@ -846,11 +846,10 @@ A zero Codex credit balance shows a dash and the tooltip **The paid credits are 
 For Claude with both switches on, the empty-time title explains when credits pay for work.
 With enough spend history, the date includes the time to use the reported balance, capped by the remaining limit.
 If Claude supplies no balance, the forecast uses the remaining limit.
-If the weekly allowance lasts until reset, the page keeps the weekly date and its reset explanation.
+If the weekly allowance lasts until reset, the page keeps the weekly forecast and its reset explanation.
 If the forecast uses weekly quota and that balance is zero, the tooltip says **The weekly quota is used up.**
 If the rate is missing, both cells show a dash with an explanation.
-If the forecast reaches or passes the weekly reset, **empty at** shows the date.
-The tooltip says which balance lasts until the reset.
+If the forecast reaches or passes the weekly reset, the tooltip says which balance lasts until the reset.
 The page shows times in the user's time zone.
 The Claude expiry push still uses the whole-window rate.
 
