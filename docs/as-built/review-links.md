@@ -111,6 +111,9 @@ If the configured owner is unavailable, the corner shows the default recipient.
 An item for a unit goes to its showrunner.
 Showrunner and producer owners receive their items directly.
 The page owner button names the default recipient and opens one shared dialog.
+Settings uses the shared owner corner and New item dialog.
+`page.settings.owner` names morty in the shipped config.
+The New item dialog captures Settings as `/console/settings.html`.
 The dialog offers Bug, Question, Feedback, Proposal, Investigation, Enhancement, and Scheduled.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.
 For a new draft, **To** selects the page owner or the showrunner who receives items for that unit.
