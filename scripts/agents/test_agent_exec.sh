@@ -117,7 +117,7 @@ run_dry() {
 }
 
 # Keep command discovery independent of the machine's installed Claude binary.
-claude_command="$SCRIPT_DIR/../lib/py $SCRIPT_DIR/../lib/nix_env.py exec $TEST_DIR/bin/claude"
+claude_command="$SCRIPT_DIR/../lib/py $SCRIPT_DIR/../lib/nix_env.py exec-claude $TEST_DIR/bin/claude"
 codex_command="cd $WORKING_DIR && $SCRIPT_DIR/../lib/py $SCRIPT_DIR/../lib/nix_env.py exec /usr/bin/env CODEX_HOME=$HOME/.codex1 $TEST_DIR/bin/codex"
 
 test_codex_dry_runs() {
@@ -373,10 +373,10 @@ assert_equal "background worker ignored the named Claude account" "$HOME/.claude
 assert_equal "background worker did not launch" "$FAKE_CLAUDE_SESSION_ID" "$(recorded_worker_session fixture-worker)"
 assert_equal "background worker used the caller catalog" "claude-opus-claude4-fixture" "$(recorded_claude_model)"
 
-# CLI assignments also come from the registry.
-write_test_registry "$CONF_DIR/models.conf" --update cli.claude/merge_branch=opus:max
+# The registry selects the family. cli.conf supplies the model.
 cp -R "$CONF_DIR" "$TEST_DIR/cli"
 write_test_registry "$TEST_DIR/cli/models.conf" --update assignments/cli.merge_branch=claude
+printf '# agent: claude\nmerge_branch.claude.model=opus:max\n' > "$TEST_DIR/cli/cli.conf"
 CONF_DIR="$TEST_DIR/cli" bash "$SCRIPT_DIR/../cli_agent/cli_agent.sh" merge_branch < /dev/null > "$TEST_DIR/cli-output"
 assert_equal "CLI worker ignored the named Claude account" "$HOME/.claude4" "$(cat "$TEST_CLAUDE_HOME_FILE")"
 assert_equal "CLI worker used the caller catalog" "claude-opus-claude4-fixture" "$(recorded_claude_model)"

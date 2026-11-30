@@ -350,8 +350,7 @@ def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
 
 
 def owner_name(members: staff.StaffSnapshot, owner: the_list.ItemOwner) -> str:
-    member = members.by_id(owner) if not isinstance(owner, the_list.UnassignedOwner) else None
-    return member.name if member is not None else str(owner)
+    return str(owner) if isinstance(owner, the_list.UnassignedOwner) else members.page_name(owner)
 
 
 def eta_text(eta: the_list.Eta, today: datetime) -> str:
@@ -1939,11 +1938,18 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     return (f'<div data-list-card-detail>{body}</div>').encode()
 
 
-def original_request_words(item: the_list.ListItem) -> str:
+# A pasted file path: in quotes, or bare with backslash spaces. A bare path has two or more parts,
+# so a command such as /new_item stays searchable. A cut title can end inside an open quote.
+_PASTED_PATH = re.compile("|".join((r"""(["'`])(?:file://)?(?:~/|/[^/\s"'`]+/)[^\n]*?(?:\1|$)""",
+                                     r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)(?:\\ |\S)*")))
+
+
+def request_search_words(item: the_list.ListItem) -> str:
+    """Read the request words that the text search matches, without pasted file paths."""
     for change in item.log:
         event = change.what
         if isinstance(event, the_list.FieldChange) and event.action == "Added":
-            return event.fields.get("latest_status", "")
+            return _PASTED_PATH.sub(" ", event.fields.get("latest_status", ""))
     return ""
 
 
@@ -2620,6 +2626,11 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
     return retries
 
 
+@dataclass(frozen=True)
+class RepairFeedbackDelivery(ListFeedbackDelivery):
+    """Deliver a saved Not fixed verdict."""
+
+
 def words_delivery_status(delivery: ListFeedbackDelivery) -> change_page.DeliveryOutcome:
     item = the_list.load(delivery.keeper, delivery.identity)
     notice = the_list.feedback_requests(item).get(delivery.request)
@@ -2716,6 +2727,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     try:
         item = changed_item if changed_item is not None else the_list.load(keeper, identity)
         state = action_state(keeper, item, status=status, review_records=review_records,
+                             not_fixed_request=request if action == the_list.ReportVerdict.NOT_FIXED else "",
                              include_detail=not (edits_tags or edits_links or edits_title), top_priority=top_priority,
                              include_top_band=action == "top" and delivery is not RefusedPriorityWords.NOT_SAVED)
         if edits_tags:
@@ -2753,7 +2765,7 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         verdict = the_list.ReportVerdict(action)
         _ = the_list.check_report(keeper, identity, verdict, words, request=request, revision=prefix.repair)
         if verdict is the_list.ReportVerdict.NOT_FIXED:
-            return ListFeedbackDelivery(keeper, identity, request)
+            return RepairFeedbackDelivery(keeper, identity, request)
         return change_page.NoMessageDelivery()
     if action == "question":
         if item.state is the_list.ItemState.SCHEDULED:
@@ -2843,6 +2855,8 @@ def _notice_delivery(keeper: staff.StaffId, item: the_list.ListItem, request: st
     notice = the_list.feedback_requests(item).get(request)
     if notice is None or not notice.can_deliver() or notice.state == "sent":
         return change_page.NoMessageDelivery()
+    if notice.action is the_list.ReportVerdict.NOT_FIXED:
+        return RepairFeedbackDelivery(keeper, item.id, request)
     if notice.studio_save_notice:
         return review_actions.StudioNoticeDelivery(keeper, item.id, request, status)
     return ListFeedbackDelivery(keeper, item.id, request) if notice.state == "pending" else change_page.NoMessageDelivery()
@@ -3502,7 +3516,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                          unread_change=change_unread is not None)
         owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
         search_text = SearchText(owner_search, normalize_search_text(entry.item.title),
-                                 normalize_search_text(original_request_words(entry.item)))
+                                 normalize_search_text(request_search_words(entry.item)))
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selection.tags <= tags
         matches_other_filters = selection.eligible(entry, search_text, search, parked=parked) and record_table.count_filter_row(
@@ -3736,8 +3750,8 @@ margin:0 0 0 4px;padding:2px;border:0;border-radius:4px;background:none;color:va
 .list-row.open [data-edit-title]:hover,[data-edit-title]:focus-visible{color:var(--ink)}
 [data-edit-title]:focus-visible{outline-offset:-2px}
 [data-title-editor]:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:6px}
-[data-title-editor] input{box-sizing:border-box;flex:1 1 100%;min-width:0;max-width:100%;padding:6px 8px;
-font:inherit;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px}
+[data-title-editor] input{box-sizing:border-box;flex:1 1 calc(100% + var(--title-reach,0px));min-width:0;
+margin-left:calc(-1 * var(--title-reach,0px));position:relative;padding:6px 8px;font:inherit;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px}
 [data-title-editor] button{margin:0}
 [data-title-error]{margin:4px 0;color:var(--error);font-size:13px}
 .list-action-notice{min-height:44px;padding:6px 8px}
@@ -3775,14 +3789,16 @@ max-height:none;border-radius:0;margin:var(--page-window-top,0px) 0 0}
 [data-list-review-dialog][data-fullscreen] iframe{flex:1;height:0}
 :root[data-version-list-view],:root[data-version-list-view] body{background:transparent}
 :root[data-version-list-view] main>:not(dialog){visibility:hidden}
-[data-version-list-dialog]{max-height:calc(100dvh - 32px);overflow:auto}
-[data-version-list-dialog]>header{position:sticky;top:0;z-index:2;display:flex;justify-content:flex-end;
+[data-version-list-dialog]{inset:0;margin:0;width:100%;max-height:none;overflow:visible;border:0;border-radius:0}
+[data-version-list-dialog]::backdrop{background:transparent}
+/* The notice frame takes the height of the open windows, so no window or Later menu has a height limit. */
+:root[data-version-list-view] :is(dialog,.list-park [data-later-menu]){max-height:none}
+[data-version-list-dialog]>header{display:flex;justify-content:flex-end;
 padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line)}
 [data-version-list-dialog] .list-review-close{position:static}
 [data-version-list-dialog] [data-list]{opacity:1!important}
 [data-version-list-dialog] [data-list]>.list-table{margin:0}
 [data-version-list-dialog] [data-list]>.list-table thead,[data-version-list-dialog] [data-list]>:not(.list-table){display:none}
-@media(max-width:520px){[data-version-list-dialog]{width:calc(100% - 24px)}}
 [data-record-filters] .record-filter-row button{max-width:100%;overflow-wrap:anywhere}
 .list-show-controls{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;margin-bottom:8px}
 .list-show-controls .record-filter-row{min-width:0;margin-bottom:0}
@@ -4668,6 +4684,17 @@ const repairRequests=(()=>{
    drafts.set(key,{...draft,words:''});
   return clearDraft;
  }
+ const receiptState=(result,id)=>result?.not_fixed_receipt?.request===id ? result.not_fixed_receipt.state : '';
+ function deliveryResult(key,id,result){
+  const delivered=receiptState(result,id)==='delivered' && !result.send_failure && !result.delivery_pending;
+  return {result,delivered,clearDraft:delivered && complete(key,id,true)};
+ }
+ async function readStatus(url,body){
+  const query=new URLSearchParams({'item-state':body.get('id'),keeper:body.get('keeper'),
+   'not-fixed-request':body.get('request')});
+  const response=await fetch(url+'?'+query,{cache:'no-store',signal:listRequestSignal()});
+  return response.ok ? await response.json() : null;
+ }
  function begin(key,body,receiver,draft){
   const existing=stored(key);
   const draftFields={words:draft.words,until:draft.until,stamp:draft.stamp};
@@ -4682,17 +4709,30 @@ const repairRequests=(()=>{
   active.add(key);
   let holdId=record.hold,undoEndsRequest=record.undoEndsRequest,accepted=record.accepted;
   const body=new URLSearchParams(record.payload.body);
-  const receiptState=result=>result?.not_fixed_receipt?.request===id ? result.not_fixed_receipt.state : '';
+  let showSaved;
+  const saved=new Promise(resolve=>{showSaved=resolve;});
   function accept(){
    if(!accepted){update(key,id,{accepted:true});accepted=true;}
   }
+  function pending(result){
+   if(receiptState(result,id)!=='accepted' || !result.delivery_pending) return false;
+   accept();
+   showSaved(result);
+   return true;
+  }
   async function reply(response){
    const result=await response.json().catch(()=>null);
-   const state=receiptState(result);
+   const state=receiptState(result,id);
    if(response.ok && (state==='accepted' || state==='delivered')){
     accept();
-    const delivered=state==='delivered' && !result.send_failure && !result.delivery_pending;
-    return {result,delivered,clearDraft:delivered && complete(key,id,true)};
+    if(result.delivery_pending){
+     // An older server could store a pending reply as the final hold result.
+     const current=await readStatus(url,body).catch(()=>null);
+     if(receiptState(current,id)==='delivered') return deliveryResult(key,id,current);
+     result.delivery_pending=false;
+    }
+    update(key,id,{finished:true});
+    return deliveryResult(key,id,result);
    }
    const refused=response.headers?.get('X-Send-Hold')==='refused' ||
     response.status>=400 && response.status<500 && result?.reason && !listHoldMissing(response,result);
@@ -4702,46 +4742,42 @@ const repairRequests=(()=>{
    }
    return {error:result?.reason || 'The Not fixed result is unavailable.'};
   }
-  try{
+  async function submit(){
    if(resume){
     let missing=false;
-    if(!accepted){
+    if(!record.finished){
      try{
       const previous=await heldFetch.resume(holdId,{
-       requestTimeoutSeconds:listRequestSeconds(),configuredUndoSeconds:Number(content.dataset.undoSeconds)});
+       requestTimeoutSeconds:listRequestSeconds(),configuredUndoSeconds:Number(content.dataset.undoSeconds),
+       onPending:pending});
       const outcome=await reply(previous);
-      if(outcome.delivered || outcome.refusal) return outcome;
+      if(outcome.result || outcome.refusal) return outcome;
       missing=previous.status===404 && previous.headers.get('X-Send-Hold-Outcome')==='missing';
      }catch(error){
       if(!(error instanceof SendUndone) || undoEndsRequest) throw error;
      }
     }
-    const query=new URLSearchParams({'item-state':body.get('id'),keeper:body.get('keeper'),'not-fixed-request':id});
-    const current=await fetch(url+'?'+query,{cache:'no-store',signal:listRequestSignal()})
-     .then(response=>response.ok ? response.json() : null).catch(()=>null);
-    const state=receiptState(current);
-    if(state==='delivered'){
-     return {result:current,delivered:true,clearDraft:complete(key,id,true)};
-    }
+    const current=await readStatus(url,body).catch(()=>null);
+    const state=receiptState(current,id);
+    if(state==='delivered') return deliveryResult(key,id,current);
     if(state==='accepted') accept();
-    if(!accepted){
-     if(state!=='absent') throw new Error('The Not fixed receipt is unavailable.');
-     if(!missing) holdId=heldFetch.newId();
-     undoEndsRequest=false;
-     update(key,id,{hold:holdId,undoEndsRequest});
-    }
+    if(!accepted && state!=='absent') throw new Error('The Not fixed receipt is unavailable.');
+    if(accepted || !missing) holdId=heldFetch.newId();
+    undoEndsRequest=false;
+    update(key,id,{hold:holdId,undoEndsRequest,finished:false});
    }
-   const options={method:'POST',body};
-   const response=await (accepted ? fetch(url,{...options,signal:listRequestSignal()})
-    : hold.post(url,{...options,requestTimeoutSeconds:listRequestSeconds()},record.payload.receiver,holdId));
+   const response=await hold.post(url,{method:'POST',body,requestTimeoutSeconds:listRequestSeconds(),
+    allowUndo:!accepted,onPending:pending},record.payload.receiver,holdId);
    return await reply(response);
-  }catch(error){
+  }
+  const delivery=submit().catch(error=>{
    if(error instanceof SendUndone){
     if(undoEndsRequest && !accepted){complete(key,id,false);throw error;}
     throw new Error('Undo canceled this retry. The original send is unconfirmed.');
    }
    throw error;
-  }finally{active.delete(key);}
+  }).finally(()=>active.delete(key));
+  return await Promise.race([delivery,saved.then(result=>({result,delivered:false,clearDraft:false,delivery}))]);
  }
  return {get:key=>records.get(key),sending:key=>active.has(key),begin,rememberDraft,send};
 })();
@@ -6185,7 +6221,7 @@ function bindFeedbackForm(form,view=tableView){
    let refreshQuestionUpdate=false,linkedAnswerChanged=false;
    let refreshRefusal=false;
    let refreshListToken=false;
-   let repairDelivered=false;
+   let repairDelivered=false,pendingRepairDelivery;
    const clearsUnread=action==='read' || usesWords && (!asksQuestion || item.dataset.questionItem===undefined);
    const unreadBefore=item.dataset.unread,wasVisible=!item.hidden;
    const releasesLink=action==='read' || parks || scheduleWrite || rejectsRepair ||
@@ -6209,14 +6245,63 @@ function bindFeedbackForm(form,view=tableView){
     return view.startAction(item,{redraw:!changesPriority});
    };
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
-   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!versionHost});
+   // A notice item leaves with its notice row when a held action shows Undo, as a Studio row leaves.
+   const versionDismiss=Boolean(versionHost) && key===versionItem && !changesPriority &&
+    action!=='unpark' && action!=='unschedule';
+   let versionSaved=false;
+   const markVersionSaved=()=>{
+    if(!versionDismiss || versionSaved) return;
+    versionSaved=true;
+    versionHost.dispatchEvent(new Event('version-card-saved'));
+   };
+   let stateBeforeRepair;
+   const hold=holdCard(item,(hidden,undoEnded)=>{
+    // The server saves Working when the Undo window ends, so the released row must not show Repaired again.
+    if(undoEnded && rejectsRepair){stateBeforeRepair=item.dataset.state;showListState(item,'Working');}
+    if(hidden || rejectsRepair) view.applyAction();
+    if(versionDismiss && !versionSaved) versionHost.dispatchEvent(new CustomEvent('version-card-held',{detail:hidden}));
+   },{hideDuringUndo:!versionHost || versionDismiss,releaseAtUndoEnd:rejectsRepair});
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
-    const unparked=result.unpark_outcome==='cleared';
-    const message=unparkMessages[result.unpark_outcome] ?? 'Unpark result unavailable';
+    // The fading Undo message alone confirms a held, cleared Unpark.
+    const undoConfirms=heldSave && result.unpark_outcome==='cleared';
+    const message=undoConfirms ? '' : unparkMessages[result.unpark_outcome] ?? 'Unpark result unavailable';
     const label='Item #'+item.dataset.number;
-    const hiddenMessage=unparked ? label+' unparked.' : label+': '+message+'.';
+    const hiddenMessage=undoConfirms ? undefined : result.unpark_outcome==='cleared' ? label+' unparked.' : label+': '+message+'.';
     view.showActionResult(item,submission,label,{kind:'success',message,hiddenMessage});
+   };
+   const showRepairDelivery=(row,resultView,result,delivered)=>{
+    const message=delivered ? '' :
+     result.delivery_pending ? 'Saved. Delivery is pending.' :
+     !result.not_fixed_receipt ? 'Saved. Delivery status is unavailable.' :
+     result.send_failure || 'Saved. The sender has not confirmed delivery.';
+    const label='Item #'+row.dataset.number;
+    const hiddenMessage=delivered ? undefined : label+': '+message;
+    resultView.showActionResult(row,submission,label,{kind:'success',message,hiddenMessage});
+   };
+   const showSavedActionResult=result=>{
+    if(action==='unpark'){
+     showUnparkResult(result);
+    }else if(rejectsRepair){
+     showRepairDelivery(item,view,result,repairDelivered);
+    }else if(action==='tell' && !stale){
+     view.showActionResult(item,submission,'Item #'+item.dataset.number,{kind:'success',message:''});
+    }else view.applyAction();
+   };
+   const followRepairDelivery=async pending=>{
+    function currentCard(){
+     const card=activeListCard?.item?.dataset.key===key ? activeListCard : null;
+     return {row:card?.item ?? rowIn(content,key),resultView:card?.view ?? tableView};
+    }
+    const sync=()=>recordDetails(currentCard().row)?.querySelector('[data-feedback-form]')?.syncRepair?.();
+    sync();
+    const outcome=await pending.catch(error=>({error:error.message}));
+    const result=outcome.result ?? {not_fixed_receipt:{state:'accepted'},
+     send_failure:'Saved. '+(outcome.error || 'Delivery status is unavailable.')};
+    if(outcome.clearDraft) clearSentDraftFields(repair.payload.stamp,repair.payload.words);
+    sync();
+    const {row,resultView}=currentCard();
+    if(latestRequest() && row) showRepairDelivery(row,resultView,result,outcome.delivered);
    };
    const reportReadFailure=error=>{
     const body=new URLSearchParams({row:key,keeper:data.get('keeper'),id:data.get('id'),
@@ -6259,6 +6344,7 @@ function bindFeedbackForm(form,view=tableView){
      if(outcome.refusal){refused=true;throw new Error(outcome.refusal);}
      if(outcome.error) throw new Error(outcome.error);
      repairDelivered=outcome.delivered;
+     pendingRepairDelivery=outcome.delivery;
      saved=true;
      stale=!currentRequest();
      if(outcome.clearDraft) clearSentDraftFields(repair.payload.stamp,repair.payload.words);
@@ -6345,6 +6431,7 @@ function bindFeedbackForm(form,view=tableView){
      retainDraft();persistDraft();
      return;
     }
+    markVersionSaved();
     clearStudioQuestionUpdate(item);
     const reopened=stale && view.openItem?.dataset.key===key;
     if(!reopened || !removeConfirmedClosed) clearConfirmedDraft();
@@ -6354,8 +6441,7 @@ function bindFeedbackForm(form,view=tableView){
      view.preserveRecordRowTop(()=>{
       const currentForm=reopened && recordDetails(view.openItem)?.querySelector('[data-feedback-form]');
       (currentForm?.applySavedState ?? applySavedState)(result,{metadataOnly:!reopened});
-      if(action==='unpark') showUnparkResult(result);
-      else view.applyAction();
+      showSavedActionResult(result);
      });
      return;
     }
@@ -6374,7 +6460,7 @@ function bindFeedbackForm(form,view=tableView){
      });
      return;
     }
-    view.startDeliveryWindow(request,result);
+    if(!rejectsRepair) view.startDeliveryWindow(request,result);
     let revision=result.detail_revision,text=result.detail_html ?? result.waiting_details_html;
     if(typeof text!=='string' && ('delivery_pending' in result || revision || result.detail_unavailable)){
      revision='action:'+attempt;
@@ -6395,16 +6481,7 @@ function bindFeedbackForm(form,view=tableView){
       retainDraft();
       installSavedListDetail(request,revision,text,undefined,view);
      }
-     if(action==='unpark'){
-      showUnparkResult(result);
-     }else if(action==='tell' || rejectsRepair){
-      const recipient=repair?.payload.receiver ?? receiver;
-      const deliveryFailed=rejectsRepair && !repairDelivered;
-      const message=(deliveryFailed && (result.send_failure || 'The sender has not confirmed delivery.')) ||
-       ('sent to '+recipient+(result.unread==='true' ? '; update remains unread' : ''));
-      const kind=deliveryFailed ? 'failure' : 'success';
-      view.showActionResult(item,submission,'Item #'+item.dataset.number,{kind,message});
-     }else view.applyAction();
+     showSavedActionResult(result);
      if(wasVisible && item.hidden && view.opened.has(key)){
       const focus=document.activeElement;
       const inside=recordDetails(item).contains(focus);
@@ -6430,6 +6507,7 @@ function bindFeedbackForm(form,view=tableView){
     if(undone) refused=true;
     if(saved){
      clearConfirmedDraft();
+     if(parkingReceipt || action==='remove') markVersionSaved();
      if(stale) return;
      if(hold.restore()) view.applyAction();
      view.preserveRecordRowTop(()=>{
@@ -6461,6 +6539,11 @@ function bindFeedbackForm(form,view=tableView){
      void checkActionWords(item,submission,data,{unknown:current?.park_request_saved!==true});
     hold.restore();
     view.preserveRecordRowTop(()=>{
+     if(stateBeforeRepair!==undefined && !saved){
+      // A Not fixed that the server did not save keeps the row in its earlier state.
+      showListState(item,stateBeforeRepair);
+      view.applyAction();
+     }
      let restore=refused || releasesLink,confirmedByReadback=false;
      if(parkingReceipt || action==='remove'){
       if(current){
@@ -6475,6 +6558,7 @@ function bindFeedbackForm(form,view=tableView){
         if(action!=='remove' || (receipt===true && !reopened)) clearConfirmedDraft();
        }
        if(!stale) presentListDetail(item,current,view);
+       if(confirmedByReadback || removeConfirmedClosed) markVersionSaved();
        if((!stale && confirmedByReadback) || removeConfirmedClosed) closeSavedCard();
        if(confirmedByReadback) view.applyAction();
       }else{
@@ -6580,6 +6664,7 @@ function bindFeedbackForm(form,view=tableView){
     refreshAfterListSave(latestRequest() && (refreshListToken || refreshQuestionUpdate || linkedAnswerChanged || refreshRefusal && view!==tableView || changesPriority || action==='remove' || stale || Boolean(view.deliveryRequest()) ||
       (saved && (changesParking || item.dataset.waitingForAnswer!=='true')) ||
       (!saved && (refused && asksQuestion || !refused && (parkingReceipt || action==='remove')))));
+    if(pendingRepairDelivery) void followRepairDelivery(pendingRepairDelivery);
    }
   };
   form.submitFollowupAfterUpdate=()=>{
@@ -6989,6 +7074,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const facts=pageRefreshFacts(page);
  refreshNeeded=false;
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
+ activeReview?.frame.contentWindow?.postMessage('console-shown',location.origin);
  reviewRefreshError.textContent='';
  reviewRefreshError.hidden=true;
  if(delivery && response.headers?.get('X-Item-Delivery-Pending')==='false')
@@ -7424,6 +7510,14 @@ function resetTitleEditor(form,focus=false){
  form.nextElementSibling.hidden=true;
  if(focus) line.querySelector('[data-edit-title]').focus({preventScroll:true});
 }
+// The title box reaches left over the cells after # while they share its line; stacked phone cells do not.
+function reachTitleEditor(form){
+ const cell=form.closest('[data-label="Item"]'),start=cell?.parentElement.querySelector('[data-label="#"]')?.nextElementSibling;
+ const from=start?.getBoundingClientRect(),to=cell?.getBoundingClientRect();
+ const reach=from && start!==cell && Math.abs(from.top-to.top)<1 ? Math.max(0,to.left-from.left) : 0;
+ form.style.setProperty('--title-reach',reach+'px');
+}
+addEventListener('resize',()=>document.querySelectorAll('[data-title-editor]:not([hidden])').forEach(reachTitleEditor));
 function showTitleEditor(button){
  const item=recordFromDetail(button),line=button.closest('[data-title-line]');
  if(!recordIsOpen(item) || titleSaves.has(item.dataset.key)) return;
@@ -7438,9 +7532,11 @@ function showTitleEditor(button){
  input.value=line.querySelector('strong').textContent;
  line.hidden=true;
  form.hidden=false;
+ reachTitleEditor(form);
  pageRefresh.abandon();
- input.select();
+ // The cursor starts after the title with no selection, so the first drag in the box selects text.
  input.focus({preventScroll:true});
+ input.setSelectionRange(input.value.length,input.value.length);
 }
 function showListTitle(key,title,titleSort){
  const row=rowIn(content,key),overlay=activeListCard?.item;
@@ -7703,7 +7799,21 @@ if(versionHost && tableView.openItem?.dataset.key===versionItem){
  toggle.disabled=true;
  const syncVersionOpen=trackDialogRoot(dialog,'data-list-review-open');
  document.documentElement.setAttribute('data-version-list-view','');
- dialog.showModal();syncVersionOpen();publish();
+ // The notice frame takes the bottom of the lowest open window or Later menu, so the item shows whole.
+ let reportedHeight=-1;
+ const reportHeight=()=>{
+  const floats=document.querySelectorAll('dialog[open],[data-later-menu]:not([hidden]),[data-tag-choices]:not([hidden])');
+  const height=Math.ceil(Math.max(0,...[...floats].map(node=>node.getBoundingClientRect().bottom+(node===dialog ? 0 : 16))));
+  if(height===reportedHeight) return;
+  reportedHeight=height;
+  versionHost.dispatchEvent(new CustomEvent('version-card-height',{detail:height}));
+ };
+ const sizes=new ResizeObserver(reportHeight);
+ for(const each of document.querySelectorAll('dialog')) sizes.observe(each);
+ new MutationObserver(reportHeight).observe(document.body,{
+  subtree:true,childList:true,attributes:true,attributeFilter:['open','hidden','style'],
+ });
+ dialog.showModal();syncVersionOpen();publish();reportHeight();
 }
 addEventListener('popstate',tableView.restorePlace);
 addEventListener('hashchange',tableView.restorePlace);

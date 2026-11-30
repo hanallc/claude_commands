@@ -229,6 +229,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/build_queue/admission_records.py` | read | caller_identity |
 | `scripts/build_queue/admission_client.py` | read | snapshot, by_id, StaffId; resolve BUILDLOG_OWNER_STAFF_ID only when the caller has no session identity |
 | `scripts/build_queue/admission_service.py` | read | local_snapshot, by_member_reference, unit_by_worktree, by_worktree |
+| `scripts/build_queue/named_machines.py` | read | local_snapshot, by_current_session, native_id, StaffRow; the staff kind of the Claude session on a queue caller's process chain (List 845) |
 | `scripts/build_queue/kill_action.py` | read | snapshot, by_current_session, parent_of. Find the run owner and the recipient for the Kill notice. |
 | `scripts/build_queue/memory_feed.py` | read | supplied_snapshot, StaffId, by_member_reference, by_id, unit_by_worktree, by_worktree |
 | `scripts/build_queue/snapshot_codec.py` | read | StaffSnapshot, StaffId, by_id; resolves a stored caller staff id to its current name from the snapshot a reader supplies |
@@ -270,6 +271,8 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/herdr_tab_title.py` | read | snapshot |
 | `scripts/hooks/idle_update.py` | read | StaffSnapshot and Kind (types); the prompt hook passes the row |
 | `scripts/hooks/post-tool-use-sendmessage-miss.py` | read | snapshot |
+| `scripts/hooks/review_hold_delivery.py` | read | StaffSnapshot (type), RetiredProducer; key_in gives a producer row its message group key |
+| `scripts/hooks/session-start-review-hold.py` | read | local_snapshot, StaffSnapshot; imports a legacy review hold of the session's producer row |
 | `scripts/hooks/session-start-pane-record.py` | read | runtime_id |
 | `scripts/hooks/session-start-direct-resume.py` | read | local_by_current_session, unit_command |
 | `scripts/hooks/showrunner_footer.py` | read | snapshot |
@@ -297,7 +300,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/mac_test/mac_test.py` | read | initial_snapshot, by_id, StaffId; holder_name shows the current name of a fixed holder key, delivery_target sends to the staff id |
 | `scripts/message/escalate.py` | read | active, snapshot |
 | `scripts/message/failed_lookup.py` | read | snapshot |
-| `scripts/message/review_hold.py` | read | local_by_current_session; StaffSnapshot.by_current_session; review_key names a review by the row id |
+| `scripts/message/review_hold.py` | read | StaffRow, StaffId; director_pause reads the pause and resume fields of a row |
 | `scripts/message/morty_identity.py` | read | snapshot; holder returns the current_session of the producer row named morty |
 | `scripts/message/postmaster.py` | read | snapshot, StaffSnapshot, by_id |
 | `scripts/message/rca.py` | read | active, snapshot |
@@ -435,6 +438,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/stop_results.py` | read | StaffRow and backend types (type check only) |
 | `scripts/agents/stop_resume.py` | write | initial_snapshot, row_operation, slot_operation, ensure, native_id, set_home, resume, set_hold, child_environment |
 | `scripts/agents/unit_staff_test_support.py` | read | staff.json path |
+| `scripts/statusline/adhoc_items.py` | read | local_by_current_session; keys the open review count file by the staff ID |
 | `scripts/statusline/assignment.py` | read | StaffRow.from_json, StaffSnapshot |
 | `scripts/statusline/counts_row.py` | read | record_path, by_id, parent_of, StaffId (StaffRefused exception) |
 | `scripts/statusline/statusline.sh` | read | staff.json (shell) |
@@ -448,6 +452,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/style/style_proposals.py` | read | snapshot, caller_identity, by_current_session |
 | `scripts/style/style_sync.py` | read | local_snapshot, caller_identity, doc_owner |
 | `scripts/style/unit_files.py` | read | snapshot |
+| `scripts/test_times/show.py` | read | snapshot and MemberSources.member select the showrunner document for module rankings. |
 | `scripts/usage/agents_log.py` | read | local_snapshot, OpenRun |
 | `scripts/usage/outcomes.py` | read | snapshot |
 | `scripts/usage/transcript_retention.py` | read | local_snapshot |

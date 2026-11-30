@@ -9,7 +9,7 @@ except FileNotFoundError:
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from enum import StrEnum
+from enum import Enum, StrEnum
 import json
 import os
 import platform
@@ -23,8 +23,8 @@ from typing import Literal
 from scripts.lib import conf, mac_wake, main_publish, main_push_lock, models_registry
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.waiting_rows import (
-    NAMED_ROWS, ORDER_PATH, AcceptedSave, LockedJournal, SaveOrders, WaitingChange as WaitingChange,
-    append_setting, apply_move, check_move, git,
+    CLI_TIER_LIMIT, NAMED_ROWS, ORDER_PATH, AcceptedSave, LockedJournal, SaveAction, SaveOrders,
+    WaitingChange as WaitingChange, append_setting, apply_move, check_move, cli_tier_key, cli_tier_text, git,
     journal_path as journal_path, live_text, locked_journal, migrated_setting_name, model_color_host, model_color_key,
     model_color_value, move_target, named_row, publish_setting_text, published_orders, replace_value, show, tree_value,
 )
@@ -56,6 +56,15 @@ class NamedRow:
 
     value: str | None
     comment: str
+
+
+class InheritedCliTier(Enum):
+    INHERITED = "inherit"
+
+
+@dataclass(frozen=True)
+class CliTierSetting:
+    value: str | InheritedCliTier
 
 
 @dataclass(frozen=True)
@@ -140,17 +149,43 @@ def _write_setting(stem: str, key: str, value: str, setting: ExistingSetting | N
 
 def stage_save(change: WaitingChange, *, describe: Callable[[str], str] | None = None) -> StagedSave | UnchangedSave:
     """Validate the requested value, then decide and issue its order under the lock."""
-    stem, key, value = change.stem, change.key, change.value
+    stem, value = change.stem, change.value
     checkout = main_publish.checkout_of(conf.path(stem))
     with locked_journal(journal_path()) as pending:
         pending.restore(checkout, "HEAD")
-        setting = editable_setting(stem, key, value, accepted=False)
+        setting = _editable_change(change)
         current = None if isinstance(setting, NewModelColor) else setting.value
-        if current == value:
+        requested = InheritedCliTier.INHERITED if change.action == SaveAction.INHERIT else value
+        if current == requested:
             return UnchangedSave()
         if describe is not None:
-            change = replace(change, message=describe("<missing>" if current is None else current))
+            previous = "<missing>" if current is None else current
+            change = replace(change, message=describe(previous.value if isinstance(previous, InheritedCliTier) else previous))
         return _record_save(pending, change, setting)
+
+
+def _editable_change(change: WaitingChange) -> ExistingSetting | NewModelColor | NamedRow | CliTierSetting:
+    stem, key, value = change.stem, change.key, change.value
+    if not cli_tier_key(stem, key):
+        if change.action == SaveAction.INHERIT:
+            raise conf.Unusable(f"{stem}.{key}: this setting cannot inherit")
+        return editable_setting(stem, key, value, accepted=False)
+    source = conf.path(stem)
+    settings = conf.settings(source.read_text(encoding="utf-8"))
+    model_key = key.removesuffix(".service_tier") + ".model"
+    if model_key not in settings:
+        raise conf.Unusable(f"{stem}.{key}: {model_key} is missing")
+    if override := conf.host_override(source, settings, key):
+        raise conf.Unusable(f"{stem}.{key}: {override} is a host override")
+    setting = settings.get(key)
+    if change.action == SaveAction.SET:
+        check_value_line(stem, key, value)
+        choices = CLI_TIER_LIMIT.removeprefix("# one of: ").split(", ")
+        if value not in choices:
+            raise conf.Unusable(f"{stem}.{key}: expected one of {', '.join(choices)}")
+        if setting is not None:
+            conf.check(stem, key, value)
+    return CliTierSetting(setting.value if setting is not None else InheritedCliTier.INHERITED)
 
 
 def credit_use_account(label: str) -> NumberedAccountLabel | InvalidAccountLabel:
@@ -210,12 +245,18 @@ def stage_credit_use(label: str, enabled: bool, *,
 
 
 def _record_save(pending: LockedJournal, change: WaitingChange,
-                 setting: ExistingSetting | NewModelColor | NamedRow) -> StagedSave:
+                 setting: ExistingSetting | NewModelColor | NamedRow | CliTierSetting) -> StagedSave:
     stem, key, value = change.stem, change.key, change.value
     order = pending.last_order + 1
-    _ = pending.accept(stem, key, AcceptedSave(order, value))
+    _ = pending.accept(stem, key, AcceptedSave(order, value, action=change.action))
     pending.changes.append(replace(change, save_order=order))
     pending.save()
+    if isinstance(setting, CliTierSetting):
+        path = conf.path(stem)
+        text = path.read_text(encoding="utf-8")
+        write_text_atomic(path, cli_tier_text(text, key, value, change.action))
+        previous = setting.value
+        return StagedSave(previous.value if isinstance(previous, InheritedCliTier) else previous, order)
     return StagedSave(_write_setting(stem, key, value, setting), order)
 
 
@@ -352,8 +393,33 @@ def _seconds(key: str) -> int:
     return conf.read_or_repository("live_settings").whole(key)
 
 
+def _cli_edit(command: str, action_word: str, reason: str, *rows: str) -> int:
+    action = SaveAction(action_word)
+    if len(rows) < 2 or len(rows) % 2:
+        raise ValueError("CLI changes need key and value pairs")
+    changes = [WaitingChange("cli", key, value, "", action=action)
+               for key, value in zip(rows[::2], rows[1::2], strict=True)]
+    if command == "cli-check":
+        for change in changes:
+            _ = _editable_change(change)
+        return 0
+    for change in changes:
+        value_label = change.value if change.action == SaveAction.SET else "inherit"
+        _ = stage_save(change, describe=lambda old: f"tune(cli): {change.key} {old} -> {value_label}\n\n{reason}")
+    if os.environ.get("MODELS_CONFIG_PUBLISH") not in ("0", "later"):
+        for line in publish(main_publish.checkout_of(conf.path("cli")), wait=True) or []:
+            print(line)
+    return 0
+
+
 def main(arguments: list[str] | None = None) -> int:
     argv = sys.argv[1:] if arguments is None else arguments
+    if len(argv) >= 3 and argv[0] in ("cli-check", "cli-save"):
+        try:
+            return _cli_edit(argv[0], argv[1], argv[2], *argv[3:])
+        except (conf.InvalidKey, OSError, ValueError, main_publish.Refusal) as error:
+            print(f"default_models: {error}", file=sys.stderr)
+            return 1
     accepted = argv[:1] == ["--accepted-model-color"]
     if accepted:
         argv = argv[1:]

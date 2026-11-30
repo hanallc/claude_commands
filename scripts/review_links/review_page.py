@@ -242,6 +242,7 @@ class ReviewSnapshot:
     full_index: ReviewIndexResponse = ReviewIndexResponse()
     legacy_index: ReviewIndexResponse = ReviewIndexResponse()
     read_at: float = 0
+    sequence: int = 0
     render_seconds: float = 0
     notices: tuple[str, ...] = ()
     action_notices: tuple[str, ...] = ()
@@ -252,8 +253,9 @@ class ReviewSnapshot:
     submission_keys: dict[str, str] = field(default_factory=dict)
     partial: bool = False
 
-    def facts(self) -> dict[str,float]:
-        return {'readAt':self.read_at,'renderSeconds':self.render_seconds,'answeredAt':time.time()}
+    def facts(self) -> dict[str, float | str]:
+        return {'readAt':self.read_at,'renderSeconds':self.render_seconds,'answeredAt':time.time(),
+                'sequence':self.sequence,'generation':page_frame.snapshot_generation()}
 
     def index_response(self) -> bytes:
         return self.full_index.body
@@ -313,16 +315,30 @@ class ReviewSnapshot:
 
     def linked_card(self, root: Path, key: str, *, view: ReviewBodyView = ReviewBodyView.CARD) -> bytes:
         """Serve an active or completed card."""
-        if key in self.records:
-            return self.body(key, view=view)
-        item = next((item for item in review_items.read(
-            root, members=self.members, kinds=TYPES, show=ReviewState.DONE)
-            if item.key == key), None)
-        if item is None:
-            raise LookupError('This item is not in the current snapshot.')
-        item = review_items.normalize_times(item, self.zone)
+        item = self.records.get(key)
         assets: dict[str, str] = {}
-        retain_asset(item, assets)
+        if item is None:
+            item = next((record for record in review_items.read(
+                root, members=self.members, kinds=TYPES, show=ReviewState.DONE)
+                if record.key == key), None)
+            if item is None:
+                raise LookupError('This item is not in the current snapshot.')
+            item = review_items.normalize_times(item, self.zone)
+            retain_asset(item, assets)
+        else:
+            if view is not ReviewBodyView.STUDIO_QUESTION:
+                return self.body(key, view=view)
+            path = review_items.source_path(item)
+            if self.source_stamps.get(path) == source_stamp(path):
+                return self.body(key, view=view)
+            # A Studio card can refresh before the background snapshot reads this change.
+            sources = ReviewSourceStamps()
+            try:
+                item = review_items.read_current(root, item, self.members, sources=sources)
+            except (FileNotFoundError, review_items.ReviewRecordMissing) as error:
+                raise LookupError('This item is no longer on the list.') from error
+            item = review_items.normalize_times(item, self.zone)
+            assets = retain_record_assets(item, change_page.DeliveryStatus(root), sources)
         body = self.render_body(item, assets, view=view)
         if view is ReviewBodyView.TABLE:
             return body
@@ -533,7 +549,8 @@ def validate_text(value: object) -> None:
 
 
 def pack_snapshot(snapshot: ReviewSnapshot, index: str, started: float) -> ReviewSnapshot:
-    snapshot = replace(snapshot, render_seconds=time.perf_counter()-started)
+    snapshot = replace(snapshot, render_seconds=time.perf_counter()-started,
+                       sequence=page_frame.next_snapshot_sequence())
     metadata = (',"version":'+json.dumps(snapshot.version)
                +',"notices":'+json.dumps(snapshot.notices)+',"actionNotices":'+json.dumps(snapshot.action_notices)
                +',"presentation":'+json.dumps({'zone':snapshot.zone.key,'later':dict(snapshot.later),
@@ -1786,7 +1803,8 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
 
 
 def owner_name(item: ReviewItem, members: staff.StaffSnapshot) -> str:
-    return 'Owner unavailable' if isinstance(item.source, review_items.UnownedQuestionSource) else review_items.name(item.owner, members)
+    return (review_items.OWNER_UNAVAILABLE if isinstance(item.source, review_items.UnownedQuestionSource)
+            else review_items.owner_name(item.owner, members))
 
 
 def render(root: Path, *, show: str = 'open') -> bytes:
@@ -1801,7 +1819,8 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
         entry = {**entry, 'waitingWhy': waiting_why}
     settings = json.dumps({'entry': entry, 'titleText': change_page.CODE_SPAN.sub(r"\1", entry['title']),
                            'zone': snapshot.zone.key, 'later': dict(snapshot.later),
-                           'requestTimeoutSeconds': snapshot.request_timeout_seconds})
+                           'requestTimeoutSeconds': snapshot.request_timeout_seconds,
+                           'typingQuietSeconds': page_frame.typing_quiet_seconds()})
     content = (record_table.STYLE + record_table.DATE_TIME_STYLE + STYLE + CARD_VIEW_STYLE
                + f'<div data-review-card {snapshot.card_motion.attributes()}>'
                + '<div class="review-card-status" data-review-card-updates>'
@@ -1810,7 +1829,8 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
                + '<template data-card-body>' + body + '</template>'
                + '<div data-card-settings hidden>' + html.escape(settings) + '</div>'
                + '<script>' + page_frame.ACTION_STATUS_SCRIPT + record_table.DATE_TIME_SCRIPT + page_frame.MOTION_SCRIPT
-               + page_frame.CARD_SUBMIT_SCRIPT + page_frame.SAVE_TIMEOUT_SCRIPT + record_table.DETAIL_SCRIPT + REVIEW_CARD_SCRIPT + CARD_VIEW_SCRIPT + '</script>')
+               + page_frame.CARD_SUBMIT_SCRIPT + page_frame.SAVE_TIMEOUT_SCRIPT + page_frame.TYPING_QUIET_SCRIPT
+               + record_table.DETAIL_SCRIPT + REVIEW_CARD_SCRIPT + CARD_VIEW_SCRIPT + '</script>')
     return change_page.document(content, 'Review card')
 
 
@@ -1842,7 +1862,8 @@ def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: 
         +''.join('<li>'+html.escape(notice)+'</li>' for notice in snapshot.action_notices)+'</ul>'
         +'<script type="application/json" data-review-index>'+index+'</script><script>'+CARD_REQUEST_SCRIPT+'</script>'
         +SHELL_TABLE+record_table.render_inline_detail()+DRAFT_CONTROLS+'<script>'+SCRIPT+'</script>')
-    return page_frame.rendered(change_page.document(content, 'Review'), started, read_at)
+    return page_frame.rendered(change_page.document(content, 'Review'), started, read_at,
+                               sequence=snapshot.sequence)
 
 
 def review_fields(body: str) -> dict[str, list[str]]:
@@ -2992,8 +3013,20 @@ function showCard(row){
   resizeBox.observe(element,{box:'border-box'});
  fitReviewBox();
 }
+async function readCard(){
+ const response=await reviewFetch(location.href,{cache:'no-store',signal:reviewRequestSignal()});
+ if(!response.ok) throw new Error('HTTP '+response.status);
+ const template=document.createElement('template');
+ template.innerHTML=await response.text();
+ const page=template.content;
+ const body=page.querySelector('[data-card-body]')?.content;
+ if(!body) throw new Error('The card is unavailable.');
+ const {cardFadeOutMs,cardFadeInMs}=page.querySelector('[data-review-card]').dataset;
+ Object.assign(card.dataset,{cardFadeOutMs,cardFadeInMs});
+ return {revision:body.querySelector('[name="revision"]')?.value,show:(animate=true)=>mountCard(page,animate)};
+}
 function mountCard(page,replaceCard=false){
- const {entry,titleText,zone,later:settings,requestTimeoutSeconds}=JSON.parse(page.querySelector('[data-card-settings]').textContent);
+ const {entry,titleText,zone,later:settings}=JSON.parse(page.querySelector('[data-card-settings]').textContent);
  const row=document.createElement('article');
  row.className='review-box';
  Object.assign(row.dataset,{listItem:'',key:entry.key,state:entry.state,type:entry.type});
@@ -3020,13 +3053,13 @@ function mountCard(page,replaceCard=false){
   if(form?.elements.feedback) setCardSubmitting(form,true);
   return motion.switchCard(card.firstElementChild,row,()=>showCard(row)).then(()=>{
    if(form?.elements.feedback) setCardSubmitting(form,false);
-   return bindCard(row,zone,settings,requestTimeoutSeconds);
+   return bindCard(row,zone,settings);
   });
  }
  showCard(row);
- return bindCard(row,zone,settings,requestTimeoutSeconds);
+ return bindCard(row,zone,settings);
 }
-function bindCard(row,zone,settings,requestTimeoutSeconds){
+function bindCard(row,zone,settings){
  const form=row.querySelector('[data-review-form]'),key=row.dataset.key;
  const settled=(settledKey,draft,result)=>{
   if(settledKey!==key || reviewFormEdits.get(form)!==draft.edit) return;
@@ -3091,18 +3124,7 @@ function bindCard(row,zone,settings,requestTimeoutSeconds){
    for(const button of form.querySelectorAll('button:is([type="submit"],:not([type]))'))
     button.setAttribute('aria-disabled','true');
   };
-  return recoverReviewRevision(reason,{form,report,present,reload:async()=>{
-   const signal=AbortSignal.timeout(requestTimeoutSeconds*1000);
-   const response=await reviewFetch(location.href,{cache:'no-store',signal});
-   if(!response.ok) throw new Error('HTTP '+response.status);
-   const template=document.createElement('template');
-   template.innerHTML=await response.text();
-   const page=template.content;
-   const body=page.querySelector('[data-card-body]').content;
-   const {cardFadeOutMs,cardFadeInMs}=page.querySelector('[data-review-card]').dataset;
-   Object.assign(card.dataset,{cardFadeOutMs,cardFadeInMs});
-   return {revision:body.querySelector('[name="revision"]')?.value,show:()=>mountCard(page,true)};
-  }});
+  return recoverReviewRevision(reason,{form,report,present,reload:readCard});
  };
  const send=async(outcome,data,_label,button)=>{
   if(cardSubmitBlocked(form) || form.hasAttribute('data-review-saved-draft') || !showUpdates.hidden) return;
@@ -3157,6 +3179,61 @@ function bindCard(row,zone,settings,requestTimeoutSeconds){
  return row;
 }
 mountCard(document);
+if(boxFrame){
+ let reading=false;
+ const {typingQuietSeconds}=JSON.parse(document.querySelector('[data-card-settings]').textContent);
+ const typingPause=pageTypingPause(typingQuietSeconds);
+ const pickerObserver=new MutationObserver(()=>{
+  if(dateTimePickerOpen(card)) return;
+  pickerObserver.disconnect();
+  void refreshCard();
+ });
+ const pickerBlocksRefresh=()=>{
+  if(!dateTimePickerOpen(card)) return false;
+  pickerObserver.observe(card,{subtree:true,attributes:true,attributeFilter:['hidden']});
+  return true;
+ };
+ const refreshCard=async()=>{
+  const form=card.querySelector('[data-review-form]');
+  const revision=form?.elements.revision?.value;
+  const current=()=>form.isConnected && !cardSubmitBlocked(form) && showUpdates.hidden && !pickerBlocksRefresh();
+  if(reading || !revision || !current()) return;
+  reading=true;
+  try{
+   const beforeRead=typingPause(current);
+   if(beforeRead) await beforeRead;
+   if(!current()) return;
+   const fresh=await readCard();
+   if(fresh.revision===revision || !current()) return;
+   const beforeApply=typingPause(current);
+   if(beforeApply) await beforeApply;
+   if(!current()) return;
+   const field=form.elements.feedback;
+   const focus=field===document.activeElement;
+   const {selectionStart,selectionEnd,selectionDirection}=field;
+   rememberReviewDraft(form);
+   setCardSubmitting(form,true);
+   const readOnly=field.readOnly;
+   field.readOnly=true;
+   try{await fresh.show(false);}
+   finally{
+    if(form.isConnected){setCardSubmitting(form,false);field.readOnly=readOnly;}
+   }
+   if(focus && document.activeElement===document.body){
+    const next=card.querySelector('[name="feedback"]');
+    if(next){
+     next.focus({preventScroll:true});
+     next.setSelectionRange(selectionStart,selectionEnd,selectionDirection);
+    }
+   }
+  }catch(error){
+   if(current()) report('The card could not refresh. '+error.message);
+  }finally{reading=false;}
+ };
+ window.addEventListener('message',event=>{
+  if(event.source===parent && event.origin===location.origin && event.data==='console-shown') void refreshCard();
+ });
+}
 void flushReviewSaveReports();
 setInterval(updateHandoffAges,5000);
 })();'''
@@ -3219,6 +3296,7 @@ SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + record_tab
 let content=document.querySelector('[data-review]');
 const saved=new Map(),bodies=new Map(),bodyRequests=new Map();
 const pendingSaves=new Map(),recovering=new Map();
+const currentReviewSnapshot=snapshotOrder();
 const scrollDepartures=new Set();
 const savedVerdictsKey='review-saved-verdicts:'+location.pathname;
 let focusAfterLoad=null,firstRequest=firstReviewCard;
@@ -3709,7 +3787,7 @@ function bindForm(row){
     const showOwnDetail=view.currentItemRequest(request) && keepOpen && !result.detail_closed;
     const savedMessage=result.detail_unavailable && !showOwnDetail
      ? {kind:'failure',message:'Saved; the item could not refresh.'}
-     : {kind:'success',message:outcome==='done' ? 'Saved: '+result.answer : ''};
+     : {kind:'success',message:''};
     if(showOwnDetail){
      view.startDeliveryWindow(request,result);
      let text=result.detail_html;
@@ -3749,8 +3827,7 @@ function bindForm(row){
      if(marker.closes) storeSavedVerdicts();
      pendingSaves.delete(key);
      if(outcome==='done' && mountedRow(key)) bind();
-     showResult({
-      ...savedMessage,hiddenMessage:outcome==='done' && savedMessage.kind==='success' ? savedMessage.message : undefined});
+     showResult(savedMessage);
      if((handed || outcome==='done') && parent!==window) parent.postMessage('for-you-completed',location.origin);
     });
     if(outcome==='later') await afterRowAnimations(applySaved);
@@ -3879,14 +3956,17 @@ async function refreshReview(current,pauseForTyping){
  if(pause) await pause;
  if(!current()) return;
  const newer=reloadForNewScript(version.script,()=>pendingSaves.size>0);
- if(newer || !canApply()) return newer;
+ if(newer) return newer;
+ const sameVersion=version.version===content.dataset.version;
+ if((version.facts || !sameVersion) && !currentReviewSnapshot(version.facts)) return;
+ if(!canApply()) return;
  view.itemError('');
  const finishDelivery=async()=>{
   if(!delivery || version.delivery_pending!==false) return;
   await bodyRequests.get(delivery.key);
   if(canApply()) view.finishDeliveryWindow(delivery);
  };
- if(version.version===content.dataset.version){
+ if(sameVersion){
   return afterRowAnimations(async()=>{
    for(const [key,result] of saved) if(result.later && Date.now()>=result.later) saved.delete(key);
    content.querySelectorAll('[data-body-loaded="failed"]').forEach(row=>delete row.dataset.bodyLoaded);
@@ -3898,6 +3978,7 @@ async function refreshReview(current,pauseForTyping){
  const fresh=await reviewFetch(location.pathname+'?'+new URLSearchParams({index:'1',version:version.version,'for-you':'1'}),options);
  if(!fresh.ok) throw new Error('HTTP '+fresh.status);
  const payload=await fresh.json();
+ if(!current() || !currentReviewSnapshot(payload.facts)) return;
  return afterRowAnimations(async()=>{
   view.preserveRecordRowTop(()=>applyReviewIndex(payload));
   await finishDelivery();

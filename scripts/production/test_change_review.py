@@ -3172,6 +3172,16 @@ class ChangeIdentityTests(unittest.TestCase):
         self.assertIn("after C1", change_review.pending(self.path)[-1]["Urgency"])
 
 
+def _moved_log_keys(item: the_list.ListItem, old: str, new: str) -> the_list.ListItem:
+    """Return the item with one review key moved in its review link log events."""
+    def moved(entry: the_list.ItemChange) -> the_list.ItemChange:
+        if not isinstance(event := entry.what, the_list.ReviewLinksChanged):
+            return entry
+        return replace(entry, what=the_list.ReviewLinksChanged(
+            event.action, tuple(new if key == old else key for key in event.keys)))
+    return replace(item, log=tuple(map(moved, item.log)))
+
+
 class ActionTest(unittest.TestCase):
     """add, show, verdict and list-path, on a Hana-shaped list and on a list not yet written."""
 
@@ -3516,6 +3526,19 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(change_review.pending(target)[0][change_review.ITEM], item.id)
         self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, ("linus/C1",))
 
+    def test_join_moves_linked_review_keys_in_the_item_log(self) -> None:
+        item = the_list.add(KEEPER_ID, "Original request", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        source = self.path.parent / "change-review - natedev.md"
+        _ = the_list.link(KEEPER_ID, item.id, ("natedev/C1",), source="test")
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(source),
+                                        "--change", "Manual change", "--check", "Read", "--see", "The result."),
+                         (0, "C1\n", ""))
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus")
+        links = [entry.what for entry in the_list.load(KEEPER_ID, item.id).log
+                 if isinstance(entry.what, the_list.ReviewLinksChanged)]
+        self.assertEqual(links, [the_list.ReviewLinksChanged("Linked reviews", ("linus/C1",))])
+
     def test_join_preserves_a_manual_link_move_with_a_stale_item_cell(self) -> None:
         source = self.path.parent / "change-review - natedev.md"
         self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(source),
@@ -3530,8 +3553,9 @@ class ActionTest(unittest.TestCase):
         with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
             _ = change_review.join_lists("natedev", "linus")
 
-        self.assertEqual(the_list.load(KEEPER_ID, current.id), replace(current, reviews=("linus/C1", "another/C2")))
-        self.assertEqual(the_list.load(KEEPER_ID, old), closed)
+        moved = replace(current, reviews=("linus/C1", "another/C2"))
+        self.assertEqual(the_list.load(KEEPER_ID, current.id), _moved_log_keys(moved, "natedev/C1", "linus/C1"))
+        self.assertEqual(the_list.load(KEEPER_ID, old), _moved_log_keys(closed, "natedev/C1", "linus/C1"))
 
     def test_join_keeps_only_the_item_named_in_the_retained_row(self) -> None:
         source = self.path.parent / "change-review - natedev.md"
@@ -3600,7 +3624,7 @@ class ActionTest(unittest.TestCase):
         code, _, error = run("verdict", "--production", DOC, "--list", str(target), "--row", "C1", "--verdict", verdict)
 
         self.assertEqual((code, error), (0, ""))
-        self.assertEqual(the_list.load(KEEPER_ID, stale_id), closed)
+        self.assertEqual(the_list.load(KEEPER_ID, stale_id), _moved_log_keys(closed, "linus/C1", "linus/C76"))
         self.assertEqual(the_list.load(KEEPER_ID, current.id).reviews, ())
         reviewed = change_review.review_snapshot(target).reviewed[0]
         self.assertEqual((reviewed["#"], reviewed.get(change_review.ITEM, ""), reviewed["Verdict"]), ("C1", "", verdict))

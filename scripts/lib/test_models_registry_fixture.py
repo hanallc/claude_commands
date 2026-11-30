@@ -16,6 +16,7 @@ from contextlib import contextmanager, redirect_stderr
 
 from scripts.lib import models_registry, test_models_registry as fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
 
 class RegistryOverrideTests(unittest.TestCase):
@@ -233,6 +234,24 @@ class RegistryOverrideTests(unittest.TestCase):
         assignment = next(row.value for row in configuration.rows if row.section == "assignments" and row.key == "direct")
         self.assertEqual(bash.stdout.splitlines(), [assignment, "gpt-test", "high"])
         self.assertEqual(configuration.text, original)
+
+    def test_cli_agent_limit_uses_the_catalog_captured_before_a_replacement(self) -> None:
+        _ = fixture.write_registry(self.path, {"assignments": {"cli": "claude"},
+            "claude.agents": fixture.ExactRows({"opus": "high"})})
+        _ = write_config_fixture(self.path.with_name("cli.conf"), "merge_branch.claude.model=opus:high")
+        configuration = models_registry.launch_snapshot()
+        _ = fixture.write_registry(self.path, {"assignments": {"cli": "claude"},
+            "claude.agents": fixture.ExactRows({"sonnet": "high"})})
+        expected = models_registry.LaunchSettings("claude", "opus", "high", "")
+        self.assertEqual(models_registry.launch_settings("cli", "merge_branch", configuration=configuration), expected)
+        result = subprocess.run(["bash", "-c",
+            'source "$1"; agents_resolve_print cli.merge_branch',
+            "fixture", str(Path(models_registry.__file__).parents[1] / "agents/models_config.sh")],
+            capture_output=True, text=True, env=configuration.environment(os.environ), timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("family=claude agent=opus effort=high", result.stdout)
+        with self.assertRaisesRegex(ValueError, "opus.*not allowed"):
+            _ = models_registry.launch_settings("cli", "merge_branch")
 
     def test_exact_assignment_rows_keep_the_complete_catalog_and_role_defaults(self) -> None:
         text = fixture.registry_text({'assignments': fixture.ExactRows({

@@ -90,7 +90,8 @@ A role appears on each account where its members run.
 An account with one role or no role keeps its existing row.
 
 Hover over **used / hour** to see where the rate comes from.
-The tooltip shows **Whole last hour**, **Partial data**, or **Last known good**.
+The tooltip shows **Whole last hour**, **No rise in the last hour**, **Partial data**, or **Last known good**.
+**No rise in the last hour** means that a slow account had no whole-point rise in the last hour. The rate then counts from its last rise.
 After a role changes accounts, the page can use the last known rate from the previous account.
 As readings arrive, the page gives more weight to the measured rate.
 The **empty at** cell uses the displayed rate and a current weekly balance.
@@ -514,14 +515,35 @@ The recovery records the fallback reason.
 
 ## Adding an account
 
-One command adds an account and checks every place that names accounts:
+One terminal run on natedev adds an account on natedev and the Mac:
 
 ```text
-/new_account claude claude4
-/new_account codex codex3 <login>
+new-account claude8
+new-account codex3 <login>
 ```
 
-Each step prints `done:` or `for you:`: the login, and the lines it cannot write itself (`~/.claude/settings.json`, the nixos shell aliases). Run it again after those; the run after a Claude login writes the account note from that login. Everything else finds accounts by their `~/.claudeN` or `~/.codexN` folder and their note.
+Before the `new-account` command exists, run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/new_account.py claude8`.
+The wizard reads the Mac over ssh with `new_account.py local <folders|folder|login|files> <label>`.
+Each step reads its state from the machines, so a rerun continues at the first open step.
+`new-account --dry-run claude8` reads both machines and shows what each open step would do. It asks nothing, starts no login and writes nothing.
+A failed commit or push stops the run with the reason; when the GitHub keys are cold, run `github-warmup`, then run the wizard again. The rerun pushes the kept commit.
+
+A Claude account has 10 steps:
+
+1. Folders: `~/.claudeN` on natedev and the Mac.
+2. Browser: on natedev, sign out of claude.ai and sign in as the new account, then press Enter.
+3. Log in: the wizard runs `claude auth login` with `CLAUDE_CONFIG_DIR` on the new folder. It stops when another home or note holds the login, or when another home's login changed.
+4. Account note: written from the natedev login; the footer then shows the label.
+5. Browser: the same on the Mac.
+6. Log in: run the printed command in a terminal on the Mac, then press Enter. The Mac keychain is not open over ssh.
+7. Settings: the three `~/.claude/settings.json` lines; one y/N, then a commit on main, a push and a Mac pull.
+8. Config: the nightly review deny rule and the footer color in `config/statusline.conf`; committed and pushed the same way.
+9. Rebuild: the alias lines in both nixos shell modules (one y/N for the nixos commit and push), then a rebuild prompt for each machine.
+10. Check: the command, the footer name and the Accounts row on both machines.
+
+A Codex account has 6 steps: account note (from the login argument), folders, log in on natedev, log in on the Mac, rebuild and check.
+A new Codex account is a spare until `accounts.py swap workers codexN`.
+The wizard never shows a token or a secret. A step that the user refuses stays open; the wizard does not do it another way.
 
 ## Setting up a new directory
 

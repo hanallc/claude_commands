@@ -7,7 +7,7 @@ except FileNotFoundError:
 
 import argparse
 from collections import defaultdict
-from collections.abc import Sequence, Set
+from collections.abc import Mapping, Sequence, Set
 import json
 import os
 import sys
@@ -142,7 +142,7 @@ class LaunchRowEvidence(Enum):
 
 
 def classify_launch_row(
-    row: dict[str, object], requested_attempts: Set[str],
+    row: Mapping[str, object], requested_attempts: Set[str],
 ) -> LaunchRowEvidence | NormalLaunchRefusal | OtherLaunchRefusal:
     """A fallback counts only when its ID identifies an attempt without a launch request."""
     result = row.get('result')
@@ -410,7 +410,7 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
     return {'unavailable': '', 'tiles': tiles, 'forecast': forecast}
 
 
-def launch_state(records: Sequence[dict[str, object]], gate_switch: aws_config.AwsSwitch) -> LaunchState:
+def launch_state(records: Sequence[Mapping[str, object]], gate_switch: aws_config.AwsSwitch) -> LaunchState:
     """Show the switch state or the latest launch evidence."""
     if isinstance(gate_switch, aws_config.AwsOff):
         return {'kind': 'off'}
@@ -419,7 +419,7 @@ def launch_state(records: Sequence[dict[str, object]], gate_switch: aws_config.A
     return launch_evidence(records)
 
 
-def launch_evidence(records: Sequence[dict[str, object]]) -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused:
+def launch_evidence(records: Sequence[Mapping[str, object]]) -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused:
     """Read the rows newest first. The newest good launch ends the read; the refusals after it are the current run.
 
     A capacity or price refusal does not end the run. The run starts at its oldest refusal and shows the newest code.
@@ -564,7 +564,7 @@ GATE_SWITCH_ON = aws_config.AwsOn()
 
 def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
               placement_readings: Sequence[ledger.SpotPlacementReading] = (), *,
-              launch_records: Sequence[dict[str, object]] = (), settled_notes: Sequence[str] = (),
+              launch_records: Sequence[Mapping[str, object]] = (), settled_notes: Sequence[str] = (),
               gate_switch: aws_config.AwsSwitch = GATE_SWITCH_ON) -> PageData:
     # The billed hours table can add a region that is no longer a candidate.
     placement = placement_score_table(tuple(read.region for read in tables.regions), placement_readings, now)
@@ -688,7 +688,7 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
     values = cloud_gate.settings()
     gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, values, configuration)
     tables = spot_table.spot_tables(directory, now, settings_path=settings_path, gate_pricing=gate_pricing)
-    data = page_data(tables, spend, now, placement, launch_records=ledger.CostLedger(directory).launches(),
+    data = page_data(tables, spend, now, placement, launch_records=gate_pricing.launch_records,
                      settled_notes=settled_amount_notes(watched), gate_switch=aws_config.aws_switch(values))
     comparisons = run_cost.gate_comparisons(directory, now, values, configuration, gate_pricing=gate_pricing)
     gate_time_price = table_data(gate_time_price_table(comparisons))
