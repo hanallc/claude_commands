@@ -49,8 +49,8 @@ from scripts.review_links import (console, go_ledger, list_page, page_frame, ser
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions, search_fold, send_hold
 from scripts.review_links.browser_test_support import (UNDO_ACTION_SCRIPT, Browser, MarionetteFirefox,
-                                                       assert_status_states, firefox_probe_results, shared_firefox,
-                                                       start_pipe_chrome)
+                                                       assert_status_states, chrome_stall_text, firefox_probe_results,
+                                                       shared_firefox, start_pipe_chrome)
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_change_page import BrowserForms
 from scripts.review_links.browser_test_support import newer_script_reload_results
@@ -199,6 +199,8 @@ class _Chrome(Browser):
         self.loaded: set[tuple[str, str]] = set()
         self.origins: set[str] = set()
         self.sequence: int = 0
+        self.last_method: str = "none"
+        self.last_started: float = time.monotonic()
         self.blank: bool = True
         self.session_storage_written: bool = False
         with (root / "chrome.log").open("wb") as log:
@@ -274,7 +276,7 @@ class _Chrome(Browser):
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("Chrome did not answer")
+                raise TimeoutError(chrome_stall_text(self.process, self.last_method, self.last_started))
             end = self.pending.find(b"\0")
             if end >= 0:
                 reply = cast(dict[str, object], json.loads(self.pending[:end]))
@@ -294,10 +296,10 @@ class _Chrome(Browser):
                     if not storage["storageId"]["isLocalStorage"]:
                         self.session_storage_written = True
                 if time.monotonic() >= deadline:
-                    raise TimeoutError("Chrome did not answer")
+                    raise TimeoutError(chrome_stall_text(self.process, self.last_method, self.last_started))
                 return reply
             if not select.select([reader], [], [], remaining)[0]:
-                raise TimeoutError("Chrome did not answer")
+                raise TimeoutError(chrome_stall_text(self.process, self.last_method, self.last_started))
             chunk = os.read(reader.fileno(), 65536)
             if not chunk:
                 raise RuntimeError((self.root / "chrome.log").read_text(errors="replace"))
@@ -306,6 +308,7 @@ class _Chrome(Browser):
     def command(self, method: str, parameters: dict[str, object], session: str = "", *,
                 timeout: float = 20) -> dict[str, object]:
         self.sequence += 1
+        self.last_method, self.last_started = method, time.monotonic()
         request: dict[str, object] = {"id": self.sequence, "method": method, "params": parameters}
         if session:
             request["sessionId"] = session

@@ -63,6 +63,13 @@ def browser_stall_text(problem: str, method: str, waited: float, process_state: 
     return f"{problem} (last command {method}, waited {waited:.1f} s, {process_state}; {pressure_text()})"
 
 
+def chrome_stall_text(process: subprocess.Popen[bytes], method: str, started: float) -> str:
+    """Give the Chrome did not answer text for a pipe Chrome that stopped answering a command."""
+    returncode = process.poll()
+    state = f"Chrome pid {process.pid} alive" if returncode is None else f"Chrome pid {process.pid} exited {returncode}"
+    return browser_stall_text("Chrome did not answer", method, time.monotonic() - started, state)
+
+
 class _Browser:
     def __init__(self, process: subprocess.Popen[bytes], sockets: ShortSocketDirectory | None = None) -> None:
         self.process: subprocess.Popen[bytes] = process
@@ -177,10 +184,7 @@ class Chrome(_Browser):
             self.session_storage_written = False
 
     def stall_text(self) -> str:
-        returncode = self.process.poll()
-        state = (f"Chrome pid {self.process.pid} alive" if returncode is None
-                 else f"Chrome pid {self.process.pid} exited {returncode}")
-        return browser_stall_text("Chrome did not answer", self.last_method, time.monotonic() - self.last_started, state)
+        return chrome_stall_text(self.process, self.last_method, self.last_started)
 
     def read(self, deadline: float) -> dict[str, object]:
         reader = self.process.stdout
