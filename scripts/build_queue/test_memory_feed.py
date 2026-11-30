@@ -5709,6 +5709,46 @@ const refresh = createPageRefresh(tick);
                 unit.unlink()
                 _ = scope.rename(self.root / name)
 
+    def test_detached_walk_skips_unpopulated_subtrees_without_a_memory_charge(self) -> None:
+        builds = self.root / "builds.slice"
+        detached = builds / "builds-detached.slice"
+        scope = detached / "detached-python-tests-20261117T192504-3473301-5b4c.scope"
+        empty = scope / "empty.slice"
+        populated = scope / "populated.scope"
+        missing = scope / "missing.scope"
+        unreadable = scope / "unreadable.scope"
+        retained = scope / "retained.slice"
+        write_scope(detached, anonymous=100)
+        write_scope(scope, members=(101,), anonymous=100)
+        write_scope(empty / "nested.scope")
+        write_scope(empty)
+        write_scope(populated, members=(102,), anonymous=25)
+        write_scope(missing, members=(103,), anonymous=15)
+        write_scope(unreadable, members=(104,), anonymous=5)
+        write_scope(retained / "nested.scope", anonymous=4)
+        write_scope(retained, anonymous=10)
+        for path in (empty, retained, retained / "nested.scope"):
+            _ = (path / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+        (missing / "cgroup.events").unlink()
+        read_text = Path.read_text
+
+        def read_events(path: Path) -> str:
+            if path == unreadable / "cgroup.events":
+                raise PermissionError(path)
+            return read_text(path)
+
+        with (mock.patch.object(Path, "read_text", autospec=True, side_effect=read_events),
+              mock.patch.object(memory_feed, "tool_group_children", wraps=memory_feed.tool_group_children) as children,
+              mock.patch.object(memory_feed, "tool_group_members", wraps=memory_feed.tool_group_members) as members):
+            shares = memory_feed.split_tool_groups(builds, set(), set(), set(), ())
+
+        self.assertEqual(shares, {path: memory_feed.ToolGroupRam(python_tests_bytes=amount) for path, amount in (
+            (scope, 45), (populated, 25), (missing, 15), (unreadable, 5), (retained, 6), (retained / "nested.scope", 4),
+        )})
+        for read in (children, members):
+            self.assertNotIn(mock.call(empty), read.call_args_list)
+            self.assertNotIn(mock.call(empty / "nested.scope"), read.call_args_list)
+
     def test_tool_group_split_names_both_byte_counts(self) -> None:
         builds = self.root / "builds.slice"
         detached = builds / "builds-detached.slice"

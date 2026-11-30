@@ -2742,7 +2742,8 @@ def tool_group_members(path: Path) -> set[int]:
 
 def tool_group_children(path: Path) -> list[Path]:
     try:
-        return [child for child in path.iterdir() if child.is_dir()]
+        with os.scandir(path) as entries:
+            return [Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)]
     except OSError:
         return []
 
@@ -3325,12 +3326,22 @@ class ToolGroup:
     kind: ToolGroupKind = ToolGroupKind.OTHER
 
 
-def detached_tool_groups(detached: Path, excluded: set[Path]) -> dict[Path, ToolGroup]:
+def empty_tool_subtree(path: Path, charge: Callable[[Path], int]) -> bool:
+    events = path / "cgroup.events"
+    gate.check_memory_reading(events)
+    try:
+        # Empty test scopes can still hold memory. Keep their charges in the split.
+        return "populated 0" in events.read_text().splitlines() and charge(path) == 0
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def detached_tool_groups(detached: Path, excluded: set[Path], charge: Callable[[Path], int]) -> dict[Path, ToolGroup]:
     groups: dict[Path, ToolGroup] = {}
     pending = [(detached, ToolGroupKind.UNMARKED)]
     while pending:
         path, kind = pending.pop()
-        if path in excluded:
+        if path in excluded or empty_tool_subtree(path, charge):
             continue
         # The detached launcher sets the scope name before the command starts.
         if path.suffix == ".scope":
@@ -3416,7 +3427,14 @@ def split_tool_groups(builds: Path, outside: set[Path], excluded: set[Path], cha
     reader = ToolProcessReader()
     waiting = waiting_tool_processes(waiters, reader)
     detached = builds / "builds-detached.slice"
-    groups = detached_tool_groups(detached, excluded)
+    charges: dict[Path, int] = {}
+
+    def charge(path: Path) -> int:
+        if path not in charges:
+            charges[path] = swap_backed_bytes(path)
+        return charges[path]
+
+    groups = detached_tool_groups(detached, excluded, charge)
     members = {pid for group in groups.values() for pid in group.members}
     non_tests = waiting.queued | waiting.wrappers | charged
     unmarked_members = {pid for group in groups.values() if group.kind is ToolGroupKind.UNMARKED for pid in group.members}
@@ -3425,13 +3443,6 @@ def split_tool_groups(builds: Path, outside: set[Path], excluded: set[Path], cha
         path = waiting_tool_group(pid, builds, outside, excluded)
         if path is not None and path not in groups:
             groups[path] = ToolGroup(tool_group_members(path), tool_group_children(path))
-
-    charges: dict[Path, int] = {}
-
-    def charge(path: Path) -> int:
-        if path not in charges:
-            charges[path] = swap_backed_bytes(path)
-        return charges[path]
 
     result: dict[Path, ToolGroupRam] = {}
     for path, group in groups.items():
