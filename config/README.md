@@ -37,6 +37,7 @@
 6. **Comments and limits.** Put a comment above each key to describe what it controls.
    Put `# whole: A..B` or `# range: A..B` directly above each numeric key.
    Use `# one of: a, b` for a closed text choice.
+   Use `# agent: claude` or `# agent: codex` to check an `agent[:effort]` value against that family in `config/models.conf`.
 7. **One reader.** Use `conf.read(stem)` in Python and `conf_value` in shell.
    Read values at use on each pass.
    Keep cached values within the pass and define defaults in config.
@@ -56,6 +57,7 @@
     Keep runtime state outside `config/`.
 11. **Model registry.** Keep the sections, parser, and `/default_models` for `config/models.conf`.
     The catalog sync and the publisher use the sections.
+    The CLI task rows live in `config/cli.conf`.
 12. **Blank lines.** Put one blank line between a key row and the next comment or `[section]` line.
 
 ## Live values
@@ -153,6 +155,14 @@ For example, `opus=4.7:1m` sets a window of one million tokens for Opus 4.7 and 
 Use a finite positive window in tokens. The hook skips windows that it cannot parse.
 The hooks and stall watcher check the Claude process for an explicit window.
 The per-call message uses `context_usage.conf`.
+
+## cli.conf
+
+Use `<tool>.<family>.<field>` for family settings and `<tool>.<setting>` for shared settings.
+Copy a block and change `<tool>` to add a CLI tool. Add a `.role` row only when its code reads one.
+`[assignments]` in `models.conf` selects the active family.
+`/default_models` publishes CLI rows through the `/tune` publisher.
+Each CLI Codex task can have a `.codex.service_tier` row. Select `inherit` to remove it.
 
 ## codex_daemon.conf
 
@@ -725,7 +735,10 @@ The scan runs in series if the setting is unusable.
 `slow_test_s` sets the minimum gate test time retained in the build log.
 `nextest_slow_test_s` sets the recording threshold for nextest rows.
 Failed tests, errors, and unexpected successes remain in the log at every duration.
-`top_runs` sets the number of recent gate runs used to rank each module by its median CPU time.
+`slowest.claude_commands.runs` limits the runs used to rank each gate module.
+`slowest.claude_commands.showrunner` names the staff showrunner whose checkout supplies the gate history.
+`slowest.claude_commands.aws_checkout` selects the checkout for `top --host aws`.
+`slowest.nextest.max_age_days` limits the age of runs in the rankings.
 `module_cost.max_output_replay_bytes` limits the bytes replayed from each module cost output stream.
 Callers read these settings through `scripts/lib/conf.py` at each use.
 `CONF_DIR` selects a fixture folder for tests.

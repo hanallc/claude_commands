@@ -283,9 +283,41 @@ def worker_directory(record: staff.StaffSnapshot, reference: staff.StaffId) -> P
     return Path.cwd()
 
 
-def showrunner_folder(document: Path) -> Path:
-    """Find the Git top level that contains the production document."""
+def showrunner_folder(document: Path, *, machine: str = "") -> Path:
+    """Find the Git top level on the machine that holds the document."""
     from scripts.production.production_doc import Refusal
+
+    target: remote.MachineAlias | None = None
+    location = str(document)
+    if machine and machine.casefold() != remote.local_machine().casefold():
+        location = f"{machine} {document}"
+        try:
+            route = remote.machine_alias(machine)
+            current = remote.machine_alias(remote.local_machine())
+        except (OSError, ValueError) as error:
+            raise Refusal(f"{location}: cannot route the Git checkout lookup: {error}") from error
+        if isinstance(route, remote.MachineNameRefused):
+            raise Refusal(f"{location}: {route.reason}")
+        if route != current:
+            target = route
+
+    if target:
+        command = ["git", "--no-optional-locks", "-C", str(document.parent), "rev-parse", "--show-toplevel"]
+        try:
+            result = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", target.alias, shlex.join(command)],
+                capture_output=True, text=True, check=False,
+                stdin=subprocess.DEVNULL, timeout=remote.STANDARD_TIME_LIMIT["seconds"],
+            )
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
+            raise Refusal(f"{location}: cannot read the Git checkout: {error}") from error
+        if result.returncode:
+            detail = result.stderr.strip() or f"SSH exited {result.returncode}"
+            raise Refusal(f"{location}: cannot read the Git checkout: {detail}")
+        lines = result.stdout.splitlines()
+        if len(lines) != 1 or not Path(lines[0]).is_absolute():
+            raise Refusal(f"{location}: Git did not report exactly one absolute checkout path")
+        return Path(lines[0])
 
     parent = document.parent.resolve()
     try:

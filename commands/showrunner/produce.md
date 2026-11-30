@@ -619,6 +619,7 @@ notice to the unit director before any merge command runs:
    Write each item's arguments after `--production` as shell words on a separate line in `<file>`.
    Use the same detached start for `merge_checkpoint.py --production <destination production> --batch <file>`.
    Stop a detached merge with `detached_runs.py stop --reason "<why>" <record>`.
+   A showrunner can always stop its own merge batch.
    Keep each item's flags on its line.
    Use single commands for `--bump` and child handoffs.
    Add one `--trailer <line>` per required attribution line. Use

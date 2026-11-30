@@ -102,7 +102,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     *kept_sites("scripts/agents/test_shutdown.py", Access.CONFIG, Effect.READ,
                 "Read the shutdown fixture’s production settings.", (
         ("test_stop_selects_the_producer_process_with_duplicate_or_unreported_panes",
-         'code = shutdown.retirement_clear_worktree(unit, settings=conf.read("production"),'),
+         'settings = conf.read("production")'),
     )),
     *kept_sites("scripts/agents/test_shutdown_cli.py", Access.TEMPORARY, Effect.READ,
                 "Compare the returned checkout with the runner’s temporary parent.", (
@@ -447,6 +447,11 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
                 "Read the state of the grandchild that the fixture sender records.", (
         ("test_sender_timeout_kills_a_grandchild_holding_the_output_pipe",
          'status = subprocess.run(["ps", "-p", str(pid), "-o", "stat="],'),
+    )),
+    *kept_sites("scripts/review_links/test_browser_test_support.py", Access.PROCESS, Effect.READ,
+                "Read the shared memory files of the process group of a Chrome that the test starts.", (
+        ("test_test_chrome_writes_no_shared_memory_file_to_dev_shm",
+         'for entry in Path("/proc").iterdir():'),
     )),
     *kept_sites("scripts/test_times/test_module_cost.py", Access.PROCESS, Effect.READ,
                 "Check the state of a child that the module cost fixture starts.", (

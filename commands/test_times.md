@@ -10,13 +10,19 @@ Run `~/.claude/scripts/lib/py ~/.claude/scripts/test_times/show.py $ARGUMENTS` a
 - `suite <folder> [--days N]`: show one folder suite's history.
 - `module <folder>/<file> [--runs N]`: show each module execution and its slowest kept tests.
 - `test <text> [--runs N]`: show kept test names that contain the text and later missing measurements.
+- `reds <text> [--days N] [--repo PATH]`: show failed results of tests that contain the text, on every host, for N days (default 7).
+  A run is a run of main only when its commit is on the first-parent line of `origin/main`.
+  A candidate tip that a merge took later counts as a candidate run.
+  Each module line gives its red count in main runs against all its main runs, and its red count in candidate runs.
 
 In the ~/.claude repository, `top` ranks live gate modules by median CPU time.
-Each module uses up to `top_runs` runs, ordered by the commit time of their merge base with `origin/main`.
+For non-AWS runs, `slowest.claude_commands.showrunner` selects the checkout from staff.
+Each module uses up to `slowest.claude_commands.runs` runs.
+Runs sort by the commit time of their merge base with `origin/main`.
 The start time breaks ties. Runs with unknown commit times sort last.
 `code date` shows the merge-base date of the latest counted run, or `unknown`.
 The nightly type check has a footnote with its latest passed CPU and wall time. It does not count toward the limit.
-In another repository, `top` ranks recorded nextest tests on the current host within `top_max_age_days`.
+In another repository, `top` ranks recorded nextest tests on the current host within `slowest.nextest.max_age_days`.
 The repository key follows its origin, so worktrees share the same test history.
 Each list holds the records from the last complete index update.
 The `rows as of` time names the last update that changed rows.
@@ -28,7 +34,7 @@ A newer gate record appears on a later run after that refresh ends.
 The first list after a gate can omit that gate.
 When no complete compatible index exists, the report builds an index before it prints.
 Use `--host NAME` to select another host. The default is the current host. The heading names the selected host.
-Use `--host aws` to rank the gate modules of every AWS gate host from `top_aws_checkout`.
+Use `--host aws` to rank the gate modules of every AWS gate host from `slowest.claude_commands.aws_checkout`.
 
 The nextest table shows the median of passed runs, including successful retries.
 It also shows retained run counts, failed and timed-out run counts, and the latest duration.

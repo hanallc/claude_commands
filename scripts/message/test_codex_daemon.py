@@ -116,6 +116,12 @@ class CodexDaemonTests(unittest.TestCase):
     def test_missing_socket_has_no_sessions(self) -> None:
         self.assertEqual(codex_daemon.loaded_sessions(self.root / "missing.sock"), [])
 
+    def test_stopped_daemon_socket_has_no_sessions(self) -> None:
+        stale = self.root / "stopped.sock"
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(stale))
+        self.assertEqual(codex_daemon.loaded_sessions(stale), [])
+
     def test_connection_closed_mid_call_is_unreadable(self) -> None:
         def conversation(connection: socket.socket) -> None:
             initialize = receive_frame(connection)

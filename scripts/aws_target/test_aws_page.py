@@ -1009,19 +1009,20 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
             variants = run_cost.read_deployed_gate_variants(self.state, deployed_types, east)
             ranked = worker.rank_variants([row for row in variants if row.region == east
                                            and row.instance_type in (size, slow_type)], 'gate')
-            self.assertEqual(ranked[0].instance_type, slow_type)
+            self.assertEqual(ranked[0].instance_type, size)
             gates = spot_table.spot_tables(self.state, now, settings_path=self.settings).runs[0]
             east_prices = next(row for row in gates.gate_prices.rows if row[0] == east)
-            self.assertEqual(east_prices[column], '0.1000')
+            self.assertEqual(east_prices[column], '0.0750')
             self.assertEqual(east_prices[gates.gate_prices.headers.index(slow_type)], '0.0900')
             cheapest = next(entry for entry in gates.estimates if entry.region == east)
-            self.assertEqual((cheapest.size, cheapest.usd), (ranked[0].instance_type, Decimal('0.09')))
+            self.assertEqual((cheapest.size, cheapest.usd), (ranked[0].instance_type, Decimal('0.075')))
             small = run_cost.gate_comparisons(self.state, now, values, policy)[0].small
             self.assertIsInstance(small, run_cost.GateRunEstimate)
             assert isinstance(small, run_cost.GateRunEstimate)
-            self.assertEqual((small.instance_type, small.usd_per_run), (cheapest.size, cheapest.usd))
+            self.assertEqual((small.instance_type, small.median_minutes, small.usd_per_run),
+                             (cheapest.size, Decimal('7.5'), cheapest.usd))
             recorded = next(table for table in gates.tables if table.title == size)
-            self.assertEqual(next(row[2:4] for row in recorded.rows if row[0] == east), ('7.5', '2'))
+            self.assertEqual(next(row[2:5] for row in recorded.rows if row[0] == east), ('7.5', '2', '0.0750'))
 
         deployment.unlink()
         unpriced = run_cost.NoPricedGateVariant()
@@ -1036,6 +1037,49 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
                                     for cell in row[1:]))
                 comparisons = run_cost.gate_comparisons(self.state, now, conf.read(config), conf.read(self.settings))
                 self.assertEqual(comparisons, expected)
+
+    def test_expiry_keeps_measured_times_in_both_reports(self) -> None:
+        now = ledger_test_support.instant('2026-01-15T12:00:00Z')
+        region, small, large = 'us-east-2', 'c7a.4xlarge', 'c7a.8xlarge'
+        self.text_setting('region', region)
+        self.configure_gate(f'regions={region}\nspot_candidate_regions={region}\ninstance_types={small} {large}\n'
+                            + 'max_gate_minutes=20\ngate_wait_usd_per_minute=0\n')
+        zone = region + 'a'
+        _ = (self.state / 'gate-deployment.json').write_text(json.dumps({'regions': [
+            {'region': region, 'subnets': [{'id': 'subnet-fixture', 'zone': zone}]},
+        ]}))
+        ledger.write_spot_prices(self.state, [ledger.RegionalSpotPrice(region, zone, size, Decimal(rate), now)
+                                             for size, rate in ((small, '.2'), (large, '.6'))])
+        policy = conf.read(self.settings)
+        start = now - 86400 * policy.whole('run_cost_days')
+        rows: list[dict[str, object]] = []
+        for attempt, size, launched, duration, result in (
+            ('small-finished', small, start + 30, 900, 'finished'),
+            ('large-finished', large, now - 2300, 600, 'finished'),
+            ('small-expired', small, start - 60, 1170, run_cost.EXPIRED_RESULT),
+        ):
+            launch: dict[str, object] = {'attempt': attempt, 'instance_type': size, 'region': region, 'mode': 'gate',
+                                        'time': launched, 'result': 'launched'}
+            outcome = {**launch, 'time': launched + duration, 'result': result}
+            if result == 'finished':
+                outcome['gate_s'] = duration - 60
+            rows.extend((launch, outcome))
+        book = ledger.CostLedger(self.state)
+        _ = book.launch_history_path.write_text(''.join(json.dumps(row) + '\n'
+                                               for row in sorted(rows, key=lambda row: int(str(row['time'])))))
+        values = conf.read(self.root / 'cloud_gate.conf')
+        inputs = run_cost.read_gate_pricing_inputs(self.state, now, values, policy)
+        api = AwsCli('fixture', region, 1, execute=mock.Mock(side_effect=AssertionError('Unexpected AWS call')))
+        worker = cloud_gate.GateWorker(api, book, self.settings, self.root / 'sidecar', clock=lambda: now)
+        self.assertEqual([variant.instance_type for variant in worker.rank_variants(inputs.deployed, 'gate')], [large])
+
+        comparisons = run_cost.gate_comparisons(self.state, now, values, policy, gate_pricing=inputs)
+        comparison_row, = aws_page.gate_time_price_table(comparisons).rows
+        gates = spot_table.spot_tables(self.state, now, settings_path=self.settings, gate_pricing=inputs).runs[0]
+        small_runs = next(table for table in gates.tables if table.title == small)
+        self.assertEqual(small_runs.rows[0][2:5], ('17.2', '2', '0.0575'))
+        self.assertEqual(comparison_row[3:5], (small_runs.rows[0][2], small_runs.rows[0][4]))
+        self.assertEqual(comparison_row[7:], ('10.0', '0.1000', '0.0059 or more'))
 
     def test_page_refresh_redraws_prices_regions_and_saved_quota_requests(self) -> None:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
