@@ -2640,6 +2640,20 @@ fi
         self.assertEqual(observed, list(records))
         self.assertEqual(progress_profile.read_counter(sidecar), progress_profile.ProgressCounter('modules', 2, 4))
 
+    def test_guest_module_records_reach_the_natedev_log_as_they_arrive(self) -> None:
+        records: tuple[object, ...] = ('Runner: 2 modules, whole machine, 8 CPUs', {'use': {'vcpus': 8, 'used': None, 'pid': 7}},
+                                       'first exit=0 seconds=0.1', 'second\nexit=1 seconds=0.2')
+        stream = '\n'.join(mac_linux.GUEST_PROGRESS + json.dumps(record) for record in records)
+        start = mac_linux.run_start_line('stream-attempt')
+        program = f'import sys; print({start!r}, file=sys.stderr); print({stream!r}); print("reply")'
+        log = io.StringIO()
+        with redirect_stdout(log):
+            result = self.run_guest_stream(program, self.root / 'placement.cgroup')
+        self.assertEqual(result.stdout, b'reply\n')
+        self.assertEqual(log.getvalue().splitlines(), [
+            'mac-linux: Runner: 2 modules, whole machine, 8 CPUs', 'mac-linux: first exit=0 seconds=0.1',
+            'mac-linux: second exit=1 seconds=0.2'])
+
     def test_stream_collects_the_report_timeout_before_returning(self) -> None:
         timeout = 0.2
         _ = (self.root / 'config/build_admission.conf').write_text(
