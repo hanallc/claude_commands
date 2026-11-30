@@ -308,43 +308,23 @@ A file skipped in this round is a control module (`production/test_staff.py`, `h
 
 ### Phase 5 — Round 5: shared costs first, then the next files of each group  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** the files below use less AWS CPU, with each test and each assertion kept.
+Three test files use less AWS CPU, about 28 CPU s together (normalized by control modules, estimate). Each test, subTest case and assertion stays.
 
-**Spec:** the Phase 3 Spec, steps 1 to 8, and the Phase 4 Spec, items 1 to 4, on the files below, with these changes:
-1. Look first for a cost that many tests or modules share: a tool or Python start, an import, a fixture copy, a setup that repeats (builds, 04:11 EST). Give its cost per start and its starts per module run.
-2. A shared cost in a product file goes to the director as a proposal with that estimate. Do not change the product file.
-3. A test that checks a lock, a wait or a stand-in on PATH keeps the same probe or stand-in. A faster read that can miss a short change is a weaker check (Phase 4 review).
-4. A file with an earlier testcut commit is a second pass. Read that commit first and use a different lever.
-5. `review_links/test_answer_sources.py`: give each random case of `test_random_reply_claims_and_review_receipts` a fresh List (builds, 04:33 EST). Keep the 64 cases and each check. Do not change a product file. A shared List makes each filing read all earlier rows: one run parsed 56,752 List records.
+- `test_random_reply_claims_and_review_receipts` runs each of its 64 random cases under its own `SHOWRUNNER_STATE_DIR`, so each filing reads only its own List. One shared-List check of identical I2 and I4 replies stays: for each key, `confirmed_exchanges` returns the filed exchange and the review handoff hides the card.
+- The gate suite fixtures in `test_gate_suites_mac.py` and `test_gate_targeted.py` omit the unused tool runtime copy.
 
 **Files:**
-- `scripts/production/test_fast_track.py`, `scripts/production/test_gate_targeted.py` — gate
-- `scripts/build_targets/test_mac_linux.py`, `scripts/production/test_gate_suites_mac.py` — macroute
-- `scripts/production/test_worker.py`, `scripts/production/test_unit_move.py` — staff
-- `scripts/copies/test_copy_guard.py`, `scripts/disks/test_disks_page.py` — copies
-- `scripts/hooks/test_berth_hook.py`, `scripts/hooks/test_stop_direct_continue.py` — hooks
-- `scripts/herdr/test_turn_end.py`, `scripts/astra/test_design_roles.py` — agents
-- `scripts/direct/test_assign_launcher.py`, `scripts/direct/test_review_launcher.py` — direct
-- `scripts/buildlog/test_report.py`, `scripts/test_times/test_coverage_overlap.py` — queue
-- `scripts/style/test_style_ledger_findings.py`, `scripts/style/test_style_ledger_tickets.py` — style
-- `scripts/lib/test_source_scans.py`, `scripts/lib/test_nix_env_launches.py` — shared
-- `scripts/review_links/test_answer_sources.py` — browser
-- Each slot keeps its Phase 4 support files, edited only when needed.
+- `scripts/review_links/test_answer_sources.py` — reply claim and receipt tests, with a fresh List per random case
+- `scripts/production/test_gate_suites_mac.py`, `scripts/production/test_gate_targeted.py` — gate suite tests without the unused runtime copy
 
-**Workers:** 11 writers — the Phase 4 slots. Each opens as impl on its files above and its owned support files.
-- `browser` has one file this round, by builds' 04:33 order. Each other browser file of 20 AWS CPU s or more is under another unit's open change, and the rest gained under 3 CPU s in round 3.
+**Gotchas:**
+- A shared-List check must prove each receipt. A compare of reply fields passes a receipt with a wrong destination.
+- `style/ledger_test_support.py` `binding_ticket` with `commit --all` skips a new file, and `test_style_ledger_sites` fails.
+- Fixture reuse in `production/test_worker.py`, `direct/test_assign_launcher.py`, `herdr/test_turn_end.py` and `build_targets/test_mac_linux.py` gains under 3 CPU s each: their cost is in the code under test.
 
-**State:** none.
-
-**Constraints from prior phases:**
-- Phase 4 levers that paid (normalized, estimate): stub starts with standard-library isolation and a shared bytecode cache (`hooks/test_codex_hooks.py` +13.63); in-process registry edits for cleanup cases that do not name the shell editor (`whoami/test_quota_alert.py` +12.07); one class config copied per test (`review_links/test_serve.py` +9.17); one shared checkout with private state per test (`production/unit_status_test_support.py` +14.79 over four users); no unused tool runtime copy (`production/test_gate_ledger.py` +4.55); a four-worker scan pool (`production/test_roles_audit.py` +3.26); the fake SSH runs the received fence command (`mac_test/test_offload_cleanup_leftovers.py` +3.19).
-- Phase 4 review refused: a NO_WAIT lock probe in place of `build_folders.build_folder_state` (`copies/test_copy_order.py`, fixed: the product probe is back); a `git()` shell function in place of the executable stand-in on PATH (`buildlog/test_vault_pull.py`, reverted); the Codex front loaded in the parent (`hooks/test_showrunner_guard.py`, reverted).
-- Files under another unit's open change wait (builds, 00:22 EST). This round skips `review_links/test_serve.py`, `test_review_page.py`, `test_change_page.py`, `test_console.py`, `build_queue/test_memory_hover.py`, `test_admission_service.py`, `lint/test_sweep.py`, `lint/test_memory_admit.py`, `hooks/test_codex_hooks.py`, `hooks/test_hook_dispatch.py`, `worktree/test_worktrees.py`, `copies/test_copies.py`, `production/test_gate.py`, `test_production_lifecycle.py`, `test_add_unit.py`, `test_change_review.py`, `accounts/test_accounts.py`, the `herdr/` tests other than `test_turn_end.py`, `style/test_style_sync.py` and `style/test_add_style.py` for that reason.
-- Product modules copy_guard.py and record_store.py changed in Phase 3. Do not edit them. bob rejected the List row cache in record_store.py (04:33 EST: "13-14 CPU s do not justify a new cache and two keys in production code"); it is out of the branch.
-
-**Acceptance gate:** the Phase 1 gate, on these files.
+**Ruled out:** 18 changes under 3 CPU s, reverted; reuse in `style/ledger_test_support.py` (broke a test, gain inside the noise); the queue origin detector lever (resources keeps it); a `copies/copy_guard.py` split; a List row cache in `production/record_store.py` (bob, 04:33 EST: "13-14 CPU s do not justify a new cache and two keys in production code").
 
 ### Phase 6 — Build log index: one parse per repeated folder and build command  · status: todo
 
@@ -357,13 +337,14 @@ A file skipped in this round is a control module (`production/test_staff.py`, `h
 2. Reuse the result for a repeated input. Bound the saved results. Add no config key.
 3. Each caller gets the same value as before. A cached value must be one no caller can change.
 4. Change no test file unless a test must name the cache. Each test and each assertion stays.
-5. Profile both growth tests before and after. Give the calls, the time in the two functions and the test CPU.
+5. Profile both growth tests before and after: `test_mac_report_cli_work_grows_near_linearly_at_the_log_size` (`buildlog/test_mac_report.py:692`) and `test_report_cli_work_grows_near_linearly_at_the_live_index_size` (`buildlog/test_report.py:129`). Give the calls, the time in the two functions and the test CPU.
 6. Builds approved this change at 05:05 EST, on the count that only these two modules index a large log (05:09 EST: "go as planned").
+7. `parse.command_words` runs on each call, before the cache lookup: it reads the current directory for `env -C` and `--chdir`. Cache the Cargo normalization by the tuple of parsed words. `folder_name` checks for a nonempty string before the lookup; any other input still gives `None` (SQL `NULL`).
 
 **Files:**
 - `scripts/buildlog/index.py` — queue
 
-**Workers:** 1 writer — `queue`, as impl.
+**Workers:** 1 writer — `queue`, as impl. This phase is not a round: it overrides the 11 writers of the plan header.
 
 **State:** none.
 
@@ -371,4 +352,6 @@ A file skipped in this round is a control module (`production/test_staff.py`, `h
 - bob rejected a List row cache in record_store.py (04:33 EST): "13-14 CPU s do not justify a new cache and two keys in production code". This cache adds no key; its AWS pair decides if it stays (3 CPU s bar).
 - Resources keeps the origin detector lever (builds, 05:09 EST).
 
-**Acceptance gate:** the Phase 1 gate, on `buildlog/test_mac_report.py`, `buildlog/test_report.py` and `buildlog/test_index.py`, plus an AWS pair with the 10 control modules.
+**Acceptance gate:** the Phase 1 gate, on `buildlog/test_mac_report.py`, `buildlog/test_report.py` and `buildlog/test_index.py`, then the Round flow `--affected` run. One AWS pair: before `a2d40ac21e`, after the phase tip.
+- Users: the three files above; `buildlog/test_record.py`, `buildlog/test_launch_recording.py`, `buildlog/test_memory_window.py` and `buildlog/test_disk.py` (each runs `index.update()` or its helpers); `review_links/test_answer_sources.py`, whose change is the Phase 5 F002 repair cost, reported apart from the index gain.
+- Controls: the six Round flow controls with no index use: `build_queue/test_head_stall.py`, `hooks/test_brp_launch_gate.py`, `lib/test_hang_guard.py`, `message/test_postmaster.py`, `production/test_staff.py`, `whoami/test_codex_alert_accounts.py`.
