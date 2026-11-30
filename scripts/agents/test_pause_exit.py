@@ -23,6 +23,7 @@ from scripts.production.staff_test_support import CHECKOUT, StaffTestCase, fixtu
 from scripts.agents import restart_support, shutdown, stop_resume, remote
 from scripts.agents.stop_resume import stop as stop_session
 from scripts.agents.stop_results import ClaudeStartState, StopResult
+from scripts.whoami import quota_state
 
 
 def setUpModule() -> None:
@@ -343,30 +344,36 @@ class PauseExitTests(StaffTestCase):
                     record = staff.snapshot()
                     _ = self.write_document({"schema": record.schema, "rows": [
                         original.to_json() if row.id == original.id else row.to_json() for row in record.rows]})
-                    _ = staff.pause(str(original.id), "maintenance")
+                    paused = staff.pause(str(original.id), "maintenance")
+                    pause = paused.paused
+                    assert isinstance(pause, staff.Paused)
                     self.start.reset_mock()
                     self.send.reset_mock()
-                    def start(session: str, *, why: str, to: str | None) -> stop_resume.ClaudeUp:
-                        self.assertEqual((session, why), (str(original.id), "resumed by name"))
-                        self.assertEqual(staff.by_id(original.id), original)
+                    def start(session: str, *, why: str, to: str | None,
+                              keep_workers: bool) -> stop_resume.ClaudeUp:
+                        del session, why, keep_workers
+                        self.assertEqual(staff.by_id(original.id), paused)
+                        self.send.assert_not_called()
                         return stop_resume.ClaudeUp(original.current_session, "w1:p1", to or "claude2")
                     self.start.side_effect = start
                     with (mock.patch.object(shutdown, "local_machine", return_value=remote.local_machine()),
                           mock.patch.object(shutdown, "other_machine", return_value=remote.other_machine()),
                           mock.patch.object(shutdown, "run_remote", side_effect=partial(
                               self.resume_on_peer, row=original, target=target)) as ssh,
+                          mock.patch.object(quota_state, "no_worker_mode", return_value=False),
                           mock.patch.object(stop_resume, "running_on_account", return_value=observed) as running):
                         result = self.agents("resume", str(original.id), *target)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(staff.by_id(original.id), original)
                     if isinstance(observed, sessions.SessionNotLive) and original == self.unit:
                         self.start.assert_called_once_with(str(original.id), why="resumed by name",
-                                                           to=target[1] if target else None)
-                        self.send.assert_not_called()
+                                                           to=target[1] if target else None, keep_workers=False)
                     else:
                         self.start.assert_not_called()
-                        self.send.assert_called_once()
-                        self.assertIn("Continue", cast(str, self.send.call_args.args[2]))
+                    self.send.assert_called_once_with(
+                        f"session:{original.current_session}", "agents lifecycle",
+                        "Continue where you stopped. Resume your existing workers. Do not open new workers.",
+                        key=pause.resume_key(original.id), recipient_kind=None, once_per_key=True)
                     if original != self.unit:
                         running.assert_not_called()
                         ssh.assert_called_once()
@@ -400,7 +407,9 @@ class PauseExitTests(StaffTestCase):
                 self.assertEqual(self.current(), held)
                 if isinstance(hold, staff.Exited):
                     self.assertIn("exited", self.current().to_json())
-                self.start.assert_called_once_with(str(self.unit.id), why="resumed by name", to=None)
+                    self.start.assert_called_once_with(str(self.unit.id), why="resumed by name", to=None)
+                else:
+                    self.start.assert_called_once_with(str(self.unit.id), why="resumed by name", to=None, keep_workers=False)
                 self.send.assert_not_called()
 
     def test_the_old_staff_pause_and_resume_commands_are_deleted(self) -> None:

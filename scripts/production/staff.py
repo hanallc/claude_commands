@@ -2002,7 +2002,7 @@ def _row_by_path(rows: Sequence[StaffRow], names: str) -> StaffRow | None:
     return row
 
 
-def _lookup(rows: list[StaffRow], target: str) -> StaffRow | None:
+def _lookup(rows: Sequence[StaffRow], target: str) -> StaffRow | None:
     from scripts.agents import remote
 
     record = StaffSnapshot(tuple(rows))
@@ -2622,32 +2622,108 @@ def move(staff_id: StaffId, new_parent: ReportsTo | StaffRoot) -> StaffRow:
     return _transaction(edit)
 
 
+class HoldWrite(StrEnum):
+    GUARDED = "guarded"
+    OWNER = "owner"
+    PRESERVE_MESSAGES = "preserve-messages"
+
+
+class _PauseFiles(Protocol):
+    @property
+    def path(self) -> Path: ...
+    def restore_legacy(self) -> None: ...
+    def prepare_next_pause(self) -> None: ...
+    def reopen(self) -> None: ...
+    def discard_accepted(self) -> None: ...
+
+
+class _PauseStorage(Protocol):
+    PauseFiles: Callable[[StaffId, str], _PauseFiles]
+    def pause_lock(self, identity: StaffId) -> AbstractContextManager[None]: ...
+
+
+def _pause_storage() -> _PauseStorage:
+    return cast(_PauseStorage, cast(object, import_module("scripts.message.review_hold")))
+
+
+def _hold_row(rows: Sequence[StaffRow], reference: str) -> StaffRow:
+    row = _lookup(rows, reference)
+    if row is None:
+        matches = [member for member in rows if member.kind == "unit" and member.name == reference]
+        row = matches[0] if len(matches) == 1 else None
+    if row is None:
+        raise StaffNotFound(StaffId(reference))
+    return row
+
+
+def _guard_hold_write(reference: str, command: list[str], write: Callable[[StaffRow], StaffRow]) -> StaffRow:
+    """Run the state change under the lock on the director's receiving machine."""
+    from scripts.agents import remote
+
+    row = _hold_row(initial_snapshot().rows, reference)
+    if row.kind not in ("unit", "showrunner"):
+        return write(row)
+    host = member_machine(row)
+    if host and not _file_override():
+        location = remote.machine_alias(host)
+        if isinstance(location, remote.MachineNameRefused):
+            raise StaffRefused(location.reason)
+        if location.alias != remote.this_machine():
+            verb, _, *options = command
+            return StaffRow.from_json(_remote([verb, row.id, *options], machine=location.alias))
+    with _pause_storage().pause_lock(row.id):
+        current = authority_snapshot().by_id(row.id)
+        if current is None:
+            raise StaffNotFound(row.id)
+        if member_machine(current) != host:
+            raise StaffRefused(f"{current.name}: the receiving machine changed")
+        return write(current)
+
+
+def _hold_write_command(reference: str, hold: Paused | Exited | Active) -> list[str]:
+    state = "paused" if isinstance(hold, Paused) else "exited" if isinstance(hold, Exited) else "active"
+    return ["set-hold", reference, "--state", state,
+            "--record", json.dumps(hold.to_json() if isinstance(hold, HoldRecord) else {})]
+
+
 def set_hold(reference: str, hold: Paused | Exited | Active) -> StaffRow:
-    """Write a lifecycle state through the staff owner."""
+    """Write a lifecycle state while the receiver excludes deliveries."""
+    def write(row: StaffRow) -> StaffRow:
+        mode = HoldWrite.OWNER
+        if row.kind in ("unit", "showrunner"):
+            if isinstance(hold, Active) and isinstance(row.paused, Paused):
+                saved = _pause_storage().PauseFiles(row.id, row.paused.resume_key(row.id))
+                saved.restore_legacy()
+                if saved.path.exists():
+                    mode = HoldWrite.PRESERVE_MESSAGES
+            if isinstance(hold, Paused) and isinstance(row.paused, Active) and isinstance(row.resume_pending, ResumePending):
+                _pause_storage().PauseFiles(row.id, row.resume_pending.key).prepare_next_pause()
+        return _write_hold(str(row.id), hold, mode)
+
+    return _guard_hold_write(reference, _hold_write_command(reference, hold), write)
+
+
+def _write_hold(reference: str, hold: Paused | Exited | Active, mode: HoldWrite) -> StaffRow:
     if not is_owner():
-        state = "paused" if isinstance(hold, Paused) else "exited" if isinstance(hold, Exited) else "active"
-        return _remote_row(["set-hold", reference, "--state", state,
-                            "--record", json.dumps(hold.to_json() if isinstance(hold, HoldRecord) else {})])
+        return _remote_row([*_hold_write_command(reference, hold), f"--hold-write={mode}"])
 
     def edit(rows: list[StaffRow]) -> StaffRow:
-        row = _lookup(rows, reference)
-        if row is None:
-            matches = [member for member in rows if member.kind == "unit" and member.name == reference]
-            row = matches[0] if len(matches) == 1 else None
-        if row is None:
-            raise StaffNotFound(StaffId(reference))
+        row = _hold_row(rows, reference)
         if isinstance(hold, Paused):
             paused = row.paused
             if isinstance(paused, Paused):
                 if paused.keep_workers and not hold.keep_workers:
                     paused = replace(paused, keep_workers=False)
+                changed = replace(row, paused=paused, exited=Active())
             else:
-                paused = hold
-            changed = replace(row, paused=paused, exited=Active())
+                changed = replace(row, paused=hold, exited=Active(), resume_pending=NoPendingResume())
         elif isinstance(hold, Exited):
             changed = replace(row, exited=row.exited if isinstance(row.exited, Exited) else hold, paused=Active())
         else:
-            changed = replace(row, paused=Active(), exited=Active())
+            pending = row.resume_pending
+            if mode is HoldWrite.PRESERVE_MESSAGES and isinstance(row.paused, Paused):
+                pending = ResumePending(row.paused.resume_key(row.id), row.paused)
+            changed = replace(row, paused=Active(), exited=Active(), resume_pending=pending)
         rows[rows.index(row)] = changed
         return changed
 
@@ -2681,12 +2757,23 @@ def resume(reference: str) -> StaffRow:
 
 def begin_resume(identity: StaffId, pause: Paused) -> StaffRow:
     """Save the continuation and clear the matching pause in one write."""
+    def write(row: StaffRow) -> StaffRow:
+        pending = row.resume_pending
+        if row.paused == pause and isinstance(pending, ResumePending) and pending.key != pause.resume_key(identity):
+            _pause_storage().PauseFiles(row.id, pending.key).prepare_next_pause()
+        return _write_begin_resume(row.id, pause)
+
+    command = ["begin-resume", identity, "--record", json.dumps(pause.to_json())]
+    return _guard_hold_write(identity, command, write)
+
+
+def _write_begin_resume(identity: StaffId, pause: Paused) -> StaffRow:
     if not is_owner():
-        return _remote_row(["begin-resume", identity, "--record", json.dumps(pause.to_json())])
+        return _remote_row(["begin-resume", identity, "--record", json.dumps(pause.to_json()), "--hold-write=owner"])
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, identity)
-        if isinstance(row.resume_pending, ResumePending):
+        if isinstance(row.resume_pending, ResumePending) and isinstance(row.paused, Active):
             return row
         if row.paused != pause or isinstance(row.exited, Exited):
             raise StaffRefused(f"{row.name}: the pause changed")
@@ -2700,8 +2787,22 @@ def begin_resume(identity: StaffId, pause: Paused) -> StaffRow:
 
 def finish_resume(identity: StaffId, key: str, *, restore_pause: bool = False) -> StaffRow:
     """Settle the matching continuation and preserve any newer hold."""
+    def write(row: StaffRow) -> StaffRow:
+        if isinstance(row.resume_pending, ResumePending) and row.resume_pending.key == key:
+            saved = _pause_storage().PauseFiles(row.id, key)
+            if restore_pause:
+                saved.reopen()
+            else:
+                saved.discard_accepted()
+        return _write_finish_resume(identity, key, restore_pause=restore_pause)
+
+    command = ["finish-resume", identity, f"--resume-key={key}", *(["--restore-pause"] if restore_pause else [])]
+    return _guard_hold_write(identity, command, write)
+
+
+def _write_finish_resume(identity: StaffId, key: str, *, restore_pause: bool) -> StaffRow:
     if not is_owner():
-        return _remote_row(["finish-resume", identity, f"--resume-key={key}",
+        return _remote_row(["finish-resume", identity, f"--resume-key={key}", "--hold-write=owner",
                             *(["--restore-pause"] if restore_pause else [])])
 
     def edit(rows: list[StaffRow]) -> StaffRow:
@@ -3168,6 +3269,7 @@ class _Arguments:
     clear: str | None = None
     producer: str = ""
     hold_record: str = ""
+    hold_write: str = HoldWrite.GUARDED
     resume_key: str = ""
     restore_pause: bool = False
     home: str = ""
@@ -3226,15 +3328,18 @@ def _parser() -> argparse.ArgumentParser:
     _ = hold.add_argument("target")
     _ = hold.add_argument("--state", choices=("paused", "exited", "active"), required=True)
     _ = hold.add_argument("--record", dest="hold_record", default="{}")
+    _ = hold.add_argument("--hold-write", choices=tuple(HoldWrite), help=argparse.SUPPRESS)
     _ = hold.add_argument("--json", action="store_true")
     begin_resume_cmd = verbs.add_parser("begin-resume", help=argparse.SUPPRESS)
     _ = begin_resume_cmd.add_argument("target")
     _ = begin_resume_cmd.add_argument("--record", dest="hold_record", required=True)
+    _ = begin_resume_cmd.add_argument("--hold-write", choices=(HoldWrite.OWNER,), help=argparse.SUPPRESS)
     _ = begin_resume_cmd.add_argument("--json", action="store_true")
     finish_resume_cmd = verbs.add_parser("finish-resume", help=argparse.SUPPRESS)
     _ = finish_resume_cmd.add_argument("target")
     _ = finish_resume_cmd.add_argument("--resume-key", required=True)
     _ = finish_resume_cmd.add_argument("--restore-pause", action="store_true")
+    _ = finish_resume_cmd.add_argument("--hold-write", choices=(HoldWrite.OWNER,), help=argparse.SUPPRESS)
     _ = finish_resume_cmd.add_argument("--json", action="store_true")
     show = verbs.add_parser("show", help="show the production staff")
     _ = show.add_argument("--kind", choices=_KINDS)
@@ -3388,11 +3493,16 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
     if arguments.verb == "set-hold":
         hold = (Paused.from_json(_decode(arguments.hold_record)) if arguments.state == "paused" else
                 Exited.from_json(_decode(arguments.hold_record)) if arguments.state == "exited" else Active())
+        if arguments.hold_write in (HoldWrite.OWNER, HoldWrite.PRESERVE_MESSAGES):
+            return _write_hold(arguments.target, hold, HoldWrite(arguments.hold_write))
         return set_hold(arguments.target, hold)
     if arguments.verb == "begin-resume":
-        return begin_resume(StaffId(arguments.target), Paused.from_json(_decode(arguments.hold_record)))
+        pause = Paused.from_json(_decode(arguments.hold_record))
+        change = _write_begin_resume if arguments.hold_write == HoldWrite.OWNER else begin_resume
+        return change(StaffId(arguments.target), pause)
     if arguments.verb == "finish-resume":
-        return finish_resume(StaffId(arguments.target), arguments.resume_key, restore_pause=arguments.restore_pause)
+        finish = _write_finish_resume if arguments.hold_write == HoldWrite.OWNER else finish_resume
+        return finish(StaffId(arguments.target), arguments.resume_key, restore_pause=arguments.restore_pause)
     if arguments.verb == "create-session":
         return create_session(arguments.name, arguments.target,
                               SessionLaunchFolder(arguments.machine, Path(arguments.path)), SessionHome(Path(arguments.home)))

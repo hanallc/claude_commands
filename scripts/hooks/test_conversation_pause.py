@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -75,6 +76,45 @@ class ConversationPauseRegistrationTests(unittest.TestCase):
 
 
 class ConversationPauseTests(ConversationPauseFixture):
+    def test_second_pause_preserves_messages_from_an_unconfirmed_continuation(self) -> None:
+        director = fixture_member("showrunner", name="director")
+        first = staff.Paused("2026-11-24T08:31:00-08:00", "operator", "first pause")
+        second = replace(first, since="2026-11-24T09:31:00-08:00")
+        _ = staff.set_hold(director.id, first)
+        old = staff.begin_resume(director.id, first)
+        first_hold = review_hold.director_pause(old, directory=review_hold.message_state_directory())
+        assert isinstance(first_hold, review_hold.DirectorPauseHold)
+        first_hold.keep_review((review_hold.ReviewMessage("impl", 100, "Report for the first pause."),), 100)
+        _ = first_hold.continuation_notice()
+        paused_again = staff.set_hold(director.id, second)
+        self.assertEqual(paused_again.resume_pending, staff.NoPendingResume())
+        new = staff.begin_resume(director.id, second)
+        assert isinstance(new.resume_pending, staff.ResumePending)
+        self.assertEqual(new.resume_pending.key, second.resume_key(director.id))
+        second_hold = review_hold.director_pause(new, directory=review_hold.message_state_directory())
+        assert isinstance(second_hold, review_hold.DirectorPauseHold)
+        second_hold.keep_review((review_hold.ReviewMessage("impl", 200, "Report for the second pause."),), 200)
+        _ = second_hold.continuation_notice()
+        batch = second_hold.sealed_path.read_text()
+        self.assertEqual(batch.count("Report for the first pause."), 1)
+        self.assertEqual(batch.count("Report for the second pause."), 1)
+        self.assertNotIn("Report for the second pause.", first_hold.sealed_path.read_text())
+
+    def test_manual_clear_preserves_the_continuation_for_held_messages(self) -> None:
+        director = fixture_member("showrunner", name="director")
+        paused = staff.pause(director.id, "maintenance")
+        hold = review_hold.director_pause(paused, directory=review_hold.message_state_directory())
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        hold.keep_review((review_hold.ReviewMessage("impl", 100, "Report before manual clear."),), 100)
+        cleared = staff.resume(director.id)
+        self.assertIsInstance(cleared.paused, staff.Active)
+        assert isinstance(cleared.resume_pending, staff.ResumePending)
+        self.assertEqual(cleared.resume_pending.key, hold.continuation_key)
+        recovery = review_hold.director_pause(cleared, directory=review_hold.message_state_directory())
+        assert isinstance(recovery, review_hold.DirectorPauseHold)
+        _ = recovery.continuation_notice()
+        self.assertEqual(recovery.sealed_path.read_text().count("Report before manual clear."), 1)
+
     def test_review_release_reads_one_active_director_state(self) -> None:
         director = fixture_member("showrunner", name="director")
         pause = staff.Paused("2026-11-24T08:31:00-08:00", "operator", "review", keep_workers=True)

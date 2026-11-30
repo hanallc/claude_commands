@@ -76,13 +76,16 @@ JSON status lists the names under `kept_workers`.
 `agents resume --production SHOWRUNNER` resumes its units.
 It reports each held row and its holder when known.
 It resumes the available rows and returns exit 2 if a row lock blocks a resume.
-The receiving machine checks the director's pause before it delivers a message.
-It saves normal messages, urgent messages, and worker results in one file for the pause.
-Queue drains and review releases also save messages in that file during the pause.
+The receiving machine uses one lock per director for pause changes, deliveries, queue drains, and review releases.
+It saves normal messages, urgent messages, and worker results in one open file per director.
+Queue drains and review releases use the same file.
+Both queue drains use the message's saved ID to prevent a second copy after an interrupted drain.
 The sender reports the file path with `KEPT`.
 Only the pause notice and the keyed resume continuation pass the hold.
-Resume sends one continuation per pause. The continuation names the file of held messages.
 Resume saves the pending message and clears the pause in one staff write before calling the sender.
+The sender moves queued messages and ready review releases into the hold under the lock.
+It seals the batch before delivery and names the sealed file in the continuation.
+A message that arrives after the seal follows the active delivery route.
 A retry recovers the pending continuation even when the director is active.
 A durable send or queue entry completes the pending resume.
 A retry can also recover a continuation that an older sender saved in a review entry.
@@ -99,9 +102,10 @@ Start a stopped paused director from another pane so the command can send its co
 With `--keep-workers`, resume requires a live staff recipient for its continuation.
 If its socket is unavailable, the send fails and leaves no queued continuation.
 Definite delivery failure restores the same pause record.
-The file of held messages stays available for the next continuation attempt.
+The next continuation includes the held messages and any messages saved after the pause returns.
 Uncertain delivery keeps the pending resume for a retry.
-A message that arrives before acceptance can still enter the same file.
+A new pause replaces an unconfirmed continuation and keeps its held messages.
+A manual pause clear keeps a pending continuation when the director has held messages.
 A failed start or a start exception also restores the pause record.
 
 #### Continuation crash limits

@@ -652,7 +652,7 @@ def _lifecycle(options: CommandLine) -> int:
                     print(f"{row.name}: retired; use agents resume {row.name} --retired", file=sys.stderr)
                     code = 2
                     continue
-                if isinstance(row.resume_pending, staff.ResumePending):
+                if isinstance(row.resume_pending, staff.ResumePending) and isinstance(row.paused, staff.Active):
                     row, status = _deliver_pending_resume(row)
                     code = max(code, status)
                     if status or (isinstance(row.paused, staff.Active) and isinstance(row.exited, staff.Active)):
