@@ -370,23 +370,21 @@ The ten Chrome tests of `review_links/test_serve.py` share one fixture Chrome in
 
 ### Phase 12 — Round 11: the statusline counts path loads only the modules it runs  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** `statusline/test_statusline.py` (81-99 AWS CPU s per run) and each live statusline counts refresh use less CPU. The statusline text and counts stay the same, and each test and each assertion stays. A counts child of `assignment.py` imports 205 repo modules, and only 45-51 of them run any function at render time. Imports are about 95% of the child's CPU; the modules that never run cost about half of it. Builds approved this product change on 2026-11-30.
+A statusline counts child of `assignment.py` loads 335 modules (128 repo modules), not 452 (205). Ten modules load only inside the functions that use them, and no render runs those functions. The statusline text and counts stay the same, and each test and each assertion stays. `statusline/test_statusline.py` uses about 15.1 CPU s less on AWS (back-to-back pair on claude-aws, 20 controls of 201 CPU s, control ratio 1.0022): 77.90 to 62.91 CPU s raw. Each live counts refresh uses about 24% less CPU.
 
-**Spec:**
-1. Defer the top-level imports that pull the never-run modules into the counts path, into the functions that use them. The largest entry edges: `answer_sources` to `review_links.images`, `review_submissions` to `producer_map`, `the_list` to `change_page`, `change_review` to `console_text.check`, `lib.scratch`, `direct.progress_history` and `worktree.worktrees`, `showrunners` and `session_staff` to `message.sessions`, `pane_launch` to `models_registry`, `session_staff` to `unit_config`, and `update_registration` to `production_admission`. A module stays unloaded only when every loaded importer defers it, so repeat the import map after each change.
-2. Names used only in annotations go under `TYPE_CHECKING`.
-3. Keep an edge when its module registers something at import time and a running module reads that registry.
-4. Add one guard test in `statusline/test_statusline.py`. It starts `python -I`, imports the counts path, and checks that each deferred module stays unloaded. The message names the module.
+- Deferred edges: `answer_sources` to `review_links.images`; `the_list` and `review_submissions` to `producer_map`; `the_list` to `change_page` and `page_question`; `change_review` to `lib.scratch`, `worktree.worktrees` and `direct.progress_history`; `proposals_table` to `phase_table`; `update_registration` to `production_admission` and `usage.agents_log`.
+- `change_review.load_events(event_types, *, record)` is a module-level function that loads `progress_history` when a publication scan runs.
+- `the_list` names `change_page`, `review_items` and `review_submissions` in annotations under `TYPE_CHECKING`.
+- `CountsPathImportTests.test_the_counts_path_leaves_the_deferred_modules_unloaded` imports the counts path in `python -I` and names each module of `COUNTS_PATH_UNLOADED` that loads.
 
-**Files:** `scripts/statusline/counts_row.py` and the modules on the listed edges; `scripts/statusline/test_statusline.py` for the guard test.
+**Files:**
+- `scripts/review_links/answer_sources.py`, `scripts/production/the_list.py`, `scripts/review_links/review_submissions.py`, `scripts/production/change_review.py`, `scripts/production/proposals_table.py`, `scripts/production/update_registration.py` — the deferred imports.
+- `scripts/statusline/test_statusline.py` — `COUNTS_PATH_UNLOADED` and `CountsPathImportTests`.
 
-**Workers:** none. The Codex workers have no capacity, so the director does the work as director activities.
+**Gotchas:**
+- `test_change_review.py` patches `change_review.load_events`, so the recorder import stays behind that module-level function.
+- A new top-level import of a module in `COUNTS_PATH_UNLOADED` on the counts path fails the guard test.
 
-**State:** none.
-
-**Constraints from prior phases:**
-- The pair runs `test_statusline.py` with clean controls: no `review_links/test_review_page.py` and no `build_queue/test_kill_action.py`.
-
-**Acceptance gate:** CountsRowTests, the footer count tests and the guard test pass as named single tests. `basedpyright` on the changed files prints `0 errors, 0 warnings, 0 notes`. An AWS pair with a control ratio near 1.0 shows a gain of 3 CPU s or more. The Round flow `--affected` run on the tip is green.
+**Ruled out:** deferring `console_text.check`, `message.sessions`, `models_registry` and `unit_config`: other loaded modules import them, and `pane_launch`, `herdr` and `session_staff` use two of them at module level.
