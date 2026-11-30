@@ -293,6 +293,22 @@ def _migrated_log(doc: staff.LiveDoc | staff.WrappedDoc) -> staff.ShowrunnerLog:
     return session_staff.showrunner_log_binding(doc.path, staff.SHOWRUNNER_LOG_UNFILLED, default=default)
 
 
+def legacy_producer_fixture(identity: staff.StaffId, profile: str) -> staff.StaffRow:
+    """Write a producer mark in the old fixture format."""
+    path = staff.record_path()
+    record = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+    for row in cast(list[dict[str, object]], record["rows"]):
+        if row["id"] == identity:
+            assert row["kind"] == "producer"
+            if profile:
+                row[staff.LEGACY_PRODUCER_MARK] = profile
+            else:
+                _ = row.pop(staff.LEGACY_PRODUCER_MARK, None)
+            write_text_atomic(path, json.dumps(record))
+            return staff.StaffRow.from_json(row)
+    raise AssertionError(f"no fixture producer {identity}")
+
+
 def fixture_member(kind: staff.Kind, *, name: str,
                    parent: staff.StaffId | staff.ReportsTo | staff.StaffRoot | None = None,
                    worktree: staff.PresentWorktree | staff.RemovedWorktree | staff.WorktreeUnfilled = UNFILLED_WORKTREE,
@@ -673,7 +689,7 @@ def isolated_source_readers() -> Generator[None]:
 
 # Execute the real CLI against a different temp file: this is the owner, not a
 # canned response, so remote reads, writes, and error mapping must all agree.
-FAKE_SSH = """import os, runpy, sys
+FAKE_SSH = """import os, runpy, socket, sys
 from pathlib import Path
 with open(Path(os.environ['STAFF_TEST_CHECKOUT']) / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
@@ -684,6 +700,7 @@ if not isinstance(reply, ColdOwnerCall):
     sys.stdout.write(reply.stdout)
     sys.stderr.write(reply.stderr)
     raise SystemExit(reply.status)
+socket.gethostname = lambda: 'natedev'
 from scripts.production.staff_test_support import source_environment
 os.environ['STAFF_FILE'] = os.environ['STAFF_TEST_OWNER_FILE']
 source = Path(os.environ['STAFF_TEST_OWNER_SOURCE'])
@@ -772,7 +789,8 @@ def run_staff_owner_request(connection: socket.socket, request: StaffOwnerReques
     sys.platform = "linux"
     output, errors = io.StringIO(), io.StringIO()
     status = 0
-    with redirect_stdout(output), redirect_stderr(errors), isolated_source_readers():
+    with (redirect_stdout(output), redirect_stderr(errors), isolated_source_readers(),
+          mock.patch.object(socket, "gethostname", return_value=staff.OWNER_MACHINE)):
         observe_operation_lock()
         try:
             if (compiled is not None and os.path.abspath(sys.argv[0]) == compiled.path
