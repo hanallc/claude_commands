@@ -5,6 +5,7 @@ from scripts.build_queue import admission_records
 from collections.abc import Mapping
 from dataclasses import replace
 import json
+import os
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -23,7 +24,7 @@ from scripts.lint import memory_admit as gate
 from scripts.build_queue import limits_view, memory_feed, program_memory_feed, progress_profile as progress, queue_view, snapshot_codec
 from scripts.build_queue import test_memory_feed
 from scripts.build_queue.memory_files import PAGE_NAME
-from scripts.lint.memory_test_support import admission_policy_fixture
+from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.lib import test_hang_guard
 from scripts.lib.build_steps import RECORDED_STEP_NAMES
@@ -172,8 +173,10 @@ def write_page_proof_fixture(folder: Path) -> None:
     _ = (folder / "aws_cost_fixture.json").write_text(json.dumps(aws_cost_fixture()))
     _ = (folder / "program_memory.json").write_text(json.dumps(program_memory_fixture(started=False, with_past=False)))
     page = folder / "memory_live.html"
-    _ = page.write_bytes(page_frame.with_owner(page.read_bytes(), "builds", page_frame.NoShownOwner(),
-                                               staff.StaffSnapshot(()), new_item_dialog.render))
+    _ = write_config_fixture(folder / "review_links.conf")
+    with patch.dict(os.environ, {"CONF_DIR": str(folder)}):
+        _ = page.write_bytes(page_frame.with_owner(page.read_bytes(), "builds", page_frame.NoShownOwner(),
+                                                   staff.StaffSnapshot(()), new_item_dialog.render))
 
 
 class EvaluatorReply(TypedDict, total=False):

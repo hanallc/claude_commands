@@ -775,7 +775,9 @@ owner.verify=verify
     def assert_unrelated_attempt_does_not_block(self, *, missing_production: bool) -> None:
         tip, attempt = self.interrupted_module_push()
         if missing_production:
-            valid_doc = self.root / "valid-production.md"
+            valid_doc = self.doc.with_name("valid-production.md")
+            with (self.common_directory / "info/exclude").open("a", encoding="utf-8") as excluded:
+                _ = excluded.write(f"\n/{valid_doc.name}\n")
             _ = valid_doc.write_text(self.doc.read_text())
             self.doc.unlink()
             self.doc = valid_doc

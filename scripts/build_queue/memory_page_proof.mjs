@@ -28,6 +28,7 @@
 // Add a folder with live memory.json, report.json, and memory_live.html for the Day images.
 // Add --awscosts as the fourth argument for the AWS costs proof and images.
 // Use --kill-shot or --kill-control as the third argument for the Kill fixture.
+// Use --kill-verify-shot with an output PNG path to capture the Verify and gate rows.
 // Use --kill-cell with a comma-separated cell list (A1,B2) to check each Kill cell in one browser.
 // The verdict names each cell with pass or its error.
 // Use --kill-both-shot with an output PNG path for the full Builds page.
@@ -89,11 +90,12 @@ const guestTipProof = previousPage === '--guest-tip';
 const runningTipProof = previousPage === '--running-tip';
 const standingProof = previousPage === '--standing-orders';
 const killShot = previousPage === '--kill-shot';
+const killVerifyShot = previousPage === '--kill-verify-shot';
 const killControlProof = previousPage === '--kill-control';
 const killCellProof = previousPage === '--kill-cell' ? comparison.split(',') : undefined;
 const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
-const killProof = killShot || killControlProof || killBothShot || killCellProof || killStripProof;
+const killProof = killShot || killVerifyShot || killControlProof || killBothShot || killCellProof || killStripProof;
 const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueRowsProof || guestTipProof
   || runningTipProof || standingProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
@@ -432,9 +434,10 @@ try {
   const killWordsLabel = 'Your own words, added to the message (optional)';
   const killPath = '/console/build-kill';
   const killRef = 'a'.repeat(64);
+  const killStep = killVerifyShot ? 'nextest' : 'check';
   const killOffer = {handle:'b'.repeat(64),pid:2712994,started_by:'impl3, a worker of unit-board',
-    recipient_name:'impl3',step:'check',
-    message:killMessage('check', 2712994)};
+    recipient_name:'impl3',step:killStep,
+    message:killMessage(killStep, 2712994)};
   const researchRef = 'c'.repeat(64);
   const researchOffer = {handle:'e'.repeat(64),pid:2637799,started_by:'test, a worker of research',
     recipient_name:'test',step:'nextest',
@@ -553,7 +556,7 @@ try {
       if (!killProof) {
         res.writeHead(403).end('{}');
       } else if (req.method === 'POST') {
-        if (killShot || killBothShot) {
+        if (killShot || killVerifyShot || killBothShot) {
           res.writeHead(405).end('{}');
           return;
         }
@@ -581,7 +584,7 @@ try {
           res.writeHead(503).end('{}');
           return;
         }
-        const offers = {[killRef]:killOffer, ...(killShot ? {} : outsideOffers)};
+        const offers = {[killRef]:killOffer, ...(killShot || killVerifyShot ? {} : outsideOffers)};
         if (killBothShot) offers[researchRef] = researchOffer;
         const query = new URL(req.url, 'http://localhost').searchParams;
         killReadReferences = new Set(query.getAll('reference'));
@@ -791,6 +794,69 @@ try {
           await checkRunningTip(navigate, evaluate, call, desktopWidth);
           break browserProof;
         }
+        if (killVerifyShot) {
+          const reading = readings.verify_calls;
+          const local = reading.walk.find(row => row.queued && row.verify);
+          assert.ok(local, 'The fixture needs a running Verify row.');
+          const real = JSON.parse(await readFile(join(repo, 'scripts/build_queue/builds_page_real_rows.json'), 'utf8'));
+          const gate = real.walk.find(row => row.queued && row.title.step === 'test affected');
+          assert.ok(gate, 'The fixture needs a running gate row.');
+          const verifyRow = {...local, key:'shot-verify', pid:killOffer.pid, kill_ref:killRef, started_at:fixtureTime - 660,
+            name:'report: nextest', unit:'report', showrunner:'builds', title:{unit:'report',step:'nextest'},
+            machine:'natedev', targets:['natedev'],
+            progress:{kind:'RowProgress',phase:'testing',done:13,total:200,percent:6.5,unit:'tests'}};
+          const gateRow = {...gate, key:'shot-gate', kill_ref:undefined, started_at:fixtureTime - 180};
+          servedReading = {...base, walk:[verifyRow, gateRow], waiters:[], held_places:[], outside_queue:[],
+            staff_names:{...real.staff_names, ...reading.staff_names}};
+          await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1200,deviceScaleFactor:1,mobile:false});
+          await navigate('memory_live.html');
+          const result = await evaluate(`(async () => {
+            await refreshKill();
+            const walk = document.querySelector('#walk');
+            const verify = walk.querySelector('tr[data-tip="row:shot-verify"]');
+            const gate = walk.querySelector('tr[data-tip="row:shot-gate"]');
+            const button = verify.querySelector('.kill-run');
+            const gatePid = gate.querySelector('td.pid');
+            const unavailable = gatePid.title;
+            // Copy the native tooltip text into the screenshot. Chrome captures only the page.
+            showKillLabel(gatePid, unavailable);
+            const gateLabel = gatePid.querySelector('.kill-state');
+            gatePid.style.position = 'relative';
+            gateLabel.style.cssText = 'position:absolute;right:12px;bottom:3px';
+            fitLabels();
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            const bounds = [verify, gate, ...walk.querySelectorAll('.wrow[data-run]')]
+              .map(row => row.getBoundingClientRect());
+            const top = Math.floor(Math.min(...bounds.map(box => box.top)));
+            const bottom = Math.ceil(Math.max(...bounds.map(box => box.bottom)));
+            const left = Math.floor(Math.min(...bounds.map(box => box.left)));
+            const right = Math.ceil(Math.max(...bounds.map(box => box.right)));
+            const label = gateLabel.getBoundingClientRect();
+            const rowText = (key, row) => {
+              const chart = walk.querySelector('.wrow[data-run="' + key + '"]');
+              return [...chart.querySelectorAll('.row-label, .amounts'), ...row.cells].map(cell => cell.innerText.trim());
+            };
+            return {width:innerWidth,dark:matchMedia('(prefers-color-scheme: dark)').matches,
+              verify:rowText('shot-verify', verify), gate:rowText('shot-gate', gate),
+              button:button && !button.disabled && button.getClientRects().length ? button.getAttribute('aria-label') : null,
+              gateButton:!!gate.querySelector('.kill-run'), unavailable,
+              labelFits:label.left >= left && label.right <= right && label.bottom <= bottom,
+              clip:{x:left+scrollX,y:top+scrollY,width:right-left,height:bottom-top,scale:1}};
+          })()`);
+          assert.equal(result.width,1440);
+          assert.equal(result.dark,true);
+          assert.ok(result.verify.includes(local.verify.verb));
+          assert.ok(result.gate.includes('test affected'));
+          assert.equal(result.button,'Kill this run');
+          assert.equal(result.gateButton,false);
+          assert.equal(result.unavailable,'Kill is not available for this run yet');
+          assert.ok(result.labelFits && result.clip.x + result.clip.width <= result.width, JSON.stringify(result));
+          const path = comparison ? resolve(comparison) : join(folder,'after-kill-verify-dark.png');
+          const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip:result.clip});
+          await writeFile(path,Buffer.from(shot.data,'base64'));
+          console.log(JSON.stringify({pass:true,path,...result}));
+          break browserProof;
+        }
         if (killProof) {
           const source = structuredClone(base.walk.find(row => row.queued && !row.ci));
           source.progress = {kind:'RowProgress',phase:'testing',done:13,total:200,percent:6.5,unit:'tests'};
@@ -897,6 +963,11 @@ try {
               const shown = await display();
               assert.deepEqual(shown, expected[name], name);
               if (killStripProof) return {reference, cell, label:shown[0], column};
+              if (name === 'C1') {
+                killResults = [{...oldRecord, reason:unavailable}];
+                await read();
+                assert.deepEqual(await display(), ['Last Kill refused', true, ''], 'Outside refusal with a fresh offer');
+              }
               if (name === 'B2') assert.equal(killPost.kill_number, '0');
               if (name === 'C2') {
                 assert.equal(killPost.kill_number, '1');

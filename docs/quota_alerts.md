@@ -51,12 +51,26 @@ The expiry template requires current approval before sending.
 Claude sends no weekly session alert, 30-minute repeat, showrunner relay, `Quota restored:` notice or instruction to start no new work. `/quota_ack` and its acknowledgement state are removed. `/quota_refresh` still refreshes readings when the user reports a reset; routing restoration is recorded in the moves journal without a session notice. A scheduled move consumes its entry when its group selection is recorded, keeps the usual safe shutdown/showrunner notices, and sends no phone alert.
 
 When `claude_credit_accounts` excludes an account, the quota pass checks its current weekly reading.
+Numbered account launch preparation uses the same weekly check as the stop.
+Native staff restart, producer admission, and both Claude exec paths also use that check.
+The bare launcher and the stop read `~/.claude/.claude.json` when `CLAUDE_CONFIG_DIR` explicitly selects `~/.claude`.
+The implicit home uses `~/.claude.json`.
+If an alternate `HOME` links `.claude` to a numbered directory, the stop checks the alternate home's `.claude.json`.
+Accepted limits: the stop does not detect a separate mount of `.claude.json` inside the process.
+It also does not stop a session whose alternate `.claude.json` names a login other than its linked directory.
+Restart refuses that layout, and no tool makes it.
+The launch and its preview report a refusal with the reset in the user zone.
+A stale or missing reading permits launch preparation. Credit use on also permits launch preparation.
 A zero reading for a known future reset triggers the prepared move check for its groups on natedev.
 The move keeps the configured order, hold, and target checks.
+A current weekly or 5-hour zero blocks a destination when paid credits cannot cover the move.
+A fresh zero also blocks the move when the reset time is unknown and credits cannot pay.
+The move check uses the saved Claude balance only when credit use is on.
+The queued move stays in place if this check refuses the destination before the selection changes.
 The stop runs on natedev only.
 It stops verified Claude processes on the exhausted account unless an active group move covers them.
-It skips processes with `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY`.
-It checks only whether these variables are present.
+The bare launcher and the stop skip this check when they detect a credential or provider override.
+They check for the presence of the override variable.
 If a group move holds its lock, the pass defers that group's members while the move can publish its claims.
 If the staff record is unreadable, the pass reports the failure once and defers processes with uncertain move coverage.
 The stop checks the login and credit policy again before it sends signals.

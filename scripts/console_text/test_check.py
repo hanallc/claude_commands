@@ -71,6 +71,12 @@ class ConsoleTextCheckTests(unittest.TestCase):
                 self.assertEqual(check.fast_check(f"The result is in {accepted}.", "reply"), ())
         self.assertEqual(check.fast_check("Open the image at https://example.org/image/07ffc9e69e.", "image caption"), ())
 
+    def test_question_allows_a_path_in_the_labeled_command(self) -> None:
+        text = "Update the Mac?\n\nOn the Mac, open a terminal. Run this command: `git -C ~/nixos pull && rebuild`."
+        self.assertEqual(check.fast_check(text, "question"), ())
+        self.assertEqual(check.fast_check(text + " The log is in /tmp/update.log.", "question"),
+                         (review.RuleFailure("omit-file-path", "/tmp/update.log"),))
+
     def test_paths_require_a_file_sign(self) -> None:
         for text in ("The date is 11/25/2026.", "Open Tools/Audio/Output."):
             with self.subTest(text=text):

@@ -207,6 +207,8 @@ class AddStyleTests(unittest.TestCase):
         self.checkout = home / "worktrees" / self.repo.name / self.merge_name / "integration-sample-style"
         self.doc = self.repo / "docs" / f"sample-style-production{LIVE_DOCUMENT_SUFFIX}"
         _ = shutil.copytree(self.repository_seed, self.repo)
+        with (self.repo / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+            _ = stream.write("\n/*-production.md\n")
         config = home / ".claude/config"
         configuration = config_environment(config)
         build = self.root / "build"
@@ -261,12 +263,11 @@ class AddStyleTests(unittest.TestCase):
         ).stdout.strip()
 
     def parent_doc(self, name: str, branch: str = "main", *, proposals: bool = True) -> Path:
-        path = self.root / f"{name}-production.md"
+        path = self.repo / f"{name}-production.md"
         fields = [
             f"# Production — {name}", "", "## Production Context", "",
             f"- **Repository:** `{self.repo}`",
             f"- **Merge branch:** `{branch}`",
-            f"- **Showrunner checkout:** `{self.repo}`",
             f"- **Log:** docs/{name}-log.md",
             "- **Merge tests:** `sample`, `support` — packages tested on every merge",
         ]
@@ -1034,7 +1035,7 @@ class AddStyleTests(unittest.TestCase):
         _ = doc.write_text("\n".join([
             "# Legacy style production", "", "## Production Context", "",
             f"- **Repository:** {self.repo}", "- **Kind:** style", "- **Branch point:** main",
-            "- **Merge branch:** style/main", f"- **Showrunner checkout:** {checkout}",
+            "- **Merge branch:** style/main",
             "- **Log:** docs/custom-style-log.md", f"- **Proposals:** {self.root / 'parent-issues'}",
             "- **Pilot units:** sample-style-custom", "- **Custom field:** Keep this field.", "",
             "## Style units", "", "| Unit | Families | Open tickets |", "| --- | --- | --- |",
@@ -1059,7 +1060,8 @@ class AddStyleTests(unittest.TestCase):
                          (self.repo, checkout, "style/main", live_log))
         self.assertEqual(live_log.read_bytes(), before[log])
         self.assertEqual(self.doc.read_text(), legacy.read_text().replace(
-            "- **Showrunner checkout:**", f"- **{MERGE_CHECKOUT_FIELD}:** {self.repo}\n- **Showrunner checkout:**"))
+            "- **Merge branch:** style/main\n",
+            f"- **Merge branch:** style/main\n- **{MERGE_CHECKOUT_FIELD}:** {self.repo}\n"))
         self.assertEqual(style_config.read_config(self.doc).assignments,
                          (style_config.StyleUnitAssignment("sample-style-custom", add_style.FAMILIES, 2),))
         self.assertFalse(any(row.name == "sample-style" for row in staff.snapshot().find(kind="showrunner")))
