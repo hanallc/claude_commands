@@ -13946,6 +13946,27 @@ class MemoryTraceCaptureTests(unittest.TestCase):
             path, = (run.store.root / "finished").glob(f"*/*-{run.grant.reservation}.jsonl")
             print(f"General lint trace, 31 samples over 60 seconds: {path.stat().st_size} bytes")
 
+    def test_trace_counts_the_compilers_that_sccache_runs_for_its_scope(self) -> None:
+        # List 885: the step row counts its scope and the sccache compilers that name it; the chart shows the same use.
+        with AdmissionFixture() as fixture:
+            run = self.grant(fixture, repository="fixture", step="lint", argv=("verify.sh", "lint", "fixture"))
+            compilers = fixture.root / "builds.slice" / "sccache.service"
+            compilers.mkdir(parents=True, exist_ok=True)
+            _ = (compilers / "cgroup.procs").write_text("901\n902\n")
+            for pid, scope, used in ((901, Path(run.sidecar.read_text().strip()), 3 * GIB // 2),
+                                     (902, fixture.root / "scope-other", 4 * GIB)):
+                write_process(fixture.proc.path, pid, used, name="rustc")
+                _ = (fixture.proc.path / str(pid) / "environ").write_bytes(
+                    b"HOME=/h\0BUILDLOG_STEP_SCOPE=" + os.fsencode(scope) + b"\0")
+
+            def release() -> None:
+                self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest(
+                    "compiler-release", run.grant.reservation, 0)), [wire.Ok()])
+
+            self.drive(fixture, run, 3, ((2.5, release),))
+            trace = self.sealed(run)
+            self.assertEqual([sample.program_bytes for sample in trace.compile_samples], [2 * GIB + 3 * GIB // 2] * 2)
+
     def test_placed_gate_records_one_trace_for_modules_in_separate_scopes(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request
 
