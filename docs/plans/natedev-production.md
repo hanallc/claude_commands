@@ -11,7 +11,7 @@
 - **Showrunner checkout:** `/home/natepiano/worktrees/claude-natedev-trunk`
 - **Showrunner session:** natedev
 - **Log:** `docs/plans/natedev-log.md` — git-excluded; one line per event
-- **Change review:** `~/rust/hanadocs/change-review/change-review - natedev.md` — changes for the user to check, read only when the user asks; never open questions
+- **Change review:** `~/rust/hanadocs/change-review/change-review - linus.md` — changes for the user to check, read only when the user asks; never open questions
 - **Proposals:** `~/rust/hanadocs/issues`
 - **User zone:** read it with `python3 ~/.claude/scripts/lib/user_zone.py`. user_zone.conf is the one setting, and every time a report gives is in that zone. This doc stores no zone, because a stored copy goes stale when the user moves (it read AST after the move to EST).
 - **Updates:** Use `/showrunner:units` for unit status on request.
