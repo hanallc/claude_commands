@@ -1318,6 +1318,26 @@ esac
         self.assertIn("alpha", result.stdout)
         self.assertIn("already retired", result.stdout)
 
+    def test_wrap_keeps_an_origin_tip_that_advances_after_promotion(self) -> None:
+        self.running()
+        alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
+        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        remote_tip = self.git("commit-tree", f"{alpha}^{{tree}}", "-p", alpha, "-m", "Extra origin commit")
+        capture = production_lifecycle.capture_release
+
+        def advance_origin(name: str, *, record: staff.StaffSnapshot | None = None) -> showrunner_tree.WrapRelease:
+            _ = self.git("push", "origin", f"{remote_tip}:refs/heads/alpha-branch")
+            return capture(name, record=record)
+
+        with mock.patch.object(production_lifecycle, "capture_release", side_effect=advance_origin):
+            result = self.run_lifecycle("wrap", "--no-ci")
+
+        self.assert_step(result, "held")
+        self.assertIn(f"retire: held — alpha-branch: work has not reached main (origin): {remote_tip}", result.stdout)
+        self.assertTrue(self.alpha.is_dir())
+        self.assertEqual(self.git("rev-parse", "refs/heads/alpha-branch"), alpha)
+        self.assertEqual(self.git("rev-parse", "refs/heads/alpha-branch", cwd=self.origin), remote_tip)
+
     def test_wrap_releases_reservation_from_unit_worktree_through_python_wrapper(self) -> None:
         self.running()
         _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
@@ -1437,7 +1457,7 @@ esac
             staff_bytes = self.staff.staff_file.read_bytes()
             for landed in ("ancestor", "equal-patch", "separate-promotion", "enrolled", "protected local branch",
                            "protected origin ref", "legacy branch from HEAD", "document edit at replace",
-                           "integration ref moves at promotion"):
+                           "integration ref moves at promotion", "other unit branch", "branch in use"):
                 with self.subTest(landed=landed):
                     shutil.rmtree(self.root)
                     _ = shutil.copytree(snapshot, self.root)
@@ -1454,6 +1474,33 @@ esac
                         _ = self.git("cherry-pick", "--no-commit", alpha)
                         _ = self.git("commit", "-m", "Copy alpha patch")
                     _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+                    if landed in ("equal-patch", "other unit branch", "branch in use"):
+                        _ = self.git("push", "origin", "production", "production:main")
+                        if landed == "equal-patch":
+                            self.assertEqual(self.git("cherry", "origin/main", alpha).split()[0], "-")
+                            reason = "work has not reached production (local, origin)"
+                        elif landed == "other unit branch":
+                            peer = fixture_member("showrunner", name="peer")
+                            _ = fixture_member("unit", name="peer-unit", parent=peer.id,
+                                worktree=staff.RemovedWorktree(remote.local_machine(), self.root / "retired-peer",
+                                                               staff.ParkedBranch("alpha-branch")))
+                            reason = "peer-unit uses this unit branch"
+                        else:
+                            peer_tree = self.root / "peer-tree"
+                            _ = self.git("worktree", "add", "--force", str(peer_tree), "alpha-branch")
+                            reason = f"worktree {peer_tree} uses this branch"
+                        before = self.staff.staff_file.read_bytes()
+                        with mock.patch.object(unit_config, "park", side_effect=AssertionError("park retained unit")):
+                            result = self.run_lifecycle("wrap", "--no-ci")
+                        self.assert_step(result, "held")
+                        kept = [line for line in result.stdout.splitlines() if line.startswith("retire: held")]
+                        self.assertEqual(len(kept), 1)
+                        self.assertIn(f"alpha-branch: {reason}", kept[0])
+                        self.assertEqual(self.staff.staff_file.read_bytes(), before)
+                        self.assertTrue(self.alpha.is_dir())
+                        self.assertEqual(self.git("rev-parse", "refs/heads/alpha-branch"), alpha)
+                        self.assertEqual(self.git("rev-parse", "refs/heads/alpha-branch", cwd=self.origin), alpha)
+                        continue
                     if landed == "protected local branch":
                         _ = self.git("push", "origin", "production")
                         document = self.checkout / "peer-production.md"
@@ -1611,12 +1658,11 @@ esac
                         self.assertIn("retire: kept — refs/heads/alpha-branch on origin", result.stdout)
                     else:
                         self.assertEqual(refs, "")
+                        self.assertEqual(self.git("branch", "--list", "alpha-branch", "beta-branch"), "")
                     if landed == "legacy branch from HEAD":
                         self.assertIn("- **Merge branch:** `production`", self.doc.read_text())
                         self.assertIn("recorded Merge branch production", result.stdout)
                     self.assertIn("wrapped", self.doc.read_text())
-                    if landed == "equal-patch":
-                        self.assertEqual(self.git("cherry", "origin/main", alpha).split()[0], "-")
                     for area in ("Units", "Merge branch", "CI", "Close-out", "Main", "Next"):
                         self.assertIn(f"| {area} |", result.stdout)
                     calls = (self.state / "calls").read_text()

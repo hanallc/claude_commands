@@ -29,7 +29,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, redire
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
-from functools import cached_property
+from functools import cached_property, partial
 from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
@@ -37,7 +37,7 @@ from uuid import uuid4
 
 from scripts.lib import (
     build_folder_lock, build_folders, cancellation, conf, conf_reads, copy_record, file_lock,
-    git_exclude, git_files, land_main, origin_branches, scratch, session_folder,
+    git_exclude, git_files, land_main, merged_branch, origin_branches, scratch, session_folder,
 )
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.process_failure import failure_detail
@@ -763,6 +763,44 @@ def recorded_worktree_change(path: Path, repo: Path, branch: str) -> str:
     return ""
 
 
+def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapshot, *,
+                       retiring: staff.StaffId | None = None, removing: Path | None = None) -> str:
+    """Check staff and Git for worktrees that use the branch."""
+    from scripts.agents import remote
+    from scripts.production import session_staff, staff
+
+    if branch == "main":
+        return "main is long-lived"
+    resolver = session_staff.RowResolver(snapshot)
+    for row in snapshot.rows:
+        if row.id == retiring:
+            continue
+        # A producer's worktree is its launch folder; it holds no branch of this repository.
+        if row.kind != "producer" and isinstance(row.worktree, staff.PresentWorktree):
+            owner_branch = resolver.unit_branch(row)
+            if not isinstance(owner_branch, session_staff.Branch):
+                return f"{row.name}: owner branch is unreadable"
+            if owner_branch.name == branch:
+                return f"{row.name} has a present worktree on this branch"
+            if row.kind == "unit" and row.worktree.machine == remote.local_machine():
+                saved = checkout_record(row.worktree.path)
+                if saved is not None and saved.branch == branch:
+                    return f"{row.name} uses this unit branch"
+        if (row.kind == "unit" and isinstance(row.worktree, staff.RemovedWorktree)
+                and isinstance(row.worktree.branch, staff.ParkedBranch) and row.worktree.branch.value == branch):
+            return f"{row.name} uses this unit branch"
+    for path, name in worktree_branches(checkout).items():
+        if name == branch and path != removing:
+            return f"worktree {path} uses this branch"
+    if path := merged_branch.rebase_worktree(partial(git, checkout, check=False), branch):
+        return f"worktree {path} is rebasing this branch"
+    try:
+        reject_branch_in_use(git_files.at(checkout).common_dir, branch)
+    except Refused as error:
+        return str(error)
+    return ""
+
+
 def end_record(record: WorktreeRecord, snapshot: staff.StaffSnapshot) -> Ended | Kept:
     from scripts.agents import remote
     from scripts.production import production_doc, session_staff
@@ -791,16 +829,6 @@ def end_record(record: WorktreeRecord, snapshot: staff.StaffSnapshot) -> Ended |
         return Kept(path, "no commit of its own")
     if has_branch(repo, record.branch) and only_target_merges(record):
         return Kept(path, "only merges of the target outside it")
-    local = local_branch_tip(repo, record.branch)
-    result = landed(record, f"refs/remotes/origin/{record.merge_branch}")
-    if isinstance(result, NotLanded):
-        detail = "\n".join((*result.commits, *result.paths))
-        return Kept(path, f"work has not landed: {detail}")
-    origin = origin_branch_state(record)
-    if isinstance(origin, Kept):
-        return origin
-    if local_branch_tip(repo, record.branch) != local:
-        return Kept(path, "the local branch changed after the cleanup check")
     checkout_present = os.path.lexists(path)
     if not checkout_present:
         for registered, branch in registered_worktree_branches(repo):
@@ -809,28 +837,59 @@ def end_record(record: WorktreeRecord, snapshot: staff.StaffSnapshot) -> Ended |
             elif branch == record.branch:
                 return Kept(path, f"Git registers branch {branch} at {registered}")
     if checkout_present:
+        local = local_branch_tip(repo, record.branch)
+        result = landed(record, f"refs/remotes/origin/{record.merge_branch}")
+        if isinstance(result, NotLanded):
+            detail = " ".join((*result.commits, *result.paths))
+            return Kept(path, f"work has not landed: {detail}")
+        origin = origin_branch_state(record)
+        if isinstance(origin, Kept):
+            return origin
+        if local_branch_tip(repo, record.branch) != local:
+            return Kept(path, "the local branch changed after the cleanup check")
         if isinstance(record.layout, RecordedWorktreeOutput):
             report_retained_folder(checked_output(record.layout), "the checkout landed")
         reason = "the checkout landed and requires manual review"
         report_retained_folder(path, reason)
         return Kept(path, reason)
-    ref = f"refs/heads/{record.branch}"
-    if isinstance(origin, OriginBranchRetained):
-        print(f"Kept origin ref {ref}: {origin.reason}")
-    elif isinstance(origin, CheckedOriginTip):
-        from scripts.lib import origin_deletion
+    return end_absent_record(record)
 
-        deletion = origin_deletion.delete(repo, "origin", ref, origin.sha, expected_push_url=origin.push_url)
+
+def end_absent_record(record: WorktreeRecord) -> Ended | Kept:
+    from scripts.lib import origin_deletion
+
+    path, repo = Path(record.path), Path(record.repo)
+    branch = record.branch
+    ref = f"refs/heads/{branch}"
+    run = partial(git, repo, "--no-replace-objects", check=False)
+    try:
+        evidence = merged_branch.read_cleanup_tips(run, branch)
+        merged_branch.require_on_main(run, evidence)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return Kept(path, f"{branch}: {' '.join(str(error).splitlines())}")
+    tips = evidence.branches
+
+    def protection() -> str:
+        if os.path.lexists(path) or path in worktree_branches(repo):
+            return "the worktree returned during cleanup"
+        return origin_retention(ref) or branch_keep_reason(repo, branch, staff_record())
+
+    if reason := protection():
+        return Kept(path, reason)
+    local = tips.local.commit if isinstance(tips.local, merged_branch.PresentTip) else ""
+    if isinstance(tips.origin, merged_branch.PresentTip):
+        if merged_branch.local_tip(run, ref) != local:
+            return Kept(path, "the local branch changed after the cleanup check")
+        deletion = origin_deletion.delete(repo, "origin", ref, tips.origin.commit, expected_push_url=evidence.origin)
         if isinstance(deletion, origin_deletion.Kept):
-            if deletion.cause is origin_deletion.RetentionCause.GIT_FAILURE:
-                return Kept(path, f"origin branch deletion failed: {deletion.reason}")
-            print(f"Kept origin ref {ref}: {deletion.reason}")
-    if isinstance(local, CheckedLocalTip):
-        deletion = git(repo, "update-ref", "-d", f"refs/heads/{record.branch}", local.sha, check=False)
+            return Kept(path, " ".join(deletion.reason.splitlines()))
+        if reason := protection():
+            return Kept(path, reason)
+    if local:
+        deletion = run("update-ref", "--no-deref", "-d", ref, local)
         if deletion.returncode:
-            return Kept(path, "the local branch changed after the cleanup check; the local branch stays: "
-                        + failure_detail(deletion))
-    section = f"branch.{record.branch}"
+            return Kept(path, "the local branch stays: " + " ".join(failure_detail(deletion).splitlines()))
+    section = f"branch.{branch}"
     config = subprocess.run(["git", "-C", str(repo), "config", "--local", "--remove-section", section],
                             capture_output=True, text=True, check=False, env={**os.environ, "LC_ALL": "C"})
     if config.returncode and not (config.returncode == 128
@@ -838,7 +897,7 @@ def end_record(record: WorktreeRecord, snapshot: staff.StaffSnapshot) -> Ended |
         raise Refused(1, failure_detail(config))
     release_worktree_pair(path)
     record_file(path).unlink(missing_ok=True)
-    return Ended(path, record.branch)
+    return Ended(path, branch)
 
 
 def end_landed(repo: Path, merge_branch: str) -> list[Ended | Kept]:
@@ -868,8 +927,8 @@ def end_landed(repo: Path, merge_branch: str) -> list[Ended | Kept]:
             if Path(record.repo).resolve() != main_repo or record.merge_branch != merge_branch:
                 continue
             results.append(end_record(record, snapshot))
-        except (Refused, OSError, ValueError, KeyError, TypeError) as error:
-            results.append(Kept(tree_path, str(error)))
+        except (Refused, OSError, ValueError, KeyError, TypeError, staff.StaffRefused, subprocess.SubprocessError) as error:
+            results.append(Kept(tree_path, " ".join(str(error).splitlines())))
     return results
 
 

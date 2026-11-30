@@ -5035,6 +5035,13 @@ raise SystemExit(2)
         self.assertEqual((self.merge_tree / "code.txt").read_text(), "cherry-picked\n")
         self.assertTrue(tree.is_dir())
         self.assertTrue(self.record_path(tree).is_file())
+        _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+        _ = self.git(self.repository, "worktree", "remove", str(tree))
+        before = self.repository_state()
+        self.assertEqual(self.finish_landed(),
+                         [{"kind": "Kept", "path": str(tree),
+                           "detail": f"{branch}: work has not reached main (local, origin): {checkpoint}"}])
+        self.assertEqual(self.repository_state(), before)
 
     def test_allow_existing_reuses_unrecorded_checkouts_without_adoption(self) -> None:
         self.layout_fixture()
@@ -5297,7 +5304,7 @@ raise SystemExit(2)
     def test_landed_cleanup_waits_for_manual_removal_before_finishing_git_records(self) -> None:
         tree, branch = self.trees / "partial", "partial"
         self.make(tree, branch)
-        _ = self.commit(tree, "code.txt", "landed work\n")
+        tip = self.commit(tree, "code.txt", "landed work\n")
         self.publish(tree, branch)
         self.land(branch)
         record = self.record_path(tree).read_bytes()
@@ -5309,8 +5316,41 @@ raise SystemExit(2)
         self.assertEqual(self.repository_state(), before)
 
         _ = self.git(self.repository, "worktree", "remove", str(tree))
+        removed = self.repository_state()
+        self.assertEqual(self.finish_landed(),
+                         [{"kind": "Kept", "path": str(tree),
+                           "detail": f"{branch}: work has not reached main (local, origin): {tip}"}])
+        self.assertEqual(self.repository_state(), removed)
+        _ = self.git(self.merge_tree, "push", "origin", "integration:main")
         self.assertEqual(self.finish_landed(), [{"kind": "Ended", "path": str(tree), "detail": branch}])
         self.assert_ended(tree, branch)
+
+    def test_absent_worktree_keeps_a_unit_branch_and_plan_only_commits(self) -> None:
+        for case in ("parked unit", "plan-only"):
+            with self.subTest(case=case):
+                if case == "plan-only":
+                    self.setUp()
+                tree, branch = self.trees / "work", "work"
+                self.make(tree, branch)
+                _ = self.commit(tree, "code.txt", "landed work\n")
+                self.publish(tree, branch)
+                self.land(branch)
+                _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+                if case == "parked unit":
+                    with patch.dict(os.environ, self.environment, clear=True):
+                        unit, = staff.snapshot().find(kind="unit")
+                        parked = staff.RemovedWorktree(socket.gethostname().split(".", 1)[0],
+                                                       self.root / "parked-unit", staff.ParkedBranch(branch))
+                        _ = staff.set_worktree(unit.id, parked, expected=unit.worktree)
+                    reason = "fixture-unit uses this unit branch"
+                else:
+                    tip = self.commit(tree, "docs/plans/phase.md", "# Completed phase\n")
+                    self.publish(tree, branch)
+                    reason = f"{branch}: work has not reached main (local, origin): {tip}"
+                _ = self.git(self.repository, "worktree", "remove", str(tree))
+                before = self.repository_state()
+                self.assertEqual(self.finish_landed(), [{"kind": "Kept", "path": str(tree), "detail": reason}])
+                self.assertEqual(self.repository_state(), before)
 
 
 if __name__ == "__main__":

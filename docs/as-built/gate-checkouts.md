@@ -421,21 +421,14 @@ Each path must match the merge branch or have a newer change on the merge branch
 After a successful merge-branch push, `merge_checkpoint.py` calls `end_landed(repo, merge_branch)`.
 It reports `Ended` or `Kept` as a `worktrees` step.
 It keeps a staff-held tree, a dirty tree, a different checked-out branch, and work that has not landed.
-It ends an eligible tree whose branch HEAD is an ancestor of the merge branch.
-It keeps a tree whose origin branch has commits that the local branch lacks.
-It also keeps a branch whose only commits outside the merge branch are merges that brought it in.
-A kept tree does not fail the merge.
-An eligible tree ends through origin branch deletion, worktree removal, local branch deletion, then record deletion.
-The origin check returns the checked tip in `CheckedOriginTip` or reports `OriginBranchAbsent`.
-Origin deletion uses `--force-with-lease` with that checked tip.
-Local deletion uses `update-ref -d` with the checked local SHA.
-If the local branch changes during removal, deletion stops and keeps the branch without the folder.
-A retry keeps the record until the new commit satisfies the landing checks.
-After local branch deletion, Git removes its config section.
-If origin rejects deletion, the tree, local branch, and record remain for a retry.
-Missing paths or branches allow a retry to complete an interrupted end.
-Older partial records can lack the folder and local branch while origin's branch remains.
-Their origin tip must be an ancestor of the merge branch before deletion proceeds.
+For a present or registered worktree, it uses the integration branch to check eligibility for manual review.
+It keeps unit branches and branches in use by a Git worktree.
+For an absent worktree, `merged_branch.py` checks both branch tips against main on origin.
+Git must prove that each existing tip is an ancestor of main.
+If a tip fails the check, the report names the branch and the record stays for a retry.
+Origin deletion uses a lease on the checked origin tip.
+Local deletion uses `update-ref -d` with the checked local tip.
+After deletion, the step removes the branch config and the worktree record.
 The main checkout is the first entry from `git worktree list`.
 
 `/worktree_delete` skips confirmation when `worktrees.py cleanup <path>` proves that deletion preserves all work.

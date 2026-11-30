@@ -565,44 +565,6 @@ def checkpoint_work_branch(request: MergeRequest, *, already_merged: bool) -> st
     return ""
 
 
-def branch_is_landed(checkout: Path, tip: str, target: str) -> bool:
-    """Accept an ancestor or commits with equal patches on the target."""
-    ancestor = git(checkout, "merge-base", "--is-ancestor", tip, target)
-    if ancestor.returncode == 0:
-        return True
-    if ancestor.returncode != 1:
-        _ = good(ancestor, "branch")
-    patches = good(git(checkout, "cherry", target, tip), "branch")
-    return all(line.startswith("- ") for line in patches.splitlines())
-
-
-def branch_keep_reason(checkout: Path, branch: str) -> str:
-    """Check staff and Git for worktrees that use the branch."""
-    record = staff.authority_snapshot()
-    resolver = session_staff.RowResolver(record)
-    for row in record.rows:
-        # A producer's worktree is its launch folder; it holds no branch of this repository.
-        if row.kind != "producer" and isinstance(row.worktree, staff.PresentWorktree):
-            owner_branch = resolver.unit_branch(row)
-            if not isinstance(owner_branch, session_staff.Branch):
-                return f"{row.name}: owner branch is unreadable"
-            if owner_branch.name == branch:
-                return f"{row.name} has a present worktree on this branch"
-            if row.kind == "unit" and row.worktree.machine == remote.local_machine():
-                saved = worktree_records.checkout_record(row.worktree.path)
-                if saved is not None and saved.branch == branch:
-                    return f"{row.name} uses this unit branch"
-        if (row.kind == "unit" and isinstance(row.worktree, staff.RemovedWorktree)
-                and isinstance(row.worktree.branch, staff.ParkedBranch) and row.worktree.branch.value == branch):
-            return f"{row.name} uses this unit branch"
-    for path, name in worktree_records.worktree_branches(checkout).items():
-        if name == branch:
-            return f"worktree {path} uses this branch"
-    if path := merged_branch.rebase_worktree(partial(git, checkout), branch):
-        return f"worktree {path} is rebasing this branch"
-    return ""
-
-
 def delete_landed_branch(request: MergeRequest, branch: str, published: CheckpointPublication, pushed_tip: str) -> None:
     """Remove refs whose tips contain the checkpoint and are on main."""
     if isinstance(published, promotion.PublishedMain):
@@ -629,14 +591,8 @@ def delete_landed_branch(request: MergeRequest, branch: str, published: Checkpoi
             keep(f"{request.unit.name} uses this unit branch")
             return
         run = partial(git, checkout, "--no-replace-objects")
-        origin = good(run("remote", "get-url", "origin"), "branch")
-        if not origin:
-            keep("origin has no fetch URL")
-            return
-        tips = merged_branch.read_tips(run, branch, origin)
-        if failures := tips.failures():
-            keep(", ".join(f"cannot read {source} tip: {reason}" for source, reason in failures))
-            return
+        evidence = merged_branch.read_cleanup_tips(run, branch)
+        tips = evidence.branches
         if not (commits := tips.commits()):
             return
         replacements = [source for source, tip in commits
@@ -644,20 +600,13 @@ def delete_landed_branch(request: MergeRequest, branch: str, published: Checkpoi
         if replacements:
             keep(f"the submitted checkpoint is absent from the branch ({', '.join(replacements)})")
             return
-        main = merged_branch.origin_tip(run, "refs/heads/main", origin)
-        if not main:
-            keep("origin has no main branch")
-            return
-        merged_branch.require_commit(run, main, origin)
-        if not merged_branch.is_ancestor(run, main_publication, main):
-            keep("this merge has not reached main")
-            return
-        unmerged = [source for source, tip in commits
-                    if not merged_branch.is_ancestor(run, tip, main)]
-        if unmerged:
-            keep(f"work has not reached main ({', '.join(unmerged)})")
-            return
-        if reason := production_doc.origin_ref_protection(ref) or branch_keep_reason(checkout, branch):
+        merged_branch.require_on_main(run, evidence, publication=main_publication)
+
+        def protection() -> str:
+            return production_doc.origin_ref_protection(ref) or worktrees.branch_keep_reason(
+                checkout, branch, staff.authority_snapshot())
+
+        if reason := protection():
             keep(reason)
             return
         local_tip = tips.local.commit if isinstance(tips.local, merged_branch.PresentTip) else ""
@@ -666,18 +615,16 @@ def delete_landed_branch(request: MergeRequest, branch: str, published: Checkpoi
             if merged_branch.local_tip(run, ref) != local_tip:
                 keep("the local tip changed during cleanup")
                 return
-            result = origin_deletion.delete(checkout, "origin", ref, origin_tip, expected_push_url=origin)
+            result = origin_deletion.delete(checkout, "origin", ref, origin_tip, expected_push_url=evidence.origin)
             if isinstance(result, origin_deletion.Kept):
                 keep(result.reason)
                 return
             if isinstance(result, origin_deletion.Deleted):
                 checkpoint_gate.report("branch", "deleted", f"origin/{branch}")
         if local_tip:
-            if origin_tip:
-                reason = production_doc.origin_ref_protection(ref) or branch_keep_reason(checkout, branch)
-                if reason:
-                    keep(reason)
-                    return
+            if origin_tip and (reason := protection()):
+                keep(reason)
+                return
             _ = good(run("update-ref", "--no-deref", "-d", ref, local_tip), "branch")
             checkpoint_gate.report("branch", "deleted", f"local {branch}")
     except (checkpoint_gate.Stop, OSError, ValueError, Refusal, staff.StaffRefused,
