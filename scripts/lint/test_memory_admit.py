@@ -62,7 +62,6 @@ from scripts.lib import test_hang_guard
 from scripts.message.roster import UnitLabels
 
 READY_FOR_ADMISSION = admission_records.ReadyForAdmission()
-SUBPROCESS_BYTECODE_ENV: dict[str, str] = {}
 
 
 class SnapshotCompatibilityTests(unittest.TestCase):
@@ -245,10 +244,6 @@ def stop_history_append(history_store: object, tail: HistoryAppendStop
 def setUpModule() -> None:
     root = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
     _ = unittest.enterModuleContext(fake_cargo_output_roots())
-    _ = cast(object, unittest.enterModuleContext(patch.dict(SUBPROCESS_BYTECODE_ENV, {
-        "PYTHONPYCACHEPREFIX": str(root / "bytecode"),
-        "PYTHONDONTWRITEBYTECODE": "",
-    })))
     _ = write_config_fixture(root / "build_admission.conf", "build_budget_gib=21")
     _ = (root / "meminfo").write_text("MemTotal: 67108864 kB\nMemAvailable: 67108864 kB\n")
     _ = (root / "pressure").write_text(
@@ -2130,23 +2125,13 @@ class MemoryQueueFixture(unittest.TestCase):
     meminfo: Path = Path()
     processes: dict[int, str] = {}
     readings: dict[int, admission_records.MeasuredMemory | admission_records.GoneMemory] = {}
-    initial_memory_config: ClassVar[bytes]
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        super().setUpClass()
-        with tempfile.TemporaryDirectory() as directory:
-            config = Path(directory) / "build_admission.conf"
-            write_memory_config(config)
-            cls.initial_memory_config = config.read_bytes()
 
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.meminfo = self.root / "meminfo"
         config = self.root / "build_admission.conf"
-        _ = config.write_bytes(self.initial_memory_config)
+        write_memory_config(config)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config.parent)})))
         self.processes = {100: "first", 200: "second", 300: "head", 400: "warmup"}
         self.readings = {100: admission_records.MeasuredMemory(GIB, anonymous=admission_records.AnonymousRunUse(GIB)), 200: admission_records.MeasuredMemory(2 * GIB, anonymous=admission_records.AnonymousRunUse(2 * GIB))}
@@ -5316,7 +5301,6 @@ fi
         _ = lint_config.write_text('lint_config_enabled() { [ "$1" != mend ]; }\n'
                                     + 'lint_config_skip_notice() { :; }\n')
         self.environment.update({
-            **SUBPROCESS_BYTECODE_ENV,
             "TEST_METADATA": json.dumps(workspace_metadata(self.root)), "VALIDATE_QUICK": "0",
             "BUILDLOG_OFF": "0", "BUILDLOG_UNIT": "", "BUILDLOG_OWNER_STAFF_ID": "",
             "CLAUDE_CODE_SESSION_ID": session, "CLAUDE_SESSION_NAME": "", "CLAUDE_SESSION_FOLDER": "spacetime",
@@ -5362,7 +5346,7 @@ class DetachedVerifyAdmissionTests(SeededExampleWorkspaceFixture):
         taplo = self.root / "stubs/taplo"
         _ = taplo.write_text("#!/bin/sh\nexit 0\n")
         taplo.chmod(0o755)
-        self.environment.update({**SUBPROCESS_BYTECODE_ENV, "UNIT_DETACHED_RUN": "1", "BUILDLOG_OFF": "0",
+        self.environment.update({"UNIT_DETACHED_RUN": "1", "BUILDLOG_OFF": "0",
             "TEST_METADATA": json.dumps(workspace_metadata(self.root))})
         _ = self.environment.pop("BUILDLOG_RUN", None)
         _ = write_config_fixture(self.root / "build_targets.conf",
@@ -5426,8 +5410,7 @@ class ShellTests(unittest.TestCase):
         command = 'set -e; source "$1"; shift; ' + body
         return subprocess.run(["bash", "-c", command, "test", str(MEMORY_GATE),
                                *([] if launch else ["/bin/true"])],
-            env={**memory_gate_shell_environment(), **SUBPROCESS_BYTECODE_ENV,
-                 "BUILDLOG_CALL_ID": "", "BUILDLOG_CALLER": "",
+            env={**memory_gate_shell_environment(), "BUILDLOG_CALL_ID": "", "BUILDLOG_CALLER": "",
                  "BUILD_HOLD_DIR": str(self.admission.root / "holders"),
                  "BUILD_HOLD_RELEASE_DIR": str(self.admission.root / "releases"),
                  "UNIT_RUN_DIR": "",
@@ -5761,7 +5744,6 @@ class QueueLeaveTests(unittest.TestCase):
         config = self.root / "config.sh"
         _ = config.write_text('lint_config_enabled() { return 0; }\nlint_config_skip_notice() { :; }\n')
         self.environment = {**verify_test_environment(), **gate_isolation_environment(self.root),
-                            **SUBPROCESS_BYTECODE_ENV,
                             "MAC_TEST_STATE_DIR": str(self.root / "mac-state"), "HOME": str(self.root),
                             "BUILDLOG_DIR": str(self.root / "log"), "BUILDLOG_MEMINFO": str(self.meminfo),
                             "BUILDLOG_SCOPE": "0", "BUILDLOG_SYNC": "1", "LINT_SKIP_SWEEP": "1",

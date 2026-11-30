@@ -20,7 +20,7 @@ from unittest import mock
 from collections.abc import Sequence
 from scripts.copies import copies
 from scripts.mac_test import offload, mac_test, claim_state
-from scripts.mac_test.offload_cleanup_test_support import SeededCleanupFixture
+from scripts.mac_test.offload_test_support import OffloadCommandFixture
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, config_environment, write_config_fixture
 # The fixture loads offload's sibling script paths before the tree-key import.
 from scripts.buildlog import treekey
@@ -414,7 +414,7 @@ elif "--no-run" not in sys.argv:
                 self.assertTrue(other_fence.exists())
 
 
-class OffloadCommandTests(SeededCleanupFixture):
+class OffloadCommandTests(OffloadCommandFixture):
     def test_source_changed_after_assignment_never_receives_remote_execution_authority(self) -> None:
         _ = self.commit_sent_tree()
         source = self.repository / "source.txt"

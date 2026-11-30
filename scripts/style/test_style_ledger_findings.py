@@ -10,7 +10,7 @@ import re
 import sqlite3
 import unittest
 from collections.abc import Callable
-from contextlib import ExitStack, closing
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from typing import cast, final
@@ -93,74 +93,68 @@ class StyleLedgerFindingsTests(LedgerTestCase):
     def test_current_parameters_control_every_ledger_built_boundary(self) -> None:
         from scripts.style.test_approved_renames import PARAMETER_CHANGES
         for label, source, current, blocked in PARAMETER_CHANGES:
-            case = StyleLedgerFindingsTests()
-            try:
-                case.setUp()
-                ledger, issue, _ = case.binding_ticket(source, ((2, "g", "checkout_info"),))
-                with ledger:
-                    finding, = ledger.proposal_findings(issue)
-                    case.write(case.sources[0], current)
-                    build_base = case.commit("Change the outer parameter before the build")
-                    with closing(sqlite3.connect(ledger.database)) as connection, connection:
-                        _ = connection.execute("UPDATE tickets SET base=? WHERE id='1'", (build_base,))
-                    case.write(case.sources[0], current.replace("|g| g", "|checkout_info| checkout_info"))
-                    checkpoint = case.commit("Rename after changing the outer parameter")
-                    ledger.set_tip(checkpoint, "main")
-                    ledger.ticket_checkpoint("1", checkpoint)
-                database = ledger.database
-                # Close all connections before restoring the database for a new case.
-                saved = database.read_bytes()
-                for boundary in ("ticket_merge", "mark_built", "mark_built_at_merge"):
-                    for clear_base in (False, True):
-                        if boundary == "ticket_merge" and clear_base:
-                            continue
-                        with self.subTest(parameter=label, boundary=boundary, clear_base=clear_base):
-                            _ = database.write_bytes(saved)
-                            with closing(sqlite3.connect(database)) as connection, connection:
+            for boundary in ("ticket_merge", "mark_built", "mark_built_at_merge"):
+                for clear_base in (False, True):
+                    if boundary == "ticket_merge" and clear_base:
+                        continue
+                    with self.subTest(parameter=label, boundary=boundary, clear_base=clear_base):
+                        case = StyleLedgerFindingsTests()
+                        case.setUp()
+                        try:
+                            ledger, issue, _ = case.binding_ticket(source, ((2, "g", "checkout_info"),))
+                            finding, = ledger.proposal_findings(issue)
+                            case.write(case.sources[0], current)
+                            build_base = case.commit("Change the outer parameter before the build")
+                            with closing(sqlite3.connect(ledger.database)) as connection, connection:
+                                _ = connection.execute("UPDATE tickets SET base=? WHERE id='1'", (build_base,))
+                            case.write(case.sources[0], current.replace("|g| g", "|checkout_info| checkout_info"))
+                            checkpoint = case.commit("Rename after changing the outer parameter")
+                            ledger.set_tip(checkpoint, "main")
+                            ledger.ticket_checkpoint("1", checkpoint)
+                            with closing(sqlite3.connect(ledger.database)) as connection, connection:
                                 if clear_base:
                                     _ = connection.execute("UPDATE tickets SET base='' WHERE id='1'")
                                 if boundary != "ticket_merge":
                                     _ = connection.execute("UPDATE tickets SET state='merged' WHERE id='1'")
-                            with style_ledger.open_ledger(case.repo) as ledger:
-                                def build() -> None:
-                                    if boundary == "ticket_merge":
-                                        refused = ledger.ticket_merge("1")
-                                        if blocked:
-                                            self.assertEqual(len(refused), 1)
-                                            self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingBlocked)
-                                        else:
-                                            self.assertEqual(refused, ())
-                                    elif boundary == "mark_built":
-                                        ledger.mark_built(finding.finding_id)
+                            ledger = case.ledger()
+                            def build() -> None:
+                                if boundary == "ticket_merge":
+                                    refused = ledger.ticket_merge("1")
+                                    if blocked:
+                                        self.assertEqual(len(refused), 1)
+                                        self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingBlocked)
                                     else:
-                                        _ = ledger.mark_built_at_merge((finding.finding_id,), checkpoint,
-                                                                      style_ledger.ReadByPerson("reader"))
-                                if blocked and boundary != "ticket_merge":
-                                    with self.assertRaisesRegex(style_ledger.LedgerError, "blocked by outer binding"):
-                                        build()
+                                        self.assertEqual(refused, ())
+                                elif boundary == "mark_built":
+                                    ledger.mark_built(finding.finding_id)
                                 else:
-                                    try:
+                                    _ = ledger.mark_built_at_merge((finding.finding_id,), checkpoint,
+                                                                  style_ledger.ReadByPerson("reader"))
+                            if blocked and boundary != "ticket_merge":
+                                with self.assertRaisesRegex(style_ledger.LedgerError, "blocked by outer binding"):
+                                    build()
+                            else:
+                                try:
+                                    build()
+                                except style_ledger.LedgerError as error:
+                                    self.fail(f"the current item must permit this build: {error}")
+                            reopened, = case.ledger().proposal_findings(issue)
+                            if blocked:
+                                self.assertEqual(reopened.state, style_ledger.Filed(issue))
+                                self.assertIsInstance(reopened.rename_disposition, style_ledger.OuterBindingBlocked)
+                                assert isinstance(reopened.rename_disposition, style_ledger.OuterBindingBlocked)
+                                self.assertEqual(reopened.rename_disposition.text, current.splitlines()[0])
+                                before = ledger.database.read_bytes()
+                                if boundary != "ticket_merge":
+                                    with self.assertRaises(style_ledger.LedgerError):
                                         build()
-                                    except style_ledger.LedgerError as error:
-                                        self.fail(f"the current item must permit this build: {error}")
-                                with style_ledger.open_ledger(case.repo) as reader:
-                                    reopened, = reader.proposal_findings(issue)
-                                if blocked:
-                                    self.assertEqual(reopened.state, style_ledger.Filed(issue))
-                                    self.assertIsInstance(reopened.rename_disposition, style_ledger.OuterBindingBlocked)
-                                    assert isinstance(reopened.rename_disposition, style_ledger.OuterBindingBlocked)
-                                    self.assertEqual(reopened.rename_disposition.text, current.splitlines()[0])
-                                    before = ledger.database.read_bytes()
-                                    if boundary != "ticket_merge":
-                                        with self.assertRaises(style_ledger.LedgerError):
-                                            build()
-                                        self.assertEqual(ledger.database.read_bytes(), before)
-                                else:
-                                    self.assertIsInstance(reopened.state, style_ledger.Built)
-                                    self.assertIsInstance(reopened.rename_disposition, NoOuterBindingBlock)
-            finally:
-                case.tearDown()
-                case.doCleanups()
+                                    self.assertEqual(ledger.database.read_bytes(), before)
+                            else:
+                                self.assertIsInstance(reopened.state, style_ledger.Built)
+                                self.assertIsInstance(reopened.rename_disposition, NoOuterBindingBlock)
+                        finally:
+                            case.tearDown()
+                            case.doCleanups()
 
     def test_bulk_release_records_only_current_parameter_blockers(self) -> None:
         from scripts.style.test_approved_renames import PARAMETER_CHANGES
@@ -333,72 +327,66 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         changed = original.replace("first()", "first(checkout_info: usize)").replace("|g| g", "|checkout_info| checkout_info", 1)
         reordered = changed[changed.index("fn second"):]+changed[:changed.index("fn second")]
         for probe in ("missing_anchor", "later_field", "later_item", "later_local", "removed", "raw_pair"):
-            case = StyleLedgerFindingsTests()
-            try:
-                case.setUp()
-                source = original.replace("|g| g", "|r#g| r#g", 1) if probe == "raw_pair" else original
-                ledger, issue, _ = case.binding_ticket(source, ((2, "g", "checkout_info"),))
-                with ledger:
-                    finding, = ledger.proposal_findings(issue)
-                    edited = reordered if probe == "missing_anchor" else changed
-                    if probe == "removed":
-                        edited = original.replace("map(|g| g + 1)", "consume(42)", 1)
-                    if probe == "raw_pair":
-                        edited = source.replace("first()", "first(checkout_info: usize)")
-                    case.write(case.sources[0], edited)
-                    checkpoint = case.commit("Current snapshot must retain anchored local identity")
-                    ledger.set_tip(checkpoint, "main")
-                    # Each comparison base names an unrelated declaration at line two.
-                    comparison = ""
-                    if probe.startswith("later_"):
-                        forms = {"later_field": "struct Other {\n    g: usize,\n}\n",
-                                 "later_item": "mod other {\n    fn g() {}\n}\n",
-                                 "later_local": "fn other() {\n    let g = 1;\n}\n"}
-                        case.write(case.sources[0], forms[probe])
-                        comparison = case.commit("Later build comparison coordinate is unrelated")
+            for boundary in ("ticket_merge", "mark_built", "mark_built_at_merge"):
+                with self.subTest(probe=probe, boundary=boundary):
+                    case = StyleLedgerFindingsTests()
+                    case.setUp()
+                    try:
+                        source = original.replace("|g| g", "|r#g| r#g", 1) if probe == "raw_pair" else original
+                        ledger, issue, _ = case.binding_ticket(source, ((2, "g", "checkout_info"),))
+                        finding, = ledger.proposal_findings(issue)
+                        edited = reordered if probe == "missing_anchor" else changed
+                        if probe == "removed":
+                            edited = original.replace("map(|g| g + 1)", "consume(42)", 1)
+                        if probe == "raw_pair":
+                            edited = source.replace("first()", "first(checkout_info: usize)")
                         case.write(case.sources[0], edited)
-                        checkpoint = case.commit("Restore current source after unrelated comparison")
+                        checkpoint = case.commit("Current snapshot must retain anchored local identity")
                         ledger.set_tip(checkpoint, "main")
-                database = ledger.database
-                with closing(sqlite3.connect(database)) as connection, connection:
-                    if probe == "missing_anchor":
-                        _ = connection.execute("UPDATE held_findings SET anchor_commit='',ticket='unreadable-judgment' WHERE finding_id=?", (finding.finding_id,))
-                    if probe == "raw_pair":
-                        _ = connection.execute("UPDATE held_findings SET before='r#g' WHERE finding_id=?", (finding.finding_id,))
-                    _ = connection.execute("UPDATE tickets SET base=? WHERE id='1'", (comparison,))
-                with style_ledger.open_ledger(case.repo) as ledger:
-                    ledger.ticket_checkpoint("1", checkpoint)
-                saved = database.read_bytes()
-                for boundary in ("ticket_merge", "mark_built", "mark_built_at_merge"):
-                    with self.subTest(probe=probe, boundary=boundary):
-                        _ = database.write_bytes(saved)
-                        if boundary != "ticket_merge":
-                            with closing(sqlite3.connect(database)) as connection, connection:
+                        # Comparison bases intentionally name another declaration at line two.
+                        comparison = ""
+                        if probe.startswith("later_"):
+                            forms = {"later_field": "struct Other {\n    g: usize,\n}\n",
+                                     "later_item": "mod other {\n    fn g() {}\n}\n",
+                                     "later_local": "fn other() {\n    let g = 1;\n}\n"}
+                            case.write(case.sources[0], forms[probe])
+                            comparison = case.commit("Later build comparison coordinate is unrelated")
+                            case.write(case.sources[0], edited)
+                            checkpoint = case.commit("Restore current source after unrelated comparison")
+                            ledger.set_tip(checkpoint, "main")
+                        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+                            if probe == "missing_anchor":
+                                _ = connection.execute("UPDATE held_findings SET anchor_commit='',ticket='unreadable-judgment' WHERE finding_id=?", (finding.finding_id,))
+                            if probe == "raw_pair":
+                                _ = connection.execute("UPDATE held_findings SET before='r#g' WHERE finding_id=?", (finding.finding_id,))
+                            _ = connection.execute("UPDATE tickets SET base=? WHERE id='1'", (comparison,))
+                        ledger = case.ledger()
+                        ledger.ticket_checkpoint("1", checkpoint)
+                        if boundary == "ticket_merge":
+                            refused = ledger.ticket_merge("1")
+                            self.assertEqual(len(refused), 1)
+                            self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingBlocked | style_ledger.OuterBindingUnproved)
+                        else:
+                            with closing(sqlite3.connect(ledger.database)) as connection, connection:
                                 _ = connection.execute("UPDATE tickets SET state='merged' WHERE id='1'")
-                        with style_ledger.open_ledger(case.repo) as ledger:
-                            if boundary == "ticket_merge":
-                                refused = ledger.ticket_merge("1")
-                                self.assertEqual(len(refused), 1)
-                                self.assertIsInstance(refused[0].cause, style_ledger.OuterBindingBlocked | style_ledger.OuterBindingUnproved)
-                            else:
-                                def build() -> None:
-                                    if boundary == "mark_built":
-                                        ledger.mark_built(finding.finding_id)
-                                    else:
-                                        _ = ledger.mark_built_at_merge((finding.finding_id,), checkpoint, style_ledger.ReadByPerson("reader"))
-                                with self.assertRaises(style_ledger.LedgerError):
-                                    build()
-                                before = ledger.database.read_bytes()
-                                with self.assertRaises(style_ledger.LedgerError):
-                                    build()
-                                self.assertEqual(ledger.database.read_bytes(), before)
-                        with style_ledger.open_ledger(case.repo) as reader:
-                            current, = reader.proposal_findings(issue)
+                            ledger = case.ledger()
+                            def build() -> None:
+                                if boundary == "mark_built":
+                                    ledger.mark_built(finding.finding_id)
+                                else:
+                                    _ = ledger.mark_built_at_merge((finding.finding_id,), checkpoint, style_ledger.ReadByPerson("reader"))
+                            with self.assertRaises(style_ledger.LedgerError):
+                                build()
+                            before = ledger.database.read_bytes()
+                            with self.assertRaises(style_ledger.LedgerError):
+                                build()
+                            self.assertEqual(ledger.database.read_bytes(), before)
+                        current, = case.ledger().proposal_findings(issue)
                         self.assertEqual(current.state, style_ledger.Filed(issue))
                         self.assertIsInstance(current.rename_disposition, style_ledger.OuterBindingBlocked | style_ledger.OuterBindingUnproved)
-            finally:
-                case.tearDown()
-                case.doCleanups()
+                    finally:
+                        case.tearDown()
+                        case.doCleanups()
 
         self.assert_safe_anchored_person_build_needs_no_saved_build_base()
 
@@ -437,33 +425,33 @@ class StyleLedgerFindingsTests(LedgerTestCase):
 
     def test_proven_capture_edits_build_at_each_built_boundary(self) -> None:
         from scripts.style.test_approved_renames import CAPTURE_BINDING_ITEM
-        ledger, issue, _ = self.binding_ticket(CAPTURE_BINDING_ITEM, ((2, "g", "checkout_info"),))
-        with ledger:
-            finding, = ledger.proposal_findings(issue)
-            self.write(self.sources[0], CAPTURE_BINDING_ITEM.replace("g =", "checkout_info =").replace("{g}", "{checkout_info}"))
-            checkpoint = self.commit("Apply precisely proved format capture rename")
-            ledger.set_tip(checkpoint, "main")
-            ledger.ticket_checkpoint("1", checkpoint)
-        database = ledger.database
-        saved = database.read_bytes()
         for boundary in ("ticket_merge", "mark_built", "mark_built_at_merge"):
             with self.subTest(boundary=boundary):
-                _ = database.write_bytes(saved)
-                with ExitStack() as connections:
-                    ledger = connections.enter_context(style_ledger.open_ledger(self.repo))
+                case = StyleLedgerFindingsTests()
+                case.setUp()
+                try:
+                    ledger, issue, _ = case.binding_ticket(CAPTURE_BINDING_ITEM, ((2, "g", "checkout_info"),))
+                    finding, = ledger.proposal_findings(issue)
+                    case.write(case.sources[0], CAPTURE_BINDING_ITEM.replace("g =", "checkout_info =").replace("{g}", "{checkout_info}"))
+                    checkpoint = case.commit("Apply precisely proved format capture rename")
+                    ledger.set_tip(checkpoint, "main")
+                    ledger.ticket_checkpoint("1", checkpoint)
                     self.assertEqual(ledger.applied_check(finding, checkpoint), AppliedInCode())
                     if boundary == "ticket_merge":
                         self.assertEqual(ledger.ticket_merge("1"), ())
                     else:
-                        with closing(sqlite3.connect(database)) as connection, connection:
+                        with closing(sqlite3.connect(ledger.database)) as connection, connection:
                             _ = connection.execute("UPDATE tickets SET state='merged' WHERE id='1'")
-                        ledger = connections.enter_context(style_ledger.open_ledger(self.repo))
+                        ledger = case.ledger()
                         if boundary == "mark_built":
                             ledger.mark_built(finding.finding_id)
                         else:
                             built = ledger.mark_built_at_merge((finding.finding_id,), checkpoint, style_ledger.NotReadByPerson())
                             self.assertEqual(tuple(item.finding_id for item in built), (finding.finding_id,))
                     self.assertIsInstance(ledger.proposal_findings(issue)[0].state, style_ledger.Built)
+                finally:
+                    case.tearDown()
+                    case.doCleanups()
 
     def test_a_later_outer_binding_cannot_build_using_an_anchor_without_a_saved_base(self) -> None:
         self.assert_outer_scope_refuses_built(

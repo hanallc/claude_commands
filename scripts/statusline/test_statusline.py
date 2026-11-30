@@ -33,7 +33,6 @@ from scripts.for_you.action import ActionStore
 from scripts.hooks import showrunner_footer
 from scripts.lib import conf, conf_reads, file_lock
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
-from scripts.lib.python_startup.sitecustomize import DATACLASS_CODE_ROOT_ENV
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production import footer_counts, investigation, session_labels, staff
 from scripts.production.issues import ALL_FIELDS, Issue
@@ -195,22 +194,12 @@ class ConfiguredShellTests(unittest.TestCase):
     """Share a private shell runtime across each test class."""
     runtime: ClassVar[Path] = Path()
     shell_command: ClassVar[str] = ""
-    shell_cache: ClassVar[dict[str, str]] = {}
 
     @classmethod
     @override
     def setUpClass(cls) -> None:
         cls.runtime = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
         cls.shell_command = CONSOLE_HOST_SHELL + fixture_command(cls.runtime)
-        cache = cls.runtime / "cache"
-        launcher = cls.runtime / "python-with-cache"
-        interpreter = shlex.quote(sys.executable)
-        bytecode = shlex.quote(str(cache / "bytecode"))
-        # The isolated launcher ignores PYTHONPYCACHEPREFIX. Pass the cache path as an option.
-        _ = launcher.write_text(f'#!/bin/sh\nexec {interpreter} -X pycache_prefix={bytecode} "$@"\n', encoding="utf-8")
-        launcher.chmod(0o700)
-        seed_interpreter_cache(cache, launcher)
-        cls.shell_cache = {"XDG_CACHE_HOME": str(cache), DATACLASS_CODE_ROOT_ENV: str(cache / "dataclass-code")}
 
 
 class ColorTests(unittest.TestCase):
@@ -1171,7 +1160,6 @@ class RoleTests(ConfiguredShellTests):
     @override
     def setUp(self) -> None:
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        seed_rebuild_cache(self.home, self.runtime / "config/statusline.conf")
 
     def timer(self, instance: str, target: str) -> None:
         """A notifier instance whose conf opens with TARGET, as notifier.sh writes it."""
@@ -1214,20 +1202,19 @@ class RoleTests(ConfiguredShellTests):
         folder.mkdir(parents=True, exist_ok=True)
         for row in rows:
             source = f"source=unit:{row.id}\n" if row.kind == "unit" else ""
-            cache = folder / row.id
-            content = f"\n9999999999\n{source}{assignment.REVIEW_CACHE_FORMAT}\n".encode()
-            if not cache.is_file() or cache.read_bytes() != content:
-                _ = cache.write_bytes(content)
+            _ = (folder / row.id).write_text(
+                f"\n9999999999\n{source}{assignment.REVIEW_CACHE_FORMAT}\n", encoding="utf-8")
 
     def first_line(self, session_id: str = "aaaa-1111", **marks: str) -> str:
         return ANSI.sub("", self.command_lines({"session_id": session_id}, **marks)[0])
 
     def command_lines(self, payload: object, *, command: str = "", shell: str = "/bin/sh", **marks: str) -> list[str]:
         """Run the statusLine command as Claude Code does, with only `marks` beside a bare environment."""
+        seed_rebuild_cache(self.home, self.runtime / "config/statusline.conf")
         self.seed_empty_counts(Path(marks.get("STAFF_FILE", self.home / ".local/state/staff/staff.json")),
                                Path(marks.get("SHOWRUNNER_STATE_DIR", self.home / ".local/state/showrunner")))
         read_log = {"CONF_READ_LOG": os.environ["CONF_READ_LOG"]} if "CONF_READ_LOG" in os.environ else {}
-        env = {**SHELL_ENVIRONMENT, **self.shell_cache, "PATH": os.environ["PATH"], "HOME": str(self.home),
+        env = {**SHELL_ENVIRONMENT, "PATH": os.environ["PATH"], "HOME": str(self.home),
                "FOR_YOU_ACTIONS_DIR": str(fixture_actions(self.home)),
                **read_log, **marks}
         command = command or self.shell_command
@@ -1907,7 +1894,7 @@ class CountsRowTests(ConfiguredShellTests):
                 path.unlink()
 
     def lines(self, session_id: str = OWNER.id, shell: str = "/bin/sh", *, color: bool = False) -> list[str]:
-        env = {**SHELL_ENVIRONMENT, **self.shell_cache, "PATH": os.environ["PATH"], "HOME": str(self.home), "STAFF_ID": OWNER.id, "HERDR_BIN": MISSING_HERDR_BIN,
+        env = {**SHELL_ENVIRONMENT, "PATH": os.environ["PATH"], "HOME": str(self.home), "STAFF_ID": OWNER.id, "HERDR_BIN": MISSING_HERDR_BIN,
                "FOR_YOU_ACTIONS_DIR": str(fixture_actions(self.home)),
                "STAFF_FILE": str(self.home / ".local/state/staff/staff.json"), "CONF_DIR": str(self.configuration)}
         result = subprocess.run([shell, "-c", self.shell_command], input=json.dumps({"session_id": session_id}),

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
+from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.message.test_send_budget import write_configs
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -33,7 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from functools import cache, partial
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TextIO, cast, final, override
@@ -87,18 +87,10 @@ from scripts.production.staff_test_support import fixture_member, fixture_worker
 RELAY = send.relay
 
 
-@contextmanager
-def relay_proxy_fixture() -> Generator[str]:
-    """Allocate a short socket path for relay tests in this process."""
-    with tempfile.TemporaryDirectory(prefix="claude-send-", dir="/tmp") as directory:
-        yield directory
-
-
 def setUpModule() -> None:
     install_signal_pid_guard()
     install_guard_test_budget()
     run_guard_in_process()
-    _ = unittest.enterModuleContext(mock.patch.object(send, "_relay_proxy_directory", new=relay_proxy_fixture))
     notice_sender = mock.patch.object(failed_lookup, "send_notice")
     _ = notice_sender.start()
     unittest.addModuleCleanup(notice_sender.stop)
@@ -160,16 +152,6 @@ def write_send_config(path: Path, values: str) -> int:
     write_configs(path.parent)
     return write_config_fixture(path, values)
 
-
-@cache
-def default_send_configuration() -> FixtureConfiguration:
-    """Prepare the default send config once for tests with a fresh folder."""
-    with tempfile.TemporaryDirectory() as folder:
-        directory = Path(folder)
-        _ = write_send_config(directory / "send.conf", "")
-        return FixtureConfiguration.capture(directory)
-
-
 def fixture_bound_message(address: str, sender: str, summary: str, text: str, shown_sender: str = "") -> send.Message:
     attempt = send.ClaudeDeliveryAttempt(send.RelayProcessRecipient(send.machine(), os.getpid(), "fixture-start"), os.getpid(),
                                          "fixture-start", address.removeprefix("uds:"))
@@ -194,26 +176,15 @@ def relay_guard_command(command: list[str]) -> list[str]:
     return shlex.split(send.as_str(send.as_dict(send.as_list(group["hooks"])[0])["command"]))
 
 
-def relay_guard_input(target: str, text: str, summary: str, tool_id: str) -> str:
-    return json.dumps({"tool_name": "SendMessage", "tool_use_id": tool_id,
-                       "tool_input": {"to": target, "message": text, "summary": summary}})
+def run_relay_guard(command: list[str], target: str, text: str, summary: str,
+                    tool_id: str = "t1") -> subprocess.CompletedProcess[str]:
+    return subprocess.run(relay_guard_command(command), text=True, capture_output=True, check=False,
+        input=json.dumps({"tool_name": "SendMessage", "tool_use_id": tool_id,
+                          "tool_input": {"to": target, "message": text, "summary": summary}}))
 
 
 def approve_relay_call(command: list[str], target: str, text: str, summary: str, tool_id: str = "t1") -> int:
-    """Run the guard source that the relay supplies to the fixture sender."""
-    arguments = relay_guard_command(command)
-    program, expected, approved = arguments[-3:]
-    assert arguments[0] == sys.executable and arguments[-4] == "-c"
-    assert program == send.RELAY_TOOL_GUARD
-    request = relay_guard_input(target, text, summary, tool_id)
-    with (mock.patch.object(sys, "argv", ["-c", expected, approved]),
-          mock.patch.object(sys, "stdin", io.StringIO(request)), redirect_stdout(io.StringIO())):
-        try:
-            exec(compile(program, "<relay guard>", "exec"), {})
-        except SystemExit as result:
-            assert isinstance(result.code, int)
-            return result.code
-    return 0
+    return run_relay_guard(command, target, text, summary, tool_id).returncode
 
 
 def expected_relay_text(command: list[str]) -> str:
@@ -224,8 +195,7 @@ def expected_relay_text(command: list[str]) -> str:
 
 def guarded_payload(command: list[str], target: str, summary: str) -> str:
     """Run the guard on a stand-in call, as Claude does, and return the message that Claude then sends."""
-    result = subprocess.run(relay_guard_command(command), text=True, capture_output=True, check=False,
-                            input=relay_guard_input(target, STAND_IN, summary, "t1"))
+    result = run_relay_guard(command, target, STAND_IN, summary)
     assert result.returncode == 0, result.stderr
     output = send.as_dict(send.loads(result.stdout))
     return send.as_str(send.as_dict(send.as_dict(output["hookSpecificOutput"])["updatedInput"])["message"])
@@ -1339,7 +1309,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         _ = self.enterContext(
             mock.patch.object(roster, "roster", return_value=self.recipient_roster([], []))
         )
-        default_send_configuration().copy_to(self.root / "config")
+        (self.root / "config").mkdir()
+        _ = write_send_config(self.root / "config/send.conf", "")
         _ = self.enterContext(mock.patch.object(staff, "runtime_id", return_value=""))
         _ = self.enterContext(mock.patch.object(unit_lookup, "checked_conversation", side_effect=self.checked_recipient))
         _ = self.enterContext(mock.patch.object(unit_lookup, "current_claude_record", side_effect=self.current_fixture_record))
@@ -8820,7 +8791,8 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         (self.homes[0] / "sessions").mkdir()
         (self.homes[1] / "sessions").symlink_to(self.homes[0] / "sessions", target_is_directory=True)
         (self.root / "claude-sessions").mkdir()
-        default_send_configuration().copy_to(self.root / "config")
+        (self.root / "config").mkdir()
+        _ = write_send_config(self.root / "config/send.conf", "")
         binaries = self.root / "bin"
         binaries.mkdir()
         # The fake ps prints an empty process table.

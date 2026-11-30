@@ -671,7 +671,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         document = old_doc.read_bytes()
         for attempt in range(2):
             with self.subTest(attempt=attempt):
-                result = self.cli("alpha", "--plan", "docs/plans/given.md", subprocess_cli=attempt == 0)
+                result = self.cli("alpha", "--plan", "docs/plans/given.md", subprocess_cli=True)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertEqual(result.stderr,
                     "add_unit: alpha is under original; to move it, run: staff.py move original/alpha build-followups\n")

@@ -405,17 +405,18 @@ class LedgerTestCase(unittest.TestCase):
         return result
 
     def set_tip(self, tip: str) -> None:
-        with style_ledger.open_ledger(self.repo) as ledger:
-            ledger.set_tip(tip)
+        _ = self.cli("set-tip", "--tip", tip)
 
     def record(
         self, rule_id: str, path: str, commit: str, verdict: str = "clean", *,
         rule_blob: str = "", detail: str = "", ticket: str = "27001",
         input_scope: style_ledger.DeclaredInputScope = style_ledger.DeclaredInputScope.RULE,
     ) -> None:
-        with style_ledger.open_ledger(self.repo) as ledger:
-            ledger.record(rule_id, path, commit, rule_blob or self.blob(rule_id), cast(style_ledger.Verdict, verdict),
-                          detail, ticket, "test-worker", input_scope=input_scope)
+        _ = self.cli(
+            "record", "--rule", rule_id, "--path", path, "--commit", commit,
+            "--rule-blob", rule_blob or self.blob(rule_id), "--verdict", verdict,
+            "--detail", detail, "--ticket", ticket, "--worker", "test-worker", "--input-scope", input_scope,
+        )
 
     def ledger(self) -> style_ledger.Ledger:
         ledger = style_ledger.open_ledger(self.repo)
@@ -1097,15 +1098,13 @@ class LedgerTestCase(unittest.TestCase):
         rule = self.rule("decision")
         for path, text in (files or {}).items():
             self.write(path, text)
-        tip = self.commit("Write the yield files") if files else self.initial_tip
+        self.set_tip(self.commit("Write the yield files") if files else self.initial_tip)
         ledger = self.ledger()
-        ledger.set_tip(tip)
-        rule_blob = self.blob(rule)
         issue = self.root / "issues/decision.md"
         identities: list[str] = []
         for line, (path, kind, before, after) in enumerate((kept, freed, *companions), 1):
             finding = ledger.hold(rule, path, line, "change", cast(style_ledger.FindingKind, kind), before, after,
-                                  rule_blob, "outside")
+                                  self.blob(rule), "outside")
             ledger.file_held(finding.finding_id, issue)
             identities.append(finding.finding_id)
         paths = sorted({path for path, _, _, _ in (kept, freed, *companions)})

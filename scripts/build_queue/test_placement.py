@@ -35,7 +35,7 @@ from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue import limits_view, memory_feed, progress_profile
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.admission_test_support import (
-    AdmissionFixture, FixedSystemReader, GIB, ObservedAdmissionServer, only_admitted,
+    AdmissionFixture, FixedSystemReader, GIB, only_admitted,
 )
 from scripts.buildlog import store
 from scripts.build_targets import mac_linux, target_config
@@ -49,7 +49,6 @@ from scripts.production import gate as production_gate
 from scripts.production.gate_routes import ALL_MODULES, GateJobResult, GuestGateBlocked, ModuleCoverage, SuiteMode
 from scripts.message.unit_labels import UnitLabels
 from scripts.lib import atomic_file, conf, process_start
-from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
 from scripts.build_queue.placement_test_support import (
@@ -63,17 +62,6 @@ from scripts.build_queue.placement_test_support import (
 )
 from scripts.build_queue.test_snapshot_codec import OLDER_CLIENTS, pinned_snapshot_reader
 from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET, LOCAL_CALLER, PinnedTarget, mac_linux_end_proof_journal
-
-
-REAL_FSYNC = os.fsync
-
-
-def setUpModule() -> None:
-    directory = Path(unittest.enterModuleContext(TemporaryDirectory()))
-    source = directory / "placement_fixture.py"
-    source.touch()
-    _ = unittest.enterModuleContext(mock.patch.object(ObservedAdmissionServer, "_source_paths", return_value={source}))
-    _ = unittest.enterModuleContext(fsync_skipped())
 
 
 class CargoFolderTests(unittest.TestCase):
@@ -2621,7 +2609,7 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(placement.retry_decision(local, "busy", 10.0), placement.RetryAt(10.0))
 
     def test_guest_placement_retries_failed_state_root_setup(self) -> None:
-        with mock.patch.object(os, "fsync", REAL_FSYNC), PlacementFixture() as fixture:
+        with PlacementFixture() as fixture:
             root = fixture.root / ".local/state/build-targets"
             self.assertTrue(root.is_dir())
             sync_folder = atomic_file.sync_folder
@@ -2654,7 +2642,7 @@ class PlacementTests(unittest.TestCase):
                 self.assertEqual(sync.call_args_list.count(mock.call(root.parent.parent)), 4)
 
     def test_guest_state_root_failure_blocks_a_restored_launch_permission(self) -> None:
-        with mock.patch.object(os, "fsync", REAL_FSYNC), PlacementFixture() as fixture:
+        with PlacementFixture() as fixture:
             root = fixture.root / ".local/state/build-targets"
             request = mac_linux_and_natedev_request(fixture, natedev=False)
             _ = publish_candidate(fixture, request)

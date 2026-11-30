@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.lib.checkout_test_support import copy_startup, fixture_shim_source
+from scripts.lib.checkout_test_support import copy_startup
 
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
@@ -272,7 +272,7 @@ class FastTrackTests(MergeCheckpointFixture):
         super().build_fixture()
         for path, content in {
             "scripts/__init__.py": "", "scripts/sample/__init__.py": "",
-            "scripts/lib/py": fixture_shim_source(),
+            "scripts/lib/py": (REPOSITORY / "scripts/lib/py").read_text(),
             "scripts/sample/item.py": MODULE,
             "scripts/sample/check_probe.py": CHECK_PROBE,
             "scripts/sample/note.txt": "before\n",
@@ -295,8 +295,6 @@ class FastTrackTests(MergeCheckpointFixture):
         type(self).fixture_common_directory = Path(self.git(
             "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=self.unit))
         type(self).fixture_initial_main = self.git("rev-parse", "refs/heads/main", cwd=self.origin)
-        self.pin_configuration()
-        self.executable(self.bin / "basedpyright", TYPE_TOOL)
 
     @override
     def setUp(self) -> None:
@@ -306,7 +304,7 @@ class FastTrackTests(MergeCheckpointFixture):
         # SIGKILL bypasses the child context, so the test owns its temporary parent.
         self.env["TMPDIR"] = self.enterContext(tempfile.TemporaryDirectory())
         self.config = self.root / "config/fast_track.conf"
-        self.env.update(CONF_DIR=str(self.config.parent), MODELS_CONFIG_FILE="", USER_ZONE="UTC")
+        self.pin_configuration()
         self.records_dir = self.root / "fast-track-state"
         self.events_path = self.root / "fast-track-events.jsonl"
         self.control = self.root / "fast-track-control"
@@ -328,14 +326,15 @@ class FastTrackTests(MergeCheckpointFixture):
                               "private-hooks/", "**/staff.json"],
         }
         self.save_config()
+        self.executable(self.bin / "basedpyright", TYPE_TOOL)
 
     def enable_promotion(self) -> None:
         self.promotions = str(self.promote) + ", mac " + str(self.root / "mac-installed")
         self.production_doc()
 
     def pin_configuration(self) -> None:
-        config = self.root / "config"
-        _ = config_environment(config)
+        config = self.config.parent
+        self.env.update(config_environment(config), USER_ZONE="UTC")
         _ = (config / "build_folders.conf").write_text(
             f"""# whole: 1..
 names.suffix_length=8
