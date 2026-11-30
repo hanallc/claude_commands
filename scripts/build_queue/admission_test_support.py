@@ -38,6 +38,7 @@ from scripts.lint.memory_test_support import (
 )
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records
+from scripts.build_queue import named_machines
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import placement, queue_snapshot
 from scripts.mac_test import claim_state, mac_test
@@ -139,12 +140,13 @@ class ObservedAdmissionServer(service.AdmissionServer):
                  proc: service.Proc, *, fault: Callable[[str], None], socket_path: Path,
                  check_access: Callable[[str], None], before_admission: Callable[[], None],
                  host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] | None = None,
-                 job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None) -> None:
+                 job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
+                 caller_role: Callable[[int], named_machines.CallerRole] | None = None) -> None:
         self.check_access: Callable[[str], None] = check_access
         self.before_admission: Callable[[], None] = before_admission
         self.wake_lock: threading.Lock = threading.Lock()
         super().__init__(state_dir, clock, readings, proc, fault=fault, socket_path=socket_path, host_probe=host_probe,
-                         job_start_reader=job_start_reader)
+                         job_start_reader=job_start_reader, caller_role=caller_role)
 
     @override
     def close(self) -> None:
@@ -507,6 +509,9 @@ class AdmissionFixture(ExitStack):
             self.loop_permission: threading.local = threading.local()
             # The job start of each CI front pid; a fixture never reads a real runner process.
             self.job_starts: dict[int, records.CiJobStart] = {}
+            # The test process has no Claude session chain; a test that checks List 845 sets its own role.
+            self.caller_role: Callable[[int], named_machines.CallerRole] = (
+                lambda pid: named_machines.ShowrunnerCaller("fixture showrunner"))
             self.server: ObservedAdmissionServer = self.new_server()
         except BaseException:
             self.close()
@@ -517,7 +522,8 @@ class AdmissionFixture(ExitStack):
         server = ObservedAdmissionServer(self.state_dir, self.clock, self.readings, self.proc,
                                          fault=self.fault, socket_path=self.socket_path, check_access=self.require_loop_turn,
                                          before_admission=self.advance_idle_spacing, host_probe=self.read_provider,
-                                         job_start_reader=self.read_job_start)
+                                         job_start_reader=self.read_job_start,
+                                         caller_role=lambda pid: self.caller_role(pid))
         if start:
             server.start()
         return server

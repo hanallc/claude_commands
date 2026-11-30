@@ -23,6 +23,7 @@ import selectors
 import shlex
 import signal
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, TemporaryFile
@@ -716,6 +717,40 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertIn('zone refusal cooldown', self.unavailable_reason())
             self.advance(1)
             self.assertIsInstance(cloud_gate.availability(), cloud_gate.Available)
+
+    def test_availability_gives_no_answer_while_a_cost_file_changes_during_the_check(self) -> None:
+        directory = self.state
+        region = 'us-east-2'
+        regional = {**ledger.rows(self.deployment, 'regions')[0], 'region': region, 'image': 'fixture-image'}
+        cloud_gate.save(directory / 'gate-deployment.json', {**self.deployment, 'regions': [regional]})
+        cloud_gate.save(directory / 'spot-prices.json', {'regions': [
+            {'region': region, 'read_at': int(self.now), 'standard_vcpus': '16', 'gpu_vcpus': '0'}]})
+        with self.book.transaction() as state:
+            state.observations.clear()
+        check = ledger.GateSpendingReader.gate_booking_refusal
+        writes: list[float] = []
+
+        def write_during_check(reader: ledger.GateSpendingReader, snapshot: ledger.GateSpendingSnapshot,
+                               settings_path: Path, request: ledger.GateReservation) -> str:
+            # Another process appends a launch row while this check runs.
+            row: dict[str, object] = {'time': self.now, 'result': 'launched', 'attempt': f'other-{len(writes)}'}
+            cloud_gate.append_launch(directory, row, gate_job=GATE_JOB_NOT_RECORDED)
+            writes.append(self.now)
+            return check(reader, snapshot, settings_path, request)
+
+        with (mock.patch.object(target_config, 'ssh_target_state_directory', return_value=directory),
+              mock.patch.object(cloud_gate, 'account_settings_path', return_value=self.settings),
+              mock.patch.object(time, 'time', side_effect=lambda: self.now),
+              mock.patch.object(cloud_gate, 'AwsCli', side_effect=AssertionError('Availability uses local files'))):
+            self.assertIsInstance(cloud_gate.availability(), cloud_gate.Available)
+            with mock.patch.object(ledger.GateSpendingReader, 'gate_booking_refusal', write_during_check):
+                for _ in range(3):
+                    self.assertEqual(cloud_gate.availability(),
+                                     placement.EvidenceNeeded('Cost files changed during the spending check'))
+            self.assertEqual(len(writes), 3)
+            self.assertIsInstance(cloud_gate.availability(), cloud_gate.Available)
+            numeric_settings(self.settings, {'daily_limit_usd': '0.01'})
+            self.assertIn('daily_limit', self.unavailable_reason())
 
     def test_availability_applies_the_mode_time_limit_before_zone_cooldowns(self) -> None:
         directory = self.state
@@ -3192,6 +3227,40 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertIn('requests/attempt.guest.py', data)
         self.assertIn('requests/attempt.json', data)
         self.assertEqual((self.folder / 'guest.py').read_text(), gate_box.GUEST)
+
+    def test_box_receives_module_seconds_and_starts_the_slowest_module_first(self) -> None:
+        """List 859: since 28a052da16 no sender gave the box module times, so it ran the modules in name order."""
+        self.request['modules'] = ['scripts/fixture/test_fast.py', 'scripts/fixture/test_new.py', 'scripts/fixture/test_slow.py']
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        run = gate.GateRun(tuple(gate.GateJobResult('fixture', name, 0, 1, 'OK')
+                                 for name in ('test_fast.py', 'test_new.py', 'test_slow.py')), 1, 2)
+        self.fake.result = {**self.result(), 'gate': gate_box.encode_run(run), 'record': gate_box.completion_record(
+            run, 'attempt', 'commit', 'tree', 'fixture-guest', self.now, self.now + 1, 'gate')}
+        _ = index.update()
+        with closing(sqlite3.connect(index.index_path())) as connection, connection:
+            for place, module, wall in (('aws', 'test_fast.py', 10.0), ('aws', 'test_slow.py', 300.0), ('natedev', 'test_fast.py', 900.0)):
+                connection.execute('INSERT INTO gate_modules (run_id, src, started_at, suite, module, attempt, restart, wall_s, status)'
+                    + " VALUES (?, ?, '2026-01-15T00:00:00+00:00', 'fixture', ?, 1, '', ?, 0)",
+                    ('gate-' + place, place + '/2026-01.jsonl', module, wall)).close()
+        uploads: dict[str, bytes] = {}
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'put-object' in arguments:
+                uploads[arguments[arguments.index('--key') + 1]] = Path(arguments[arguments.index('--body') + 1]).read_bytes()
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
+            self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
+        outcome = worker.execute(self.folder, self.request, self.deployment)
+        self.assertIn('requests/attempt.module_seconds.json', uploads, outcome)
+        timings = cast(dict[str, float], json.loads(uploads['requests/attempt.module_seconds.json']))
+        self.assertEqual(timings, {'fixture/test_fast.py': 10.0, 'fixture/test_slow.py': 300.0})
+        self.assertIn('/requests/attempt.module_seconds.json?', ledger.text(self.fake.launches[0], 'UserData'))
+        repo = self.root / 'repo'
+        modules = [('fixture', repo / 'scripts/fixture' / name) for name in ('test_fast.py', 'test_new.py', 'test_slow.py')]
+        self.assertEqual([path.name for _, path in gate.module_order(modules, timings, repo)],
+                         ['test_new.py', 'test_slow.py', 'test_fast.py'])
+        self.assertEqual(outcome['status'], 'complete', outcome)
 
     def test_aws_outage_before_launch_allows_fallback(self) -> None:
         self.fake.upload_error = 'EndpointConnectionError'

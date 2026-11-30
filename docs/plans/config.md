@@ -630,48 +630,26 @@ Proposal steps to plan phases: step 1 → Phases 1 and 3; step 2 → Phase 2; st
 - A cleanup of an old lock left by an interrupted late opener: a rerun of the move deletes it.
 - A guard for a symlinked `accounts.json`: the live files are regular files, and every writer replaces the file atomically.
 
-### Phase 15 — Context deferral rules to the common form  · status: todo
-**Depends on:** Phase 4
+### Phase 15 — Context deferral rules to the common form  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** `config/context_deferral.conf` holds only the `window` key as a commented, limit-checked `key=value` row, the hook's phrase patterns live in a data file, and the hook reads `window` through `conf.read`.
-
-**Spec:**
-
-0. **Wait.** nate gave the go for all four moves on 11-24 at 07:50 PST (Questions page); the 35 working names stand. This is Move 4 of the question. Start only after Phases 1 and 2 (the rules and checks) are on main.
-1. **window.** `config/context_deferral.conf` keeps one row, `window=200`, with its comment and the limit line `# whole: 1..`. The key name and the value stay.
-2. **Patterns.** The `action`, `marker`, `state`, `later` and `exclude` rows move with their comments, in order and byte for byte, to the data file `config/context_deferral_patterns.txt` (rule 10). Each line is `<kind>: <regular expression>`; a kind can repeat.
-3. **Reader.** `scripts/hooks/stop-context-deferral.py` (line 44 reads `conf.path("context_deferral")` by hand) reads `window` with `conf.read("context_deferral").whole("window")` at use. It parses the pattern file as data from the same folder (`conf.directory()`), so a test sets both with `CONF_DIR`. The hook runs on each stop: time it before and after, and name the added cost in the reply.
-   - **Config faults.** Today any failure permits the stop (`main` at line 123). A `window` that `conf.read` recovers from the committed file applies, as for every conf key. An unusable `window` or an unreadable pattern file permits the stop, as today. Test each case.
-   - **Duplicate rows.** Today two `window` rows permit the stop (`test_invalid_entries_allow_the_stop_without_output`). The common parser keeps the first value, so `whole("window")` alone would block the same stop. Keep today's behavior: the hook treats a duplicate `window` row as a config fault and permits the stop, while a single valid `window` recovered from Git still applies. Keep that test. Find the duplicate in the same read that gives `window`. A config fault permits the stop with no output: the `conf.read` diagnostic must not reach stderr (`test_invalid_entries_allow_the_stop_without_output` asserts empty output). The test lane adds a case where a single committed `window` recovered from Git still blocks the stop (architect after Phase 14).
-4. **Allow lists.** Remove the `FORMAT_FILES` row of `config/context_deferral.conf`. Replace the `stop-context-deferral.py` reader row with a `PERMANENT` row that reads `context_deferral_patterns.txt` as data. Add `config/context_deferral_patterns.txt` to `DATA_FILES`.
-5. **README.** Update the `## context_deferral.conf` section of `config/README.md` (line 159), and name the data file.
-6. **Tests.** `scripts/hooks/test_stop_context_deferral.py` writes `context_deferral.conf` with `write_config_fixture` and a pattern file in `CONF_DIR`. The same transcripts give the same decisions before and after.
+- On main as 730c2a0e07 (tip 03763b4330).
+- `config/context_deferral.conf` holds one row, `window=200`, under `# whole: 1..`.
+- The `action`, `marker`, `state`, `later` and `exclude` rows moved byte for byte to the data file `config/context_deferral_patterns.txt`. Each line is `<kind>: <regular expression>`.
+- `scripts/hooks/stop-context-deferral.py` reads `window` with `conf.read("context_deferral").whole("window")` inside `conf.diagnostics(report=False)`. It reads the patterns from `conf.directory() / "context_deferral_patterns.txt"`.
+- A `window` that `conf.read` recovers from the committed file applies and blocks the stop. An unusable `window` or an unreadable pattern file permits the stop with no output.
+- A repeated `window` row uses the first value, as in every `.conf` file. This replaces the Work Order's duplicate-row rule: a private loader for one hook was a second idiom. linus accepted it under P807 rule 10.
+- `config_form_exceptions_test_support.py`: the `FORMAT_FILES` row is gone, the hook has a `PERMANENT` data-file row, and the pattern file is on `DATA_FILES`. `config/README.md` names the data file.
 
 **Files:**
-- `config/context_deferral.conf`, `config/context_deferral_patterns.txt` — new data file
-- `scripts/hooks/stop-context-deferral.py`, `scripts/hooks/test_stop_context_deferral.py`
-- `scripts/hooks/test_hook_dispatch.py` — writes `context_deferral.conf` and copies `context_deferral_patterns.txt` into `CONF_DIR`; keeps the exit 2 dispatch assertion and its diagnostic
-- `scripts/lib/config_form_exceptions_test_support.py`, `config/README.md`
+- `config/context_deferral.conf`, `config/context_deferral_patterns.txt`, `config/README.md`
+- `scripts/hooks/stop-context-deferral.py`, `scripts/hooks/test_stop_context_deferral.py`, `scripts/hooks/test_hook_dispatch.py`
+- `scripts/lib/config_form_exceptions_test_support.py`
 
-**Workers:** 1 writer + 1 tester — the hook and its data are one change.
-- `impl` — `config/context_deferral.conf`, `config/context_deferral_patterns.txt`, `scripts/hooks/stop-context-deferral.py`, `config/README.md`; hub: `scripts/lib/config_form_exceptions_test_support.py`
-- `test` — `scripts/hooks/test_stop_context_deferral.py`: the fixture form and the before-and-after decision rows; `scripts/hooks/test_hook_dispatch.py`: both files in `CONF_DIR`
-
-**State:** none
-
-**Constraints from prior phases:**
-- Phase 3 put `config/context_deferral.conf` on `FORMAT_FILES` and `scripts/hooks/stop-context-deferral.py` on the reader allow list (`reads=("context_deferral.conf",)`), both with `RemoveInPhase("Context deferral rules to the common form")`.
-- Phase 4 made `conf.read` the reader pattern; tests use `CONF_DIR` with `write_config_fixture`.
-- Phase 1 rules: a limit line directly above each number key; a blank line between blocks. `check_format` reports a `.conf` line that is not blank, a comment, a section line or a `key=value` row.
-
-**Acceptance gate:**
-- The hook tests pass, and the same transcripts give the same decisions.
-- `test_config_form.py` passes with the `FORMAT_FILES` row removed.
-- `scripts/production/fixture_conf_keys.py --repo <worktree> --base <phase start> --tip <candidate commit>` exits 0. It does not check dotted keys, so the director also reads each `CONF_DIR` fixture of each changed reader, shell and subprocess fixtures included.
-- The queued `gate.py --affected` run passes, except a red that also fails on the base commit.
-- basedpyright reports zero errors and zero warnings on each changed Python file.
+**Gotchas:**
+- Tests set both files with `CONF_DIR`. `test_hook_dispatch.py` copies the pattern file into `CONF_DIR`.
+- The hook is 19 ms faster than before after the private loader was removed. The seven long-input cases take 80–317 ms.
 
 ### Phase 16 — User zone helper start time  · status: done
 
