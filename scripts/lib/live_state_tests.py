@@ -450,9 +450,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/test_times/test_module_cost.py", Access.PROCESS, Effect.READ,
                 "Check the state of a child that the module cost fixture starts.", (
-        (152, "test_command_leftover_limit_names_and_stops_a_live_orphan",
+        (163, "test_command_leftover_limit_names_and_stops_a_live_orphan",
          'state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]'),
-        (740, "test_time_deadline_stops_children_forked_during_cleanup",
+        (751, "test_time_deadline_stops_children_forked_during_cleanup",
          'self.assertFalse(Path(f"/proc/{pid}").exists(), f"Child {pid} is still present")'),
     )),
     *kept_sites("scripts/whoami/test_quota_alert.py", Access.PROCESS, Effect.READ,
