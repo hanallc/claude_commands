@@ -325,6 +325,30 @@ class RoleMapTests(unittest.TestCase):
             self.assertEqual(self.cli("migrate-accounts-state"), (0, f"{migrated.file}\n", ""))
         self.assertFalse(legacy.lock.exists())
 
+    def test_the_workers_route_writes_the_accounts_file_only_when_a_value_changes(self) -> None:
+        config = worker_names.migrated_accounts_state(self.home).file
+        config.parent.mkdir(parents=True)
+        original = b'{"workers": "codex1", "home_cutovers": [{"label": "codex1", "at": "2026-10-16T12:00:00Z"}]}'
+        _ = config.write_bytes(original)
+        stamp = RoleMapReadTime.now(timezone.utc).isoformat()
+        named = role_map.NamedWorkersClaudeAccount("claude3", RoleMapReadTime.now(timezone.utc) + timedelta(days=2))
+        write = role_map._atomic_write  # pyright: ignore[reportPrivateUsage]
+
+        with (patch.object(socket, "gethostname", return_value="natedev"),
+              patch.object(role_map, "_atomic_write", side_effect=write) as write_state):
+            role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+                role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT, "Codex refused work for quota", stamp))
+            write_state.assert_not_called()
+            self.assertEqual(config.read_bytes(), original)
+            for expected_writes in (1, 1):
+                role_map.write_role_map(role_map.WorkersClaudeRouteChange(named, "queued workers route", stamp))
+                self.assertEqual(write_state.call_count, expected_writes)
+            self.assertEqual(role_map.read_role_map().workers_claude, named)
+            role_map.write_role_map(role_map.WorkersClaudeRouteChange(
+                role_map.DEFAULT_WORKERS_CLAUDE_ACCOUNT, "Claude switch did not move work", stamp))
+            self.assertEqual(write_state.call_count, 2)
+        self.assertNotIn("workers_claude", cast(dict[str, object], json.loads(config.read_text())))
+
     def test_a_migration_retry_syncs_the_destination_after_a_rename(self) -> None:
         legacy = worker_names.legacy_accounts_state(self.home)
         migrated = worker_names.migrated_accounts_state(self.home)
