@@ -295,7 +295,7 @@ def _main(argv: list[str]) -> int:
             from scripts.production.production_lifecycle import require_new_document
 
             require_new_document(child)
-        where = (cwd if cwd is not None and isinstance(child.merge_checkout, LegacyProduction)
+        where = (cwd if cwd is not None and isinstance(child.enrolled_main, LegacyProduction)
                  else session_staff.production_session_directory(child.doc))
         selected = account_for_launch(child, resume, cast(str, args.account), cast(str, args.config_dir))
         identity = ShowrunnerLaunch(resume or "", selected.dir, datetime.now(UTC))
