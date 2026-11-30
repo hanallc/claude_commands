@@ -1,7 +1,7 @@
 """CI cargo jobs share the admission queue and release their grants."""
 from __future__ import annotations
 
-from contextlib import redirect_stderr
+from contextlib import ExitStack, redirect_stderr
 from dataclasses import replace
 import io
 import json
@@ -83,6 +83,38 @@ print(json.dumps({'pid': os.getpid(), 'argv': sys.argv[1:],
 if '--version' not in sys.argv:
     finished.wait(20)
 raise SystemExit(int(os.environ.get('FAKE_CARGO_STATUS', '0')))
+"""
+
+FAKE_CARGO_WITH_ORPHANS = """#!/usr/bin/env python3
+import json
+import os
+import sys
+
+release_read, release_write = os.pipe()
+pid_read, pid_write = os.pipe()
+parent = os.fork()
+if parent == 0:
+    os.close(release_write)
+    os.close(pid_read)
+    pids = []
+    for _ in range(2):
+        orphan = os.fork()
+        if orphan == 0:
+            os.close(pid_write)
+            os.read(release_read, 1)
+            os._exit(0)
+        pids.append(orphan)
+    os.write(pid_write, json.dumps(pids).encode())
+    os._exit(0)
+os.close(release_read)
+os.close(pid_write)
+os.waitpid(parent, 0)
+with os.fdopen(pid_read) as pids:
+    print(json.dumps({'orphans': json.load(pids)}), flush=True)
+sys.stdin.readline()
+os.close(release_write)
+sys.stdin.readline()
+raise SystemExit(int(sys.argv[-1]))
 """
 
 DENIED_HOME_FRONT = """
@@ -221,16 +253,18 @@ class CargoLifetimeTests(unittest.TestCase):
                 except ProcessLookupError:
                     pass
 
-    def start_front(self, fixture: AdmissionFixture, *arguments: str) -> subprocess.Popen[str]:
+    def start_front(self, fixture: AdmissionFixture, *arguments: str,
+                    cargo_script: str = FAKE_CARGO) -> subprocess.Popen[str]:
         cargo = fixture.root / "fake-cargo"
-        _ = cargo.write_text(FAKE_CARGO)
+        _ = cargo.write_text(cargo_script)
         cargo.chmod(0o755)
         environment = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "lib/python_startup"),
             "HOME": str(fixture.root / "runner-home"), "PYTHONDONTWRITEBYTECODE": "1",
             "TMPDIR": str(fixture.root),
             "RUNNER_NAME": "hana-runner-a", "GITHUB_JOB": "compile", "GITHUB_ACTIONS": ""}
         child = subprocess.Popen([sys.executable, "-c", DENIED_HOME_FRONT,
-            "--cargo", str(cargo), "--", *arguments], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            "--cargo", str(cargo), "--", *arguments], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True, env=environment, cwd=fixture.root)
         self.addCleanup(self.stop_front, child)
         return child
@@ -366,6 +400,35 @@ class CargoLifetimeTests(unittest.TestCase):
                         os.kill(descendant, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+
+    def test_cargo_reaps_orphans_before_exit_and_preserves_status(self) -> None:
+        for status in (0, 37):
+            with self.subTest(status=status), AdmissionFixture() as fixture, fixture.serving(), ExitStack() as cleanup:
+                front = self.start_front(fixture, "build", str(status), cargo_script=FAKE_CARGO_WITH_ORPHANS)
+                _ = cleanup.callback(self.stop_front, front)
+                pids = cast(list[int], self.started(front)["orphans"])
+                self.assertEqual(len(pids), 2)
+                stream = cast(TextIO, front.stdin)
+                descriptors: list[int] = []
+                for pid in pids:
+                    self.assertEqual(int(process_stat.process_fields(pid)[1]), front.pid)
+                    descriptor = os.pidfd_open(pid)
+                    _ = cleanup.callback(os.close, descriptor)
+                    descriptors.append(descriptor)
+                _ = stream.write("exit orphans\n")
+                stream.flush()
+                for descriptor in descriptors:
+                    # A pidfd reports POLLHUP after the parent reaps the process.
+                    poller = select.poll()
+                    poller.register(descriptor, select.POLLHUP)
+                    events = poller.poll(2000)
+                    self.assertTrue(events and events[0][1] & select.POLLHUP,
+                                    "an adopted child still belongs to the front while cargo runs")
+                self.assertIsNone(front.poll())
+                _ = stream.write("exit cargo\n")
+                stream.flush()
+                output, errors = front.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(front.returncode, status, output + errors)
 
 
 class JobStartTests(unittest.TestCase):

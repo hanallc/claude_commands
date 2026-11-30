@@ -515,7 +515,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
                 stop.assert_not_called()
         usage_store.save([Report("Claude", email=owner.login, quotas=[Quota("Weekly", 100,
             self.now + timedelta(days=1))])], self.now)
-        with isolated_hard_stop(), mock.patch.object(quota_alert, "_stop_account", return_value=True) as stop:
+        with isolated_hard_stop(), mock.patch.object(quota_alert, "_stop_claude_account", return_value=None) as stop:
             _ = self.alert([note], self.now, selection=selection)
         stop.assert_called_once()
         target = cast(object, stop.call_args.args[1])
