@@ -2794,7 +2794,7 @@ class AdmissionServer:
         self.last_policy: records.AdmissionPolicy | NoPass = NoPass()
         self.last_cloud_waiters: tuple[WaitingAdmission, ...] = ()
         # The natedev hold of each held local waiter at the last pass.
-        self.local_holds: dict[str, records.NatedevHeld | records.ReadingUnavailable] = {}
+        self.local_holds: dict[str, records.HomeHeld | records.ReadingUnavailable] = {}
         self.alerts: AdmissionAlertSender = AdmissionAlertSender()
         self.source_alert_jobs: list[SourceAlertJob] = []
         self.reading_hold: UnreadableReadingHold | NoReadingHold = NoReadingHold()
@@ -3217,7 +3217,7 @@ class AdmissionServer:
                     or isinstance(watch, ScopeWatch) and watch.episode not in self.reservations):
                 self._unwatch(descriptor)
 
-    def _local_hold_reasons(self) -> dict[str, records.NatedevHeld | records.ReadingUnavailable]:
+    def _local_hold_reasons(self) -> dict[str, records.HomeHeld | records.ReadingUnavailable]:
         """Hold each local waiter that a natedev hold applies to, at each pass."""
         if self.host != "natedev":
             return {}
@@ -3230,14 +3230,14 @@ class AdmissionServer:
 
         try:
             directory = build_hold.holder_directory()
-            holds = build_hold.natedev_holds(directory)
+            holds = build_hold.home_holds(directory)
         except OSError as error:
             # The enforcer stays the guard for other local steps while the hold state is unreadable.
             return {episode: records.ReadingUnavailable(f"natedev hold state is unreadable: {error}")
                     for episode, item in waiting.items() if isinstance(item.request, ServiceEstimatedAdmission)}
         if not holds.in_force:
             return {}
-        reasons: dict[str, records.NatedevHeld | records.ReadingUnavailable] = {}
+        reasons: dict[str, records.HomeHeld | records.ReadingUnavailable] = {}
         own_keys: dict[OwningSession | NoOwningSession, str] = {}
         for episode, item in waiting.items():
             request = item.request
@@ -3258,7 +3258,7 @@ class AdmissionServer:
             lineage = build_targets.read_caller_lineage(self.proc.path, owner.pid, owner.start_time)
             blocking = build_targets.blocking_hold(holds, own_keys[session], lineage)
             if isinstance(blocking, build_hold.Holder):
-                reasons[episode] = records.NatedevHeld(blocking.name, blocking.purpose)
+                reasons[episode] = records.HomeHeld(blocking.name, blocking.purpose)
         return reasons
 
     def _ordered_waiters(self) -> list[tuple[Path, records.RankedWaiter]]:
@@ -4849,7 +4849,7 @@ class AdmissionServer:
             reason = held_reasons.get(owner, records.ReadyForAdmission())
             if request is not None and self._local_placement_eligibility(request) == placement.TemporaryExclusion("blocked"):
                 holder = self.local_hold_holders.get(request.episode)
-                reason = records.NatedevHeld(holder.unit if isinstance(holder, placement.ResourceHolderUnit) else "", "")
+                reason = records.HomeHeld(holder.unit if isinstance(holder, placement.ResourceHolderUnit) else "", "")
             visible.append(records.WaitingStep(row["pid"], row.get("session_id", ""), row.get("session_name", ""),
                 row.get("step", ""), row.get("folder", ""), row["since"], row["need"],
                 reason, row.get("unit", ""), route=records.waiter_route(row),
@@ -5774,7 +5774,7 @@ class AdmissionServer:
 
         destination = key.destination
         if destination.provider == "local":
-            holds = build_hold.natedev_holds(build_hold.holder_directory())
+            holds = build_hold.home_holds(build_hold.holder_directory())
             owner = key.local_hold_owner
             lineage = (build_targets.read_caller_lineage(self.proc.path, owner.pid, owner.start_time)
                        if isinstance(owner, placement.SubmittingOwner) and owner.host == self.host

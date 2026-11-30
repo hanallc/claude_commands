@@ -1719,7 +1719,7 @@ The types include `HolderIdentity(key, name)`, `HoldState = NoHolders | ActiveHo
 `ReleaseRequest = NoReleaseEta | ClockReleaseEta | DatedReleaseEta` describes the request.
 `write_hold` and `start_hold` take the resolved identity.
 Holder files supply state to status and Rust release checks.
-`natedev_holds(directory) -> NatedevHolds(in_force)` reads holder files once and never reads the cycle.
+`home_holds(directory) -> HomeHolds(in_force)` reads holder files once and never reads the cycle.
 Every present holder file remains in force, including when the cycle has `released_at` or `release_started_at`.
 There is no releasing state.
 Only removal ends the holder's hold.
@@ -1771,13 +1771,14 @@ A request from an older client has `SessionNotSent` and falls back to the sessio
 The service finds the own hold key once for each session in a pass.
 An unreadable staff record gives no own hold key for that pass, so the step waits.
 A waiter that joined before the hold is held too; the check runs at each pass, not only when the waiter joins.
-A held waiter keeps its place, gets a `NatedevHeld` wait and starts at the release in its order.
+A held waiter keeps its place, gets a `HomeHeld` wait and starts at the release in its order.
 A held waiter claims no between-steps slot and gives back a slot it claimed, so that slot can expire during the hold.
 View and explain replies between passes show the holds of the last pass.
 Only an unreadable hold state gives a legacy CI request `ReadingUnavailable`, which the client refuses after its retry time.
 Other local waiters are not held while the hold state is unreadable; the enforcer stays their guard.
-The CI client that nixos pins (bbc8803f4) does not know `NatedevHeld`.
-`snapshot_codec` writes it as `BehindHead` with a `_natedev_hold` field, and current readers restore it.
+The CI client that nixos pins (bbc8803f4) does not know `HomeHeld`.
+`snapshot_codec` writes it as `BehindHead` with a `_home_hold` field, and current readers restore it.
+Current readers also read records written before List 846: the `_natedev_hold` field and the `NatedevHeld` kind.
 GPU slot waits use the same shape with a `_gpu_slot` field.
 Repository run limits use `max_runs.<machine>.<repository>` in `build_admission.conf`.
 An absent key sets no repository run limit.
@@ -1932,7 +1933,7 @@ Runs shorter than one pass can finish first, so call guards refuse those starts.
 The Bash front reads stdin once.
 It starts no Python when the hold directory has no entry.
 The input must also name `cargo` or `gate.py` before the Bash front starts Python.
- An unreadable hold path also starts the decision reader. Otherwise it passes the same input to `pre-tool-use-build-hold-guard.py` and relays its output and status. The guard refuses raw building `cargo` verbs (including short forms and `+toolchain`) while a non-holder natedev hold applies; removal ends that holder’s hold. All `verify.sh` calls pass, with or without a step record: verify routes eligible steps to the Mac during the hold and waits for other steps. Non-building calls pass. The Python guard checks the command through `tool_call_text.py`, checks for a hold entry, then imports `scripts/build_hold/hold_applies.py` in the same process. The helper uses `target_state(local_target())`, `natedev_holds` and `caller_holds_only_own()`. The sole in-force holder may build. Other sessions see `natedev builds are held by <holder>. Keep working, writes included. Use verify.sh: eligible steps go to the Mac; other steps wait. Raw cargo and gate jobs must wait for the hold to end.` Only in-force holders are named, with `holder_text`. The helper exits 0 with that refusal on stdout, 1 silently when builds may run, or 2 with a read error on stderr. The guard denies hold read errors and any other exception in its decision path with a one-line reason that names the failed read. Only an explicit allow decision permits a build; no wait is registered.
+ An unreadable hold path also starts the decision reader. Otherwise it passes the same input to `pre-tool-use-build-hold-guard.py` and relays its output and status. The guard refuses raw building `cargo` verbs (including short forms and `+toolchain`) while a non-holder natedev hold applies; removal ends that holder’s hold. All `verify.sh` calls pass, with or without a step record: verify routes eligible steps to the Mac during the hold and waits for other steps. Non-building calls pass. The Python guard checks the command through `tool_call_text.py`, checks for a hold entry, then imports `scripts/build_hold/hold_applies.py` in the same process. The helper uses `target_state(local_target())`, `home_holds` and `caller_holds_only_own()`. The sole in-force holder may build. Other sessions see `natedev builds are held by <holder>. Keep working, writes included. Use verify.sh: eligible steps go to the Mac; other steps wait. Raw cargo and gate jobs must wait for the hold to end.` Only in-force holders are named, with `holder_text`. The helper exits 0 with that refusal on stdout, 1 silently when builds may run, or 2 with a read error on stderr. The guard denies hold read errors and any other exception in its decision path with a one-line reason that names the failed read. Only an explicit allow decision permits a build; no wait is registered.
 The cargo verbs include `mend` and `miri`; the guard does not match `verify.sh` step names or options.
 The guard applies the same hold decision to all `gate.py` modes.
 This applies to direct calls and calls through Python or `lib/py`.

@@ -1953,7 +1953,7 @@ def wait_why(reason: admission_records.WaitingStepReason) -> str:
             return admission_records.run_limit_text(reason)
         case admission_records.EstimateExpired():
             return "memory"
-        case admission_records.NatedevHeld():
+        case admission_records.HomeHeld():
             return "build hold"
         case admission_records.ReadingUnavailable() | admission_records.PressureUnavailable():
             return "memory"
@@ -4113,7 +4113,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         cause = waiter.reason.cause if isinstance(waiter.reason, admission_records.HeadAdmissionStatus) else waiter.reason
         targets = waiter.placement_targets
         target_text = " or ".join(targets)
-        if isinstance(cause, admission_records.NatedevHeld):
+        if isinstance(cause, admission_records.HomeHeld):
             reason = reason_phrase(waiter.reason, waiting)
         elif targets:
             reason = f"waiting for {target_text}"
@@ -4158,11 +4158,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         "pid": (waiter.run.pid if isinstance(waiter.run, LiveBuildRun) else waiter.pid), "detail": "" if ci_label else identity.unit,
                         "need": gib(need), "since": waiter.since, "order_since": order_since,
                         "reason": reason,
-                        "fits": not targets and not isinstance(cause, admission_records.NatedevHeld)
+                        "fits": not targets and not isinstance(cause, admission_records.HomeHeld)
                                 and need <= captured.signed_room, "place": waiting_position,
                         "free": gib(max(0, check.room)) if check is not None else
                                 gib(waiter.reason.free) if isinstance(waiter.reason, admission_records.NeedsMemory) else gib(ram["room_bytes"]),
-                        "why": "target" if targets and not isinstance(cause, admission_records.NatedevHeld)
+                        "why": "target" if targets and not isinstance(cause, admission_records.HomeHeld)
                                 else wait_why(waiter.reason),
                         **local_call_notes(waiter),
                         **notes,

@@ -5177,7 +5177,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
 
     def test_a_ci_step_waits_during_a_natedev_hold_and_starts_after_the_release(self) -> None:
         # CI run 43737288332 refused four steps 60 s into the fps hold on 2026-11-15.
-        held = records.NatedevHeld("fps", "Phase 3 timing")
+        held = records.HomeHeld("fps", "Phase 3 timing")
         for priority_source in ("existing", "request"):
             with self.subTest(priority_source=priority_source), mock.patch.object(store, "host_name", return_value="natedev"), AdmissionFixture() as fixture, fixture.loop_turn():
                 directory = fixture.root / "holders"
@@ -5237,7 +5237,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
                 self.assertEqual(set(fixture.server.reservations), {kept.episode})
                 view, = fixture.server.handle_request(wire.ViewRequest())
                 assert isinstance(view, wire.ViewReply)
-                held = records.NatedevHeld("fps", "a traced timeline")
+                held = records.HomeHeld("fps", "a traced timeline")
                 self.assertEqual([(step.pid, step.reason) for step in view.reading.view.waiting],
                                  [(older.owner.pid, held), (newer.owner.pid, held)])
                 fixture.release(kept_grant)
@@ -5322,7 +5322,7 @@ class RunnerAuthorizationTests(unittest.TestCase):
             step = replace(fixture.request(), session=OwningSession("fps-run"))
             reply, = fixture.server.handle_request(step)
             self.assertIsInstance(reply, wire.Wait)
-            self.assertEqual(fixture.server.local_holds[step.episode], records.NatedevHeld("fps-run", "a traced timeline"))
+            self.assertEqual(fixture.server.local_holds[step.episode], records.HomeHeld("fps-run", "a traced timeline"))
 
     def test_no_hold_in_force_reads_no_process_lineage(self) -> None:
         from scripts.build_targets import build_targets

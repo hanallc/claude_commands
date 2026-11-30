@@ -1207,7 +1207,7 @@ class EstimateExpired:
 
 
 @dataclass(frozen=True)
-class NatedevHeld:
+class HomeHeld:
     """A step waits for the release of a natedev hold."""
     holder: str
     purpose: str
@@ -1226,7 +1226,7 @@ class HeadAdmissionStatus:
 
 WaitReason = (StartSpacingWait | PressureUnavailable | EstimateExpired | NeedsMemory | BehindHead | GpuSlotWait
               | RunLimitWait | HeadAdmissionStatus | ReadyForAdmission | ReadingUnavailable | MemoryPressure | TokenWaitingWaiter
-              | NatedevHeld | BuildSpaceHold | placement.CargoFolderWait)
+              | HomeHeld | BuildSpaceHold | placement.CargoFolderWait)
 
 
 @dataclass(frozen=True)
@@ -1238,7 +1238,7 @@ class MachineChoiceWait:
 WaitingStepReason = WaitReason | MachineChoiceWait
 
 
-def held_text(wait: NatedevHeld) -> str:
+def held_text(wait: HomeHeld) -> str:
     if wait.holder and wait.purpose:
         return f"natedev is held by {wait.holder} for {wait.purpose}; waiting for release"
     return f"{wait.holder} holds natedev" if wait.holder else "natedev is held"
@@ -2458,7 +2458,7 @@ def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> 
             return "estimate expired"
         case ReadingUnavailable():
             return reason.reason
-        case NatedevHeld():
+        case HomeHeld():
             return held_text(reason)
         case MemoryPressure():
             return "memory pressure"
