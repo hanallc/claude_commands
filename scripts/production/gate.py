@@ -560,9 +560,9 @@ class BuildHoldWait:
         from scripts.build_hold import build_hold
         try:
             directory = build_hold.holder_directory()
-            holds = build_hold.natedev_holds(directory)
+            holds = build_hold.home_holds(directory)
             # Load the hold check here to avoid the GPU routing import cycle.
-            caller_waits_on_hold = cast(Callable[[build_hold.NatedevHolds, Path], bool], getattr(
+            caller_waits_on_hold = cast(Callable[[build_hold.HomeHolds, Path], bool], getattr(
                 import_module("scripts.build_targets.build_targets"), "caller_waits_on_hold"))
             held = caller_waits_on_hold(holds, directory)
         except (OSError, ValueError) as error:
@@ -4209,14 +4209,14 @@ DIRECT_GATE_TARGETS_ONLY = "direct gates require natedev or mac-linux"
 def gate_placement_targets(args: GateArguments, source: Path) -> placement.GateTargets:
     """Limit direct gates to natedev and Mac Linux."""
     from scripts.build_queue import first_step
-    from scripts.build_targets.gate_targets import natedev_only_reason
+    from scripts.build_targets.gate_targets import home_only_reason
 
     requested = first_step.gate_targets(args.command, source)
     if not requested.names:
         return requested
     flag = gate_natedev_only_flag(args.command)
     if flag is not None:
-        reason = natedev_only_reason(flag)
+        reason = home_only_reason(flag)
         if "natedev" not in requested.names:
             raise GateAssignmentRefused(reason)
         return requested.restrict(("natedev",), reason)

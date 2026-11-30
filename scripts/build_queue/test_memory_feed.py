@@ -4839,7 +4839,7 @@ const refresh = createPageRefresh(tick);
             (admission_records.MemoryPressure(1.0), "memory pressure"),
             (admission_records.GpuSlotWait(1, 1), "GPU slot"),
             (admission_records.EstimateExpired(0), "memory"),
-            (admission_records.NatedevHeld("research", "a disk walk"), "build hold"),
+            (admission_records.HomeHeld("research", "a disk walk"), "build hold"),
             (admission_records.ReadingUnavailable("meminfo is missing"), "memory"),
             (admission_records.PressureUnavailable("PSI is missing"), "memory"),
             (admission_records.ReadyForAdmission(), "its turn"),
