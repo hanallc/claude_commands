@@ -31,7 +31,7 @@
   - Every tunable is a `config/*.conf` key, never a literal in code.
   - No `settings.json` change.
 
-## New config keys (working names; brain takes them to nate for a yes before main)
+## New config keys (new keys merge with their working names; linus gives nate the names after the merge)
 
 - `config/holds.conf` `max_hours` = 72 — the longest hold.
 - `config/holds.conf` `watch_edit_count` = 10 — code edits that start the watch clock.
@@ -41,56 +41,28 @@
 
 ### Phase 1 — Holds registry and the worker start check  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** A hold on workers exists only as a registry entry with nate's verified words and an end time. `assign.py` and `worker.py` refuse a worker start under a hold in force and print his words and the end time.
-
-**Spec:**
-
-1. New module `scripts/production/holds.py` with a CLI and a library API.
-   - `add --scope <scope> --quote "<words>" --source <path> --until <ISO 8601 time with zone>`.
-     - `<scope>` is `workers` (every worker start), `codex` (Codex worker starts) or `account:<name>` (worker starts on that account).
-     - `<path>` is a session record, a List item or a question record: the same sources that `behavior_request.verified_dates` reads.
-     - Refuse with exit 2 and a clear reason when `verified_dates(path, {quote})` does not return the quote, when `--until` is in the past, or when `--until` is more than `max_hours` from now.
-   - `list` prints the holds in force: scope, quote, source, end time.
-   - `end --id <id> --quote "<words>" --source <path>` ends a hold early. It needs nate's verified words too.
-   - Library: `in_force(now) -> list[Hold]` and `blocking(kind, account, now) -> Hold | None`. `Hold` is a frozen dataclass. No bare dicts across the API.
-   - Registry file: `$XDG_STATE_HOME/holds.json` (default `~/.local/state/holds.json`), read at each call so a test with its own `XDG_STATE_HOME` never reads the live file. Write under a file lock with an atomic replace. A missing file reads as no holds. An unreadable file reads as no holds and prints one warning to stderr.
-   - Each entry: id, scope, quote, source path, verified date, start time, end time.
-2. `scripts/direct/assign.py` `main()`: after the `quota_state.no_worker_mode()` check, call `holds.blocking(...)` with the role's worker kind and account. Refuse with the text "a hold of nate is in force until <end>: \"<quote>\"; no worker starts".
-3. `scripts/production/worker.py`: the same check next to each `quota_state.no_worker_mode()` call that stops a start (`add`/`assign`, restore, parked restore). Keep the existing exit codes (`REFUSED` for `add`/`assign`).
-4. `scripts/production/behavior_request.py` `transcript_words`: accept only session records under the fixed account folders `~/.claude*/projects`. Ignore `CLAUDE_CONFIG_DIR` for this check. Reason: with that variable set, a made-up file in any folder passes as nate's typed words (proof on a scratch copy: `/session/security/list655/forge_proof.py`). Keep `transcripts.config_dirs()` unchanged for its other callers.
-5. `config/holds.conf` with the three keys above, read through `scripts.lib.conf`. Follow the comment style of the other conf files.
-6. **Tests** (fixture registry and fixture config, never the live files):
-   - `add` with a verified quote writes the entry; without one it refuses and writes nothing.
-   - `add` refuses a past `--until` and one past `max_hours`.
-   - `blocking` returns the hold for each scope and nothing after its end time.
-   - `assign.py` and `worker.py add` refuse under a hold and print the quote and the end time; they start normally with no hold.
-   - `transcript_words` refuses a file under a `CLAUDE_CONFIG_DIR` folder that is not an account folder.
-7. **Docs:** new `docs/as-built/worker-holds.md`: what a hold is, who can make one, the CLI, what each scope stops.
-8. **Role text.** `commands/showrunner/produce.md`, the list "The showrunner decides, without asking the user": after "holds and landing calls;" add that only nate, through the holds registry, and `quota_alert` restrict worker, Codex or account capacity. At "disk room and quota: the root, always.", add that this quota is disk and quota planning, not a limit on workers. Text only; follow `commands/succinct_style.md`.
-9. **Nothing else.** Add no other guard, check, config key or retry.
+- `scripts/production/holds.py` keeps the registry at `$XDG_STATE_HOME/holds.json` (default `~/.local/state/holds.json`), mode 0600, written under `holds.lock` with an atomic replace and a folder sync. A missing file reads as no holds; an unreadable file reads as no holds with one stderr warning.
+- CLI: `add --scope workers|codex|account:<name> --quote "<words>" --source <path> --until <ISO time with zone>`, `list`, `end --id <id> --quote --source`. `add` and `end` need the quote verified by `behavior_request.verified_dates`; `add` refuses an end time in the past or more than `holds.max_hours` ahead (exit 2). A retry of `add` with the same scope, quote, source and end returns the first id and syncs the folder again.
+- API: frozen `Hold` (id, scope, quote, source, verified_date, start, end) with `refusal()`; `in_force(now) -> list[Hold]`; `blocking(kind, account, now) -> Hold | None`.
+- The start check `start_hold` and `resume_launch_kind` live in `scripts/herdr/worker_panes.py`. `assign.py main()`, `worker.py` assign and restore, and `worker_panes.py start-or-resume` call it after `quota_state.no_worker_mode()` and refuse with `Hold.refusal()`. Restore checks the kind of the saved launch policy and the normalized destination account label. The account lookup only reads; it changes no account file.
+- Restore reports a held worker with an active dispatch as a retryable refusal, so restart keeps its saved entry and restores it after the hold ends. A role a hold defers from the default team keeps a marker; a later assignment starts it, and the marker clears only when that role's worker starts.
+- `behavior_request.transcript_words` accepts a session record only from `<home>/.claude*/projects/<project>/`, where home is the real user's home from `pwd`; `CLAUDE_CONFIG_DIR` and `HOME` do not widen it.
+- `config/holds.conf`: `max_hours=72`, `watch_edit_count=10`, `watch_minutes=30`, each `# whole: 1..`.
+- `commands/showrunner/produce.md`: only nate through the holds registry and `quota_alert` limit worker, Codex or account capacity; the root's quota authority is disk and quota planning.
 
 **Files:**
-- `scripts/production/holds.py` — new: registry, CLI, library API.
-- `config/holds.conf` — new: `max_hours`, `watch_edit_count`, `watch_minutes`.
-- `scripts/direct/assign.py` — hold check beside the no-worker check in `main()`.
-- `scripts/production/worker.py` — hold check beside each no-worker start check.
-- `scripts/production/behavior_request.py` — `transcript_words` reads only the fixed account folders.
-- `commands/showrunner/produce.md` — role text.
-- `docs/as-built/worker-holds.md` — new as-built doc.
-- `scripts/production/test_holds.py` — new tests for the registry and `transcript_words`.
-- `scripts/production/test_worker.py`, `scripts/direct/test_assign_gate.py` — rows for the refusal under a hold.
+- `scripts/production/holds.py` — registry, CLI, `Hold`, `in_force`, `blocking`.
+- `scripts/herdr/worker_panes.py` — `start_hold`, `resume_launch_kind`, the `start-or-resume` refusal.
+- `scripts/direct/assign.py`, `scripts/production/worker.py` — the start checks, restart retention, deferred default-team roles.
+- `scripts/production/behavior_request.py` — the trusted session-record root.
+- `config/holds.conf`, `docs/as-built/worker-holds.md`, `commands/showrunner/produce.md`.
+- Tests: `scripts/production/test_holds.py`, rows in `scripts/production/test_worker.py`, `scripts/direct/test_assign_gate.py`, `scripts/herdr/test_worker_panes.py`, `scripts/agents/test_restart.py`; `scripts/production/test_behavior_review.py` patches `pwd.getpwuid` to its fixture home.
 
-**Workers:** 1 writer + 1 tester.
-- `impl` — every non-test file above; hub: `scripts/production/holds.py` (the tester imports its API).
-- `test` — `scripts/production/test_holds.py` and the new rows in `scripts/production/test_worker.py` and `scripts/direct/test_assign_gate.py`, from the Spec alone.
+**Binds later work:** `holds.in_force(now)` and the frozen `Hold` are the read API for the prompt line and the watch. `config/holds.conf` holds `watch_edit_count` and `watch_minutes`.
 
-**State:** `$XDG_STATE_HOME/holds.json` (registry writes under a file lock).
-
-**Constraints from prior phases:** none.
-
-**Acceptance gate:** `bash ~/.claude/scripts/direct/verify.sh test` on `scripts/production/test_holds.py`, the changed rows of `scripts/production/test_worker.py` and `scripts/direct/test_assign_gate.py`; basedpyright zero errors and zero warnings on each changed Python file.
+**Gotchas:** a test that verifies a quote from a fixture session record must patch `pwd.getpwuid` to the fixture home; setting `HOME` is not enough.
 
 ### Phase 2 — The holds line in each director prompt  · status: todo
 
