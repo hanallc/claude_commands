@@ -259,7 +259,9 @@ class LifecycleFixture(Fixture):
             row = self.staff_row(OWNER)
             production = self.production("main").for_owner(self.staff_row(SHOWRUNNER))
             if via == "remote":
-                payload = {"action": "retire", "identity": str(row.id), "merge_branch": "main", "zone": "UTC",
+                action = ("purge-retire" if hasattr(shutdown, "_remote_purge_retirement")
+                          and purge.purge_policy() is purge.PurgeMode.REMOVE else "retire")
+                payload = {"action": action, "identity": str(row.id), "merge_branch": "main", "zone": "UTC",
                            "rows": [member.to_json() for member in record.rows]}
                 _ = patches.enter_context(mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))))
                 status = shutdown.unit_local_command()
@@ -304,10 +306,13 @@ class LifecycleFixture(Fixture):
 
                 _ = patches.enter_context(mock.patch.object(production_lifecycle, "ci_steps", change_policy))
                 for name, result in {
-                    "push_integration_tip": None, "promote_main": self.tip, "capture_release": None,
+                    "push_integration_tip": None, "promote_main": self.tip,
                     "release_edges": None, "command": "",
                 }.items():
                     _ = patches.enter_context(mock.patch.object(production_lifecycle, name, return_value=result))
+                if hasattr(production_lifecycle, "_promote_main_with_purge"):
+                    _ = patches.enter_context(mock.patch.object(production_lifecycle, "_promote_main_with_purge",
+                                                                return_value=self.tip))
             if not retire_unit:
                 _ = patches.enter_context(mock.patch.object(production_lifecycle, "units", return_value=()))
             for name, result in {
@@ -481,16 +486,27 @@ def prove_unavailable_policy(fixture: LifecycleFixture, via: str) -> None:
     paths = fixture.keep_paths(tree)
     before = tuple(map(contents, paths))
     branch = git(fixture.main, "rev-parse", ref)
+    legacy = "_wrap_legacy" if hasattr(production_lifecycle, "_wrap_legacy") else "retire_wrap_legacy"
     with fixture.staff_path("unit", worktree=staff_location(tree)):
         membership = staff.record_path().read_bytes()
         with (
             mock.patch.object(shutdown, "retirement_remove") as remove,
-            mock.patch.object(production_lifecycle, "retire_wrap_legacy") as legacy_wrap,
+            mock.patch.object(production_lifecycle, legacy) as legacy_wrap,
             mock.patch.object(worktrees, "end_landed") as end_landed,
         ):
-            report = (fixture.push("main", tip) if via == "checkpoint" else
-                      fixture.retire(via=via, expected_status=1))
-            assert "Worktree removal policy unavailable" in report, report
+            if via == "checkpoint":
+                origin_tip = git(origin(), "rev-parse", "refs/heads/main")
+                try:
+                    report = fixture.push("main", tip)
+                except checkpoint_gate.Stop as error:
+                    assert (error.step, error.state) == ("worktrees", "held"), error
+                    assert "folders.purge_finished_worktrees='unavailable'" in error.detail, error
+                else:
+                    raise AssertionError(f"publication did not refuse the unavailable policy\n{report}")
+                assert git(origin(), "rev-parse", "refs/heads/main") == origin_tip
+            else:
+                report = fixture.retire(via=via, expected_status=1)
+                assert "Worktree removal policy unavailable" in report, report
             remove.assert_not_called()
             legacy_wrap.assert_not_called()
             end_landed.assert_not_called()
@@ -504,21 +520,36 @@ def prove_live_director_wrap(fixture: LifecycleFixture) -> None:
     safe = fixture.make_tree("worktree", unit="other")
     _ = fixture.write_live_config(blocked)
     _ = fixture.write_live_config(safe)
+    ref = f"refs/heads/{blocked.record.branch}"
+    tip = git(blocked.checkout, "rev-parse", "HEAD")
+    _ = git(blocked.checkout, "push", "origin", f"{tip}:{ref}")
     record = staff.record_path()
     data = cast(dict[str, list[dict[str, object]]], json.loads(record.read_text()))
     data["rows"].append({"id": OTHER_OWNER, "parent": SHOWRUNNER, "kind": "unit", "name": "other",
                          "unit_type": "direct", "worktree": staff_location(safe)})
     _ = record.write_text(json.dumps(data))
     live = fixture.staff_row(OWNER).current_session
+    runner = fixture.staff_row(SHOWRUNNER)
 
     def evidence(session_id: str) -> session_records.LiveSessionProcess | session_records.SessionNotLive:
         return session_records.LiveSessionProcess(os.getpid()) if session_id == live else session_records.SessionNotLive()
 
-    with mock.patch.object(session_records, "session_liveness", evidence):
-        report = fixture.retire(via="wrap", expected_status=1)
-    assert "cannot prove that unit stopped" in report, report
-    fixture.check_kept(blocked)
-    fixture.check_removed(safe, report)
+    with (fixture.staff_path("unit", worktree=staff_location(blocked)),
+          mock.patch.object(session_records, "session_liveness", evidence),
+          mock.patch.object(production_lifecycle, "capture_release") as capture):
+        report = fixture.retire(via="wrap", expected_status=1, ci_policy="true")
+        capture.assert_not_called()
+        assert "cannot prove that unit stopped" in report, report
+        assert "**Status: PRODUCTION — running.**" in (fixture.main / "production.md").read_text()
+        current = staff.authority_snapshot()
+        assert current.by_id(runner.id) == runner, report
+        blocked_owner = current.by_id(staff.StaffId(OWNER))
+        safe_owner = current.by_id(staff.StaffId(OTHER_OWNER))
+        assert blocked_owner is not None and isinstance(blocked_owner.worktree, staff.PresentWorktree), report
+        assert safe_owner is not None and isinstance(safe_owner.worktree, staff.RemovedWorktree), report
+        assert git(origin(), "rev-parse", ref) == tip
+        fixture.check_kept(blocked)
+        fixture.check_removed(safe, report)
 
 
 def prove_retired_recovery(fixture: LifecycleFixture, *, remote_only: bool, interrupt: bool) -> None:
@@ -554,7 +585,10 @@ def prove_retired_recovery(fixture: LifecycleFixture, *, remote_only: bool, inte
         production = fixture.production("main").for_owner(fixture.staff_row(SHOWRUNNER))
         with mock.patch.object(shutdown, "retirement_production_of", return_value=production):
             recovery = shutdown.recovery_find_unit("proof", str(row.id), record=staff.snapshot())
-        assert isinstance(recovery, shutdown.RetiredUnitRecovery) and recovery.retains_branch, recovery
+        if hasattr(shutdown, "PurgeUnitRecovery"):
+            assert isinstance(recovery, shutdown.PurgeUnitRecovery) and recovery.retains_branch, recovery
+        else:
+            assert isinstance(recovery, shutdown.RetiredUnitRecovery) and getattr(recovery, "retains_branch", False), recovery
         with mock.patch.object(shutdown, "recovery_has_transcript", return_value=True):
             assert shutdown.recovery_refusals(recovery) == []
         shutdown.recovery_make_worktree(recovery)
@@ -590,10 +624,20 @@ def prove_successor_preserves_hold(fixture: LifecycleFixture) -> None:
         assert isinstance(successor.worktree, staff.PresentWorktree), successor
         updated = journal_lines(journal)
         assert len(updated) == len(events) + 1, "recovery did not record a successor in the predecessor journal"
-        record = worktrees.checkout_record(tree.checkout)
-        assert record is not None and record.generation == successor.worktree.generation
-        assert record.generation and record.generation != retired.worktree.generation
-        assert updated == (*events, ["successor", record.generation])
+        if hasattr(worktree_records, "checkout_record_with_generation"):
+            record = worktree_records.checkout_record_with_generation(tree.checkout)
+            assert isinstance(record, worktree_records.WorktreeGenerationRecord)
+            generation = record.generation
+            previous = staff.worktree_generation(retired.worktree)
+            current = staff.worktree_generation(successor.worktree)
+        else:
+            record = worktrees.checkout_record(tree.checkout)
+            assert record is not None
+            generation = getattr(record, "generation", "")
+            previous = getattr(retired.worktree, "generation", "")
+            current = getattr(successor.worktree, "generation", "")
+        assert generation and generation == current and generation != previous
+        assert updated == (*events, ["successor", generation])
         assert contents(hold) == saved
         assert git(tree.checkout, "branch", "--show-current") == tree.record.branch
         assert (tree.checkout / ".unit.toml").read_bytes() == config
@@ -670,7 +714,8 @@ def prove_wrap_policy_after_ci(fixture: LifecycleFixture, switch: str) -> None:
     with fixture.staff_path("unit", worktree=staff_location(tree)):
         before = staff.record_path().read_bytes()
         prepare = production_lifecycle.prepare_wrap_units
-        with mock.patch.object(production_lifecycle, "prepare_wrap_units", wraps=prepare) as prep:
+        with (mock.patch.object(production_lifecycle, "prepare_wrap_units", wraps=prepare) as prep,
+              mock.patch.object(production_lifecycle, "capture_release")):
             report = fixture.retire(via="wrap", expected_status=int(switch == "unavailable"), ci_policy=switch)
         if switch == "unavailable":
             assert "Worktree removal policy unavailable" in report, report
@@ -682,7 +727,7 @@ def prove_wrap_policy_after_ci(fixture: LifecycleFixture, switch: str) -> None:
             parked = unit_config.parked_path(staff.StaffId(OWNER))
             assert parked.is_file()
             if switch == "true":
-                prep.assert_not_called()
+                prep.assert_called_once()
                 fixture.check_removed(tree, report)
                 held, = tree.checkout.parent.glob(f".removal-*/{tree.checkout.name}")
                 assert (held / ".unit.toml").read_bytes() == config

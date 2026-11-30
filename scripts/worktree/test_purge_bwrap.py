@@ -160,6 +160,15 @@ def refs(repo: Path) -> str:
     return git(repo, "for-each-ref", "--format=%(refname) %(objectname)")
 
 
+def allocate_purge_output(checkout: Path, output: Path) -> None:
+    if hasattr(worktrees, "_ensure_target_link_with_purge"):
+        allocate = cast(Callable[[Path, Path], None], getattr(worktrees, "_ensure_target_link_with_purge"))
+        allocate(checkout, output)
+    else:
+        allocate_original = cast(Callable[..., None], worktrees.ensure_target_link)
+        allocate_original(checkout, output, record_assignment=True)
+
+
 class Fixture:
     def __init__(self, name: str) -> None:
         self.name: str = name
@@ -194,7 +203,7 @@ class Fixture:
         checkout.parent.mkdir(parents=True, exist_ok=True)
         _ = git(self.main, "worktree", "add", "-b", branch, str(checkout), start)
         if allocate:
-            worktrees.ensure_target_link(checkout, output, record_assignment=True)
+            allocate_purge_output(checkout, output)
             canary(output / "payload")
         else:
             (checkout / "target").symlink_to(output, target_is_directory=True)
@@ -848,7 +857,8 @@ def expect_hold_scan(fixture: Fixture, variant: str) -> None:
 
 def expect_hold_fingerprint(fixture: Fixture) -> None:
     hold = held_checkout(fixture)
-    inspect = cleanup_old_folders.inspect_cleanup_tree
+    name = "inspect_purge_tree" if hasattr(cleanup_old_folders, "inspect_purge_tree") else "inspect_cleanup_tree"
+    inspect = cast(Callable[..., cleanup_old_folders.CleanupTree], getattr(cleanup_old_folders, name))
     traversals: list[int | None] = []
 
     def inspect_once(checked: cleanup_old_folders.CheckedCleanup,
@@ -860,7 +870,7 @@ def expect_hold_fingerprint(fixture: Fixture) -> None:
             traversals.append(root_ctime)
         return inspect(checked, entries, mode=mode, root_ctime=root_ctime, verify_attributes=verify_attributes)
 
-    with mock.patch.object(cleanup_old_folders, "inspect_cleanup_tree", inspect_once):
+    with mock.patch.object(cleanup_old_folders, name, inspect_once):
         report = sweep_holds()
     assert len(traversals) == 1 and traversals[0] is not None and not hold.exists(), (traversals, report)
 
@@ -929,7 +939,7 @@ def expect_reused_checkout_path(fixture: Fixture) -> None:
     first = held_checkout(fixture)
     old = purge_journal(tree)
     _ = git(fixture.main, "worktree", "add", str(tree.checkout), tree.record.branch)
-    worktrees.ensure_target_link(tree.checkout, tree.output, record_assignment=True)
+    allocate_purge_output(tree.checkout, tree.output)
     canary(tree.output / "new-output")
     record = replace(tree.record, made_at="2026-11-29T18:00:00+00:00")
     worktrees.write_record(record)
@@ -964,7 +974,7 @@ def expect_allocation_collision(fixture: Fixture, variant: str) -> None:
             _ = injected.enter_context(mock.patch.object(removal_guard, "remove_checked_entry",
                                                          side_effect=OSError("fixture cleanup failed")))
         try:
-            worktrees.ensure_target_link(tree.checkout, tree.output, record_assignment=True)
+            allocate_purge_output(tree.checkout, tree.output)
         except (OSError, ValueError) as error:
             expected = {"entry": "staged allocation changed", "failure": "fixture cleanup failed"}
             assert variant in expected and expected[variant] in str(error), error
@@ -1062,7 +1072,7 @@ def expect_uncertain_output(fixture: Fixture, variant: str) -> None:
         seam = mock.patch.object(session_move, "rename_exclusive", rename_with_sync_failure)
     with seam:
         try:
-            worktrees.ensure_target_link(tree.checkout, tree.output, record_assignment=True)
+            allocate_purge_output(tree.checkout, tree.output)
         except OSError as error:
             assert str(error) == interrupted, error
         else:
@@ -1407,7 +1417,9 @@ def expect_incomplete_process_scan(fixture: Fixture) -> None:
 
 @contextmanager
 def at_final_check(action: Callable[[], None], *, after_journal: bool = False) -> Generator[None]:
-    remove = cleanup_old_folders.remove_reviewed_entries
+    name = ("remove_reviewed_purge_entries" if hasattr(cleanup_old_folders, "remove_reviewed_purge_entries")
+            else "remove_reviewed_entries")
+    remove = cast(Callable[..., None], getattr(cleanup_old_folders, name))
 
     def checked_remove(checked: removal_guard.CheckedCleanupPath, approval: removal_guard.ApprovedCleanup,
                        *additional: removal_guard.CleanupTarget,
@@ -1425,7 +1437,7 @@ def at_final_check(action: Callable[[], None], *, after_journal: bool = False) -
 
         remove(checked, approval, *additional, before_delete=inject)
 
-    with mock.patch.object(cleanup_old_folders, "remove_reviewed_entries", checked_remove):
+    with mock.patch.object(cleanup_old_folders, name, checked_remove):
         yield
 
 
@@ -1438,7 +1450,9 @@ class GuardRemove(Protocol):
 
 @contextmanager
 def at_tree_check(path: Path, phase: removal_guard.RemovalPass, action: Callable[[], None]) -> Generator[None]:
-    remove = cast(GuardRemove, getattr(removal_guard, "_remove"))
+    name = ("_remove_for_purge" if phase is removal_guard.RemovalPass.DELETE
+            and hasattr(removal_guard, "_remove_for_purge") else "_remove")
+    remove = cast(GuardRemove, getattr(removal_guard, name))
 
     def checked_remove(checked: removal_guard.CheckedCleanupPath, approval: removal_guard.ApprovedCleanup,
                        account: Callable[[str, os.stat_result], None] | None, *,
@@ -1447,7 +1461,7 @@ def at_tree_check(path: Path, phase: removal_guard.RemovalPass, action: Callable
             action()
         remove(checked, approval, account, mode=mode)
 
-    with mock.patch.object(removal_guard, "_remove", checked_remove):
+    with mock.patch.object(removal_guard, name, checked_remove):
         yield
 
 
