@@ -2802,8 +2802,9 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
     return found
 
 
-def scan_list_records() -> tuple[ScannedListRow, ...]:
-    """Read all List rows or raise one error if any row or folder fails."""
+def scan_list_records(*, skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None
+                      ) -> tuple[ScannedListRow, ...]:
+    """Read List rows. Raise an error for unreadable rows unless the caller can skip them."""
     rows: list[ScannedListRow] = []
     path = record_store.state_root()
     seen: set[Path] = set()
@@ -2825,9 +2826,16 @@ def scan_list_records() -> tuple[ScannedListRow, ...]:
                 continue
             seen.add(physical)
             for row in sorted(path.iterdir()):
-                if row.name.startswith("L") and row.suffix == ".md":
-                    location = f"{keeper}/{row.stem}"
+                if not row.name.startswith("L") or row.suffix != ".md":
+                    continue
+                location = f"{keeper}/{row.stem}"
+                try:
                     rows.append(ScannedListRow(keeper, load(keeper, row.stem)))
+                except (OSError, ListError) as error:
+                    if skip_unreadable is None or not skip_unreadable(keeper, row.stem):
+                        raise
+                    detail = " ".join(str(error).splitlines())
+                    print(f"List item {location}: {detail}", file=sys.stderr)
     except (OSError, ListError) as error:
         detail = " ".join(str(error).splitlines())
         raise IncompleteListScan(f"{location}: {detail}") from error
@@ -4036,6 +4044,15 @@ def _change_key_holder(rows: Iterable[ScannedListRow], key: str) -> ScannedListR
     return min(rows, key=priority, default=None)
 
 
+@dataclass(frozen=True)
+class _ChangeVerdictFiling:
+    """Keep the selected item and the scan taken under the List destination lock."""
+
+    target: ScannedListRow
+    words: str
+    rows: tuple[ScannedListRow, ...]
+
+
 def file_change_verdict_report(saved_identity: str, key: str, words: str, *, title: str
                                ) -> investigation.ListDestination | investigation.NoListDestination:
     """File a failed verdict on the item that holds the review key, or use the saved item."""
@@ -4050,24 +4067,9 @@ def file_change_verdict_report(saved_identity: str, key: str, words: str, *, tit
             if len(matches) != 1:
                 raise ListError(f"{saved_identity}: expected one item for the change review row")
             row, = matches
-        identity = row.item.id
-        report_elsewhere = any(record.item.id != identity and isinstance(saved := record.item.report, ListReport)
-                               and saved.evidence_key == report.evidence_key for record in rows)
-        store = _store(row.keeper)
-        with store.locked():
-            item = load(row.keeper, identity)
-            saved = item.report
-            if not report_elsewhere and (isinstance(saved, NoListReport)
-                                         or saved.kind is report.kind and saved.evidence_key == report.evidence_key):
-                saved = report
-            reviews = tuple(dict.fromkeys((*item.reviews, report.evidence_key)))
-            updated = _with_change_verdict(replace(item, report=saved, reviews=reviews), report.evidence_key, words)
-            with _assign_review_keys(store, item.id, (report.evidence_key,), rows):
-                if updated != item:
-                    _save(store, updated)
-                else:
-                    sync_folder(store.folder())
-        return row.destination
+        return file_report(row.keeper, report, title, owner=row.item.owner, producer=row.item.producer,
+                           unit=row.item.unit, source=_CHANGE_VERDICT_SOURCE, retry=ReportRetry.UPDATE,
+                           reservation=_ChangeVerdictFiling(row, words, rows))
 
 
 def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, attempt: str, words: str) -> None:
@@ -4093,15 +4095,22 @@ def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, at
 def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner: ItemOwner,
                 producer: staff.StaffId, unit: str, source: str,
                 reservation: Path | NextNumber | investigation.ListDestination |
-                             investigation.PendingListMove | NewReportItem = NextNumber.AVAILABLE,
+                             investigation.PendingListMove | NewReportItem | _ChangeVerdictFiling = NextNumber.AVAILABLE,
                 state: ItemState = ItemState.NEW,
                 retry: ReportRetry = ReportRetry.KEEP,
                 before_write: Callable[[investigation.ListDestination], None] | None = None,
                 on_review_key_move: Callable[[], None] | None = None) -> investigation.ListDestination:
     """File a report once, or add its evidence to an existing linked List item."""
     with record_store.list_destination_lock(), ExitStack() as locks:
-        rows = scan_list_records()
-        existing = _report_destination(rows, report.evidence_key, report.submission_scope)
+        verdict = reservation if isinstance(reservation, _ChangeVerdictFiling) else None
+        if verdict is not None:
+            rows = verdict.rows
+            existing = verdict.target
+            reserved = verdict.target.destination
+        else:
+            rows = scan_list_records()
+            existing = _report_destination(rows, report.evidence_key, report.submission_scope)
+            reserved = NextNumber.AVAILABLE
         if isinstance(reservation, Path):
             links = tuple(row.destination for row in rows if report.evidence_key in row.item.reviews)
             verified = ((existing.destination,) if isinstance(existing, ScannedListRow)
@@ -4114,8 +4123,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
         elif isinstance(reservation, investigation.PendingListMove):
             reserved = (reservation.destination if isinstance(reservation.destination, investigation.ListDestination)
                         else NextNumber.AVAILABLE)
-        else:
-            reserved = NextNumber.AVAILABLE if isinstance(reservation, NewReportItem) else reservation
+        elif isinstance(reservation, (NextNumber, investigation.ListDestination)):
+            reserved = reservation
         if isinstance(reserved, investigation.ListDestination):
             if isinstance(existing, ScannedListRow) and not same_destination(existing.destination, reserved):
                 raise ListError("The selected List destination conflicts with the saved report.")
@@ -4136,44 +4145,42 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
         else:
             _ = locks.enter_context(store.locked())
             candidates = tuple(load(keeper, candidate.id) for candidate in candidates)
-        linked = next((item for item in candidates if isinstance(item.report, NoListReport)
-                       and item.state != ItemState.CLOSED and report.evidence_key in item.reviews), None)
-        for item in candidates:
-            if isinstance(item.report, ListReport) and (
-                    item.report.evidence_key == report.evidence_key
-                    or report.submission_scope and item.report.submission_scope == report.submission_scope):
-                destination = investigation.ListDestination(keeper, item.number)
-                if isinstance(reservation, Path):
-                    destination = _save_review_reservation(reservation, destination)
-                if before_write is not None:
-                    before_write(destination)
-                updated = item
-                if (retry is ReportRetry.UPDATE and item.report.kind is report.kind
-                        and item.report.evidence_key == report.evidence_key):
-                    updated_report = replace(item.report, words=report.words, validation_log=report.validation_log)
-                    if updated_report != item.report:
-                        updated = replace(item, report=updated_report, updated=now())
-                if updated != item:
-                    _save(store, updated)
-                sync_folder(store.folder())
-                return destination
-        if linked is not None:
-            reviews = (linked.reviews if not report.evidence_key.startswith('investigation/')
-                       else tuple(key for key in linked.reviews if key != report.evidence_key))
+        previous = next(iter(candidates), None)
+        saved = previous.report if previous is not None else NoListReport.ABSENT
+        report_elsewhere = verdict is not None and any(
+            row.item.id != verdict.target.item.id and isinstance(other := row.item.report, ListReport)
+            and other.evidence_key == report.evidence_key for row in rows
+        )
+        matching = isinstance(saved, ListReport) and (
+            saved.evidence_key == report.evidence_key
+            or bool(report.submission_scope and saved.submission_scope == report.submission_scope)
+        )
+        if previous is not None and isinstance(saved, ListReport) and matching:
+            item = previous
+            if (not report_elsewhere and retry is ReportRetry.UPDATE and saved.kind is report.kind
+                    and saved.evidence_key == report.evidence_key):
+                updated_report = replace(saved, words=report.words, validation_log=report.validation_log)
+                if updated_report != saved:
+                    item = replace(item, report=updated_report, updated=now())
+        elif (previous is not None and isinstance(saved, NoListReport) and not report_elsewhere
+              and (verdict is not None
+                   or previous.state is not ItemState.CLOSED and report.evidence_key in previous.reviews)):
+            reviews = (previous.reviews if not report.evidence_key.startswith('investigation/')
+                       else tuple(key for key in previous.reviews if key != report.evidence_key))
             changes: ItemChanges = {}
-            if report.kind is ReportKind.VALIDATION and linked.owner != owner:
+            if report.kind is ReportKind.VALIDATION and previous.owner != owner:
                 changes['owner'] = owner
-            # Does not work files a Change report and enables updates on retry.
-            change_verdict = report.kind is ReportKind.CHANGE and retry is ReportRetry.UPDATE
-            if not change_verdict and linked.state not in (ItemState.NEW, ItemState.WORKING):
+            if previous.state not in (ItemState.NEW, ItemState.WORKING, ItemState.CLOSED):
                 changes['state'] = ItemState.WORKING
-            item = replace(linked, report=report, reviews=reviews, **changes)
+            item = replace(previous, report=report, reviews=reviews, **changes)
             if changes:
                 moment = now()
                 change = ItemChange(moment, FieldChange('Updated', {**changes}), source)
-                item = replace(item, updated=moment, log=(*linked.log, change))
-        elif isinstance(reserved, investigation.ListDestination) and candidates:
-            raise ListError(f"L{reserved.number}: the report reservation names a different item")
+                item = replace(item, updated=moment, log=(*previous.log, change))
+        elif isinstance(reserved, investigation.ListDestination) and previous is not None:
+            if verdict is None:
+                raise ListError(f"L{reserved.number}: the report reservation names a different item")
+            item = previous
         else:
             chosen = store.next_number() if isinstance(reserved, NextNumber) else reserved.number
             reviews = () if report.evidence_key.startswith('investigation/') else (report.evidence_key,)
@@ -4183,14 +4190,22 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             _require_active_producers((item.producer,), staff.authority_snapshot())
             if isinstance(reserved, NextNumber):
                 store.reserve_number(chosen)
+        if verdict is not None:
+            reviews = tuple(dict.fromkeys((*item.reviews, report.evidence_key)))
+            item = _with_change_verdict(replace(item, reviews=reviews), report.evidence_key, verdict.words)
         destination = investigation.ListDestination(keeper, item.number)
         if isinstance(reservation, Path):
             destination = _save_review_reservation(reservation, destination)
         if before_write is not None:
             before_write(destination)
-        keys = (report.evidence_key,) if report.evidence_key in item.reviews else ()
+        keys = ()
+        if (verdict is not None or not matching) and report.evidence_key in item.reviews:
+            keys = (report.evidence_key,)
         with _assign_review_keys(store, item.id, keys, rows) as moved:
-            _save(store, item)
+            if item != previous:
+                _save(store, item)
+            if matching or item == previous:
+                sync_folder(store.folder())
         if moved and on_review_key_move is not None:
             on_review_key_move()
         return destination
@@ -5405,7 +5420,23 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
     if locks is not None:
         _ = locks.enter_context(record_store.list_destination_lock())
 
-    records = scan_list_records()
+    required_keys = original_keys.keys() | original_keys.values()
+
+    def skip_unreadable(keeper: staff.StaffId, identity: str) -> bool:
+        try:
+            with _store(keeper).path(identity).open(encoding="utf-8", errors="replace", newline="") as stream:
+                header = issues.read_numbered_header(stream)
+        except (OSError, ValueError):
+            return True
+        fields = issues.encoded_numbered_header_values(header, frozenset({"reviews"}))
+        for value in fields.get("reviews", []):
+            with suppress(ValueError):
+                keys = _review_keys(cast(object, json.loads(issues.decode_numbered_field(value))))
+                if required_keys.intersection(keys):
+                    return False
+        return True
+
+    records = scan_list_records(skip_unreadable=skip_unreadable)
     linked: dict[str, list[ScannedListRow]] = {original: [] for original in original_keys.values()}
     for row in records:
         for key in linked.keys() & row.item.reviews:
@@ -5418,22 +5449,8 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
     def review_keys(item: ListItem) -> tuple[str, ...]:
         return _assigned_review_keys(map(names.key, item.reviews), item.id, kept_item_by_key)
 
-    def moves(item: ListItem) -> bool:
-        return (review_keys(item) != item.reviews
-                or isinstance(item.report, ListReport) and names.key(item.report.evidence_key) != item.report.evidence_key
-                or any(_remap_change_log(entry, names.key) != entry for entry in item.log))
-
-    reports: dict[str, tuple[str, str]] = {}
-    for row in records:
-        if not isinstance(report := row.item.report, ListReport):
-            continue
-        original = report.evidence_key
-        key = names.key(original)
-        previous, identity = reports.setdefault(key, (original, row.item.id))
-        if identity != row.item.id and (key != original or key != previous):
-            raise ListError(f"{key}: the join would give reports on {identity} and {row.item.id} the same evidence key")
-
-    rows = [row for row in records if moves(row.item)]
+    rows = [row for row in records if review_keys(row.item) != row.item.reviews
+            or any(_remap_change_log(entry, names.key) != entry for entry in row.item.log)]
     if locks is not None:
         for keeper in sorted({row.keeper for row in rows}):
             _ = locks.enter_context(_store(keeper).locked())
@@ -5451,10 +5468,6 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
         changed: dict[str, str] = {}
         if chosen != item.reviews:
             changed["reviews"] = json.dumps(chosen, ensure_ascii=False)
-        if isinstance(report := item.report, ListReport):
-            key = names.key(report.evidence_key)
-            if key != report.evidence_key:
-                changed["report"] = _stored_report(replace(report, evidence_key=key))
         remapped = tuple(_remap_change_log(entry, names.key) for entry in item.log)
         updated = before
         if remapped != item.log:
@@ -5477,9 +5490,6 @@ def unlink(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, sour
     _validate_review_keys(chosen)
     def edit(item: ListItem, _: datetime) -> ListItem:
         _open(item)
-        for key in chosen:
-            if key in item.reviews and change_page.change_review.linked_item(key) == item.id:
-                raise ListError(f"{item.id} is the Item for {key}.")
         return replace(item, reviews=tuple(review for review in item.reviews if review not in chosen))
     with record_store.list_destination_lock():
         return _change(keeper, identity, edit, ReviewLinksChanged("Unlinked reviews", chosen), source).item

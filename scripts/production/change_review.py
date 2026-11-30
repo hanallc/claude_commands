@@ -59,7 +59,6 @@ from scripts.production.production_doc import (
     EnrolledPaths, LegacyProduction, ProductionDocument, ProductionPathsError, Refusal, production_field,
     resolve_production_paths,
 )
-from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.review_links import image_store, review_events, review_later
 from scripts.agents import remote
 from scripts.worktree import worktrees
@@ -2316,15 +2315,15 @@ def _item_repositories(repo: Path, snapshots: Mapping[Path, ReviewListSnapshot],
     for doc in sorted(docs):
         try:
             lines = doc.read_text(encoding="utf-8").splitlines()
-        except FileNotFoundError:
+            enrolled = enrolled_review_checkouts(doc, lines, record=record)
+            if isinstance(enrolled, EnrolledReviewCheckouts):
+                checkouts = enrolled.repositories
+            else:
+                location = session_staff.showrunner_git(doc)
+                checkouts = (location.repository, location.folder)
+        except (OSError, UnicodeError, Refusal):
             continue
-        for field in ("Repository", "Showrunner checkout", MERGE_CHECKOUT_FIELD):
-            try:
-                checkout = Path(production_field(lines, field)).expanduser()
-            except Refusal:
-                continue
-            if checkout.is_dir():
-                repositories[checkout] = None
+        repositories.update(dict.fromkeys(checkouts))
     return tuple(repositories)
 
 
@@ -2351,25 +2350,6 @@ def split_row_key(key: str) -> tuple[str, str] | None:
     if not separator or not owner or "/" in owner or not _NUMBER.fullmatch(f"| {row} |"):
         return None
     return owner, row
-
-
-def linked_item(key: str) -> str:
-    """Read the primary List item saved with a change review key."""
-    parts = split_row_key(key)
-    if parts is None:
-        return ""
-    owner, row = parts
-    folder = change_routing.lists_directory_if_configured()
-    if folder is None:
-        return ""
-    path = folder / f"{PREFIX}{owner}.md"
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    except FileNotFoundError:
-        return ""
-    for _, _, cells in _row_locations(path, lines, row, (SECTION, REVIEWED)):
-        return _plain(cells.get(ITEM, ""))
-    return ""
 
 
 _held_review_locks: ContextVar[frozenset[Path]] = ContextVar("held_review_locks", default=frozenset())

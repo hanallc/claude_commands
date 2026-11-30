@@ -40,7 +40,7 @@ class WaitingActionTests(unittest.TestCase):
         words = 'Check the other margin.'
         self.assertEqual(review_actions.file_change_work(fixture.page, row, assignment, 'not works', words), destination)
         saved, = the_list.records(keeper, include_closed=True)
-        self.assertEqual((saved.id, saved.state), (item.id, item.state))
+        self.assertEqual((saved.id, saved.state), (item.id, the_list.ItemState.WORKING))
         self.assertEqual(saved.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
 
     def test_does_not_work_files_on_the_closed_item_saved_in_the_row(self) -> None:

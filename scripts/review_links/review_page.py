@@ -2092,12 +2092,13 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                 question = change_browser.WaitingQuestion(key, review_items.name(item.owner, members), source.record,
                     update_registration.question_source(route.production), item.owner, review_items.name(source.record.asker, members))
 
-                def validate_exact_question() -> None:
+                def verify_legacy_question_revision() -> None:
                     current = review_items.read_current(root, retained, members)
                     _ = validate_revision(current, members, question_route=route)
 
                 delivery, answer = change_browser.submit_question(
-                    question, action, words, status, save=change_browser.ExactQuestionSave(validate_exact_question), route=route)
+                    question, action, words, status, save=change_browser.ExactQuestionSave(verify_legacy_question_revision),
+                    route=route)
             if outcome == 'question':
                 if studio_target is NoStudioQuestion.ABSENT:
                     with review_items.after_store_write(item.key):
@@ -3420,9 +3421,13 @@ const view=createRecordTable({...reviewPlaceOptions,...reviewRecordLinks,content
   updateReviewChips(rows,filters,matches,count);
  }
 });
-async function afterRowAnimations(run,current=()=>true){
- while(current() && view.hasActiveRowAnimations) await view.settled();
- if(current()) return run();
+async function afterRowAnimations(run,current=()=>true,pauseForTyping=()=>{}){
+ while(current()){
+  if(view.hasActiveRowAnimations){await view.settled();continue;}
+  const pause=pauseForTyping();
+  if(!pause) return run();
+  await pause;
+ }
 }
 // Wait for the table update and its row fades before a draft copy changes the layout.
 presentReviewDraftCopy=update=>queueMicrotask(()=>{void afterRowAnimations(update);});
@@ -3837,15 +3842,15 @@ function revealNewItem(){
  notice.textContent='The current filters hide '+id+'.';notice.hidden=false;
  return false;
 }
-async function refresh(_supersede=false,current=()=>true){
+async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  try{
-  return await refreshReview(current);
+  return await refreshReview(current,pauseForTyping);
  }catch(error){
   if(current() && view.openItem) view.itemError('Review could not refresh: '+error.message);
   throw error;
  }
 }
-async function refreshReview(current){
+async function refreshReview(current,pauseForTyping){
  const hasOpenDraft=()=>Boolean(recordDetails(view.openItem)?.querySelector(
   '[data-review-feedback-retry],[data-review-saved-draft]'));
  const canApply=()=>!pendingSaves.size && !dateTimePickerOpen(document) && !hasOpenDraft() && current();
@@ -3855,6 +3860,8 @@ async function refreshReview(current){
  const response=await reviewFetch(location.pathname+'?'+query,options);
  if(!response.ok) throw new Error('HTTP '+response.status);
  const version=await response.json();
+ const pause=pauseForTyping();
+ if(pause) await pause;
  if(!current()) return;
  const newer=reloadForNewScript(version.script,()=>pendingSaves.size>0);
  if(newer || !canApply()) return newer;
@@ -3871,7 +3878,7 @@ async function refreshReview(current){
    if(view.openItem?.dataset.bodyLoaded==='failed') delete view.openItem.dataset.bodyLoaded;
    view.preserveRecordRowTop(()=>view.apply(false));revealNewItem();await finishDelivery();
    content.dispatchEvent(new Event('review-refreshed'));return version.facts;
-  },canApply);
+  },canApply,pauseForTyping);
  }
  const fresh=await reviewFetch(location.pathname+'?'+new URLSearchParams({index:'1',version:version.version,'for-you':'1'}),options);
  if(!fresh.ok) throw new Error('HTTP '+fresh.status);
@@ -3880,7 +3887,7 @@ async function refreshReview(current){
   view.preserveRecordRowTop(()=>applyReviewIndex(payload));
   await finishDelivery();
   return {...payload.facts,answeredAt:version.facts.answeredAt};
- },canApply);
+ },canApply,pauseForTyping);
 }
 function applyReviewIndex(payload){
  focusAfterLoad=rememberFocus();

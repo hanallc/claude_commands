@@ -379,6 +379,10 @@ Reduced motion stops the loader icon.
 `page_frame.createPageRefresh` owns the refresh timers, visibility handling, failures and status drawing.
 Each loader checks the request identity before it changes content.
 An older response cannot replace a newer response.
+Studio, List, Review, Changes, Questions, Investigations, Accounts, and Images pause a refresh while the focused text field receives letters.
+The refresh waits before the request and before the page update.
+`page_typing_quiet_seconds` in `config/review_links.conf` sets the quiet time to two seconds.
+The latest refresh continues when the quiet time ends.
 A page passes `page_version.script_version(*VERSION_PARTS)` to `title`, which puts it on the status line as `data-script-version`.
 `VERSION_PARTS` holds the page's static script, style and markup.
 The hash also covers `page_version.SHARED_PARTS`, the parts that each page shares: the frame style and refresh script, the owner heading assets (`PAGE_SCRIPT_ERRORS`, `HEADING_STYLE`, `OWNER_STYLE`), `CONSOLE_DIALOG_ASSETS` and the New item dialog script and style.
@@ -2441,6 +2445,7 @@ The form disables its action controls while the request runs.
 An unread update shows a dot and marks the navigation entry as new.
 The navigation key includes the record ID and update time.
 The page uses `page_refresh_seconds` and the shared refresh helper.
+The List keeps its save and dialog guards when the typing guard releases a refresh.
 A refresh retains the search text, selection, focus, open item, and filters.
 An older response cannot replace a newer response.
 Phone layouts show each row as a card.
@@ -2663,7 +2668,13 @@ A save makes earlier snapshot replies stale.
 A Clear request keeps its form disabled until Studio applies a snapshot.
 Studio keeps the draft and requires words for Tell and Ask.
 The page renders one band for each top item and one band for no top item.
-The snapshot includes the band rules for every Producer tab. Pressing a tab shows its band without a request.
+The Producer filter sets `data-selected-producer` on the list root.
+The snapshot includes CSS rules for each Producer tab.
+The rules show the matching band when the user selects a tab.
+A matching band hides the empty band that follows it.
+The Later menu and keyboard focus on an ETA field set `data-park-overflow` on the table wrapper and row group.
+This attribute lets the picker and full ETA extend beyond those containers.
+Dialog state on the document root controls scroll lock, the scrollbar gutter, and scroll anchoring.
 `CONSOLE_DOCUMENTS` maps the Studio path to `list` for screenshot capture.
 The New item button and the List store use `page.list.owner`.
 Saved New item requests with either page name use the same List filing path.
@@ -3172,13 +3183,13 @@ If `joined_rows` shows that the key moved, publication requires proof that the j
 If no link qualifies, publication creates an item and removes the key from the other items in the same List write.
 A second edit saves the item number. If filing or the edit fails, publication keeps the row and prints a warning.
 A verdict or withdrawal keeps the cell in Reviewed.
-A list join moves the primary item's review key with the row.
+A list join moves the review key on its holder and keeps the stored report evidence keys.
 `change_review.py backfill-items` reports the verdict and proposed List item from both tables without writing files.
 Backfill can use an exact alias from `joined_rows`.
 It can also propose one explicit `List <n>` reference from the subject or body of a commit that matches the row title.
 It skips List references in trailers.
 It proposes a new item when it finds conflicting references or no link.
-A change verdict never changes a List item's state.
+The `Does not work` verdict uses the normal List report state rules.
 Delivery records store fixed staff ids.
 Each send reads `staff.snapshot()` and sends to `session:<current_session>` from the saved staff row.
 An account move changes the next recipient address without changing the stored staff id.
