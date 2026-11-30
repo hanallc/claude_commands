@@ -18,7 +18,7 @@ from typing import ClassVar, Literal, final, override
 from unittest import mock
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
-from scripts.lib import models_registry, atomic_file, registry_rows  # noqa: E402
+from scripts.lib import main_push_lock, models_registry, atomic_file, registry_rows  # noqa: E402
 from scripts.lib.test_models_registry import ExactRows, registry_text, write_registry  # noqa: E402
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS  # noqa: E402
 from scripts.lib.main_push_lock_test_support import publish_after_contender
@@ -627,6 +627,23 @@ models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gp
         self.assertEqual(self.publish_pending(), "True")
         self.assert_published(before, expected="direct=claude")
         self.assertEqual(self.publish_pending(), "False")
+
+    def test_an_edit_during_a_merge_is_live_and_waits_for_the_merge_push(self) -> None:
+        before = self.dirty_state()
+        common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+        with (common / f"{main_push_lock.MERGE_LOCK_PREFIX}fixture.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assert_ok(self.edit("agents_set_assignment direct claude"))
+            self.assertEqual(self.value("assignments", "direct"), "claude")
+            self.assertEqual(self.git("--git-dir", str(self.remote), "rev-parse", "main").strip(), self.initial)
+            self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.initial)
+            program = ("from scripts.lib import models_registry; print(models_registry.publish_pending("
+                       + "models_registry.registry_path(), leave_to_merge=True))")
+            left = self.command(sys.executable, "-c", program)
+            self.assert_ok(left)
+            self.assertEqual(left.stdout.strip(), "False")
+            self.assertEqual(self.publish_pending(), "True")
+        self.assert_published(before, expected="direct=claude")
 
     def test_pending_rows_publish_onto_another_writers_registry_commit(self) -> None:
         self.environment["MODELS_CONFIG_PUBLISH"] = "later"

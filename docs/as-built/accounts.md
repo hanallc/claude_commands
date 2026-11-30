@@ -953,7 +953,7 @@ Configured accounts and role groups have a color swatch on the console Accounts 
 The swatch opens a color chooser with Try, Save, and Cancel.
 Try changes every label and swatch of that key locally without a request.
 Cancel or Escape restores the saved color.
-Save publishes the color through this checkout's `scripts/lib/tune.py` and refreshes the board.
+Save makes the color live through this checkout's `scripts/lib/tune.py` and refreshes the board; the row waits for main.
 Save records the value and its order in the settings journal before it writes the live value.
 Natedev issues the orders from a persistent counter. The published commit carries them in `config/settings-orders.json`.
 Each pull holds the journal lock from the ancestry check through restore.

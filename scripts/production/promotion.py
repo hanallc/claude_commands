@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.lib import code_pin, land_main, main_push_lock, waiting_rows
+from scripts.lib import code_pin, land_main, live_settings, main_push_lock, waiting_rows
 from scripts.production import checkpoint_gate, integration_push, production_doc, session_staff, staff, unit_lookup
 from scripts.production.integration_push import PushCommand
 from scripts.production.production_names import CARGO_LINER_PRODUCTION
@@ -185,6 +185,16 @@ def push_checkpoint(production: production_doc.ProductionDocument, tip: str, *, 
         push_integration(source, tip, branch, run_push=run_push)
 
 
+def publish_waiting_rows(source: Path) -> None:
+    """Add the waiting Save rows to main inside this promotion's main push lock hold.
+
+    A failure is one report line and never fails the promotion; the notes timer tries again.
+    """
+    published = live_settings.publish_in_merge(source)
+    if published.lines:
+        checkpoint_gate.report("settings", "warning" if published.failed else "ok", "; ".join(published.lines))
+
+
 def publish(approval: PromotionApproval, source: Path, branch: str, tip: str,
                     destinations: Callable[[ApprovedPromotion], None]) -> PublishedMain:
     """Return the approved SHA after the destinations publish it."""
@@ -192,6 +202,7 @@ def publish(approval: PromotionApproval, source: Path, branch: str, tip: str,
         require_exact_commit(source, tip)
         require_approval(source, branch, tip, approval)
         destinations(ApprovedPromotion(tip))
+        publish_waiting_rows(source)
         return PublishedMain(tip)
 
 
@@ -201,6 +212,7 @@ def publish_legacy_main(source: Path, tip: str,
     with main_push_lock.main_push_lock(source):
         require_exact_commit(source, tip)
         destinations(ApprovedPromotion(tip))
+        publish_waiting_rows(source)
         return PublishedMain(tip)
 
 

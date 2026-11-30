@@ -1551,11 +1551,11 @@ Save can add a missing model color to `config/statusline.conf` for a full ID in 
 A key that ends in a known host name is a host override.
 Save refuses a model ID with that suffix.
 The settings journal lets the Mac keep an accepted color during a pull after the model leaves the catalog.
-It runs this checkout's `scripts/lib/tune.py` through `scripts/lib/py` to publish the value.
-The tune command records the user's Save action and commits the configuration change through its normal publication path.
+It runs this checkout's `scripts/lib/tune.py` through `scripts/lib/py` to save the value.
+The tune command records the user's Save action, makes the value live and puts its row on the waiting list for main.
 Success clears the kept page and refreshes the board when no save is pending.
 A refused request returns 400 with its reason.
-A failed publication returns 503 with tune's last stderr line.
+Another tune failure returns 503 with tune's last stderr line.
 A failed save restores the prior color and shows `<name>: <reason>` in the status line.
 
 The `next` column follows the role color swatch.
