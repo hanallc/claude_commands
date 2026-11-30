@@ -393,6 +393,7 @@ def remove_tree(path: Path) -> None:
 
 class MergeGateFixture(unittest.TestCase):
     suite_mode: ClassVar[gate.SuiteMode] = gate.SuiteMode.GATE
+    admission_on_setup: ClassVar[bool] = True
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -455,8 +456,15 @@ class MergeGateFixture(unittest.TestCase):
         self.addCleanup(remove_tree, self.fixture_root)
         self.restore_fixture(suites_for_case(self))
         _ = self.enterContext(mock.patch.object(session_send, "SEND_SCRIPT", self.bin / "send.py"))
-        self.admission = caller_admission(self, self.root, self.environment)
-        self.admission_started = True
+        # Keep the admission fixture's platform skip for cases that defer startup.
+        if (self.admission_on_setup or not hasattr(os, "pidfd_open")
+                or not Path("/sys/fs/cgroup/cgroup.controllers").exists()):
+            self.start_fixture_admission()
+
+    def start_fixture_admission(self) -> None:
+        if not self.admission_started:
+            self.admission = caller_admission(self, self.root, self.environment)
+            self.admission_started = True
 
     def restore_fixture(self, folders: tuple[str, ...]) -> None:
         """Restore a clean private tree with only the test folders this case needs."""
@@ -794,6 +802,7 @@ class MergeGateFixture(unittest.TestCase):
                  ignored_signals: bool = False, callers_production: bool = False,
                  own_process: bool = False, forked: bool = False,
                  preamble: str = "") -> subprocess.CompletedProcess[str]:
+        self.start_fixture_admission()
         arguments = ["--repo", str(self.checkout),
              "--merge-branch", "integration", "--unit-branch", "unit-phase",
              "--checkpoint", checkpoint or self.checkpoint,
