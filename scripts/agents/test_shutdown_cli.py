@@ -6541,7 +6541,8 @@ class UnitRenameTests(UnitRenameFixture):
                         )))
                         content = document.read_bytes()
                         promoted = staff.promote_unit(row.id, name="gamma", parent=row.parent.id,
-                            doc=staff.LiveDoc("natedev", document))
+                            doc=staff.LiveDoc("natedev", document),
+                            showrunner_log=staff.ShowrunnerLog(Path("production.log")))
                         with mock.patch.dict(os.environ, self.env, clear=True):
                             _ = production_admission.capture_rollout_inventory([promoted.id])
                         new_document = document.with_name("omega.md")

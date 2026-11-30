@@ -833,7 +833,8 @@ class StaffTests(StaffCommandTestCase):
                                                  "file": "merged\n",
                                                  filename: "# Production\n- **Merge branch:** main\n",
                                              })
-        return staff.set_doc(runner.id, staff.LiveDoc("natedev", repository.checkout / filename))
+        runner = staff.set_doc(runner.id, staff.LiveDoc("natedev", repository.checkout / filename))
+        return staff.rename(runner.id, runner.name, showrunner_log=staff.ShowrunnerLog(Path("log.md")))
 
     def save_retirement_branch(self, unit: staff.StaffRow, branch: str = "models") -> None:
         path = production_lifecycle.wrap_branch_path(unit)

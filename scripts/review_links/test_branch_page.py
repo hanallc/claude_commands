@@ -183,7 +183,8 @@ def scratch_branches() -> Generator[ScratchBranches, None, None]:
         _ = fixture.command("worktree", "add", str(integration), "TEST-production")
         _ = document.write_text("# Production\n", encoding="utf-8")
         rows.append(staff.StaffRow(production_id, "showrunner", "production", staff.STAFF_ROOT, current_session=production_id,
-                                   doc=staff.LiveDoc("natedev", document)))
+                                   doc=staff.LiveDoc("natedev", document),
+                                   showrunner_log=staff.ShowrunnerLog(Path("production.log"))))
         # A producer's launch folder is not a checkout; the listing reads no branch from it.
         producer_id = staff.StaffId(str(uuid5(NAMESPACE_URL, str(root / "producer-folder"))))
         (root / "producer-folder").mkdir()

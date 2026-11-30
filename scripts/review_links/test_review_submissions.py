@@ -108,7 +108,8 @@ class ReviewSubmissionTests(unittest.TestCase):
 """)
         members = staff.StaffSnapshot((
             staff.StaffRow(OWNER, "showrunner", "builds", staff.StaffRoot(),
-                           current_session=OWNER, doc=staff.LiveDoc(local_machine(), self.doc)),
+                           current_session=OWNER, doc=staff.LiveDoc(local_machine(), self.doc),
+                           showrunner_log=staff.ShowrunnerLog(Path("log.md"))),
             staff.StaffRow(PRODUCER, "producer", "producer", staff.StaffRoot(), current_session=PRODUCER)))
         self.members = members
         _ = self.enterContext(patch.object(submissions, "_identify_image", autospec=True,
