@@ -107,7 +107,7 @@ class AwsGpuQuotaSummaryTests(PageCostFixture):
         tables = spot_table.spot_tables(self.state, self.now, settings_path=self.settings)
         return aws_page.quota_history_data(tables, self.now)['gpu_summary']
 
-    def test_applied_quota_counts_without_request_history(self) -> None:
+    def test_summary_has_no_open_request_without_request_history(self) -> None:
         for history in (
             {},
             {'us-east-1': {'state': 'no_request'}},
@@ -117,10 +117,10 @@ class AwsGpuQuotaSummaryTests(PageCostFixture):
             with self.subTest(history=history):
                 self.assertEqual(self.quota_summary({'us-east-1': '32'}, history), {
                     'target_vcpus': 32,
-                    'regions_by_outcome': {'granted': ['us-east-1'], 'open': [], 'closed, not granted': []},
+                    'open_regions': [],
                 })
 
-    def test_summary_counts_regions_in_the_quota_table(self) -> None:
+    def test_summary_counts_each_open_request_in_the_quota_table(self) -> None:
         config = self.root / 'cloud_gate.conf'
         ledger_test_support.text_setting(config, 'regions', 'us-east-1 us-east-2')
         ledger_test_support.text_setting(config, 'spot_candidate_regions', 'us-east-1 eu-north-1')
@@ -128,8 +128,7 @@ class AwsGpuQuotaSummaryTests(PageCostFixture):
         self.assertEqual(self.quota_summary(
             {'us-east-1': '32', 'eu-north-1': '8'},
             {'us-east-1': request, 'eu-north-1': request},
-        ), {'target_vcpus': 32,
-            'regions_by_outcome': {'granted': ['us-east-1'], 'open': ['eu-north-1'], 'closed, not granted': []}})
+        ), {'target_vcpus': 32, 'open_regions': ['us-east-1', 'eu-north-1']})
 
 
 class AwsPageLaunchStateTests(PageCostFixture):
@@ -710,8 +709,7 @@ class AwsCombinedTableTests(PageCostFixture):
     const request = region => [...cells(region)].slice(1, 5).map(cell => cell.textContent).join("|");
     const headers = [...document.querySelectorAll("#price-table thead th")].slice(2, 5);
     check(headers.map(cell => cell.textContent).join("|") === "wanted|request|request age", "Request headings");
-    check(summary?.textContent === "G and VT quota (32 vCPUs): 1 granted · 1 open · 1 closed, not granted",
-          "GPU progress across the three regions");
+    check(summary?.textContent === "G and VT quota (32 vCPUs): 2 open", "Only the open requests count");
     check(request("us-east-2") === "32|32|granted|4 days", "The applied quota meets an open request");
     check(request("us-east-1") === "8|—|—|—", "A closed request does not show");
     check(cells("us-east-2")[0].querySelector(".region-name").textContent === "US East (Ohio)", "The AWS region name");
@@ -720,8 +718,7 @@ class AwsCombinedTableTests(PageCostFixture):
           "Quota, wanted, and request age align right");
     const grantRegion = document.querySelector("#regions [data-region='us-east-2']");
     grantRegion.click();
-    check(summary.textContent === "G and VT quota (32 vCPUs): 0 granted · 1 open · 1 closed, not granted",
-          "The summary counts only the visible rows");
+    check(summary.textContent === "G and VT quota (32 vCPUs): 2 open", "A hidden row still counts");
     grantRegion.click();
     document.querySelector("#types [data-types='standard']").click();
     check(request("us-east-2") === "137|—|not measured|—" && request("us-east-1") === "137|—|not measured|—",
@@ -737,12 +734,11 @@ class AwsCombinedTableTests(PageCostFixture):
              'gpu': {**gpu, 'status': 'PENDING', 'created_at': None}},
         ))
 
-    def test_summary_omits_unknown_counts_before_the_first_request_history(self) -> None:
+    def test_summary_says_when_request_history_is_missing(self) -> None:
         self.run_browser_checks('?types=gpu&show=quota', """
     const summary = document.querySelector("#gpu-quota-summary");
     const prefix = "G and VT quota (32 vCPUs): ";
-    check(summary.textContent === prefix + "3 granted · request history not measured yet",
-          "The summary keeps known grants and omits unknown counts");
+    check(summary.textContent === prefix + "request history not measured yet", "The summary has no count");
     const requests = [...document.querySelectorAll("#price-table .quota-request")];
     check(requests.length === 3 && requests.every(cell => cell.textContent === "not measured"),
           "All three request cells show that history is missing");

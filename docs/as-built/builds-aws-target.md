@@ -1389,6 +1389,8 @@ The user approved the combined table on 2026-11-18.
    The next three columns show the requested vCPUs, request state, and request age.
    A region without an open request shows a dash in those columns.
    A request that AWS closed does not show (user, 2026-11-30).
+   The line under the title counts the open G and VT requests, for example `G and VT quota (32 vCPUs): 9 open`.
+   It counts every region, also a row that a chip hides. With no open request the line does not show.
    The user tracks a request amount on the page (user, 2026-11-30, List L927). Nothing goes to AWS.
    One pencil in the wanted header opens every wanted cell for edits; Save keeps all of them at once.
    A field takes whole numbers of 1 or more; an empty field removes the amount.

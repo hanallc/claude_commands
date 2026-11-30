@@ -221,7 +221,8 @@ class QuotaRequestColumns(TypedDict):
 
 class GpuQuotaSummary(TypedDict):
     target_vcpus: int
-    regions_by_outcome: dict[QuotaRequestOutcome, list[str]]
+    # Each region whose newest G and VT request AWS still shows open, in every row, shown or not.
+    open_regions: list[str]
 
 
 class QuotaHistoryData(TypedDict):
@@ -479,8 +480,6 @@ def launch_evidence(records: Sequence[Mapping[str, object]]) -> NoLaunchEvidence
 class QuotaRequestOutcome(StrEnum):
     GRANTED = 'granted'
     OPEN = 'open'
-    CLOSED_NOT_GRANTED = 'closed, not granted'
-    CLOSED_QUOTA_UNKNOWN = 'closed, quota unknown'
     STATUS_UNKNOWN = 'status unknown'
 
 
@@ -492,9 +491,6 @@ def quota_request_outcome(request: quota_requests.QuotaRequest, applied: Decimal
                           wanted: Decimal) -> QuotaRequestOutcome:
     if isinstance(applied, Decimal) and applied >= wanted:
         return QuotaRequestOutcome.GRANTED
-    if request.status in quota_requests.CLOSED_QUOTA_REQUEST_STATUSES:
-        return (QuotaRequestOutcome.CLOSED_NOT_GRANTED if isinstance(applied, Decimal)
-                else QuotaRequestOutcome.CLOSED_QUOTA_UNKNOWN)
     if request.status is quota_requests.QuotaRequestStatus.UNKNOWN:
         return QuotaRequestOutcome.STATUS_UNKNOWN
     return QuotaRequestOutcome.OPEN
@@ -530,7 +526,7 @@ def quota_request_columns(reading: quota_requests.QuotaRequestReading,
         wanted = reading.requested_vcpus
         outcome = quota_request_outcome(reading, applied, wanted)
         columns: QuotaRequestColumns = {'wanted': f'{wanted:f}', 'request': outcome, 'age': quota_request_age(reading, now)}
-        if outcome in (QuotaRequestOutcome.CLOSED_QUOTA_UNKNOWN, QuotaRequestOutcome.STATUS_UNKNOWN):
+        if outcome is QuotaRequestOutcome.STATUS_UNKNOWN:
             columns.update(request='not measured', detail=outcome)
         return columns
     unavailable: QuotaRequestColumns = {'wanted': '—', 'request': 'not measured', 'age': '—'}
@@ -551,27 +547,18 @@ def quota_history_data(tables: spot_table.SpotTables, now: int) -> QuotaHistoryD
          for row, numbers in zip(table.rows, table.values, strict=True)}
         for table in tables.quotas
     )
-    regions_by_outcome: dict[QuotaRequestOutcome, list[str]] = {
-        QuotaRequestOutcome.GRANTED: [],
-        QuotaRequestOutcome.OPEN: [],
-        QuotaRequestOutcome.CLOSED_NOT_GRANTED: [],
-    }
-    needed = Decimal(tables.gpu_quota_needed)
+    open_regions: list[str] = []
     data: QuotaHistoryData = {'standard': {}, 'gpu': {},
-                             'gpu_summary': {'target_vcpus': tables.gpu_quota_needed,
-                                             'regions_by_outcome': regions_by_outcome}}
+                             'gpu_summary': {'target_vcpus': tables.gpu_quota_needed, 'open_regions': open_regions}}
     for history in tables.quota_requests:
         region = history.region
-        applied = gpu[region]
         request = history.gpu
         data['standard'][region] = quota_request_columns(history.standard, standard[region], now)
-        data['gpu'][region] = quota_request_columns(request, applied, now)
-        if isinstance(applied, Decimal) and applied >= needed:
-            regions_by_outcome[QuotaRequestOutcome.GRANTED].append(region)
-        elif isinstance(request, quota_requests.QuotaRequest) and request.requested_vcpus >= needed:
-            outcome = quota_request_outcome(request, applied, needed)
-            if outcome in regions_by_outcome:
-                regions_by_outcome[outcome].append(region)
+        data['gpu'][region] = quota_request_columns(request, gpu[region], now)
+        if (isinstance(request, quota_requests.QuotaRequest)
+                and request.status not in quota_requests.CLOSED_QUOTA_REQUEST_STATUSES
+                and request.status is not quota_requests.QuotaRequestStatus.UNKNOWN):
+            open_regions.append(region)
     return data
 
 
