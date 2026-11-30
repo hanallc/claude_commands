@@ -185,7 +185,7 @@ def producer_launch_request(request: ProducerLaunchRequest) -> Generator[None]:
 
 
 _producer_publication_configuration = ContextVar[models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration](
-    "producer_publication_model", default=models_registry.FreshLaunchConfiguration()
+    "producer_publication_model", default=models_registry.FRESH_LAUNCH_CONFIGURATION
 )
 
 
@@ -818,10 +818,8 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
         raise ValueError("producer publication does not match the current process")
     expected = observed_launch.copy()
     expected["session_id"] = owner.id
-    configuration = _producer_publication_configuration.get()
     expected["kind"] = models_registry.launch_settings(
-        "producers", owner.name,
-        configuration=configuration if isinstance(configuration, models_registry.LaunchModelConfiguration) else None,
+        "producers", owner.name, configuration=_producer_publication_configuration.get(),
     ).kind
     if isinstance(request, ProducerLaunchRequest):
         if request.member != owner.id or request.session != owner.current_session:
