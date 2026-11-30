@@ -686,9 +686,7 @@ def _remove_completed_restart(row: staff.StaffRow, delivery: pass_recorder.Dispa
 
 def _retry_saved_done_notice(run: Path, name: str, instance: str) -> None:
     try:
-        record = pass_notices.read(run, instance)
-        if record is not None and (notice := record.notices.get(TurnOutcome.DONE)) is not None and not notice.settled:
-            pass_notices.retry(run, name)
+        pass_notices.retry_result(run, instance, TurnOutcome.DONE)
     except (OSError, ValueError, staff.StaffRefused) as error:
         unit_runs.report_anomaly(" ".join(f"anomaly: {name}: pass notice retry failed: {error}".splitlines()))
 
@@ -705,10 +703,10 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
         return worker.CompletionRecovery.NO_PENDING_NOTICE
     saved = progress_history.hook_completion(passed)
     delivery = pass_recorder.dispatch_delivery(passed)
-    if isinstance(saved, progress_history.HookCompletion) and saved.outcome == TurnOutcome.DONE and passed.get("status") == "completed":
+    saved_done = (isinstance(saved, progress_history.HookCompletion) and saved.outcome == TurnOutcome.DONE
+                  and passed.get("status") == "completed")
+    if saved_done:
         _clear_pending_done(run, row, instance, delivery)
-        if isinstance(pane, worker.ReuseCompletedPane):
-            _retry_saved_done_notice(run, row.name, instance)
     if isinstance(saved, progress_history.HookCompletion) and saved.outcome == TurnOutcome.STOPPED:
         if passed.get("status") == "canceled":
             receipt = progress_history.stopped_pass_receipt(run, passed)
@@ -761,6 +759,8 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
                                    worker_panes.WorkerNotObserved.CURRENT, pane=pane, lock=hold)
         return worker.CompletionRecovery.NO_PENDING_NOTICE
     state = worker_panes.observe_worker(parent.id, row, record)
+    if saved_done and isinstance(pane, worker.ReuseCompletedPane) and isinstance(state, worker_panes.OpenWorker):
+        _retry_saved_done_notice(run, row.name, instance)
     if completion.finished:
         if isinstance(pane, worker.CloseCompletedPane) and isinstance(state, worker_panes.ClosedWorker):
             _remove_completed_restart(row, delivery)
