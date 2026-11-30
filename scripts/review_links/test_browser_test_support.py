@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 from scripts.review_links import browser_test_support
 
+DEV_SHM = "/dev/shm/"
+
 
 class StartRefused(Exception):
     """Stop a browser start after its process call."""
@@ -38,7 +40,7 @@ class SharedBrowserEnvironmentTests(unittest.TestCase):
 
 
 def dev_shm_files(group: int) -> set[str]:
-    """Name the /dev/shm files that the processes of one group map or hold open."""
+    """Name the shared memory files that the processes of one group map or hold open."""
     files: set[str] = set()
     for entry in Path("/proc").iterdir():
         if not entry.name.isdecimal():
@@ -48,10 +50,10 @@ def dev_shm_files(group: int) -> set[str]:
                 continue
             files.update(line.split(maxsplit=5)[5].removesuffix(" (deleted)")
                          for line in (entry / "maps").read_text().splitlines()
-                         if " /dev/shm/" in line)
+                         if f" {DEV_SHM}" in line)
             for descriptor in (entry / "fd").iterdir():
                 target = os.readlink(descriptor).removesuffix(" (deleted)")
-                if target.startswith("/dev/shm/"):
+                if target.startswith(DEV_SHM):
                     files.add(target)
         except (OSError, IndexError, ValueError):
             continue
@@ -61,7 +63,7 @@ def dev_shm_files(group: int) -> set[str]:
 @unittest.skipUnless(shutil.which("google-chrome") and Path("/proc/self/maps").exists(), "The test needs Chrome on Linux")
 class ChromeSharedMemoryTests(unittest.TestCase):
     def test_test_chrome_writes_no_shared_memory_file_to_dev_shm(self) -> None:
-        # A file in /dev/shm stays when Chrome stops before it unlinks the file. A file Chrome never makes cannot stay.
+        # A shared memory file stays when Chrome stops before it unlinks the file. A file Chrome never makes cannot stay.
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             chrome = browser_test_support.Chrome(root)

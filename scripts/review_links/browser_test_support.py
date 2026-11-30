@@ -120,7 +120,7 @@ class Chrome(Browser):
             process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
                  "google-chrome", "--headless", "--no-sandbox", "--disable-gpu",
-                 # A Chrome stopped before it unlinks a /dev/shm file leaves that file. TMPDIR goes with the test.
+                 # A Chrome stopped before it unlinks a shared memory file leaves that file. TMPDIR goes with the test.
                  "--disable-dev-shm-usage", "--disable-background-networking",
                  "--no-first-run", "--allow-file-access-from-files", "--remote-debugging-pipe",
                  f"--user-data-dir={root / 'chrome'}", "about:blank"], log, os.environ)
