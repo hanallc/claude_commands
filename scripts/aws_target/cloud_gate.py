@@ -1017,7 +1017,7 @@ class GateWorker:
 
     def rank_variants(self, variants: Sequence[GateLaunchVariant], mode: str,
                       live_prices: Sequence[ledger.RegionalSpotPrice] = ()) -> list[GateLaunchVariant]:
-        """Prefer available capacity, then the lowest expected USD per run, then the configured type order.
+        """Prefer available capacity, then the lowest Spot USD per hour, then the configured type order.
 
         Skip variants with a latest expiry or a median box time above max_gate_minutes."""
         values = settings()
@@ -1053,12 +1053,11 @@ class GateWorker:
         prices = run_cost.deployed_gate_prices(eligibility.variants, zone_prices)
         if not prices:
             return sorted(eligibility.variants, key=capacity_order)
-        pricing = run_cost.GateRunPricing.from_config(values, evidence, self.api.region, (mode,))
+        # The lowest Spot USD per hour wins; a full or refused region falls to the next cheapest.
         def order(item: tuple[int, GateLaunchVariant]) -> tuple[tuple[bool, bool, bool], bool, Decimal, int, int]:
             position, variant = item
             price = prices.get(variant)
-            cost = pricing.expected_usd(price, variant.instance_type, variant.region) if price is not None else Decimal(0)
-            return capacity_order(variant), price is None, cost, type_rank(variant), position
+            return capacity_order(variant), price is None, price or Decimal(0), type_rank(variant), position
         return [variant for _, variant in sorted(enumerate(eligibility.variants), key=order)]
 
     def launch_switch(self, request: dict[str, object]) -> AwsOn | CloudDeclined:
