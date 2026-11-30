@@ -213,23 +213,20 @@ def checkpoint_sources(requests: tuple[MergeRequest, ...]) -> Generator[None]:
         _CHECKPOINT_SOURCES.reset(token)
 
 
-def end_pushed_worktrees(production: ProductionDocument, tip: str, previous: str = "") -> None:
-    if _purge_pushed_worktrees(production, tip, previous) is purge.PurgeMode.REPORT:
-        _end_legacy_worktrees(production)
-
-
-def _purge_pushed_worktrees(production: ProductionDocument, tip: str, previous: str) -> purge.PurgeMode | purge.PolicyUnavailable:
-    branch = production.merge_branch.removeprefix("refs/heads/")
-    return purge.end_finished_worktrees(purge.CheckpointPublication(
-        production.checkout, purge.PublishedCheckpoint(branch, tip), _CHECKPOINT_SOURCES.get(), previous)).mode
-
-
-def _end_legacy_worktrees(production: ProductionDocument) -> None:
+def end_pushed_worktrees(production: ProductionDocument) -> None:
     for result in worktrees.end_landed(production.checkout, production.merge_branch):
         if isinstance(result, worktrees.Ended):
             checkpoint_gate.report("worktrees", "ended", f"{result.path}; branch {result.branch}")
         else:
             checkpoint_gate.report("worktrees", "kept", f"{result.path}: {result.reason}".replace("\n", "; "))
+
+
+def _purge_pushed_worktrees(production: ProductionDocument, tip: str, previous: str, *,
+                          policy: purge.PurgeMode | purge.PolicyUnavailable | None = None) -> purge.PurgeMode | purge.PolicyUnavailable:
+    branch = production.merge_branch.removeprefix("refs/heads/")
+    return purge.end_finished_worktrees(purge.CheckpointPublication(
+        production.checkout, purge.PublishedCheckpoint(branch, tip), _CHECKPOINT_SOURCES.get(), previous),
+        policy=policy).mode
 
 
 @contextmanager
@@ -1141,6 +1138,11 @@ def require_tested_tip(production: ProductionDocument, tested_tip: str, *, resto
 @dataclass
 class PushRollback:
     expected_tip: str
+
+
+
+@dataclass
+class PurgePushRollback(PushRollback):
     previous: str = ""
 
 
@@ -1154,6 +1156,43 @@ def push_rollback(production: ProductionDocument, before_merge_tip: str, *,
     if before_merge_tip and isinstance(batch_checkout, KeepBatchCheckout) and not expected_tip:
         expected_tip = good(git(production.checkout, "rev-parse", "HEAD"), "push")
     rollback = PushRollback(expected_tip)
+    try:
+        _ = good(git(production.checkout, "fetch", "origin", f"+refs/heads/{production.merge_branch}:{ref}"), "push")
+        old_origin = good(git(production.checkout, "rev-parse", ref), "push")
+        if isinstance(batch_checkout, ResetBatchCheckout):
+            batch_checkout.published_tip = old_origin
+        yield rollback
+    except (checkpoint_gate.Stop, OSError, ValueError) as error:
+        if (before_merge_tip and isinstance(batch_checkout, KeepBatchCheckout)
+                and not isinstance(error, TestedTipMoved)):
+            tip = rollback.expected_tip
+            if isinstance(error, ValidationPushFailed) and error.formatter_tip:
+                tip = error.formatter_tip
+            try:
+                rollback_completed = undo_failed_push(production, old_origin, before_merge_tip, tip)
+            except TestedTipMoved:
+                raise
+            except (checkpoint_gate.Stop, OSError, ValueError) as rollback_error:
+                if isinstance(error, ValidationPushFailed):
+                    detail = " ".join(str(rollback_error).splitlines())
+                    raise ValidationPushFailed(f"{error.detail} — rollback failed: {detail}", frozenset()) from rollback_error
+                raise
+            if isinstance(error, ValidationPushFailed):
+                error.rollback_completed = rollback_completed
+        raise
+
+
+
+@contextmanager
+def _push_rollback_with_purge(production: ProductionDocument, before_merge_tip: str, *,
+                  expected_tip: str = "",
+                  batch_checkout: ResetBatchCheckout | KeepBatchCheckout = KEEP_BATCH_CHECKOUT) -> Generator[PurgePushRollback]:
+    """Restore the original tip if preparation or publication fails before the push."""
+    ref = f"refs/remotes/origin/{production.merge_branch}"
+    old_origin = ""
+    if before_merge_tip and isinstance(batch_checkout, KeepBatchCheckout) and not expected_tip:
+        expected_tip = good(git(production.checkout, "rev-parse", "HEAD"), "push")
+    rollback = PurgePushRollback(expected_tip)
     try:
         _ = good(git(production.checkout, "fetch", "origin", f"+refs/heads/{production.merge_branch}:{ref}"), "push")
         old_origin = good(git(production.checkout, "rev-parse", ref), "push")
@@ -1193,6 +1232,17 @@ def prepare_checkpoint(production: ProductionDocument, merge_head: str, *, publi
 
 
 def push_git(production: ProductionDocument, tested_tip: str | bool) -> str:
+    policy = purge.purge_policy()
+    if isinstance(policy, purge.PolicyUnavailable):
+        raise checkpoint_gate.Stop("worktrees", "held", policy.reason, "repair the worktree removal policy")
+    if policy is purge.PurgeMode.REMOVE:
+        return _push_git_with_purge(production, tested_tip)
+    tip = _push_git_legacy(production, tested_tip)
+    _ = _purge_pushed_worktrees(production, tip, "", policy=purge.PurgeMode.REPORT)
+    return tip
+
+
+def _push_git_legacy(production: ProductionDocument, tested_tip: str | bool) -> str:
     """Push a fixed commit. A boolean selects rollback for a direct call."""
     checkout = production.checkout
     tip = tested_tip if isinstance(tested_tip, str) else good(git(checkout, "rev-parse", "HEAD"), "push")
@@ -1213,11 +1263,41 @@ def push_git(production: ProductionDocument, tested_tip: str | bool) -> str:
                                            "complete the behavior check and send the checkpoint again") from error
         return good(git(source, *args), "push")
 
-    with push_rollback(production, before_merge_tip, expected_tip=tip) as rollback:
+    with push_rollback(production, before_merge_tip, expected_tip=tip):
         require_live_files_clear(checkout, tip, "push")
         promotion.push_checkpoint(production, tip, run_push=run_push)
     checkpoint_gate.report("push", "ok", f"{production.merge_branch} pushed at {tip}")
-    end_pushed_worktrees(production, tip, rollback.previous)
+    end_pushed_worktrees(production)
+    return tip
+
+
+
+def _push_git_with_purge(production: ProductionDocument, tested_tip: str | bool) -> str:
+    """Push a fixed commit. A boolean selects rollback for a direct call."""
+    checkout = production.checkout
+    tip = tested_tip if isinstance(tested_tip, str) else good(git(checkout, "rev-parse", "HEAD"), "push")
+    before_merge_tip = good(git(checkout, "rev-parse", f"{tip}^1"), "push") if tested_tip is True else ""
+
+    def run_push(source: Path, *args: str) -> str:
+        branch = production.merge_branch
+        remote_head = good(git(source, "ls-remote", "--symref", "--", "origin", "HEAD"), "push")
+        if branch == land_main.default_branch(remote_head):
+            try:
+                base = land_main.remote_branch_commit(source, "origin", branch)
+                behavior_check.require_review(behavior_check.GitRange(source, base, tip))
+            except land_main.LandError as error:
+                raise checkpoint_gate.Stop("push", "failed", str(error),
+                                           "inspect origin and send the checkpoint again") from error
+            except (behavior_check.BehaviorCheckError, OSError) as error:
+                raise checkpoint_gate.Stop("push", "held", str(error),
+                                           "complete the behavior check and send the checkpoint again") from error
+        return good(git(source, *args), "push")
+
+    with _push_rollback_with_purge(production, before_merge_tip, expected_tip=tip) as rollback:
+        require_live_files_clear(checkout, tip, "push")
+        promotion.push_checkpoint(production, tip, run_push=run_push)
+    checkpoint_gate.report("push", "ok", f"{production.merge_branch} pushed at {tip}")
+    _ = _purge_pushed_worktrees(production, tip, rollback.previous)
     return tip
 
 
@@ -1448,6 +1528,68 @@ def validation_formatter_tip(production: ProductionDocument, start_tip: str, act
 
 def push_validate(production: ProductionDocument, fix_commit: str, may_undo: bool, log: Path,
                   cancel_prior: bool = False, *, tested_tip: str = "") -> str:
+    policy = purge.purge_policy()
+    if isinstance(policy, purge.PolicyUnavailable):
+        raise checkpoint_gate.Stop("worktrees", "held", policy.reason, "repair the worktree removal policy")
+    if policy is purge.PurgeMode.REMOVE:
+        return _push_validate_with_purge(production, fix_commit, may_undo, log, cancel_prior, tested_tip=tested_tip)
+    tip = _push_validate_legacy(production, fix_commit, may_undo, log, cancel_prior, tested_tip=tested_tip)
+    _ = _purge_pushed_worktrees(production, tip, "", policy=purge.PurgeMode.REPORT)
+    return tip
+
+
+def _push_validate_legacy(production: ProductionDocument, fix_commit: str, may_undo: bool, log: Path,
+                  cancel_prior: bool = False, *, tested_tip: str = "") -> str:
+    script = checkpoint_gate.tool("validate_and_push.sh", Path.home() / ".claude/scripts/validate_and_push/validate_and_push.sh",
+                  "MERGE_CHECKPOINT_VALIDATE_AND_PUSH")
+    command = [script, "--quick", "--to", production.merge_branch,
+               "--fix-commit", fix_commit]
+    if cancel_prior:
+        command.append("--cancel-prior")
+    before_merge_tip = good(git(production.checkout, "rev-parse", "HEAD^1"), "push") if may_undo else ""
+    with push_rollback(production, before_merge_tip, expected_tip=tested_tip) as rollback:
+        try:
+            paths = production_doc.resolve_production_paths(production.doc)
+        except production_doc.ProductionPathsError as error:
+            raise checkpoint_gate.Stop("push", "held", str(error), "repair the production paths") from error
+        base = (require_tested_tip(production, tested_tip) if tested_tip
+                else good(git(production.checkout, "rev-parse", "HEAD"), "push"))
+        require_live_files_clear(production.checkout, base, "push")
+        environment = main_push_lock.held_environment(production.checkout)
+        environment["PRODUCTION_INTEGRATION_PUSH"] = promotion.integration_push_script(production)
+        if isinstance(paths, production_doc.EnrolledPaths):
+            tip = validate_checkpoint_copy(production, base, command, log)
+            rollback.expected_tip = tip
+            push = ["bash", str(Path(script).resolve().with_name("push_direct.sh"))]
+            environment.update(PUSH_TARGET_BRANCH=production.merge_branch, CI_VALIDATED_BASE=base,
+                               CANCEL_PRIOR=str(cancel_prior).lower())
+            try:
+                publication = run_validation_push([*push, "--publish-only", tip], production.checkout, log, environment)
+            except ValidationPushFailed as error:
+                error.formatter_tip = tip
+                raise
+            published = publication.splitlines()[-1].split() if publication else []
+            if len(published) != 2 or published[1] not in ("pushed", "contained"):
+                raise checkpoint_gate.Stop("push", "failed", "validation returned no publication receipt",
+                                           "inspect origin before retrying")
+            _ = run_validation_push([*push, "--follow-published", *published], production.checkout, log, environment)
+        else:
+            action = f"checkpoint validation {uuid4().hex}"
+            environment["GIT_REFLOG_ACTION"] = action
+            try:
+                _ = run_validation_push(command, production.checkout, log, environment)
+            except ValidationPushFailed as error:
+                error.formatter_tip = validation_formatter_tip(production, base, action)
+                raise
+            tip = good(git(production.checkout, "rev-parse", "HEAD"), "push")
+    checkpoint_gate.report("push", "ok", f"validated and pushed {tip}")
+    end_pushed_worktrees(production)
+    return tip
+
+
+
+def _push_validate_with_purge(production: ProductionDocument, fix_commit: str, may_undo: bool, log: Path,
+                  cancel_prior: bool = False, *, tested_tip: str = "") -> str:
     script = checkpoint_gate.tool("validate_and_push.sh", Path.home() / ".claude/scripts/validate_and_push/validate_and_push.sh",
                   "MERGE_CHECKPOINT_VALIDATE_AND_PUSH")
     command = [script, "--quick", "--to", production.merge_branch,
@@ -1457,7 +1599,7 @@ def push_validate(production: ProductionDocument, fix_commit: str, may_undo: boo
     before_merge_tip = good(git(production.checkout, "rev-parse", "HEAD^1"), "push") if may_undo else ""
     follow: list[str] = []
     published_tip = ""
-    with push_rollback(production, before_merge_tip, expected_tip=tested_tip) as rollback:
+    with _push_rollback_with_purge(production, before_merge_tip, expected_tip=tested_tip) as rollback:
         try:
             paths = production_doc.resolve_production_paths(production.doc)
         except production_doc.ProductionPathsError as error:
@@ -1497,18 +1639,15 @@ def push_validate(production: ProductionDocument, fix_commit: str, may_undo: boo
                 error.formatter_tip = validation_formatter_tip(production, base, action)
                 raise
             tip = good(git(production.checkout, "rev-parse", "HEAD"), "push")
-    mode = _purge_pushed_worktrees(production, published_tip or tip, rollback.previous)
+    _ = _purge_pushed_worktrees(production, published_tip or tip, rollback.previous)
     if follow:
         _ = run_validation_push(follow, production.checkout, log, environment)
-    if mode is purge.PurgeMode.REPORT:
-        _end_legacy_worktrees(production)
     checkpoint_gate.report("push", "ok", f"validated and pushed {tip}")
     return tip
 
 
 def promote_local_checkout(checkout: Path, merge_branch: str, approved: promotion.ApprovedPromotion,
-                           *, integration: Path | None = None, report_worktrees: bool = True,
-                           purge_policy: purge.PurgeMode | None = None) -> (
+                           *, integration: Path | None = None) -> (
         PromotionAlreadyAtTip | PromotionOriginPushed | PromotionAdvanced | PromotionNotPushed |
         PromotionRetainedNewerCheckout):
     """Fast-forward a main checkout and publish the requested commit."""
@@ -1559,9 +1698,6 @@ def promote_local_checkout(checkout: Path, merge_branch: str, approved: promotio
         except land_main.LandError as error:
             raise checkpoint_gate.Stop("promote", "failed", str(error), "repair the landing and rerun this checkpoint") from error
         hook = landed.hook
-        if report_worktrees:
-            _ = purge.end_finished_worktrees(purge.CheckpointPublication(
-                source, purge.PublishedCheckpoint("main", tip)), policy=purge_policy)
         checkpoint_gate.report("post-push", "warning" if isinstance(hook, land_main.HookFailed) else "ok",
                                land_main.hook_report(hook))
         if head != tip:
@@ -1570,6 +1706,19 @@ def promote_local_checkout(checkout: Path, merge_branch: str, approved: promotio
             return (PromotionOriginPushed(tip) if published != tip and isinstance(landed.push, land_main.Pushed)
                     else PromotionAlreadyAtTip(tip))
         return PromotionAdvanced(tip)
+
+
+
+def promote_checkout_and_check_worktrees(checkout: Path, merge_branch: str, approved: promotion.ApprovedPromotion,
+                                         *, integration: Path | None = None, policy: purge.PurgeMode | None = None) -> (
+        PromotionAlreadyAtTip | PromotionOriginPushed | PromotionAdvanced | PromotionNotPushed |
+        PromotionRetainedNewerCheckout):
+    result = promote_local_checkout(checkout, merge_branch, approved, integration=integration)
+    if not isinstance(result, PromotionNotPushed):
+        _ = purge.end_finished_worktrees(purge.CheckpointPublication(
+            integration if integration is not None else checkout, purge.PublishedCheckpoint("main", result.tip)),
+            policy=policy)
+    return result
 
 
 class SyncPublishedMain(NamedTuple):
@@ -1673,9 +1822,9 @@ def promote_targets(destinations: production_doc.NoPromotion | production_doc.Pr
             _ = purge.end_finished_worktrees(purge.CheckpointPublication(source, purge.PublishedCheckpoint("main", tip)))
         for checkout in destinations.checkouts:
             if enrolled_main is not None and checkout.resolve() == enrolled_main:
-                result = promote_local_checkout(checkout, branch, approved, integration=source)
+                result = promote_checkout_and_check_worktrees(checkout, branch, approved, integration=source)
             else:
-                result = promote_local_checkout(checkout, branch, approved)
+                result = promote_checkout_and_check_worktrees(checkout, branch, approved)
             if isinstance(result, PromotionNotPushed):
                 raise checkpoint_gate.Stop("promote", "held",
                                            f"{checkout} main at {result.tip}; main holds commits not on origin/{branch} and was not pushed",
@@ -2183,7 +2332,8 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                                 if tested_tip != tip:
                                     tip = push_git(request.production, tested_tip)
                                 else:
-                                    end_pushed_worktrees(request.production, tip)
+                                    if _purge_pushed_worktrees(request.production, tip, "") is purge.PurgeMode.REPORT:
+                                        end_pushed_worktrees(request.production)
                             checkpoint_gate.report("push", "ok", f"{request.production.merge_branch} already pushed at {tip}")
                         else:
                             push_base = before_merge_tip if not already else ""

@@ -44,7 +44,7 @@ from scripts.production.production_admission import (
 from scripts.production.checkpoint_gate import Stop, report
 from scripts.production.merge_checkpoint import (
     MergedCheckpoint, PromotionAlreadyAtTip, PromotionOriginPushed, PromotionNotPushed, VerifiedIntegrationTip,
-    branch_is_landed, git, good, merged_checkpoints, promote_local_checkout, pull_mac_checkout,
+    branch_is_landed, git, good, merged_checkpoints, promote_checkout_and_check_worktrees, promote_local_checkout, pull_mac_checkout,
 )
 from scripts.production import production_doc, promotion as publication
 from scripts.production.production_names import (
@@ -535,6 +535,58 @@ def branch_merge_state(production: Production, branch: str) -> BranchMergeState:
     return BranchMergeState.MERGED if landed else BranchMergeState.UNMERGED
 
 
+@dataclass(frozen=True)
+class ObservedOriginTip:
+    sha: str
+
+
+@dataclass(frozen=True)
+class LandedOriginTip:
+    sha: str
+
+
+class OriginBranchAbsent(Enum):
+    ABSENT = "absent"
+
+
+def _wrap_origin_tip(production: Production, ref: str) -> ObservedOriginTip | OriginBranchAbsent:
+    remote = git(production.checkout, "ls-remote", "--exit-code", "--heads", "origin", ref)
+    if remote.returncode == 2:
+        return OriginBranchAbsent.ABSENT
+    if remote.returncode:
+        raise LifecycleStop("retire", "failed", remote.stderr.strip() or f"ls-remote exited {remote.returncode}")
+    fields = remote.stdout.split()
+    if len(fields) != 2 or fields[1] != ref or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", fields[0]):
+        raise LifecycleStop("retire", "failed", f"invalid origin tip for {ref}")
+    return ObservedOriginTip(fields[0])
+
+
+def _check_wrap_origin(production: Production, branch: str) -> LandedOriginTip | OriginBranchAbsent:
+    ref = f"refs/heads/{branch}"
+    tip = _wrap_origin_tip(production, ref)
+    if tip is OriginBranchAbsent.ABSENT:
+        return tip
+    _ = checked(production.checkout, "retire", "fetch", "--no-tags", "origin", tip.sha)
+    if not branch_is_landed(production.checkout, tip.sha, production.merge_branch):
+        raise LifecycleStop("retire", "held", f"origin/{branch} has work absent from {production.merge_branch}")
+    return LandedOriginTip(tip.sha)
+
+
+def _delete_wrap_origin(production: Production, branch: str, tip: LandedOriginTip | OriginBranchAbsent) -> None:
+    ref = f"refs/heads/{branch}"
+    observed = _wrap_origin_tip(production, ref)
+    if observed is OriginBranchAbsent.ABSENT:
+        return
+    if tip is OriginBranchAbsent.ABSENT or observed.sha != tip.sha:
+        raise LifecycleStop("retire", "held", f"{ref} on origin changed after the merged check; retirement is pending")
+    result = origin_deletion.delete(production.checkout, "origin", ref, tip.sha)
+    if isinstance(result, origin_deletion.Kept):
+        detail = " ".join(result.reason.splitlines())
+        raise LifecycleStop("retire", "held", f"{ref} on origin: {detail}; retirement is pending")
+    elif isinstance(result, origin_deletion.Deleted):
+        report("retire", "ok", f"deleted origin/{branch}")
+
+
 def units(runner: staff.StaffRow, record: staff.StaffSnapshot) -> tuple[UnitRow, ...]:
     """The runner's unit rows in staff order; a parked retirement names the branch, else git does."""
     resolver = session_staff.RowResolver(record)
@@ -798,6 +850,91 @@ def push_integration_tip(production: Production, tip: str, step: str) -> None:
 def promote_main(production: Production, lines: list[str], no_ci: bool,
                  ci_green: CommitVerdict | VerdictMissing,
                  smoke_passed: CommitVerdict | VerdictMissing,
+                 checked_tip: CommitVerdict | VerdictMissing = VERDICT_MISSING) -> str:
+    state = checkout_ready(production)
+    if isinstance(state, PlanPending):
+        raise LifecycleStop("promote", "held", "merge branch does not exist")
+    tip = state.tip
+    if isinstance(checked_tip, VerdictMissing):
+        ci_steps(production, tip, no_ci, ci_green, smoke_passed)
+    elif checked_tip.sha != tip:
+        raise LifecycleStop("promote", "held", f"checked tip {checked_tip.sha} differs from integration tip {tip}")
+    with main_push_lock.main_push_lock(production.checkout):
+        current = checked(production.checkout, "promote", "rev-parse", "HEAD")
+        if current != tip:
+            raise LifecycleStop("promote", "held", f"integration tip changed from {tip} to {current}")
+        try:
+            conflicts = main_sync.live_file_conflicts(main_checkout(production.checkout), tip)
+        except production_doc.ProductionPathsError as error:
+            raise LifecycleStop("push", "held", str(error)) from error
+        if conflicts:
+            for conflict in conflicts:
+                report("push", "held", str(conflict))
+            raise LifecycleStop("push", "held", "incoming tree conflicts with live production files")
+        _ = checked(production.checkout, "main", "fetch", "origin", "main")
+        if git(production.checkout, "merge-base", "--is-ancestor", "origin/main", tip).returncode:
+            raise LifecycleStop("main", "held", f"origin/main has commits absent from {tip}")
+        report("main", "ok", f"origin/main is behind {tip}")
+        promotion = production_doc.promotion_from_doc(lines)
+        approval: publication.PromotionApproval
+        if no_ci:
+            approval = publication.LifecycleNoCi(production.doc)
+        elif isinstance(ci_green, CommitVerdict):
+            approval = publication.LifecycleCi(production.doc, ci_green.sha)
+        else:
+            approval = publication.CollectedCi(production.doc)
+
+        def publish_destinations(approved: publication.ApprovedPromotion) -> None:
+            if isinstance(promotion, production_doc.NoPromotion) or not promotion.checkouts:
+                landed = approved.land(production.checkout)
+                detail = f"main pushed to {approved.sha}" if isinstance(landed.push, land_main.Pushed) else f"already at {approved.sha}"
+                report("promote", "ok", detail)
+                report("post-push", "ok", land_main.hook_report(landed.hook))
+                return
+            verified = VerifiedIntegrationTip(production.checkout, approved.sha)
+            remote_ref = f"refs/remotes/origin/{production.merge_branch}"
+            _ = checked(production.checkout, "promote", "fetch", "origin",
+                        f"+refs/heads/{production.merge_branch}:{remote_ref}")
+            for destination in promotion.checkouts:
+                verified.require_current(production.merge_branch, production.checkout)
+                if destination.resolve() == production.merge_checkout:
+                    result = promote_local_checkout(destination, production.merge_branch, approved,
+                                                    integration=production.checkout)
+                else:
+                    result = promote_local_checkout(destination, production.merge_branch, approved)
+                if isinstance(result, PromotionNotPushed):
+                    raise LifecycleStop("promote", "held", f"{destination} has main commits outside the merge branch")
+                if isinstance(result, PromotionAlreadyAtTip):
+                    detail = f"{destination}: already at {result.tip}"
+                elif isinstance(result, PromotionOriginPushed):
+                    detail = f"{destination}: pushed {result.tip}"
+                else:
+                    detail = f"{destination}: advanced to {result.tip}"
+                report("promote", "ok", detail)
+        try:
+            if (publication.is_main_branch(production.merge_branch)
+                    and isinstance(production.merge_checkout, production_doc.LegacyProduction)):
+                published = publication.publish_legacy_main(production.checkout, tip, publish_destinations)
+            else:
+                published = publication.publish(approval, production.checkout, production.merge_branch, tip, publish_destinations)
+        except land_main.LandError as error:
+            raise LifecycleStop("push", "failed", str(error)) from error
+        except Stop as error:
+            raise LifecycleStop(error.step, error.state, error.detail) from error
+    if isinstance(promotion, production_doc.PromoteTo) and isinstance(promotion.mac, production_doc.MacCheckout):
+        source = promotion.checkouts[0] if promotion.checkouts else production.checkout
+        outcome = pull_mac_checkout(promotion.mac.path, source, published)
+        if isinstance(outcome, main_publish.MacPullPending):
+            report("promote", "ok", f"mac unreachable, pull pending: {promotion.mac.path}")
+        else:
+            report("promote", "ok", f"mac {promotion.mac.path} main pulled")
+    return published.sha
+
+
+
+def _promote_main_with_purge(production: Production, lines: list[str], no_ci: bool,
+                 ci_green: CommitVerdict | VerdictMissing,
+                 smoke_passed: CommitVerdict | VerdictMissing,
                  checked_tip: CommitVerdict | VerdictMissing = VERDICT_MISSING, *,
                  worktrees_checked: bool = True, purge_policy: purge.PurgeMode | None = None) -> str:
     state = checkout_ready(production)
@@ -850,13 +987,12 @@ def promote_main(production: Production, lines: list[str], no_ci: bool,
                         f"+refs/heads/{production.merge_branch}:{remote_ref}")
             for destination in promotion.checkouts:
                 verified.require_current(production.merge_branch, production.checkout)
-                if destination.resolve() == production.merge_checkout:
-                    result = promote_local_checkout(destination, production.merge_branch, approved,
-                                                    integration=production.checkout, report_worktrees=not worktrees_checked,
-                                                    purge_policy=purge_policy)
+                integration = production.checkout if destination.resolve() == production.merge_checkout else None
+                if worktrees_checked:
+                    result = promote_local_checkout(destination, production.merge_branch, approved, integration=integration)
                 else:
-                    result = promote_local_checkout(destination, production.merge_branch, approved,
-                                                    report_worktrees=not worktrees_checked, purge_policy=purge_policy)
+                    result = promote_checkout_and_check_worktrees(destination, production.merge_branch, approved,
+                                                                  integration=integration, policy=purge_policy)
                 if isinstance(result, PromotionNotPushed):
                     raise LifecycleStop("promote", "held", f"{destination} has main commits outside the merge branch")
                 worktrees_checked = True
@@ -1217,6 +1353,8 @@ def _wrap_legacy(production: Production, lines: list[str], no_ci: bool,
             if merged is BranchMergeState.UNMERGED:
                 raise LifecycleStop("worktree", "held", f"{unit.name} branch {unit.branch} is not merged")
             report("worktree", "ok", f"{unit.name} clean and merged")
+    origin_tips = {item.unit.branch: _check_wrap_origin(production, item.unit.branch) for item in prepared}
+    if isinstance(status, ProductionRunning):
         current = checked(production.checkout, "wrap", "rev-parse", "HEAD")
         if current != tip:
             raise LifecycleStop("wrap", "held", f"integration tip changed from {tip} to {current}")
@@ -1256,16 +1394,7 @@ def _wrap_legacy(production: Production, lines: list[str], no_ci: bool,
             # The preparation check also accepts equal patches after a cherry-pick.
             _ = checked(production.checkout, "retire", "branch", "-D", unit.branch)
             report("retire", "ok", f"deleted local {unit.branch}")
-        ref = f"refs/heads/{unit.branch}"
-        remote = git(production.checkout, "ls-remote", "--exit-code", "--heads", "origin", ref)
-        if remote.returncode == 0:
-            result = origin_deletion.delete(production.checkout, "origin", ref, remote.stdout.split()[0])
-            if isinstance(result, origin_deletion.Kept):
-                report("retire", "kept", f"{ref} on origin: {' '.join(result.reason.splitlines())}")
-            elif isinstance(result, origin_deletion.Deleted):
-                report("retire", "ok", f"deleted origin/{unit.branch}")
-        elif remote.returncode != 2:
-            raise LifecycleStop("retire", "failed", remote.stderr.strip() or f"ls-remote exited {remote.returncode}")
+        _delete_wrap_origin(production, unit.branch, origin_tips[unit.branch])
     held = retire_wrap_rows(rows, record, runner) or held
     return _finish_wrap(production, lines, record, rows, checkpoints, status, tip,
                         commit_count=commit_count, no_ci=no_ci, held=held, enrolled=enrolled)
@@ -1326,8 +1455,8 @@ def _wrap_with_purge(production: Production, lines: list[str], no_ci: bool,
                 production.checkout, purge.PublishedCheckpoint("main", tip)), policy=purge.PurgeMode.REMOVE)
         _ = checked(production.checkout, "main", "fetch", "origin", "main")
         commit_count = checked(production.checkout, "main", "rev-list", "--count", f"origin/main..{tip}")
-        tip = promote_main(production, lines, no_ci, ci_green, smoke_passed, checked_tip=CommitVerdict(tip),
-                           worktrees_checked=publication.is_main_branch(production.merge_branch), purge_policy=purge.PurgeMode.REMOVE)
+        tip = _promote_main_with_purge(production, lines, no_ci, ci_green, smoke_passed, checked_tip=CommitVerdict(tip),
+                                       worktrees_checked=publication.is_main_branch(production.merge_branch), purge_policy=purge.PurgeMode.REMOVE)
     kept: set[Path] = set()
 
     for unit in rows:
@@ -1419,7 +1548,10 @@ def _finish_wrap(production: Production, lines: list[str], record: staff.StaffSn
     wrapped_runner = complete_document_rebind(runner, binding)
     record = replace(record, rows=tuple(wrapped_runner if row.id == wrapped_runner.id else row for row in record.rows))
     if record.pending_retire:
-        _ = staff.retire_pending()
+        if purge_worktrees:
+            _ = staff.retire_pending_with_purge()
+        else:
+            _ = staff.retire_pending()
     if doc_paths and git(production.checkout, "diff", "--quiet", "HEAD", "--", *doc_paths).returncode == 1:
         _ = checked(production.checkout, "wrap", "add", "--", doc_paths[-1])
         _ = checked(production.checkout, "wrap", "commit", "--only", "-m",
@@ -1543,7 +1675,14 @@ def main() -> int:
         elif action == "open":
             open_production(production, lines)
         elif action == "promote-main":
-            _ = promote_main(production, lines, no_ci, ci_green, smoke_passed, worktrees_checked=False)
+            mode = purge.purge_policy()
+            if mode is purge.PurgeMode.REMOVE:
+                _ = _promote_main_with_purge(production, lines, no_ci, ci_green, smoke_passed, worktrees_checked=False,
+                                              purge_policy=mode)
+            else:
+                tip = promote_main(production, lines, no_ci, ci_green, smoke_passed)
+                _ = purge.end_finished_worktrees(purge.CheckpointPublication(
+                    production.checkout, purge.PublishedCheckpoint("main", tip)), policy=mode)
         else:
             with staff.operation():
                 return wrap(production, lines, no_ci, ci_green, smoke_passed,

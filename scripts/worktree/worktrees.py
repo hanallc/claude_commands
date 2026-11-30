@@ -57,6 +57,7 @@ from scripts.worktree.worktree_records import (
     read_move as read_move,
     write_move as write_move,
     MakeStage as MakeStage,
+    PurgeMode, purge_policy, checkout_record_with_generation,
     RecordedWorktreeOutput as RecordedWorktreeOutput,
     Refused as Refused,
     UnassignedOutput as UnassignedOutput,
@@ -173,8 +174,7 @@ def _worktree_record(fields: dict[str, object], path: Path) -> WorktreeRecord:
     return WorktreeRecord(
         version=version, path=text_field("path"), branch=text_field("branch"), repo=text_field("repo"),
         base=text_field("base"), merge_branch=text_field("merge_branch"), owner=text_field("owner"),
-        made_at=text_field("made_at"), layout=layout, stage=stage,
-        generation=text_field("generation") if "generation" in fields else "")
+        made_at=text_field("made_at"), layout=layout, stage=stage)
 
 
 def write_record(record: WorktreeRecord) -> None:
@@ -263,8 +263,6 @@ def assigned_output_identity(checkout: Path, output: Path) -> OutputIdentity | N
 def _record_fields(record: WorktreeRecord) -> dict[str, object]:
     fields = cast(dict[str, object], asdict(record))
     _ = fields.pop("layout")
-    if not record.generation:
-        _ = fields.pop("generation")
     fields["stage"] = record.stage.value
     if isinstance(record.layout, RecordedWorktreeOutput):
         fields.update(unit=record.layout.unit, short_name=record.layout.short_name, output=str(record.layout.output))
@@ -373,20 +371,49 @@ def _target_matches(target: Path, output: Path) -> bool:
 
 
 def ensure_target_link(checkout: Path, output: Path, *, save_existing: bool = True,
-                       output_parent: int | None = None, record_assignment: bool = False) -> None:
+                       output_parent: int | None = None) -> None:
     """Create the output and repair the checkout's target link."""
     target = checkout / "target"
     if save_existing and not target.is_symlink() and target.exists():
-        _link_with_previous_target(checkout, output, target, record_assignment=record_assignment)
+        _link_with_previous_target(checkout, output, target)
         return
     if output_parent is None:
-        assigned = _ensure_output_folder(output, record_assignment=record_assignment)
+        ensure_output_folder(output)
     else:
-        assigned = _mkdir_output(output, output_parent, record_assignment=record_assignment)
-    if record_assignment and assigned is None:
+        _mkdir_output(output, output_parent)
+    if _target_matches(target, output):
+        return
+    git_exclude.ensure_excluded(checkout, "/target")
+    if target.is_symlink():
+        with tempfile.TemporaryDirectory(prefix=".target-link-", dir=checkout) as directory:
+            replacement = Path(directory) / "target"
+            replacement.symlink_to(output, target_is_directory=True)
+            if not target.is_symlink():
+                raise ValueError(f"{target}: changed during link repair")
+            _ = replacement.replace(target)
+        return
+    if not target.exists():
+        target.symlink_to(output, target_is_directory=True)
+        return
+    raise ValueError(f"{target}: expected a link to {output}; retain the existing path")
+
+
+
+def _ensure_target_link_with_purge(checkout: Path, output: Path, *, save_existing: bool = True,
+                       output_parent: int | None = None) -> None:
+    """Create the output and repair the checkout's target link."""
+    target = checkout / "target"
+    if save_existing and not target.is_symlink() and target.exists():
+        _link_with_purge_and_previous_target(checkout, output, target)
+        return
+    if output_parent is None:
+        assigned = _ensure_output_folder(output)
+    else:
+        assigned = _mkdir_output_with_purge(output, output_parent)
+    if assigned is None:
         _require_saved_output(checkout, output, output_parent)
     _set_target_link(checkout, target, output)
-    if record_assignment and assigned is not None:
+    if assigned is not None:
         record_output_identity(checkout, output, assigned)
 
 
@@ -450,7 +477,52 @@ def _saved_targets(checkout: Path) -> tuple[Path, ...]:
     return ()
 
 
-def _link_with_previous_target(checkout: Path, output: Path, previous: Path, *, record_assignment: bool = False) -> None:
+def _link_with_previous_target(checkout: Path, output: Path, previous: Path) -> None:
+    """Use or retain the previous target while holding the output lock."""
+    target = checkout / "target"
+    git_exclude.ensure_excluded(checkout, "/target")
+    with build_folder_lock.folder_parent(output, build_folders.build_root(), create=True) as parent, ExitStack() as locks:
+        try:
+            descriptor = build_folders.build_folder_lock_fd(output)
+        except StopIteration:
+            descriptor = build_folder_lock.open_lock(output, parent, create=True)
+            _ = locks.callback(os.close, descriptor)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ValueError(f"{output}: the build folder lock is held. Rerun when idle") from error
+        if not build_folder_lock.lock_current(output, parent, descriptor):
+            raise ValueError(f"{output}: the build folder lock changed. Rerun when idle")
+        build_folder_lock.mark_lock(descriptor)
+        if not build_folders.allocation_parent_current(output, parent):
+            raise ValueError(f"{output}: the build folder parent changed. Rerun when idle")
+        _mkdir_output(output, parent)
+        if stat.S_ISDIR(previous.lstat().st_mode):
+            # A stop between the rename and the link leaves the checkout with no target.
+            with cancellation.defer_cleanup_signals():
+                try:
+                    os.rename(previous, output.name, dst_dir_fd=parent)
+                except OSError as error:
+                    if error.errno not in (errno.EXDEV, errno.EEXIST, errno.ENOTEMPTY, errno.EBUSY):
+                        raise
+                else:
+                    try:
+                        target.symlink_to(output, target_is_directory=True)
+                    except OSError as error:
+                        if os.path.lexists(target):
+                            raise TargetReappeared(error, output) from error
+                        os.rename(output.name, previous, src_dir_fd=parent)
+                        raise
+                    return
+        if previous == target:
+            _save_target_and_link(target, output)
+        else:
+            report_retained_folder(previous, _EARLIER_CARGO_TARGET)
+            target.symlink_to(output, target_is_directory=True)
+
+
+
+def _link_with_purge_and_previous_target(checkout: Path, output: Path, previous: Path) -> None:
     """Use or retain the previous target while holding the output lock."""
     target = checkout / "target"
     git_exclude.ensure_excluded(checkout, "/target")
@@ -471,12 +543,10 @@ def _link_with_previous_target(checkout: Path, output: Path, previous: Path, *, 
             raise ValueError(f"{output}: the build folder parent changed. Rerun when idle")
         previous_info = previous.lstat()
         if stat.S_ISDIR(previous_info.st_mode):
-            previous_fd = None
-            if record_assignment:
-                previous_fd = os.open(previous, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                _ = locks.callback(os.close, previous_fd)
-                if not os.path.samestat(previous_info, os.fstat(previous_fd)):
-                    raise ValueError(f"{previous}: the previous output changed")
+            previous_fd = os.open(previous, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            _ = locks.callback(os.close, previous_fd)
+            if not os.path.samestat(previous_info, os.fstat(previous_fd)):
+                raise ValueError(f"{previous}: the previous output changed")
             # A stop between the rename and the link leaves the checkout with no target.
             with cancellation.defer_cleanup_signals():
                 try:
@@ -492,21 +562,20 @@ def _link_with_previous_target(checkout: Path, output: Path, previous: Path, *, 
                             raise TargetReappeared(error, output) from error
                         os.rename(output.name, previous, src_dir_fd=parent)
                         raise
-                    if previous_fd is not None:
-                        if not os.path.samestat(os.fstat(previous_fd),
-                                                os.stat(output.name, dir_fd=parent, follow_symlinks=False)):
-                            raise ValueError(f"{output}: the moved output changed")
-                        record_output_identity(checkout, output, _write_output_token(previous_fd))
+                    if not os.path.samestat(os.fstat(previous_fd),
+                                            os.stat(output.name, dir_fd=parent, follow_symlinks=False)):
+                        raise ValueError(f"{output}: the moved output changed")
+                    record_output_identity(checkout, output, _write_output_token(previous_fd))
                     return
-        assigned = _mkdir_output(output, parent, record_assignment=record_assignment)
-        if record_assignment and assigned is None:
+        assigned = _mkdir_output_with_purge(output, parent)
+        if assigned is None:
             _require_saved_output(checkout, output, parent)
         if previous == target:
             _save_target_and_link(target, output)
         else:
             report_retained_folder(previous, _EARLIER_CARGO_TARGET)
             target.symlink_to(output, target_is_directory=True)
-        if record_assignment and assigned is not None:
+        if assigned is not None:
             record_output_identity(checkout, output, assigned)
 
 
@@ -532,22 +601,26 @@ def _save_target_and_link(target: Path, output: Path) -> None:
     report_retained_folder(saved.parent, _EARLIER_CARGO_TARGET)
 
 
-def _mkdir_output(output: Path, parent: int, *, record_assignment: bool) -> OutputIdentity | None:
+def _mkdir_output(output: Path, parent: int) -> None:
+    try:
+        os.mkdir(output.name, dir_fd=parent)
+    except FileExistsError:
+        mode = os.stat(output.name, dir_fd=parent, follow_symlinks=False).st_mode
+        if not stat.S_ISDIR(mode):
+            raise ValueError(f"{output}: expected a real output folder") from None
+
+
+
+def _mkdir_output_with_purge(output: Path, parent: int) -> OutputIdentity | None:
     from scripts.lib.session_move import RenameCollision
 
-    if not record_assignment:
+    try:
+        _ = os.stat(output.name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
         try:
-            os.mkdir(output.name, dir_fd=parent)
-        except FileExistsError:
+            return _allocate_output(output, parent)
+        except RenameCollision:
             pass
-    else:
-        try:
-            _ = os.stat(output.name, dir_fd=parent, follow_symlinks=False)
-        except FileNotFoundError:
-            try:
-                return _allocate_output(output, parent)
-            except RenameCollision:
-                pass
     info = os.stat(output.name, dir_fd=parent, follow_symlinks=False)
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError(f"{output}: expected a real output folder")
@@ -561,7 +634,7 @@ def _require_saved_output(checkout: Path, output: Path, parent: int | None) -> N
 
 
 def _allocate_output(output: Path, parent: int) -> OutputIdentity:
-    from scripts.lib.session_move import RenameCollision, rename_exclusive
+    from scripts.lib.session_move import RenameCollision, publish_purge_allocation
 
     name = f".output-{uuid4().hex}"
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -577,7 +650,7 @@ def _allocate_output(output: Path, parent: int) -> OutputIdentity:
                 os.close(directory)
             # A sync failure can occur after the rename makes the output visible.
             try:
-                rename_exclusive(stage, output.name, parent, output.name)
+                publish_purge_allocation(stage, output.name, parent, output.name)
             except RenameCollision:
                 _discard_output_allocation(output, parent, name, stage, assigned)
                 raise
@@ -617,14 +690,24 @@ def _discard_output_allocation(output: Path, parent: int, name: str, stage: int,
 
 def ensure_output_folder(output: Path) -> None:
     """Create the output under the current parent without following links."""
-    _ = _ensure_output_folder(output)
-
-
-def _ensure_output_folder(output: Path, *, record_assignment: bool = False) -> OutputIdentity | None:
     for _attempt in range(2):
         with build_folder_lock.folder_parent(output, build_folders.build_root(), create=True) as parent:
             try:
-                assigned = _mkdir_output(output, parent, record_assignment=record_assignment)
+                _mkdir_output(output, parent)
+            except FileNotFoundError:
+                if build_folder_lock.parent_current(output, parent):
+                    raise
+                continue
+            if build_folder_lock.parent_current(output, parent):
+                return
+    raise FileNotFoundError(f"{output}: the build folder parent changed")
+
+
+def _ensure_output_folder(output: Path) -> OutputIdentity | None:
+    for _attempt in range(2):
+        with build_folder_lock.folder_parent(output, build_folders.build_root(), create=True) as parent:
+            try:
+                assigned = _mkdir_output_with_purge(output, parent)
             except FileNotFoundError:
                 if build_folder_lock.parent_current(output, parent):
                     raise
@@ -1056,23 +1139,18 @@ def end_landed(repo: Path, merge_branch: str) -> list[Ended | Kept]:
     return results
 
 
-LEGACY_RECOVERY_OUTPUT = "CLAUDE_LEGACY_RECOVERY_OUTPUT"
-
-
 def create_checkout(path: Path, source: Path,
                     branch: build_folders.NewWorktreeBranch | build_folders.ExistingWorktreeBranch,
                     layout: RecordedWorktreeOutput | UnassignedOutput, *,
                     owner: str = "", merge_branch: str = "", allow_empty: bool = False,
                     allow_existing: bool = False, fixed_base: bool = False,
                     use_recorded_branch: bool = False, record_adoption: bool = False,
-                    carry_envrc_permission: bool = False, record_assignment: bool = True) -> Path:
+                    carry_envrc_permission: bool = False) -> Path:
     """Finish a recorded checkout or make one through the shared allocator.
 
     Unit admission opts in to setting up and recording an existing checkout.
     """
     path = path.absolute()
-    # The resume child uses the same legacy allocation for this checkout.
-    record_assignment = record_assignment and os.environ.get(LEGACY_RECOVERY_OUTPUT) != str(path)
     repo = main_checkout(source)
     with move_lock():
         record = checkout_record(path)
@@ -1098,7 +1176,7 @@ def create_checkout(path: Path, source: Path,
                         raise ValueError(f"{path}: adoption requires a worktree output assignment")
                     output = checked_output(layout)
                     base = checkout_base(path, "HEAD")
-                    ensure_target_link(path, output, record_assignment=record_assignment)
+                    ensure_target_link(path, output)
                     record = new_record(path, branch.name, repo, base, owner, merge_branch)
                     write_record(replace(record, layout=layout))
                 return path
@@ -1110,7 +1188,7 @@ def create_checkout(path: Path, source: Path,
             updated = replace(record, repo=str(repo), owner=owner, merge_branch=merge_branch, layout=layout)
             if isinstance(layout, RecordedWorktreeOutput) and record.layout != layout:
                 output = checked_output(layout)
-                ensure_target_link(path, output, record_assignment=record_assignment)
+                ensure_target_link(path, output)
             if updated != record:
                 write_record(updated)
             return path
@@ -1132,7 +1210,85 @@ def create_checkout(path: Path, source: Path,
             record = replace(record, stage=MakeStage.MAKING)
             write_record(record)
         _finish_checkout(path, source, branch, replace(record, owner=owner, merge_branch=merge_branch),
-                         registered=registered, record_assignment=record_assignment)
+                         registered=registered)
+    if carry_envrc_permission:
+        _allow_copied_envrc(source, path)
+    return path
+
+
+
+def create_checkout_with_purge(path: Path, source: Path,
+                    branch: build_folders.NewWorktreeBranch | build_folders.ExistingWorktreeBranch,
+                    layout: RecordedWorktreeOutput | UnassignedOutput, *,
+                    owner: str = "", merge_branch: str = "", allow_empty: bool = False,
+                    allow_existing: bool = False, fixed_base: bool = False,
+                    use_recorded_branch: bool = False, record_adoption: bool = False,
+                    carry_envrc_permission: bool = False) -> Path:
+    """Finish a recorded checkout or make one through the shared allocator.
+
+    Unit admission opts in to setting up and recording an existing checkout.
+    """
+    path = path.absolute()
+    repo = main_checkout(source)
+    with move_lock():
+        record = checkout_record_with_generation(path)
+        exists = os.path.lexists(path)
+        if record is not None:
+            if (exists and isinstance(record.layout, UnassignedOutput) and isinstance(layout, RecordedWorktreeOutput)
+                    and _unfinished_move_at(path.resolve())):
+                raise FileExistsError(f"{path}: editable repository destination is occupied")
+            if Path(record.repo).resolve() != repo or (
+                    isinstance(record.layout, RecordedWorktreeOutput) and isinstance(layout, RecordedWorktreeOutput)
+                    and (record.layout.unit, record.layout.short_name) != (layout.unit, layout.short_name)):
+                raise FileExistsError(f"{path}: the saved worktree does not match this make")
+            if use_recorded_branch and record.stage is MakeStage.DONE and isinstance(branch, build_folders.NewWorktreeBranch):
+                branch = replace(branch, name=record.branch)
+            if record.branch != branch.name:
+                raise FileExistsError(f"{path}: the saved worktree branch does not match this make")
+        registered = registered_checkout(path, repo, branch.name) if exists else False
+        start = branch.start_point if isinstance(branch, build_folders.NewWorktreeBranch) else f"refs/heads/{branch.name}"
+        if record is None:
+            if registered and allow_existing:
+                if record_adoption:
+                    if not isinstance(layout, RecordedWorktreeOutput):
+                        raise ValueError(f"{path}: adoption requires a worktree output assignment")
+                    output = checked_output(layout)
+                    base = checkout_base(path, "HEAD")
+                    _ensure_target_link_with_purge(path, output)
+                    record = new_record(path, branch.name, repo, base, owner, merge_branch)
+                    write_record(replace(record, layout=layout))
+                return path
+            if exists and not (allow_empty and empty_checkout_path(path)):
+                raise FileExistsError(f"{path}: editable repository destination is occupied")
+            if isinstance(branch, build_folders.NewWorktreeBranch) and has_branch(repo, branch.name):
+                raise FileExistsError(f"{path}: worktree branch {branch.name} already exists")
+        elif record.stage is MakeStage.DONE and registered:
+            updated = replace(record, repo=str(repo), owner=owner, merge_branch=merge_branch, layout=layout)
+            if isinstance(layout, RecordedWorktreeOutput) and record.layout != layout:
+                output = checked_output(layout)
+                _ensure_target_link_with_purge(path, output)
+            if updated != record:
+                write_record(updated)
+            return path
+        if fixed_base and record is not None and record.base != checkout_base(source, start):
+            raise FileExistsError(f"{path}: the saved worktree has a different base")
+        if record is not None and record.stage is MakeStage.MAKING and record.layout != layout:
+            raise FileExistsError(f"{path}: the saved make has a different output")
+        if isinstance(layout, RecordedWorktreeOutput):
+            _ = checked_output(layout)
+        if record is None:
+            base = checkout_base(source, start)
+            record = replace(new_record(path, branch.name, repo, base, owner, merge_branch), layout=layout)
+        elif record.stage is MakeStage.DONE:
+            if exists:
+                raise FileExistsError(f"{path}: editable repository destination is occupied")
+            base = record.base if fixed_base else checkout_base(source, start)
+            record = replace(record, base=base, repo=str(repo), owner=owner, merge_branch=merge_branch, layout=layout)
+        if record.stage is MakeStage.DONE:
+            record = replace(record, stage=MakeStage.MAKING)
+            write_record(record)
+        _finish_checkout_with_purge(path, source, branch, replace(record, owner=owner, merge_branch=merge_branch),
+                         registered=registered)
     if carry_envrc_permission:
         _allow_copied_envrc(source, path)
     return path
@@ -1156,7 +1312,7 @@ def pending_checkout(path: Path, source: Path, branch: str) -> bool:
 
 def _finish_checkout(path: Path, source: Path,
                      branch: build_folders.NewWorktreeBranch | build_folders.ExistingWorktreeBranch,
-                     record: WorktreeRecord, *, registered: bool, record_assignment: bool) -> None:
+                     record: WorktreeRecord, *, registered: bool) -> None:
     """Finish a saved make without replacing its checkout."""
     repo = Path(record.repo)
     try:
@@ -1175,7 +1331,37 @@ def _finish_checkout(path: Path, source: Path,
                 build_folders.LinkedEditableRepository(path, source, branch, allow_empty=os.path.lexists(path)))
         layout = record.layout
         if isinstance(layout, RecordedWorktreeOutput):
-            ensure_target_link(path, layout.output, record_assignment=record_assignment)
+            ensure_target_link(path, layout.output)
+        write_record(replace(record, stage=MakeStage.DONE))
+    except (OSError, ValueError, Refused):
+        if os.path.lexists(path):
+            report_retained_folder(path, "checkout setup failed")
+        raise
+
+
+
+def _finish_checkout_with_purge(path: Path, source: Path,
+                     branch: build_folders.NewWorktreeBranch | build_folders.ExistingWorktreeBranch,
+                     record: WorktreeRecord, *, registered: bool) -> None:
+    """Finish a saved make without replacing its checkout."""
+    repo = Path(record.repo)
+    try:
+        if registered:
+            if git(path, "rev-parse", "HEAD").stdout.strip() != record.base:
+                raise ValueError(f"{path}: cannot verify the checkout from the interrupted make")
+        else:
+            tip = local_branch_tip(repo, record.branch)
+            if isinstance(tip, CheckedLocalTip):
+                if tip.sha != record.base:
+                    raise ValueError(f"{path}: the saved worktree branch changed")
+                branch = build_folders.ExistingWorktreeBranch(record.branch)
+            elif isinstance(branch, build_folders.NewWorktreeBranch):
+                branch = replace(branch, start_point=record.base)
+            _ = build_folders.create_build_folder(
+                build_folders.LinkedEditableRepository(path, source, branch, allow_empty=os.path.lexists(path)))
+        layout = record.layout
+        if isinstance(layout, RecordedWorktreeOutput):
+            _ensure_target_link_with_purge(path, layout.output)
         write_record(replace(record, stage=MakeStage.DONE))
     except (OSError, ValueError, Refused):
         if os.path.lexists(path):
@@ -1261,7 +1447,8 @@ def make(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot | 
         refusal = origin_branches.taken_refusal(source, branch, start, origin_branches.deadline())
         if refusal:
             raise Refused(1, f"make_worktree: {refusal}")
-    return create_checkout(path, source, build_folders.NewWorktreeBranch(branch, start),
+    create = create_checkout_with_purge if purge_policy() is PurgeMode.REMOVE else create_checkout
+    return create(path, source, build_folders.NewWorktreeBranch(branch, start),
                            output_record(repo, unit, short_name), owner=owner, merge_branch=merge_branch,
                            fixed_base=isinstance(snapshot, FrozenWorktreeSource), use_recorded_branch=True,
                            carry_envrc_permission=True)
@@ -1526,11 +1713,14 @@ class UnitFolderRename:
                 or (target.is_symlink() and target.readlink() == self.old_build / new.name)):
             layout: RecordedWorktreeOutput | UnassignedOutput = output_record(self.repo, self.new_unit, new.name)
             output = checked_output(layout)
-            ensure_target_link(new, output, record_assignment=True)
-            if record is not None and isinstance(record.layout, RecordedWorktreeOutput):
-                assigned = assigned_output_identity(old, record.layout.output)
-                if assigned is not None and assigned.matches(output):
-                    record_output_identity(new, output, assigned)
+            if purge_policy() is PurgeMode.REMOVE:
+                _ensure_target_link_with_purge(new, output)
+                if record is not None and isinstance(record.layout, RecordedWorktreeOutput):
+                    assigned = assigned_output_identity(old, record.layout.output)
+                    if assigned is not None and assigned.matches(output):
+                        record_output_identity(new, output, assigned)
+            else:
+                ensure_target_link(new, output)
         else:
             layout = UnassignedOutput()
         worktree_links.link_transcripts(old, new)
@@ -2064,10 +2254,15 @@ def _finish_worktree_move(journal: MoveJournal, *, protect: RenameGuard,
     elif move.output is MoveOutput.LIVE_UNIT:
         layout = output_record(move.repo, move.unit, move.short_name)
         output = checked_output(layout)
-        if has_backup_target and not os.path.lexists(target):
-            _link_with_previous_target(move.new, output, backup_target, record_assignment=True)
+        if purge_policy() is PurgeMode.REMOVE:
+            if has_backup_target and not os.path.lexists(target):
+                _link_with_purge_and_previous_target(move.new, output, backup_target)
+            else:
+                _ensure_target_link_with_purge(move.new, output)
+        elif has_backup_target and not os.path.lexists(target):
+            _link_with_previous_target(move.new, output, backup_target)
         else:
-            ensure_target_link(move.new, output, record_assignment=True)
+            ensure_target_link(move.new, output)
     else:
         if has_backup_target:
             report_retained_folder(backup_target, _EARLIER_CARGO_TARGET)
@@ -3337,8 +3532,11 @@ def _migration_process_use(path: Path, uses: tmp_sweep.ProcessUsesKnown | tmp_sw
     return ""
 
 
-def paths_overlap(first: Path, second: Path) -> bool:
+def _paths_overlap(first: Path, second: Path) -> bool:
     return first.is_relative_to(second) or second.is_relative_to(first)
+
+
+paths_overlap = _paths_overlap
 
 
 class FlatPathKind(Enum):
@@ -3594,7 +3792,7 @@ def next_flat(*, as_json: bool) -> None:
 
 
 def _migration_leases(folders: MigrationFolders, paths: tuple[Path, ...]) -> tuple[build_folders.HeldFolderLease, ...]:
-    if not any(paths_overlap(path, folders.build_root) for path in paths):
+    if not any(_paths_overlap(path, folders.build_root) for path in paths):
         return ()
     return tuple(lease for lease in build_folders.held_folder_leases()
                  if not lease.path.resolve().is_relative_to(folders.scratch))
@@ -3602,7 +3800,7 @@ def _migration_leases(folders: MigrationFolders, paths: tuple[Path, ...]) -> tup
 
 def _migration_lease_use(path: Path, leases: tuple[build_folders.HeldFolderLease, ...]) -> str:
     for lease in leases:
-        if paths_overlap(path, lease.path.resolve()):
+        if _paths_overlap(path, lease.path.resolve()):
             if isinstance(lease, build_folders.KnownFolderLease):
                 return f"kept: {lease.path.with_name(lease.path.name + '.lock')} held"
             return f"copy lease unverified at {lease.path}"
@@ -3636,7 +3834,7 @@ def _check_planned_clone_members(journal: MoveJournal) -> None:
 
 def _take_migration_locks(source: Path, folders: MigrationFolders, locks: ExitStack,
                           marks: scratch.BusyMarkScope, leased: set[Path], fds: list[int], *, create: bool) -> None:
-    covered = paths_overlap(source, folders.build_root) and not source.is_relative_to(folders.scratch)
+    covered = _paths_overlap(source, folders.build_root) and not source.is_relative_to(folders.scratch)
     copy = copy_record.numbered_copy_checkout(source) if covered else copy_record.OutsideNumberedCopy()
     lease_path = copy.resolve() if isinstance(copy, Path) else source
     if lease_path not in leased:
@@ -4014,7 +4212,7 @@ def _run_ssh(command: tuple[str, ...]) -> int:
         return subprocess.run(command, stdin=subprocess.DEVNULL, start_new_session=True, check=False).returncode
 
 
-def hold_idle_target(target: Path, held: ExitStack) -> frozenset[int] | str:
+def _hold_idle_target(target: Path, held: ExitStack) -> frozenset[int] | str:
     """Hold every Cargo lock in the target folder and give their descriptors, or give the lock that is held."""
     from scripts.lint import sweep
 
@@ -4034,6 +4232,9 @@ def hold_idle_target(target: Path, held: ExitStack) -> frozenset[int] | str:
     return frozenset(locks.held)
 
 
+hold_idle_target = _hold_idle_target
+
+
 def _switch_output(checkout: Path, output: Path, progress: MigrationProgress, *, dry_run: bool) -> bool:
     """Link the checkout's target to the output when no lock or process holds the target."""
     common = git_files.at(checkout).common_dir
@@ -4045,7 +4246,7 @@ def _switch_output(checkout: Path, output: Path, progress: MigrationProgress, *,
     with ExitStack() as held:
         if real:
             # The flocks come first: a cargo that waits on one keeps the lock file open, so the scan finds it.
-            locks = hold_idle_target(target, held)
+            locks = _hold_idle_target(target, held)
             if isinstance(locks, str):
                 progress.kept[checkout] = locks
                 return False
@@ -4084,7 +4285,8 @@ def _moved_output(checkout: Path, publication: MigrationPublication) -> Path | s
 def _link_output(checkout: Path, output: Path, *, save_existing: bool) -> str:
     """Move the target to the output and link it, or give the reason to keep the checkout."""
     try:
-        ensure_target_link(checkout, output, save_existing=save_existing, record_assignment=True)
+        link = _ensure_target_link_with_purge if purge_policy() is PurgeMode.REMOVE else ensure_target_link
+        link(checkout, output, save_existing=save_existing)
     except TargetReappeared as error:
         return f"rerun: a new {checkout / 'target'} appeared after the move; the earlier target is in {error.kept}"
     except (OSError, ValueError) as error:

@@ -40,6 +40,36 @@ class MakeStage(Enum):
     DONE = "done"
 
 
+class PurgeMode(Enum):
+    REPORT = "report"
+    REMOVE = "remove"
+
+
+@dataclass(frozen=True)
+class PolicyUnavailable:
+    reason: str
+
+
+def purge_policy() -> PurgeMode | PolicyUnavailable:
+    try:
+        settings = conf.read("build_folders")
+        if not isinstance(settings.settings, dict):
+            return PolicyUnavailable(f"{settings.source}: {settings.settings.reason}")
+        # A readable configuration without the key selects report mode.
+        enabled = settings.value("folders.purge_finished_worktrees", _parse_purge_switch,
+                                 default=False, recover_invalid=False)
+    except (OSError, ValueError) as error:
+        return PolicyUnavailable(str(error))
+    return PurgeMode.REMOVE if enabled else PurgeMode.REPORT
+
+
+def _parse_purge_switch(value: str) -> bool:
+    if value not in ("true", "false"):
+        raise ValueError("expected true or false")
+    return value == "true"
+
+
+
 @dataclass(frozen=True)
 class WorktreeRecord:
     version: int
@@ -52,10 +82,15 @@ class WorktreeRecord:
     made_at: str
     layout: RecordedWorktreeOutput | UnassignedOutput = UnassignedOutput()
     stage: MakeStage = MakeStage.DONE
-    generation: str = field(default="", repr=False)
+
+
+
+@dataclass(frozen=True)
+class WorktreeGenerationRecord(WorktreeRecord):
+    generation: str = field(kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
-        if self.generation and not re.fullmatch(r"[a-f0-9]{64}", self.generation):
+        if not re.fullmatch(r"[a-f0-9]{64}", self.generation):
             raise ValueError("invalid worktree generation")
 
 
@@ -275,8 +310,53 @@ def read_record(path: Path) -> WorktreeRecord:
     return WorktreeRecord(
         version=version, path=text_field("path"), branch=text_field("branch"), repo=text_field("repo"),
         base=text_field("base"), merge_branch=text_field("merge_branch"), owner=text_field("owner"),
-        made_at=text_field("made_at"), layout=layout, stage=stage,
-        generation=text_field("generation") if "generation" in fields else "")
+        made_at=text_field("made_at"), layout=layout, stage=stage)
+
+
+
+def read_record_with_generation(path: Path) -> WorktreeRecord:
+    try:
+        decoded = cast(object, json.loads(path.read_text()))
+    except ValueError as error:
+        raise ValueError(f"{path}: invalid worktree record: {error}") from error
+    if not isinstance(decoded, dict):
+        raise ValueError(f"{path}: worktree record must be an object")
+    fields = cast(dict[str, object], decoded)
+
+    def text_field(name: str) -> str:
+        value = fields.get(name)
+        if not isinstance(value, str):
+            raise ValueError(f"{path}: worktree record field {name!r} must be text")
+        return value
+
+    version = fields.get("version")
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise ValueError(f"{path}: worktree record field 'version' must be an integer")
+    try:
+        stage = MakeStage(fields.get("stage", MakeStage.DONE.value))
+    except ValueError as error:
+        raise ValueError(f"{path}: invalid worktree record field 'stage'") from error
+    layout: RecordedWorktreeOutput | UnassignedOutput = UnassignedOutput()
+    if {"unit", "short_name", "output"} & fields.keys():
+        unit, short_name, output = fields.get("unit"), fields.get("short_name"), fields.get("output")
+        if not isinstance(unit, str) or not isinstance(short_name, str) or not isinstance(output, str):
+            raise ValueError(f"{path}: incomplete worktree output record")
+        layout = RecordedWorktreeOutput(unit, short_name, Path(output))
+    record = WorktreeRecord(
+        version=version, path=text_field("path"), branch=text_field("branch"), repo=text_field("repo"),
+        base=text_field("base"), merge_branch=text_field("merge_branch"), owner=text_field("owner"),
+        made_at=text_field("made_at"), layout=layout, stage=stage)
+    if "generation" in fields:
+        key = text_field("generation")
+        if key:
+            return record_with_generation(record, key)
+    return record
+
+
+def record_with_generation(record: WorktreeRecord, key: str) -> WorktreeGenerationRecord:
+    return WorktreeGenerationRecord(record.version, record.path, record.branch, record.repo, record.base,
+                                    record.merge_branch, record.owner, record.made_at, record.layout,
+                                    record.stage, generation=key)
 
 
 def has_unit_word(owner: str, unit: str) -> bool:
@@ -296,6 +376,18 @@ def checkout_record(path: Path) -> WorktreeRecord | None:
     """Read the record for this checkout path if it exists."""
     try:
         value = read_record(record_file(path))
+    except FileNotFoundError:
+        return None
+    if value.path != str(path):
+        raise ValueError(f"{path}: worktree record names a different path")
+    return value
+
+
+
+def checkout_record_with_generation(path: Path) -> WorktreeRecord | None:
+    """Read the record for this checkout path if it exists."""
+    try:
+        value = read_record_with_generation(record_file(path))
     except FileNotFoundError:
         return None
     if value.path != str(path):

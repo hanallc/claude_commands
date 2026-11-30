@@ -637,7 +637,7 @@ def park_retirement(unit: StaffId, worktree: Path, retired: RetiredSession) -> N
         _ = write_parked(unit, replace(config, retired=retired, formatting=repository_formatting(worktree)))
 
 
-def restore_legacy(unit: StaffId, worktree: Path) -> None:
+def restore(unit: StaffId, worktree: Path) -> None:
     """Restore the live configuration and keep retirement facts until launch succeeds."""
     with writer_lock():
         live_path, saved_path = worktree / ".unit.toml", parked_path(unit)
@@ -653,7 +653,7 @@ def restore_legacy(unit: StaffId, worktree: Path) -> None:
 
 
 
-def restore(unit: StaffId, worktree: Path) -> None:
+def restore_with_purge(unit: StaffId, worktree: Path) -> None:
     """Restore the live configuration and keep retirement facts until launch succeeds."""
     with writer_lock():
         live_path, saved_path = worktree / ".unit.toml", parked_path(unit)

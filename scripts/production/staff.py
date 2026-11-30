@@ -246,13 +246,10 @@ def _location(machine: str, path: Path) -> None:
 class PresentWorktree:
     machine: str
     path: Path
-    generation: str = field(default="", kw_only=True)
     unknown_fields: dict[str, object] = field(default_factory=dict, kw_only=True, compare=False)
 
     def __post_init__(self) -> None:
         _location(self.machine, self.path)
-        if self.generation and not re.fullmatch(r"[a-f0-9]{64}", self.generation):
-            raise StaffRefused("invalid worktree generation")
 
 
 @dataclass(frozen=True)
@@ -276,13 +273,10 @@ class RemovedWorktree:
     machine: str
     path: Path
     branch: ParkedBranch | BranchUnrecorded = field(default_factory=BranchUnrecorded)
-    generation: str = field(default="", kw_only=True)
     unknown_fields: dict[str, object] = field(default_factory=dict, kw_only=True, compare=False)
 
     def __post_init__(self) -> None:
         _location(self.machine, self.path)
-        if self.generation and not re.fullmatch(r"[a-f0-9]{64}", self.generation):
-            raise StaffRefused("invalid worktree generation")
 
 
 @dataclass(frozen=True)
@@ -360,6 +354,26 @@ def _keep_location_fields[Location: PresentWorktree | RemovedWorktree | LiveDoc 
     if isinstance(current, (WorktreeUnfilled, DocUnfilled)):
         return new
     return replace(new, unknown_fields=current.unknown_fields)
+
+
+def worktree_generation(worktree: PresentWorktree | RemovedWorktree) -> str:
+    value = worktree.unknown_fields.get("generation", "")
+    if not isinstance(value, str) or (value and not re.fullmatch(r"[a-f0-9]{64}", value)):
+        raise StaffRefused("invalid worktree generation")
+    return value
+
+
+def worktree_with_generation[Location: PresentWorktree | RemovedWorktree](
+    worktree: Location, generation: str,
+) -> Location:
+    if generation and not re.fullmatch(r"[a-f0-9]{64}", generation):
+        raise StaffRefused("invalid worktree generation")
+    fields = {**worktree.unknown_fields}
+    if generation:
+        fields["generation"] = generation
+    else:
+        _ = fields.pop("generation", None)
+    return replace(worktree, unknown_fields=fields)
 
 
 WORKTREE_UNFILLED = WorktreeUnfilled()
@@ -577,11 +591,9 @@ class StaffRow:
         if not isinstance(self.worktree, WorktreeUnfilled):
             value["worktree"] = {**self.worktree.unknown_fields, "machine": self.worktree.machine, "path": str(self.worktree.path),
                                  "state": "present" if isinstance(self.worktree, PresentWorktree) else "removed"}
+        if isinstance(self.worktree, RemovedWorktree) and isinstance(self.worktree.branch, ParkedBranch):
             location = cast(dict[str, object], value["worktree"])
-            if self.worktree.generation:
-                location["generation"] = self.worktree.generation
-            if isinstance(self.worktree, RemovedWorktree) and isinstance(self.worktree.branch, ParkedBranch):
-                location["branch"] = self.worktree.branch.value
+            location["branch"] = self.worktree.branch.value
         if not isinstance(self.doc, DocUnfilled):
             value["doc"] = {**self.doc.unknown_fields, "machine": self.doc.machine, "path": str(self.doc.path),
                             "state": "live" if isinstance(self.doc, LiveDoc) else "wrapped"}
@@ -712,17 +724,12 @@ def _row_locations(kind: str, fields: dict[str, object]) -> tuple[PresentWorktre
         machine, path, state = (location.get(item) for item in ("machine", "path", "state"))
         if not isinstance(machine, str) or not isinstance(path, str):
             raise StaffUnreadable(f"invalid {key} location")
-        known = required | {"generation"} if key == "worktree" else required
-        if key == "worktree" and state == "removed":
-            known.add("branch")
+        known = required | {"branch"} if key == "worktree" and state == "removed" else required
         unknown_fields = _unknown_fields(location, known)
         try:
             if key == "worktree" and state in ("present", "removed"):
-                generation = location.get("generation", "")
-                if not isinstance(generation, str):
-                    raise StaffUnreadable("worktree.generation must be a string")
                 if state == "present":
-                    worktree = PresentWorktree(machine, Path(path), generation=generation, unknown_fields=unknown_fields)
+                    worktree = PresentWorktree(machine, Path(path), unknown_fields=unknown_fields)
                 else:
                     branch: ParkedBranch | BranchUnrecorded = BranchUnrecorded()
                     if "branch" in location:
@@ -730,7 +737,7 @@ def _row_locations(kind: str, fields: dict[str, object]) -> tuple[PresentWorktre
                         if not isinstance(raw_branch, str):
                             raise StaffUnreadable("worktree.branch must be a string")
                         branch = ParkedBranch(raw_branch)
-                    worktree = RemovedWorktree(machine, Path(path), branch, generation=generation, unknown_fields=unknown_fields)
+                    worktree = RemovedWorktree(machine, Path(path), branch, unknown_fields=unknown_fields)
             elif key == "doc" and state in ("live", "wrapped"):
                 doc = LiveDoc(machine, Path(path), unknown_fields=unknown_fields) if state == "live" else WrappedDoc(machine, Path(path), unknown_fields=unknown_fields)
             else:
@@ -2597,8 +2604,7 @@ def publish_native_ids(expected: StaffSnapshot, identities: Mapping[StaffId, Sta
 def restore_unit(staff_id: StaffId, worktree: PresentWorktree) -> StaffRow:
     """Reactivate the retained unit in place, preserving its identity and parent."""
     if not is_owner():
-        generation = ["--generation", worktree.generation] if worktree.generation else []
-        return _remote_row(["restore-unit", staff_id, "--machine", worktree.machine, "--path", str(worktree.path), *generation])
+        return _remote_row(["restore-unit", staff_id, "--machine", worktree.machine, "--path", str(worktree.path)])
 
     def edit(rows: list[StaffRow], pending: set[StaffId]) -> StaffRow:
         existing = _required(rows, staff_id)
@@ -2610,6 +2616,29 @@ def restore_unit(staff_id: StaffId, worktree: PresentWorktree) -> StaffRow:
             raise StaffRefused(f"{existing.name}: restore worktree conflicts with retained location")
         pending.discard(staff_id)
         restored = replace(existing, worktree=_keep_location_fields(worktree, existing.worktree))
+        rows[rows.index(existing)] = restored
+        return restored
+
+    return _record_transaction(edit)
+
+
+def restore_unit_with_generation(staff_id: StaffId, worktree: PresentWorktree) -> StaffRow:
+    """Reactivate the retained unit in place, preserving its identity and parent."""
+    if not is_owner():
+        return _remote_row(["restore-unit-with-generation", staff_id, "--machine", worktree.machine,
+                            "--path", str(worktree.path), "--generation", worktree_generation(worktree)])
+
+    def edit(rows: list[StaffRow], pending: set[StaffId]) -> StaffRow:
+        existing = _required(rows, staff_id)
+        if existing.kind != "unit":
+            raise StaffRefused("restore-unit requires a unit")
+        if isinstance(existing.worktree, WorktreeUnfilled):
+            raise StaffRefused(f"{existing.name}: staff worktree is unfilled")
+        if (existing.worktree.machine, existing.worktree.path) != (worktree.machine, worktree.path):
+            raise StaffRefused(f"{existing.name}: restore worktree conflicts with retained location")
+        pending.discard(staff_id)
+        restored = replace(existing, worktree=worktree_with_generation(
+            _keep_location_fields(worktree, existing.worktree), worktree_generation(worktree)))
         rows[rows.index(existing)] = restored
         return restored
 
@@ -2771,10 +2800,39 @@ def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
                   if isinstance(worktree, RemovedWorktree) and isinstance(worktree.branch, ParkedBranch) else [])
         if isinstance(expected, RemovedWorktree) and isinstance(expected.branch, ParkedBranch):
             previous.extend(("--expected-branch", expected.branch.value))
-        generation = ["--generation", worktree.generation] if worktree.generation else []
-        if not isinstance(expected, WorktreeUnfilled) and expected.generation:
-            previous.extend(("--expected-generation", expected.generation))
         return _remote_row(["set-worktree", unit, "--machine", worktree.machine, "--path", str(worktree.path),
+                            "--state", "present" if isinstance(worktree, PresentWorktree) else "removed", *branch, *previous])
+
+    def edit(rows: list[StaffRow]) -> StaffRow:
+        row = _required(rows, unit)
+        if row.kind not in ("unit", "producer"):
+            raise StaffRefused("set-worktree requires a unit or producer")
+        if row.worktree == worktree:
+            return row
+        if row.worktree != expected:
+            raise StaffRefused(f"{unit}: worktree differs from the expected value {expected!r}; found {row.worktree!r}")
+        changed = replace(row, worktree=_keep_location_fields(worktree, row.worktree))
+        rows[rows.index(row)] = changed
+        return changed
+
+    return _transaction(edit)
+
+
+def set_worktree_with_generation(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
+                 expected: PresentWorktree | RemovedWorktree | WorktreeUnfilled) -> StaffRow:
+    """Set one unit's worktree through the existing owner transaction."""
+    if not is_owner():
+        previous = (["--expected-state", "unfilled"] if isinstance(expected, WorktreeUnfilled) else
+                    ["--expected-state", "present" if isinstance(expected, PresentWorktree) else "removed",
+                     "--expected-machine", expected.machine, "--expected-path", str(expected.path)])
+        branch = (["--branch", worktree.branch.value]
+                  if isinstance(worktree, RemovedWorktree) and isinstance(worktree.branch, ParkedBranch) else [])
+        if isinstance(expected, RemovedWorktree) and isinstance(expected.branch, ParkedBranch):
+            previous.extend(("--expected-branch", expected.branch.value))
+        generation = ["--generation", worktree_generation(worktree)]
+        if not isinstance(expected, WorktreeUnfilled) and (key := worktree_generation(expected)):
+            previous.extend(("--expected-generation", key))
+        return _remote_row(["set-worktree-with-generation", unit, "--machine", worktree.machine, "--path", str(worktree.path),
                             "--state", "present" if isinstance(worktree, PresentWorktree) else "removed",
                             *branch, *generation, *previous])
 
@@ -2783,15 +2841,15 @@ def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
         if row.kind not in ("unit", "producer"):
             raise StaffRefused("set-worktree requires a unit or producer")
         current = row.worktree
-        desired = worktree
-        if (not desired.generation and not isinstance(current, WorktreeUnfilled)
-                and (desired.machine, desired.path) == (current.machine, current.path)):
-            desired = replace(desired, generation=current.generation)
-        if current == desired:
+        current_key = "" if isinstance(current, WorktreeUnfilled) else worktree_generation(current)
+        expected_key = "" if isinstance(expected, WorktreeUnfilled) else worktree_generation(expected)
+        desired_key = worktree_generation(worktree)
+        if current == worktree and current_key == desired_key:
             return row
-        if current != expected:
-            raise StaffRefused(f"{unit}: worktree differs from the expected value {expected!r}; found {current!r}")
-        changed = replace(row, worktree=_keep_location_fields(desired, current))
+        if current != expected or current_key != expected_key:
+            raise StaffRefused(f"{unit}: worktree or generation differs from the expected value")
+        desired = worktree_with_generation(_keep_location_fields(worktree, current), desired_key)
+        changed = replace(row, worktree=desired)
         rows[rows.index(row)] = changed
         return changed
 
@@ -3055,7 +3113,12 @@ def _retain_retired(rows: list[StaffRow], row: StaffRow) -> bool:
     if any(child.kind == "worker" and child.parent == ReportsTo(row.id) for child in rows):
         return False
     if row.kind == "unit":
-        return isinstance(row.worktree, RemovedWorktree)
+        if isinstance(row.worktree, WorktreeUnfilled):
+            print(f"staff: keeping {row.id}: worktree is unfilled", file=sys.stderr)
+            return False
+        changed = replace(row, worktree=_keep_location_fields(
+            row.worktree if isinstance(row.worktree, RemovedWorktree) else
+            RemovedWorktree(row.worktree.machine, row.worktree.path), row.worktree))
     elif row.kind == "showrunner":
         if any(child.kind == "unit" and child.parent == ReportsTo(row.id)
                and not isinstance(child.worktree, RemovedWorktree) for child in rows):
@@ -3104,6 +3167,31 @@ def retire_pending() -> tuple[StaffId, ...]:
         for staff_id in ordered:
             row = _row_by_id(rows, staff_id)
             if row is not None:
+                if not _retain_retired(rows, row):
+                    continue
+            pending.remove(staff_id)
+        return tuple(sorted(pending))
+
+    return _record_transaction(edit)
+
+
+def retire_pending_with_purge() -> tuple[StaffId, ...]:
+    """Retire unheld units before showrunners, returning the remaining ids."""
+    if not is_owner():
+        value = _remote(["retire-pending-with-purge"])
+        if not isinstance(value, list) or any(not isinstance(item, str) or not _valid_id(item)
+                                               for item in cast(list[object], value)):
+            raise StaffUnreadable("invalid pending retirement ids")
+        return tuple(StaffId(item) for item in cast(list[str], value))
+
+    def edit(rows: list[StaffRow], pending: set[StaffId]) -> tuple[StaffId, ...]:
+        ordered = sorted(pending, key=lambda key: (0 if (row := _row_by_id(rows, key)) is None
+                                                     or row.kind == "unit" else 1, key))
+        for staff_id in ordered:
+            row = _row_by_id(rows, staff_id)
+            if row is not None:
+                if row.kind == "unit" and not isinstance(row.worktree, RemovedWorktree):
+                    continue
                 if not _retain_retired(rows, row):
                     continue
             pending.remove(staff_id)
@@ -3359,7 +3447,11 @@ def _parser() -> argparse.ArgumentParser:
     _ = restore_parser.add_argument("target")
     _ = restore_parser.add_argument("--machine", required=True)
     _ = restore_parser.add_argument("--path", required=True)
-    _ = restore_parser.add_argument("--generation", default="")
+    restore_generation_parser = verbs.add_parser("restore-unit-with-generation", help=argparse.SUPPRESS)
+    _ = restore_generation_parser.add_argument("target")
+    _ = restore_generation_parser.add_argument("--machine", required=True)
+    _ = restore_generation_parser.add_argument("--path", required=True)
+    _ = restore_generation_parser.add_argument("--generation", required=True)
     rename_parser = verbs.add_parser("rename", help=argparse.SUPPRESS)
     _ = rename_parser.add_argument("target")
     _ = rename_parser.add_argument("--name", required=True)
@@ -3375,22 +3467,25 @@ def _parser() -> argparse.ArgumentParser:
     defer_parser = verbs.add_parser("defer-retire", help=argparse.SUPPRESS)
     _ = defer_parser.add_argument("ids", nargs="*")
     pending_parser = verbs.add_parser("retire-pending", help=argparse.SUPPRESS)
+    purge_pending_parser = verbs.add_parser("retire-pending-with-purge", help=argparse.SUPPRESS)
     location_parsers: list[argparse.ArgumentParser] = []
-    for command, states in (("set-worktree", ("present", "removed")), ("set-doc", ("live", "wrapped")),
+    for command, states in (("set-worktree", ("present", "removed")),
+                            ("set-worktree-with-generation", ("present", "removed")), ("set-doc", ("live", "wrapped")),
                             ("verify-doc-change", ("live", "wrapped", "unfilled"))):
         location_parser = verbs.add_parser(command)
         _ = location_parser.add_argument("target")
         _ = location_parser.add_argument("--machine", required=command != "verify-doc-change", default="")
         _ = location_parser.add_argument("--path", required=command != "verify-doc-change", default="")
         _ = location_parser.add_argument("--state", required=True, choices=states)
-        if command == "set-worktree":
+        if command in ("set-worktree", "set-worktree-with-generation"):
             _ = location_parser.add_argument("--expected-state", required=True, choices=("unfilled", "present", "removed"))
             _ = location_parser.add_argument("--expected-machine", default="")
             _ = location_parser.add_argument("--expected-path", default="")
             _ = location_parser.add_argument("--branch", default="")
             _ = location_parser.add_argument("--expected-branch", default="")
-            _ = location_parser.add_argument("--generation", default="")
-            _ = location_parser.add_argument("--expected-generation", default="")
+            if command == "set-worktree-with-generation":
+                _ = location_parser.add_argument("--generation", required=True)
+                _ = location_parser.add_argument("--expected-generation", default="")
         else:
             _ = location_parser.add_argument("--expected-state", choices=("unfilled", "live", "wrapped"), default="")
             _ = location_parser.add_argument("--expected-machine", default="")
@@ -3398,7 +3493,8 @@ def _parser() -> argparse.ArgumentParser:
             if command == "verify-doc-change":
                 _ = location_parser.add_argument("--conditional", action="store_true")
         location_parsers.append(location_parser)
-    for verb in (*location_parsers, show, get, add, restore_parser, rename_parser, move_parser, retire_parser, apply_parser, defer_parser, pending_parser):
+    for verb in (*location_parsers, show, get, add, restore_parser, restore_generation_parser,
+                 rename_parser, move_parser, retire_parser, apply_parser, defer_parser, pending_parser, purge_pending_parser):
         _ = verb.add_argument("--json", action="store_true")
     return parser
 
@@ -3473,19 +3569,28 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
                                  SessionHome(Path(arguments.home).absolute()),
                                  PresentWorktree(arguments.machine, Path(arguments.path)))
     if arguments.verb == "set-worktree":
-        worktree = (PresentWorktree(arguments.machine, Path(arguments.path), generation=arguments.generation)
-                    if arguments.state == "present"
+        worktree = (PresentWorktree(arguments.machine, Path(arguments.path)) if arguments.state == "present"
                     else RemovedWorktree(arguments.machine, Path(arguments.path),
-                                         ParkedBranch(arguments.branch) if arguments.branch else BranchUnrecorded(),
-                                         generation=arguments.generation))
+                                         ParkedBranch(arguments.branch) if arguments.branch else BranchUnrecorded()))
         expected = (WorktreeUnfilled() if arguments.expected_state == "unfilled" else
-                    PresentWorktree(arguments.expected_machine, Path(arguments.expected_path),
-                                    generation=arguments.expected_generation)
+                    PresentWorktree(arguments.expected_machine, Path(arguments.expected_path))
                     if arguments.expected_state == "present" else
                     RemovedWorktree(arguments.expected_machine, Path(arguments.expected_path),
-                                    ParkedBranch(arguments.expected_branch) if arguments.expected_branch else BranchUnrecorded(),
-                                    generation=arguments.expected_generation))
+                                    ParkedBranch(arguments.expected_branch) if arguments.expected_branch else BranchUnrecorded()))
         return set_worktree(StaffId(arguments.target), worktree, expected=expected)
+    if arguments.verb == "set-worktree-with-generation":
+        worktree = (PresentWorktree(arguments.machine, Path(arguments.path)) if arguments.state == "present"
+                    else RemovedWorktree(arguments.machine, Path(arguments.path),
+                                         ParkedBranch(arguments.branch) if arguments.branch else BranchUnrecorded()))
+        expected = (WorktreeUnfilled() if arguments.expected_state == "unfilled" else
+                    PresentWorktree(arguments.expected_machine, Path(arguments.expected_path))
+                    if arguments.expected_state == "present" else
+                    RemovedWorktree(arguments.expected_machine, Path(arguments.expected_path),
+                                    ParkedBranch(arguments.expected_branch) if arguments.expected_branch else BranchUnrecorded()))
+        if not isinstance(expected, WorktreeUnfilled):
+            expected = worktree_with_generation(expected, arguments.expected_generation)
+        return set_worktree_with_generation(StaffId(arguments.target),
+                                            worktree_with_generation(worktree, arguments.generation), expected=expected)
     if arguments.verb == "set-doc":
         doc = (LiveDoc(arguments.machine, Path(arguments.path)) if arguments.state == "live"
                else WrappedDoc(arguments.machine, Path(arguments.path)))
@@ -3494,6 +3599,8 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
         return defer_retire(tuple(StaffId(value) for value in arguments.ids))
     if arguments.verb == "retire-pending":
         return retire_pending()
+    if arguments.verb == "retire-pending-with-purge":
+        return retire_pending_with_purge()
     if arguments.verb == "ensure":
         assert arguments.kind is not None
         # The record decoder owns the location JSON boundary and wrong-kind checks.
@@ -3514,8 +3621,10 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
         return change_director(StaffId(arguments.target), UnitRole(arguments.name, StaffId(arguments.parent),
                                PresentWorktree(arguments.machine, Path(arguments.path)), arguments.unit_type or "direct"))
     if arguments.verb == "restore-unit":
-        return restore_unit(StaffId(arguments.target), PresentWorktree(arguments.machine, Path(arguments.path),
-                                                                        generation=arguments.generation))
+        return restore_unit(StaffId(arguments.target), PresentWorktree(arguments.machine, Path(arguments.path)))
+    if arguments.verb == "restore-unit-with-generation":
+        return restore_unit_with_generation(StaffId(arguments.target), worktree_with_generation(
+            PresentWorktree(arguments.machine, Path(arguments.path)), arguments.generation))
     if arguments.verb == "rename":
         return rename(StaffId(arguments.target), arguments.name)
     if arguments.verb == "move":

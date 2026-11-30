@@ -790,7 +790,9 @@ def ensure_worktree(request: UnitLaunch) -> None:
     word = build_folders.repo_word(production.checkout)
     layout = worktrees.unit_checkout_output(worktree, word, request.identity.unit)
     try:
-        _ = worktrees.create_checkout(
+        create = (worktrees.create_checkout_with_purge
+                  if worktree_records.purge_policy() is worktree_records.PurgeMode.REMOVE else worktrees.create_checkout)
+        _ = create(
             worktree, production.checkout, build_folders.NewWorktreeBranch(request.branch, production.merge_branch),
             layout, owner=request.identity.unit, merge_branch=production.merge_branch,
             allow_existing=True, record_adoption=True)

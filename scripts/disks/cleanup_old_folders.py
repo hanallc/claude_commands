@@ -423,7 +423,6 @@ class CleanupBounds:
     repositories: frozenset[str]
     gate: Path | GateRootNotSelected = GateRootNotSelected.NOT_SELECTED
     gate_device: int | GateDeviceUnavailable = GateDeviceUnavailable.UNKNOWN
-    assigned_output: Path | None = None
 
     def is_gate_child(self, path: Path) -> bool:
         return path.parent == self.gate
@@ -496,13 +495,21 @@ class CleanupBounds:
         return path.is_relative_to(self.build) and any(self.is_model_folder(part) for part in (path, *path.parents))
 
     def is_model_folder(self, path: Path) -> bool:
-        if path == self.assigned_output:
-            return False
         form = build_folders.parse_resolved_form(path, self.build)
         return isinstance(form, (
             build_folders.BuildCopy, build_folders.MainOutput, build_folders.CiOutput,
             build_folders.WorktreeOutput,
         )) and form.repo in self.repositories
+
+
+
+@dataclass(frozen=True)
+class PurgeCleanupBounds(CleanupBounds):
+    assigned_output: Path = field(kw_only=True)
+
+    @override
+    def is_model_folder(self, path: Path) -> bool:
+        return path != self.assigned_output and super().is_model_folder(path)
 
 
 @dataclass(frozen=True)
@@ -739,6 +746,105 @@ def _extended_attributes(parent: int, name: str, path: Path, info: os.stat_resul
 
 
 def inspect_cleanup_tree(checked: CheckedCleanup,
+                         entries: dict[Path, CleanupEntry] | Snapshot = Snapshot.PREVIEW, *,
+                         mode: CleanupMode = CleanupMode.STANDARD) -> CleanupTree:
+    """Measure the tree and record each entry without following links."""
+    fingerprint = hashlib.sha256()
+    gate = checked.bounds.is_gate_child(checked.path)
+    moving = mode is CleanupMode.MOVE_GATE_GIT
+    source_fingerprint = NoSourceFingerprint.GATE_FOLDER if gate else hashlib.sha256()
+    inodes: set[removal_guard.Identity] = set()
+    lease_owners: list[Path] = []
+    size = 0
+    newest_ns = checked.info.st_mtime_ns
+    gate_issue = ""
+    uid = os.geteuid()
+    git = CleanupGit.NONE
+    dot_git = checked.path / ".git"
+
+    def visit(parent: int, name: str, path: Path) -> None:
+        nonlocal size, git, newest_ns, gate_issue
+        checked.bounds.require_walk(path)
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        stamp = entry_stamp(info)
+        newest_ns = max(newest_ns, stamp.modified_ns)
+        if gate:
+            if path.name == "run.json":
+                gate_issue = GATE_RECOVERY
+            elif not gate_issue and stamp.uid != uid:
+                gate_issue = GATE_OTHER_OWNER
+            elif not gate_issue and not (stat.S_ISDIR(stamp.mode) or stat.S_ISREG(stamp.mode)
+                                         or (moving and (stat.S_ISLNK(stamp.mode) or stat.S_ISFIFO(stamp.mode)))):
+                issue = "contains a socket or device" if moving else "contains a link or an unknown entry type"
+                gate_issue = f"{issue}: {path}"
+            elif (not gate_issue and not stat.S_ISDIR(stamp.mode)
+                  and path.parts[-3:] == ("objects", "info", "alternates")):
+                gate_issue = GATE_ALTERNATES
+        evidence = json.dumps((str(path.relative_to(checked.path)), stamp)).encode()
+        fingerprint.update(evidence)
+        in_git = path.is_relative_to(dot_git)
+        if not in_git and not isinstance(source_fingerprint, NoSourceFingerprint):
+            source_fingerprint.update(evidence)
+        key = removal_guard.identity(info)
+        if key not in inodes:
+            size += info.st_blocks * 512
+            inodes.add(key)
+        if path != checked.path and path.name.endswith(".lease.json"):
+            owner = path.name.removesuffix(".lease.json")
+            if owner not in ("", ".", ".."):
+                lease_owners.append(path.with_name(owner))
+        names: tuple[str, ...] = ()
+        if stat.S_ISDIR(info.st_mode):
+            if checked.bounds.is_model_folder(path):
+                raise removal_guard.ChangedEntry(f"contains a model folder: {path}")
+            if gate and moving and stamp.mode & 0o300 != 0o300:
+                raise removal_guard.ChangedEntry(f"{path}: directory needs write and search permission")
+            descriptor = os.open(name, removal_guard.DIRECTORY_FLAGS, dir_fd=parent)
+            try:
+                if info.st_dev != checked.info.st_dev or removal_guard.mount_id(descriptor) != checked.mount:
+                    raise removal_guard.Refused(removal_guard.RefusalReason.MOUNT, str(path))
+                if entry_stamp(os.fstat(descriptor)) != stamp:
+                    raise removal_guard.ChangedEntry("folder changed during assessment")
+                names = tuple(sorted(os.listdir(descriptor)))
+                if git is not CleanupGit.PROTECTED and not in_git and git_metadata(names):
+                    bare = BARE_GIT_NAMES.issubset(name.casefold() for name in names)
+                    git = (CleanupGit.CHECKOUT if not gate and path == checked.path and ".git" in names and not bare
+                           else CleanupGit.PROTECTED)
+                for child in names:
+                    visit(descriptor, child, path / child)
+                if entry_stamp(os.fstat(descriptor)) != stamp:
+                    raise removal_guard.ChangedEntry("folder changed during assessment")
+            finally:
+                os.close(descriptor)
+        elif gate and isinstance(entries, dict) and sys.platform == "linux":
+            regular_payload = stat.S_ISREG(info.st_mode) and not (moving and path.name.casefold() == ".git")
+            flags = os.O_RDONLY | os.O_NONBLOCK if regular_payload else os.O_PATH
+            descriptor = os.open(name, flags | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                if info.st_dev != checked.info.st_dev or removal_guard.mount_id(descriptor) != checked.mount:
+                    raise removal_guard.Refused(removal_guard.RefusalReason.MOUNT, str(path))
+                if entry_stamp(os.fstat(descriptor)) != stamp:
+                    raise removal_guard.ChangedEntry("entry changed during assessment")
+            finally:
+                os.close(descriptor)
+        if isinstance(entries, dict):
+            link = (Path(os.readlink(name, dir_fd=parent))
+                    if stat.S_ISLNK(info.st_mode) and checked.path.name.startswith(SAVED_TARGET_PREFIX)
+                    else LinkNotRead.NO_DESTINATION)
+            entries[path] = CleanupEntry(stamp, names, link)
+        if entry_stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)) != stamp:
+            raise removal_guard.ChangedEntry("entry changed during assessment")
+
+    checked.recheck()
+    visit(checked.parent, checked.name, checked.path)
+    checked.recheck()
+    source = (source_fingerprint if isinstance(source_fingerprint, NoSourceFingerprint)
+              else source_fingerprint.hexdigest())
+    return CleanupTree(fingerprint.hexdigest(), size, git, tuple(lease_owners), source, newest_ns, gate_issue)
+
+
+
+def inspect_purge_tree(checked: CheckedCleanup,
                          entries: dict[Path, CleanupEntry] | Snapshot = Snapshot.PREVIEW, *,
                          mode: CleanupMode = CleanupMode.STANDARD, root_ctime: int | None = None,
                          verify_attributes: bool = False) -> CleanupTree:
@@ -2967,6 +3073,20 @@ def remove_reviewed_entries(checked: removal_guard.CheckedCleanupPath, approval:
         check_protected_masks()
 
     removal_guard.remove_cleanup(checked, approval, *additional, before_delete=final_check)
+
+
+
+def remove_reviewed_purge_entries(checked: removal_guard.CheckedCleanupPath, approval: removal_guard.ApprovedCleanup,
+                            *additional: removal_guard.CleanupTarget,
+                            before_delete: Callable[[], None] | None = None) -> None:
+    check_protected_masks()
+
+    def final_check() -> None:
+        if before_delete is not None:
+            before_delete()
+        check_protected_masks()
+
+    removal_guard.remove_purge_cleanup(checked, approval, *additional, before_delete=final_check)
 
 
 def remove_git(checked: CheckedCleanup, tree: CleanupTree, reviewed: GitCleanupReview, fds: Sequence[int],

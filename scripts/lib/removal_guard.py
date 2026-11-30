@@ -381,9 +381,15 @@ def read(*, mount_reader: Callable[[], tuple[Path, ...]] | None = None,
             raise Refused(RefusalReason.INVALID_ROOT, str(top))
     except (OSError, RuntimeError, ValueError) as error:
         raise Refused(RefusalReason.UNVERIFIED_PATH, str(error)) from error
+    if mount_reader is None:
+        if sys.platform == "darwin":
+            mount_reader = _mac_mount_points
+        elif sys.platform == "linux":
+            mount_reader = _linux_mount_points
+        else:
+            raise Refused(RefusalReason.UNAVAILABLE_MOUNTS, sys.platform)
     return RemovalGuard(home, resolved, identity(info), protected,
-                        tuple(form for _, form in setting.value), names or known_names(),
-                        mount_snapshot(mount_reader or platform_mount_points))
+                        tuple(form for _, form in setting.value), names or known_names(), mount_snapshot(mount_reader))
 
 
 class BuildRemoval(Enum):
@@ -433,6 +439,11 @@ class RemovalProgress:
 class ApprovedCleanup:
     entries: Mapping[Path, ApprovedCleanupEntry]
     kind: CleanupRemoval
+
+
+
+@dataclass(frozen=True)
+class ApprovedPurgeCleanup(ApprovedCleanup):
     progress: RemovalProgress | None = None
     hold: Callable[[], None] | None = None
 
@@ -588,13 +599,27 @@ def remove_cleanup(checked: CheckedCleanupPath, approval: ApprovedCleanup, *addi
     """Remove the exact entries approved for cleanup."""
     if any(isinstance(item, ProvedCopyCleanup) for item in (approval, *(target.approval for target in additional))):
         raise ChangedEntry("a copy proof requires removal with an approved move target")
+    _remove(checked, approval, None, mode=RemovalPass.CHECK)
+    for target in additional:
+        _remove(target.checked, target.approval, None, mode=RemovalPass.CHECK)
+    if before_delete is not None:
+        before_delete()
+    _delete_cleanup_entries(checked, approval, additional)
+
+
+
+def remove_purge_cleanup(checked: CheckedCleanupPath, approval: ApprovedCleanup, *additional: CleanupTarget,
+                   before_delete: Callable[[], None] | None = None) -> None:
+    """Remove the exact entries approved for cleanup."""
+    if any(isinstance(item, ProvedCopyCleanup) for item in (approval, *(target.approval for target in additional))):
+        raise ChangedEntry("a copy proof requires removal with an approved move target")
     check_cleanup(checked, approval, *additional)
     if before_delete is not None:
         before_delete()
     checked.recheck()
     for target in additional:
         target.checked.recheck()
-    _delete_cleanup_entries(checked, approval, additional)
+    _delete_purge_entries(checked, approval, additional)
 
 
 def check_cleanup(checked: CheckedCleanupPath, approval: ApprovedCleanup, *additional: CleanupTarget) -> None:
@@ -621,6 +646,24 @@ def _delete_cleanup_entries(checked: CheckedCleanupPath, approval: ApprovedClean
         raise
 
 
+
+def _delete_purge_entries(checked: CheckedCleanupPath, approval: ApprovedCleanup | ProvedCopyCleanup,
+                            additional: tuple[CleanupTarget, ...]) -> None:
+    deleted: list[Path] = []
+
+    def record(path: str, _info: os.stat_result) -> None:
+        deleted.append(Path(path))
+
+    try:
+        _remove_for_purge(checked, approval, record)
+        for target in additional:
+            _remove_for_purge(target.checked, target.approval, record)
+    except (OSError, Refused) as error:
+        if deleted:
+            raise PartialCleanup(error, deleted) from error
+        raise
+
+
 def _matches_cleanup_stamp(expected: tuple[int, ...], info: os.stat_result, unlinked: int) -> bool:
     current = _stamp(info)
     if unlinked:
@@ -633,12 +676,122 @@ def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanu
             account: Callable[[str, os.stat_result], None] | None, *, mode: RemovalPass = RemovalPass.DELETE) -> None:
     """Remove the checked entry below the held parent descriptor."""
     checked.recheck()
-    if mode is RemovalPass.DELETE and isinstance(approval, ApprovedCleanup) and approval.hold is not None:
+    cleanup = isinstance(approval, (ApprovedCleanup, ProvedCopyCleanup))
+    copied = isinstance(approval, ProvedCopyCleanup)
+    saved_git = (isinstance(approval, ApprovedCleanup) and approval.kind is CleanupRemoval.SAVED_CHECKOUT)
+    if isinstance(approval, ProvedCopyCleanup) and approval.source != checked.path:
+        raise ChangedEntry("the copy proof names a different source")
+    parents: list[tuple[int, str, Identity]] = []
+    unlinked: dict[Identity, int] = {}
+
+    def check_position() -> None:
+        checked.recheck()
+        for parent, name, key in parents:
+            require_identity(parent, name, key)
+
+    def visit(parent: int, name: str, path: Path, before: os.stat_result) -> None:
+        key = identity(before)
+        if (isinstance(approval, ProvedCopyCleanup) and path.name.casefold() == ".git"
+                and not stat.S_ISDIR(before.st_mode)):
+            if (not stat.S_ISREG(before.st_mode)
+                    or CheckedGitFile.from_stat(path, before) not in approval.checked_git_files):
+                raise ChangedEntry("holds Git work")
+        if not isinstance(approval, BuildRemoval):
+            expected = approval.entries.get(path)
+            if expected is None or not _matches_cleanup_stamp(expected.stamp, before, unlinked.get(key, 0)):
+                raise ChangedEntry(f"entry changed before removal: {path}")
+        if key[0] != checked.info.st_dev:
+            raise Refused(RefusalReason.MOUNT, str(path))
+        if stat.S_ISDIR(before.st_mode):
+            folder = os.open(name, DIRECTORY_FLAGS, dir_fd=parent)
+            try:
+                if mount_id(folder) != checked.mount:
+                    raise Refused(RefusalReason.MOUNT, str(path))
+                opened = os.fstat(folder)
+                if identity(opened) != key or (cleanup and _stamp(opened) != _stamp(before)):
+                    raise ChangedEntry(f"folder changed before open: {path}")
+                parents.append((parent, name, key))
+                try:
+                    names = os.listdir(folder)
+                    in_saved_git = saved_git and path.is_relative_to(checked.path / ".git")
+                    if not (in_saved_git or copied):
+                        git_names = {child.casefold() for child in names}
+                        if saved_git and path == checked.path and ".git" in names:
+                            git_names.discard(".git")
+                        if ".git" in git_names or (cleanup and {"head", "objects", "refs"} <= git_names):
+                            raise ChangedEntry("holds Git work" if cleanup else "the folder contains Git metadata")
+                    if not isinstance(approval, BuildRemoval) and tuple(sorted(names)) != approval.entries[path].children:
+                        raise ChangedEntry(f"entries changed before removal: {path}")
+                    marker_last = (saved_git or copied) and path == checked.path and ".git" in names
+                    if marker_last:
+                        names.remove(".git")
+                    if cleanup:
+                        names.sort()
+                    for child in names:
+                        info = os.stat(child, dir_fd=folder, follow_symlinks=False)
+                        visit(folder, child, path / child, info)
+                    if marker_last:
+                        if mode is RemovalPass.DELETE and os.listdir(folder) != [".git"]:
+                            raise ChangedEntry(f"entries changed before removal: {path}")
+                        marker = os.stat(".git", dir_fd=folder, follow_symlinks=False)
+                        visit(folder, ".git", path / ".git", marker)
+                finally:
+                    _ = parents.pop()
+                if mode is RemovalPass.CHECK:
+                    if _stamp(os.fstat(folder)) != _stamp(before):
+                        raise ChangedEntry(f"folder changed before removal: {path}")
+                    return
+                check_position()
+                require_identity(parent, name, key)
+                os.rmdir(name, dir_fd=parent)
+            finally:
+                os.close(folder)
+        else:
+            if sys.platform == "linux":
+                leaf = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+                try:
+                    if identity(os.fstat(leaf)) != key:
+                        raise ChangedEntry(f"entry changed before open: {path}")
+                    if mount_id(leaf) != checked.mount:
+                        raise Refused(RefusalReason.MOUNT, str(path))
+                finally:
+                    os.close(leaf)
+            if mode is RemovalPass.CHECK:
+                return
+            check_position()
+            if cleanup:
+                if _stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)) != _stamp(before):
+                    raise ChangedEntry(f"entry changed before removal: {path}")
+            else:
+                require_identity(parent, name, key)
+            os.unlink(name, dir_fd=parent)
+            if cleanup and before.st_nlink > 1:
+                unlinked[key] = unlinked.get(key, 0) + 1
+        if account is not None:
+            account(str(path), before)
+
+    if not copied and isinstance(checked, CheckedEntry) and checked.form.empty:
+        os.rmdir(checked.name, dir_fd=checked.parent)
+        if account is not None:
+            account(str(checked.path), checked.info)
+    else:
+        info = (os.stat(checked.name, dir_fd=checked.parent, follow_symlinks=False) if cleanup else checked.info)
+        if identity(info) != identity(checked.info):
+            raise ChangedEntry(f"entry changed before removal: {checked.path}")
+        visit(checked.parent, checked.name, checked.path, info)
+
+
+
+def _remove_for_purge(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanup | ProvedCopyCleanup | BuildRemoval,
+            account: Callable[[str, os.stat_result], None] | None, *, mode: RemovalPass = RemovalPass.DELETE) -> None:
+    """Remove the checked entry below the held parent descriptor."""
+    checked.recheck()
+    if mode is RemovalPass.DELETE and isinstance(approval, ApprovedPurgeCleanup) and approval.hold is not None:
         approval.hold()
         return
     cleanup = isinstance(approval, (ApprovedCleanup, ProvedCopyCleanup))
     copied = isinstance(approval, ProvedCopyCleanup)
-    progress = approval.progress if isinstance(approval, ApprovedCleanup) else None
+    progress = approval.progress if isinstance(approval, ApprovedPurgeCleanup) else None
     staged = progress.staged if progress is not None else None
     saved_git = (isinstance(approval, ApprovedCleanup) and approval.kind is CleanupRemoval.SAVED_CHECKOUT)
     if isinstance(approval, ProvedCopyCleanup) and approval.source != checked.path:
