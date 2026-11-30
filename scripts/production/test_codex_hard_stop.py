@@ -11,7 +11,7 @@ import time
 import unittest
 from collections.abc import Generator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -115,7 +115,8 @@ class CodexHardStopTests(unittest.TestCase):
 
         script = root / "installed/@anthropic-ai/claude-code/cli.js"
         impostor = root / "other/@anthropic-ai/claude-code/cli.js"
-        for entry in (script, impostor):
+        second = root / "second/@anthropic-ai/claude-code/cli.js"
+        for entry in (script, second, impostor):
             entry.parent.mkdir(parents=True)
             entry.touch()
         alias = root / "claude"
@@ -140,14 +141,15 @@ class CodexHardStopTests(unittest.TestCase):
             12016: payload(b"/bin/node", (default,), node_args),
             12017: payload(b"/bin/node", (default,), node_args),
             12018: payload(b"/opt/claude", (default, b"CLAUDE_CODE_USE_FOUNDRY=")),
+            12019: payload(b"/bin/node", (default,), (b"node", os.fsencode(second))),
         }
         targets: dict[int, codex_hard_stop.MacSignalTarget | process_start.Gone] = {
             pid: codex_hard_stop.MacSignalTarget(ProcessLifetime(pid, "fixture-start"), pid) for pid in records}
         executables = dict.fromkeys(records, "/opt/claude")
         executables.update({12004: "/bin/sh", 12010: "/bin/sh", 12014: "/bin/node",
-                            12015: "/bin/node", 12016: "/bin/sh", 12017: "/bin/node"})
+                            12015: "/bin/node", 12016: "/bin/sh", 12017: "/bin/node", 12019: "/bin/node"})
         watch, kill, close = mock.Mock(), mock.Mock(), mock.Mock()
-        exits = mock.Mock(side_effect=[{12001, 12008, 12013, 12014}, set()])
+        exits = mock.Mock(side_effect=[{12001, 12008, 12013, 12014, 12019}, set()])
         queue = mock.Mock(close=close)
         reader = mock.Mock(pids=mock.Mock(return_value=tuple(records)),
             identity=mock.Mock(side_effect=targets.__getitem__), arguments=mock.Mock(side_effect=records.__getitem__),
@@ -155,7 +157,7 @@ class CodexHardStopTests(unittest.TestCase):
             exit_queue=mock.Mock(return_value=queue), watch_exit=watch, kill=kill, exits=exits)
 
         def before_signal(processes: tuple[codex_hard_stop.AccountStopProcess, ...]) -> None:
-            verified = (12001, 12002, 12008, 12009, 12011, 12013, 12014, 12017)
+            verified = (12001, 12002, 12008, 12009, 12011, 12013, 12014, 12017, 12019)
             self.assertEqual(tuple(process.member.lifetime.pid for process in processes), verified)
             self.assertEqual(watch.call_args_list, [mock.call(queue, pid) for pid in verified])
             targets[12002] = codex_hard_stop.MacSignalTarget(ProcessLifetime(12002, "new-start"), 12002)
@@ -164,12 +166,12 @@ class CodexHardStopTests(unittest.TestCase):
 
         with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
               mock.patch.object(codex_hard_stop, "MacClaudeProcesses", return_value=reader),
-              mock.patch.object(agent_program, "installed_claude_script",
-                                return_value=agent_program.InstalledClaudeScript(script.resolve())) as resolve,
+              mock.patch.object(agent_program, "verified_claude_scripts",
+                                return_value=agent_program.VerifiedClaudeScripts(frozenset({script.resolve(), second.resolve()}))) as resolve,
               mock.patch.object(conf, "read", return_value=conf.read(shutdown))):
             report = codex_hard_stop.stop_live(home, agent="claude", before_signal=before_signal)
             resolve.assert_called_once_with()
-            self.assertEqual(report.killed, (12001, 12008, 12009, 12013, 12014))
+            self.assertEqual(report.killed, (12001, 12008, 12009, 12013, 12014, 12019))
             self.assertEqual([failure.pid for failure in report.failures], [12002, 12011, 12017, 12009])
             self.assertEqual([failure.pid for failure in report.unverified], [12005, 12006, 12007, 12018])
             self.assertEqual(report.awaiting_exit, (ProcessLifetime(12009, "fixture-start"),))
@@ -205,8 +207,8 @@ class CodexHardStopTests(unittest.TestCase):
             with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
                   mock.patch.object(codex_hard_stop, "MacClaudeProcesses", return_value=reader),
                   mock.patch.object(usage_store, "store_file", return_value=root / "usage.json"),
-                  mock.patch.object(agent_program, "installed_claude_script",
-                                    return_value=agent_program.ClaudeScriptUnavailable.NO_INSTALLED_SCRIPT),
+                  mock.patch.object(agent_program, "verified_claude_scripts",
+                                    return_value=agent_program.VerifiedClaudeScripts(frozenset())),
                   mock.patch.object(conf, "read", return_value=conf.read(shutdown))):
                 report = codex_hard_stop.stop_live(home, agent="claude",
                     mac_authorization=codex_hard_stop.MacClaudeStopAuthorization(
@@ -215,27 +217,40 @@ class CodexHardStopTests(unittest.TestCase):
         self.assertEqual(report.killed, pids[:1])
         self.assertEqual([failure.pid for failure in report.failures], [pids[1]])
 
-    def test_mac_refuses_a_signal_when_newer_saved_weekly_usage_shows_allowance(self) -> None:
+    def test_mac_veto_requires_a_valid_fresh_weekly_reading(self) -> None:
         root = self.enterContext(isolated_hard_stop())
         shutdown = root / "shutdown.conf"
         _ = shutdown.write_text("# whole: 1..\nkill_grace_seconds=2\n")
         (root / ".claude").mkdir()
-        observed_at = datetime(2026, 11, 29, 18, tzinfo=timezone.utc)
+        accounts_settings = root / "accounts.conf"
+        stale_after = timedelta(minutes=4)
+        _ = accounts_settings.write_text(f"# whole: 1..\nusage_stale_minutes={stale_after // timedelta(minutes=1)}\n")
+        now = datetime(2026, 11, 29, 18, tzinfo=timezone.utc)
+        second = timedelta(seconds=1)
+        observed_at = now - stale_after - 2 * second
         zero = codex_hard_stop.ClaudeWeeklyZero("fixture-login", observed_at)
         request = codex_hard_stop.MacClaudeStopRequest(".claude", zero,
             codex_hard_stop.ClaudeMoveProtection(frozenset()))
         payload = (1).to_bytes(4, sys.byteorder) + b"/opt/claude\0\0claude\0HOME=" + os.fsencode(root) + b"\0"
-        pids = (12001, 12002)
+        pids = (12001, 12002, 12003, 12004, 12005)
         targets = {pid: codex_hard_stop.MacSignalTarget(ProcessLifetime(pid, "fixture"), pid) for pid in pids}
 
-        def save_newer_reading(_target: codex_hard_stop.MacSignalTarget) -> None:
-            usage_store.write({zero.login: {"weekly": {**older, "at": "2026-11-29T18:00:01+00:00"}}})
+        fresh = usage_store.StoredWindow(left=32, at=(now - stale_after).isoformat(),
+                                        resets=(now + timedelta(days=2)).isoformat())
+        later: tuple[usage_store.StoredWindow, ...] = (
+            {**fresh, "resets": "invalid reset"},
+            {**fresh, "at": (now + second).isoformat()},
+            {**fresh, "at": (now - stale_after - second).isoformat()},
+            fresh,
+        )
+
+        def save_newer_reading(target: codex_hard_stop.MacSignalTarget) -> None:
+            usage_store.write({zero.login: {"weekly": later[pids.index(target.lifetime.pid)]}})
 
         kill = mock.Mock(side_effect=save_newer_reading)
         reader = mock.Mock(pids=mock.Mock(return_value=pids), identity=mock.Mock(side_effect=targets.__getitem__),
                            executable=mock.Mock(return_value="/opt/claude"),
-                           arguments=mock.Mock(return_value=payload), exits=mock.Mock(return_value={pids[0]}), kill=kill)
-        older = usage_store.StoredWindow(left=32, at="2026-11-29T17:59:59+00:00", resets="2026-12-01T18:00:00+00:00")
+                           arguments=mock.Mock(return_value=payload), exits=mock.Mock(return_value=set(pids[:-1])), kill=kill)
         read, write = os.pipe()
         self.addCleanup(os.close, read)
         self.addCleanup(os.close, write)
@@ -245,15 +260,17 @@ class CodexHardStopTests(unittest.TestCase):
                                 return_value=agent_accounts.Report("Claude", email=zero.login)),
               mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
               mock.patch.object(codex_hard_stop, "MacClaudeProcesses", return_value=reader),
-              mock.patch.object(agent_program, "installed_claude_script",
-                                return_value=agent_program.ClaudeScriptUnavailable.NO_INSTALLED_SCRIPT),
-              mock.patch.object(conf, "read", return_value=conf.read(shutdown))):
-            usage_store.write({zero.login: {"weekly": older}})
+              mock.patch.object(agent_program, "verified_claude_scripts",
+                                return_value=agent_program.VerifiedClaudeScripts(frozenset())),
+              mock.patch.object(codex_hard_stop, "datetime", wraps=datetime, now=mock.Mock(return_value=now)),
+              mock.patch.object(conf, "read", side_effect={"shutdown": conf.read(shutdown),
+                                                          "accounts": conf.read(accounts_settings)}.__getitem__)):
+            usage_store.write({zero.login: {"weekly": {**fresh, "left": 0, "at": observed_at.isoformat()}}})
             report = codex_hard_stop.run_mac_claude_stop(
                 codex_hard_stop.MacClaudeStopRequest.decode(request.encode()), read)
-        kill.assert_called_once_with(targets[pids[0]])
-        self.assertEqual(report.killed, pids[:1])
-        self.assertEqual(report.failures, (codex_hard_stop.ProcessStopFailure(pids[1],
+        self.assertEqual(kill.call_args_list, [mock.call(targets[pid]) for pid in pids[:-1]])
+        self.assertEqual(report.killed, pids[:-1])
+        self.assertEqual(report.failures, (codex_hard_stop.ProcessStopFailure(pids[-1],
             "cannot kill process: a newer Mac weekly reading shows Claude allowance"),))
 
     def test_mac_libproc_identity_and_signal_use_the_same_pid_version(self) -> None:

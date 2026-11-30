@@ -4466,37 +4466,29 @@ def claude_status_labels_on_both_machines() -> frozenset[str]:
     return local | labels
 
 
-def _stored_claude_weekly(logins: Collection[str]) -> dict[str, usage_store.StoredUsage]:
+def _stored_claude_weekly(logins: Collection[str], now: datetime, stale_after: timedelta) -> dict[str, usage_store.StoredUsage]:
     stored = usage_store.load()
     readings: dict[str, usage_store.StoredUsage] = {}
     for login in logins:
         key = usage_store.key("Claude", login)
-        windows = _decode_mac_weekly_usage(stored.get(key, {}))
+        windows = _decode_mac_weekly_usage(stored.get(key, {}), now, stale_after)
         if windows:
             readings[key] = windows
     return readings
 
 
-def _decode_mac_weekly_window(window: object) -> usage_store.StoredWindow | None:
-    if not isinstance(window, dict):
-        return None
-    fields = cast(dict[str, object], window)
-    left, at, resets = fields.get("left"), fields.get("at"), fields.get("resets")
-    if (not isinstance(left, (int, float)) or isinstance(left, bool) or not 0 <= left <= 100
-            or not isinstance(at, str) or _stored_time(at) is None
-            or not isinstance(resets, str) or (resets and _stored_time(resets) is None)):
-        return None
-    return {"left": left, "at": at, "resets": resets}
+def _decode_mac_weekly_usage(usage: object, now: datetime, stale_after: timedelta) -> usage_store.StoredUsage:
+    from scripts.production.codex_hard_stop import FreshMacWeeklyWindow, fresh_mac_weekly_window
 
-
-def _decode_mac_weekly_usage(usage: object) -> usage_store.StoredUsage:
     windows = usage_store.StoredUsage()
     if isinstance(usage, dict):
         fields = cast(dict[str, object], usage)
-        if (weekly := _decode_mac_weekly_window(fields.get("weekly"))) is not None:
-            windows["weekly"] = weekly
-        if (fable := _decode_mac_weekly_window(fields.get("weekly_fable"))) is not None:
-            windows["weekly_fable"] = fable
+        weekly = fresh_mac_weekly_window(fields.get("weekly"), now, stale_after)
+        if isinstance(weekly, FreshMacWeeklyWindow):
+            windows["weekly"] = weekly.stored
+        fable = fresh_mac_weekly_window(fields.get("weekly_fable"), now, stale_after)
+        if isinstance(fable, FreshMacWeeklyWindow):
+            windows["weekly_fable"] = fable.stored
     return windows
 
 
@@ -4509,9 +4501,11 @@ def read_mac_claude_weekly(logins: Collection[str]) -> dict[str, usage_store.Sto
     value = cast(object, json.loads(role_map.ssh_role_map(command, machine="mac")))
     if not isinstance(value, dict):
         raise ValueError("invalid Mac Claude usage reply")
+    now = datetime.now(timezone.utc)
+    stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
     readings: dict[str, usage_store.StoredUsage] = {}
     for login, usage in cast(dict[str, object], value).items():
-        if login in requested and (windows := _decode_mac_weekly_usage(usage)):
+        if login in requested and (windows := _decode_mac_weekly_usage(usage, now, stale_after)):
             readings[login] = windows
     return readings
 
@@ -8339,7 +8333,8 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
             return 1 if problems else 0
         if options.action == "status":
             if options.claude_weekly_logins:
-                print(json.dumps(_stored_claude_weekly(options.claude_weekly_logins)))
+                stale_after = timedelta(minutes=account_config.whole("usage_stale_minutes"))
+                print(json.dumps(_stored_claude_weekly(options.claude_weekly_logins, datetime.now(timezone.utc), stale_after)))
                 return 0
             source: UsageSource = StoredUsageOnly() if options.stored else RefreshStaleUsage()
             diagnostics = StatusDiagnostics()

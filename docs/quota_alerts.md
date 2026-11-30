@@ -67,6 +67,7 @@ An active move claim also protects its members.
 The Mac checks the home and applies the stop. It returns a JSON report.
 Before each signal, the Mac reads the saved weekly usage for that login.
 A newer reading with weekly allowance causes the Mac to refuse the signal and report the reason.
+The Mac uses the Accounts transport rules to validate each window and check its age.
 If the Mac gives no confirmation, natedev records the stop as incomplete and retries on the next eligible pass.
 It skips processes with an authentication, provider, or network override.
 It uses the same variable names as the Mac token relay, including `CLAUDE_CODE_USE_FOUNDRY`.
@@ -82,8 +83,9 @@ Both systems check `CLAUDE_CONFIG_DIR` or the process's default `$HOME/.claude`.
 Linux pins the process with a pidfd.
 The Mac verifies the executable with `proc_pidpath` and rejects a full `KERN_PROCARGS2` buffer.
 For Node-based Claude, the Mac resolves the script path in the process arguments.
-That path must match the installed Claude Code script.
-The Mac follows the worker search order and checks `CLAUDE_BIN` first, then `~/.local/bin` and PATH.
+That path must match a verified Claude Code script.
+The Mac checks executable candidates from `CLAUDE_BIN`, `~/.local/bin`, each PATH directory, and global npm locations.
+The same resolver checks candidates in launch order when a worker starts.
 The Mac checks the start time and signals the verified PID version.
 The local pass records the process lifetimes before it sends SIGKILL.
 Before each signal, the Mac checks its SSH input for EOF without a wait.

@@ -15,14 +15,16 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast, final
 
+from scripts.accounts import refusals
 from scripts.herdr.herdr import is_claude_process, is_codex_process, proc_root
 from scripts.lib import agent_program, conf, process_start
 from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
+from scripts.whoami import usage_store
 
 
 CLEANUP_HOME_ENV = "CODEX_HARD_STOP_HOME"
@@ -73,21 +75,40 @@ class MacStopRequestChannel:
 
 
 @dataclass(frozen=True)
+class FreshMacWeeklyWindow:
+    stored: usage_store.StoredWindow
+    observed_at: datetime
+
+
+def fresh_mac_weekly_window(window: object, now: datetime, stale_after: timedelta) -> FreshMacWeeklyWindow | refusals.NoReading:
+    """Validate one weekly window and check its age."""
+    if not isinstance(window, dict):
+        return refusals.NoReading()
+    fields = cast(dict[str, object], window)
+    left, at, resets = fields.get("left"), fields.get("at"), fields.get("resets")
+    if (not isinstance(left, (int, float)) or isinstance(left, bool) or not 0 <= left <= 100
+            or not isinstance(at, str) or not isinstance(resets, str)):
+        return refusals.NoReading()
+    stored = usage_store.StoredWindow(left=left, at=at, resets=resets)
+    reading = refusals.usage_reading_with_age("claude", {"weekly": stored}, now, stale_after)
+    if isinstance(reading, refusals.FreshReading):
+        return FreshMacWeeklyWindow(stored, reading.weekly.at)
+    return refusals.NoReading()
+
+
+@dataclass(frozen=True)
 class ClaudeWeeklyZero:
     login: str
     observed_at: datetime
 
     def verify_no_newer_allowance(self) -> None:
-        from scripts.whoami import usage_store
-
         weekly = usage_store.load().get(usage_store.key("Claude", self.login), {}).get("weekly")
-        if weekly is None or not 0 < weekly["left"] <= 100:
+        if weekly is None:
             return
-        try:
-            observed_at = datetime.fromisoformat(weekly["at"])
-        except ValueError:
-            return
-        if observed_at.tzinfo is not None and observed_at > self.observed_at:
+        stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
+        reading = fresh_mac_weekly_window(weekly, datetime.now(timezone.utc), stale_after)
+        if (isinstance(reading, FreshMacWeeklyWindow) and reading.stored["left"] > 0
+                and reading.observed_at > self.observed_at):
             raise PermissionError("a newer Mac weekly reading shows Claude allowance")
 
 
@@ -565,7 +586,7 @@ class MacClaudeProcesses:
 
 def _mac_claude_match(payload: bytes, executable: str, target: MacSignalTarget,
                       home: AccountDirectory,
-                      installed_script: agent_program.InstalledClaudeScript | agent_program.ClaudeScriptUnavailable
+                      installed_scripts: agent_program.VerifiedClaudeScripts
                       ) -> AccountStopProcess | ProcessNotEligible:
     from scripts.whoami.account import procargs2_parts
 
@@ -586,8 +607,7 @@ def _mac_claude_match(payload: bytes, executable: str, target: MacSignalTarget,
     parts = procargs2_parts(payload, keep)
     process = AccountProcess(target.lifetime, executable, parts.arguments)
     if Path(executable).name in {"node", "nodejs"}:
-        if (not isinstance(installed_script, agent_program.InstalledClaudeScript)
-                or len(parts.arguments) < 2 or not installed_script.matches(parts.arguments[1])):
+        if len(parts.arguments) < 2 or not installed_scripts.matches(parts.arguments[1]):
             return ProcessNotEligible.NO_LIVE_MATCH
     elif not process.runs_claude():
         return ProcessNotEligible.NO_LIVE_MATCH
@@ -613,7 +633,7 @@ def _stop_mac_claude(home: Path, move_guard: Callable[[AccountProcess], bool] | 
     account = _account_directory(home)
     grace = conf.read("shutdown").whole("kill_grace_seconds")
     reader = MacClaudeProcesses()
-    installed_script = agent_program.installed_claude_script()
+    installed_scripts = agent_program.verified_claude_scripts()
     checked: dict[AccountStopProcess, MacSignalTarget] = {}
     unverified: list[ProcessStopFailure] = []
     with closing(reader.exit_queue()) as queue:
@@ -625,7 +645,7 @@ def _stop_mac_claude(home: Path, move_guard: Callable[[AccountProcess], bool] | 
                 if not isinstance(target, MacSignalTarget):
                     continue
                 executable = reader.executable(pid)
-                match = _mac_claude_match(reader.arguments(pid), executable, target, account, installed_script)
+                match = _mac_claude_match(reader.arguments(pid), executable, target, account, installed_scripts)
                 if isinstance(match, ProcessNotEligible):
                     if match is ProcessNotEligible.CLAUDE_ACCOUNT_OVERRIDE:
                         unverified.append(ProcessStopFailure(pid, match.value))
@@ -648,7 +668,7 @@ def _stop_mac_claude(home: Path, move_guard: Callable[[AccountProcess], bool] | 
             if executable != match.member.executable:
                 raise PermissionError("the macOS executable changed before the signal")
             try:
-                verified = _mac_claude_match(reader.arguments(target.lifetime.pid), executable, target, account, installed_script)
+                verified = _mac_claude_match(reader.arguments(target.lifetime.pid), executable, target, account, installed_scripts)
             except ValueError as error:
                 raise PermissionError("the macOS process arguments changed before the signal") from error
             if isinstance(verified, ProcessNotEligible):

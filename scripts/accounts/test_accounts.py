@@ -374,8 +374,8 @@ class AccountsTests(unittest.TestCase):
     def test_mac_weekly_status_returns_saved_readings_for_exact_logins(self) -> None:
         login = "fixture@example.invalid"
         other = "other@example.invalid"
-        weekly = usage_store.StoredWindow(left=0, at="2026-11-29T20:00:00+00:00",
-                                          resets="2026-11-30T20:00:00+00:00")
+        now = datetime.now(timezone.utc)
+        weekly = usage_store.StoredWindow(left=0, at=now.isoformat(), resets=(now + timedelta(days=1)).isoformat())
         fable: usage_store.StoredWindow = {**weekly, "left": 24}
         usage_store.write({login: {"weekly": weekly, "weekly_fable": fable},
                            other: {"weekly": {**weekly, "left": 85}}})
@@ -395,20 +395,25 @@ class AccountsTests(unittest.TestCase):
              "--claude-weekly-login=missing@example.invalid"), machine="mac")
 
     def test_mac_weekly_status_keeps_valid_windows_after_invalid_rows_or_timestamps(self) -> None:
-        weekly = usage_store.StoredWindow(left=0, at="2026-11-29T20:00:00+00:00",
-                                          resets="2026-11-30T20:00:00+00:00")
+        now = datetime.now(timezone.utc)
+        stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
+        weekly = usage_store.StoredWindow(left=0, at=now.isoformat(), resets=(now + timedelta(days=1)).isoformat())
         fable = usage_store.StoredWindow(left=25, at=weekly["at"], resets=weekly["resets"])
-        logins = ("bad-fable", "both-valid", "bad-weekly", "bad-row")
+        logins = ("bad-fable", "both-valid", "bad-weekly", "bad-row", "stale", "future")
         stored: dict[str, usage_store.StoredUsage] = {
             "bad-fable": {"weekly": weekly, "weekly_fable": {**fable, "at": "invalid"}},
             "both-valid": {"weekly": weekly, "weekly_fable": fable},
             "bad-weekly": {"weekly": {**weekly, "resets": "2026-11-30T20:00:00"}, "weekly_fable": fable},
+            "stale": {"weekly": {**weekly, "at": (now - stale_after - timedelta(seconds=1)).isoformat()},
+                      "weekly_fable": fable},
+            "future": {"weekly": {**weekly, "at": (now + timedelta(minutes=1)).isoformat()}},
             "unrequested": {"weekly": weekly},
         }
         expected: dict[str, usage_store.StoredUsage] = {
             "bad-fable": {"weekly": weekly},
             "both-valid": {"weekly": weekly, "weekly_fable": fable},
             "bad-weekly": {"weekly_fable": fable},
+            "stale": {"weekly_fable": fable},
         }
         usage_store.write(stored)
         arguments = ["status", "--stored", "--json", *(f"--claude-weekly-login={login}" for login in logins)]
