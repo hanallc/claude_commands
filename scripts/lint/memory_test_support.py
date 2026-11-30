@@ -77,6 +77,7 @@ def shifted_config_lines(source: str) -> tuple[str, ...]:
 def write_config_fixture(path: Path, overrides: str = "", *, template: str | None = None) -> int:
     """Write the merged configuration to the private fixture path."""
     source = _template(f"{template}.conf" if template else path.name)
+    path = path.resolve()
     existing = path.read_text() if path.exists() else ""
     text = "\n".join(fixture_config_lines(source, existing, overrides)) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)

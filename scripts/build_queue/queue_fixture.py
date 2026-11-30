@@ -68,6 +68,7 @@ STEPS = (
 
 def write_memory_config(path: Path, **changes: str | None) -> None:
     """Write one complete, private memory configuration for admission consumers."""
+    path = path.resolve()
     existing = path.read_text() if path.exists() else ""
     lines = [line for line in fixture_config_lines(ADMISSION_CONFIG_FIXTURE, existing, "")
              if not line.startswith("peak_hold_seconds.")
