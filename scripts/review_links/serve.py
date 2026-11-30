@@ -2060,7 +2060,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self._write_post(self.review_post)
             return
         if route.path == images.PAGE_PATH:
-            self._write_post(self.image_post)
+            if self.headers.get(send_hold.REPLAY_HEADER) == "1":
+                proof = self.headers.get(send_hold.REPLAY_PROOF_HEADER, "")
+                with server.send_holds.replay_handler(proof) as accepted:
+                    if accepted:
+                        self._write_post(self.image_post)
+                    else:
+                        self.send_error(409, "The hold is no longer active.")
+            else:
+                self._write_post(self.image_post)
             return
         if route.path == investigations_page.PAGE_PATH:
             self._write_post(self.investigation_post)
@@ -4445,7 +4453,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.review_attempts: ReviewSaveAttempts = ReviewSaveAttempts(self.store_folder / REVIEW_SAVE_ATTEMPTS_FOLDER)
         self.send_holds: send_hold.Holds = send_hold.Holds(
             self.store_folder / send_hold.HOLD_FOLDER, send_hold.replay_to(self.bound_address, self.server_port),
-            record_replay=self.review_attempts.record_hold_replay)
+            record_replay=self.review_attempts.record_hold_replay, tracked_path=images.PAGE_PATH)
         self.send_holds.recover()
         if mode is ServerMode.LIST_FIXTURE:
             return

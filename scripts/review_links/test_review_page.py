@@ -246,7 +246,7 @@ def browser_pages(snapshot: review_page.ReviewSnapshot, shows: Sequence[str], *,
     bodies = {key:snapshot.body(key).decode() for key in snapshot.records}
     bridge = r"""
 const fixtureFetch=fetch,fixtureBodies=FIXTURE_BODIES;
-let fixtureVersion=0,fixtureIndexResponse,fixtureReadAt;
+let fixtureVersion=0,fixtureIndexResponse,fixtureSequence;
 window.fetch=async(url,options={})=>{
  if(options.method==='POST') return fixtureFetch(url,options);
  const params=new URL(url,location.href).searchParams;
@@ -261,8 +261,8 @@ window.fetch=async(url,options={})=>{
  const text=await response.text(),page=new DOMParser().parseFromString(text,'text/html');
  const data=page.querySelector('[data-review-index]');
  const facts=pageRefreshFacts(page),version='fixture-'+(++fixtureVersion);
- const previous=fixtureReadAt ?? pageRefreshFacts().readAt;
- facts.readAt=fixtureReadAt=Math.max(facts.readAt,(Math.round(previous*1e6)+1)/1e6);
+ const previous=fixtureSequence ?? pageRefreshFacts().sequence;
+ facts.sequence=fixtureSequence=Math.max(facts.sequence,previous+1);
  fixtureIndexResponse={version,index:JSON.parse(data.textContent),facts};
  return {ok:true,json:async()=>fixtureIndexResponse,text:async()=>text};
 };
@@ -3997,7 +3997,7 @@ function installCardTransport(view){
         results: list[list[str]] = []
         requested_bodies: list[str] = []
         complete = threading.Event()
-        current = [(initial, initial.read_at)]
+        current = [(initial, initial.sequence)]
         with patch.object(review_items,'read',return_value=[
                 replace(item,title='A newer summary') if item.key=='page-owner/C4' else item
                 for item in changed]):
@@ -4057,10 +4057,10 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
             def do_GET(self) -> None:
                 route=urlsplit(self.path)
                 fields=parse_qs(route.query)
-                snapshot, read_at = current[0]
+                snapshot, sequence = current[0]
                 content_type='text/html; charset=utf-8'
                 if next_snapshot := transitions.get(route.path):
-                    current[0] = (next_snapshot, max(time.time(), read_at + 0.000001))
+                    current[0] = (next_snapshot, sequence + 1)
                     body=b''
                 elif route.path=='/stall-conflict':
                     body=b''
@@ -4076,12 +4076,12 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
                 elif 'index' in fields:
                     counts['index']+=1
                     payload = cast(dict[str, object], json.loads(snapshot.index_response()))
-                    payload['facts'] = {**snapshot.facts(), 'readAt': read_at}
+                    payload['facts'] = {**snapshot.facts(), 'sequence': sequence}
                     body=json.dumps(payload).encode()
                     content_type='application/json'
                 elif 'version' in fields:
                     counts['version']+=1
-                    facts = {**snapshot.facts(), 'readAt': read_at}
+                    facts = {**snapshot.facts(), 'sequence': sequence}
                     body=json.dumps({'version':snapshot.version,'facts':facts}).encode()
                     content_type='application/json'
                 else:
@@ -4119,6 +4119,103 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
         return built.render(show='all').decode(), {
             'version': built.version, 'facts': built.facts(), 'index': built.index_response().decode(),
             'bodies': {key: built.body(key).decode() for key in built.records}}
+
+    def studio_card_refresh_probe(self, steps: str) -> None:
+        key = self.change_with_unread_answer()
+        snapshot = review_page.build_snapshot(self.root)
+        card = snapshot.body(key, view=review_page.ReviewBodyView.CARD)
+        revision = re.search(rb'name="revision" value="([^"]+)"', card)
+        self.assertIsNotNone(revision)
+        assert revision is not None
+        fresh = card.replace(revision[0], b'name="revision" value="fresh-revision"', 1)
+        probe = r"""<div data-list-review-dialog><iframe style="width:960px;height:800px"></iframe></div><script>
+(async()=>{
+ const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
+ const frame=document.querySelector('iframe');
+ const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+ frame.src='/reload';
+ await loaded;
+ const win=frame.contentWindow,doc=frame.contentDocument;
+ const form=()=>doc.querySelector('[data-review-form]');
+ const original=form(),field=original.elements.feedback,revision=()=>form().elements.revision.value;
+ const show=doc.querySelector('[data-show-record-updates]');
+ const fresh=()=>new win.Response(FRESH_CARD);
+ const refresh=()=>win.dispatchEvent(new win.MessageEvent('message',
+  {source:window,origin:location.origin,data:'console-shown'}));
+ const frames=()=>new Promise(resolve=>win.requestAnimationFrame(()=>win.requestAnimationFrame(resolve)));
+ WAIT_FOR_BROWSER_STATE
+ win.matchMedia=()=>({matches:true});
+ try{
+STEPS
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        probe = probe.replace("WAIT_FOR_BROWSER_STATE", WAIT_FOR_BROWSER_STATE).replace("STEPS", steps)
+        probe = probe.replace("FRESH_CARD", json.dumps(fresh.decode()).replace('</', '<\\/'))
+        self.assertEqual(self.firefox_probe_results(probe.encode(), reload_page=card), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_studio_refresh_keeps_the_pending_show_updates_action(self) -> None:
+        self.studio_card_refresh_probe(r"""
+ const url=win.location.href;
+ let reads=0;
+ win.fetch=(target,options)=>{
+  if(options?.method==='POST') return Promise.resolve(win.Response.json({reason:'The item changed.'},{status:409}));
+  if(target===url){reads++;return Promise.resolve(fresh());}
+  throw new Error('Unexpected request '+target);
+ };
+ original.requestSubmit(original.querySelector('[value="works"]'));
+ await until(()=>!show.hidden && !original.dataset.sending,'Show updates',doc.body);
+ refresh();
+ await frames();
+ if(reads!==1 || form()!==original || show.hidden)
+  throw new Error('The refresh replaced the form while Show updates was pending.');
+ show.click();
+ await until(()=>show.hidden,'the accepted revision',doc.body);
+ check(revision()==='fresh-revision','Show updates applies the replacement.');
+""")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_studio_waits_to_apply_a_refresh_while_the_user_types(self) -> None:
+        self.studio_card_refresh_probe(r"""
+ const reply=Promise.withResolvers();
+ let reads=0;
+ win.fetch=()=>{reads++;return reply.promise;};
+ field.focus();
+ refresh();
+ field.value='Keep my words.';
+ field.dispatchEvent(new win.InputEvent('input',{bubbles:true,data:'.',inputType:'insertText'}));
+ const typed=performance.now();
+ reply.resolve(fresh());
+ await frames();
+ check(reads===1 && form()===original,'The response waits while the user types.');
+ await until(()=>revision()==='fresh-revision' && !form().dataset.sending,'the fresh card',doc.body);
+ check(performance.now()-typed>=1900,'The form waits for the typing delay.');
+ check(form().elements.feedback.value==='Keep my words.','The new form keeps the draft.');
+""")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_review_snapshot_sequence_accepts_a_clock_rollback(self) -> None:
+        key = self.change_with_unread_answer()
+        record = replace(next(item for item in review_items.read(self.root) if item.key == key), key='change-1')
+        page, initial = self.browser_snapshot([record])
+        with patch.object(time, 'time', return_value=time.time() - 60):
+            _, fresh = self.browser_snapshot([])
+        steps = r"""
+ const content=document.querySelector('[data-review]');
+ check(snapshots.fresh.facts.readAt<snapshots.initial.facts.readAt,'The server clock moves backward.');
+ refresh();
+ await until(()=>content.dataset.version===snapshots.fresh.version,'the new snapshot after clock rollback');
+ check(!row(1),'The new snapshot removes the row.');
+"""
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
+            page, {'initial': initial, 'fresh': fresh}, steps)), [[]])
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        first = cache.get()
+        after = cache.publish_item(first, key, review_page.ReviewRecordNotPublished(), first.members)
+        self.assertGreater(after.sequence, first.sequence)
+        self.assertEqual(after.read_at, first.read_at)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_ignores_a_snapshot_older_than_the_saved_review(self) -> None:

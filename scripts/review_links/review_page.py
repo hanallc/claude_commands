@@ -241,6 +241,7 @@ class ReviewSnapshot:
     full_index: ReviewIndexResponse = ReviewIndexResponse()
     legacy_index: ReviewIndexResponse = ReviewIndexResponse()
     read_at: float = 0
+    sequence: int = 0
     render_seconds: float = 0
     notices: tuple[str, ...] = ()
     action_notices: tuple[str, ...] = ()
@@ -250,8 +251,9 @@ class ReviewSnapshot:
     delivery_window_seconds: int = record_table.DELIVERY_WINDOW_SECONDS
     submission_keys: dict[str, str] = field(default_factory=dict)
 
-    def facts(self) -> dict[str,float]:
-        return {'readAt':self.read_at,'renderSeconds':self.render_seconds,'answeredAt':time.time()}
+    def facts(self) -> dict[str, float | str]:
+        return {'readAt':self.read_at,'renderSeconds':self.render_seconds,'answeredAt':time.time(),
+                'sequence':self.sequence,'generation':page_frame.snapshot_generation()}
 
     def index_response(self) -> bytes:
         return self.full_index.body
@@ -531,7 +533,8 @@ def validate_text(value: object) -> None:
 
 
 def pack_snapshot(snapshot: ReviewSnapshot, index: str, started: float) -> ReviewSnapshot:
-    snapshot = replace(snapshot, render_seconds=time.perf_counter()-started)
+    snapshot = replace(snapshot, render_seconds=time.perf_counter()-started,
+                       sequence=page_frame.next_snapshot_sequence())
     metadata = (',"version":'+json.dumps(snapshot.version)
                +',"notices":'+json.dumps(snapshot.notices)+',"actionNotices":'+json.dumps(snapshot.action_notices)
                +',"presentation":'+json.dumps({'zone':snapshot.zone.key,'later':dict(snapshot.later),
@@ -1549,7 +1552,8 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
         entry = {**entry, 'waitingWhy': waiting_why}
     settings = json.dumps({'entry': entry, 'titleText': change_page.CODE_SPAN.sub(r"\1", entry['title']),
                            'zone': snapshot.zone.key, 'later': dict(snapshot.later),
-                           'requestTimeoutSeconds': snapshot.request_timeout_seconds})
+                           'requestTimeoutSeconds': snapshot.request_timeout_seconds,
+                           'typingQuietSeconds': page_frame.typing_quiet_seconds()})
     content = (record_table.STYLE + record_table.DATE_TIME_STYLE + STYLE + CARD_VIEW_STYLE
                + f'<div data-review-card {snapshot.card_motion.attributes()}>'
                + '<div class="review-card-status" data-review-card-updates>'
@@ -1558,7 +1562,8 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
                + '<template data-card-body>' + body + '</template>'
                + '<div data-card-settings hidden>' + html.escape(settings) + '</div>'
                + '<script>' + page_frame.ACTION_STATUS_SCRIPT + record_table.DATE_TIME_SCRIPT + page_frame.MOTION_SCRIPT
-               + page_frame.CARD_SUBMIT_SCRIPT + page_frame.SAVE_TIMEOUT_SCRIPT + record_table.DETAIL_SCRIPT + REVIEW_CARD_SCRIPT + CARD_VIEW_SCRIPT + '</script>')
+               + page_frame.CARD_SUBMIT_SCRIPT + page_frame.SAVE_TIMEOUT_SCRIPT + page_frame.TYPING_QUIET_SCRIPT
+               + record_table.DETAIL_SCRIPT + REVIEW_CARD_SCRIPT + CARD_VIEW_SCRIPT + '</script>')
     return change_page.document(content, 'Review card')
 
 
@@ -1590,7 +1595,8 @@ def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: 
         +''.join('<li>'+html.escape(notice)+'</li>' for notice in snapshot.action_notices)+'</ul>'
         +'<script type="application/json" data-review-index>'+index+'</script><script>'+CARD_REQUEST_SCRIPT+'</script>'
         +SHELL_TABLE+record_table.render_inline_detail()+DRAFT_CONTROLS+'<script>'+SCRIPT+'</script>')
-    return page_frame.rendered(change_page.document(content, 'Review'), started, read_at)
+    return page_frame.rendered(change_page.document(content, 'Review'), started, read_at,
+                               sequence=snapshot.sequence)
 
 
 def review_fields(body: str) -> dict[str, list[str]]:
@@ -2856,19 +2862,43 @@ function bindCard(row,zone,settings){
 mountCard(document);
 if(boxFrame){
  let reading=false;
+ const {typingQuietSeconds}=JSON.parse(document.querySelector('[data-card-settings]').textContent);
+ const typingPause=pageTypingPause(typingQuietSeconds);
  const refreshCard=async()=>{
   const form=card.querySelector('[data-review-form]');
   const revision=form?.elements.revision?.value;
-  if(reading || !revision || cardSubmitBlocked(form)) return;
+  const current=()=>form.isConnected && !cardSubmitBlocked(form) && showUpdates.hidden;
+  if(reading || !revision || !current()) return;
   reading=true;
   try{
+   const beforeRead=typingPause(current);
+   if(beforeRead) await beforeRead;
+   if(!current()) return;
    const fresh=await readCard();
-   if(fresh.revision!==revision && form.isConnected && !cardSubmitBlocked(form)){
-    rememberReviewDraft(form);
-    await fresh.show();
+   if(fresh.revision===revision || !current()) return;
+   const beforeApply=typingPause(current);
+   if(beforeApply) await beforeApply;
+   if(!current()) return;
+   const field=form.elements.feedback;
+   const focus=field===document.activeElement;
+   const {selectionStart,selectionEnd,selectionDirection}=field;
+   rememberReviewDraft(form);
+   setCardSubmitting(form,true);
+   const readOnly=field.readOnly;
+   field.readOnly=true;
+   try{await fresh.show();}
+   finally{
+    if(form.isConnected){setCardSubmitting(form,false);field.readOnly=readOnly;}
+   }
+   if(focus && document.activeElement===document.body){
+    const next=card.querySelector('[name="feedback"]');
+    if(next){
+     next.focus({preventScroll:true});
+     next.setSelectionRange(selectionStart,selectionEnd,selectionDirection);
+    }
    }
   }catch(error){
-   if(form.isConnected && !cardSubmitBlocked(form)) report('The card could not refresh. '+error.message);
+   if(current()) report('The card could not refresh. '+error.message);
   }finally{reading=false;}
  };
  window.addEventListener('message',event=>{

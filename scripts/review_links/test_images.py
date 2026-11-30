@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterator
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
@@ -2636,6 +2636,80 @@ class ImagesServerTests(ImagesFixture):
                         self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 503)
                 self.assertIn(marker, self.http("GET", images.PAGE_PATH)[2])
 
+    def test_replay_timeout_keeps_the_image_hidden_until_the_handler_finishes(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        identity = self.register()["id"]
+        marker = f'data-image="{identity}"'.encode()
+        token = images.request_token(images.console_token(self.root), identity)
+        body = urlencode({"image": identity, "token": token, "action": "approved"})
+        status, _, reply = self.http("POST", images.PAGE_PATH, body, held=True)
+        self.assertEqual(status, 202)
+        hold = cast(send_hold.HeldFields, json.loads(reply))["hold"]
+        started, finish, handled = threading.Event(), threading.Event(), threading.Event()
+        getresponse = HTTPConnection.getresponse
+        do_post = serve.ReviewLinksHandler.do_POST
+
+        def send(*_args: str, **_kwargs: str) -> None:
+            started.set()
+            if not finish.wait(TEST_HANG_GUARD_SECS):
+                raise RuntimeError("The fixture did not release the send.")
+            raise RuntimeError("The owner is offline.")
+
+        def wait_for_replay(connection: HTTPConnection) -> HTTPResponse:
+            if connection.timeout == send_hold.REPLAY_TIMEOUT_SECONDS:
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                raise TimeoutError("The replay response timed out.")
+            return getresponse(connection)
+
+        def handle(handler: serve.ReviewLinksHandler) -> None:
+            try:
+                do_post(handler)
+            except BrokenPipeError:
+                pass
+            finally:
+                if handler.headers.get(send_hold.REPLAY_HEADER) == "1":
+                    handled.set()
+
+        with (patch.object(change_page, "send_message", side_effect=send),
+              patch.object(HTTPConnection, "getresponse", wait_for_replay),
+              patch.object(serve.ReviewLinksHandler, "do_POST", handle)):
+            try:
+                self.assertEqual(self.http("POST", f"{send_hold.HOLD_PATH}/{hold}/send")[0], 200)
+                self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 503)
+                self.assertNotIn(marker, self.http("GET", images.PAGE_PATH)[2])
+            finally:
+                finish.set()
+                self.assertTrue(handled.wait(TEST_HANG_GUARD_SECS))
+            self.assertIn(marker, self.http("GET", images.PAGE_PATH)[2])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_approval_in_another_tab_preserves_unsent_feedback(self) -> None:
+        identity = self.register()["id"]
+        url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
+        browser = Chrome(self.temporary)
+        self.addCleanup(browser.close)
+        browser.navigate(url)
+        token = images.request_token(images.console_token(self.root), identity)
+        draft = "Keep these unsent words."
+        edit = r"""(()=>{
+ const field=document.querySelector('[data-image-form] textarea');
+ field.value=DRAFT;
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+})()""".replace("DRAFT", json.dumps(draft))
+        result = browser.command("Runtime.evaluate", {"expression": edit}, browser.session)
+        self.assertNotIn("exceptionDetails", result, result)
+        body = urlencode({"image": identity, "token": token, "action": "approved", "feedback": "Looks good."})
+        self.assertEqual(self.http("POST", images.PAGE_PATH, body)[0], 200)
+        browser.navigate(url)
+        inspect = r"""(()=>{
+ const root=document.querySelector('[data-images]'),field=root.querySelector('textarea');
+ return {words:field?.value,readonly:field?.readOnly,pictures:root.querySelectorAll('[data-image],form').length};
+})()"""
+        result = browser.command("Runtime.evaluate", {"expression": inspect, "returnByValue": True}, browser.session)
+        self.assertNotIn("exceptionDetails", result, result)
+        self.assertEqual(cast(dict[str, object], result["result"]).get("value"),
+                         {"words": draft, "readonly": True, "pictures": 0})
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_approved_images_stay_hidden_through_stale_refreshes_and_reload(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
@@ -2736,12 +2810,17 @@ function refreshImages() {
             self.assertEqual(run("refreshImages()"), [])
         self.assertEqual(len(self.sent), 2)
 
-    def check_image_hold_reload(self, *, retry: bool, expire: bool = False) -> None:
+    def check_image_hold_reload(self, *, retry: bool, expire: bool = False, removed: bool = False) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         record = self.register()
         identity = record["id"]
         token = images.request_token(images.console_token(self.root), identity)
         round_id = images.feedback_round(set())
+        if removed:
+            delivery = images.ask_question(self.root, identity, "Which title?", self.status)
+            change_page.deliver(delivery, self.status)
+            images.answer_question(self.root, identity, "Q1", "The short title.")
+            self.sent.clear()
         words = "Keep the title."
         if retry:
             body = urlencode({"image": identity, "token": token, "action": "feedback",
@@ -2786,6 +2865,8 @@ function refreshImages() {
         hold = run(script)
         self.assertIsInstance(hold, str)
         path = f"{send_hold.HOLD_PATH}/{hold}"
+        if removed:
+            images.delete(self.root, identity)
         if expire:
             self.assertEqual(self.http("POST", path + "/send")[0], 200)
             self.assertEqual(self.http("GET", path)[0], 200)
@@ -2828,6 +2909,10 @@ function refreshImages() {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_expired_approval_reads_the_saved_image_state(self) -> None:
         self.check_image_hold_reload(retry=False, expire=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_expired_approval_for_a_removed_picture_clears_the_submitted_round(self) -> None:
+        self.check_image_hold_reload(retry=False, expire=True, removed=True)
 
     def test_a_saved_question_stays_off_the_page_before_and_after_startup_recovery(self) -> None:
         record = self.register()
