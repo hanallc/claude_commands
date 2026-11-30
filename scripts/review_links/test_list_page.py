@@ -5692,8 +5692,9 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
                     click(f"{row}.querySelector('[data-list-review-summary] a[data-list-review-card]')")
                     self.studio_review_check(r"""
  const form=()=>dialog.querySelector('iframe')?.contentDocument?.querySelector('[data-review-form]');
+ // A slow host can add the frame after the click returns.
+ for(let wait=0;!form()&&wait<400;wait++) await new Promise(resolve=>setTimeout(resolve,25));
  const frame=dialog.querySelector('iframe');
- if(!form()) await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
  check(dialog.open && form()?.querySelector('button[value="read"]'),'The card opens with Mark read.');
  const win=frame.contentWindow,request=win.fetch.bind(win),held=Promise.withResolvers();
  window.reviewCloseHold=held.promise;
