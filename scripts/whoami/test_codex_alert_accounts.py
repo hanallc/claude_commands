@@ -38,7 +38,7 @@ from scripts.whoami import usage_store
 from scripts.notify.push_texts import RenderedPush, catalog, render_entry
 from scripts.notify.user_action import ActionRequired, NoActionRequired
 from scripts.whoami.credit_accounts_test_support import hold_credit_accounts, set_credits
-from scripts.whoami.quota_alert_test_support import REGISTRY, complete_worker_moves, worker_mode_broadcasts
+from scripts.whoami.quota_alert_test_support import REGISTRY, complete_worker_moves, worker_mode_broadcasts, write_quota_cli_fixture
 
 CURRENT_READING_AGE = timedelta()
 
@@ -101,6 +101,7 @@ always=director
 """))
         registry = conf.path("models")
         _ = write_registry(registry, base_text=REGISTRY)
+        write_quota_cli_fixture(registry.with_name("cli.conf"))
         _ = self.enterContext(patch.object(quota_alert, "STATE", self.root / "alerts.json"))
         _ = self.enterContext(patch.object(quota_alert, "recipients", return_value=["director"]))
         _ = self.enterContext(patch.object(quota_alert, "relay", side_effect=self.relay))

@@ -2730,6 +2730,26 @@ class SpotPriceEvidenceTests(CostFixture):
             self.assertEqual(tuple(reader.read_snapshot().recent_launches(16, 41)), (replacement,))
             self.assertEqual(decode.call_count, 6)
 
+    def test_a_ledger_rewrite_during_the_snapshot_read_reports_the_changed_file(self) -> None:
+        book = ledger.CostLedger(self.state)
+        with book.transaction():
+            pass
+        reader = ledger.GateSpendingReader(self.state)
+        read = ledger._read_spending_bytes  # pyright: ignore[reportPrivateUsage]
+
+        def rewrite_before_read(path: Path,
+                                version: ledger._SpendingFileVersion) -> bytes:  # pyright: ignore[reportPrivateUsage]
+            # Another process publishes a new ledger between the version read and the content read.
+            with book.transaction() as state:
+                state.charge_refresh_at += 1
+            return read(path, version)
+
+        with mock.patch.object(ledger, '_read_spending_bytes', rewrite_before_read):
+            with self.assertRaises(ledger.SpendingInputsChanged) as raised:
+                _ = reader.read_snapshot()
+        self.assertEqual(str(raised.exception), 'cost-ledger.json changed during the spending check')
+        self.assertIsInstance(reader.read_snapshot(), ledger.GateSpendingSnapshot)
+
     def test_placement_launch_views_keep_cached_rows_private(self) -> None:
         book = ledger.CostLedger(self.state)
         with book.transaction():

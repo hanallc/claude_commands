@@ -31,6 +31,8 @@ import textwrap
 import threading
 import time
 import unittest
+
+from scripts.production.staff_test_support import legacy_producer_fixture
 import zlib
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -823,7 +825,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         morty = fixture_member("producer", name="morty")
         dwight = fixture_member("producer", name="dwight")
         retired = fixture_member("producer", name="retired")
-        _ = staff.set_producer_retirement(retired.id, staff.RetiredProducer("test-profile"))
+        _ = legacy_producer_fixture(retired.id, "test-profile")
         _ = write_config_fixture(conf.path("console"), f"page.review.owner={owner.id}\n"
                                  + f"page.builds.owner={unit.id}\npage.list.owner={morty.id}\nowner.default={owner.id}\n")
         _ = conf.path("producer_map").write_text(f"{owner.id} = {dwight.id}\n", encoding="utf-8")
@@ -3255,9 +3257,8 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = fixture_member("producer", name="recovering-keeper")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
         owner = fixture_member("producer", name="layout-owner")
-        retired = staff.RetiredProducer("claude:sonnet:high")
         if route_state != "valid":
-            _ = staff.set_producer_retirement(keeper.id, retired)
+            _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
         saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
@@ -3277,7 +3278,7 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertIsInstance(review_submissions.list_filing_route(saved), review_submissions.NoListFiling)
 
         # Hide the route to reproduce a move from before the Studio filing guard.
-        _ = staff.set_producer_retirement(keeper.id, staff.Active())
+        _ = legacy_producer_fixture(keeper.id, "")
         backup = route.rename(route.with_suffix(".bak"))
         destination, = the_list.move_review_waits(case.root, staff.snapshot())
         _ = backup.rename(route)
@@ -3286,7 +3287,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIsInstance(row.report, the_list.ListReport)
         self.assertIs(row.native_question, the_list.NoQuestionItem.ORDINARY)
 
-        _ = staff.set_producer_retirement(keeper.id, retired)
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         self.assertIsNone(record_store.list_keeper(conf.read_or_repository("console"), staff.snapshot()))
         before = route.read_bytes()
         pending, = review_submissions.pending_initial_deliveries(case.root)
@@ -3334,7 +3335,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(the_list.original_question_link(row), review_key)
         self.assertEqual(row.native_question, native)
 
-        _ = staff.set_producer_retirement(keeper.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         before = route.read_bytes()
         pending, = review_submissions.pending_initial_deliveries(case.root)
         restarted = change_page.DeliveryStatus(case.root)
@@ -3437,7 +3438,7 @@ addEventListener('DOMContentLoaded', async () => {
         folder.parent.mkdir(parents=True, exist_ok=True)
         target = self.root / "missing-list-folder"
         folder.symlink_to(target, target_is_directory=True)
-        _ = staff.set_producer_retirement(keeper.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         restarted = change_page.DeliveryStatus(case.root)
         with (new_item_notice_log(self.root, keeper.id) as log, redirect_stderr(StringIO()) as errors,
               patch.object(restarted, "write_slots", wraps=restarted.write_slots) as claim):
@@ -3675,7 +3676,7 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = fixture_member("producer", name="recovering-keeper")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
         owner = fixture_member("producer", name="layout-owner")
-        _ = staff.set_producer_retirement(keeper.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
         saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
@@ -3693,7 +3694,7 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(the_list.records(keeper.id, include_closed=True), [])
                 self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [pending])
                 claim.reset_mock()
-            _ = staff.set_producer_retirement(keeper.id, staff.Active())
+            _ = legacy_producer_fixture(keeper.id, "")
             members = staff.snapshot()
             self.assertTrue(review_items.can_move_wait(review_items.submission_item(saved, members)))
             self.assertEqual(the_list.move_review_waits(case.root, members), [])
@@ -3723,7 +3724,7 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = fixture_member("producer", name="recovering-keeper")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
         owner = fixture_member("producer", name="layout-owner")
-        _ = staff.set_producer_retirement(keeper.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
         saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
@@ -3734,7 +3735,7 @@ addEventListener('DOMContentLoaded', async () => {
             review_actions.recover_submission_deliveries(case.status, review_page.PAGE_PATH)
             self.assertFalse(marker.exists())
             self.assertIsInstance(review_submissions.list_filing_route(saved), review_submissions.NoListFiling)
-            _ = staff.set_producer_retirement(keeper.id, staff.Active())
+            _ = legacy_producer_fixture(keeper.id, "")
             # A retry can restore the marker after the first claim.
             _ = marker.write_bytes(pending)
             review_actions.recover_submission_deliveries(case.status, review_page.PAGE_PATH)
@@ -3807,7 +3808,7 @@ addEventListener('DOMContentLoaded', async () => {
             assert isinstance(original.submission, new_item_dialog.ReviewSubmission)
             pending_request_id = original.submission.request_id
             if retire_producer:
-                _ = staff.set_producer_retirement(owner.id, staff.RetiredProducer("claude:sonnet:high"))
+                _ = legacy_producer_fixture(owner.id, "claude:sonnet:high")
 
             restarted = change_page.DeliveryStatus(case.root)
             change_page.recover_pending(restarted)
@@ -3851,7 +3852,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIn(request.words, notice["words"])
 
             if retire_producer:
-                _ = staff.set_producer_retirement(owner.id, staff.Active())
+                _ = legacy_producer_fixture(owner.id, "")
             retry = self.new_item_http(body, finished=True)
             self.assertEqual(retry.status, 200, retry.body)
         self.assertEqual(the_list.records(morty.id, include_closed=True), rows)
@@ -7563,7 +7564,7 @@ addEventListener('DOMContentLoaded', async () => {
         directory = self.root.parent / "former-producer"
         directory.mkdir()
         producer = fixture_member("producer", name="former-list-owner", doc=staff.LiveDoc(local_machine(), directory))
-        _ = staff.set_producer_retirement(producer.id, staff.RetiredProducer("test-profile"))
+        _ = legacy_producer_fixture(producer.id, "test-profile")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={producer.id}\nowner.default={owner.id}\n")
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         for page in ("", "list", "review"):

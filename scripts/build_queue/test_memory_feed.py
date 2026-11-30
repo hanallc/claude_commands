@@ -1703,20 +1703,27 @@ process.stdout.write($("leftover-rows").innerHTML);
         _tips, table = self.render_assignment_table(payload)
         self.assertEqual(table.count(f'data-tip="row:{row["key"]}" tabindex="0"'), 1)
 
-    def guest_gate_page(self, *, unconfirmed_age: float = FIXTURE_GUEST_START_LIMIT) -> memory_feed.MemoryPage:
+    def guest_gate_page(self, *, unconfirmed_age: float = FIXTURE_GUEST_START_LIMIT,
+                        memory_age: float | None = None, memory_attempt: str = "guest-attempt",
+                        vcpus: int | None = None) -> memory_feed.MemoryPage:
         base = captured_reading()
         now = base.explanation.now
+        memory = admission_records.GuestMemoryUnavailable() if memory_age is None else admission_records.ConfirmedGuestMemory(
+            attempt=memory_attempt, resident_bytes=admission_records.GIB * 3 // 2, read_at=now - memory_age)
+        confirmed = admission_records.ConfirmedGuest("guest-attempt", memory,
+            vcpus if vcpus is not None else admission_records.GuestCpuCountUnavailable())
         guest = GatePlacementStep("gate-session", "fixture gate", "gate", "/fixture/claude_commands", 0,
             admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
             pid=8200, started_at=now - 30, assignment_host="guest-ssh-name", assignment_target="mac-linux",
             mac_placement="episode/placement-attempt",
-            job=StepJob("gate"), confirmed_guest_run={"target": "mac-linux", "attempt": "guest-attempt"},
+            job=StepJob("gate"), confirmed_guest=confirmed,
             execution=execution_identity.ObservedExecution(execution_identity.GuestExecution(
                 "mac-linux", "guest-attempt", "/home/gate-runner/build/claude/guest/8", "/home/gate-runner")),
             counter=progress_profile.ProgressCounter("modules", 7, 12),
             placement_candidates=gate_candidates(placement.AllowedHost()))
         # The queue names no Mac placement for an unconfirmed guest attempt.
-        pending = replace(guest, pid=8201, started_at=now - unconfirmed_age, mac_placement="", confirmed_guest_run=None,
+        pending = replace(guest, pid=8201, started_at=now - unconfirmed_age, mac_placement="",
+                          confirmed_guest=None,
                           execution=execution_identity.ExecutionEvidenceUnavailable("guest has no start record", now))
         running = (guest, pending)
         explained = tuple(admission_records.ExplainedRunningStep(step, admission_records.AdmissionTimeNotRecorded(),
@@ -1728,7 +1735,8 @@ process.stdout.write($("leftover-rows").innerHTML);
         mac = queue_view.MacBuildReading(now, (native,))
         with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
               mock.patch.object(queue_view, "read_mac_builds", return_value=mac),
-              mock.patch.object(memory_feed, "mac_build_units", return_value={})):
+              mock.patch.object(memory_feed, "mac_build_units", return_value={}),
+              mock.patch.object(time, "time", return_value=now)):
             return memory_feed.reading()
 
     def test_scaler_run_shows_as_a_running_row_on_its_target(self) -> None:
@@ -1794,6 +1802,138 @@ process.stdout.write($("leftover-rows").innerHTML);
                 vcpus, used, pid = row.get("vcpus"), row.get("used"), row.get("pid")
                 self.assertEqual((vcpus if isinstance(vcpus, int) else None, used if isinstance(used, float) else None,
                                   pid if isinstance(pid, int) else None, row.get("aws_region")), shown)
+
+    def test_guest_memory_uses_the_mac_fields_outside_the_queue_cap(self) -> None:
+        baseline = self.guest_gate_page()
+        for age in (2, admission_records.GUEST_MEMORY_MAX_AGE_SECONDS):
+            with self.subTest(age=age):
+                page = self.guest_gate_page(memory_age=age)
+                self.assertEqual(page["ram"], baseline["ram"])
+                self.assertEqual(page["taken"], baseline["taken"])
+                self.assertEqual(page["used"], baseline["used"])
+                row, = (row for row in page["walk"] if row.get("guest_run"))
+                pending, = (row for row in page["walk"] if row.get("guest_unconfirmed"))
+                self.assertIsInstance(pending.get("used"), admission_records.RunUseUnavailable)
+                self.assertNotIn("read_at", pending)
+                if age < admission_records.GUEST_MEMORY_MAX_AGE_SECONDS:
+                    self.assertEqual((row.get("used"), row.get("read_at")), (1.5, page["read_at"] - age))
+                else:
+                    self.assertIsInstance(row.get("used"), admission_records.RunUseUnavailable)
+                    self.assertNotIn("read_at", row)
+
+    def test_guest_memory_cannot_attach_to_a_different_attempt(self) -> None:
+        with self.assertRaisesRegex(ValueError, "guest memory does not match the confirmed attempt"):
+            _ = self.guest_gate_page(memory_age=2, memory_attempt="old-attempt")
+
+    def test_replacing_a_running_step_can_clear_guest_confirmation(self) -> None:
+        legacy = cast(dict[str, object], codec.snapshot_value(leftover_step(1)))
+        _ = legacy.pop("confirmed_guest", None)
+        legacy["confirmed_guest_run"] = {"target": "mac-linux", "attempt": "guest-attempt"}
+        step = cast(admission_records.RunningStep, codec.parse_snapshot_value(legacy, admission_records.RunningStep))
+        self.assertEqual(step.confirmed_guest, admission_records.ConfirmedGuest("guest-attempt"))
+        encoded = cast(dict[str, object], codec.snapshot_value(step))
+        self.assertEqual(encoded["confirmed_guest_run"], legacy["confirmed_guest_run"])
+        self.assertIsNone(replace(step, confirmed_guest=None).confirmed_guest)
+
+    def test_clearing_guest_confirmation_clears_the_vcpu_count(self) -> None:
+        legacy = cast(dict[str, object], codec.snapshot_value(leftover_step(1)))
+        legacy["confirmed_guest"] = {"kind": "ConfirmedGuest", "attempt": "guest-attempt"}
+        legacy["guest_vcpus"] = 8
+        step = cast(admission_records.RunningStep, codec.parse_snapshot_value(legacy, admission_records.RunningStep))
+        self.assertEqual(step.confirmed_guest, admission_records.ConfirmedGuest("guest-attempt", vcpus=8))
+
+        cleared = cast(dict[str, object], codec.snapshot_value(replace(step, confirmed_guest=None)))
+        self.assertNotIn("guest_vcpus", cleared)
+        self.assertNotIn("confirmed_guest_run", cleared)
+
+    def test_confirmed_guest_uses_the_remote_report_when_sample_files_are_missing(self) -> None:
+        from scripts.build_queue import remote_use
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, assignment_for, consume_guest_permission, guest_gate, mac_linux_and_natedev_request,
+            publish_candidate,
+        )
+
+        with PlacementFixture() as fixture:
+            request = mac_linux_and_natedev_request(fixture, natedev=False)
+            assert isinstance(request.local, wire.LocalAdmissionContext)
+            sidecar = fixture.root / "guest.cgroup"
+            request = replace(request, local=replace(request.local, sidecar=str(sidecar)))
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            consumed_at = fixture.clock.now()
+            granted, = consume_guest_permission(fixture, assignment, guest_gate(fixture, assignment))
+            assert isinstance(granted, wire.FirstAuthorization)
+            execution = execution_identity.ObservedExecution(execution_identity.CloudExecution(
+                "mac-linux", "fixture-boot", "fixture-machine", assignment.attempt))
+            _ = fixture.server.handle_request(wire.ExecutionReport("guest-started", assignment, granted.claim, execution))
+            fixture.clock.advance(2)
+            for attempt, at, cpu, pid in ((None, consumed_at - 1, queue_view.UnknownCpuCount(),
+                                           admission_records.PidNotRecorded()),
+                                          (None, consumed_at, queue_view.UnknownCpuCount(), 4242),
+                                          ("old-attempt", fixture.clock.now(), queue_view.UnknownCpuCount(),
+                                           admission_records.PidNotRecorded()),
+                                          (assignment.attempt, fixture.clock.now(), 8, 4242)):
+                with self.subTest(attempt=attempt, at=at):
+                    report = remote_use.RemoteUse(8, 4 * admission_records.GIB, 4242, at)
+                    if attempt is None:
+                        remote_use.publish(sidecar, report)
+                    else:
+                        admission_records.publish_guest_use(sidecar, attempt, report)
+                    _ = fixture.run_pass()
+                    reading = queue_snapshot.read_view_snapshot(fixture.state_dir)
+                    with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=reading):
+                        page = memory_feed.reading()
+                    row, = (row for row in page["walk"] if "counted" in row and row.get("guest_run"))
+                    self.assertIsInstance(row["used"], admission_records.RunUseUnavailable)
+                    self.assertNotIn("read_at", row)
+                    self.assertEqual((row.get("vcpus"), row["pid"], row["counted"]), (cpu, pid, 0.0))
+                    payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                    tips, table = self.render_assignment_table(payload)
+                    hover = "\n".join(tips["walk"][page["walk"].index(row)])
+                    self.assertNotIn("Reading age", hover)
+                    if cpu == 8:
+                        self.assertIn('<td class="vcpus">8</td>', table)
+
+    def test_guest_vcpu_uses_the_count_recorded_for_its_attempt(self) -> None:
+        from scripts.build_queue import remote_use
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, assignment_for, consume_guest_permission, guest_gate, mac_linux_and_natedev_request,
+            publish_candidate,
+        )
+
+        with PlacementFixture() as fixture:
+            request = mac_linux_and_natedev_request(fixture, natedev=False)
+            assert isinstance(request.local, wire.LocalAdmissionContext)
+            sidecar = fixture.root / "guest.cgroup"
+            request = replace(request, local=replace(request.local, sidecar=str(sidecar)))
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            granted, = consume_guest_permission(fixture, assignment, guest_gate(fixture, assignment))
+            assert isinstance(granted, wire.FirstAuthorization)
+            remote_use.publish(sidecar, remote_use.RemoteUse(32, 4 * admission_records.GIB, 4242, fixture.clock.now()))
+            for confirmed, attempt, jobs, shown in ((False, assignment.attempt, 9, "—"), (True, None, 0, "9"),
+                                                    (True, "old-attempt", 9, "—"), (True, assignment.attempt, 0, "—"),
+                                                    (True, assignment.attempt, 9, "9")):
+                with self.subTest(confirmed=confirmed, attempt=attempt, jobs=jobs):
+                    if confirmed and attempt is None:
+                        execution = execution_identity.ObservedExecution(execution_identity.CloudExecution(
+                            "mac-linux", "fixture-boot", "fixture-machine", assignment.attempt))
+                        _ = fixture.server.handle_request(wire.ExecutionReport(
+                            "guest-started", assignment, granted.claim, execution))
+                    if attempt is not None:
+                        admission_records.publish_guest_cpu_count(sidecar, attempt, jobs)
+                    _ = fixture.run_pass()
+                    reading = queue_snapshot.read_view_snapshot(fixture.state_dir)
+                    with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=reading):
+                        page = memory_feed.reading()
+                    guest, = (row for row in page["walk"] if row.get("machine") == "mac-linux")
+                    self.assertEqual(bool(guest.get("guest_run")), confirmed)
+                    self.assertEqual(guest.get("vcpus"), 9 if shown == "9" else queue_view.UnknownCpuCount())
+                    self.assertIsInstance(guest.get("used"), admission_records.RunUseUnavailable)
+                    self.assertEqual(guest["pid"], 4242)
+                    payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                    _tips, table = self.render_assignment_table(payload)
+                    self.assertIn(f'<td class="vcpus">{shown}</td>', table)
 
     def test_guest_gate_is_starting_just_before_the_start_report_limit(self) -> None:
         page = self.guest_gate_page(unconfirmed_age=FIXTURE_GUEST_START_LIMIT - 0.001)
@@ -1933,7 +2073,9 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertEqual(counts, {"guest": 1, "waiting": 0, "host": 0, "mac": 1})
         # The Machine cell shows the bright guest icon and the confirmation status.
         self.assertIn('class="machine machine-icon run" data-machine="mac-linux"', table)
-        self.assertIn("</svg></span> starting</td>", table)
+        self.assertIn('<use href="#machine-linux"></use></svg>'
+                      + '<svg class="machine-badge" aria-hidden="true"><use href="#machine-apple"></use></svg>'
+                      + '</span> starting</td>', table)
         text = "\n".join(tips["walk"][page["walk"].index(guest)])
         self.assertIn("Runs on  mac-linux", text)
         self.assertIn("Testing  2 of 5 modules", text)
@@ -6902,6 +7044,7 @@ class BuildsPageProofTests(unittest.TestCase):
         directory, verdict = self.run_page_proof(gate=True, mode="--queue-rows")
         self.assertIn("rows", verdict)
         self.assertTrue((directory / "after-edge.png").is_file())
+        self.assertTrue((directory / "after.png").is_file())
 
     def test_outside_queue_page_renders_the_command_table(self) -> None:
         directory, verdict = self.run_page_proof(gate=True, mode="--outside-queue")
@@ -7059,7 +7202,7 @@ def write_browser_fixture(folder: Path) -> None:
         with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((research_director,))):
             pages["step_owners"] = json.loads(memory_feed.page_json(fixture.owner_machine_page(owner)))
         cast(dict[str, object], pages["step_owners"])["swap_by"] = fixture.owner_swap_reading(owner).rows
-        _ = (fixture.root / "build_admission.conf").write_text("ci_label=hana CI · {runner} · {job}\n")
+        _ = write_config_fixture(fixture.root / "build_admission.conf", "ci_label=hana CI · {runner} · {job}\n")
         ci_page = fixture.owner_machine_page(owner, ci=True)
         ci_row, = [row for row in ci_page["walk"] if row.get("kind") == "mac-build"]
         ci_waiter = ci_page["waiters"][0]
@@ -7097,6 +7240,7 @@ def write_browser_fixture(folder: Path) -> None:
             if isinstance(row["pid"], int):
                 row["pid"] = pid
         pages["verify_calls"] = json.loads(memory_feed.page_json(verify_page))
+        pages["guest_gate"] = json.loads(memory_feed.page_json(fixture.guest_gate_page(memory_age=2.25, vcpus=8)))
         pages["three_target_gate_wait"] = json.loads(memory_feed.page_json(
             fixture.gate_wait_page(placement.AllowedHost())))
         pages["macroute"] = json.loads(memory_feed.page_json(fixture.macroute_page()))
