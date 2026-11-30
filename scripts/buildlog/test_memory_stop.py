@@ -20,6 +20,12 @@ from scripts.build_queue.loan_starts import last_kill
 from scripts.buildlog import cli, machine_facts, machine_watch, memory, sample, store
 from scripts.buildlog.test_index import use_test_log
 from scripts.lint.memory_test_support import admission_policy_fixture, config_environment
+from scripts.message.session_send_test_support import forbid_real_sender
+
+
+def setUpModule() -> None:
+    forbid_real_sender()
+
 
 use_test_log()
 
