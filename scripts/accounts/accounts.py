@@ -1520,13 +1520,18 @@ def check_claude_launch_credit(home: Path | agent_accounts.ClaudeConfigHome, now
     identity = account_identity(home)
     if not isinstance(identity, agent_accounts.NumberedAccount):
         return
-    credits = agent_accounts.claude_credits_setting(identity.label)
-    if isinstance(credits, agent_accounts.CreditsOff):
-        reading = refusals.stored_reading("claude", identity.login, now)
-        reset = refusals.claude_weekly_credit_block(credits, reading, now)
-        if isinstance(reset, KnownReset):
-            reset_at = reset.at.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M %z")
-            raise AccountsError(f"accounts: {identity.label}{_CLAUDE_WEEKLY_CREDIT_REASON}{reset_at}.")
+    with conf.diagnostics(report=False):
+        credits = agent_accounts.claude_credits_setting(identity.label, report_invalid=False)
+        if not isinstance(credits, agent_accounts.CreditsOff):
+            return
+        try:
+            reading = refusals.stored_reading("claude", identity.login, now)
+        except conf.Unusable:
+            return
+    reset = refusals.claude_weekly_credit_block(credits, reading, now)
+    if isinstance(reset, KnownReset):
+        reset_at = reset.at.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M %z")
+        raise AccountsError(f"accounts: {identity.label}{_CLAUDE_WEEKLY_CREDIT_REASON}{reset_at}.")
 
 
 def _prepared_account(label: str, now: datetime, *, resume: bool, repair: bool) -> PreparedAccount | AccountRefused:
@@ -1987,14 +1992,19 @@ def checked_named_accounts(*, allow_shared_repair: bool = True) -> list[NamedAcc
 
 def account_identity(config_dir: Path | agent_accounts.ClaudeConfigHome) -> agent_accounts.AccountIdentity:
     """Distinguish a numbered destination from an unnoted or unreadable login."""
-    home = agent_accounts.claude_home_for_directory(config_dir) if isinstance(config_dir, Path) else config_dir
-    login = agent_accounts.claude_on_disk(home).email
-    if login is None:
-        return agent_accounts.UnreadableIdentity(home.directory, "the home's sign-in cannot be read")
-    parsed = note_file.parse_account_label(account.label_for("claude", login))
+    if isinstance(config_dir, Path):
+        directory = config_dir
+        identity = account.claude_account(directory)
+    else:
+        directory = config_dir.directory
+        login = agent_accounts.claude_on_disk(config_dir).email
+        identity = account.Account("claude", login, account.label_for("claude", login)) if login is not None else None
+    if identity is None:
+        return agent_accounts.UnreadableIdentity(directory, "the home's sign-in cannot be read")
+    parsed = note_file.parse_account_label(identity.label)
     if not isinstance(parsed, note_file.NumberedAccountLabel) or parsed.tool != "claude":
-        return agent_accounts.UnnotedLogin(home.directory, login)
-    return agent_accounts.NumberedAccount(parsed.label, home.directory, login)
+        return agent_accounts.UnnotedLogin(directory, identity.login)
+    return agent_accounts.NumberedAccount(parsed.label, directory, identity.login)
 
 
 def home_account_label(tool: Literal["claude", "codex"]) -> str:

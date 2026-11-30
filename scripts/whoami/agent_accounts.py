@@ -145,15 +145,16 @@ def _report_invalid_claude_credit_accounts(_stamp: conf.ConfigurationStamp | con
     print(f"warning: {reason} Credits stay on for every Claude account.", file=sys.stderr)
 
 
-def claude_credits_setting(label: str) -> CreditUseSetting:
+def claude_credits_setting(label: str, *, report_invalid: bool = True) -> CreditUseSetting:
     """Read the Claude credit policy. An invalid policy keeps credits on."""
     settings = conf.read("accounts")
     try:
         allowed = settings.value(CLAUDE_CREDIT_USE_KEY, parse_claude_credit_accounts,
                                  default=AllClaudeCreditAccounts(), recover_invalid=False)
     except conf.Unusable as error:
-        with _claude_credit_warning_lock:
-            _report_invalid_claude_credit_accounts(settings.stamp, str(error))
+        if report_invalid:
+            with _claude_credit_warning_lock:
+                _report_invalid_claude_credit_accounts(settings.stamp, str(error))
         return CreditsOn()
     return CreditsOn() if isinstance(allowed, AllClaudeCreditAccounts) or label in allowed.labels else CreditsOff()
 
