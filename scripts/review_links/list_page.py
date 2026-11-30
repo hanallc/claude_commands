@@ -354,8 +354,7 @@ def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
 
 
 def owner_name(members: staff.StaffSnapshot, owner: the_list.ItemOwner) -> str:
-    member = members.by_id(owner) if not isinstance(owner, the_list.UnassignedOwner) else None
-    return member.name if member is not None else str(owner)
+    return str(owner) if isinstance(owner, the_list.UnassignedOwner) else members.page_name(owner)
 
 
 def eta_text(eta: the_list.Eta, today: datetime) -> str:
@@ -3828,8 +3827,8 @@ margin:0 0 0 4px;padding:2px;border:0;border-radius:4px;background:none;color:va
 .list-row.open [data-edit-title]:hover,[data-edit-title]:focus-visible{color:var(--ink)}
 [data-edit-title]:focus-visible{outline-offset:-2px}
 [data-title-editor]:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:6px}
-[data-title-editor] input{box-sizing:border-box;flex:1 1 100%;min-width:0;max-width:100%;padding:6px 8px;
-font:inherit;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px}
+[data-title-editor] input{box-sizing:border-box;flex:1 1 calc(100% + var(--title-reach,0px));min-width:0;
+margin-left:calc(-1 * var(--title-reach,0px));position:relative;padding:6px 8px;font:inherit;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px}
 [data-title-editor] button{margin:0}
 [data-title-error]{margin:4px 0;color:var(--error);font-size:13px}
 .list-action-notice{min-height:44px;padding:6px 8px}
@@ -7601,6 +7600,14 @@ function resetTitleEditor(form,focus=false){
  form.nextElementSibling.hidden=true;
  if(focus) line.querySelector('[data-edit-title]').focus({preventScroll:true});
 }
+// The title box reaches left over the cells after # while they share its line; stacked phone cells do not.
+function reachTitleEditor(form){
+ const cell=form.closest('[data-label="Item"]'),start=cell?.parentElement.querySelector('[data-label="#"]')?.nextElementSibling;
+ const from=start?.getBoundingClientRect(),to=cell?.getBoundingClientRect();
+ const reach=from && start!==cell && Math.abs(from.top-to.top)<1 ? Math.max(0,to.left-from.left) : 0;
+ form.style.setProperty('--title-reach',reach+'px');
+}
+addEventListener('resize',()=>document.querySelectorAll('[data-title-editor]:not([hidden])').forEach(reachTitleEditor));
 function showTitleEditor(button){
  const item=recordFromDetail(button),line=button.closest('[data-title-line]');
  if(!recordIsOpen(item) || titleSaves.has(item.dataset.key)) return;
@@ -7615,6 +7622,7 @@ function showTitleEditor(button){
  input.value=line.querySelector('strong').textContent;
  line.hidden=true;
  form.hidden=false;
+ reachTitleEditor(form);
  pageRefresh.abandon();
  input.select();
  input.focus({preventScroll:true});

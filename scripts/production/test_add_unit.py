@@ -445,7 +445,6 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
     def test_adopted_unit_home_can_acquire_a_phase_reservation(self) -> None:
         main = Path(self.env["HOME"]) / "rust/origin"
-        main.parent.mkdir()
         _ = self.checkout.rename(main)
         self.checkout.symlink_to(main, target_is_directory=True)
         with patch.dict(os.environ, self.env):
@@ -1002,7 +1001,6 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
     def test_the_nightly_review_unit_runs_from_rust_under_the_review_settings(self) -> None:
         folder = Path(self.env["HOME"]) / "rust"
-        folder.mkdir()
         config = Path(self.env["HOME"]) / ".claude2/.claude.json"
         _ = config.write_text(json.dumps({
             "oauthAccount": {"emailAddress": "owner@example.com"},

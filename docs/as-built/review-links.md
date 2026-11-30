@@ -114,6 +114,13 @@ The page owner button names the default recipient and opens one shared dialog.
 Settings uses the shared owner corner and New item dialog.
 `page.settings.owner` names morty in the shipped config.
 The New item dialog captures Settings as `/console/settings.html`.
+Settings shows **Theme** above **Undo time**, with the chips **Dark**, **Light** and **High contrast**.
+The server saves the choice in `.review-link-theme.json` in the store folder. A choice has no Undo; select another chip to change it.
+The server adds `data-theme` to the `<html>` tag of each HTML page that it serves, so every console page uses the saved theme.
+Without a saved theme, each page follows the light or dark mode of the system, and Settings selects the matching chip.
+A choice changes the shell and every open console page at once, without a reload.
+`console_theme.palette` gives each color token its light, dark and High contrast values.
+High contrast uses a black background, white text, a light blue accent, underlined links and strong control borders.
 The dialog offers Bug, Question, Feedback, Proposal, Investigation, Enhancement, and Scheduled.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.
 For a new draft, **To** selects the page owner or the showrunner who receives items for that unit.
@@ -826,6 +833,9 @@ Proposal filing reports the reason before it saves a record or reserves its ID.
 Review checks that the selected Question still matches the saved record before it replaces a pending follow-up.
 Ordinary reminders serve the owner's session; Review excludes them from items and counts.
 Questions without an owner remain visible under Owner unavailable.
+An owner id with no staff row also shows as Owner unavailable in the Owner menu and on each card.
+Other staff ids with no row, on the Review, Studio and Images pages, show as Name unavailable.
+A page never shows a staff id code.
 These questions have the state Open and retain their previous count totals.
 They have no answer control until an owner becomes available.
 
@@ -2043,6 +2053,9 @@ An Updated entry compares Evidence lines with the last Evidence value that a fie
 The comparison ignores line endings.
 The entry shows new lines in order or shows “Not recorded” when the update clears Evidence.
 It omits Evidence in other updates with no new lines.
+For Next step, Latest status, Done when, and Closing words, the entry shows only the sentences that the previous value lacks.
+A sentence ends at `.`, `!`, or `?` before a space, or at a line end.
+The entry shows the full text when the previous value is empty or when the update only removes sentences.
 Evidence cleanup entries remain in the log and do not affect this comparison.
 Added keeps all its recorded fields.
 The Evidence in Added and Updated starts inside a closed Details control.
@@ -2614,6 +2627,8 @@ A render failure gives a 503 page with **The Studio page is not available.** and
 
 An expanded item shows a Lucide pencil after its title if the item is open.
 Select the pencil to edit the title.
+While you edit, the title box reaches left over the cells after **#** that share its line, so it shows more of the title.
+On a phone the cells stack, and the box keeps its cell width.
 Press Enter or select **Save** to save it.
 Press Escape or select **Cancel** to discard the edit.
 Save updates the row and shows the shared fading **Undo** notice.
@@ -3086,6 +3101,7 @@ A server restart loses the receipts.
 The new server acknowledges a request for an earlier generation when the request never reached it, so the snapshot shows its result.
 Images and Review check the script version before the snapshot sequence so a rollback can reload the page.
 A reload restores the drafts, including drafts for removed pictures.
+The card list keeps its column when no picture card is left, so a draft card for a removed picture keeps the full width.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.
 The buttons remain disabled until response handling and card removal finish.

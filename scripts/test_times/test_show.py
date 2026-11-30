@@ -1187,6 +1187,43 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
                 self.assertEqual(sum(test["test"] in line for line in matches), 1, output)
         self.assertLess(output.index("11-03 09:32"), output.index("11-03 09:31"))
 
+    def git(self, *arguments: str) -> str:
+        identity = {"GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+                    "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
+        return subprocess.run(["git", "-C", str(self.repo), *arguments], env={**os.environ, **identity},
+                              capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS).stdout.strip()
+
+    def commit(self, message: str) -> str:
+        _ = self.git("commit", "--quiet", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def test_reds_count_only_commits_on_the_main_line_as_main(self) -> None:
+        base = self.commit("base")
+        _ = self.git("switch", "--quiet", "-c", "candidate")
+        candidate = self.commit("candidate tip")
+        _ = self.git("switch", "--quiet", "main")
+        main_line = self.commit("main line")
+        _ = self.git("merge", "--quiet", "--no-ff", "-m", "merge candidate", "candidate")
+        _ = self.git("switch", "--quiet", "-c", "forward")
+        forward = self.commit("fast-forward tip")
+        _ = self.git("switch", "--quiet", "main")
+        _ = self.git("merge", "--quiet", "--ff-only", "forward")
+        _ = self.git("update-ref", "refs/remotes/origin/main", "main")
+        red: TestTime = {"test": "Case.test_target", "s": 0.5, "status": "fail"}
+        self.write_run([module_run("test_alpha.py", 8.0)], sha=base)
+        self.write_run([module_run("test_alpha.py", 8.0, status=1, tests=[red])], epoch=EPOCH + 60, sha=main_line)
+        self.write_run([module_run("test_alpha.py", 8.0, status=1, tests=[red])], epoch=EPOCH + 120,
+                       sha=candidate, host="ip-fixture.compute.internal")
+        self.write_run([module_run("test_alpha.py", 8.0, status=1, tests=[red])], epoch=EPOCH + 180, sha=forward)
+        status, output, errors = run("reds", "target")
+        self.assertEqual(status, 0, output + errors)
+        self.assertIn(f"origin/main {forward[:10]}", errors)
+        for sha, role in ((main_line, "main"), (candidate, "candidate"), (forward, "main")):
+            self.assertEqual(self.cell(output, self.line(output, sha[:10]), "role"), role, output)
+        self.assertEqual(self.cell(output, self.line(output, candidate[:10]), "place"), "aws", output)
+        self.assertNotIn("compute.internal", output)
+        self.assertIn("tools/test_alpha.py: red in 2 of 3 main runs; red in 1 candidate runs.", output)
+
     def test_legacy_histories_leave_counts_blank_and_name_the_unknown_threshold(self) -> None:
         kept: TestTime = {"test": "Example.test_target", "s": 0.75, "status": "pass"}
         self.write_run([module_run("test_alpha.py", 8.0, tests=[kept])])

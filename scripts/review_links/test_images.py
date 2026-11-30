@@ -3132,6 +3132,103 @@ function refreshImages() {
 })()"""), {"drafts": 0, "forms": 0})
         self.assertEqual(len(self.sent), 1)
 
+    def check_owner_delete_after_answer(self, *, lose_reply: bool) -> None:
+        """Send Not approved with words, let the owner delete the picture, and check that the card goes (L837)."""
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        identity = self.register()["id"]
+        browser = Chrome(self.temporary)
+        self.addCleanup(browser.close)
+
+        def run(expression: str) -> object:
+            result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                     "returnByValue": True}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            return cast(dict[str, object], result["result"]).get("value")
+
+        browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}")
+        hold = run(r"""(async()=>{
+ const request=fetch, held=Promise.withResolvers();
+ window.fetch=async (...args)=>{
+  const response=await request(...args);
+  if(response.headers.get('X-Send-Hold')==='held'){
+   held.resolve(await response.clone().json());
+   if(LOSE_REPLY) throw new TypeError('Failed to fetch');
+  }
+  return response;
+ };
+ const form=document.querySelector('[data-image-form]');
+ form.elements.feedback.value='This is fine. Show the settings page mockup.';
+ form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('button[value="feedback"]').click();
+ return (await held.promise).hold;
+})()""".replace("LOSE_REPLY", "true" if lose_reply else "false"))
+        self.assertIsInstance(hold, str)
+        if lose_reply:
+            self.assertEqual(self.http("POST", f"{send_hold.HOLD_PATH}/{hold}/send")[0], 200)
+        deadline = time.monotonic() + 5
+        while not self.sent and time.monotonic() < deadline:
+            _ = threading.Event().wait(0.05)
+        self.assertTrue(self.sent)
+        images.delete(self.root, identity)
+        state = cast(dict[str, object], run(r"""(async()=>{
+ const stored=()=>JSON.parse(sessionStorage.getItem('images.answer-drafts:'+location.pathname) || '[]');
+ const cards=()=>[...document.querySelectorAll('[data-images] article')];
+ const end=performance.now()+8000;
+ while(performance.now()<end && (cards().length || stored().length)){
+  document.dispatchEvent(new Event('visibilitychange'));
+  await new Promise(resolve=>setTimeout(resolve,200));
+ }
+ return {cards:cards().map(card=>card.querySelector('h2')?.textContent ?? ''), drafts:stored().length,
+         empty:document.querySelector('[data-empty]').textContent};
+})()"""))
+        self.assertEqual(state, {"cards": [], "drafts": 0, "empty": "No images registered."})
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_card_without_a_picture_keeps_the_page_width(self) -> None:
+        identity = self.register()["id"]
+        browser = Chrome(self.temporary)
+        self.addCleanup(browser.close)
+
+        def run(expression: str) -> object:
+            result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                     "returnByValue": True}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            return cast(dict[str, object], result["result"]).get("value")
+
+        browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}")
+        _ = run(r"""(()=>{
+ const form=document.querySelector('[data-image-form]');
+ form.elements.feedback.value='Keep these words.';
+ form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+})()""")
+        images.delete(self.root, identity)
+        for viewport in (1440, 1000, 390):
+            with self.subTest(viewport=viewport):
+                _ = browser.command("Emulation.setDeviceMetricsOverride",
+                                    {"width": viewport, "height": 900, "deviceScaleFactor": 1, "mobile": False}, browser.session)
+                browser.loaded.clear()
+                _ = browser.command("Page.reload", {}, browser.session)
+                deadline = time.monotonic() + 15
+                while not browser.loaded:
+                    _ = browser.read(deadline)
+                shown = run(r"""(()=>{
+ const card=document.querySelector('[data-images] article'), title=card.querySelector('h2');
+ return [title.textContent, Math.round(card.getBoundingClientRect().width),
+         Math.round(title.getBoundingClientRect().height/parseFloat(getComputedStyle(title).lineHeight))];
+})()""")
+                self.assertIsInstance(shown, list)
+                title, width, lines = cast(list[object], shown)
+                self.assertEqual((title, lines), (f"Picture {identity}", 1))
+                self.assertGreaterEqual(cast(int, width), min(680, viewport - 64))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_owner_delete_after_a_sent_answer_removes_the_card(self) -> None:
+        self.check_owner_delete_after_answer(lose_reply=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_owner_delete_after_a_lost_answer_reply_removes_the_card(self) -> None:
+        self.check_owner_delete_after_answer(lose_reply=True)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_approval_recovers_when_reload_precedes_the_hold_reply(self) -> None:
         self.check_image_hold_reload(retry=False)

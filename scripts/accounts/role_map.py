@@ -810,12 +810,15 @@ def _write_workers_claude_route(change: WorkersClaudeRouteChange) -> None:
         else:
             with _groups_lock(), worker_names.roles_lock() as state:
                 path = state.file
-                values = worker_names.configuration(_object(path)) if path.exists() else {}
+                stored = _object(path) if path.exists() else {}
+                values = worker_names.configuration(stored)
                 if isinstance(change.account, NamedWorkersClaudeAccount):
                     values["workers_claude"] = {"label": change.account.label, "until": change.account.until.isoformat()}
                 else:
                     _ = values.pop("workers_claude", None)
-                _atomic_write(path, json.dumps(values, sort_keys=True) + "\n")
+                # A refusal can ask for the route it already has; the file then keeps its bytes and time.
+                if values != stored:
+                    _atomic_write(path, json.dumps(values, sort_keys=True) + "\n")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise RoleMapWriteRefused(f"accounts: could not write Claude workers route on {ROLE_MAP_HOST}") from error
     scope = _command_map.get()

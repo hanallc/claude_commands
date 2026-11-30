@@ -836,8 +836,7 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
 
 
 def _recipient_name(members: staff.StaffSnapshot, identity: str) -> str:
-    row = members.by_id(staff.StaffId(identity))
-    return row.name if row is not None else identity
+    return members.page_name(identity)
 
 
 def send_answer(root: Path, identity: str, answer: str, feedback: str, *, round_id: str | None = None,
@@ -919,6 +918,7 @@ STYLE = """<style>[hidden]{display:none!important}
 .page-question p,.image-answer-words{white-space:pre-wrap;overflow-wrap:anywhere}
 @media (max-width:480px){[data-image-form] .review-actions button{font-size:15px;padding:6px 8px}}
 [data-image-layout]{display:grid;grid-template-columns:max-content minmax(0,680px);gap:32px;align-items:start}
+[data-image-layout]>div{grid-column:2}
 [data-image-groups]{position:sticky;
 top:calc(var(--page-top-height,0px) + 16px);
 max-height:calc(100vh - 32px - var(--page-top-height,0px));overflow:auto;display:grid;
