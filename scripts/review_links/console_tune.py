@@ -114,7 +114,7 @@ def build_setting(key: str) -> BuildSetting | Refused:
         return Refused("This page cannot change that setting.")
     source = conf.path(document)
     try:
-        text = source.read_text(encoding="utf-8")
+        text = live_settings.source_text(document)
     except (OSError, UnicodeError):
         return Refused("The setting is not available.")
     entries = conf.settings(text)

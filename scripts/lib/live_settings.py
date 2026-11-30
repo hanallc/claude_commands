@@ -67,6 +67,11 @@ class UnchangedSave:
     """The requested value is already live under the journal lock."""
 
 
+def source_text(stem: str) -> str:
+    """Read the live text of one settings file for an edit check."""
+    return conf.path(stem).read_text(encoding="utf-8")
+
+
 def check_value_line(stem: str, key: str, value: str) -> None:
     if value and value.splitlines() != [value]:
         raise conf.Unusable(f"{stem}: {key}: value must fit on one line")
@@ -97,14 +102,14 @@ def editable_setting(stem: str, key: str, value: str, *, accepted: bool = False,
         raise conf.Unusable(f"Use {current_stem} for this Save.")
     check_value_line(stem, key, value)
     if stem == NAMED_ROWS:
-        current = conf.settings(conf.path(stem).read_text(encoding="utf-8")).get(key)
+        current = conf.settings(source_text(stem)).get(key)
         trusted = comment if comment is not None and platform.system() == "Darwin" else None
         return NamedRow(current.value if current else None,
                         trusted if trusted is not None else producer_map_rows.checked_comment(key, value))
     if stem == "statusline" and key.startswith("model."):
         if host := model_color_host(key):
             raise conf.Unusable(f"{stem}: {key}: .{host} is a host override, not a model color")
-        settings = conf.settings(conf.path(stem).read_text(encoding="utf-8"))
+        settings = conf.settings(source_text(stem))
         if (key not in settings and conf.host_override(stem, settings, key) is None
                 and conf.full_model_color_key(stem, key) and (accepted or model_color_key(stem, key))):
             if not model_color_value(value):
@@ -138,7 +143,7 @@ def _editable_removal(stem: str, key: str) -> SettingValue:
         raise conf.Unusable(f"Use {current_stem} for this Save.")
     if not run_limit_key(stem, key):
         raise conf.Unusable(f"{stem}: {key}: removal is not allowed")
-    text = conf.path(stem).read_text(encoding="utf-8")
+    text = source_text(stem)
     if run_limit_mark(text.splitlines()) is None:
         raise conf.Unusable(f"{stem}: {key}: removal is not allowed")
     settings = conf.settings(text)
