@@ -9708,6 +9708,49 @@ class PublicPhaseHelperTests(unittest.TestCase):
         ):
             self.assertEqual(plan_history.plan_runs(plan), [older, newer])
 
+    def test_plan_runs_matches_a_plan_saved_under_the_former_worktree(self) -> None:
+        from scripts.worktree import worktree_records
+
+        old = self.root / "former"
+        new = self.root / "current"
+        former_plan = old / "docs/plan.md"
+        current_plan = new / "docs/plan.md"
+        current_plan.parent.mkdir(parents=True)
+        _ = current_plan.write_text("# Plan\n")
+        history = self.root / "run.jsonl"
+        start = {"working_dir": str(old), "plan_doc": "docs/plan.md"}
+
+        def translate(path: Path) -> Path:
+            return current_plan if path == former_plan else path
+
+        with (patch.object(worktree_records, "resolve_saved_path", side_effect=translate),
+              patch.object(plan_history, "run_starts", return_value=[(history, start)])):
+            self.assertEqual(plan_history.resolve_plan_path(old, "docs/plan.md"), current_plan)
+            self.assertEqual(plan_history.plan_runs(current_plan, record=staff.StaffSnapshot(())), [history])
+            self.assertEqual(plan_history.plan_runs(former_plan, record=staff.StaffSnapshot(())), [history])
+
+    def test_checkpoint_readers_match_history_under_the_former_worktree(self) -> None:
+        from scripts.worktree import worktree_records
+
+        old = self.root / "former"
+        new = self.root / "current"
+        new.mkdir()
+        fields = {"working_dir": str(old), "run_id": "run", "phase_id": "1", "phase_instance_id": "instance"}
+        commit = "a" * 40
+        phase: dict[str, object] = {**fields, "event_type": "phase_started"}
+        checkpoint: dict[str, object] = {**fields, "event_type": "checkpoint", "checkpoint_commit": commit}
+
+        def translate(path: Path) -> Path:
+            return new if path == old else path
+
+        with (patch.object(worktree_records, "resolve_saved_path", side_effect=translate),
+              patch.object(progress_history, "load_events", return_value=([phase, checkpoint], 0))):
+            events = progress_history.events_for_worktrees((new,), frozenset({"phase_started", "checkpoint"}))
+            self.assertEqual(events, [{**event, "working_dir": str(new)} for event in (phase, checkpoint)])
+            self.assertEqual(progress_history.resolve_checkpoint(commit, new, "1"),
+                             progress_history.ResolvedCheckpointPhase(checkpoint))
+        self.assertEqual(checkpoint["working_dir"], str(old))
+
     def test_plan_runs_ignores_project_plan_inherited_without_a_run_plan(self) -> None:
         working_dir = self.root / "worktree"
         plan = working_dir / "docs" / "plan.md"
