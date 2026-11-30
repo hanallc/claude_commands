@@ -44,7 +44,7 @@ from scripts.review_links.test_page_question import FakeQuestionTransport, quest
 from scripts.production import (change_review, change_routing, delivery_state, investigation, list_exchange, record_store, repeat_rule,
                                 session_pane, session_staff, showrunners, staff, the_list, unrouted_alert, update_registration)
 from scripts.production.update_registration import QuestionStaff
-from scripts.review_links import (console, go_ledger, list_page, page_frame, serve, staff_names,
+from scripts.review_links import (console, go_ledger, image_store, list_page, page_frame, serve, staff_names,
                                   studio_page)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions, search_fold, send_hold
@@ -4616,8 +4616,20 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_works_ends_showrunner_check(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
         delivered = threading.Event()
         with self.studio_linked_changes_fixture(delivery_finished=delivered) as (_, page, status, _deliveries):
+            shot = self.root / 'change.png'
+            _ = shot.write_bytes(base64.b64decode(PNG))
+            image = image_store.register_change(shot)
+            listing = page.review_list
+            source = listing.read_text().replace(' | Item |\n| --- | --- | --- | --- | --- |',
+                                                 ' | Item | Image | Notes |\n| --- | --- | --- | --- | --- | --- | --- |')
+            lines = [line.rstrip('\n') + (f' {image} | Keep this note. |\n' if line.startswith('| C1 |') else ' | |\n')
+                     if re.match(r'\| C[1-5] \|', line) else line for line in source.splitlines(keepends=True)]
+            _ = listing.write_text(''.join(lines))
+            original = next(row for row in change_review.pending(listing) if row['#'] == 'C1')
             self.check_studio_linked_changes(r"""
  row(1).querySelector('.list-toggle').click();
  await openChange(1);
@@ -4630,6 +4642,11 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             result = change_review.save_verdict(page.review_list, 'C1', 'works: The check passed.', page.production,
                                                 validation_id=validation.attempt)
             self.assertIsInstance(result, change_review.VerdictSaved)
+            folder = status.root / image_store.CHANGE_FOLDER / image
+            if folder.is_dir():
+                expired = (NOW - timedelta(days=20)).timestamp()
+                os.utime(folder, (expired, expired))
+            _ = serve.sweep_change_images(status.root, NOW.timestamp())
             self.check_studio_linked_changes(r"""
  turn();
  await ready(()=>thumb(1,'works').getAttribute('aria-pressed')==='true','Works');
@@ -4638,6 +4655,9 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  await ready(()=>thumb(1,'not works').getAttribute('aria-pressed')==='true','Does not work after the check');
 """)
             self.assertFalse(status.slots(page, 'C1').validation_requested)
+            reopened = next(row for row in change_review.pending(listing) if row['#'] == 'C1')
+            self.assertEqual({field: reopened.get(field) for field in original}, original)
+            self.assertTrue(image_store.change_image(status.root, image))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_second_question_keeps_the_previous_answer_unread(self) -> None:
@@ -4922,6 +4942,45 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
              'the question from the copied form');
  check(requests.join()==='feedback,question','Each button sends one request.');
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_item_dialog_refreshes_after_a_refused_title_edit(self) -> None:
+        target = self.add('Check the original title')
+        source = self.add('Check the linked item')
+        _ = the_list.update(MORTY.id, source.id, {'related_to': (target.number,)}, source='morty')
+        with self.studio_linked_changes_fixture(target):
+            self.check_studio_linked_changes(r"""
+ row(2).querySelector('.list-toggle').click();
+ recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ const item=dialog.querySelector('[data-list-item]');
+ item.querySelector('[data-edit-title]').click();
+ item.querySelector('[data-title-editor]').elements.title.value='Keep my title draft';
+""")
+            _ = the_list.update(MORTY.id, target.id, {'title': 'Read the new title'}, source='morty')
+            self.check_studio_linked_changes(r"""
+ const item=dialog.querySelector('[data-list-item]');
+ const title=()=>item.querySelector('[data-label="Item"] strong').textContent;
+ const form=item.querySelector('[data-title-editor]');
+ let reads=0;
+ const fetchItem=window.fetch.bind(window);
+ window.fetch=(url,options)=>{
+  if(new URL(url,location.href).searchParams.has('item-state')) reads++;
+  return fetchItem(url,options);
+ };
+ const save=()=>form.querySelector('button[type="submit"]').click();
+ const notice=item.querySelector('[data-title-error]');
+ save();
+ await ready(()=>!notice.hidden && !form.elements.title.disabled,'the refused title save');
+ check(notice.textContent.includes('The title changed.'),'The editor shows the refusal.');
+ check(dialog.open && !form.hidden,'The dialog and editor stay open.');
+ check(reads===1 && title()==='Read the new title' && dialog.querySelector('h2').textContent.endsWith(title()),
+       'One refresh applies the current title to the row and dialog.');
+ check(form.elements.title.value==='Keep my title draft','The title editor keeps the draft.');
+ check(document.activeElement===form.elements.title,'Focus returns to the title editor.');
+ save();
+ await ready(()=>form.hidden && title()==='Keep my title draft','the saved title');
+""")
+        self.assertEqual(the_list.load(MORTY.id, target.id).title, 'Keep my title draft')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_item_dialog_refreshes_after_a_refused_mark_read(self) -> None:

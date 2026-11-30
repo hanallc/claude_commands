@@ -2685,8 +2685,9 @@ def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
 
 def _move_to_reviewed(path: Path, lines: list[str], cells: dict[str, str], verdict: str, day: date) -> None:
     """Write a closed row with its merge, history and recorded production."""
+    retain_fields = verdict == WITHDRAWN or bool(cells.get(ITEM))
     member = None
-    if verdict != WITHDRAWN:
+    if not retain_fields:
         identity = staff.initial_snapshot()
         member = identity.by_id(staff.StaffId(_plain(cells.get(PRODUCTION, ""))))
         if member is not None:
@@ -2708,7 +2709,7 @@ def _move_to_reviewed(path: Path, lines: list[str], cells: dict[str, str], verdi
     if cells.get(KIND):
         for column in (KIND, CHECK, PRODUCTION):
             _add_column(path, lines, REVIEWED, column)
-    if verdict == WITHDRAWN:
+    if retain_fields:
         for column, value in cells.items():
             if value:
                 _add_column(path, lines, REVIEWED, column)
@@ -2738,7 +2739,7 @@ def _verdict_write(
             return VerdictConflict(_plain(cells.get("Verdict", "")), _plain(cells.get("Date", "")))
         cells = dict(zip(columns, _cells(lines.pop(index))))
         image = _plain(cells.get(IMAGE, ""))
-        if image:
+        if image and not cells.get(ITEM):
             removed_image = image
             cells[IMAGE] = ""
         if superseded:
@@ -2759,7 +2760,7 @@ def record_verdict(
     publish: Callable[[Path, str], None] | None = None, superseded: str = '',
     commit_warning: Callable[[str], None] | None = None,
 ) -> VerdictRecorded | VerdictAlreadyRecorded | VerdictConflict:
-    """Record a verdict once and remove its image when no row uses it."""
+    """Record a verdict once. Remove unused images from unlinked rows."""
     change = _verdict_write(path, row, verdict, day, superseded=superseded)
     result = _edit(path, production, day, change.write, lambda _: f"verdict {row}",
                    report_warning=commit_warning or report_warning, publish=publish)

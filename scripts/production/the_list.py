@@ -5198,7 +5198,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
     def edit(item: ListItem, moment: datetime) -> ListItem:
         _open(item)
         if isinstance(title_edit, PageRequest) and item.title != title_edit.form_words:
-            raise ListError("The title changed. Open the item again.")
+            raise ListError("The title changed. Check the current title before saving.")
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED:
             raise ListError("use close to record closing words and a time")

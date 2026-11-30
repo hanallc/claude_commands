@@ -2044,6 +2044,8 @@ def saved_action_state(keeper: str, identity: str, *, status: change_page.Delive
     saved = action_state(owner, item, status=status, park_request=park_request,
                          not_fixed_request=not_fixed_request, review_records=review_records, include_detail=include_detail, top_priority=top_priority,
                          read_closed_detail=not (park_request or not_fixed_request))
+    if include_detail:
+        saved.update(title=item.title, title_sort=item.title.casefold())
     saved["tags"] = [tag.text for tag in item.tags]
     if isinstance(tag_removal, TagRemoval):
         saved["removed_tags"] = tag_removal.recover_removed_tags(item)
@@ -4606,6 +4608,9 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason}={}){
  const restoreButton=focusButton && (active===focusButton || active===document.body);
  const focusID=restoreButton ? focusButton.id : detail.contains(active) ? active.id : '';
  const form=detail.querySelector('[data-feedback-form]');
+ if(typeof result.title==='string' && typeof result.title_sort==='string' &&
+    item.querySelector('[data-label="Item"] strong').textContent!==result.title)
+  showListTitle(item.dataset.key,result.title,result.title_sort);
  if(result.detail_closed) closedKeys.add(item.dataset.key);
  if(!result.detail_closed && form?.applySavedState) form.applySavedState(result,{hasDetail:true});
  else if(typeof result.item_state==='string') showListState(item,result.item_state);
@@ -6924,8 +6929,22 @@ function showTitleEditor(button){
  input.select();
  input.focus({preventScroll:true});
 }
+function showListTitle(key,title,titleSort){
+ const row=rowIn(content,key),overlay=activeListCard?.item;
+ keepRowBelowHeader(()=>{
+  for(const item of [row,overlay?.dataset.key===key ? overlay : null]){
+   if(!item) continue;
+   item.querySelector('[data-label="Item"] strong').textContent=title;
+   item.dataset.title=normalizeWords(title);
+   const sort=JSON.parse(item.dataset.sortValues);
+   sort[3]=titleSort;item.dataset.sortValues=JSON.stringify(sort);
+  }
+  if(overlay?.dataset.key===key) reviewTitle.textContent='#'+overlay.dataset.number+' '+title;
+ });
+}
 async function saveListTitle(key,signed,before,title){
  if(titleSaves.has(key)) return null;
+ const {item,view}=activeListCard ?? {};
  const [keeper,id]=key.split('/');
  const body=new URLSearchParams({keeper,id,request:freshListRequest(signed.request),token:signed.token,
   action:'edit-title',words:JSON.stringify([before,title]),until:''});
@@ -6933,21 +6952,12 @@ async function saveListTitle(key,signed,before,title){
  startListSave();
  let saved=false;
  try{
-  const result=await postListEdit(body,'The title could not be saved.');
+  const result=await postListEdit(body,'The title could not be saved.',reason=>
+   item?.dataset.key===key ? refreshRefusedListOverlay(item,view,{reason}) : undefined);
   if(typeof result.title!=='string' || typeof result.title_sort!=='string')
    throw new Error('The saved title could not be read.');
   saved=true;
-  keepRowBelowHeader(()=>{
-   const row=rowIn(content,key),overlay=activeListCard?.item;
-   for(const item of [row,overlay?.dataset.key===key ? overlay : null]){
-    if(!item) continue;
-    item.querySelector('[data-label="Item"] strong').textContent=result.title;
-    item.dataset.title=normalizeWords(result.title);
-    const sort=JSON.parse(item.dataset.sortValues);
-    sort[3]=result.title_sort;item.dataset.sortValues=JSON.stringify(sort);
-   }
-   if(overlay?.dataset.key===key) reviewTitle.textContent='#'+overlay.dataset.number+' '+result.title;
-  });
+  showListTitle(key,result.title,result.title_sort);
   return result.title;
  }finally{
   titleSaves.delete(key);
@@ -6996,14 +7006,18 @@ document.addEventListener('keydown',event=>{
 });
 
 const linkedItemSaves=new Set();
-async function postListEdit(body,failure){
+async function postListEdit(body,failure,refused){
  const post=async()=>{
   const response=await fetch(actionPath,{method:'POST',body,signal:listRequestSignal()});
   return {response,result:await response.json()};
  };
  // The request receipt makes a retry safe when the reply is lost.
  const {response,result}=await post().catch(post);
- if(!response.ok) throw new Error(result.reason || failure);
+ if(!response.ok){
+  const reason=result.reason || failure;
+  await refused?.(reason);
+  throw new Error(reason);
+ }
  return result;
 }
 async function saveLinkedItem(key,signed,action,words,request,showError){

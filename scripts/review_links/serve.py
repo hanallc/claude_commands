@@ -1471,14 +1471,17 @@ def sweep_snapshots(root: Path, now: float) -> int:
 
 
 def sweep_change_images(root: Path, now: float) -> int:
-    """Remove old change images that no To review row names."""
+    """Remove old images with no pending row or List-linked reviewed row."""
     folder = root / image_store.CHANGE_FOLDER
     if folder.is_symlink() or not folder.is_dir():
         return 0
     retention = conf.read("review_links").number("change_image_unclaimed_days") * 86400
     try:
-        claimed = {row.get(change_review.IMAGE, "") for path in change_review.lists_directory().glob(change_review.PREFIX + "*.md")
-                   for row in change_review.pending(path)}
+        claimed: set[str] = set()
+        for path in change_review.lists_directory().glob(change_review.PREFIX + "*.md"):
+            snapshot = change_review.review_snapshot(path)
+            claimed.update(row.get(change_review.IMAGE, "") for row in snapshot.pending)
+            claimed.update(row.get(change_review.IMAGE, "") for row in snapshot.reviewed if row.get(change_review.ITEM))
         entries = list(folder.iterdir())
     except (OSError, change_review.ChangeReviewError) as error:
         print(f"review-links sweep: {error}", file=sys.stderr)

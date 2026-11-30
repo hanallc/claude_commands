@@ -819,23 +819,31 @@ class ProducerWriterTests(ProducerFixture):
                 date(2026, 11, 15), "", self.doc, producers=[self.unit.id], record=staff.snapshot())
         self.assertFalse(self.listing.exists())
 
-    def test_add_image_and_both_verdicts_remove_only_the_change_image(self) -> None:
+    def test_both_verdicts_keep_images_only_on_list_linked_rows(self) -> None:
         shot = self.root / "shot.png"
         _ = shot.write_bytes(b"fixture image")
-        for verdict in ("works", "return"):
-            with self.subTest(verdict=verdict):
-                code, output, errors = run("add", "--repo", str(self.repo), "--production", "top",
-                    "--change", "Preview", "--check", "Read", "--see", "The image", "--image", str(shot))
-                self.assertEqual((code, errors), (0, ""))
-                row = output.strip().splitlines()[-1]
-                pending = next(item for item in change_review.pending(self.listing) if item["#"] == row)
-                identity = pending[change_review.IMAGE]
-                folder = self.root / "links" / image_store.CHANGE_FOLDER / identity
-                self.assertTrue(folder.is_dir())
-                _ = change_review.record_verdict(self.listing, row, verdict, date(2026, 11, 15), self.doc)
-                self.assertFalse(folder.exists())
-                reviewed = next(item for item in change_review.review_rows(self.listing) if item["#"] == row)
-                self.assertEqual(reviewed.get(change_review.IMAGE, ""), "")
+        day = date(2026, 11, 15)
+        root = self.root / "links"
+        for linked in (False, True):
+            for verdict in ("works", "return"):
+                with self.subTest(linked=linked, verdict=verdict):
+                    identity = image_store.register_change(shot)
+                    written, = change_review.append_rows(
+                        self.listing, [Visible(f"Preview for {verdict}", "Read", "The image", image=identity)],
+                        day, "", self.doc, producers=[self.unit.id], record=staff.snapshot(), bind_items=linked)
+                    row = change_review.row_id(written)
+                    pending = next(item for item in change_review.pending(self.listing) if item["#"] == row)
+                    self.assertEqual(pending[change_review.IMAGE], identity)
+                    self.assertEqual(bool(pending.get(change_review.ITEM)), linked)
+                    self.assertTrue(image_store.change_image(root, identity))
+
+                    result = change_review.record_verdict(self.listing, row, verdict, day, self.doc)
+
+                    self.assertIsInstance(result, change_review.VerdictRecorded)
+                    reviewed = next(item for item in change_review.review_snapshot(self.listing).reviewed if item["#"] == row)
+                    self.assertEqual(reviewed.get(change_review.IMAGE, ""), identity if linked else "")
+                    self.assertEqual(bool(image_store.change_image(root, identity)), linked)
+                    self.assertEqual((root / image_store.CHANGE_FOLDER / identity).exists(), linked)
 
     def test_verdict_reports_failed_image_cleanup_after_the_write(self) -> None:
         shot = self.root / "shot.png"
