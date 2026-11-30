@@ -7,17 +7,15 @@ a worker adds its unit (`demo-impl`); a session with no staff row takes its work
 A name gets `-2`, `-3` and so on only while a live session holds the plain name (user decision 2,
 2026-11-15).
 
-The name, not the conversation, keeps the folder: a new conversation of the same member uses the
-same folder, so a unit's run folder stays in place. `.session.json` in the folder names the owner
-and the latest session ID. The index links a session ID to a folder name.
+The same staff member can reuse its folder for a new conversation. This keeps the unit's run folder in place.
+`.session.json` names the owner and the latest session ID. The index links a session ID to a folder name.
 The launcher checks the folder record before it uses an index link.
 
 The launcher sets TMPDIR and CLAUDE_SESSION_FOLDER before Claude Code starts.
-Claude holds the folder lock until it exits.
+The lock stays in `.holds` when a session folder is removed. Staff admission protects background workers.
 The SessionStart hook records the session ID for that folder.
 
-Until the session root exists (before the nixos lines are live), sessions keep the former root,
-/tmp/claude/session/<session id>.
+The SessionStart hook skips setup when the session root is absent.
 """
 
 from __future__ import annotations
@@ -34,7 +32,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
 from scripts.lib import conf
@@ -51,7 +49,7 @@ FOLDER_ENV = "CLAUDE_SESSION_FOLDER"
 RECORD = ".session.json"
 INDEX = ".id"
 LOCK = ".lock"
-HOLD = ".hold"
+HOLDS = ".holds"
 # The run root in a session folder (scripts/lib/unit_runs.py); no other folder takes this name.
 RUN = "run"
 SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
@@ -69,6 +67,7 @@ class Member:
 class FolderRecord(TypedDict):
     owner: str
     session_id: str
+    staff_owner: NotRequired[Literal[True]]
 
 
 class FolderOwner(Enum):
@@ -146,7 +145,22 @@ def read_record(folder: Path) -> FolderRecord | None:
     owner, session_id = fields.get("owner"), fields.get("session_id")
     if not isinstance(owner, str) or not isinstance(session_id, str):
         return None
-    return FolderRecord(owner=owner, session_id=session_id)
+    record = FolderRecord(owner=owner, session_id=session_id)
+    if fields.get("staff_owner") is True:
+        record["staff_owner"] = True
+    return record
+
+
+def _staff_owned(record: FolderRecord) -> bool:
+    return record["owner"] != record["session_id"] or record.get("staff_owner", False)
+
+
+def staff_folder_record(owner: str, session_id: str) -> FolderRecord:
+    """Record staff ownership when the owner and session IDs also match."""
+    record = FolderRecord(owner=owner, session_id=session_id)
+    if owner == session_id:
+        record["staff_owner"] = True
+    return record
 
 
 # A session folder and its record; None when the folder has no readable record (it still is a session folder).
@@ -217,9 +231,16 @@ class FolderHold(Enum):
 
 
 def _take_hold(folder: Path, *, create: bool) -> int | FolderHold:
+    directory = folder.parent / HOLDS
+    if create:
+        directory.mkdir(mode=0o700, exist_ok=True)
     flags = os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if create else 0)
     try:
-        fd = os.open(folder / HOLD, flags, 0o600)
+        holds = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(f"{folder.name}.lock", flags, 0o600, dir_fd=holds)
+        finally:
+            os.close(holds)
     except FileNotFoundError:
         if create:
             raise
@@ -250,21 +271,41 @@ def _folder_candidates(root: Path, base: str, *, deadline: float = math.inf) -> 
         number += 1
 
 
-def select_folder(root: Path, base: str, _session_id: str) -> Path:
+def _claim_allowed(record: FolderRecord | None, claimant: FolderRecord, hold: int | FolderHold) -> bool:
+    if hold is FolderHold.BUSY:
+        return False
+    if record is None:
+        return True
+    if _staff_owned(record) and (not _staff_owned(claimant) or claimant["owner"] != record["owner"]):
+        return False
+    return hold is not FolderHold.ABSENT or record["session_id"] == claimant["session_id"]
+
+
+class FolderSelection(Enum):
+    CALLER = "choose a folder for the caller"
+    SESSION_MOVE = "preserve the recorded session"
+
+
+def select_folder(root: Path, base: str, claimant: FolderRecord, *,
+                  selection: FolderSelection = FolderSelection.CALLER) -> Path:
     """Return an available folder name without creating a folder or lock file."""
     for folder in _folder_candidates(root, base):
         hold = _take_hold(folder, create=False)
         if isinstance(hold, int):
             os.close(hold)
-        if hold is not FolderHold.BUSY:
+        record = read_record(folder)
+        if (selection is FolderSelection.SESSION_MOVE and record is not None
+                and record["session_id"] != claimant["session_id"]):
+            continue
+        if _claim_allowed(record, claimant, hold):
             return folder
     raise AssertionError("folder candidates ended")
 
 
-def _save_folder(root: Path, folder: Path, owner: str, session_id: str) -> None:
-    record = FolderRecord(owner=owner, session_id=session_id)
+def _save_folder(root: Path, folder: Path, record: FolderRecord) -> None:
     if read_record(folder) != record:
         write_record(folder, record)
+    session_id = record["session_id"]
     if folder_for(root, session_id) != folder:
         link(root, session_id, folder)
 
@@ -275,9 +316,16 @@ def _unheld_folder(root: Path, member: Member | None, session_id: str, cwd: str 
         indexed = _indexed_folder(root, session_id)
         if indexed is not None:
             return indexed
-        folder = select_folder(root, folder_name(member, session_id, cwd), session_id)
+        claimant = (staff_folder_record(member.id, session_id) if member is not None
+                    else FolderRecord(owner=session_id, session_id=session_id))
+        folder = select_folder(root, folder_name(member, session_id, cwd), claimant)
         folder.mkdir(mode=0o700, exist_ok=True)
-        _save_folder(root, folder, member.id if member is not None else session_id, session_id)
+        if read_record(folder) is None:
+            hold = _take_hold(folder, create=True)
+            if not isinstance(hold, int):
+                raise OSError(f"{folder}: the folder is held")
+            os.close(hold)
+        _save_folder(root, folder, claimant)
         return folder
 
 
@@ -307,8 +355,29 @@ def record_session_start(session_id: str, environment: Mapping[str, str] = os.en
         folder = _environment_folder(root, environment)
         if folder is None or (record := read_record(folder)) is None:
             raise OSError("the launch folder is unavailable")
-        owner = record["owner"]
-        _save_folder(root, folder, session_id if owner == record["session_id"] else owner, session_id)
+        updated = (staff_folder_record(record["owner"], session_id) if _staff_owned(record)
+                   else FolderRecord(owner=session_id, session_id=session_id))
+        _save_folder(root, folder, updated)
+
+
+@dataclass(frozen=True)
+class PendingWorkerFolder:
+    """Reserve a fresh worker's folder until staff publishes its identity."""
+
+    folder: Path
+    launch_id: str
+
+    def publish(self, staff_id: str, session_id: str) -> None:
+        root = self.folder.parent
+        try:
+            with root_lock(root):
+                if self.folder.is_symlink():
+                    return
+                record = read_record(self.folder)
+                if record is not None and _staff_owned(record) and record["owner"] == self.launch_id:
+                    _save_folder(root, self.folder, staff_folder_record(staff_id, session_id))
+        except OSError as error:
+            print(f"session folder: {error}", file=sys.stderr)
 
 
 def claude_launch(arguments: Sequence[str]) -> ClaudeLaunch:
@@ -374,20 +443,24 @@ def _prepare_launch(root: Path, launch: ClaudeLaunch, environment: dict[str, str
         raise ValueError("invalid session ID")
     owner = member_of(session_id) if member is FolderOwner.LOOK_UP_SESSION else member
     resolved_member = owner if isinstance(owner, Member) else None
+    claimant = (staff_folder_record(resolved_member.id, session_id) if resolved_member is not None
+                else FolderRecord(owner=session_id, session_id=session_id))
     with root_lock(root, deadline=deadline):
         for folder in _launch_candidates(root, resolved_member, session_id, cwd, environment, deadline):
             _check_selection_deadline(deadline)
-            folder.mkdir(mode=0o700, exist_ok=True)
-            hold = _take_hold(folder, create=True)
+            hold = _take_hold(folder, create=False)
+            if not _claim_allowed(read_record(folder), claimant, hold):
+                if isinstance(hold, int):
+                    os.close(hold)
+                continue
+            if hold is FolderHold.ABSENT:
+                hold = _take_hold(folder, create=True)
             if not isinstance(hold, int):
                 continue
             try:
+                folder.mkdir(mode=0o700, exist_ok=True)
                 os.set_inheritable(hold, True)
-                record = read_record(folder)
-                owner_id = (record["owner"] if record is not None and record["session_id"] == session_id else session_id)
-                if resolved_member is not None:
-                    owner_id = resolved_member.id
-                _save_folder(root, folder, owner_id, session_id)
+                _save_folder(root, folder, claimant)
                 return ClaudeLaunchEnvironment({**environment, "TMPDIR": str(folder), FOLDER_ENV: folder.name},
                                                (hold,))
             except BaseException:
@@ -452,8 +525,9 @@ def restore(session_id: str) -> None:
                     if not os.path.lexists(folder):
                         owner = member_of(session_id)
                         folder.mkdir(mode=0o700)
-                        write_record(folder, FolderRecord(owner=owner.id if owner is not None else session_id,
-                                                          session_id=session_id))
+                        record = (staff_folder_record(owner.id, session_id) if owner is not None
+                                  else FolderRecord(owner=session_id, session_id=session_id))
+                        write_record(folder, record)
                         return
                     if _indexed_folder(root, session_id) is not None:
                         return

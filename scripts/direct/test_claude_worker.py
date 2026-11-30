@@ -47,7 +47,10 @@ with log.open("a") as output:
         "operation_environment": {key: os.environ[key] for key in ("MODELS_LAUNCH_CONFIGURATION", "MODELS_REGISTRY_EDIT_BASE") if key in os.environ},
         "row_locks": [key for key in os.environ if key.startswith("STAFF_ROW_FD_")],
         "lock_fds": [str(path.resolve()) for path in (Path("/proc/self/fd").glob("*") if sys.platform == "linux" else ())
-                     if "/rows/" in str(path.resolve()) and str(path.resolve()).endswith(".lock")]}) + "\\n")
+                     if "/rows/" in str(path.resolve()) and str(path.resolve()).endswith(".lock")],
+        "folder_lock_fds": [str(path.resolve()) for path in (Path("/proc/self/fd").glob("*") if sys.platform == "linux" else ())
+                            if path.resolve().parent.name == ".holds"],
+        "session_folder": os.environ.get("TMPDIR", "")}) + "\\n")
 if sys.argv[1] == "stop":
     raise SystemExit(int(os.environ.get("FIXTURE_STOP_EXIT", "0")))
 if sys.argv[1] == "agents":
@@ -422,12 +425,14 @@ class NativeClaudeWorkerTests(StaffTestCase):
     def test_fresh_claude_publication_precedes_work_for_each_parent_state(self) -> None:
         _ = write_registry(models_registry.registry_path(self.fixture.environment),
                            {"compact_windows": {"worker": "200k"}}, update=True)
+        root = self.root / "worker-session-folders"
+        root.mkdir()
         for count, removed in enumerate((False, True), 1):
             with self.subTest(removed=removed):
                 if removed:
                     _ = staff.set_worktree(self.fixture.unit.id, staff.RemovedWorktree("natedev", self.fixture.work),
                                            expected=self.fixture.unit.worktree)
-                result = self.launch(UNIT_TEAM_ROLE="")
+                result = self.launch(UNIT_TEAM_ROLE="", SESSION_TEMP_ROOT=str(root))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 row = staff.by_id(staff.StaffId(self.fixture.identity))
                 assert row is not None
@@ -444,6 +449,13 @@ class NativeClaudeWorkerTests(StaffTestCase):
                 self.assertEqual(arguments.count("--autocompact"), 1)
                 self.assertEqual(arguments[arguments.index("--autocompact") + 1], "200k")
                 self.assertEqual(calls[-1]["STAFF_ID"], "")
+                self.assertEqual(calls[-1]["folder_lock_fds"], [])
+                folder = root / ("fresh-impl" if count == 1 else "fresh-impl-2")
+                self.assertEqual(calls[-1]["session_folder"], str(folder))
+                self.assertEqual(session_folder.folder_for(root, row.current_session), folder)
+                record = session_folder.read_record(folder)
+                assert record is not None
+                self.assertEqual((record["owner"], record["session_id"]), (row.id, row.current_session))
                 if removed:
                     parent = staff.by_id(self.fixture.unit.id)
                     assert parent is not None

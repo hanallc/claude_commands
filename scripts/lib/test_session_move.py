@@ -555,12 +555,20 @@ class SessionMoveTests(unittest.TestCase):
     def test_merge_refuses_a_destination_that_belongs_to_another_session(self) -> None:
         source = self.leaf("old")
         folder = self.index(source.name, "demo")
-        session_folder.write_record(folder, {"owner": "other", "session_id": "other"})
+        session_folder.write_record(folder, {"owner": "old", "session_id": "old"})
         target = folder / self.claude / self.project / source.name
         target.mkdir(parents=True)
         _ = (target / "draft.md").write_bytes(b"foreign")
 
-        status, _, errors = self.invoke()
+        manifest = session_move.read_manifest
+
+        def change_owner(fd: int, *, removal: session_move.SourceRemoval) -> session_move.TreeManifest:
+            content = manifest(fd, removal=removal)
+            session_folder.write_record(folder, {"owner": "other", "session_id": "other"})
+            return content
+
+        with mock.patch.object(session_move, "read_manifest", side_effect=change_owner):
+            status, _, errors = self.invoke()
 
         self.assertEqual(status, 1)
         # The diagnostic identifies the owner that prevents a merge.
@@ -568,6 +576,33 @@ class SessionMoveTests(unittest.TestCase):
         self.assertEqual((target / "draft.md").read_bytes(), b"foreign")
         self.assertEqual((source / "draft.md").read_bytes(), b"scratch content\n")
         self.assertFalse((self.root / session_move.JOURNAL).exists())
+
+    def test_move_replaces_a_stale_index_link_and_keeps_the_foreign_folder(self) -> None:
+        source = self.leaf("old")
+        launch = session_folder.claude_launch(["--session-id", "other"])
+        with session_folder.prepare_launch(launch, {}, self.base / "demo", member=session_folder.FolderOwner.UNSTAFFED):
+            foreign = self.index(source.name, "demo")
+        record = session_folder.FolderRecord(owner="other", session_id="other")
+        keep = foreign / "keep"
+        _ = keep.write_bytes(b"foreign data")
+        transcript = self.base / "claude-home" / "projects" / self.project / f"{source.name}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = transcript.write_text(json.dumps({"cwd": str(self.base / "demo")}) + "\n", encoding="utf-8")
+        destination = self.root / "demo-2"
+        target = destination / self.claude / self.project / source.name
+
+        status, output, errors = self.invoke("--dry-run")
+        self.assertEqual(status, 0, errors)
+        self.assertIn(str(target), output)
+        self.assertEqual(session_folder.folder_for(self.root, source.name), foreign)
+
+        status, _, errors = self.invoke()
+        self.assertEqual(status, 0, errors)
+        self.assertEqual(session_folder.folder_for(self.root, source.name), destination)
+        self.assertEqual((target / "draft.md").read_bytes(), b"scratch content\n")
+        self.assertFalse(source.exists())
+        self.assertEqual(keep.read_bytes(), b"foreign data")
+        self.assertEqual(session_folder.read_record(foreign), record)
 
     def merge_into_existing_leaf(self, session: str) -> tuple[Path, Path]:
         source = self.leaf(session)

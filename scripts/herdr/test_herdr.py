@@ -3602,31 +3602,54 @@ class LaunchDestinationTests(StaffTestCase):
 
     def test_every_launch_keeps_the_shell_after_the_agent_returns(self) -> None:
         for kind in ("claude", "codex"):
-            for purpose in ("worker", "unit", "side"):
+            purposes = ("worker", "unit", "side", "existing") if kind == "codex" else ("worker", "unit", "side")
+            for purpose in purposes:
                 for setups in (1, 2):
                     with self.subTest(kind=kind, purpose=purpose, setups=setups):
                         environment = {"CLAUDE_CONFIG_DIR": str(self.root / "account"), "PATH": os.defpath}
+                        inherited = ({"TMPDIR": str(self.root / "running-claude"), "CLAUDE_SESSION_FOLDER": "running-claude"}
+                                     if kind == "codex" else {})
+                        if kind == "codex" and purpose == "side":
+                            environment["TMPDIR"] = inherited["TMPDIR"]
+                        elif purpose != "existing":
+                            environment.update(inherited)
                         prepared = herdr.PreparedAgentEnvironment(self.root, environment)
-                        destination = (herdr.NewTab("units", "unit") if purpose == "unit" else
-                                       herdr.SplitPane("parent", "right", 0.5, purpose))
+                        if purpose == "unit":
+                            destination = herdr.NewTab("units", "unit")
+                        elif purpose == "existing":
+                            destination = herdr.ExistingPane("launched-pane", "terminal")
+                        else:
+                            destination = herdr.SplitPane("parent", "right", 0.5, purpose)
                         client = Mock(spec=herdr.Herdr)
                         cast(Mock, client.result).return_value = {"pane": {"pane_id": "launched-pane"}}
-                        with (patch.object(herdr, "Herdr", return_value=client),
-                              patch.object(herdr, "open_tab", return_value="launched-pane"),
+                        cast(Mock, client.panes).return_value = [{"pane_id": "launched-pane", "terminal_id": "terminal"}]
+                        with (patch.dict(os.environ, inherited if purpose == "side" else {}),
+                              patch.object(herdr, "Herdr", return_value=client),
+                              patch.object(herdr, "open_tab", return_value="launched-pane") as opened,
                               patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired())):
                             launched = herdr.launch_prepared_agent("agents", destination, prepared, kind, [],
                                 herdr.NoOpeningPrompt(), 5000, agent=purpose)
                         self.assertEqual(launched.pane, "launched-pane")
+                        if kind == "codex" and purpose == "unit":
+                            pane_environment = cast(dict[str, str], opened.call_args.args[4])
+                            self.assertTrue(pane_environment.keys().isdisjoint(inherited))
+                        if kind == "codex" and isinstance(destination, herdr.SplitPane):
+                            options = cast(tuple[str, ...], cast(Mock, client.result).call_args.args)
+                            self.assertFalse(any(option.startswith(("TMPDIR=", "CLAUDE_SESSION_FOLDER=")) for option in options))
                         script = cast(list[str], cast(Mock, client.run_in_pane).call_args.args[1])[1]
                         command = shlex.join(["eval", script])
                         setup = (command + "\n") * setups
                         shell = subprocess.run([shutil.which("zsh") or "/bin/zsh", "-dfi"],
-                            input=f'{kind}() {{ print agent-returned; return 23; }}\n{setup}{kind}\nprint shell-retained\n',
-                            cwd=self.root, env={**environment, **fixture_zsh_environment()},
+                            input=(f'{kind}() {{ print agent-returned; '
+                                   'print -r -- "$TMPDIR $CLAUDE_SESSION_FOLDER"; return 23; }\n'
+                                   f'{setup}{kind}\nprint shell-retained\n'),
+                            cwd=self.root, env={**environment, **inherited, **fixture_zsh_environment()},
                             capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
                         self.assertIn("agent-returned", shell.stdout)
                         self.assertIn("shell-retained", shell.stdout)
                         self.assertEqual(shell.returncode, 0, shell.stderr)
+                        if kind == "codex":
+                            self.assertIn("agent-returned\n \n", shell.stdout)
 
     def test_quit_agent_accepts_a_shell_or_a_closed_worker_pane(self) -> None:
         from scripts.herdr import test_worker_panes, worker_panes

@@ -42,13 +42,13 @@ def main() -> int:
     if not isinstance(session_id, str) or not session_folder.SESSION_ID.fullmatch(session_id):
         return 0
     try:
+        if session_folder.session_root() is None:
+            return 0
         if os.environ.get(session_folder.FOLDER_ENV):
             session_folder.record_session_start(session_id)
             return 0
         if fields.get("source", "startup") in ("startup", "resume"):
-            reason = ("Claude started while the session root was unavailable" if session_folder.session_root() is None
-                      else "Claude started without a session folder in TMPDIR")
-            print(f"session temp root: {reason}", file=sys.stderr)
+            print("session temp root: Claude started without a session folder in TMPDIR", file=sys.stderr)
         if not env_file:
             return 0
         path = build_folders.create_build_folder(

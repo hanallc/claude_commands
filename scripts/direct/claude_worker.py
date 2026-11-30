@@ -55,6 +55,20 @@ class ClaudeLaunchPreparation(Enum):
     AT_START = "prepare the launch at start"
 
 
+class WorkerFolderPublication(Enum):
+    NO_PENDING_FOLDER = "no worker folder needs publication"
+
+
+class NewWorkerFolderOwner(Enum):
+    PENDING_ADMISSION = "staff will publish the new worker after launch"
+
+
+@dataclass(frozen=True)
+class BackgroundClaudeStart:
+    short_id: str
+    folder: session_folder.PendingWorkerFolder | WorkerFolderPublication
+
+
 @dataclass(frozen=True)
 class TurnsNotCounted:
     """A new worker has no earlier turn to count."""
@@ -178,8 +192,8 @@ def prepare_launch(turn: ClaudeTurn) -> PreparedClaudeLaunch | NotDelivered:
 
 
 def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
-           member: session_folder.Member | session_folder.FolderOwner,
-           launch: PreparedClaudeLaunch | ClaudeLaunchPreparation) -> str:
+           member: session_folder.Member | NewWorkerFolderOwner,
+           launch: PreparedClaudeLaunch | ClaudeLaunchPreparation) -> BackgroundClaudeStart:
     prepared = _prepare_launch(turn, environment) if isinstance(launch, ClaudeLaunchPreparation) else launch
     environment.update(prepared.environment)
     loaded = prepared.loaded
@@ -193,11 +207,16 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
                      if name in environment})
     _ = settings.pop("CLAUDE_CODE_CHILD_SESSION", None)
     conversation = session_folder.claude_launch([])
+    fresh = member is NewWorkerFolderOwner.PENDING_ADMISSION
+    owner = session_folder.Member(conversation.session_id, turn.name) if fresh else member
+    pending: session_folder.PendingWorkerFolder | WorkerFolderPublication = WorkerFolderPublication.NO_PENDING_FOLDER
     try:
         with (tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as output,
               session_folder.prepare_launch(conversation, models_registry.agent_environment(loaded.env),
-                                            turn.cwd, member=member) as folder):
+                                            turn.cwd, member=owner) as folder):
             start_env = folder.copy()
+            if fresh and session_folder.FOLDER_ENV in start_env:
+                pending = session_folder.PendingWorkerFolder(Path(start_env["TMPDIR"]), conversation.session_id)
             for name in ("TMPDIR", session_folder.FOLDER_ENV):
                 if name in start_env:
                     settings[name] = start_env[name]
@@ -216,7 +235,7 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
                 start_env["NIX_ENV_ENVRC"] = str(loaded.envrc.resolve())
             else:
                 _ = start_env.pop("NIX_ENV_ENVRC", None)
-            process = subprocess.Popen(arguments, cwd=turn.cwd, env=start_env, pass_fds=folder.pass_fds,
+            process = subprocess.Popen(arguments, cwd=turn.cwd, env=start_env,
                                        stdout=output, stderr=subprocess.STDOUT)
             try:
                 _ = process.wait()
@@ -237,7 +256,7 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
         print("claude_worker: could not start a background session; banner follows.", file=sys.stderr)
         print(banner, file=sys.stderr)
         raise _LaunchFailed(1)
-    return identity
+    return BackgroundClaudeStart(identity, pending)
 
 
 def _registered(identity: str, seconds: int) -> str:
@@ -306,6 +325,7 @@ def open_worker(turn: ClaudeTurn, *,
     with _environment(turn) as environment:
         binary = ""
         created = ""
+        pending: session_folder.PendingWorkerFolder | WorkerFolderPublication = WorkerFolderPublication.NO_PENDING_FOLDER
         published = False
         delivered: Delivered | Unchanged = Unchanged()
         prepared = turn
@@ -313,22 +333,26 @@ def open_worker(turn: ClaudeTurn, *,
             binary = _validate(turn, environment)
             allowed = worker_admission.admit(turn.name, turn.run, reference=turn.staff_id)
             member = (session_folder.Member(str(allowed.slot.row.id), turn.name)
-                      if isinstance(allowed.slot, worker_admission.ExistingWorkerSlot) else session_folder.FolderOwner.UNSTAFFED)
+                      if isinstance(allowed.slot, worker_admission.ExistingWorkerSlot)
+                      else NewWorkerFolderOwner.PENDING_ADMISSION)
             request = worker_admission.assignment_id(turn.prompt)
             register_seconds = conf.read("direct").whole("claude_worker_register_wait_secs")
 
             def start(handoff: worker_admission.FamilyHandoff) -> str:
-                nonlocal created, prepared
+                nonlocal created, pending, prepared
                 if isinstance(handoff, worker_admission.TranscriptHandoff):
                     opening = turn.run / f"{allowed.lock_reference}.opening.md"
                     _ = opening.write_text(handoff.opening(turn.prompt.read_text()))
                     prepared = replace(turn, prompt=opening)
-                created = _start(prepared, binary, environment, member, launch)
+                started = _start(prepared, binary, environment, member, launch)
+                created, pending = started.short_id, started.folder
                 return _registered(created, register_seconds)
 
             def dispatch(worker: worker_admission.PublishedWorker) -> worker_admission.SwitchState:
                 nonlocal published, prepared, delivered
                 published = True
+                if isinstance(pending, session_folder.PendingWorkerFolder):
+                    pending.publish(worker.row.id, worker.row.current_session)
                 if not created:
                     if worker_admission.dispatch_record(allowed.run, allowed.name, report_anomaly=False).state is worker_admission.SwitchState.DISPATCH_IN_FLIGHT:
                         entries = worker_admission.conversation_entries(worker.row, staff.ClaudeBackend(), set())

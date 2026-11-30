@@ -46,7 +46,7 @@ class SessionFolderTests(unittest.TestCase):
 
     def test_prepare_launch_selects_the_session_folder_or_keeps_the_environment(self) -> None:
         for case, expected in (("member", "verify"), ("saved", "previous"), ("cwd", "checkout"),
-                               ("stale index", "checkout"),
+                               ("stale index", "checkout"), ("legacy member", "verify-2"),
                                ("same session", "prepared"), ("same member", "prepared"),
                                ("child", "checkout-2"), ("no root", ""), ("write fails", ""),
                                ("root locked", ""), ("parallel start", "checkout-2")):
@@ -58,13 +58,21 @@ class SessionFolderTests(unittest.TestCase):
                     environment["TMPDIR"] = str(self.root / "caller-tmp")
                 else:
                     root.mkdir(parents=True)
-                member = Member("m1", "verify") if case in ("member", "same member") else session_folder.FolderOwner.UNSTAFFED
+                member = (Member("m1", "verify") if case in ("member", "same member", "legacy member")
+                          else session_folder.FolderOwner.UNSTAFFED)
                 launch = session_folder.claude_launch(["--session-id", "next"])
-                if case in ("saved", "same session", "same member"):
-                    existing = root / expected
+                if case == "same member":
+                    prior = session_folder.claude_launch(["--session-id", "prior"])
+                    with session_folder.prepare_launch(prior, environment, cwd, member=Member("m1", expected)) as saved:
+                        environment = saved.copy()
+                if case in ("saved", "same session", "legacy member"):
+                    if case == "legacy member":
+                        existing = root / "verify"
+                        record = session_folder.FolderRecord(owner="m1", session_id="prior")
+                    else:
+                        existing = root / expected
+                        record = session_folder.FolderRecord(owner="next", session_id="next")
                     existing.mkdir()
-                    record = (session_folder.FolderRecord(owner="m1", session_id="prior") if case == "same member"
-                              else session_folder.FolderRecord(owner="next", session_id="next"))
                     session_folder.write_record(existing, record)
                     if case == "saved":
                         session_folder.link(root, launch.session_id, existing)
@@ -104,6 +112,10 @@ class SessionFolderTests(unittest.TestCase):
                     if case == "stale index":
                         self.assertEqual(session_folder.read_record(root / "previous"),
                                          {"owner": "replacement", "session_id": "replacement"})
+                    if case == "legacy member":
+                        self.assertEqual(session_folder.read_record(root / "verify"),
+                                         {"owner": "m1", "session_id": "prior"})
+                        self.assertFalse((root / session_folder.HOLDS / "verify.lock").exists())
                 else:
                     self.assertEqual(prepared, environment)
                     self.assertEqual(prepared.pass_fds, ())
@@ -173,17 +185,25 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
         self.assertEqual(session_folder.folder_for(self.root, "first"), second)
         self.assertEqual(second.stat().st_mode & 0o777, 0o700)
 
-    def test_a_name_gets_a_number_only_while_a_live_session_holds_it(self) -> None:
-        self.root.mkdir()
+    def test_a_staff_folder_stays_reserved_when_the_hold_ends(self) -> None:
         first = session_folder.claude_launch(["--session-id", "a"])
         second = session_folder.claude_launch(["--session-id", "b"])
-        with session_folder.prepare_launch(first, {}, self.root, member=Member("m1", "verify")) as one:
-            self.assertEqual(Path(one["TMPDIR"]), self.root / "verify")
-            with session_folder.prepare_launch(second, {}, self.root, member=Member("m2", "verify")) as two:
-                self.assertEqual(Path(two["TMPDIR"]), self.root / "verify-2")
-                self.assertEqual(session_folder.launch_folder(Member("m3", "verify"), "c"), self.root / "verify-3")
-        self.assertEqual(session_folder.launch_folder(Member("m4", "verify"), "d"), self.root / "verify")
-        self.assertEqual(session_folder.read_record(self.root / "verify"), {"owner": "m4", "session_id": "d"})
+        for identity, claimant, expected in (("raw", session_folder.FolderOwner.UNSTAFFED, "verify-4"),
+                                             ("foreign", Member("m4", "verify"), "verify-4"),
+                                             ("next", Member("m1", "verify"), "verify")):
+            root = self.root / identity
+            root.mkdir(parents=True)
+            with self.subTest(claimant=claimant), patch.dict(os.environ, {session_folder.ROOT_ENV: str(root)}):
+                with session_folder.prepare_launch(first, {}, root, member=Member("m1", "verify")) as one:
+                    self.assertEqual(Path(one["TMPDIR"]), root / "verify")
+                    with session_folder.prepare_launch(second, {}, root, member=Member("m2", "verify")) as two:
+                        self.assertEqual(Path(two["TMPDIR"]), root / "verify-2")
+                        self.assertEqual(session_folder.launch_folder(Member("m3", "verify"), "c"), root / "verify-3")
+                third = session_folder.claude_launch(["--session-id", identity])
+                with session_folder.prepare_launch(third, {}, root / "verify", member=claimant) as folder:
+                    self.assertEqual(Path(folder["TMPDIR"]), root / expected)
+                self.assertEqual(session_folder.read_record(root / "verify"),
+                                 {"owner": "m1", "session_id": "next" if identity == "next" else "a"})
 
     def test_selector_and_launcher_choose_the_same_available_folder(self) -> None:
         self.root.mkdir()
@@ -193,7 +213,7 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
             (self.root / "verify-2").symlink_to(first, target_is_directory=True)
             before = sorted(self.root.iterdir())
 
-            selected = session_folder.select_folder(self.root, "verify", "next")
+            selected = session_folder.select_folder(self.root, "verify", {"owner": "next", "session_id": "next"})
 
             self.assertEqual(selected, self.root / "verify-3")
             self.assertEqual(sorted(self.root.iterdir()), before)
@@ -235,14 +255,18 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
     def test_restore_makes_a_removed_folder_again_under_its_linked_name(self) -> None:
         self.root.mkdir()
         self.member = Member("m1", "verify")
-        folder = session_folder.session_folder("abc")
-        assert folder is not None
-        (folder / session_folder.RECORD).unlink()
-        folder.rmdir()
-        self.member = Member("m1", "renamed")
-        session_folder.restore("abc")
-        self.assertEqual(session_folder.folder_for(self.root, "abc"), self.root / "verify")
-        self.assertEqual(session_folder.read_record(self.root / "verify"), {"owner": "m1", "session_id": "abc"})
+        launch = session_folder.claude_launch(["--session-id", "abc"])
+        with session_folder.prepare_launch(launch, {}, self.root) as prepared:
+            folder = Path(prepared["TMPDIR"])
+            (folder / session_folder.RECORD).unlink()
+            folder.rmdir()
+            self.member = Member("m1", "renamed")
+            session_folder.restore("abc")
+            self.assertEqual(session_folder.folder_for(self.root, "abc"), self.root / "verify")
+            self.assertEqual(session_folder.read_record(self.root / "verify"), {"owner": "m1", "session_id": "abc"})
+
+            with session_folder.prepare_launch(launch, {}, self.root, member=Member("m1", "verify")) as resumed:
+                self.assertEqual(Path(resumed["TMPDIR"]), self.root / "verify-2")
 
     def test_restore_without_an_owned_link_makes_the_former_folder(self) -> None:
         self.root.mkdir()

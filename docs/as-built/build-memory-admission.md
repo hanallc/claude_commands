@@ -2098,11 +2098,15 @@ The launchers set `TMPDIR` to `/session/<folder>` on natedev and `~/session/<fol
 They set `CLAUDE_SESSION_FOLDER` to the folder name.
 Claude Code puts its `claude-<uid>` scratch tree in that folder.
 
-Each launcher takes an exclusive lock on the folder's `.hold` file before it starts Claude.
-It passes the lock descriptor to Claude across exec.
+Each launcher takes an exclusive lock on `<session root>/.holds/<folder name>.lock` before it starts Claude.
+The lock file stays in place if the session folder is deleted or restored.
+Foreground launchers pass the lock descriptor to Claude across exec.
 The kernel releases the lock when the last process with that descriptor exits.
+A detached child that keeps the descriptor makes the folder look held after Claude exits.
 A busy lock makes the launcher select another folder.
 The launcher uses a member name or a working folder name as the base name.
+A folder without a lock file keeps its recorded session.
+A folder with a staff owner is available only to a launch for that member.
 
 Launchers give new conversations a UUID with `--session-id`.
 A resume with a known ID uses its indexed folder when the record matches and the lock is free.
@@ -2111,7 +2115,10 @@ The launcher uses the normal folder name when Claude selects the ID.
 
 Herdr runs `nix_env.py exec-claude` in the pane and passes the member as an argument.
 The helper uses the pane's environment and working folder.
-Background workers use the member from admission.
+Staff admission allows one live launch for each member.
+This protects background workers because `--bg` starts them without the folder descriptor.
+A new worker uses its launch ID to reserve the folder until staff publishes the worker's ID.
+Herdr removes the Claude folder marker and its `TMPDIR` before it starts Codex.
 
 `session.lock_wait_seconds` in `build_folders.conf` sets the root lock wait.
 The default is two seconds.
@@ -2119,8 +2126,9 @@ The SessionStart hook updates the record and index under the root lock.
 A `/clear` records the new ID for the same folder.
 A timeout prints one line to stderr and skips the update.
 Bash tools inherit `TMPDIR` from Claude.
-For a raw start, the hook exports `/tmp/claude/session/<session id>` for Bash tools.
-A folder setup error prints one line and Claude starts with the raw fallback.
+Without the session root, the hook writes nothing.
+With the session root, the hook exports `/tmp/claude/session/<session id>` for Bash tools on a raw start.
+A folder setup error prints one line and Claude starts without a prepared folder.
 A run and `verify.sh --session-dir` use the run's own `tmp` folder.
 The sweep lists eligible temporary entries after four idle hours.
 It uses folder modification time in temporary roots because systemd can change folder ctime.

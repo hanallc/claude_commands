@@ -107,12 +107,22 @@ class NamingRule(Enum):
     TRANSCRIPT = "transcript working folder"
 
 
+class IndexUpdate(Enum):
+    KEEP_OR_CREATE = "keep the current link or create a link"
+
+
+@dataclass(frozen=True)
+class StaleSessionIndex:
+    folder: Path
+
+
 @dataclass(frozen=True)
 class SessionDestination:
     folder: Path
     rule: NamingRule
     session_id: str
     owner: str = ""
+    index_update: IndexUpdate | StaleSessionIndex = IndexUpdate.KEEP_OR_CREATE
 
 
 def transcript_cwd(session_id: str) -> str:
@@ -171,6 +181,7 @@ class DestinationNames:
         if not session_folder.SESSION_ID.fullmatch(session_id):
             raise MoveRefused(f"invalid session id {session_id!r}")
         index_path = self.root / session_folder.INDEX
+        index_update: IndexUpdate | StaleSessionIndex = IndexUpdate.KEEP_OR_CREATE
         with destination_parent(root_fd, self.root, index_path / session_id, create=False) as index:
             if stat_at(index, session_id) is not None:
                 try:
@@ -180,7 +191,10 @@ class DestinationNames:
                 indexed = self.root / name
                 if not FOLDER_NAME.fullmatch(name) or name.startswith(".") or not is_directory(indexed):
                     raise MoveRefused(f"{index_path / session_id}: unsafe session index target {indexed}")
-                return SessionDestination(indexed, NamingRule.INDEX, session_id)
+                owner = read_folder_owner(root_fd, indexed, indexed)
+                if owner is None or owner["session_id"] in ("", session_id):
+                    return SessionDestination(indexed, NamingRule.INDEX, session_id)
+                index_update = StaleSessionIndex(indexed)
         row = self.staff.by_current_session(session_id) or self.staff.by_member_reference(session_id)
         if row is not None:
             member = session_folder.member_for(row, self.staff)
@@ -195,26 +209,37 @@ class DestinationNames:
                 rule = NamingRule.TRANSCRIPT
         base = session_folder.folder_name(member, session_id, cwd)
         owner = member.id if member is not None else session_id
-        folder = session_folder.select_folder(self.root, base, session_id)
-        return SessionDestination(folder, rule, session_id, owner)
+        claimant = (session_folder.staff_folder_record(owner, session_id) if row is not None
+                    else session_folder.FolderRecord(owner=owner, session_id=session_id))
+        folder = session_folder.select_folder(self.root, base, claimant, selection=session_folder.FolderSelection.SESSION_MOVE)
+        return SessionDestination(folder, rule, session_id, owner, index_update)
 
     def remember(self, name: SessionDestination, root_fd: int, mount: int, writes: CopyWriteState) -> None:
         session_id = name.session_id
         creates_index_entry = name.rule is not NamingRule.INDEX
         with child_directory(root_fd, session_folder.INDEX, create=creates_index_entry,
                              mount=mount, on_write=writes.begin) as index:
-            if name.rule is NamingRule.INDEX or stat_at(index, session_id) is not None:
+            if isinstance(name.index_update, StaleSessionIndex):
+                check_index_link(index, session_id, name.index_update.folder)
+            elif name.rule is NamingRule.INDEX or stat_at(index, session_id) is not None:
                 check_index_link(index, session_id, name.folder)
             if name.rule is NamingRule.INDEX:
                 return
-            record = session_folder.FolderRecord(owner=name.owner, session_id=session_id)
+            record = (session_folder.staff_folder_record(name.owner, session_id) if name.rule is NamingRule.STAFF
+                      else session_folder.FolderRecord(owner=name.owner, session_id=session_id))
             with child_directory(root_fd, name.folder.name, create=True, mount=mount, on_write=writes.begin) as folder:
                 writes.begin()
                 write_record_at(folder, session_folder.RECORD, record)
-            try:
-                os.symlink(name.folder.name, session_id, dir_fd=index)
-            except FileExistsError:
-                check_index_link(index, session_id, name.folder)
+            if isinstance(name.index_update, StaleSessionIndex):
+                temporary = temporary_record_name(session_id)
+                unlink_at(index, temporary)
+                os.symlink(name.folder.name, temporary, dir_fd=index)
+                os.replace(temporary, session_id, src_dir_fd=index, dst_dir_fd=index)
+            else:
+                try:
+                    os.symlink(name.folder.name, session_id, dir_fd=index)
+                except FileExistsError:
+                    check_index_link(index, session_id, name.folder)
             os.fsync(index)
 
 
@@ -1652,23 +1677,28 @@ def finish_copy(job: MoveJournal, verified: VerifiedCopy | MergePlan, source: in
         return sum(entry.size_bytes for entry in expected.values())
 
 
-def require_merge_owner(root_fd: int, root: Path, move: PlannedCopy, rule: NamingRule) -> None:
-    folder = root / move.target.relative_to(root).parts[0]
+def read_folder_owner(root_fd: int, folder: Path, target: Path) -> session_folder.FolderRecord | None:
     mount = mount_identity(root_fd)
     with child_directory(root_fd, folder.name, mount=mount) as owner_folder:
         info = stat_at(owner_folder, session_folder.RECORD)
         if info is not None and not stat.S_ISREG(info.st_mode):
-            raise MoveRefused(f"destination conflict at {move.target}: invalid session owner record")
+            raise MoveRefused(f"destination conflict at {target}: invalid session owner record")
         record = session_folder.read_record(folder)
         if info is not None and record is None:
-            raise MoveRefused(f"destination conflict at {move.target}: cannot read the session owner record")
+            raise MoveRefused(f"destination conflict at {target}: cannot read the session owner record")
+    return record
+
+
+def require_merge_owner(root_fd: int, root: Path, move: PlannedCopy, rule: NamingRule) -> None:
+    folder = root / move.target.relative_to(root).parts[0]
+    record = read_folder_owner(root_fd, folder, move.target)
     if record is not None and record["session_id"]:
         if record["session_id"] != move.session_id:
             raise MoveRefused(f"destination conflict at {move.target}: folder belongs to session {record['session_id']}")
     elif rule is not NamingRule.INDEX:
         raise MoveRefused(f"destination conflict at {move.target}: folder has no session owner")
     if rule is NamingRule.INDEX:
-        with child_directory(root_fd, session_folder.INDEX, mount=mount) as index:
+        with child_directory(root_fd, session_folder.INDEX, mount=mount_identity(root_fd)) as index:
             check_index_link(index, move.session_id, folder)
 
 
@@ -1692,8 +1722,9 @@ def check_destination(root_fd: int, root: Path, move: PlannedCopy, name: Session
         check_record_writes(journal, root / JOURNAL, MOVE_RECORD)
     if name.rule is not NamingRule.INDEX:
         with destination_parent(root_fd, root, root / session_folder.INDEX / name.session_id,
-                                create=False, check_write=True):
-            pass
+                                create=False, check_write=True) as index:
+            if isinstance(name.index_update, StaleSessionIndex):
+                check_record_writes(index, root / session_folder.INDEX, name.session_id)
         with destination_parent(root_fd, root, name.folder / session_folder.RECORD,
                                 create=False, check_write=True) as folder:
             check_record_writes(folder, name.folder, session_folder.RECORD)
