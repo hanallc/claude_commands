@@ -70,7 +70,7 @@ def chrome_stall_text(process: subprocess.Popen[bytes], method: str, started: fl
     return browser_stall_text("Chrome did not answer", method, time.monotonic() - started, state)
 
 
-class _Browser:
+class Browser:
     def __init__(self, process: subprocess.Popen[bytes], sockets: ShortSocketDirectory | None = None) -> None:
         self.process: subprocess.Popen[bytes] = process
         self.closed: bool = False
@@ -103,10 +103,11 @@ class _ChromeCommandError(RuntimeError):
         self.error: dict[str, object] = error
 
 
-class Chrome(_Browser):
+class Chrome(Browser):
     """Keep one fixture tab and close the extra tabs after each test."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, disable_dev_shm: bool = False) -> None:
+        """Start Chrome; disable_dev_shm keeps its shared memory files out of /dev/shm."""
         self.root: Path = root
         self.pending: bytearray = bytearray()
         self.loaded: set[tuple[str, str]] = set()
@@ -119,7 +120,8 @@ class Chrome(_Browser):
         with (root / "chrome.log").open("wb") as log:
             process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
-                 "google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-background-networking",
+                 "google-chrome", "--headless", "--no-sandbox", "--disable-gpu",
+                 *(["--disable-dev-shm-usage"] if disable_dev_shm else []), "--disable-background-networking",
                  "--no-first-run", "--allow-file-access-from-files", "--remote-debugging-pipe",
                  f"--user-data-dir={root / 'chrome'}", "about:blank"], log, os.environ)
         super().__init__(process, sockets)
@@ -302,7 +304,7 @@ class Chrome(_Browser):
             return subprocess.CompletedProcess(destination, 0, str(result.get("value", "")), "")
 
 
-class Firefox(_Browser):
+class Firefox(Browser):
     """Keep Firefox open and control its private profile through Marionette."""
 
     def __init__(self, root: Path, *, timeout: float | None = None) -> None:
@@ -426,32 +428,6 @@ def private_firefox_command(profile: Path, width: int, height: int, *, dark: boo
     return command, {**os.environ, "MOZ_HEADLESS_WIDTH": str(width), "MOZ_HEADLESS_HEIGHT": str(height)}
 
 
-
-class Browser:
-    def __init__(self, process: subprocess.Popen[bytes], sockets: ShortSocketDirectory | None = None) -> None:
-        self.process: subprocess.Popen[bytes] = process
-        self.closed: bool = False
-        self.resources: ExitStack = ExitStack()
-        # The process stops before its socket folder goes.
-        if sockets is not None:
-            _ = self.resources.callback(sockets.cleanup)
-        _ = self.resources.callback(stop_process_group, process)
-
-    def close(self) -> None:
-        if not self.closed:
-            self.closed = True
-            self.resources.close()
-
-    @contextmanager
-    def stop_on_error(self) -> Generator[None]:
-        try:
-            yield
-        except BaseException as error:
-            try:
-                self.close()
-            except BaseException as cleanup_error:
-                error.add_note(f"Browser cleanup failed: {cleanup_error}")
-            raise
 
 
 def shared_browser_environment() -> dict[str, str]:
