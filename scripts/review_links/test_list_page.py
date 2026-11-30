@@ -1422,8 +1422,10 @@ if(example.filterOn){
     await paint();
     check(innerWidth===width && scrollY===scroll && Math.abs(box(row).top-first+scroll)<1,
      width+' px: the table rows scroll under the frame.');
-    check(Math.abs(box(heading).top-headerStart+scroll)<1 && Math.abs(box(search).top-searchStart+scroll)<1 &&
-     scrolling.every(control=>box(control).bottom<0),
+    // The wide Studio keeps Search beside the frozen tabs; test_browser_wide_studio_keeps_the_filter_beside_the_frozen_tabs checks it.
+    const moving=width===1440 ? scrolling.filter(control=>control!==search) : scrolling;
+    check(Math.abs(box(heading).top-headerStart+scroll)<1 && moving.every(control=>box(control).bottom<0) &&
+     (width===1440 || Math.abs(box(search).top-searchStart+scroll)<1),
      width+' px: the other filters and the table header scroll with the rows.');
     check(width===1440 ? tabs.every(hit) : tabs.every(tab=>box(tab).bottom<0) && hit(title),
      width+' px: the desktop keeps the picture tabs in view. The phone keeps only the title.');
