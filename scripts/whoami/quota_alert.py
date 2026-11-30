@@ -2065,8 +2065,10 @@ def _stop_exhausted_claude_accounts(notes: list[AgentNote], selection: ClaudeAcc
     identities = {agent_accounts.claude_home_for_directory(identity.home): identity for identity in
                   (selection.home_directory_account, *(account.identity for account in selection.named_accounts))
                   if isinstance(identity, agent_accounts.NumberedAccount)}
-    for directory in dict.fromkeys((accounts.main_config_dir(), *selection.live_directories)):
-        config = agent_accounts.ClaudeConfigHome(directory, agent_accounts.ClaudeConfigLayout.EXPLICIT)
+    explicit = (agent_accounts.ClaudeConfigHome(directory, agent_accounts.ClaudeConfigLayout.EXPLICIT)
+                for directory in dict.fromkeys((accounts.main_config_dir(), *selection.live_directories)))
+    implicit = codex_hard_stop.linked_implicit_claude_homes(accounts.account_dir(label) for label in exhausted.values())
+    for config in (*explicit, *implicit):
         if config not in identities and isinstance(identity := accounts.account_identity(config),
                                                    agent_accounts.NumberedAccount):
             identities[config] = identity

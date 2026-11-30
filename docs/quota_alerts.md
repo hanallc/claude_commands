@@ -55,6 +55,7 @@ Numbered account launch preparation uses the same weekly check as the stop.
 Native staff restart, producer admission, and both Claude exec paths also use that check.
 The bare launcher and the stop read `~/.claude/.claude.json` when `CLAUDE_CONFIG_DIR` explicitly selects `~/.claude`.
 The implicit home uses `~/.claude.json`.
+If an alternate `HOME` links `.claude` to a numbered directory, the stop checks the alternate home's `.claude.json`.
 The launch and its preview report a refusal with the reset in the user zone.
 A stale or missing reading permits launch preparation. Credit use on also permits launch preparation.
 A zero reading for a known future reset triggers the prepared move check for its groups on natedev.

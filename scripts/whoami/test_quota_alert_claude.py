@@ -7,7 +7,7 @@ import os
 import select
 import signal
 import unittest
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
@@ -69,6 +69,13 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             Quota("Weekly", 100 - left, reset or self.now + timedelta(days=2))])], at or self.now)
         selection = ClaudeAccountsInUse(owner, True, (), frozenset({login}))
         return note, owner, selection
+
+    def linked_implicit_home(self, directory: Path, login: str) -> Path:
+        home = self.root / "alternate-home"
+        home.mkdir()
+        (home / ".claude").symlink_to(directory, target_is_directory=True)
+        _ = (home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": login}}))
+        return home
 
     def test_claude_weekly_zero_moves_with_the_prepared_entry(self) -> None:
         note, owner, selection = self.claude_zero_fixture("none")
@@ -187,6 +194,38 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             _ = self.alert([note], self.now, selection=selection)
         send.assert_called_once_with(2001, signal.SIGKILL)
 
+    def test_claude_weekly_zero_stops_linked_implicit_home_with_credits_off(self) -> None:
+        note, owner, _ = self.claude_zero_fixture("none")
+        alternate = self.linked_implicit_home(owner.home, owner.login)
+        selection = ClaudeAccountsInUse(accounts.account_identity(accounts.main_config_dir()), True, (), frozenset())
+        observer = mock.Mock(poll=mock.Mock(return_value=[(2001, select.POLLIN)]))
+        with (isolated_hard_stop() as proc,
+              mock.patch.object(codex_hard_stop, "pin_process", return_value=nullcontext(2001)) as pin,
+              mock.patch.object(signal, "pidfd_send_signal", create=True) as send,
+              mock.patch.object(select, "poll", return_value=observer)):
+            _ = write_process(proc, 2001, 1, b"/opt/claude", b"HOME=" + os.fsencode(alternate))
+            _ = self.alert([note], self.now, selection=selection)
+        pin.assert_called_once_with(ProcessLifetime(2001, "2001"))
+        send.assert_called_once_with(2001, signal.SIGKILL)
+
+    def test_claude_weekly_zero_spares_linked_implicit_home_with_credits_on(self) -> None:
+        note, owner, selection = self.claude_zero_fixture("claude2")
+        paid_login = "paid@example.invalid"
+        paid_note = self.note("claude2.md", "active", "0", login=paid_login)
+        usage_store.save([Report("Claude", email=paid_login, quotas=[Quota("Weekly", 100,
+            self.now + timedelta(days=2))])], self.now)
+        alternate = self.linked_implicit_home(owner.home, paid_login)
+        observer = mock.Mock(poll=mock.Mock(return_value=[(2001, select.POLLIN)]))
+        with (isolated_hard_stop() as proc,
+              mock.patch.object(codex_hard_stop, "pin_process", return_value=nullcontext(2001)) as pin,
+              mock.patch.object(signal, "pidfd_send_signal", create=True) as send,
+              mock.patch.object(select, "poll", return_value=observer)):
+            _ = write_process(proc, 2001, 1, b"/opt/claude", b"CLAUDE_CONFIG_DIR=" + os.fsencode(owner.home))
+            _ = write_process(proc, 2002, 1, b"/opt/claude", b"HOME=" + os.fsencode(alternate))
+            _ = self.alert([note, paid_note], self.now, selection=selection)
+        pin.assert_called_once_with(ProcessLifetime(2001, "2001"))
+        send.assert_called_once_with(2001, signal.SIGKILL)
+
     def test_busy_claude_group_defers_only_its_members_before_claims_are_published(self) -> None:
         note, owner, selection = self.claude_zero_fixture("none")
         create_claude_account("claude2", "target@example.invalid")
@@ -296,10 +335,11 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
                 stop.assert_not_called()
         usage_store.save([Report("Claude", email=owner.login, quotas=[Quota("Weekly", 100,
             self.now + timedelta(days=1))])], self.now)
-        with mock.patch.object(quota_alert, "_stop_account", return_value=True) as stop:
+        with isolated_hard_stop(), mock.patch.object(quota_alert, "_stop_account", return_value=True) as stop:
             _ = self.alert([note], self.now, selection=selection)
         stop.assert_called_once()
-        self.assertEqual(cast(object, stop.call_args.args[1]), owner)
+        target = cast(object, stop.call_args.args[1])
+        self.assertEqual(target, quota_alert.ClaudeStopTarget(agent_accounts.claude_home_for_directory(owner.home), owner))
 
     def test_claude_reminder_pushes_once_at_two_percent_without_session_repeat_or_restore(self) -> None:
         _ = conf.path("showrunners").write_text(conf.path("showrunners").read_text().replace("threshold_percent=1", "threshold_percent=2"))
