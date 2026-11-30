@@ -27,6 +27,7 @@ CLAUDE_PID = 4_100_001
 SHELL_PID = 4_100_002
 CODEX_PID = 4_100_003
 TOOL_PID = 4_100_004
+SUPERVISOR_PID = 4_100_005
 
 
 def staff_row(kind: staff.Kind, name: str, session: str) -> staff.StaffRow:
@@ -36,6 +37,7 @@ def staff_row(kind: staff.Kind, name: str, session: str) -> staff.StaffRow:
 
 ROWS = {SHOWRUNNER_SESSION: staff_row("showrunner", "builds", SHOWRUNNER_SESSION),
         UNIT_SESSION: staff_row("unit", "verify", UNIT_SESSION)}
+OWNERS = {str(row.id): row for row in ROWS.values()}
 
 
 @dataclass(frozen=True)
@@ -51,8 +53,22 @@ class ProcessChain:
             "sessionId": session, "name": "fixture", "pid": CLAUDE_PID, "procStart": record_start,
             "messagingSocketPath": "", "updatedAt": 1, "formerNames": [], "tmux": "", "entrypoint": entrypoint}))
 
+    def detached(self, owner: str, *, supervisor: int = SUPERVISOR_PID, supervisor_started: str = "700") -> None:
+        """A detached run: the supervisor's parent is the user manager, and the tool holds its record path."""
+        record = self.sessions.parent / "detached_runs" / "run-1.json"
+        record.parent.mkdir(exist_ok=True)
+        _ = record.write_text(json.dumps({
+            "run_id": "run-1", "status": "running", "session_dir": str(record.parent.parent), "worker": "fixture",
+            "staff_id": owner, "label": "pair", "command": ["copies.py"], "log": "log", "started_at": 1.0,
+            "pid": supervisor, "supervisor_started": supervisor_started, "director_dir": "", "done_message_file": ""}))
+        write_process(self.proc, SUPERVISOR_PID, parent=1, start="700", name="python3")
+        write_process(self.proc, TOOL_PID, parent=SUPERVISOR_PID, name="python3")
+        _ = (self.proc / str(TOOL_PID) / "environ").write_bytes(
+            f"HOME=/home/fixture\0{named_machines.DETACHED_RECORD_ENVIRONMENT}={record}\0".encode())
+
     def role(self, pid: int) -> named_machines.CallerRole:
-        return named_machines.caller_role(pid, proc=self.proc, sessions=self.sessions, member=ROWS.get)
+        return named_machines.caller_role(pid, proc=self.proc, sessions=self.sessions, member=ROWS.get,
+                                          owner=OWNERS.get)
 
 
 class CallerRoleTests(unittest.TestCase):
@@ -80,6 +96,25 @@ class CallerRoleTests(unittest.TestCase):
         write_process(chain.proc, CODEX_PID, parent=CLAUDE_PID, name="codex-code-mode")
         write_process(chain.proc, TOOL_PID, parent=CODEX_PID, name="python3")
         self.assertEqual(chain.role(TOOL_PID), named_machines.NotShowrunner("a Codex worker"))
+
+    def test_a_detached_run_is_proved_by_its_run_record(self) -> None:
+        builds = str(ROWS[SHOWRUNNER_SESSION].id)
+        verify = str(ROWS[UNIT_SESSION].id)
+        cases: dict[str, tuple[str, int, str, named_machines.CallerRole]] = {
+            "a showrunner run": (builds, SUPERVISOR_PID, "700", named_machines.ShowrunnerCaller("builds")),
+            "a unit run": (verify, SUPERVISOR_PID, "700", named_machines.NotShowrunner("the unit verify")),
+            "no staff row": (str(uuid.UUID(int=9)), SUPERVISOR_PID, "700",
+                             named_machines.NotShowrunner("a detached run with no staff row")),
+            "a record of another supervisor": (builds, SUPERVISOR_PID + 1, "700", named_machines.NotShowrunner(
+                "a detached run whose supervisor is not on its process chain")),
+            "a reused supervisor pid": (builds, SUPERVISOR_PID, "999", named_machines.NotShowrunner(
+                "a detached run whose supervisor is not on its process chain")),
+        }
+        chain = self.chain()
+        for label, (owner, supervisor, started, role) in cases.items():
+            with self.subTest(label):
+                chain.detached(owner, supervisor=supervisor, supervisor_started=started)
+                self.assertEqual(chain.role(TOOL_PID), role)
 
     def test_no_proof_is_refused(self) -> None:
         cases = {

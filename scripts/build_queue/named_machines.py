@@ -4,6 +4,10 @@ The kernel names the peer process of each request. The service walks the parent
 chain from that process to the Claude session that started it, and the staff
 record gives the session's kind. A caller cannot change its parent chain, so a
 flag or an environment value of the caller proves nothing here.
+
+A detached run has no session on its chain: its supervisor left the starting
+session. Its run record names the staff row that started it. The record counts
+only when its supervisor process is on the caller's chain.
 """
 from __future__ import annotations
 
@@ -11,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts.agents import detached_run_record, worker_lifecycle
 from scripts.build_queue import admission_wire as wire
 from scripts.build_targets import target_config
 from scripts.lib.session_paths import sessions_directory
@@ -19,6 +24,8 @@ from scripts.production import staff
 
 # Codex names its processes codex and codex-code-mode; a worker runs below them.
 CODEX_PROCESS_PREFIX = "codex"
+# detached_runs sets this in the command environment of each detached run.
+DETACHED_RECORD_ENVIRONMENT = "UNIT_DETACHED_RECORD"
 
 
 @dataclass(frozen=True)
@@ -88,27 +95,58 @@ def _session_id(sessions: Path, pid: int, start: str) -> str:
         return ""
 
 
-def caller_role(pid: int, *, proc: Path, sessions: Path, member: MemberReader) -> CallerRole:
-    """Walk up from the peer process to the first Claude session and read its staff kind."""
+def _role(row: staff.StaffRow | None, missing: str) -> CallerRole:
+    if row is None:
+        return NotShowrunner(missing)
+    if row.kind != "showrunner":
+        return NotShowrunner(f"the {row.kind} {row.name}")
+    return ShowrunnerCaller(row.name)
+
+
+def _environment_value(proc: Path, pid: int, name: str) -> str:
+    try:
+        entries = (proc / str(pid) / "environ").read_bytes().split(b"\0")
+    except OSError:
+        return ""
+    prefix = f"{name}=".encode()
+    return next((entry[len(prefix):].decode(errors="replace") for entry in entries if entry.startswith(prefix)), "")
+
+
+def _detached_role(proc: Path, chain: dict[int, str], owner: MemberReader) -> CallerRole:
+    """The staff row of the detached run whose supervisor is on this chain."""
+    path = next(filter(None, (_environment_value(proc, pid, DETACHED_RECORD_ENVIRONMENT) for pid in chain)), "")
+    if not path:
+        return NotShowrunner("no Claude session on its process chain")
+    try:
+        record = detached_run_record.read_detached_record_if_present(Path(path))
+    except (SystemExit, worker_lifecycle.WorkerStateUnreadable):
+        record = None
+    if record is None:
+        return NotShowrunner("a detached run with no readable run record")
+    if chain.get(record["pid"]) != record.get("supervisor_started"):
+        return NotShowrunner("a detached run whose supervisor is not on its process chain")
+    return _role(owner(record["staff_id"]), "a detached run with no staff row")
+
+
+def caller_role(pid: int, *, proc: Path, sessions: Path, member: MemberReader, owner: MemberReader) -> CallerRole:
+    """Walk up from the peer process to the first Claude session or detached run and read its staff kind.
+
+    `member` reads a row by its current session; `owner` reads a row by its staff id.
+    """
     current = pid
-    seen: set[int] = set()
-    # The walk ends at init; the seen set stops a parent loop in an unreadable or changing tree.
-    while current > 1 and current not in seen:
-        seen.add(current)
+    chain: dict[int, str] = {}
+    # The walk ends at init; the chain stops a parent loop in an unreadable or changing tree.
+    while current > 1 and current not in chain:
         process = _process_stat(proc, current)
         if process is None:
             return NotShowrunner("a process that is gone or unreadable")
+        chain[current] = process.start
         if process.name.startswith(CODEX_PROCESS_PREFIX):
             return NotShowrunner("a Codex worker")
         if session := _session_id(sessions, current, process.start):
-            row = member(session)
-            if row is None:
-                return NotShowrunner("a session with no staff row")
-            if row.kind != "showrunner":
-                return NotShowrunner(f"the {row.kind} {row.name}")
-            return ShowrunnerCaller(row.name)
+            return _role(member(session), "a session with no staff row")
         current = process.parent
-    return NotShowrunner("no Claude session on its process chain")
+    return _detached_role(proc, chain, owner)
 
 
 def local_caller_role(pid: int, proc: Path) -> CallerRole:
@@ -117,4 +155,5 @@ def local_caller_role(pid: int, proc: Path) -> CallerRole:
         members = staff.local_snapshot()
     except staff.StaffUnreadable as error:
         return NotShowrunner(f"unproved: the staff record is unreadable ({error})")
-    return caller_role(pid, proc=proc, sessions=sessions_directory(), member=members.by_current_session)
+    return caller_role(pid, proc=proc, sessions=sessions_directory(), member=members.by_current_session,
+                       owner=lambda staff_id: members.by_id(staff.StaffId(staff_id)))
