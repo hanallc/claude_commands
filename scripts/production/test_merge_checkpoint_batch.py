@@ -7,6 +7,7 @@ from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import unittest
 from typing import NamedTuple, final, override
