@@ -48,7 +48,7 @@ from scripts.production.issues import Issue
 from scripts.production import issues as issue_store
 from scripts.production import list_exchange
 from scripts.production.staff_test_support import fixture_member
-from scripts.production import change_review, change_routing, footer_counts, investigation, next_item, proposal_issue, record_store, staff, the_list, update_registration
+from scripts.production import change_review, change_routing, footer_counts, investigation, investigation_items, next_item, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
 from scripts.review_links import page_version, question_path, question_record, review_link
 from scripts.review_links import list_page, send_hold, staff_names, test_change_page
@@ -9368,6 +9368,44 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     until = now + delay
                     self.assert_optional_action_words(item, 'later', words, later=until.isoformat())
                     self.assertEqual(review_later.times()[key], until)
+
+    def test_investigation_move_files_tags_and_closes_each_investigation(self) -> None:
+        unit = self.fixture.unit.id
+        waiting = investigation.file(unit, 'Why is the page slow?', 'Time the page.',
+                                     waiting_why='The owner must complete the investigation.')
+        _ = self.investigation()
+        legacy = self.legacy_investigation()
+        _ = investigation.mark_read(unit, legacy.id)
+
+        def items() -> dict[str, the_list.ListItem]:
+            return {report.evidence_key if isinstance(report := entry.item.report, the_list.ListReport) else entry.item.id:
+                    entry.item for entry in the_list.display_list_records(include_closed=True)}
+
+        def move(*arguments: str) -> str:
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(investigation_items.main(['move', *arguments]), 0)
+            return output.getvalue()
+
+        with patch.object(review_link, 'review_root', return_value=self.root):
+            before = items()
+            self.assertEqual(move(), '2 investigations move: 1 open or not read, 1 read.\n' +
+                                     '1 List items of investigations get the tag investigation.\n')
+            self.assertEqual(items(), before)
+            _ = move('--write')
+            after = items()
+            self.assertEqual(len(after), len(before) + 2)
+            self.assertTrue(all(investigation_items.TAG in item.tags for item in after.values()))
+            moved = after[review_items.investigation_record_key(waiting)]
+            self.assertEqual(moved.title, 'Why is the page slow?')
+            self.assertIsNot(moved.state, the_list.ItemState.CLOSED)
+            self.assertIs(after[review_items.investigation_record_key(legacy)].state, the_list.ItemState.CLOSED)
+            self.assertFalse(any(entry['key'].startswith('investigation/')
+                                 for entry in review_page.build_snapshot(self.root).entries))
+            _ = investigation.answer(unit, waiting.id, 'The page reads every file twice.')
+            self.assertIsInstance(items()[review_items.investigation_record_key(waiting)].unread_since, datetime)
+            self.assertEqual(move(), '0 investigations move: 0 open or not read, 0 read.\n' +
+                                     '0 List items of investigations get the tag investigation.\n')
 
     def test_efficiency_decline_sends_words_to_its_owner(self) -> None:
         _, efficiency = self.decisions()
