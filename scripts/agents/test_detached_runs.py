@@ -1017,6 +1017,78 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertTrue(removed)
         self.assertEqual(self.run_files(path.stem), [])
 
+    def test_prune_cannot_replace_a_lock_after_the_cleaner_checks_its_inode(self) -> None:
+        path = self.finished_run("prune-during-cleanup")
+        lock = path.with_name(f".{path.stem}.retry.lock")
+        record_removed, resume_prune = Event(), Event()
+        cleaner = current_thread()
+        unlink = Path.unlink
+        guard = LauncherHangGuard("prune during run lock cleanup")
+        interleaved = False
+
+        def interleave_prune(target: Path, missing_ok: bool = False) -> None:
+            nonlocal interleaved
+            if target == path:
+                unlink(target, missing_ok=missing_ok)
+                record_removed.set()
+                self.assertTrue(resume_prune.wait(timeout=guard.remaining()))
+                return
+            if target != lock or current_thread() is not cleaner or interleaved:
+                unlink(target, missing_ok=missing_ok)
+                return
+            interleaved = True
+            resume_prune.set()
+            self.assertEqual(pruned.result(timeout=guard.remaining()), [path.stem])
+            with process_stop.run_file_lock(path, lock, blocking=False) as replacement:
+                unlink(target, missing_ok=missing_ok)
+                if replacement:
+                    with process_stop.run_file_lock(path, lock, blocking=False) as third:
+                        self.assertFalse(third, "Two openers hold different inodes for the same lock.")
+
+        with ThreadPoolExecutor(max_workers=1) as executor, patch.object(Path, "unlink", new=interleave_prune):
+            try:
+                with process_stop.run_file_lock(path, lock):
+                    pruned = executor.submit(detached_runs.prune_finished, path.parent)
+                    self.assertTrue(record_removed.wait(timeout=guard.remaining()))
+            finally:
+                resume_prune.set()
+        self.assertEqual(pruned.result(), [path.stem])
+        self.assertTrue(interleaved)
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_prune_leaves_a_held_lock_for_its_holder_to_remove(self) -> None:
+        path = self.finished_run("prune-held-lock")
+        lock = path.with_name(f".{path.stem}.delivery.lock")
+        with process_stop.run_file_lock(path, lock, create=False) as held:
+            self.assertTrue(held)
+            identity = lock.stat()
+            self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+            self.assertEqual(self.run_files(path.stem), [lock.name])
+            self.assertTrue(os.path.samestat(identity, lock.stat()))
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_run_lock_cleans_up_when_prune_removes_the_record_during_release(self) -> None:
+        path = self.finished_run("prune-during-release")
+        lock = path.with_name(f".{path.stem}.delivery.lock")
+        exists = Path.exists
+        pruned = False
+
+        def prune_after_record_check(target: Path) -> bool:
+            nonlocal pruned
+            present = exists(target)
+            if target == path and not pruned:
+                pruned = True
+                self.assertTrue(present)
+                self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+                self.assertTrue(lock.is_file())
+            return present
+
+        with patch.object(Path, "exists", new=prune_after_record_check):
+            with process_stop.run_file_lock(path, lock):
+                self.assertTrue(path.is_file())
+        self.assertTrue(pruned)
+        self.assertEqual(self.run_files(path.stem), [])
+
     def set_pass(self, status: str, started_at: float) -> None:
         """Give the worker a pass in the run state."""
         write_text_atomic(self.session / unit_runs.STATE_FILE, json.dumps({

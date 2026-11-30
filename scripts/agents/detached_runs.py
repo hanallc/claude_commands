@@ -1405,12 +1405,11 @@ def _complete_worker_dispatch(record: RunRecord, pane_wait: CompletionPaneWait) 
     return CompletionReplay.HANDLED
 
 
-# Remove the record before its locks so a late opener can detect pruning.
 _RUN_FILES = ("{}.log", "{}.stop-staged",
               "{}" + CONFIRMED_STOP_SUFFIX, "{}" + PENDING_STOP_SUFFIX,
-              "{}" + process_stop.RUN_SLICE_RECORD_SUFFIX, "{}.json",
-              "{}.completion.lock", ".{}.delivery.lock", ".{}.transport.lock", ".{}.alert.lock", ".{}.retry.lock",
-              ".{}.blocked-notice.lock", "{}.record.lock", "{}.scope-stop.lock")
+              "{}" + process_stop.RUN_SLICE_RECORD_SUFFIX, "{}.json")
+_RUN_LOCKS = ("{}.completion.lock", ".{}.delivery.lock", ".{}.transport.lock", ".{}.alert.lock", ".{}.retry.lock",
+              ".{}.blocked-notice.lock", "{}.scope-stop.lock")
 
 
 def prune_finished(runs: Path) -> list[str]:
@@ -1501,8 +1500,11 @@ def _prune_finished_locked(runs: Path) -> list[str]:
                         print(f"detached_runs: kept {path}: could not copy hold stop confirmations: {error}",
                               file=sys.stderr)
                         continue
+            # Remove the record first so each holder can detect pruning and remove its lock.
             for name in _RUN_FILES:
                 (runs / name.format(run_id)).unlink(missing_ok=True)
+            for name in _RUN_LOCKS:
+                process_stop.remove_idle_run_lock(runs / name.format(run_id))
         removed.append(run_id)
     return removed
 

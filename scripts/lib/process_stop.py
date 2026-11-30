@@ -504,9 +504,30 @@ def command_slice(pid: int, scope: ScopeUnit) -> RunSliceIdentity:
         os.close(directory)
 
 
+def _unlink_held_run_lock(lock_path: Path, identity: os.stat_result) -> None:
+    """Unlink the path if it names the inode that the caller holds."""
+    with suppress(FileNotFoundError):
+        if os.path.samestat(identity, lock_path.lstat()):
+            lock_path.unlink()
+
+
+def remove_idle_run_lock(lock_path: Path) -> None:
+    """Remove a lock for a pruned run if no other holder has it."""
+    try:
+        lock = lock_path.open("r")
+    except FileNotFoundError:
+        return
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        _unlink_held_run_lock(lock_path, os.fstat(lock.fileno()))
+
+
 @contextmanager
 def run_file_lock(record: Path, lock_path: Path, *, blocking: bool = True, create: bool = True) -> Generator[bool]:
-    """Lock the current file for a run. Clean it up if the record is gone and creation was allowed."""
+    """Lock the current file for a run. Clean it up if the record is gone."""
     while True:
         try:
             lock = lock_path.open("a" if create else "r")
@@ -534,10 +555,13 @@ def run_file_lock(record: Path, lock_path: Path, *, blocking: bool = True, creat
             try:
                 yield True
             finally:
-                if create and not record.exists():
-                    with suppress(FileNotFoundError):
-                        if os.path.samestat(identity, lock_path.lstat()):
-                            lock_path.unlink()
+                if not record.exists():
+                    _unlink_held_run_lock(lock_path, identity)
+                else:
+                    # Prune can skip this lock after the record check and before close.
+                    lock.close()
+                    if not record.exists():
+                        remove_idle_run_lock(lock_path)
             return
 
 
