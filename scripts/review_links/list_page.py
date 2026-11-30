@@ -304,7 +304,7 @@ def top_priority_mark(shown: TopPriority, members: staff.StaffSnapshot, item: th
     producer = members.by_id(item.producer)
     # Only an active producer has a top item, so the item of any other row shows neither the flag nor the button.
     if (item.state == the_list.ItemState.CLOSED or producer is None or producer.kind != "producer"
-            or isinstance(producer.retirement, staff.RetiredProducer)):
+            or producer.awaits_legacy_removal):
         return TopPriorityMark.HIDDEN
     top = producer.top_item
     return TopPriorityMark.TOP_ITEM if isinstance(top, staff.TopItem) and top.number == item.number else TopPriorityMark.MAKE_TOP
@@ -3397,14 +3397,16 @@ max-height:none;border-radius:0;margin:var(--page-window-top,0px) 0 0}
 [data-list-review-dialog][data-fullscreen] iframe{flex:1;height:0}
 :root[data-version-list-view],:root[data-version-list-view] body{background:transparent}
 :root[data-version-list-view] main>:not(dialog){visibility:hidden}
-[data-version-list-dialog]{max-height:calc(100dvh - 32px);overflow:auto}
-[data-version-list-dialog]>header{position:sticky;top:0;z-index:2;display:flex;justify-content:flex-end;
+[data-version-list-dialog]{inset:0;margin:0;width:100%;max-height:none;overflow:visible;border:0;border-radius:0}
+[data-version-list-dialog]::backdrop{background:transparent}
+/* The notice frame takes the height of the open windows, so no window or Later menu has a height limit. */
+:root[data-version-list-view] :is(dialog,.list-park [data-later-menu]){max-height:none}
+[data-version-list-dialog]>header{display:flex;justify-content:flex-end;
 padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line)}
 [data-version-list-dialog] .list-review-close{position:static}
 [data-version-list-dialog] [data-list]{opacity:1!important}
 [data-version-list-dialog] [data-list]>.list-table{margin:0}
 [data-version-list-dialog] [data-list]>.list-table thead,[data-version-list-dialog] [data-list]>:not(.list-table){display:none}
-@media(max-width:520px){[data-version-list-dialog]{width:calc(100% - 24px)}}
 [data-record-filters] .record-filter-row button{max-width:100%;overflow-wrap:anywhere}
 .list-show-controls{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;margin-bottom:8px}
 .list-show-controls .record-filter-row{min-width:0;margin-bottom:0}
@@ -5555,12 +5557,22 @@ function bindFeedbackForm(form,view=tableView){
     return view.startAction(item,{redraw:!changesPriority});
    };
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
+   // A notice item leaves with its notice row when a held action shows Undo, as a Studio row leaves.
+   const versionDismiss=Boolean(versionHost) && key===versionItem && !changesPriority &&
+    action!=='unpark' && action!=='unschedule';
+   let versionSaved=false;
+   const markVersionSaved=()=>{
+    if(!versionDismiss || versionSaved) return;
+    versionSaved=true;
+    versionHost.dispatchEvent(new Event('version-card-saved'));
+   };
    let stateBeforeRepair;
    const hold=holdCard(item,(hidden,undoEnded)=>{
     // The server saves Working when the Undo window ends, so the released row must not show Repaired again.
     if(undoEnded && rejectsRepair){stateBeforeRepair=item.dataset.state;item.dataset.state='Working';showRowState();}
     if(hidden || rejectsRepair) view.applyAction();
-   },{hideDuringUndo:!versionHost,releaseAtUndoEnd:rejectsRepair});
+    if(versionDismiss && !versionSaved) versionHost.dispatchEvent(new CustomEvent('version-card-held',{detail:hidden}));
+   },{hideDuringUndo:!versionHost || versionDismiss,releaseAtUndoEnd:rejectsRepair});
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
     // The fading Undo message alone confirms a held, cleared Unpark.
@@ -5730,6 +5742,7 @@ function bindFeedbackForm(form,view=tableView){
      retainDraft();persistDraft();
      return;
     }
+    markVersionSaved();
     clearStudioQuestionUpdate(item);
     const reopened=stale && view.openItem?.dataset.key===key;
     if(!reopened || !removeConfirmedClosed) clearConfirmedDraft();
@@ -5810,6 +5823,7 @@ function bindFeedbackForm(form,view=tableView){
     if(undone) refused=true;
     if(saved){
      clearConfirmedDraft();
+     if(parkingReceipt || action==='remove') markVersionSaved();
      if(stale) return;
      if(hold.restore()) view.applyAction();
      view.preserveRecordRowTop(()=>{
@@ -5861,6 +5875,7 @@ function bindFeedbackForm(form,view=tableView){
         if(action!=='remove' || (receipt===true && !reopened)) clearConfirmedDraft();
        }
        if(!stale) presentListDetail(item,current,view);
+       if(confirmedByReadback || removeConfirmedClosed) markVersionSaved();
        if((!stale && confirmedByReadback) || removeConfirmedClosed) closeSavedCard();
        if(confirmedByReadback) view.applyAction();
       }else{
@@ -6772,8 +6787,9 @@ function showTitleEditor(button){
  form.hidden=false;
  reachTitleEditor(form);
  pageRefresh.abandon();
- input.select();
+ // The cursor starts after the title with no selection, so the first drag in the box selects text.
  input.focus({preventScroll:true});
+ input.setSelectionRange(input.value.length,input.value.length);
 }
 async function saveListTitle(key,signed,before,title){
  if(titleSaves.has(key)) return null;
@@ -7027,7 +7043,21 @@ if(versionHost && tableView.openItem?.dataset.key===versionItem){
  toggle.disabled=true;
  const syncVersionOpen=trackDialogRoot(dialog,'data-list-review-open');
  document.documentElement.setAttribute('data-version-list-view','');
- dialog.showModal();syncVersionOpen();publish();
+ // The notice frame takes the bottom of the lowest open window or Later menu, so the item shows whole.
+ let reportedHeight=-1;
+ const reportHeight=()=>{
+  const floats=document.querySelectorAll('dialog[open],[data-later-menu]:not([hidden]),[data-tag-choices]:not([hidden])');
+  const height=Math.ceil(Math.max(0,...[...floats].map(node=>node.getBoundingClientRect().bottom+(node===dialog ? 0 : 16))));
+  if(height===reportedHeight) return;
+  reportedHeight=height;
+  versionHost.dispatchEvent(new CustomEvent('version-card-height',{detail:height}));
+ };
+ const sizes=new ResizeObserver(reportHeight);
+ for(const each of document.querySelectorAll('dialog')) sizes.observe(each);
+ new MutationObserver(reportHeight).observe(document.body,{
+  subtree:true,childList:true,attributes:true,attributeFilter:['open','hidden','style'],
+ });
+ dialog.showModal();syncVersionOpen();publish();reportHeight();
 }
 addEventListener('popstate',tableView.restorePlace);
 addEventListener('hashchange',tableView.restorePlace);

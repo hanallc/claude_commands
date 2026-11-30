@@ -193,60 +193,105 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), main)
 
     def test_successful_push_ends_landed_worktrees_and_keeps_dirty_worktrees(self) -> None:
-        checkout = Path(__file__).resolve().parents[2]
-        records = self.root / "worktree-records"
-        config = Path(self.env["CONF_DIR"]) / "staff.conf"
-        _ = copy_config_file_fixture(checkout / "config/staff.conf", config)
-        self.env["WORKTREES_STATE_DIR"] = str(records)
-        _ = self.git("remote", "set-head", "origin", "production")
-        checkpoint = self.checkpoint()
-        workspace = self.root / "workspace"
-        build = self.root / "build"
-        _ = write_config_fixture(self.root / "build_folders.conf",
-                                 f"roots.workspace={workspace}\nroots.build={build}\nroots.build.natedev={build}\n"
-                                 + "locks.probe_wait_seconds=0.05\nlocks.probe_retry_seconds=0.005\n")
-        trees = {f"{unit}-work": workspace / "origin" / unit / "work" for unit in ("landed", "dirty")}
-        for unit in ("landed", "dirty"):
-            branch = f"{unit}-work"
-            tree = trees[branch]
-            with mock.patch.dict(os.environ, self.env):
-                made = worktrees.create_checkout(
-                    tree, self.checkout, build_folders.NewWorktreeBranch(branch, "HEAD"),
-                    worktrees.output_record("origin", unit, "work"), owner=unit, merge_branch="production")
-            self.assertEqual(made, tree)
-            _ = self.git("merge", "--ff-only", checkpoint, cwd=tree)
-            _ = self.git("push", "-u", "origin", branch, cwd=tree)
-        self.write(trees["dirty-work"], "src/alpha.txt", "uncommitted work\n")
-        retained = self.git("rev-parse", "HEAD")
-        _ = self.git("update-ref", "refs/remotes/origin/other-production", retained)
-        with mock.patch.dict(os.environ, self.env):
-            self.assertIsInstance(worktrees.cleanup(trees["dirty-work"]), worktrees.Kept)
-        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/other-production"), retained)
+        for case in ("promote", "promotion fails", "removed during promotion"):
+            with self.subTest(case=case):
+                if case != "promote":
+                    shutil.rmtree(self.root)
+                    _ = shutil.copytree(self.fixture_snapshot, self.root)
+                    self.bind_fixture(self.root)
+                promotion_fails = case == "promotion fails"
+                checkout = Path(__file__).resolve().parents[2]
+                records = self.root / "worktree-records"
+                config = Path(self.env["CONF_DIR"]) / "staff.conf"
+                _ = copy_config_file_fixture(checkout / "config/staff.conf", config)
+                self.env["WORKTREES_STATE_DIR"] = str(records)
+                _ = self.git("remote", "set-head", "origin", "production")
+                _ = self.doc.write_text(self.doc.read_text() + f"\n- **Promote:** {self.promote}\n")
+                if promotion_fails:
+                    _ = self.git("switch", "-c", "promotion-blocked", cwd=self.promote)
+                checkpoint = self.checkpoint()
+                workspace = self.root / "workspace"
+                build = self.root / "build"
+                _ = write_config_fixture(self.root / "build_folders.conf",
+                                         f"roots.workspace={workspace}\nroots.build={build}\nroots.build.natedev={build}\n"
+                                         + "locks.probe_wait_seconds=0.05\nlocks.probe_retry_seconds=0.005\n")
+                trees = {f"{unit}-work": workspace / "origin" / unit / "work" for unit in ("landed", "dirty", "absent")}
+                for unit in ("landed", "dirty", "absent"):
+                    branch = f"{unit}-work"
+                    tree = trees[branch]
+                    with mock.patch.dict(os.environ, self.env):
+                        made = worktrees.create_checkout(
+                            tree, self.checkout, build_folders.NewWorktreeBranch(branch, "HEAD"),
+                            worktrees.output_record("origin", unit, "work"), owner=unit, merge_branch="production")
+                    self.assertEqual(made, tree)
+                    _ = self.git("merge", "--ff-only", checkpoint, cwd=tree)
+                    _ = self.git("push", "-u", "origin", branch, cwd=tree)
+                absent = trees.pop("absent-work")
+                if case == "removed during promotion":
+                    hook = Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push",
+                                         cwd=self.promote))
+                    command = shlex.join(["git", "-C", str(self.checkout), "worktree", "remove", str(absent)])
+                    self.executable(hook, f"""#!/bin/sh
+while read -r local_ref local_tip remote_ref remote_tip; do
+    if [ "$remote_ref" = refs/heads/main ]; then
+        {command} || exit 1
+    fi
+done
+""")
+                else:
+                    _ = self.git("worktree", "remove", str(absent))
+                self.assertNotIn(checkpoint, self.git("rev-list", "main", cwd=self.origin).splitlines())
+                self.write(trees["dirty-work"], "src/alpha.txt", "uncommitted work\n")
+                retained = self.git("rev-parse", "HEAD")
+                _ = self.git("update-ref", "refs/remotes/origin/other-production", retained)
+                with mock.patch.dict(os.environ, self.env):
+                    self.assertIsInstance(worktrees.cleanup(trees["dirty-work"]), worktrees.Kept)
+                self.assertEqual(self.git("rev-parse", "refs/remotes/origin/other-production"), retained)
 
-        result = self.run_checkpoint(checkpoint).process
+                result = self.run_checkpoint(checkpoint).process
 
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("push: ok", result.stdout)
-        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/other-production"), retained)
-        self.assertIn("worktrees: kept", result.stdout)
-        self.assertIn(f"{trees['landed-work']}: the checkout landed and requires manual review", result.stdout)
-        self.assertIn(str(trees["dirty-work"]), result.stdout)
-        self.assertEqual(self.git("rev-parse", "HEAD"),
-                         self.git("rev-parse", "refs/heads/production", cwd=self.origin))
-        tree_listing = self.git("worktree", "list", "--porcelain")
-        self.assertIn(f"worktree {trees['landed-work']}\n", tree_listing + "\n")
-        self.assertTrue(trees["landed-work"].is_dir())
-        self.assertTrue((build / "origin/landed/work").is_dir())
-        self.assertTrue((build / "origin/dirty/work").is_dir())
-        for folder in (self.checkout, self.origin):
-            branches = self.git("for-each-ref", "--format=%(refname)", "refs/heads", cwd=folder).splitlines()
-            self.assertIn("refs/heads/landed-work", branches)
-            self.assertIn("refs/heads/dirty-work", branches)
-        remaining = [cast(dict[str, object], json.loads(path.read_text()))
-                     for path in (records / "made").glob("*.json")]
-        self.assertEqual({(row["path"], row["branch"]) for row in remaining},
-                         {(str(tree), branch) for branch, tree in trees.items()})
-        self.assertEqual((trees["dirty-work"] / "src/alpha.txt").read_text(), "uncommitted work\n")
+                self.assertEqual(result.returncode, int(promotion_fails), result.stdout + result.stderr)
+                self.assertIn("push: ok", result.stdout)
+                self.assertEqual(self.git("rev-parse", "refs/remotes/origin/other-production"), retained)
+                self.assertIn("worktrees: kept", result.stdout)
+                review = f"{trees['landed-work']}: the checkout landed and requires manual review"
+                self.assertIn(review, result.stdout)
+                promotion = "promote: failed" if promotion_fails else "promote: ok"
+                self.assertLess(result.stdout.index("push: ok"), result.stdout.index(review))
+                self.assertLess(result.stdout.index(review), result.stdout.index(promotion))
+                if case == "removed during promotion":
+                    absent_review = f"{absent}: the checkout landed and requires manual review"
+                    self.assertIn(absent_review, result.stdout)
+                    self.assertLess(result.stdout.index(absent_review), result.stdout.index(promotion))
+                    self.assertFalse(absent.exists())
+                self.assertIn(str(trees["dirty-work"]), result.stdout)
+                ended = f"worktrees: ended — {absent}; branch absent-work"
+                self.assertEqual(ended in result.stdout, not promotion_fails)
+                if promotion_fails:
+                    self.assertIn("is on promotion-blocked, expected main", result.stdout)
+                else:
+                    self.assertLess(result.stdout.index(promotion), result.stdout.index(ended))
+                on_main = checkpoint in self.git("rev-list", "main", cwd=self.origin).splitlines()
+                self.assertEqual(on_main, not promotion_fails)
+                self.assertEqual(self.git("rev-parse", "HEAD"),
+                                 self.git("rev-parse", "refs/heads/production", cwd=self.origin))
+                tree_listing = self.git("worktree", "list", "--porcelain")
+                self.assertIn(f"worktree {trees['landed-work']}\n", tree_listing + "\n")
+                self.assertTrue(trees["landed-work"].is_dir())
+                self.assertTrue((build / "origin/landed/work").is_dir())
+                self.assertTrue((build / "origin/dirty/work").is_dir())
+                for folder in (self.checkout, self.origin):
+                    branches = self.git("for-each-ref", "--format=%(refname)", "refs/heads", cwd=folder).splitlines()
+                    self.assertIn("refs/heads/landed-work", branches)
+                    self.assertIn("refs/heads/dirty-work", branches)
+                    self.assertEqual("refs/heads/absent-work" in branches, promotion_fails)
+                if promotion_fails:
+                    trees["absent-work"] = absent
+                remaining = [cast(dict[str, object], json.loads(path.read_text()))
+                             for path in (records / "made").glob("*.json")]
+                self.assertEqual({(row["path"], row["branch"]) for row in remaining},
+                                 {(str(tree), branch) for branch, tree in trees.items()})
+                self.assertEqual((trees["dirty-work"] / "src/alpha.txt").read_text(), "uncommitted work\n")
 
     def test_merge_uses_the_staff_name_with_a_different_document_name(self) -> None:
         with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
@@ -1210,7 +1255,7 @@ raise SystemExit(1)
                         self.assertEqual(self.git("rev-parse", "refs/heads/alpha-phase"), sha)
                     reasons = {"live-owner": "uses this unit branch", "recorded-unit": "alpha uses this unit branch",
                                "staff-owner": "beta has a present worktree on this branch",
-                               "linked-rebase": "is rebasing this branch",
+                               "linked-rebase": "a registered worktree holds this branch for a Git operation",
                                "linked-worktree": "uses this branch",
                                "merge-branch": "production merge branch",
                                "enrolled-merge-branch": "other uses this production merge branch",
