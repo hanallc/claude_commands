@@ -2191,7 +2191,8 @@ def _stop_exhausted_claude_on_mac(exhausted: Collection[ExhaustedClaudeAccount],
             reset = evidence.current_reset(now)
             if not isinstance(reset, refusals.KnownReset):
                 break
-            request = codex_hard_stop.MacClaudeStopRequest(home, evidence.login, protections[covered])
+            weekly_zero = codex_hard_stop.ClaudeWeeklyZero(evidence.login, evidence.source.weekly.at)
+            request = codex_hard_stop.MacClaudeStopRequest(home, weekly_zero, protections[covered])
             lease = role_map.RequestChannelLease((reset.at - now).total_seconds())
             try:
                 text = role_map.ssh_role_map(("claude-stop-local", request.encode()), machine="mac", lease=lease)

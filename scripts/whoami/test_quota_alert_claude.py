@@ -203,7 +203,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             self.assertEqual([request.home_name for request in requests], [".claude3", ".claude"])
             expected: frozenset[str] = frozenset((unit.id, unit.current_session)) if prepared else frozenset()
             self.assertEqual([request.protection.sessions for request in requests], [expected, expected])
-            self.assertEqual([request.login for request in requests], [owner.login, owner.login])
+            self.assertEqual([request.weekly_zero.login for request in requests], [owner.login, owner.login])
 
     def test_mac_stop_holds_selection_claims_and_retries_after_no_reply(self) -> None:
         note, owner, selection = self.claude_zero_fixture("none")
@@ -276,6 +276,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         move.assert_called_once()
         local_stop.assert_called_once()
         self.assertEqual([item.home_name for item in requests], [f".{owner.label}", ".claude"])
+        self.assertEqual([item.weekly_zero.observed_at for item in requests], [self.now] * 2)
         self.assertEqual([item.protection.sessions for item in requests], [frozenset((unit.id, unit.current_session))] * 2)
         self.assertNotIn(owner.login, usage_store.load())
 

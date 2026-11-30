@@ -4471,23 +4471,33 @@ def _stored_claude_weekly(logins: Collection[str]) -> dict[str, usage_store.Stor
     readings: dict[str, usage_store.StoredUsage] = {}
     for login in logins:
         key = usage_store.key("Claude", login)
-        if "weekly" in (usage := stored.get(key, {})):
-            readings[key] = {"weekly": usage["weekly"]}
-            if "weekly_fable" in usage:
-                readings[key]["weekly_fable"] = usage["weekly_fable"]
+        windows = _decode_mac_weekly_usage(stored.get(key, {}))
+        if windows:
+            readings[key] = windows
     return readings
 
 
-def _decode_mac_weekly_window(window: object) -> usage_store.StoredWindow:
+def _decode_mac_weekly_window(window: object) -> usage_store.StoredWindow | None:
     if not isinstance(window, dict):
-        raise ValueError("invalid Mac Claude weekly window")
+        return None
     fields = cast(dict[str, object], window)
     left, at, resets = fields.get("left"), fields.get("at"), fields.get("resets")
     if (not isinstance(left, (int, float)) or isinstance(left, bool) or not 0 <= left <= 100
             or not isinstance(at, str) or _stored_time(at) is None
             or not isinstance(resets, str) or (resets and _stored_time(resets) is None)):
-        raise ValueError("invalid Mac Claude weekly window")
+        return None
     return {"left": left, "at": at, "resets": resets}
+
+
+def _decode_mac_weekly_usage(usage: object) -> usage_store.StoredUsage:
+    windows = usage_store.StoredUsage()
+    if isinstance(usage, dict):
+        fields = cast(dict[str, object], usage)
+        if (weekly := _decode_mac_weekly_window(fields.get("weekly"))) is not None:
+            windows["weekly"] = weekly
+        if (fable := _decode_mac_weekly_window(fields.get("weekly_fable"))) is not None:
+            windows["weekly_fable"] = fable
+    return windows
 
 
 def read_mac_claude_weekly(logins: Collection[str]) -> dict[str, usage_store.StoredUsage]:
@@ -4501,12 +4511,8 @@ def read_mac_claude_weekly(logins: Collection[str]) -> dict[str, usage_store.Sto
         raise ValueError("invalid Mac Claude usage reply")
     readings: dict[str, usage_store.StoredUsage] = {}
     for login, usage in cast(dict[str, object], value).items():
-        if login not in requested or not isinstance(usage, dict):
-            raise ValueError("invalid Mac Claude usage reply")
-        fields = cast(dict[str, object], usage)
-        readings[login] = {"weekly": _decode_mac_weekly_window(fields.get("weekly"))}
-        if "weekly_fable" in fields:
-            readings[login]["weekly_fable"] = _decode_mac_weekly_window(fields["weekly_fable"])
+        if login in requested and (windows := _decode_mac_weekly_usage(usage)):
+            readings[login] = windows
     return readings
 
 

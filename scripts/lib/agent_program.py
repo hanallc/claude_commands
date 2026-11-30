@@ -72,6 +72,15 @@ def resolve_program(tool: Literal["claude", "codex"], *, environment: Mapping[st
     raise FileNotFoundError(f"{tool} program not found (looked in {search})")
 
 
+def resolve_claude_worker_program(environment: Mapping[str, str] = os.environ) -> str:
+    """Use the Claude worker's executable search order."""
+    override = environment.get("CLAUDE_BIN", "")
+    if not override:
+        path = os.pathsep.join((str(Path.home() / ".local/bin"), environment.get("PATH", os.defpath)))
+        environment = {**environment, "PATH": path}
+    return resolve_program("claude", environment=environment, override=override)
+
+
 @dataclass(frozen=True)
 class InstalledClaudeScript:
     path: Path
@@ -93,7 +102,7 @@ class ClaudeScriptUnavailable(Enum):
 def installed_claude_script() -> InstalledClaudeScript | ClaudeScriptUnavailable:
     """Resolve the installed Claude launcher for Node process checks."""
     try:
-        entry = Path(resolve_program("claude", include_home_installation=False)).resolve(strict=True)
+        entry = Path(resolve_claude_worker_program()).resolve(strict=True)
     except (OSError, RuntimeError):
         return ClaudeScriptUnavailable.NO_INSTALLED_SCRIPT
     if str(entry).endswith(_CLAUDE_NPM_ENTRY):

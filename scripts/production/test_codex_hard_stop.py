@@ -11,6 +11,8 @@ import time
 import unittest
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from unittest import mock
@@ -19,6 +21,7 @@ from scripts.lib import agent_program, conf, process_start
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.production import codex_hard_stop
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
+from scripts.whoami import agent_accounts, usage_store
 
 
 class CodexHardStopTests(unittest.TestCase):
@@ -198,16 +201,60 @@ class CodexHardStopTests(unittest.TestCase):
 
             kill = mock.Mock(side_effect=close_after_signal)
             reader.kill = kill
+            zero = codex_hard_stop.ClaudeWeeklyZero("fixture-login", datetime(2026, 11, 29, tzinfo=timezone.utc))
             with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
                   mock.patch.object(codex_hard_stop, "MacClaudeProcesses", return_value=reader),
+                  mock.patch.object(usage_store, "store_file", return_value=root / "usage.json"),
                   mock.patch.object(agent_program, "installed_claude_script",
                                     return_value=agent_program.ClaudeScriptUnavailable.NO_INSTALLED_SCRIPT),
                   mock.patch.object(conf, "read", return_value=conf.read(shutdown))):
                 report = codex_hard_stop.stop_live(home, agent="claude",
-                    mac_request_channel=codex_hard_stop.MacStopRequestChannel(read))
+                    mac_authorization=codex_hard_stop.MacClaudeStopAuthorization(
+                        codex_hard_stop.MacStopRequestChannel(read), zero))
         kill.assert_called_once_with(targets[pids[0]])
         self.assertEqual(report.killed, pids[:1])
         self.assertEqual([failure.pid for failure in report.failures], [pids[1]])
+
+    def test_mac_refuses_a_signal_when_newer_saved_weekly_usage_shows_allowance(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        shutdown = root / "shutdown.conf"
+        _ = shutdown.write_text("# whole: 1..\nkill_grace_seconds=2\n")
+        (root / ".claude").mkdir()
+        observed_at = datetime(2026, 11, 29, 18, tzinfo=timezone.utc)
+        zero = codex_hard_stop.ClaudeWeeklyZero("fixture-login", observed_at)
+        request = codex_hard_stop.MacClaudeStopRequest(".claude", zero,
+            codex_hard_stop.ClaudeMoveProtection(frozenset()))
+        payload = (1).to_bytes(4, sys.byteorder) + b"/opt/claude\0\0claude\0HOME=" + os.fsencode(root) + b"\0"
+        pids = (12001, 12002)
+        targets = {pid: codex_hard_stop.MacSignalTarget(ProcessLifetime(pid, "fixture"), pid) for pid in pids}
+
+        def save_newer_reading(_target: codex_hard_stop.MacSignalTarget) -> None:
+            usage_store.write({zero.login: {"weekly": {**older, "at": "2026-11-29T18:00:01+00:00"}}})
+
+        kill = mock.Mock(side_effect=save_newer_reading)
+        reader = mock.Mock(pids=mock.Mock(return_value=pids), identity=mock.Mock(side_effect=targets.__getitem__),
+                           executable=mock.Mock(return_value="/opt/claude"),
+                           arguments=mock.Mock(return_value=payload), exits=mock.Mock(return_value={pids[0]}), kill=kill)
+        older = usage_store.StoredWindow(left=32, at="2026-11-29T17:59:59+00:00", resets="2026-12-01T18:00:00+00:00")
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        self.addCleanup(os.close, write)
+        with (mock.patch.object(Path, "home", return_value=root),
+              mock.patch.object(usage_store, "store_file", return_value=root / "usage.json"),
+              mock.patch.object(agent_accounts, "claude_on_disk",
+                                return_value=agent_accounts.Report("Claude", email=zero.login)),
+              mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
+              mock.patch.object(codex_hard_stop, "MacClaudeProcesses", return_value=reader),
+              mock.patch.object(agent_program, "installed_claude_script",
+                                return_value=agent_program.ClaudeScriptUnavailable.NO_INSTALLED_SCRIPT),
+              mock.patch.object(conf, "read", return_value=conf.read(shutdown))):
+            usage_store.write({zero.login: {"weekly": older}})
+            report = codex_hard_stop.run_mac_claude_stop(
+                codex_hard_stop.MacClaudeStopRequest.decode(request.encode()), read)
+        kill.assert_called_once_with(targets[pids[0]])
+        self.assertEqual(report.killed, pids[:1])
+        self.assertEqual(report.failures, (codex_hard_stop.ProcessStopFailure(pids[1],
+            "cannot kill process: a newer Mac weekly reading shows Claude allowance"),))
 
     def test_mac_libproc_identity_and_signal_use_the_same_pid_version(self) -> None:
         pid, version = 12001, 75

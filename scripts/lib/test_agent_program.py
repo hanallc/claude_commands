@@ -81,6 +81,29 @@ class AgentProgramTests(unittest.TestCase):
             launcher.unlink()
             self.assertIs(agent_program.installed_claude_script(), agent_program.ClaudeScriptUnavailable.NO_INSTALLED_SCRIPT)
 
+    def test_installed_claude_script_uses_the_worker_search_order(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        cases = (("local", root / ".local/bin/claude"), ("path", root / "bin/claude"),
+                 ("override", root / "claude-override"))
+        scripts: dict[str, Path] = {}
+        for name, launcher in cases:
+            script = root / name / "@anthropic-ai/claude-code/cli.js"
+            script.parent.mkdir(parents=True)
+            _ = script.write_text("#!/usr/bin/env node\n")
+            script.chmod(0o700)
+            launcher.parent.mkdir(parents=True, exist_ok=True)
+            launcher.symlink_to(script)
+            scripts[name] = script
+
+        environment = {"HOME": str(root), "PATH": str(root / "bin")}
+        with patch.dict(os.environ, environment, clear=True):
+            self.assertEqual(agent_program.installed_claude_script(), agent_program.InstalledClaudeScript(scripts["local"]))
+            with patch.dict(os.environ, {"CLAUDE_BIN": str(root / "claude-override")}):
+                self.assertEqual(agent_program.installed_claude_script(),
+                                 agent_program.InstalledClaudeScript(scripts["override"]))
+            (root / ".local/bin/claude").unlink()
+            self.assertEqual(agent_program.installed_claude_script(), agent_program.InstalledClaudeScript(scripts["path"]))
+
     def test_cli_prints_the_installed_path_and_reports_a_missing_program(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

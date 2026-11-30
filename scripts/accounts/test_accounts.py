@@ -394,11 +394,37 @@ class AccountsTests(unittest.TestCase):
             ("status", "--stored", "--json", f"--claude-weekly-login={login}",
              "--claude-weekly-login=missing@example.invalid"), machine="mac")
 
+    def test_mac_weekly_status_keeps_valid_windows_after_invalid_rows_or_timestamps(self) -> None:
+        weekly = usage_store.StoredWindow(left=0, at="2026-11-29T20:00:00+00:00",
+                                          resets="2026-11-30T20:00:00+00:00")
+        fable = usage_store.StoredWindow(left=25, at=weekly["at"], resets=weekly["resets"])
+        logins = ("bad-fable", "both-valid", "bad-weekly", "bad-row")
+        stored: dict[str, usage_store.StoredUsage] = {
+            "bad-fable": {"weekly": weekly, "weekly_fable": {**fable, "at": "invalid"}},
+            "both-valid": {"weekly": weekly, "weekly_fable": fable},
+            "bad-weekly": {"weekly": {**weekly, "resets": "2026-11-30T20:00:00"}, "weekly_fable": fable},
+            "unrequested": {"weekly": weekly},
+        }
+        expected: dict[str, usage_store.StoredUsage] = {
+            "bad-fable": {"weekly": weekly},
+            "both-valid": {"weekly": weekly, "weekly_fable": fable},
+            "bad-weekly": {"weekly_fable": fable},
+        }
+        usage_store.write(stored)
+        arguments = ["status", "--stored", "--json", *(f"--claude-weekly-login={login}" for login in logins)]
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(accounts.main(arguments), 0)
+        self.assertEqual(cast(object, json.loads(output.getvalue())), expected)
+
+        with patch.object(role_map, "ssh_role_map", return_value=json.dumps({**stored, "bad-row": []})):
+            self.assertEqual(accounts.read_mac_claude_weekly(logins), expected)
+
     def test_mac_claude_stop_command_checks_one_home_and_returns_the_report(self) -> None:
         login = "signed-in@example.invalid"
         self.login_directory("claude2", login, default=True)
         protection = codex_hard_stop.ClaudeMoveProtection(frozenset({"fixture-session"}))
-        request = codex_hard_stop.MacClaudeStopRequest(".claude", login, protection)
+        zero = codex_hard_stop.ClaudeWeeklyZero(login, datetime(2026, 11, 29, tzinfo=timezone.utc))
+        request = codex_hard_stop.MacClaudeStopRequest(".claude", zero, protection)
         report = codex_hard_stop.HardStopReport((12001,), (codex_hard_stop.ProcessStopFailure(12002, "fixture"),))
 
         read, write = os.pipe()
@@ -407,8 +433,9 @@ class AccountsTests(unittest.TestCase):
 
         def stop(home: Path, *, agent: str, move_guard: Callable[[codex_hard_stop.AccountProcess], bool],
                  before_signal: codex_hard_stop.AccountCleanupStep,
-                 mac_request_channel: codex_hard_stop.MacStopRequestChannel) -> codex_hard_stop.HardStopReport:
-            self.assertEqual((home, agent, mac_request_channel.descriptor), (self.main_dir, "claude", read))
+                 mac_authorization: codex_hard_stop.MacClaudeStopAuthorization) -> codex_hard_stop.HardStopReport:
+            self.assertEqual((home, agent, mac_authorization.channel.descriptor), (self.main_dir, "claude", read))
+            self.assertEqual(mac_authorization.weekly_zero, zero)
             protected = codex_hard_stop.AccountProcess(ProcessLifetime(12001, "fixture"), "/opt/claude",
                                                        ("claude",))
             self.assertTrue(move_guard(protected))
@@ -420,7 +447,7 @@ class AccountsTests(unittest.TestCase):
               patch.object(codex_hard_stop, "stop_live", side_effect=stop) as hard_stop,
               patch.object(staff, "runtime_id", return_value="fixture-session"),
               redirect_stdout(io.StringIO()) as output):
-            wrong_login = replace(request, login="other@example.invalid")
+            wrong_login = replace(request, weekly_zero=replace(zero, login="other@example.invalid"))
             self.assertEqual(accounts.main(["claude-stop-local", wrong_login.encode()]), 0)
             hard_stop.assert_not_called()
             self.assertEqual(accounts.main(["claude-stop-local", request.encode()]), 0)
@@ -431,7 +458,8 @@ class AccountsTests(unittest.TestCase):
             "failures": [{"pid": 12002, "reason": "fixture"}], "awaiting_exit": [], "unverified": []})
 
     def test_mac_claude_stop_command_refuses_a_closed_channel(self) -> None:
-        request = codex_hard_stop.MacClaudeStopRequest(".claude", "fixture@example.invalid",
+        zero = codex_hard_stop.ClaudeWeeklyZero("fixture@example.invalid", datetime(2026, 11, 29, tzinfo=timezone.utc))
+        request = codex_hard_stop.MacClaudeStopRequest(".claude", zero,
             codex_hard_stop.ClaudeMoveProtection(frozenset()))
         read, write = os.pipe()
         self.addCleanup(os.close, read)
@@ -444,7 +472,8 @@ class AccountsTests(unittest.TestCase):
         hard_stop.assert_not_called()
 
     def test_mac_claude_stop_command_refuses_a_clock_deadline_request(self) -> None:
-        request = codex_hard_stop.MacClaudeStopRequest(".claude", "fixture@example.invalid",
+        zero = codex_hard_stop.ClaudeWeeklyZero("fixture@example.invalid", datetime(2026, 11, 29, tzinfo=timezone.utc))
+        request = codex_hard_stop.MacClaudeStopRequest(".claude", zero,
             codex_hard_stop.ClaudeMoveProtection(frozenset()))
         fields = cast(dict[str, object], json.loads(request.encode()))
         fields["signal_before"] = 1
