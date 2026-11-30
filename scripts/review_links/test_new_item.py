@@ -1022,7 +1022,7 @@ class NewItemServerTests(unittest.TestCase):
                             failed = server.new_item_http(server.new_item_body(request), finished=True)
                     self.assertEqual(failed.status, 503, failed.body)
                     send.assert_not_called()
-                    native = next(record for record in investigation.records(keeper.id) if record.question == request.words)
+                    native = next(record for record in investigation.records(keeper.id) if record.question == f"{request.words}\n\n{new_item_dialog.MOCKUP_FIRST}")
                     key = review_items.investigation_record_key(native)
                     snapshot = review_page.build_snapshot(case.root)
                     self.assertIn(key, {entry["key"] for entry in snapshot.entries})
@@ -1038,7 +1038,8 @@ class NewItemServerTests(unittest.TestCase):
                     assert isinstance(destination, investigation.ListDestination)
                     recovered = the_list.load(keeper.id, f"L{destination.number}")
                     assert isinstance(recovered.report, the_list.ListReport)
-                    self.assertEqual((recovered.report.evidence_key, recovered.report.words), (key, request.words))
+                    self.assertEqual((recovered.report.evidence_key, recovered.report.words),
+                                     (key, f"{request.words}\n\n{new_item_dialog.MOCKUP_FIRST}"))
                     self.assertEqual(json.loads(retry.body)["list_number"], count + 1)
                     self.assertEqual(recovered.number, count + 1)
                     self.assertEqual(recovered.owner, owner.id)
@@ -1244,7 +1245,7 @@ function storedRecipient(id) {
         for item, report in ((first, first.report), (second, second.report)):
             key = report.evidence_key
             self.assertEqual((item.owner, item.producer, item.unit, item.title), (bob.id, bob.id, "", words))
-            self.assertEqual((report.kind, report.words), (the_list.ReportKind.BUG, words))
+            self.assertEqual((report.kind, report.words), (the_list.ReportKind.BUG, f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"))
             self.assertEqual(item.reviews, ())
             self.assertNotIn(key, queued_keys)
             self.assertIn(b"Open List item", snapshot.body(key))

@@ -4676,7 +4676,8 @@ addEventListener('DOMContentLoaded', async () => {
                         "render_seconds": 2.4, "notices": ["Could not load brain."],
                         "script_errors": [asdict(error) for error in state.script_errors],
                         "page_data": {"title": "Review", "rows": [["Item", "State"], ["Console", "Open"]]},
-                        "screenshot": review_submissions.PAGE_SCREENSHOT.id if checked else None, "words": request.words,
+                        "screenshot": review_submissions.PAGE_SCREENSHOT.id if checked else None,
+                        "words": f"{request.words}\n\n{new_item_dialog.MOCKUP_FIRST}",
                     })
                     before = path.stat()
                     retry = {**fields, "page_state": asdict(replace(state, render_seconds=3.5))}
@@ -5852,7 +5853,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertNotIn(edited.words, message)
             self.assertEqual(investigation.records(request.recipient_id), [first])
             report, = folder.glob("*.json")
-            self.assertEqual(json.loads(report.read_text())["words"], request.words)
+            self.assertEqual(json.loads(report.read_text())["words"], f"{request.words}\n\n{new_item_dialog.MOCKUP_FIRST}")
             resent = replace(edited, request_id="r6-" + uuid4().hex)
             confirmed = self.new_item_http(self.new_item_body(resent), finished=True)
             self.assertEqual(confirmed.status, 200)

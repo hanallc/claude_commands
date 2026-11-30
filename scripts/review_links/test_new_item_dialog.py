@@ -3551,7 +3551,8 @@ window.fetch = (path, options = {}) => {
         self.assertEqual(markup.count('<dialog id="review-new-item"'), 1)
         self.assertIn('name="words" rows="4"', markup)
         self.assertEqual(markup.count('type="radio" name="kind"'), 7)
-        self.assertEqual(markup.count('<span data-button-face>'), 7)
+        self.assertEqual(markup.count('type="radio" name="mockup"'), 2)
+        self.assertEqual(markup.count('<span data-button-face>'), 9)
         self.assertIn('data-kind="bug"', markup)
         self.assertIn('data-kind="scheduled"', markup)
         self.assertIn('data-kind="enhancement"', markup)
@@ -3577,7 +3578,7 @@ window.fetch = (path, options = {}) => {
             "request_id": f"r1-{'a' * 32}-bug-{OWNER}", "kind": "bug", "recipient_id": OWNER,
             "words": DISPLAY_WORDS, "evidence": evidence, "images": [],
         })
-        legacy_hash = hashlib.sha256(json.dumps(["bug", DISPLAY_WORDS, evidence, []], sort_keys=True).encode()).hexdigest()
+        legacy_hash = hashlib.sha256(json.dumps(["bug", f"{DISPLAY_WORDS}\n\n{new_item_dialog.MOCKUP_FIRST}", evidence, []], sort_keys=True).encode()).hexdigest()
         with (patch.dict(os.environ, fixture.environment()), patch.object(Path, "home", return_value=fixture.root),
               patch.object(staff, "snapshot", return_value=members)):
             with patch.object(review_submissions, "_submission_fingerprint", return_value=legacy_hash):
