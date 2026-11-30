@@ -17,6 +17,7 @@ from typing import TypedDict, cast, override
 import unittest
 
 from scripts.direct.wait_for_test_state import wait_until
+from scripts.lib.conf_reads import CONF_SHIFT_READ_LOG
 from scripts.lib.nix_env_test_support import NixFixture
 from scripts.lib.process_stat import process_fields
 from scripts.lib.shell_test_support import shell_functions
@@ -258,6 +259,8 @@ class VerifyScriptPinTests(NixFixture):
         _ = (self.work / "Cargo.toml").write_text("[workspace]\n")
         self.temporary = self.root / "tmp"
         self.temporary.mkdir()
+        # The fixture repository holds the live configuration; a shifted read would drop its words.
+        _ = self.env.pop(CONF_SHIFT_READ_LOG, None)
         self.env.update({"IN_NIX_SHELL": "pure", "TMPDIR": str(self.temporary),
                          "CLAUDE_PYTHON": sys.executable, "GIT_CONFIG_NOSYSTEM": "1",
                          "GIT_CONFIG_GLOBAL": "/dev/null"})
@@ -633,6 +636,8 @@ sweep_after_step cargo check
                 case = f"{use_journal}-{number.name}"
                 pin = self.temporary / f"verify-scripts.{case}"
                 pin.mkdir()
+                # The sweep stops its group through the copy's process group helper.
+                (pin / "scripts").symlink_to(SCRIPTS, target_is_directory=True)
                 (pin / ".sweep-lock").touch()
                 owner = pin / ".verify-owner"
                 owner.touch()

@@ -521,6 +521,11 @@ if [[ "${VERIFY_QUERY_ARGS[0]:-}" == *,* ]]; then
         seen_verbs+="$verb,"
     done
 fi
+# A removed verb refuses before the script copy.
+if [[ "${VERIFY_QUERY_ARGS[0]:-}" == example-test ]]; then
+    echo 'verify.sh: example-test is removed: examples carry no tests (user, 2026-10-04).' >&2
+    exit 2
+fi
 VERIFY_START_DIR="${BASH_SOURCE[0]%/*}"
 [[ "$VERIFY_START_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_START_DIR=.
 VERIFY_START_DIR="$(cd -- "$VERIFY_START_DIR" && pwd -P)"
@@ -1033,6 +1038,7 @@ finish_verify_verb_list() {
     if (( status == 0 )) && [[ "$2" != exit && "$2" != "exit "* ]]; then status=128; fi
     if [[ -n "$child" && "$child" != "$VERIFY_VERB_PREVIOUS_JOB" ]]; then collect_child "$child" TERM; fi
     finish_verify_run "$status"
+    finish_verify_script_pin
     exit "$status"
 }
 
@@ -1269,7 +1275,6 @@ finish_verify_run() {
     if [[ -n "${UNIT_DETACHED_RECORD:-}" ]]; then
         verify_helper "$DETACHED_RUNS_SCRIPT" record-exit "$UNIT_DETACHED_RECORD" "$1" --pid "$$" || true
     fi
-    finish_verify_script_pin
 }
 STEP_RECORD_ACTIVE=0
 STEP_RECORD_PATH=""
@@ -2063,6 +2068,18 @@ esac
 # The detached run sets UNIT_DETACHED_RUN, so it does not detach again.
 # A build call with --attached does not detach: its caller reads the binary line inline.
 DETACHED_RUNS_SCRIPT="${VERIFY_DETACHED_RUNS_SCRIPT:-$BUILD_HELPER_ROOT/agents/detached_runs.py}"
+# A pinned call whose copy went to the supervisor ends with the detach status.
+finish_verify_detach() {
+    local status="$1"
+    if [[ -n "${VERIFY_SCRIPT_PIN:-}" && ! -f "$VERIFY_SCRIPT_PIN/.verify-owner" ]]; then
+        exit "$status"
+    fi
+    case "$status" in
+        0|4|125|126) exit "$status" ;;
+        3) ;;
+        *) echo "verify.sh: detached_runs.py could not detach this run (exit $status); running attached" >&2 ;;
+    esac
+}
 verify_helper --start
 if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}" && " ${*:2} " != *" --attached "* ]]; then
     VERIFY_SELF="$VERIFY_START_DIR/${BASH_SOURCE[0]##*/}"
@@ -2070,14 +2087,7 @@ if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}" && " ${*:2} " != 
     DETACH_STATUS=0
     verify_helper "$DETACHED_RUNS_SCRIPT" start --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" -- \
         bash "$VERIFY_SELF" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} || DETACH_STATUS=$?
-    if [[ -n "${VERIFY_SCRIPT_PIN:-}" && ! -f "$VERIFY_SCRIPT_PIN/.verify-owner" ]]; then
-        exit "$DETACH_STATUS"
-    fi
-    case "$DETACH_STATUS" in
-        0|4|125|126) exit "$DETACH_STATUS" ;;
-        3) ;;
-        *) echo "verify.sh: detached_runs.py could not detach this run (exit $DETACH_STATUS); running attached" >&2 ;;
-    esac
+    finish_verify_detach "$DETACH_STATUS"
 fi
 
 # Set the run identity after detachment so the run owns its queue place.
@@ -2119,7 +2129,7 @@ parse_command_arguments "${ARGS[@]}"
 set -- ${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"}
 if [[ "$CMD" == final && -z "$VERIFY_PACKAGE" && -z "$PINNED_TARGET" && "$MAC_ONLY" == 0 && "$LOCAL_ONLY" == 0 ]]; then
     FINAL_PASS_START="$("$PY" "$FINAL_PASS_SCRIPT" start "${BASH_SOURCE[0]}")"
-    trap 'final_status=$?; finish_verify_run "$final_status"; exit "$final_status"' EXIT
+    trap 'final_status=$?; finish_verify_run "$final_status"; finish_verify_script_pin; exit "$final_status"' EXIT
 fi
 finish_mac_fix || exit 2
 # invoke.sh reads prebuild declarations from the same manifest.
@@ -4191,7 +4201,7 @@ fi
 export BUILDLOG_HOLD_WAIT_FILE="$HOLD_WAIT_DIR/seconds"
 export BUILDLOG_HOLD_WAITER_FILE="$HOLD_WAIT_DIR/waiter"
 export BUILDLOG_CHECK_FAILED_FILE="$HOLD_WAIT_DIR/check-failed"
-trap 'hold_status=$?; interrupt_hold_wait; finish_hold_wait; release_wait_claim; remove_step_record; finish_verify_run "$hold_status"; exit "$hold_status"' EXIT
+trap 'hold_status=$?; interrupt_hold_wait; finish_hold_wait; release_wait_claim; remove_step_record; finish_verify_run "$hold_status"; finish_verify_script_pin; exit "$hold_status"' EXIT
 hold_interrupted() {
     local signal_name=$1 code=$2
     # Ignore repeated signals while cleanup closes the hold record.
@@ -5093,6 +5103,8 @@ verify_exit() {
     finish_exit_diagnostics
     trap '' INT TERM HUP
     close_verify_session_temp
+    # The replay, the diagnostics and the temp removal run the pinned Python, so the copy goes last.
+    finish_verify_script_pin 2>&"${VERIFY_EXIT_STDERR_FD:-2}"
     exit "$EXIT_STATUS"
 }
 # The hold folder is removed during cleanup. Keep diagnostics in the run's temp folder.
@@ -5128,6 +5140,7 @@ verify_interrupted() {
     finish_exit_diagnostics
     stop_interrupted_run_log
     close_verify_session_temp
+    finish_verify_script_pin 2>&"${VERIFY_EXIT_STDERR_FD:-2}"
     if [[ "${TOKEN_WAIT_INTERRUPTED:-0}" == 1 ]]; then
         trap - INT TERM HUP
         kill -s "$1" "${BASHPID:-$$}"

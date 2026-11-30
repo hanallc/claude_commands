@@ -650,7 +650,7 @@ sweep_after_step() {
                     local child="${sweep_pid:-${!:-}}"
                     trap '' INT TERM HUP
                     if [[ -n "$child" && "$child" != "$previous_job" ]]; then
-                        kill -s "$1" -- "-$child" 2>/dev/null || true
+                        "$pin/scripts/lib/py" "$pin/scripts/lib/process_group.py" "$child" "$1" 2>/dev/null || true
                         wait "$child" || true
                     fi
                     exit "$2"
