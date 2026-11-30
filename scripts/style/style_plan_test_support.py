@@ -301,7 +301,7 @@ class StylePlanFixture(unittest.TestCase):
     def production(self, branch: str) -> str:
         return "\n".join([
             "# Production", f"- **Merge branch:** {branch}",
-            "- **Log:** docs/log.md", "- **Branch point:** main", "- **Kind:** style", "",
+            "- **Branch point:** main", "- **Kind:** style", "",
         ])
 
     def style_units(self, assignments: tuple[StyleUnitAssignment, ...] = DEFAULT_STYLE_ASSIGNMENTS) -> None:

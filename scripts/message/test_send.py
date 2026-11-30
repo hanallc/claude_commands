@@ -2736,6 +2736,32 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(batch.count("Report after the lost reply."), 1)
         self.assertNotIn("Report before the lost reply.", batch)
 
+    def test_showrunner_messages_wait_only_while_nate_types(self) -> None:
+        at = self.producer_batch()
+        row = self.staff_rows["recipient"]
+        self.staff_rows["recipient"] = replace(row, kind="showrunner")
+        key = review_hold.BatchRecipientKey(str(row.id))
+        result = self.send_producer("Report with no input.")
+        self.assertEqual(result.outcome, "sent", result.detail)
+        review_hold.record_user_prompt(key, at.timestamp())
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=10)):
+            self.assertEqual(self.send_producer("Report while nate types.").outcome, "kept")
+        self.release_producer_batch(at + timedelta(seconds=60))
+        self.assertEqual(len(self.relayed), 2)
+        self.assertIn("Report while nate types.", self.batch_text(self.relayed[1]))
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=61)):
+            result = self.send_producer("Report after the input window.")
+        self.assertEqual(result.outcome, "sent", result.detail)
+        self.assertEqual(self.relayed[2].text, "Report after the input window.")
+        review_hold.record_user_prompt(key, at.timestamp() + 120)
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=130)):
+            self.assertEqual(self.send_producer("Report kept before the urgent one.").outcome, "kept")
+            result = self.send_producer("Urgent report.", "--urgent")
+        self.assertEqual(result.outcome, "sent", result.detail)
+        urgent = self.batch_text(self.relayed[3])
+        self.assertIn("Urgent report.", urgent)
+        self.assertIn("Report kept before the urgent one.", urgent)
+
     def test_producer_batch_skips_a_saved_key_without_a_repeat_window(self) -> None:
         at = self.producer_batch()
         key = ["--key", "producer-update"]

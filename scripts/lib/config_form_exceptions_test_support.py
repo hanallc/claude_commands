@@ -503,16 +503,4 @@ SECTION_FILES: tuple[FileException, ...] = (
     FileException("config/models.conf", "The registry uses sections.", ExceptionLifetime.PERMANENT),
 )
 
-COMMENT_LIMIT_FILES: tuple[FileException, ...] = tuple(
-    FileException(f"config/{stem}.conf", reason, RemoveInPhase("Comments and limit lines for every setting"))
-    for stem, reason in (
-        ("aws_target", "Some numeric rows lack a limit line."),
-        ("build_steps", "Some key blocks lack a comment."),
-        ("console", "Some key blocks lack a comment."),
-        ("memory_feed", "Some numeric rows lack a limit line."),
-        ("models", "Some key blocks lack comments or numeric limits."),
-        ("production", "Some numeric rows lack a limit line."),
-    )
-)
-
 BLANK_LINE_FILES: tuple[FileException, ...] = ()
