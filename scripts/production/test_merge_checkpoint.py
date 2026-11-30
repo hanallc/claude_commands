@@ -977,8 +977,20 @@ raise SystemExit(1)
         self.assertIn("send alpha: push your branch to origin and resend the checkpoint",
                       never_pushed.process.stdout)
         self.assertEqual(never_pushed.process.stdout, unpushed.process.stdout)
+    def test_promotion_keeps_the_unit_branch(self) -> None:
+        _ = self.doc.write_text(self.doc.read_text() + f"\n- **Promote:** {self.promote}\n")
+        sha = self.checkpoint()
+        result = self.run_checkpoint(sha).process
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git("merge-base", "--is-ancestor", sha, "main", cwd=self.origin), "")
+        self.assertEqual(self.git("rev-parse", "refs/heads/alpha-branch"), sha)
+        self.assertEqual(self.git("rev-parse", "refs/heads/alpha-branch", cwd=self.origin), sha)
+        kept = [line for line in result.stdout.splitlines() if line.startswith("branch: kept")]
+        self.assertEqual(kept, ["branch: kept — alpha-branch: alpha uses this unit branch"])
+
     def test_checkpoint_on_second_origin_branch_merges_the_checkpoint_and_names_branch(self) -> None:
-        for outcome in ("live-owner", "ancestor", "equal-patch", "merge-branch", "enrolled-merge-branch", "moved", "unlanded",
+        for outcome in ("live-owner", "linked-worktree", "ancestor", "local-only", "equal-patch", "merge-branch",
+                        "enrolled-merge-branch", "moved", "local-moved", "unlanded", "local-unlanded",
                         "delete-failed", "unresolved production", "no-promotion"):
             with self.subTest(outcome=outcome):
                 shutil.rmtree(self.root)
@@ -995,6 +1007,16 @@ raise SystemExit(1)
                     _ = self.git("update-ref", "refs/heads/alpha-phase", sha, cwd=self.origin)
                 if outcome != "live-owner":
                     _ = self.git("checkout", "alpha-branch", cwd=self.unit)
+                    if outcome != "local-unlanded":
+                        _ = self.git("update-ref", "refs/heads/alpha-phase", sha)
+                if outcome == "linked-worktree":
+                    _ = self.git("worktree", "add", str(self.root / "unregistered"), "alpha-phase")
+                if outcome == "local-only":
+                    self.executable(self.origin / "hooks/post-receive", "#!/bin/sh\n"
+                        + 'while read old new ref; do\n'
+                        + 'if [ "$ref" = refs/heads/main ]; then\n'
+                        + 'git update-ref -d refs/heads/alpha-phase\n'
+                        + 'fi\ndone\n')
                 if outcome == "equal-patch":
                     _ = self.git("cherry-pick", later, cwd=self.promote)
                     _ = self.git("push", "origin", "main", cwd=self.promote)
@@ -1029,12 +1051,13 @@ raise SystemExit(1)
                     _ = self.doc.write_text(source.read_text())
                     _ = staff.set_doc(showrunners.owner_for("example").id, staff.LiveDoc(local_machine(), self.doc))
                     promote = self.checkout
-                if outcome == "moved":
+                if outcome in ("moved", "local-moved"):
+                    destination = f"--git-dir={shlex.quote(str(self.origin))} " if outcome == "moved" else ""
                     self.executable(self.checkout / ".git/hooks/pre-push", "#!/bin/sh\n"
                         + 'read local_ref local_sha remote_ref remote_sha\n'
                         + 'if [ "$local_sha" = 0000000000000000000000000000000000000000 ] '
                         + '&& [ "$remote_ref" = refs/heads/alpha-phase ]; then\n'
-                        + f"git --git-dir={shlex.quote(str(self.origin))} update-ref refs/heads/alpha-phase {later} {sha}\n"
+                        + f"git {destination}update-ref refs/heads/alpha-phase {later} {sha}\n"
                         + "fi\nexit 0\n")
                 if outcome == "delete-failed":
                     self.executable(self.origin / "hooks/pre-receive", "#!/bin/sh\n"
@@ -1062,22 +1085,38 @@ raise SystemExit(1)
                 self.assertEqual(self.git("rev-parse", "production", cwd=self.origin),
                                  self.git("rev-parse", "HEAD", cwd=target))
                 remote = self.git("ls-remote", "--heads", "origin", "refs/heads/alpha-phase")
-                if outcome in ("ancestor", "equal-patch"):
+                local = self.git("for-each-ref", "--format=%(objectname)", "refs/heads/alpha-phase")
+                if outcome in ("ancestor", "local-only"):
                     self.assertEqual(remote, "")
-                    self.assertIn("branch: deleted — origin/alpha-phase", result.process.stdout)
-                    if outcome == "equal-patch":
-                        self.assertEqual(self.git("cherry", "origin/main", later).split()[0], "-")
+                    self.assertEqual(local, "")
+                    self.assertIn("branch: deleted — local alpha-phase", result.process.stdout)
+                    if outcome == "ancestor":
+                        self.assertIn("branch: deleted — origin/alpha-phase", result.process.stdout)
                     rerun = self.run_checkpoint(sha)
                     self.assertEqual(rerun.process.returncode, 0, rerun.process.stdout + rerun.process.stderr)
+                elif outcome == "local-moved":
+                    self.assertEqual(remote, "")
+                    self.assertEqual(local, later)
+                    kept = [line for line in result.process.stdout.splitlines() if line.startswith("branch: kept")]
+                    self.assertEqual(len(kept), 1)
+                    self.assertIn("but expected", kept[0])
                 else:
-                    expected = later if outcome in ("moved", "unlanded") else sha
+                    expected = later if outcome in ("equal-patch", "moved", "unlanded") else sha
                     self.assertEqual(remote.split()[0], expected)
-                    reasons = {"live-owner": "present worktree", "merge-branch": "production merge branch",
+                    self.assertEqual(local, later if outcome in ("live-owner", "local-unlanded") else sha)
+                    if outcome == "equal-patch":
+                        self.assertEqual(self.git("cherry", "origin/main", later).split()[0], "-")
+                    reasons = {"live-owner": "uses this unit branch", "linked-worktree": "uses this branch",
+                               "merge-branch": "production merge branch",
                                "enrolled-merge-branch": "other uses this production merge branch",
-                               "moved": "delete failed or branch moved", "unlanded": "work has not reached main",
+                               "moved": "delete failed or branch moved", "unlanded": "work has not reached main (origin)",
+                               "equal-patch": "work has not reached main (origin)",
+                               "local-unlanded": "work has not reached main (local)",
                                "delete-failed": "delete failed", "no-promotion": "no promotion configured",
                                "unresolved production": "no Merge branch and no checkout with an attached HEAD"}
                     self.assertIn(reasons[outcome], result.process.stdout)
+                    kept = [line for line in result.process.stdout.splitlines() if line.startswith("branch: kept")]
+                    self.assertEqual(len(kept), int(outcome != "no-promotion"))
 
     def test_checkpoint_on_no_origin_branch_checks_all_heads_and_still_holds(self) -> None:
         sha = self.checkpoint(push=False)

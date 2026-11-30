@@ -1,0 +1,127 @@
+"""Read branch tips and check their Git ancestry."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import subprocess
+
+from scripts.lib import git_merge_tree
+
+
+def git_failure(result: subprocess.CompletedProcess[str]) -> str:
+    return (result.stderr or result.stdout).strip() or f"exit {result.returncode}"
+
+
+@dataclass(frozen=True)
+class BranchTips:
+    commits: dict[str, str]
+    unreadable: dict[str, str]
+
+
+def local_tip(run: git_merge_tree.GitRunner, ref: str) -> str:
+    local = run("show-ref", "--exists", ref)
+    if local.returncode == 2:
+        return ""
+    if local.returncode:
+        raise OSError(git_failure(local))
+    commit = run("rev-parse", "--verify", f"{ref}^{{commit}}")
+    if commit.returncode:
+        raise OSError(git_failure(commit))
+    return commit.stdout.strip()
+
+
+def origin_tip(run: git_merge_tree.GitRunner, ref: str, origin: str = "origin") -> str:
+    result = run("ls-remote", "--exit-code", "--heads", "--", origin, ref)
+    if result.returncode not in (0, 2):
+        raise OSError(git_failure(result))
+    advertised = [line.partition("\t")[0] for line in result.stdout.splitlines()
+                  if line.partition("\t")[2] == ref]
+    if not advertised:
+        return ""
+    if len(advertised) != 1 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", advertised[0]):
+        raise ValueError(f"origin advertised an invalid commit for {ref}")
+    return advertised[0]
+
+
+def require_commit(run: git_merge_tree.GitRunner, tip: str, origin: str = "origin") -> None:
+    commit = run("cat-file", "-t", tip)
+    if commit.returncode:
+        fetched = run("fetch", "--no-tags", "--no-prune", "--no-write-fetch-head",
+                      "--no-recurse-submodules", "--no-auto-maintenance", "--refmap=", "-q", "--", origin, tip)
+        # Git can store the object before a corrupt local ref makes fetch fail.
+        commit = run("cat-file", "-t", tip)
+        if commit.returncode and fetched.returncode:
+            raise OSError(git_failure(fetched))
+    if commit.returncode or commit.stdout.strip() != "commit":
+        raise OSError(f"{tip} is not a readable commit")
+
+
+def read_tips(run: git_merge_tree.GitRunner, branch: str, origin: str = "origin") -> BranchTips:
+    """Read exact local and origin tips without updating Git refs."""
+    ref = f"refs/heads/{branch}"
+    if run("check-ref-format", ref).returncode:
+        raise ValueError(f"invalid branch name {branch!r}")
+    commits: dict[str, str] = {}
+    unreadable: dict[str, str] = {}
+    try:
+        if local := local_tip(run, ref):
+            commits["local"] = local
+    except (OSError, subprocess.SubprocessError) as error:
+        unreadable["local"] = str(error)
+    try:
+        if tip := origin_tip(run, ref, origin):
+            require_commit(run, tip, origin)
+            commits["origin"] = tip
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        unreadable["origin"] = str(error)
+    return BranchTips(commits, unreadable)
+
+
+def is_ancestor(run: git_merge_tree.GitRunner, tip: str, target: str) -> bool:
+    result = run("merge-base", "--is-ancestor", tip, target)
+    if result.returncode not in (0, 1):
+        raise OSError(git_failure(result))
+    return result.returncode == 0
+
+
+def rebase_worktree(run: git_merge_tree.GitRunner, branch: str) -> Path | None:
+    """Find a checkout that is rebasing the branch."""
+    listed = run("worktree", "list", "--porcelain", "-z")
+    if listed.returncode:
+        raise OSError(f"cannot list Git worktrees: {git_failure(listed)}")
+    checkouts: list[Path | None] = []
+    for section in listed.stdout.split("\0\0"):
+        entry, *fields = section.split("\0")
+        if entry.startswith("worktree "):
+            checkouts.append(None if "bare" in fields else Path(entry.removeprefix("worktree ")))
+    if not checkouts:
+        return None
+    primary, *linked = checkouts
+    resolved = run("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if resolved.returncode:
+        raise OSError(f"cannot read the common Git folder: {git_failure(resolved)}")
+    common = Path(resolved.stdout.removesuffix("\n"))
+    try:
+        entries = tuple((common / "worktrees").iterdir())
+    except FileNotFoundError:
+        entries = ()
+    expected = f"refs/heads/{branch}"
+    for git_dir in (common, *entries):
+        if git_dir == common and primary is None:
+            continue
+        for operation in ("rebase-merge", "rebase-apply"):
+            try:
+                head_name = (git_dir / operation / "head-name").read_text(encoding="utf-8").removesuffix("\n")
+            except FileNotFoundError:
+                continue
+            if head_name != expected:
+                continue
+            if git_dir == common:
+                return primary
+            pointer = (git_dir / "gitdir").read_text(encoding="utf-8", errors="surrogateescape").removesuffix("\n")
+            checkout = Path(os.path.abspath(git_dir / pointer)).parent
+            if checkout in linked:
+                return checkout
+    return None
