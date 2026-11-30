@@ -1298,10 +1298,28 @@ class QueueMoveMember:
 
 @dataclass(frozen=True)
 class QueueMoveLine:
-    """Keep the move revision and the order of the queue rows."""
+    """Keep the move revision and the order of the queue rows.
+
+    `members` are the waiting rows. `kept` are the kept places in queue order, and each waiting
+    member's `kept_before` counts the kept places ahead of it.
+    """
     revision: str
     members: tuple[QueueMoveMember, ...]
     kept_runs: tuple[str, ...] = field(default=(), kw_only=True)
+    kept: tuple[QueueMoveMember, ...] = field(default=(), kw_only=True)
+
+    def order(self) -> list[QueueMoveMember]:
+        """Return the waiting members and the kept places in one queue order."""
+        ordered: list[QueueMoveMember] = []
+        kept = iter(self.kept)
+        placed = 0
+        for member in self.members:
+            while placed < min(member.kept_before, len(self.kept)):
+                ordered.append(next(kept))
+                placed += 1
+            ordered.append(member)
+        ordered.extend(kept)
+        return ordered
 
 
 @dataclass(frozen=True)
@@ -1638,6 +1656,16 @@ class HeldPlace:
     failed_step: str = field(default="", kw_only=True)
     # The view assigns a number from the current waiting order.
     position: int = field(default=0, kw_only=True)
+    # The queue id of the place: a move pins it like a waiting step, and the next run takes the pin.
+    move_id: str = field(default="", kw_only=True)
+    # The caller of the failed run: the same lookups that find a waiting step find its kept place.
+    session_id: str = field(default="", kw_only=True)
+    folder: str = field(default="", kw_only=True)
+
+
+def kept_id(place: HeldPlace) -> str:
+    """Return the queue id of a kept place. A place saved before queue ids uses its failed run."""
+    return place.move_id or f"kept:{place.failed_run}"
 
 
 def kept_place_order(held: tuple[HeldPlace, ...], rows: Iterable[Waiter],

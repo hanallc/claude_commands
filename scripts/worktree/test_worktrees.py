@@ -2695,11 +2695,12 @@ class WorktreeLifecycleTests(unittest.TestCase):
         for short in ("awsconfig", "awspage"):
             _ = self.add_linked_tree(main, self.trees / "origin/bob" / short, f"bob-awsrun-{short}")
         queue = self.add_linked_tree(main, self.trees / "origin/queue/holdstart", "queue-holdstart")
+        home = self.add_linked_tree(main, self.trees / "origin/synth/worktree", "synth")
         extras = self.add_linked_tree(main, self.home / "rust/origin_input-modifiers", "extras-input-modifiers")
         unknown = self.add_linked_tree(main, self.home / "rust/origin_input-filters", "extras-input-others")
         dry = self.command(self.root, self.migration_command("--all", "--dry-run"))
         self.assertEqual(dry.returncode, 0, dry.stderr)
-        for folder in (queue, self.trees / "origin/bob/awsconfig", self.trees / "origin/bob/awspage"):
+        for folder in (queue, home, self.trees / "origin/bob/awsconfig", self.trees / "origin/bob/awspage"):
             self.assertIn(f"keep {folder}: already at the destination", dry.stdout)
         new = self.trees / "origin/extras/input-modifiers"
         self.assertIn(f"move {extras} -> {new} | extras | input-modifiers | branch name | retired-unit", dry.stdout)
@@ -4317,14 +4318,20 @@ class WorktreeLifecycleTests(unittest.TestCase):
 
     def test_layout_make_records_names_and_lists_output_with_the_source(self) -> None:
         self.layout_fixture()
-        tree = self.make_layout("demo", "probe")
-        self.assertEqual(tree, self.trees / "origin/demo/probe")
-        self.assertEqual(self.git(tree, "branch", "--show-current"), "demo-probe")
+        for unit, short_name, branch in (("demo", "probe", "demo-probe"),
+                                         ("pulse-shape", "extra", "pulse-shape-extra")):
+            with self.subTest(unit=unit, short_name=short_name):
+                tree = self.make_layout(unit, short_name)
+                self.assertEqual(tree, self.trees / "origin" / unit / short_name)
+                self.assertEqual(self.git(tree, "branch", "--show-current"), branch)
+                output = self.root / "build/origin" / unit / short_name
+                self.assertEqual((tree / "target").readlink(), output)
+                saved = cast(dict[str, object], json.loads(self.record_path(tree).read_text()))
+                self.assertEqual((saved["unit"], saved["short_name"], saved["output"]),
+                                 (unit, short_name, str(output)))
+                self.assertEqual((saved["owner"], saved["merge_branch"]), ("fixture-unit", "integration"))
+        tree = self.trees / "origin/demo/probe"
         output = self.root / "build/origin/demo/probe"
-        self.assertEqual((tree / "target").readlink(), output)
-        saved = cast(dict[str, object], json.loads(self.record_path(tree).read_text()))
-        self.assertEqual((saved["unit"], saved["short_name"], saved["output"]), ("demo", "probe", str(output)))
-        self.assertEqual((saved["owner"], saved["merge_branch"]), ("fixture-unit", "integration"))
         _ = (output / "artifact").write_text("output")
         with output.with_suffix(".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -4664,6 +4671,36 @@ raise SystemExit(2)
             self.assertFalse(os.path.lexists(self.trees / "origin/demo/taken"))
             kept = worktrees.make("origin", "demo", "kept", source)
         self.assertEqual(self.git(kept, "branch", "--show-current"), "demo-kept")
+
+    def commit_and_remove(self, tree: Path, repository: Path) -> str:
+        _ = (tree / "work.txt").write_text("branch work")
+        _ = self.git(tree, "add", "work.txt")
+        _ = self.git(tree, "commit", "-q", "-m", "Branch work")
+        moved = self.git(tree, "rev-parse", "HEAD")
+        _ = self.git(repository, "worktree", "remove", "--force", str(tree))
+        self.assertFalse(os.path.lexists(tree))
+        return moved
+
+    def test_make_again_after_removal_keeps_the_moved_branch(self) -> None:
+        self.layout_fixture()
+        tree = self.make_layout("demo", "probe")
+        moved = self.commit_and_remove(tree, self.home / "rust/origin")
+
+        self.assertEqual(self.make_layout("demo", "probe"), tree)
+
+        self.assertEqual(self.git(tree, "branch", "--show-current"), "demo-probe")
+        self.assertEqual(self.git(tree, "rev-parse", "HEAD"), moved)
+        self.assertEqual((tree / "work.txt").read_text(), "branch work")
+        self.assertEqual(worktree_records.read_record(self.record_path(tree)).base, moved)
+
+    def test_frozen_make_again_refuses_a_moved_branch(self) -> None:
+        self.layout_fixture()
+        source = worktrees.FrozenWorktreeSource(self.repository, self.base)
+        with patch.dict(os.environ, self.environment, clear=True):
+            tree = worktrees.make("origin", "demo", "frozen", source)
+            _ = self.commit_and_remove(tree, self.repository)
+            with self.assertRaisesRegex(ValueError, "the saved worktree branch changed"):
+                _ = worktrees.make("origin", "demo", "frozen", source)
 
     def test_remove_keeps_the_checkout_and_output_when_mounts_cannot_be_verified(self) -> None:
         self.layout_fixture()

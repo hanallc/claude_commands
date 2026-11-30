@@ -93,8 +93,7 @@ class DemoteShowrunnerTests(StaffTestCase):
         for args in (("init", "-q", "-b", "main"), ("config", "user.email", "test@example.invalid"),
                      ("config", "user.name", "test"), ("config", "commit.gpgsign", "false")):
             _ = self.git(*args)
-        for path, text in ((self.doc, self.document() +
-                            "\n## Units\n\n| Unit | Owns |\n| --- | --- |\n| existing | retained |\n"),
+        for path, text in ((self.doc, self.document()),
                            (self.child_doc, self.document(self.child_branch) +
                             ("- **Kind:** style\n" if self.style else "")), (self.plan, "# Unit plan\n")):
             write_text_atomic(path, text)
@@ -619,7 +618,7 @@ class DemoteShowrunnerTests(StaffTestCase):
             self.assertEqual((self.staff_file.read_bytes(), self.journal().read_bytes(), self.events), before)
         self.assertEqual(self.stop.call_count, 1)
 
-    def test_demotes_the_same_staff_row_and_commits_the_unit_row(self) -> None:
+    def test_demotes_the_same_staff_row_and_preserves_the_parent_document(self) -> None:
         _ = self.git("rm", str(self.plan_relative))
         _ = self.git("commit", "-q", "-m", "keep the unit plan on the child branch")
         _ = self.retired_unit("old", "deleted-branch")
@@ -664,6 +663,7 @@ class DemoteShowrunnerTests(StaffTestCase):
                     _ = staff.set_doc(self.child.id, staff.LiveDoc(remote.local_machine(), self.child_doc))
                 if saved_completion:
                     demote.save(self.journal(), fields, demote.Step.PLACED)
+                document = self.doc.read_bytes()
                 main = self.git("symbolic-ref", "HEAD"), self.git("rev-parse", "HEAD"), self.git("ls-files", "--stage")
                 with (mock.patch.object(demote, "save", wraps=demote.save) as save,
                       mock.patch.object(demote, "checked", wraps=demote.checked) as checked):
@@ -675,20 +675,12 @@ class DemoteShowrunnerTests(StaffTestCase):
                 self.assertEqual(self.events, ["detach", "timer", "stop", "start", "place"])
                 self.account.assert_called_once_with("unit", resume=True)
                 self.assertEqual(staff.by_id(self.worker.id), self.worker)
-                document = self.doc.read_text()
-                self.assertIn(f"| {self.child_name} |  | {self.child_tree} | {self.child_branch} | {self.plan_relative} |", document)
-                if isinstance(self.port, unit_config.AppPort):
-                    self.assertIn(f"| {self.port.number} |", document)
-                else:
-                    self.assertNotIn("Port", document)
-                self.assertIn("| existing | retained |", document)
+                self.assertEqual(self.doc.read_bytes(), document)
+                self.assertEqual((self.git("symbolic-ref", "HEAD"), self.git("rev-parse", "HEAD"),
+                                  self.git("ls-files", "--stage")), main)
                 if scenario == "enrolled":
-                    self.assertEqual((self.git("symbolic-ref", "HEAD"), self.git("rev-parse", "HEAD"),
-                                      self.git("ls-files", "--stage")), main)
                     self.assertIn("Status: ended", self.child_doc.read_text())
                     self.assertEqual(self.git("ls-files", "--", str(self.doc), str(self.child_doc)), "")
-                else:
-                    self.assertEqual(self.git("show", "main:production.md"), document.strip())
                 self.assertEqual(self.git("status", "--porcelain"), "")
                 self.assertFalse(self.journal().exists())
                 self.assertEqual(self.run_command()[0], 2)
@@ -743,13 +735,23 @@ class DemoteShowrunnerTests(StaffTestCase):
         self.assertEqual(self.stop.call_count, 2)
         self.start.assert_called_once()
 
-    def test_document_failure_keeps_the_converted_row_for_a_rerun(self) -> None:
-        with mock.patch.object(demote, "unit_document", side_effect=OSError("fixture commit failed")):
-            self.assertEqual(self.run_command()[0], 1)
-        self.assertEqual(cast(dict[str, object], json.loads(self.journal().read_text()))["step"], demote.Step.CONVERTED)
+    def test_older_document_step_resumes_from_the_converted_row(self) -> None:
+        before = self.doc.read_bytes(), self.git("rev-parse", "HEAD")
+        self.start.side_effect = None
+        self.start.return_value = 2
+        self.assertEqual(self.run_command()[0], 1)
+        fields = cast(dict[str, object], json.loads(self.journal().read_text()))
+        self.assertEqual(fields["step"], demote.Step.CONVERTED)
+        fields["step"] = 6
+        write_text_atomic(self.journal(), json.dumps(fields) + "\n")
+        self.start.side_effect = self.start_unit
         self.assertEqual(self.run_command()[0], 0)
         self.stop.assert_called_once()
-        self.start.assert_called_once()
+        self.detach.assert_called_once()
+        self.place.assert_called_once()
+        self.assertEqual(self.start.call_count, 2)
+        self.assertEqual((self.doc.read_bytes(), self.git("rev-parse", "HEAD")), before)
+        self.assertFalse(self.journal().exists())
 
     def test_restart_failure_prints_one_restore_command_and_retries_only_the_restart(self) -> None:
         self.start.side_effect = None
@@ -757,7 +759,7 @@ class DemoteShowrunnerTests(StaffTestCase):
         code, _, errors = self.run_command()
         self.assertEqual(code, 1)
         self.assertEqual(errors.count(demote.restore_line(self.journal())), 1)
-        self.assertEqual(cast(dict[str, object], json.loads(self.journal().read_text()))["step"], demote.Step.DOCUMENTED)
+        self.assertEqual(cast(dict[str, object], json.loads(self.journal().read_text()))["step"], demote.Step.CONVERTED)
         pending = self.journal().read_text()
         self.account.return_value = accounts.NamedAccount("claude3", self.root / "current-units-account")
         self.start.return_value = 0
