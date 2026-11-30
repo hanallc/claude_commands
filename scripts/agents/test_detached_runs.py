@@ -4296,17 +4296,6 @@ class PaneRunDeliveryTests(unittest.TestCase):
         _ = self.holder_sender.enter_context(patch.object(send, "_send", self.holder_notice))
         _ = self.enterContext(patch.object(detached_runs, "deliver_in_fresh_process",
                                           side_effect=deliver_in_fixture))
-        start_process = cast("Callable[..., subprocess.Popen[bytes]]", subprocess.Popen)
-        deferred_command = [str(Path(detached_runs.__file__).resolve()), "deliver-deferred"]
-
-        def start_in_fixture(*args: object, **options: object) -> subprocess.Popen[bytes] | SimpleNamespace:
-            command = args[0] if args else options.get("args")
-            if isinstance(command, list) and command[1:3] == deferred_command:
-                return SimpleNamespace(wait=lambda: 0)
-            return start_process(*args, **options)
-
-        # Keep deferred delivery under fixture control until cleanup.
-        _ = self.enterContext(patch.object(subprocess, "Popen", new=start_in_fixture))
 
     def holder_notice(self, options: send.Options, *,
                       membership: staff.StaffSnapshot | None = None) -> send.Result:
