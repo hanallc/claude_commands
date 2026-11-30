@@ -3556,7 +3556,10 @@ class ProductionRenameTests(support.ProductionRenameFixture):
 
         self.assert_success(self.run_command(*shlex.split(command)[2:]))
         self.assertEqual(staff.by_id(row.id), replace(row, name=NEW, doc=replace(row.doc, path=self.new_doc)))
+        self.assertFalse(self.doc.exists())
+        self.assertTrue(self.new_doc.is_file())
         self.assertEqual(self.git("branch", "--show-current"), NEW)
+        self.assertEqual(self.git("branch", "--list", OLD), "")
 
     def test_showrunner_rename_suggests_the_live_integration_branch(self) -> None:
         _ = self.git("switch", "-c", "main")
@@ -3564,9 +3567,8 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         branch = "merge-notes_notes.noteshare"
         _ = self.git("worktree", "add", "-b", branch, str(integration))
         source = self.doc.with_name("shared production-live.md")
-        self.write(source, self.production_doc().replace(f"`{OLD}`", f"`{branch}`").replace(
-            f"- **Showrunner checkout:** `{self.checkout}`",
-            f"- **Showrunner checkout:** `{integration}`\n- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`"))
+        self.write(source, self.production_doc().replace(f"`{OLD}`", f"`{branch}`")
+                   + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`\n")
         row = fixture_member("showrunner", name="notes", doc=staff.LiveDoc(remote.local_machine(), source))
         before = self.file_versions()
 
