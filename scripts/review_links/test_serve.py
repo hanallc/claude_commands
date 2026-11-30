@@ -14605,6 +14605,49 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual((reply.status, json.loads(reply.body)), (400, {"ok": False, "text": "give one go id and one caller."}))
         self.assertIs(go_ledger.read(self.root, go_id)["used"], True)
 
+    def test_studio_unlinks_and_restores_the_saved_related_item(self) -> None:
+        keeper, item = self.list_keeper_item("Check the links")
+        _, target = self.list_keeper_item("Keep this item")
+        _, missing = self.list_keeper_item("Remove this record")
+        before = (missing.number, target.number)
+        _ = the_list.update(keeper.id, item.id, {"related_to": before}, source="morty")
+        (the_list.folder(keeper.id) / f"{missing.id}.md").unlink()
+
+        def action(request: str, name: str, words: str) -> tuple[int, dict[str, object]]:
+            token = list_page.request_token(self.root, keeper.id, item.id, request)
+            status, body = self.post(studio_page.PAGE_PATH, urlencode({
+                "keeper": keeper.id, "id": item.id, "request": request, "token": token,
+                "action": name, "words": words, "until": "",
+            }))
+            return status, cast(dict[str, object], json.loads(body))
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            request = uuid4().hex
+            words = json.dumps([missing.number, before])
+            self.assertFalse(target.related_to)
+            status, saved = action(request, "unlink-item", words)
+            self.assertEqual(status, 200, saved)
+            self.assertIn("Linked items · 0 of 1 closed", str(saved["linked_items_html"]))
+            self.assertNotIn("not found", str(saved["linked_items_html"]))
+            removed = the_list.load(keeper.id, item.id)
+            self.assertEqual(removed.related_to, (target.number,))
+            self.assertEqual(the_list.load(keeper.id, target.id), target)
+            self.assertEqual(action(request, "unlink-item", words)[0], 200)
+            self.assertEqual(the_list.load(keeper.id, item.id), removed)
+            self.assertEqual(action(uuid4().hex, "unlink-item", json.dumps([target.number, before]))[0], 400)
+            self.assertEqual(the_list.load(keeper.id, item.id), removed)
+
+            undo = uuid4().hex
+            status, saved = action(undo, "undo-unlink-item", request)
+            self.assertEqual(status, 200, saved)
+            self.assertIn("Linked items · 0 of 2 closed", str(saved["linked_items_html"]))
+            self.assertIn(f"#{missing.number} not found", str(saved["linked_items_html"]))
+            restored = the_list.load(keeper.id, item.id)
+            self.assertEqual(restored.related_to, before)
+            self.assertEqual(action(undo, "undo-unlink-item", request)[0], 200)
+            self.assertEqual(the_list.load(keeper.id, item.id), restored)
+
     def test_signed_list_tag_actions_use_the_record_writers(self) -> None:
         morty, item = self.list_keeper_item("Tag this item")
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
