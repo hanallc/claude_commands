@@ -2895,10 +2895,21 @@ os._exit(0)
                 try:
                     assert process.stdout is not None
                     descriptor = process.stdout.fileno()
-                    self.assertTrue(select.select([descriptor], [], [], 10)[0], "The child did not report readiness")
-                    ready = os.read(descriptor, select.PIPE_BUF)
-                    self.assertTrue(ready.endswith(b"\n"), "The child did not write a complete readiness line")
-                    path, child_pid = os.fsdecode(ready).split()
+                    deadline = time.monotonic() + 10
+                    ready = bytearray()
+                    while b"\n" not in ready:
+                        remaining = deadline - time.monotonic()
+                        self.assertTrue(
+                            remaining > 0 and select.select([descriptor], [], [], remaining)[0],
+                            "The child did not write a readiness line within 10 seconds",
+                        )
+                        chunk = os.read(descriptor, select.PIPE_BUF)
+                        if not chunk:
+                            break
+                        ready.extend(chunk)
+                    line, newline, _ = ready.partition(b"\n")
+                    self.assertTrue(newline, "The child closed stdout before writing a complete readiness line")
+                    path, child_pid = os.fsdecode(bytes(line)).split()
                     process_group.send_process_group(process.pid, number)
                     stdout, stderr = process.communicate(timeout=10)
                     self.assertEqual(process.returncode, -number, stdout + stderr)
