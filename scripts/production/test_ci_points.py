@@ -6,6 +6,7 @@ from scripts.copies.copies_test_support import copies_environment
 from scripts.lib import build_folders
 from scripts.lib.git_test_support import fixture_git_environment
 
+from contextlib import nullcontext
 import json
 import os
 import re
@@ -21,10 +22,13 @@ from pathlib import Path
 from typing import ClassVar, TypedDict, cast, final, override
 
 from scripts.agents import remote
-from scripts.production import ci_points, production_lifecycle, promotion
+from scripts.production import ci_points, production_doc, production_lifecycle, promotion, staff
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.merge_checkpoint import merge_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.worktree import purge
+from unittest import mock
+from zoneinfo import ZoneInfo
 
 
 # Script completion deadlines only bound hangs; startup can be slow under load.
@@ -189,6 +193,53 @@ class ValidationObservation(TypedDict):
     local_config: str
     slot_git: bool
     cache: str
+
+
+@final
+class LegacyPublicationPurgeTests(unittest.TestCase):
+    def prove_publication(self, *, published: bool) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        production = production_doc.Production(
+            root / "production.md", "proof", "main", root, root / "production.log", ZoneInfo("UTC"),
+            cast(staff.StaffRow, mock.create_autospec(staff.StaffRow, instance=True)),
+        )
+        tip, receipt = "1" * 40, "2" * 40
+        remote = ci_points.CiPushRemote(PUSH_URL, PUSH_REPO)
+        publication = subprocess.CompletedProcess(
+            ["push_direct.sh"], 0 if published else 1, f"{receipt} contained\n" if published else "",
+            "" if published else "fixture refused main publication",
+        )
+        follow = subprocess.CompletedProcess(["push_direct.sh"], 0, "", "")
+        differ = subprocess.CompletedProcess(["git", "diff"], 0, "", "")
+        with (
+            mock.patch.object(ci_points, "branch_tip", return_value=tip),
+            mock.patch.object(ci_points, "ci_push_remote", return_value=remote),
+            mock.patch.object(ci_points, "require_ci_trigger", return_value=ci_points.PushStartsCi("ci.yml")),
+            mock.patch.object(ci_points, "reusable_validation", return_value=ci_points.PassedValidation(tip, tip)),
+            mock.patch.object(ci_points, "merge_lock", return_value=nullcontext()),
+            mock.patch.object(ci_points, "live_file_refusal", return_value=None),
+            mock.patch.object(ci_points, "git", return_value=differ),
+            mock.patch.object(ci_points, "handoff", return_value=ci_points.CiRun(remote.repo, "1", receipt)),
+            mock.patch.object(ci_points, "command", side_effect=[publication, follow]) as command,
+            mock.patch.object(purge, "end_finished_worktrees") as end_worktrees,
+        ):
+            if published:
+                ci_points.ci_start(production, root / "state", no_ci=False, cancel_prior=False)
+                end_worktrees.assert_called_once_with(
+                    purge.CheckpointPublication(root, purge.PublishedCheckpoint("main", receipt)),
+                )
+                self.assertEqual(command.call_count, 2)
+            else:
+                with self.assertRaisesRegex(ci_points.PointFailure, "fixture refused main publication"):
+                    ci_points.ci_start(production, root / "state", no_ci=False, cancel_prior=False)
+                end_worktrees.assert_not_called()
+                self.assertEqual(command.call_count, 1)
+
+    def test_confirmed_legacy_main_publication_uses_receipt_commit(self) -> None:
+        self.prove_publication(published=True)
+
+    def test_failed_legacy_main_publication_does_not_end_worktrees(self) -> None:
+        self.prove_publication(published=False)
 
 
 @final

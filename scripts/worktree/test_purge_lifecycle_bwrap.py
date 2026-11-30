@@ -22,16 +22,17 @@ from zoneinfo import ZoneInfo
 from scripts.agents import remote, shutdown, stop_resume
 from scripts.copies import copies
 from scripts.herdr import herdr
-from scripts.lib import build_folders, conf, git_files, main_push_lock
+from scripts.lib import build_folders, conf, main_push_lock
 from scripts.lint import sweep
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
 from scripts.lint.test_removal_bwrap import PROBE_OUTSIDE
 from scripts.message import process_table, session_send
-from scripts.production import checkpoint_gate, gate, merge_checkpoint, production_doc, production_lifecycle, staff, unit_config
+from scripts.production import (checkpoint_gate, fast_track, gate, merge_checkpoint, production_doc,
+                                production_lifecycle, staff, unit_config)
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.worktree import purge, worktree_records, worktrees
 from scripts.worktree.test_purge_bwrap import (
-    OTHER_OWNER, OWNER, PAYLOAD, REPO, SEED, UNIT, Fixture, Tree, at_final_check, canary, contents, git, origin, process_using,
+    OWNER, PAYLOAD, SEED, UNIT, Fixture, Tree, at_final_check, canary, contents, git, origin, process_using,
 )
 
 PROVE = """
@@ -71,9 +72,14 @@ def expect_report(output: str, tree: Tree, count: int) -> None:
 @contextmanager
 def record_messages() -> Generator[list[tuple[str, ...]]]:
     messages: list[tuple[str, ...]] = []
+    delivered: set[str] = set()
 
     def record(*arguments: str) -> list[str]:
-        messages.append(arguments)
+        assert "--once-per-key" in arguments, arguments
+        key = arguments[arguments.index("--key") + 1]
+        if key not in delivered:
+            messages.append(arguments)
+            delivered.add(key)
         return [sys.executable, "-B", "-c", "pass"]
 
     with mock.patch.object(session_send, "send_argv", record):
@@ -83,26 +89,12 @@ def record_messages() -> Generator[list[tuple[str, ...]]]:
 @final
 class LifecycleFixture(Fixture):
     @override
-    def make_tree(self, short: str, *, unit: str = UNIT, start: str = "refs/remotes/origin/main") -> Tree:
-        branch = f"{unit}/{short}"
-        checkout = build_folders.worktree_path(REPO, unit, short)
-        output = build_folders.output_path(REPO, unit, short)
-        checkout.parent.mkdir(parents=True, exist_ok=True)
-        _ = git(self.main, "worktree", "add", "-b", branch, str(checkout), start)
-        worktrees.ensure_target_link(checkout, output, record_assignment=True)
-        assert worktrees.assigned_output_identity(checkout, output) is not None, output
-        canary(output / "payload")
-        root = build_folders.build_root()
-        with build_folders.build_folder_claim_lock(output, root, exclusive=True):
-            pass
-        claim = root / ".build-claim-locks" / output.relative_to(root)
-        record = worktree_records.WorktreeRecord(
-            1, str(checkout), branch, str(self.main), self.base, "main", OWNER if unit == UNIT else OTHER_OWNER,
-            "2026-11-29T17:00:00+00:00", worktree_records.RecordedWorktreeOutput(unit, short, output),
-        )
-        worktrees.write_record(record)
-        return Tree(checkout, output, git_files.at(checkout).git_dir, claim.with_suffix(".lock"),
-                    worktree_records.record_file(checkout), record)
+    def make_tree(self, short: str, *, unit: str = UNIT, start: str = "refs/remotes/origin/main",
+                  allocate: bool = True) -> Tree:
+        tree = super().make_tree(short, unit=unit, start=start, allocate=allocate)
+        if allocate:
+            assert worktrees.assigned_output_identity(tree.checkout, tree.output) is not None, tree.output
+        return tree
 
     def production(self, destination: str) -> production_doc.ProductionDocument:
         document = self.root / "production.md"
@@ -206,7 +198,7 @@ class LifecycleFixture(Fixture):
             cast(Callable[[], None], getattr(gate, "_sweep_nightly_build_folders"))()
         return output.getvalue()
 
-    def retire(self, *, via: str) -> str:
+    def retire(self, *, via: str, expected_status: int = 0) -> str:
         tree = self.tree
         location = {"machine": remote.local_machine(), "path": str(tree.checkout), "state": "present"}
         output = io.StringIO()
@@ -260,10 +252,12 @@ class LifecycleFixture(Fixture):
                 status = shutdown.retirement_retire(unit, settings=conf.read("production"), record=record)
             else:
                 status = self.wrap(production, row)
-            assert status == 0, output.getvalue()
+            assert status == expected_status, output.getvalue()
+            if expected_status and tree.checkout.exists():
+                assert isinstance(self.staff_row(OWNER).worktree, staff.PresentWorktree)
         return output.getvalue()
 
-    def wrap(self, production: production_doc.Production, row: staff.StaffRow) -> int:
+    def wrap(self, production: production_doc.Production, row: staff.StaffRow, *, retire_unit: bool = True) -> int:
         # Use the resume path for an already wrapped production.
         production = replace(production, doc=self.main / "production.md", log=self.main / "production.log",
                              merge_checkout=self.main)
@@ -281,7 +275,9 @@ class LifecycleFixture(Fixture):
         prepared = production_lifecycle.PreparedWrapUnit(unit, unit_config.RetiredSession("2026-11-29", row.current_session))
         with ExitStack() as patches:
             for name, result in {
-                "units": (unit,), "prepare_wrap_units": (prepared,), "merged_checkpoints": (),
+                "units": (unit,) if retire_unit else (),
+                "prepare_wrap_units": (prepared,) if retire_unit else (),
+                "merged_checkpoints": (),
                 "require_document_receipt": None, "record_wrap_merge_branch": None, "retire_reservations": None,
                 "prepare_document_rebind": None, "complete_document_rebind": production.owner, "tidy_state": None,
                 "checkout_ready": production_lifecycle.PlanLanded(self.tip),
@@ -337,6 +333,9 @@ def pending_pair(fixture: LifecycleFixture) -> str:
 
 def prove_retirement(fixture: LifecycleFixture, via: str, enabled: bool = True) -> None:
     extra = fixture.make_tree(f"{via}-extra")
+    if enabled:
+        for tree in (fixture.tree, extra):
+            _ = git(tree.checkout, "push", "origin", f"HEAD:refs/heads/{tree.record.branch}")
     with ExitStack() as patches:
         if not enabled and via != "wrap":
             _ = patches.enter_context(mock.patch.object(shutdown, "retirement_remove", return_value=[]))
@@ -344,12 +343,264 @@ def prove_retirement(fixture: LifecycleFixture, via: str, enabled: bool = True) 
     expect_report(result, fixture.tree, 0)
     expect_report(result, extra, 0)
     if enabled:
-        fixture.check_removed(fixture.tree, result)
-        fixture.check_removed(extra, result)
+        for tree in (fixture.tree, extra):
+            fixture.check_removed(tree, result)
+            ref = f"refs/heads/{tree.record.branch}"
+            assert git(fixture.main, "rev-parse", ref) == fixture.tip
+            assert git(origin(), "rev-parse", ref) == fixture.tip
     else:
         if via != "wrap":
             fixture.check_kept(fixture.tree)
         fixture.check_kept(extra)
+
+
+def prove_absent_retirement(fixture: LifecycleFixture) -> None:
+    tree = fixture.tree
+    tip = fixture.commit(tree, "unsaved.txt")
+    ref = f"refs/heads/{tree.record.branch}"
+    _ = git(tree.checkout, "push", "origin", f"HEAD:{ref}")
+    shutil.rmtree(tree.checkout)
+    _ = fixture.retire(via="local", expected_status=1)
+    assert git(fixture.main, "rev-parse", ref) == tip
+    assert git(origin(), "rev-parse", ref) == tip
+    assert tree.output.is_dir() and tree.entry.is_dir()
+
+
+def prove_leased_retirement(fixture: LifecycleFixture) -> None:
+    tree = fixture.tree
+    location = {"machine": remote.local_machine(), "path": str(tree.checkout), "state": "present"}
+    lock = tree.output.with_name(f"{tree.output.name}.lock")
+    lock.touch()
+    with fixture.staff_path("unit", worktree=location):
+        with process_using(lock, "lock"):
+            report = fixture.retire(via="local", expected_status=1)
+            expect_candidate(report, tree, 0)
+            assert isinstance(fixture.staff_row(OWNER).worktree, staff.PresentWorktree)
+            fixture.check_kept(tree)
+        report = fixture.nightly()
+        fixture.check_removed(tree, report)
+        assert isinstance(fixture.staff_row(OWNER).worktree, staff.RemovedWorktree)
+    assert git(fixture.main, "rev-parse", f"refs/heads/{tree.record.branch}") == fixture.tip
+
+
+def prove_parked_wrap(fixture: LifecycleFixture, *, changed: bool) -> None:
+    tree = fixture.tree
+    owner = fixture.staff_row(OWNER)
+    _ = (tree.checkout / ".unit.toml").write_text('plan = "permanent"\nresponsibilities = []\n')
+    with (fixture.main / ".git/info/exclude").open("a") as exclude:
+        _ = exclude.write("/.unit.toml\n")
+    retired = unit_config.RetiredSession("2026-11-29", owner.current_session)
+    _ = unit_config.park(owner.id, tree.checkout, retired)
+    _ = git(tree.checkout, "check-ignore", "--", ".unit.toml")
+    parked = unit_config.parked_path(owner.id)
+    wanted = parked.read_bytes()
+    if changed:
+        _ = (tree.checkout / ".unit.toml").write_text('plan = "different"\nresponsibilities = []\n')
+    report = fixture.retire(via="wrap")
+    if changed:
+        assert "untracked: .unit.toml" in report, report
+        fixture.check_kept(tree)
+    else:
+        fixture.check_removed(tree, report)
+    assert parked.read_bytes() == wanted
+    assert git(fixture.main, "rev-parse", f"refs/heads/{tree.record.branch}") == fixture.tip
+
+
+def prove_follow_order(fixture: LifecycleFixture, *, fails: bool) -> None:
+    tree = fixture.tree
+    tip = fixture.contain(pending_pair(fixture))
+    production = fixture.production("main")
+    paths = production_doc.EnrolledPaths(fixture.main, production.doc, production.log,
+                                         fixture.root / "notes", fixture.main)
+    order: list[str] = []
+    set_removal(fails)
+
+    def run(command: list[str], checkout: Path, _log: Path, _env: dict[str, str]) -> str:
+        assert checkout == fixture.main, checkout
+        if "--publish-only" in command:
+            order.append("publish")
+            _ = git(checkout, "push", "origin", f"{tip}:refs/heads/main")
+            return f"{tip} pushed\n"
+        assert "--follow-published" in command, command
+        order.append("follow")
+        if fails:
+            fixture.check_removed(tree, "")
+            raise checkpoint_gate.Stop("push", "failed", "fixture CI follow failed", "inspect CI")
+        fixture.check_kept(tree)
+        return ""
+
+    def end_landed(repo: Path, branch: str) -> list[worktrees.Ended | worktrees.Kept]:
+        assert (repo, branch) == (fixture.main, "main")
+        order.append("legacy cleanup")
+        return []
+
+    with (
+        mock.patch.object(production_doc, "resolve_production_paths", return_value=paths),
+        mock.patch.object(merge_checkpoint, "validate_checkpoint_copy", return_value=tip),
+        mock.patch.object(merge_checkpoint, "run_validation_push", side_effect=run),
+        mock.patch.object(worktrees, "end_landed", side_effect=end_landed),
+        main_push_lock.main_push_lock(fixture.main),
+    ):
+        try:
+            published = merge_checkpoint.push_validate(production, "Fixture format", False,
+                                                        fixture.root / "validate.log", tested_tip=tip)
+        except checkpoint_gate.Stop as error:
+            assert fails and error.detail == "fixture CI follow failed", error
+        else:
+            assert not fails and published == tip
+    assert order == (["publish", "follow"] if fails else ["publish", "follow", "legacy cleanup"]), order
+    assert git(origin(), "rev-parse", "main") == tip
+
+
+def prove_deleted_destination(fixture: LifecycleFixture) -> None:
+    tree = fixture.tree
+    tip = fixture.contain(pending_pair(fixture))
+    _ = git(origin(), "update-ref", "-d", "refs/heads/production")
+    report = fixture.push("main", tip)
+    fixture.check_removed(tree, report)
+
+
+def prove_source_after_reset(fixture: LifecycleFixture, messages: list[tuple[str, ...]]) -> None:
+    tree = fixture.tree
+    source = pending_pair(fixture)
+    tip = fixture.contain(source)
+    _ = git(fixture.main, "push", "origin", f"{tip}:refs/heads/main")
+    _ = git(tree.checkout, "reset", "--hard", fixture.tip)
+    report = fixture.nightly()
+    expect_report(report, tree, 0)
+    assert "the branch no longer contains the recorded source commit" in report, report
+    fixture.check_kept(tree)
+    assert len(messages) == 1, messages
+    expect_notice(messages[0], fixture, tree, 0, "the branch no longer contains the recorded source commit")
+
+
+def prove_notice_delay_after_main_landing(fixture: LifecycleFixture, messages: list[tuple[str, ...]]) -> None:
+    tree = fixture.tree
+    source = pending_pair(fixture)
+    _ = git(fixture.main, "commit", "--allow-empty", "-m", "Landed only on main")
+    landed = git(fixture.main, "rev-parse", "HEAD")
+    _ = git(fixture.main, "push", "origin", f"{landed}:refs/heads/main")
+    _ = git(tree.checkout, "switch", "--detach", landed)
+    _ = git(tree.checkout, "switch", tree.record.branch)
+    _ = git(origin(), "merge-base", "--is-ancestor", landed, "refs/heads/production", status=1)
+    report = fixture.nightly()
+    expect_report(report, tree, 1)
+    assert f"commit not on origin/main: {source}" in report, report
+    assert f"commit not on origin/main: {landed}" not in report, report
+    assert not messages, messages
+    fixture.check_kept(tree)
+
+
+def prove_dirty_unpublished(fixture: LifecycleFixture, messages: list[tuple[str, ...]]) -> None:
+    tree = fixture.tree
+    first = pending_pair(fixture)
+    newest = fixture.commit(tree, "outside-destination.txt")
+    canary(tree.checkout / "untracked.txt")
+    output = fixture.nightly()
+    expect_report(output, tree, 2)
+    assert len(messages) == 1, messages
+    expect_notice(messages[0], fixture, tree, 2, f"commit not on origin/main: {first}",
+                  f"commit not on origin/main: {newest}", "untracked: untracked.txt")
+    fixture.check_kept(tree)
+
+
+def prove_notice_retry(fixture: LifecycleFixture) -> None:
+    tree = fixture.tree
+    tip = fixture.contain(pending_pair(fixture))
+    canary(tree.checkout / "untracked.txt")
+    attempts: list[str] = []
+    receipt = fixture.root / "notice-receipt"
+    delivered = fixture.root / "notice-delivered"
+    sender = """
+from pathlib import Path
+import sys
+
+attempt, receipt, delivered, key = sys.argv[1:]
+if attempt == "1":
+    print("fixture send failed", file=sys.stderr)
+    raise SystemExit(3)
+saved = Path(receipt)
+if saved.exists():
+    assert saved.read_text() == key
+else:
+    Path(delivered).write_text(key)
+    saved.write_text(key)
+"""
+
+    def send(*args: str) -> list[str]:
+        assert "--once-per-key" in args, args
+        key = args[args.index("--key") + 1]
+        attempts.append(key)
+        return [sys.executable, "-B", "-c", sender, str(len(attempts)), str(receipt), str(delivered), key]
+
+    with mock.patch.object(session_send, "send_argv", send):
+        failed = fixture.push("main", tip)
+        assert "fixture send failed" in failed and not receipt.exists(), failed
+        _ = fixture.nightly()
+        assert receipt.read_text() == attempts[0] and len(attempts) == 2, attempts
+        before = delivered.stat()
+        _ = fixture.nightly()
+        assert delivered.stat() == before
+    assert len(set(attempts)) == 1, attempts
+    fixture.check_kept(tree)
+
+
+def prove_publication_retry(fixture: LifecycleFixture, *, shell: bool) -> None:
+    pending_tree = fixture.tree
+    pending_tip = pending_pair(fixture)
+    live = fixture.make_tree("live-unit")
+    live_tip = fixture.commit(live, "live.txt")
+    tip = fixture.contain(pending_tip, live_tip)
+    if shell:
+        script = Path(__file__).resolve().parents[1] / "validate_and_push/push_direct.sh"
+        env = {**os.environ, "PUSH_TARGET_BRANCH": "main", "WORKTREE_PURGE_IN_CALLER": "0"}
+        result = subprocess.run(["bash", str(script), "--publish-only", tip], cwd=fixture.main, env=env,
+                                capture_output=True, text=True, check=False, timeout=60)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.splitlines()[-1] == f"{tip} pushed", result.stdout
+        report = result.stderr
+    else:
+        _ = git(fixture.main, "push", "origin", f"{tip}:refs/heads/main")
+        copy = fixture.root / "fast-track-copy"
+        _ = git(fixture.root, "clone", "--no-local", str(origin()), str(copy))
+        canary(live.checkout / "live.txt")
+        _ = (live.checkout / "live.txt").write_text("fast track change\n")
+        patch = git(live.checkout, "diff", "--binary", "--", "live.txt").encode() + b"\n"
+        selected = fast_track.SelectedPatch(patch, live_tip, "", "", "")
+        output = io.StringIO()
+        with (
+            redirect_stdout(output),
+            mock.patch.object(copies, "source_owner", return_value="proof"),
+            mock.patch.object(copies, "standing", return_value=nullcontext(copy)),
+            mock.patch.object(fast_track, "reconcile"),
+            mock.patch.object(fast_track, "fast_check"),
+            mock.patch.object(fast_track, "prepare_attempt"),
+        ):
+            tip = fast_track.push_patch(fast_track.GitRunner(), fixture.main, "proof", "unit", "Fixture",
+                                       ["live.txt"], selected, fast_track.FastTrackLimits(30, 1, 10, 1, ()),
+                                       conf.read("fast_track"))
+        report = output.getvalue()
+    assert git(origin(), "rev-parse", "main") == tip
+    fixture.check_removed(pending_tree, report)
+    fixture.check_kept(live)
+
+
+def prove_duplicate_publication(fixture: LifecycleFixture) -> None:
+    tip = fixture.contain(pending_pair(fixture))
+    _ = git(fixture.main, "push", "origin", f"{tip}:refs/heads/main")
+    production = fixture.production("main").for_owner(fixture.staff_row(SHOWRUNNER))
+    row = fixture.staff_row(OWNER)
+    first = io.StringIO()
+    second = io.StringIO()
+    with redirect_stdout(first):
+        assert fixture.wrap(production, row, retire_unit=False) == 0, first.getvalue()
+    fixture.check_removed(fixture.tree, first.getvalue())
+    expect_report(first.getvalue(), fixture.tree, 0)
+    with redirect_stdout(second):
+        assert fixture.wrap(production, row, retire_unit=False) == 0, second.getvalue()
+    assert f"Worktree purge: {fixture.tree.checkout} " not in second.getvalue(), second.getvalue()
+    fixture.check_removed(fixture.tree, second.getvalue())
+    assert git(origin(), "rev-parse", "main") == tip
 
 
 def reject_publication(fixture: LifecycleFixture) -> None:
@@ -624,6 +875,32 @@ def run_case(fixture: LifecycleFixture, case: str, messages: list[tuple[str, ...
             output = fixture.push("main", main, validated=case == "validated")
             fixture.check_removed(fixture.tree, output)
             expect_report(output, fixture.tree, 0)
+        case "absent-retirement":
+            prove_absent_retirement(fixture)
+            return
+        case "leased-retirement":
+            prove_leased_retirement(fixture)
+        case "parked-wrap" | "changed-parked-wrap":
+            prove_parked_wrap(fixture, changed=case == "changed-parked-wrap")
+            return
+        case "failed-follow" | "legacy-follow":
+            prove_follow_order(fixture, fails=case == "failed-follow")
+        case "deleted-destination":
+            prove_deleted_destination(fixture)
+        case "source-reset":
+            prove_source_after_reset(fixture, messages)
+            return
+        case "notice-delay-after-main":
+            prove_notice_delay_after_main_landing(fixture, messages)
+        case "dirty-unpublished":
+            prove_dirty_unpublished(fixture, messages)
+            return
+        case "notice-retry":
+            prove_notice_retry(fixture)
+        case "fast-track" | "shell-publication":
+            prove_publication_retry(fixture, shell=case == "shell-publication")
+        case "duplicate-publication":
+            prove_duplicate_publication(fixture)
         case "failed-push":
             reject_publication(fixture)
         case "resumed" | "resumed-batch":
@@ -689,6 +966,48 @@ class PurgeLifecycleSandboxTests(unittest.TestCase):
         before = self.sandbox.outside.read_bytes()
         self.check_child(self.sandbox.python("-c", PROVE, str(self.source), case))
         self.assertEqual(self.sandbox.outside.read_bytes(), before)
+
+    def test_absent_retirement_preserves_unpublished_refs(self) -> None:
+        self.prove("absent-retirement")
+
+    def test_leased_retirement_keeps_staff_location_until_nightly_removes_pair(self) -> None:
+        self.prove("leased-retirement")
+
+    def test_wrap_accepts_an_ignored_unit_config_with_a_parked_copy(self) -> None:
+        self.prove("parked-wrap")
+
+    def test_wrap_keeps_an_ignored_unit_config_when_the_parked_copy_differs(self) -> None:
+        self.prove("changed-parked-wrap")
+
+    def test_nightly_keeps_a_branch_reset_before_its_recorded_source(self) -> None:
+        self.prove("source-reset")
+
+    def test_notice_delay_excludes_commits_already_on_main(self) -> None:
+        self.prove("notice-delay-after-main")
+
+    def test_confirmed_publication_removes_pending_work_before_failed_ci_follow(self) -> None:
+        self.prove("failed-follow")
+
+    def test_legacy_end_landed_runs_after_ci_follow(self) -> None:
+        self.prove("legacy-follow")
+
+    def test_a_deleted_production_branch_does_not_block_a_landed_pair(self) -> None:
+        self.prove("deleted-destination")
+
+    def test_dirty_work_notifies_immediately_with_unpublished_commits(self) -> None:
+        self.prove("dirty-unpublished")
+
+    def test_failed_notice_retries_with_the_same_key(self) -> None:
+        self.prove("notice-retry")
+
+    def test_fast_track_retries_only_pending_worktrees(self) -> None:
+        self.prove("fast-track")
+
+    def test_push_direct_retries_only_pending_worktrees(self) -> None:
+        self.prove("shell-publication")
+
+    def test_a_second_wrap_publication_for_the_same_tip_is_idempotent(self) -> None:
+        self.prove("duplicate-publication")
 
     def test_reports_each_candidate_without_removal_or_messages(self) -> None:
         self.prove("report")

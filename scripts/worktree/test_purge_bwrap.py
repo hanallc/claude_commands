@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -19,13 +20,14 @@ from unittest import mock
 
 from scripts.agents import remote
 from scripts.disks import cleanup_old_folders
-from scripts.lib import build_folders, git_files, process_start, removal_guard
+from scripts.lib import build_folders, git_files, process_start, removal_guard, session_move
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
 from scripts.lib.test_build_folders_bwrap_mounts import ToolFolderMountRemovalTests
 from scripts.lint import tmp_sweep
 from scripts.lint.test_removal_bwrap import PROBE_OUTSIDE
-from scripts.production import production_doc
+from scripts.message import process_table
+from scripts.production import production_doc, staff
 from scripts.worktree import purge, worktree_records, worktrees
 
 REPO = "proof"
@@ -164,14 +166,18 @@ class Fixture:
         self.main_head: str = git(self.main, "rev-parse", "HEAD")
         self.main_id: os.stat_result = self.main.stat()
 
-    def make_tree(self, short: str, *, unit: str = UNIT, start: str = "refs/remotes/origin/main") -> Tree:
+    def make_tree(self, short: str, *, unit: str = UNIT, start: str = "refs/remotes/origin/main",
+                  allocate: bool = True) -> Tree:
         branch = f"{unit}/{short}"
         checkout = build_folders.worktree_path(REPO, unit, short)
         output = build_folders.output_path(REPO, unit, short)
         checkout.parent.mkdir(parents=True, exist_ok=True)
         _ = git(self.main, "worktree", "add", "-b", branch, str(checkout), start)
-        canary(output / "payload")
-        (checkout / "target").symlink_to(output, target_is_directory=True)
+        if allocate:
+            worktrees.ensure_target_link(checkout, output, record_assignment=True)
+            canary(output / "payload")
+        else:
+            (checkout / "target").symlink_to(output, target_is_directory=True)
         root = build_folders.build_root()
         with build_folders.build_folder_claim_lock(output, root, exclusive=True):
             pass
@@ -184,6 +190,11 @@ class Fixture:
         worktrees.write_record(record)
         return Tree(checkout, output, git_files.at(checkout).git_dir, lock.with_suffix(".lock"),
                     worktree_records.record_file(checkout), record)
+
+    def land_checkout(self) -> None:
+        self.tip = git(self.tree.checkout, "rev-parse", "HEAD")
+        _ = git(self.tree.checkout, "push", "origin", "HEAD:main")
+        self.origin_refs = refs(origin())
 
     def checkpoint(self) -> purge.PublishedCheckpoint:
         return purge.PublishedCheckpoint("main", self.tip)
@@ -215,20 +226,21 @@ class Fixture:
 
     def expect_purged(self, tree: Tree, reason: purge.PublishedCheckpoint | purge.UnitRetirement) -> None:
         before = refs(self.main)
-        result = purge.purge_finished_worktree(tree.record, reason)
+        result = purge.purge_finished_worktree(tree.record, reason, purge.PurgeMode.REMOVE)
         assert result == purge.PurgedWorktree(tree.checkout, tree.output, tree.entry), result
         self.verify_removed(tree)
         assert refs(self.main) == before, "purge changed the local refs"
 
     def expect_kept(self, result_type: type[object], *reasons: str,
                     tree: Tree | None = None, record: worktree_records.WorktreeRecord | None = None,
-                    reason: purge.PublishedCheckpoint | purge.UnitRetirement | None = None) -> None:
+                    reason: purge.PublishedCheckpoint | purge.UnitRetirement | None = None,
+                    mode: purge.PurgeMode = purge.PurgeMode.REMOVE) -> None:
         tree = self.tree if tree is None else tree
         paths = self.keep_paths(tree)
         before = tuple(map(contents, paths))
         local_refs = refs(self.main)
         registrations = git(self.main, "worktree", "list", "--porcelain", "-z")
-        result = purge.purge_finished_worktree(record or tree.record, reason or self.checkpoint())
+        result = purge.purge_finished_worktree(record or tree.record, reason or self.checkpoint(), mode)
         assert type(result) is result_type, result
         assert isinstance(result, (purge.WorktreeNeedsReview, purge.WorktreeInUse, purge.WorktreePurgePending))
         assert tuple(result.reasons) == reasons, result
@@ -324,6 +336,69 @@ def run_case(fixture: Fixture, case: str, variant: str) -> None:
     match case:
         case "landed":
             fixture.expect_purged(tree, fixture.checkpoint())
+        case "fresh-origin":
+            _ = git(fixture.main, "update-ref", "refs/remotes/origin/main", fixture.base)
+            assert git(origin(), "rev-parse", "main") == fixture.tip != fixture.base
+            _ = git(fixture.main, "merge-base", "--is-ancestor", fixture.tip, "origin/main", status=1)
+            fixture.expect_purged(tree, fixture.checkpoint())
+        case "submodule":
+            _ = git(checkout, "update-index", "--add", "--cacheinfo", f"160000,{fixture.base},module")
+            _ = git(checkout, "commit", "-m", "Record submodule")
+            fixture.land_checkout()
+            canary(checkout / "module/local")
+            fixture.expect_kept(review, "submodule has unverified entries: module")
+        case "detached-reflog":
+            _ = git(checkout, "switch", "--detach")
+            _ = git(checkout, "commit", "--allow-empty", "-m", "Keep detached work")
+            tip = git(checkout, "rev-parse", "HEAD")
+            _ = git(checkout, "switch", tree.record.branch)
+            assert not git(fixture.main, "for-each-ref", "--contains", tip)
+            fixture.expect_kept(review, f"commit not on origin/main: {tip}")
+        case "worktree-registration":
+            expect_registration_entry(fixture, variant)
+        case "permitted-registration":
+            other_tip = git(origin(), "rev-parse", "refs/heads/other")
+            _ = git(checkout, "fetch", "origin", "other")
+            _ = git(checkout, "update-ref", "ORIG_HEAD", fixture.tip)
+            assert other_tip in (tree.entry / "FETCH_HEAD").read_text()
+            fixture.expect_purged(tree, fixture.checkpoint())
+        case "old-head-reflog":
+            log = tree.entry / "logs/HEAD"
+            commit = git(checkout, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Old reflog commit")
+            with log.open("a") as stream:
+                _ = stream.write(f"{commit} {fixture.tip} Proof <proof@example.test> 1795971600 +0000\tSwitch\n")
+            assert commit not in git(checkout, "reflog", "show", "--format=%H", "HEAD").splitlines()
+            fixture.expect_kept(review, f"commit not on origin/main: {commit}")
+        case "output-identity":
+            expect_unproved_output(fixture, variant)
+        case "allocation-stop":
+            expect_uncertain_output(fixture, variant)
+        case "claim-mount":
+            mount = tree.claim.parents[2]
+            assert mount in removal_guard.platform_mount_points()
+            canary(mount / "payload")
+            fixture.expect_kept(review, f"{tree.claim}: a mount is between the build root and the claim file")
+            assert (mount / "payload").read_bytes() == PAYLOAD
+        case "late-file":
+            expect_late_file_replacement(fixture)
+        case "late-output":
+            expect_late_output_replacement(fixture)
+        case "staff-held":
+            expect_staff_lock(fixture, report=variant == "report")
+        case "late-staff":
+            expect_staff_assignment_excluded(fixture)
+        case "replay-claim":
+            expect_replay_claim(fixture, variant)
+        case "replay-progress":
+            expect_replay_progress(fixture, variant)
+        case "report-locks":
+            expect_report_without_lock_files(fixture)
+        case "staff-write":
+            expect_staff_write_during_scan(fixture)
+        case "late-lease":
+            expect_report_checks_lease_after_fetch(fixture)
+        case "orphan-pending":
+            expect_pending_record_blocks_orphan_cleanup(fixture)
         case "retired":
             primary = fixture.make_tree("worktree")
             other = fixture.make_tree("other-unit", unit="other")
@@ -332,7 +407,9 @@ def run_case(fixture: Fixture, case: str, variant: str) -> None:
             untouched = (*fixture.keep_paths(other), numbered)
             before = tuple(map(contents, untouched))
             active = {"machine": remote.local_machine(), "path": str(primary.checkout), "state": "present"}
-            with fixture.staff_path(UNIT, worktree=active):
+            # The fixture has no native workers. Mac sandbox-exec blocks ps.
+            workers = mock.patch.object(process_table, "snapshot", return_value={}) if sys.platform == "darwin" else nullcontext()
+            with fixture.staff_path(UNIT, worktree=active), workers:
                 for candidate in (primary, tree):
                     saved = replace(candidate.record, base=fixture.tip)
                     worktrees.write_record(saved)
@@ -360,8 +437,11 @@ def run_case(fixture: Fixture, case: str, variant: str) -> None:
             fixture.expect_kept(review, f"commit not on origin/main: {head}")
         case "different-checkpoint":
             assert fixture.tip == git(origin(), "rev-parse", "refs/heads/source")
+            _ = git(checkout, "commit", "--allow-empty", "-m", "Unpublished work")
+            tip = git(checkout, "rev-parse", "HEAD")
             reason = purge.PublishedCheckpoint("production", fixture.base)
-            fixture.expect_kept(review, "the published checkpoint does not contain the worktree on the destination branch",
+            fixture.expect_kept(review, f"commit not on origin/main: {tip}",
+                                "the published checkpoint does not contain the worktree on the destination branch",
                                 reason=reason)
         case "unpublished-merge":
             parents = git(fixture.main, "show", "-s", "--format=%P", "origin/main").split()
@@ -505,6 +585,377 @@ def run_case(fixture: Fixture, case: str, variant: str) -> None:
             raise AssertionError(case)
 
 
+def expect_registration_entry(fixture: Fixture, variant: str) -> None:
+    tree = fixture.tree
+    tip = git(tree.checkout, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Private work")
+    paths = {
+        "root-ref": "ORIG_HEAD", "worktree-ref": "refs/worktree/keep",
+        "bisect": "refs/bisect/keep", "rewritten": "refs/rewritten/keep",
+        "log": "logs/refs/worktree/keep", "unknown": "unexpected",
+    }
+    relative = paths[variant]
+    path = tree.entry / relative
+    if variant == "log":
+        _ = git(tree.checkout, "update-ref", "--create-reflog", "refs/worktree/keep", tip)
+        log = path.read_bytes()
+        _ = git(tree.checkout, "update-ref", "-d", "refs/worktree/keep")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_bytes(log)
+        assert not (tree.entry / "refs/worktree/keep").exists()
+    elif variant == "unknown":
+        canary(path)
+    else:
+        _ = git(tree.checkout, "update-ref", relative, tip)
+        assert path.read_text().strip() == tip
+    rejected = tree.entry / ("logs/refs" if variant == "log" else relative.split("/")[0])
+    paths_before = fixture.keep_paths(tree)
+    before_contents = tuple(map(contents, paths_before))
+    result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+    assert isinstance(result, purge.WorktreeNeedsReview), result
+    assert any(str(rejected) in reason or tip in reason for reason in result.reasons), result
+    assert tuple(map(contents, paths_before)) == before_contents
+    fixture.verify_survivors()
+
+
+def expect_unproved_output(fixture: Fixture, variant: str) -> None:
+    tree = fixture.tree
+    output = tree.output
+    token = output / ".worktree-output-token"
+    saved = output.with_name("assigned-output")
+    if variant == "missing":
+        token.unlink()
+    elif variant == "changed":
+        _ = token.write_text("0" * 32)
+    else:
+        _ = output.rename(saved)
+        canary(output / "replacement")
+    kept = fixture.keep_paths(tree) + (saved,)
+    before = tuple(map(contents, kept))
+    result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+    assert isinstance(result, purge.WorktreeNeedsReview), result
+    assert any(str(output) in reason and ("assignment" in reason or "token" in reason)
+               for reason in result.reasons), result
+    assert tuple(map(contents, kept)) == before
+    fixture.verify_survivors()
+
+
+def expect_uncertain_output(fixture: Fixture, variant: str) -> None:
+    tree = fixture.make_tree(f"uncertain-{variant}", allocate=False)
+    sync = os.fsync
+    rename = session_move.rename_exclusive
+    stages: list[Path] = []
+    previous_stages = set(tree.output.parent.glob(".output-*"))
+    interrupted = "fixture interrupted output allocation"
+
+    def rename_with_sync_failure(source_parent: int, source: str, target_parent: int, target: str) -> None:
+        fail_on = target_parent if variant == "target-sync" else source_parent
+
+        def fail_sync(descriptor: int) -> None:
+            if descriptor == fail_on:
+                stages.extend(set(tree.output.parent.glob(".output-*")) - previous_stages)
+                raise OSError(interrupted)
+            sync(descriptor)
+
+        with mock.patch.object(os, "fsync", fail_sync):
+            rename(source_parent, source, target_parent, target)
+
+    if variant == "save-assignment":
+        seam = mock.patch.object(worktrees, "record_output_identity", side_effect=OSError(interrupted))
+    else:
+        seam = mock.patch.object(session_move, "rename_exclusive", rename_with_sync_failure)
+    with seam:
+        try:
+            worktrees.ensure_target_link(tree.checkout, tree.output, record_assignment=True)
+        except OSError as error:
+            assert str(error) == interrupted, error
+        else:
+            raise AssertionError("the fixture did not interrupt the allocation")
+    assert worktrees.assigned_output_identity(tree.checkout, tree.output) is None
+    token = tree.output / ".worktree-output-token"
+    assert len(token.read_text().strip()) == 32, token
+    if variant != "save-assignment":
+        assert len(stages) == 1 and stages[0].is_dir(), stages
+    canary(tree.output / "payload")
+    kept = fixture.keep_paths(tree) + tuple(stages)
+    before = tuple(map(contents, kept))
+    result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+    assert isinstance(result, purge.WorktreeNeedsReview), result
+    assert any(str(tree.output) in reason and "token" in reason for reason in result.reasons), result
+    assert tuple(map(contents, kept)) == before
+    fixture.verify_survivors()
+
+
+def expect_late_file_replacement(fixture: Fixture) -> None:
+    tree = fixture.tree
+    target = tree.checkout / "landed.txt"
+    replacement = tree.checkout.parent / "replacement"
+    canary(replacement)
+    prior = replacement.stat()
+    parent = tree.checkout.stat()
+    stat_path = os.stat
+    ready = False
+    inspected = 0
+
+    def enable_swap() -> None:
+        nonlocal ready
+        ready = True
+
+    def stat_then_swap(path: str | bytes | Path | int, *, dir_fd: int | None = None,
+                       follow_symlinks: bool = True) -> os.stat_result:
+        nonlocal inspected
+        found = stat_path(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        if ready and path == target.name and dir_fd is not None and os.path.samestat(os.fstat(dir_fd), parent):
+            inspected += 1
+            if inspected == 2:
+                os.replace(replacement, target)
+        return found
+
+    with at_final_check(enable_swap, after_journal=True), mock.patch.object(os, "stat", stat_then_swap):
+        result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+    assert inspected >= 2 and not replacement.exists(), "the final stat seam did not replace the file"
+    assert isinstance(result, purge.WorktreePurgePending), result
+    assert target.read_bytes() == PAYLOAD and os.path.samestat(target.stat(), prior), result
+    fixture.verify_survivors()
+
+
+def expect_late_output_replacement(fixture: Fixture) -> None:
+    tree = fixture.tree
+    output = tree.output
+    saved = output.with_name("previous-output")
+    paths = (*fixture.keep_paths(tree), saved)
+    before: list[tuple[Contents, ...]] = []
+
+    def replace_output() -> None:
+        _ = output.rename(saved)
+        canary(output / "replacement")
+        before.append(tuple(map(contents, paths)))
+
+    with at_final_check(replace_output):
+        result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+    assert isinstance(result, (purge.WorktreeNeedsReview, purge.WorktreePurgePending)), result
+    assert len(before) == 1, "the replacement seam did not run once"
+    assert tuple(map(contents, paths)) == before[0]
+    fixture.verify_survivors()
+
+
+def expect_staff_lock(fixture: Fixture, *, report: bool) -> None:
+    tree = fixture.tree
+    lock = staff.record_path().with_name(f"{staff.record_path().name}.lock")
+    lock.touch()
+    mode = purge.PurgeMode.REPORT if report else purge.PurgeMode.REMOVE
+    with lock.open("r+") as writer:
+        fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fixture.expect_kept(purge.WorktreeInUse, f"staff lock held: {lock}", mode=mode)
+        if not report:
+            location = {"machine": remote.local_machine(), "path": str(tree.checkout), "state": "present"}
+            with fixture.staff_path(UNIT, worktree=location):
+                fcntl.flock(writer, fcntl.LOCK_UN)
+                fixture.expect_kept(purge.WorktreeInUse, f"staff row {UNIT} holds {tree.checkout}")
+
+
+def expect_staff_assignment_excluded(fixture: Fixture) -> None:
+    tree = fixture.tree
+    record = staff.record_path()
+    lock = record.with_name(f"{record.name}.lock")
+    lock.touch()
+    initial = record.read_bytes()
+    attempts = 0
+    with ExitStack() as assignments:
+        def assign() -> None:
+            nonlocal attempts
+            attempts += 1
+            with lock.open("r+") as writer:
+                try:
+                    fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return
+                location = {"machine": remote.local_machine(), "path": str(tree.checkout), "state": "present"}
+                _ = assignments.enter_context(fixture.staff_path(UNIT, worktree=location))
+
+        with at_final_check(assign, after_journal=True):
+            fixture.expect_purged(tree, fixture.checkpoint())
+        assert attempts == 1
+        assert record.read_bytes() == initial, "staff assignment acquired the lock after the final check"
+
+
+def expect_replay_claim(fixture: Fixture, variant: str) -> None:
+    tree = fixture.tree
+
+    def stop() -> None:
+        raise InterruptedError("stop after saving the pending purge")
+
+    if variant == "new":
+        tree.claim.unlink()
+    with at_final_check(stop, after_journal=True):
+        result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+    assert isinstance(result, purge.WorktreePurgePending), result
+    seal = tree.claim.with_name("replacement")
+    canary(seal)
+    _ = seal.replace(tree.claim)
+    before = tuple(map(contents, fixture.keep_paths(tree)))
+    result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+    assert isinstance(result, purge.WorktreePurgePending), result
+    assert any(str(tree.claim) in reason for reason in result.reasons), result
+    assert tuple(map(contents, fixture.keep_paths(tree))) == before
+    fixture.verify_survivors()
+
+
+def expect_replay_progress(fixture: Fixture, variant: str) -> None:
+    tree = fixture.tree
+    rename = os.rename
+    capture: list[Path] = []
+    sidecar = tree.output.with_name(tree.output.name + ".lock")
+    candidate = sidecar if variant == "sidecar-capture" else tree.claim
+    if variant == "sidecar-capture":
+        sidecar.touch()
+    candidate_parent = candidate.parent.stat()
+
+    def stop() -> None:
+        raise InterruptedError("stop after removal started")
+
+    def capture_claim(source: str | Path, target: str | Path, *, src_dir_fd: int | None = None,
+                      dst_dir_fd: int | None = None) -> None:
+        rename(source, target, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        if (source == candidate.name and src_dir_fd is not None and dst_dir_fd is not None
+                and os.path.samestat(os.fstat(src_dir_fd), candidate_parent)):
+            destination = os.fstat(dst_dir_fd)
+            capture.extend(path / candidate.name for path in candidate.parent.glob(".removal-*")
+                           if os.path.samestat(path.stat(), destination))
+            raise InterruptedError("stop after capturing the side file")
+
+    if variant in ("claim-capture", "sidecar-capture"):
+        with mock.patch.object(os, "rename", capture_claim):
+            result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+        assert len(capture) == 1 and capture[0].is_file(), capture
+        removed = tree.output / "payload"
+    elif variant == "after-output":
+        with at_tree_check(tree.checkout, removal_guard.RemovalPass.DELETE, stop):
+            result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+        removed = tree.output
+        canary(tree.output / "replacement")
+    else:
+        with stop_inside_checkout(tree.checkout, stop):
+            result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+        removed = tree.checkout / "landed.txt"
+        canary(tree.checkout / "new-work")
+    assert isinstance(result, purge.WorktreePurgePending), result
+    kept = (*fixture.keep_paths(tree), *capture)
+    before = tuple(map(contents, kept))
+    result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+    assert isinstance(result, purge.WorktreePurgePending), result
+    assert removed in result.removed, result
+    assert all(path in result.kept for path in capture), result
+    assert tuple(map(contents, kept)) == before
+    fixture.verify_survivors()
+
+
+def expect_report_without_lock_files(fixture: Fixture) -> None:
+    tree = fixture.tree
+    tree.claim.unlink()
+    roots = Path.home(), build_folders.build_root()
+    locks = tuple(sorted(path for root in roots for path in root.rglob("*.lock")))
+    kept = fixture.keep_paths(tree)
+    before = tuple(map(contents, kept))
+    result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REPORT)
+    assert result == purge.WorktreeWouldPurge(tree.checkout, tree.output, tree.entry), result
+    assert tuple(sorted(path for root in roots for path in root.rglob("*.lock"))) == locks
+    assert tuple(map(contents, kept)) == before
+    fixture.verify_survivors()
+
+
+class PurgeGit(Protocol):
+    def __call__(self, path: Path, *arguments: str, fetch: bool = False,
+                 accepted: tuple[int, ...] = (0,), input_text: str | None = None) -> str: ...
+
+
+def expect_staff_write_during_scan(fixture: Fixture) -> None:
+    tree = fixture.tree
+    lock = staff.record_path().with_name(f"{staff.record_path().name}.lock")
+    lock.touch()
+    checked: set[str] = set()
+    run = cast(PurgeGit, getattr(purge, "_git"))
+
+    def write_staff(seam: str) -> None:
+        with lock.open("r+") as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            label = fixture.root / f"staff-{seam}"
+            location = {"machine": remote.local_machine(), "path": str(label), "state": "present"}
+            with fixture.staff_path("proof", kind="producer", worktree=location):
+                assert str(label) in staff.record_path().read_text()
+            checked.add(seam)
+
+    def git_probe(path: Path, *arguments: str, fetch: bool = False, accepted: tuple[int, ...] = (0,),
+                  input_text: str | None = None) -> str:
+        if arguments[0] == "fetch":
+            write_staff("fetch")
+        return run(path, *arguments, fetch=fetch, accepted=accepted, input_text=input_text)
+
+    remove = cast(GuardRemove, getattr(removal_guard, "_remove"))
+
+    def scan_probe(target: removal_guard.CheckedCleanupPath, approval: removal_guard.ApprovedCleanup,
+                   account: Callable[[str, os.stat_result], None] | None, *,
+                   mode: removal_guard.RemovalPass = removal_guard.RemovalPass.DELETE) -> None:
+        if target.path == tree.checkout and mode is removal_guard.RemovalPass.CHECK:
+            write_staff("scan")
+        remove(target, approval, account, mode=mode)
+
+    with mock.patch.object(purge, "_git", git_probe), mock.patch.object(removal_guard, "_remove", scan_probe):
+        fixture.expect_purged(tree, fixture.checkpoint())
+    assert checked == {"fetch", "scan"}, checked
+
+
+def expect_report_checks_lease_after_fetch(fixture: Fixture) -> None:
+    tree = fixture.tree
+    run = cast(PurgeGit, getattr(purge, "_git"))
+    lock = tree.output.with_name(tree.output.name + ".lock")
+    lock.touch()
+    acquired = False
+    with ExitStack() as locks:
+        def fetch_then_lock(path: Path, *args: str, fetch: bool = False, accepted: tuple[int, ...] = (0,),
+                            input_text: str | None = None) -> str:
+            nonlocal acquired
+            result = run(path, *args, fetch=fetch, accepted=accepted, input_text=input_text)
+            if args[0] == "fetch" and not acquired:
+                with worktrees.move_lock(create=False):
+                    held = locks.enter_context(lock.open("r+"))
+                    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+            return result
+
+        with mock.patch.object(purge, "_git", fetch_then_lock):
+            fixture.expect_kept(purge.WorktreeInUse, f"folder lock held: {lock}", mode=purge.PurgeMode.REPORT)
+    assert acquired, "the fixture did not acquire the lease during fetch"
+
+
+def expect_pending_record_blocks_orphan_cleanup(fixture: Fixture) -> None:
+    tree = fixture.tree
+    shutil.rmtree(tree.output)
+    claim_lock = build_folders.build_folder_claim_lock
+    created = False
+
+    def stop() -> None:
+        raise InterruptedError("stop after saving the pending purge")
+
+    @contextmanager
+    def claim_after_pending(path: Path, root: Path, *, exclusive: bool,
+                            create: bool = True) -> Generator[int | None]:
+        nonlocal created
+        if path == tree.output and not created:
+            created = True
+            with at_final_check(stop, after_journal=True):
+                result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
+            assert isinstance(result, purge.WorktreePurgePending), result
+        with claim_lock(path, root, exclusive=exclusive, create=create) as held:
+            yield held
+
+    with mock.patch.object(build_folders, "build_folder_claim_lock", claim_after_pending):
+        removed = purge.remove_orphan_claim_locks(build_folders.build_root())
+    pending = tree.record_path.parent.parent / "purges" / tree.record_path.name
+    assert created and pending.is_file() and tree.claim.is_file(), removed
+    assert tree.claim not in removed, removed
+    fixture.verify_survivors()
+
+
 def expect_orphan_lock_cleanup(fixture: Fixture) -> None:
     root = build_folders.build_root()
     unit = fixture.tree.output.parent
@@ -587,7 +1038,7 @@ def expect_race(fixture: Fixture, scope: AbstractContextManager[None], before: l
     sidecars = tuple(base.with_suffix(".lock") for base in (tree.checkout, tree.output))
     sidecar_contents = tuple(map(contents, sidecars))
     with scope:
-        result = purge.purge_finished_worktree(tree.record, fixture.checkpoint())
+        result = purge.purge_finished_worktree(tree.record, fixture.checkpoint(), purge.PurgeMode.REMOVE)
     assert isinstance(result, purge.WorktreeNeedsReview), result
     assert result.reasons == (wanted,), result
     assert len(before) == 1, "the guard did not reach the fixture action once"
@@ -631,8 +1082,11 @@ def stop_inside_checkout(checkout: Path, stop: Callable[[], None]) -> Generator[
     checkout_status = checkout.stat()
 
     def unlink_entry(name: str, *, dir_fd: int | None = None) -> None:
-        if name == "target" and dir_fd is not None and os.path.samestat(os.fstat(dir_fd), checkout_status):
-            stop()
+        if name == "target" and dir_fd is not None:
+            parent = os.fstat(dir_fd)
+            captured = any(os.path.samestat(path.stat(), parent) for path in checkout.glob(".removal-*"))
+            if os.path.samestat(parent, checkout_status) or captured:
+                stop()
         unlink(name, dir_fd=dir_fd)
 
     with mock.patch.object(os, "unlink", unlink_entry):
@@ -650,18 +1104,19 @@ def expect_interrupted(fixture: Fixture, variant: str) -> None:
     def stop() -> None:
         raise InterruptedError(stopped)
 
-    if variant == "before":
+    if variant in ("before", "replaced"):
         scope = at_final_check(stop, after_journal=True)
         kept, removed = paths, ()
-    elif variant == "inside":
-        scope = stop_inside_checkout(tree.checkout, stop)
-        kept, removed = paths, (tree.checkout / "landed.txt",)
     else:
-        scope = at_tree_check(tree.output, removal_guard.RemovalPass.DELETE, stop)
-        kept = paths[1:]
-        removed = (*(tree.checkout / name for name in ("landed.txt", "target", "tracked.txt", ".git")), tree.checkout)
+        kept = tree.checkout, tree.entry
+        removed = (tree.output / ".worktree-output-token", tree.output / "payload", tree.output)
+        if variant == "inside":
+            scope = stop_inside_checkout(tree.checkout, stop)
+            removed = (*removed, tree.checkout / "landed.txt")
+        else:
+            scope = at_tree_check(tree.checkout, removal_guard.RemovalPass.DELETE, stop)
     with scope:
-        result = purge.purge_finished_worktree(tree.record, checkpoint)
+        result = purge.purge_finished_worktree(tree.record, checkpoint, purge.PurgeMode.REMOVE)
     assert result == purge.WorktreePurgePending(kept, (stopped,), removed), result
     pending = tree.record_path.parent.parent / "purges" / tree.record_path.name
     assert pending.is_file(), pending
@@ -724,6 +1179,78 @@ class PurgeWorktreeSandboxTests(unittest.TestCase):
         before = self.sandbox.outside.read_bytes()
         self.check_child(active.python("-c", PROVE, str(self.source), case, *variants))
         self.assertEqual(self.sandbox.outside.read_bytes(), before)
+
+    def test_uses_advertised_main_when_local_tracking_ref_is_stale(self) -> None:
+        self.prove("fresh-origin")
+
+    def test_preserves_local_files_in_uninitialized_submodule(self) -> None:
+        self.prove("submodule")
+
+    def test_preserves_commits_in_head_reflog_after_switching_back(self) -> None:
+        self.prove("detached-reflog")
+
+    def test_refuses_registration_entries_outside_the_allow_list(self) -> None:
+        self.prove("worktree-registration", "root-ref", "worktree-ref", "bisect", "rewritten", "log", "unknown")
+
+    def test_permits_fetch_head_and_landed_orig_head(self) -> None:
+        self.prove("permitted-registration")
+
+    def test_checks_old_commit_id_in_head_reflog(self) -> None:
+        self.prove("old-head-reflog")
+
+    def test_keeps_output_with_missing_changed_or_replaced_token(self) -> None:
+        self.prove("output-identity", "missing", "changed", "replaced")
+
+    def test_keeps_uncertain_allocations_after_either_sync_or_assignment_stop(self) -> None:
+        self.prove("allocation-stop", "target-sync", "source-sync", "save-assignment")
+
+    def test_refuses_mount_at_claim_directory(self) -> None:
+        mount = self.sandbox.build / ".build-claim-locks"
+        if sys.platform == "darwin":
+            self.prove_mac_mount(mount, "claims", case="claim-mount")
+        else:
+            self.sandbox.bind_source.mkdir()
+            self.prove("claim-mount", sandbox=replace(self.sandbox, bind_target=mount))
+
+    def test_keeps_file_replaced_after_final_stat(self) -> None:
+        self.prove("late-file")
+
+    def test_keeps_both_paths_when_output_changes_after_check(self) -> None:
+        self.prove("late-output")
+
+    def test_staff_assignment_lock_stops_removal(self) -> None:
+        self.prove("staff-held")
+        self.prove("late-staff")
+
+    def test_report_names_a_held_staff_lock(self) -> None:
+        self.prove("staff-held", "report")
+
+    def test_replay_keeps_a_new_claim_file(self) -> None:
+        self.prove("replay-claim", "new")
+
+    def test_replay_keeps_a_replaced_claim_file(self) -> None:
+        self.prove("replay-claim", "replaced")
+
+    def test_replay_reports_files_removed_before_interruption(self) -> None:
+        self.prove("replay-progress", "file")
+
+    def test_replay_reports_captured_claim_and_removals(self) -> None:
+        self.prove("replay-progress", "claim-capture", "sidecar-capture")
+
+    def test_replay_refuses_a_replacement_after_output_removal(self) -> None:
+        self.prove("replay-progress", "after-output")
+
+    def test_report_does_not_create_lock_files(self) -> None:
+        self.prove("report-locks")
+
+    def test_staff_can_write_during_git_fetch_and_tree_scan(self) -> None:
+        self.prove("staff-write")
+
+    def test_report_checks_lease_acquired_during_fetch(self) -> None:
+        self.prove("late-lease")
+
+    def test_orphan_cleanup_checks_pending_record_under_claim_lock(self) -> None:
+        self.prove("orphan-pending")
 
     def test_purges_clean_landed_worktree(self) -> None:
         self.prove("landed")
@@ -794,7 +1321,7 @@ class PurgeWorktreeSandboxTests(unittest.TestCase):
                     self.sandbox.bind_source.mkdir(exist_ok=True)
                     self.prove("mount", variant, sandbox=replace(self.sandbox, bind_target=mount))
 
-    def prove_mac_mount(self, mount: Path, variant: str) -> None:
+    def prove_mac_mount(self, mount: Path, variant: str, *, case: str = "mount") -> None:
         device = ToolFolderMountRemovalTests("test_does_not_follow_a_bind_mount_inside_the_leftover")
         local = self.sandbox.host_path(mount)
         local.mkdir(parents=True)
@@ -802,7 +1329,10 @@ class PurgeWorktreeSandboxTests(unittest.TestCase):
         _ = device.disk_image("create", "-size", "16m", "-fs", "HFS+", "-layout", "NONE",
                               "-type", "UDIF", str(image))
         with device.attach_image(image, local):
-            self.prove("mount", variant)
+            if case == "mount":
+                self.prove(case, variant)
+            else:
+                self.prove(case)
 
     @unittest.skipUnless(sys.platform == "darwin", "requires the macOS mount table")
     def test_keeps_both_paths_when_mac_mount_table_is_unreadable(self) -> None:
