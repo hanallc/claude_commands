@@ -1645,6 +1645,8 @@ def promote_targets(destinations: production_doc.NoPromotion | production_doc.Pr
         published = promotion.publish_legacy_main(source, tip, install)
     else:
         published = promotion.publish(approval, source, branch, tip, install)
+    # The merge gate run of this exact commit counts for main red results only now that the push succeeded.
+    gate.record_pushed_main(source, published.sha)
     if not local_only:
         finish_promotion_targets(destinations, source=source, label=label, result=published)
     return published
