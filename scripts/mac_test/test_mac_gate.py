@@ -377,6 +377,15 @@ class MacGateTests(unittest.TestCase):
         self.assertEqual(result, 'The Mac run exceeded 0.2 seconds after it started')
         self.assertEqual((self.root / 'cleaned').read_text(), 'cleaned')
 
+    def test_failed_run_keeps_its_full_output_in_the_run_log(self) -> None:
+        for case, kept in (('refused', 'Read the Mac queue settings\nmac queue: the Mac settings are invalid\n'),
+                           ('timeout', f'mac_gate_started={mac_gate.ATTEMPT_PREFIX}')):
+            with self.subTest(case=case), redirect_stderr(StringIO()) as errors:
+                result = self.run_case(case, module_job('one'))
+                assert isinstance(result, str), result
+                self.assertIn('Mac queue output:\n', errors.getvalue())
+                self.assertIn(kept, errors.getvalue())
+
     def test_queue_refusal_reports_the_last_nonblank_line(self) -> None:
         self.assertEqual(self.run_case('refused', module_job('one')),
                          'The Mac queue call ended with status 2: mac queue: the Mac settings are invalid')

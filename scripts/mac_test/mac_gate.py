@@ -708,8 +708,8 @@ def run_remote(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limi
             with process:
                 try:
                     output = read_queue_output(process, folder)
-                except subprocess.TimeoutExpired:
-                    stop_queue_call(process)
+                except subprocess.TimeoutExpired as expired:
+                    keep_queue_output(cast(bytes, expired.output) + stop_queue_call(process))
                     raise
                 except BaseException:
                     with suppress(ProcessLookupError):
@@ -722,9 +722,11 @@ def run_remote(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limi
             cleanup_error = queue_cleanup_error(lines, folder)
             _ = guest_status.seek(0)
             if was_cancelled or (status and not (cleanup_error and guest_status.read() == b'0\n')):
+                keep_queue_output(output)
                 return queue_failure(lines, folder, status, cancelled=was_cancelled)
             results = [line.removeprefix(RESULT_PREFIX) for line in lines if line.startswith(RESULT_PREFIX)]
             if len(results) != 1:
+                keep_queue_output(output)
                 if status:
                     return queue_failure(lines, folder, status, cancelled=False)
                 return 'The Mac returned no unique gate result'
@@ -758,7 +760,7 @@ def read_queue_output(process: subprocess.Popen[bytes], folder: Path) -> str:
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not readiness.poll(remaining * 1000):
-                raise subprocess.TimeoutExpired(process.args, MAC_TIME_LIMIT_S)
+                raise subprocess.TimeoutExpired(process.args, MAC_TIME_LIMIT_S, output=bytes(received))
         chunk = os.read(output, 65536)
         if not chunk:
             break
@@ -767,16 +769,23 @@ def read_queue_output(process: subprocess.Popen[bytes], folder: Path) -> str:
     return received.decode('utf-8', errors='replace')
 
 
-def stop_queue_call(process: subprocess.Popen[bytes]) -> None:
+def stop_queue_call(process: subprocess.Popen[bytes]) -> bytes:
     """Stop the queue call as a cancel does, so it runs its cleanup, removes its receipts and returns its place."""
     with suppress(ProcessLookupError):
         process.send_signal(signal.SIGINT)
     try:
-        _ = process.communicate(timeout=MAC_TIME_LIMIT_S)
+        rest, _ = process.communicate(timeout=MAC_TIME_LIMIT_S)
     except BaseException:
         with suppress(ProcessLookupError):
             process_group.send_process_group(process.pid, signal.SIGKILL)
         raise
+    return rest
+
+
+def keep_queue_output(output: str | bytes) -> None:
+    """Write the full output of a failed Mac run to stderr, which the caller's run log keeps."""
+    text = output.decode('utf-8', errors='replace') if isinstance(output, bytes) else output
+    print(f'Mac queue output:\n{text}', end='' if text.endswith('\n') else '\n', file=sys.stderr, flush=True)
 
 
 def queue_cleanup_error(lines: list[str], folder: Path) -> str:
