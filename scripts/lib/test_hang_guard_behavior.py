@@ -6,11 +6,13 @@ from contextlib import redirect_stderr
 import io
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import cast, override
 import unittest
 from unittest.mock import patch
@@ -18,7 +20,7 @@ from unittest.mock import patch
 from scripts.lib import process_group, test_hang_guard
 
 
-HAS_PROC = Path("/proc/uptime").is_file()
+HAS_PROC = sys.platform == "linux"
 
 
 def write_process_stat(entry: Path, parent: int, group: int, started_ticks: int) -> None:
@@ -130,11 +132,21 @@ except FixtureHang as error:
         self.addCleanup(child.wait)
         self.addCleanup(child.kill)
         written = io.StringIO()
-        with redirect_stderr(written):
-            test_hang_guard.write_process_tree("hung fixture")
+        parent = next(line.split()[1] for line in Path("/proc/self/status").read_text().splitlines()
+                      if line.startswith("PPid:"))
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            _ = (proc / "uptime").write_text(f"{time.clock_gettime(time.CLOCK_BOOTTIME)} 0\n")
+            for pid in (os.getpid(), child.pid):
+                entry = proc / str(pid)
+                entry.mkdir()
+                for name in ("stat", "cmdline", "io"):
+                    _ = shutil.copyfile(Path("/proc") / str(pid) / name, entry / name)
+            with patch.object(test_hang_guard, "PROC_ROOT", proc), redirect_stderr(written):
+                test_hang_guard.write_process_tree("hung fixture")
         lines = written.getvalue().splitlines()
         self.assertIn("hung fixture: process tree", lines[0])
-        self.assertEqual(lines[1].split()[:2], [str(os.getpid()), str(os.getppid())])
+        self.assertEqual(lines[1].split()[:2], [str(os.getpid()), parent])
         self.assertIn(f"  {child.pid} {os.getpid()} ", written.getvalue())
         self.assertTrue(any(line.endswith("sleep 60") for line in lines))
 
@@ -194,7 +206,7 @@ except FixtureHang as error:
             _ = (proc / "uptime").write_text("120.0 0.0\n", encoding="ascii")
             root.mkdir()
             foreign.mkdir()
-            write_process_stat(root, os.getppid(), os.getpgrp(), 100)
+            write_process_stat(root, 1, os.getpgrp(), 100)
             write_process_stat(foreign, 1, int(foreign.name), 100)
             _ = (root / "cmdline").write_bytes(b"owned\0command")
             _ = (root / "io").write_text("syscw: 17\n", encoding="ascii")
@@ -230,7 +242,7 @@ except FixtureHang as error:
             _ = (proc / "uptime").write_text("120.0 0.0\n", encoding="ascii")
             root.mkdir()
             writer.mkdir()
-            write_process_stat(root, os.getppid(), os.getpgrp(), 100)
+            write_process_stat(root, 1, os.getpgrp(), 100)
             write_process_stat(writer, 1, int(writer.name), 100)
             write_pipe_descriptor(root, "0", "pipe:[42]", os.O_RDONLY)
             write_pipe_descriptor(writer, "1", "pipe:[42]", os.O_WRONLY)
@@ -249,13 +261,13 @@ except FixtureHang as error:
             root = proc / str(os.getpid())
             _ = (proc / "uptime").write_text("120.0 0.0\n", encoding="ascii")
             root.mkdir()
-            write_process_stat(root, os.getppid(), os.getpgrp(), 100)
+            write_process_stat(root, 1, os.getpgrp(), 100)
             _ = (root / "cmdline").write_bytes(b"original process")
             _ = (root / "io").write_text("syscw: 17\n", encoding="ascii")
 
             def replace_owner(path: Path) -> bytes:
                 command = read_bytes(path)
-                write_process_stat(root, os.getppid(), os.getpgrp(), 200)
+                write_process_stat(root, 1, os.getpgrp(), 200)
                 _ = (root / "io").write_text("syscw: 81\n", encoding="ascii")
                 return command
 
@@ -276,7 +288,7 @@ except FixtureHang as error:
             leader, parent, child = (root_pid + offset for offset in (1, 2, 3))
             _ = (proc / "uptime").write_text("120.0 0.0\n", encoding="ascii")
             for pid, ppid, group, command in (
-                (root_pid, os.getppid(), os.getpgrp(), b"root"),
+                (root_pid, 1, os.getpgrp(), b"root"),
                 (leader, root_pid, leader, b"group leader"),
                 (parent, leader, leader, b"original parent"),
                 (child, parent, leader, b"apparent child"),
