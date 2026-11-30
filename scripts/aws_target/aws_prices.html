@@ -48,6 +48,15 @@ td.cheapest, tbody tr:hover td.cheapest { background: var(--cheapest); color: va
   box-shadow: inset 0 0 0 2px var(--mark-edge); }
 td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(--dearest-ink); font-weight: 700;
   box-shadow: inset 0 0 0 2px var(--mark-edge); }
+#price-table .amount-edit { display: inline-flex; gap: 4px; margin-left: 6px; vertical-align: middle; }
+#price-table .amount-edit button { font: inherit; font-size: 0.8rem; line-height: 1.2; color: var(--ink); cursor: pointer;
+  background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; }
+#price-table .amount-edit button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+#price-table .amount-edit button:focus-visible, #price-table td.wanted input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#price-table .amount-edit svg { width: 13px; height: 13px; vertical-align: -2px; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
+#price-table td.wanted input { width: 6ch; font: inherit; text-align: right; color: var(--ink); background: var(--card);
+  border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px; }
 .ban { width: 14px; height: 14px; vertical-align: -2px; fill: none; stroke: var(--ink-3); stroke-width: 2;
   stroke-linecap: round; stroke-linejoin: round; }
 #price-table .edge { border-left: 1px solid var(--line); }
@@ -152,6 +161,7 @@ __PAGE_TITLE__
   <h2>Prices and quotas</h2>
   <p class="note" id="gpu-quota-summary" hidden></p>
   <div id="price-table"></div>
+  <p class="note" id="amount-status" role="status" hidden></p>
   <p class="note" id="quota-request-note" hidden></p>
   <p class="note" id="gpu-gate-note" hidden>GPU types have no gate runs.</p>
   <p class="legend">
@@ -207,6 +217,10 @@ const query = new URLSearchParams(location.search);
 let shown = new Set(data.regions);
 const measures = new Set(query.has("show") ? query.get("show").split(",") : SHOW.map(([key]) => key));
 let types = query.get("types") === "gpu" ? "gpu" : "standard";
+// The saved request amounts of the user; nothing goes to AWS. While the wanted column is open for edits,
+// amountDrafts maps each region of the selected types to the text in its field.
+const QUOTA_AMOUNTS_PATH = "/console/aws/quota-amounts";
+let amountDrafts = null;
 // By default the price table hides a region with no Spot offer for any type.
 let offeredOnly = query.get("offers") !== "all";
 const savedScope = query.get("runs");
@@ -219,19 +233,31 @@ function element(tag, text, className) {
   return node;
 }
 
-// The lucide "ban" icon marks a type that the region does not sell.
-function banIcon() {
-  const icon = document.createElementNS(SVG, "svg");
-  icon.setAttribute("viewBox", "0 0 24 24");
-  icon.setAttribute("class", "ban");
-  icon.setAttribute("role", "img");
-  icon.setAttribute("aria-label", NOT_SOLD);
-  for (const [tag, attributes] of [["circle", { cx: 12, cy: 12, r: 10 }], ["path", { d: "M4.929 4.929 19.07 19.071" }]]) {
+function icon(shapes, className, label) {
+  const node = document.createElementNS(SVG, "svg");
+  node.setAttribute("viewBox", "0 0 24 24");
+  if (className) node.setAttribute("class", className);
+  if (label) {
+    node.setAttribute("role", "img");
+    node.setAttribute("aria-label", label);
+  } else node.setAttribute("aria-hidden", "true");
+  for (const [tag, attributes] of shapes) {
     const shape = document.createElementNS(SVG, tag);
     for (const [name, value] of Object.entries(attributes)) shape.setAttribute(name, String(value));
-    icon.appendChild(shape);
+    node.appendChild(shape);
   }
-  return icon;
+  return node;
+}
+
+// The lucide "ban" icon marks a type that the region does not sell.
+function banIcon() {
+  return icon([["circle", { cx: 12, cy: 12, r: 10 }], ["path", { d: "M4.929 4.929 19.07 19.071" }]], "ban", NOT_SOLD);
+}
+
+// The lucide "pencil" icon opens the wanted column for edits.
+function pencilIcon() {
+  return icon([["path", { d: "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" }],
+               ["path", { d: "m15 5 4 4" }]]);
 }
 
 function remembered(key) {
@@ -501,6 +527,104 @@ function priceCell(row, source, rowIndex, column, className, marks) {
   return row.appendChild(cell);
 }
 
+function savedAmount(region) {
+  return data.quota_amounts?.[types]?.[region];
+}
+
+// The saved amount wins; an open AWS request with another amount shows beside it.
+function wantedText(region, request) {
+  const saved = savedAmount(region);
+  if (saved === undefined) return request?.wanted ?? "—";
+  const aws = leadingNumber(request?.wanted);
+  return aws !== null && aws !== saved ? `${saved} (AWS ${aws})` : String(saved);
+}
+
+function wantedCell(region, request) {
+  const cell = element("td", undefined, "n wanted");
+  if (!amountDrafts) {
+    cell.textContent = wantedText(region, request);
+    return cell;
+  }
+  const field = cell.appendChild(element("input"));
+  field.type = "text";
+  field.inputMode = "numeric";
+  field.autocomplete = "off";
+  field.placeholder = leadingNumber(request?.wanted) ?? "";
+  field.setAttribute("aria-label", `wanted vCPUs, ${region}`);
+  field.value = amountDrafts.get(region) ?? "";
+  field.addEventListener("input", () => {
+    field.value = field.value.replace(/[^0-9]/g, "");
+    amountDrafts.set(region, field.value);
+  });
+  field.addEventListener("keydown", event => { if (event.key === "Enter") void saveAmounts(); });
+  return cell;
+}
+
+function showAmountStatus(text) {
+  const status = document.getElementById("amount-status");
+  status.textContent = text;
+  status.hidden = !text;
+}
+
+function editAmounts() {
+  const quota = data.quotas[types === "gpu" ? 1 : 0];
+  amountDrafts = amountDrafts ? null
+    : new Map(quota.rows.map(([region]) => [region, String(savedAmount(region) ?? "")]));
+  showAmountStatus("");
+  updatePriceFilters();
+}
+
+async function saveAmounts() {
+  const group = {};
+  for (const [region, text] of amountDrafts) {
+    if (!text) continue;
+    const vcpus = Number(text);
+    if (!Number.isInteger(vcpus) || vcpus < 1) {
+      showAmountStatus(`Use a whole number of 1 or more for ${region}.`);
+      return;
+    }
+    group[region] = vcpus;
+  }
+  const amounts = {standard: {}, gpu: {}, ...data.quota_amounts, [types]: group};
+  try {
+    const access = await fetch(QUOTA_AMOUNTS_PATH, {cache: "no-store"});
+    const {token, reason} = await access.json();
+    if (!access.ok) throw new Error(reason);
+    const response = await fetch(QUOTA_AMOUNTS_PATH, {method: "POST",
+      headers: {"Content-Type": "application/x-www-form-urlencoded"},
+      body: new URLSearchParams({token, amounts: JSON.stringify({version: 1, amounts})})});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.reason);
+    data.quota_amounts = result.amounts;
+    amountDrafts = null;
+    showAmountStatus("");
+  } catch (error) {
+    showAmountStatus(error?.message || "The amounts were not saved.");
+    return;
+  }
+  updatePriceFilters();
+}
+
+// One pencil opens every wanted cell for edits; Save keeps all of them at once.
+function amountControls() {
+  const box = element("span", undefined, "amount-edit");
+  const stop = event => event.stopPropagation();
+  const pencil = box.appendChild(element("button"));
+  pencil.type = "button";
+  pencil.title = amountDrafts ? "Close without saving" : "Edit wanted";
+  pencil.setAttribute("aria-label", pencil.title);
+  pencil.setAttribute("aria-pressed", String(Boolean(amountDrafts)));
+  pencil.appendChild(pencilIcon());
+  pencil.addEventListener("click", event => { stop(event); editAmounts(); });
+  if (amountDrafts) {
+    const save = box.appendChild(element("button", "Save"));
+    save.type = "button";
+    save.addEventListener("click", event => { stop(event); void saveAmounts(); });
+  }
+  for (const control of box.children) control.addEventListener("keydown", stop);
+  return box;
+}
+
 function pricesAndQuotas(quota, spot, sources, rows, requests) {
   const wrap = element("div", undefined, "scroll");
   const grid = element("table");
@@ -517,14 +641,16 @@ function pricesAndQuotas(quota, spot, sources, rows, requests) {
   const values = new Map([
     ["region", regionOf],
     ["quota", index => leadingNumber(quota.rows[index][1])],
-    ["wanted", index => leadingNumber(requests[regionOf(index)]?.wanted)],
+    ["wanted", index => savedAmount(regionOf(index)) ?? leadingNumber(requests[regionOf(index)]?.wanted)],
     ["request", index => requests[regionOf(index)]?.request ?? null],
     ["request age", index => ageHours(requests[regionOf(index)]?.age)],
   ]);
   for (const [key] of values) {
     const className = {region: "", quota: "n edge region-quota", request: ""}[key] ?? "n";
     const name = key === "quota" ? quota.headers[1] : key;
-    priceHeader(top, name, key === "quota" ? "vCPUs" : "", className, key).rowSpan = grouped ? 2 : 1;
+    const header = priceHeader(top, name, key === "quota" ? "vCPUs" : "", className, key);
+    header.rowSpan = grouped ? 2 : 1;
+    if (key === "wanted") header.appendChild(amountControls());
   }
   typeHeaders.forEach((header, offset) => {
     const type = offset + 2;
@@ -553,7 +679,7 @@ function pricesAndQuotas(quota, spot, sources, rows, requests) {
     const request = requests[region];
     const state = element("td", request?.request ?? "not measured", "quota-request");
     if (request?.detail) state.title = request.detail;
-    row.append(element("td", request?.wanted ?? "—", "n"), state, element("td", request?.age ?? "—", "n"));
+    row.append(wantedCell(region, request), state, element("td", request?.age ?? "—", "n"));
     for (let type = 2; type < quota.headers.length; type++) {
       sources.forEach(({table, marks}, position) => {
         priceCell(row, table, index, table === quota ? type : type - 1, position ? "n" : "n edge", marks);
@@ -763,6 +889,7 @@ for (const [key, label] of SHOW) showChips.appendChild(button(label, "measure", 
 }));
 for (const [key, label] of TYPES) typesChips.appendChild(button(label, "types", key, value => {
   types = value;
+  amountDrafts = null;
   updatePriceFilters();
 }));
 offersChip.appendChild(button("only with offers", "offers", "only", () => {

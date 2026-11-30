@@ -21,7 +21,7 @@ from pathlib import Path
 from statistics import median
 from typing import Literal, NotRequired, TypedDict
 
-from scripts.aws_target import cloud_gate, config as aws_config, console_help, ledger, quota_requests, run_cost, spend as aws_spend, spot_table
+from scripts.aws_target import cloud_gate, config as aws_config, console_help, ledger, quota_amounts, quota_requests, run_cost, spend as aws_spend, spot_table
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import read_step_names
@@ -266,6 +266,8 @@ class PageData(TypedDict):
     # Every region a table shows, for the region filter.
     regions: list[str]
     region_names: dict[str, str]
+    # The request amounts the user saved on the page, by type group and region.
+    quota_amounts: quota_amounts.Amounts
     snapshot: list[SnapshotLine]
     prices: list[TableRowsData]
     placement_scores: TableData
@@ -579,7 +581,8 @@ GATE_SWITCH_ON = aws_config.AwsOn()
 def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
               placement_readings: Sequence[ledger.SpotPlacementReading] = (), *,
               launch_records: Sequence[Mapping[str, object]] = (), settled_notes: Sequence[str] = (),
-              gate_switch: aws_config.AwsSwitch = GATE_SWITCH_ON) -> PageData:
+              gate_switch: aws_config.AwsSwitch = GATE_SWITCH_ON,
+              saved_amounts: quota_amounts.Amounts | None = None) -> PageData:
     # The billed hours table can add a region that is no longer a candidate.
     placement = placement_score_table(tuple(read.region for read in tables.regions), placement_readings, now)
     regions = {row[0] for row in placement.rows} | tables.hours.checked_regions
@@ -600,6 +603,7 @@ def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
         'settled_notes': list(settled_notes),
         'regions': sorted(regions, key=region_filter_key),
         'region_names': {region: AWS_REGION_NAMES[region] for region in regions if region in AWS_REGION_NAMES},
+        'quota_amounts': saved_amounts or quota_amounts.empty(),
         'snapshot': [{'region': region, 'text': text} for region, text in tables.snapshot_rows],
         'prices': [table_rows_data(table) for table in tables.prices],
         'placement_scores': table_data(placement),
@@ -703,8 +707,14 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
     values = cloud_gate.settings()
     gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, values, configuration)
     tables = spot_table.spot_tables(directory, now, settings_path=settings_path, gate_pricing=gate_pricing)
+    try:
+        saved_amounts = quota_amounts.read(directory)
+    except (OSError, ValueError) as error:
+        print(f'aws_page: saved quota request amounts unavailable: {error}', file=sys.stderr)
+        saved_amounts = None
     data = page_data(tables, spend, now, placement, launch_records=gate_pricing.launch_records,
-                     settled_notes=settled_amount_notes(watched), gate_switch=aws_config.aws_switch(values))
+                     settled_notes=settled_amount_notes(watched), gate_switch=aws_config.aws_switch(values),
+                     saved_amounts=saved_amounts)
     comparisons = run_cost.gate_comparisons(directory, now, values, configuration, gate_pricing=gate_pricing)
     gate_time_price = table_data(gate_time_price_table(comparisons))
     regions = sorted(set(data['regions']).union(row[0] for row in gate_time_price['rows']), key=region_filter_key)

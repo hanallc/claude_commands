@@ -1389,6 +1389,12 @@ The user approved the combined table on 2026-11-18.
    The next three columns show the requested vCPUs, request state, and request age.
    A region without an open request shows a dash in those columns.
    A request that AWS closed does not show (user, 2026-11-30).
+   The user tracks a request amount on the page (user, 2026-11-30, List L927). Nothing goes to AWS.
+   One pencil in the wanted header opens every wanted cell for edits; Save keeps all of them at once.
+   A field takes whole numbers of 1 or more; an empty field removes the amount.
+   The console saves the amounts in `quota-request-amounts.json` in the AWS state folder, then publishes the page.
+   The file holds `{"version": 1, "amounts": {"standard": {region: vCPUs}, "gpu": {...}}}`.
+   A saved amount wins in the cell. An open AWS request with another amount shows beside it, as `256 (AWS 300)`.
 3. Each type header includes its vCPU count.
    When multiple values show, each type groups the Spot (USD/h), Gate (USD), or Fit (boxes) columns.
    Fit divides the region quota by the type's vCPU count and rounds down.

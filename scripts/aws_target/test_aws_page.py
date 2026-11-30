@@ -543,6 +543,49 @@ class AwsCombinedTableTests(PageCostFixture):
           "Each row shows the AWS region name");
 """, no_offer='eu-west-1')
 
+    def test_one_pencil_opens_every_wanted_cell_and_save_keeps_whole_numbers(self) -> None:
+        gpu = {'state': 'requested', 'requested_vcpus': '32', 'created_at': '2026-01-11T10:00:00Z',
+               'updated_at': '2026-01-15T10:00:00Z', 'status': 'CASE_OPENED'}
+        self.run_browser_checks('?types=gpu&show=quota', """
+    const rows = () => [...document.querySelectorAll("#price-table tbody tr")];
+    const wanted = region => rows().find(row => row.cells[0].firstChild.textContent === region).cells[2];
+    const pencil = () => document.querySelector("#price-table .amount-edit button");
+    const save = () => [...document.querySelectorAll("#price-table .amount-edit button")].find(node => node.textContent === "Save");
+    check(wanted("eu-west-1").textContent === "32" && !save(), "Before an edit the cell shows the open AWS request");
+    data.quota_amounts = {standard: {}, gpu: {"eu-west-1": 40}};
+    drawPrices();
+    check(wanted("eu-west-1").textContent === "40 (AWS 32)", "A saved amount never hides another AWS amount");
+    data.quota_amounts = {standard: {}, gpu: {}};
+    const sent = [];
+    window.fetch = async (path, options) => {
+      if (options?.method !== "POST") return {ok: true, json: async () => ({token: "fixture"})};
+      const body = new URLSearchParams(options.body);
+      sent.push(JSON.parse(body.get("amounts")));
+      return {ok: true, json: async () => ({amounts: sent.at(-1).amounts})};
+    };
+    pencil().click();
+    check(rows().every(row => row.cells[2].querySelector("input")) && save(), "One pencil opens every cell");
+    check(wanted("eu-west-1").querySelector("input").placeholder === "32", "The field hints the AWS amount");
+    const field = wanted("us-east-1").querySelector("input");
+    field.value = "2x56";
+    field.dispatchEvent(new Event("input"));
+    check(field.value === "256", "A field keeps only digits");
+    save().click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    check(sent.length === 1 && JSON.stringify(sent[0]) === JSON.stringify(
+      {version: 1, amounts: {standard: {}, gpu: {"us-east-1": 256}}}), "Save sends every field of the group");
+    check(wanted("us-east-1").textContent === "256" && !save(), "After Save the cells show the saved amounts");
+    pencil().click();
+    wanted("us-east-1").querySelector("input").value = "0";
+    wanted("us-east-1").querySelector("input").dispatchEvent(new Event("input"));
+    save().click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    check(sent.length === 1 && document.querySelector("#amount-status").textContent
+          === "Use a whole number of 1 or more for us-east-1.", "Zero is refused before a send");
+""", quota_history=(
+            {'region': 'eu-west-1', 'standard': {'state': 'no_request'}, 'gpu': gpu},
+        ))
+
     def test_default_table_marks_and_shared_filters(self) -> None:
         self.run_browser_checks('?prices=cost', """
     check(scope === null && scopeCosts().scope === "gate", "The default scope shows gate prices");

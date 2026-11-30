@@ -56,7 +56,7 @@ from zoneinfo import ZoneInfo
 from xml.etree import ElementTree
 
 
-from scripts.aws_target import aws_page, machines_page
+from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.accounts import login_sittings
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
@@ -16393,6 +16393,33 @@ addEventListener('DOMContentLoaded', async () => {
                     status, _ = self.post(console_tune.PAGE_PATH, urlencode(fields), origin=sent_origin)
                     self.assertEqual(status, 403)
             publish.assert_not_called()
+
+    def test_aws_quota_amounts_save_needs_the_token_and_writes_whole_numbers(self) -> None:
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        origin = f"http://127.0.0.1:{self.port}"
+        document = {"version": 1, "amounts": {"standard": {"eu-north-1": 256, "eu-south-2": 256}, "gpu": {}}}
+        form = {"amounts": json.dumps(document)}
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(quota_amounts, "configured_directory", return_value=folder),
+              patch.object(aws_page, "publish_configured", return_value=0) as publish):
+            token_reply = self.request(serve.QUOTA_AMOUNTS_PATH)
+            token = cast(dict[str, str], json.loads(token_reply.body))["token"]
+            for sent_origin, fields in (("", {**form, "token": token}), (origin, {**form, "token": "wrong"})):
+                with self.subTest(origin=sent_origin):
+                    status, _ = self.post(serve.QUOTA_AMOUNTS_PATH, urlencode(fields), origin=sent_origin)
+                    self.assertEqual(status, 403)
+            broken = {"version": 1, "amounts": {"standard": {"eu-north-1": 25.5}, "gpu": {}}}
+            status, _ = self.post(serve.QUOTA_AMOUNTS_PATH,
+                                  urlencode({"amounts": json.dumps(broken), "token": token}), origin=origin)
+            self.assertEqual(status, 400)
+            self.assertFalse((folder / quota_amounts.FILE_NAME).exists())
+            publish.assert_not_called()
+            status, body = self.post(serve.QUOTA_AMOUNTS_PATH, urlencode({**form, "token": token}), origin=origin)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), {"amounts": document["amounts"]})
+            self.assertEqual(quota_amounts.read(folder), document["amounts"])
+            publish.assert_called_once_with()
 
     def test_console_tune_reports_live_value_after_publish_failure_and_refusal(self) -> None:
         key = "faster_box_max_cost_ratio"
