@@ -5192,21 +5192,28 @@ class ProcessRunUseTests(unittest.TestCase):
 class ProcessMemoryTests(unittest.TestCase):
 
     def test_scope_membership_reads_a_deep_tree_without_recursion(self) -> None:
+        # The tree has two levels for each frame left under the recursion limit, so a recursive reader fails.
+        frames_left = 60
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             leaf = root
-            for _level in range(520):
+            for _level in range(2 * frames_left):
                 _ = (leaf / "cgroup.procs").write_text("")
                 leaf /= "d"
                 leaf.mkdir()
             _ = (leaf / "cgroup.procs").write_text("123\n")
-            membership = gate.ScopeMembershipPass()
-            self.assertEqual(membership.read(root), {123})
-            with (patch.object(Path, "read_text", side_effect=AssertionError("membership read twice")),
-                  patch.object(Path, "iterdir", side_effect=AssertionError("directory listed twice"))):
-                self.assertEqual(membership.read(root / "d"), {123})
-            _ = (leaf / "cgroup.procs").write_text("234\n")
-            self.assertEqual(gate.ScopeMembershipPass().read(leaf), {234})
+            limit = sys.getrecursionlimit()
+            sys.setrecursionlimit(len(inspect.stack(0)) + frames_left)
+            try:
+                membership = gate.ScopeMembershipPass()
+                self.assertEqual(membership.read(root), {123})
+                with (patch.object(Path, "read_text", side_effect=AssertionError("membership read twice")),
+                      patch.object(Path, "iterdir", side_effect=AssertionError("directory listed twice"))):
+                    self.assertEqual(membership.read(root / "d"), {123})
+                _ = (leaf / "cgroup.procs").write_text("234\n")
+                self.assertEqual(gate.ScopeMembershipPass().read(leaf), {234})
+            finally:
+                sys.setrecursionlimit(limit)
 
     def test_tree_counts_resident_bytes_and_records_swap_separately(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

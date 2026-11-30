@@ -38,7 +38,8 @@ class TemporaryHoldTest(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.holders = self.root / "holders"
         targets = self.root / "build_targets.conf"
-        _ = targets.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+        _ = targets.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                               + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         self.enterContext(mock.patch.dict(os.environ, {
             "HOME": str(self.root),
             "BUILD_HOLD_DIR": str(self.holders),

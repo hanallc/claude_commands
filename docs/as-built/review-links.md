@@ -660,6 +660,7 @@ The console shell inlines the icons and makes no CDN, font, script, or styleshee
 
 Hover over a running local Hana nextest step with a program memory trace to see Compile and Test charts.
 The charts show program memory without file cache.
+On a viewport 900 px or wider, the tooltip is 36rem wide, and each chart fills its width at the normal text size.
 Blue shows this run, and purple shows the latest whole run with the same build shape.
 Each chart has its own elapsed time axis and a dashed line for the phase reserve when known.
 The Compile chart scales this run to the past run's time axis and labels the scale.
@@ -1383,8 +1384,10 @@ The mark is `waiting` after Ask question and `done` after Approve or Send feedba
 
 Hana console, Accounts (`/console/accounts.html`) shows the accounts board.
 The console lists it as **Accounts**, with the Lucide `users` icon.
-The **Moves** section precedes the Accounts table.
-The section reads batch progress from `~/.local/state/accounts/move-progress/`.
+The **Moves** card precedes the Accounts table when a move is in progress or an earlier move exists.
+The card reads batch progress from `~/.local/state/accounts/move-progress/`.
+The page shows progress only while a move is in progress.
+**Earlier moves** appears when at least one batch has ended.
 A progress record stores the initiator, cause, target, start time, and member order.
 Each member result keeps the requested account. An unknown account shows as moving in the Now line.
 The Now line shows which members move now.
@@ -1395,9 +1398,11 @@ A refusal without named members omits the unit list, count, and progress bar.
 It distinguishes members already on the target from moved members.
 It shows that a member stopped only when the result confirms the stop.
 **Earlier moves** includes the three newest ended batches and any interrupted batches.
-The holder note uses `move.stuck_seconds` in `config/shutdown.conf`.
+The holder note appears in the progress and the earlier result.
+The note uses `move.stuck_seconds` in `config/shutdown.conf`.
 The note uses "task" when the command does not identify the type of task.
-The page preserves open move details during refresh.
+Each refresh adds or removes move sections as their content changes.
+The page preserves open move details that still exist.
 The writer saves the current batch with each result and saves the full batch at the end.
 The page offers retry when the member is off the target account and no operation holds it.
 The page uses the board's local session read to check the account, including sessions outside counted roles.
@@ -1455,6 +1460,9 @@ When the record has no usable email, the title says **No email in the login reco
 **Fable left** follows **left** and shows the cached weekly Fable percent for Claude accounts.
 It is empty for Codex accounts. It shows a dash for a Claude account when the cache has no current Fable window.
 The role swatch column is between **role** and **next**.
+At desktop widths, the Accounts card can extend to the right of the main column.
+The **empty at**, **role**, and **credits** cells can wrap to keep **enabled** visible.
+On a phone, the table scrolls inside the card.
 After **next**, **weekly reset** shows the weekly reset time.
 A running account uses green. This includes a Claude account with an unassigned session.
 Claude accounts with weekly quota left use green. Codex accounts use green when current quota or enabled credits permit work.
@@ -1475,7 +1483,8 @@ Claude accounts show a dash in **resets**.
 Select a named header or press Enter to sort.
 The dot and swatch headers have no sort control.
 The arrow sits before a right-aligned label and after a left-aligned label.
-The arrow uses the column gap without adding to the table width.
+On desktop, **enabled** reserves space for its arrow inside the column.
+The other arrows use the column gap without adding to the table width.
 The column gap and arrow scale with the root font size.
 The viewer's sort choice stays through refreshes.
 The Models card below the accounts table uses the same sort controls.
@@ -1763,17 +1772,18 @@ If a save fails, the List reads the item's current tags.
 The editor shows a save error only for the latest edit.
 
 Parked includes items with an active park, no unread answer, and no open Go request.
-Needs me includes each item with an unread answer or an open Go request.
+Needs me includes items that need nate's attention for an unread answer or an open Go request.
 It also includes each unparked item with an unread delivery release.
-Producer answering includes other unparked items with an open question.
-It also includes question items with an open follow-up.
+Producer answering includes each unparked item with an open question that waits for the producer.
+This applies in every state except Closed, including Repaired and Scheduled.
+It also applies to unparked question items with an open follow-up.
 The Producer selection limits which items the chip shows and counts.
 Producer answering uses the Show value `producer-answering`.
 Saved links with `waiting-answer` or `morty-answering` select Producer answering.
 Needs me also includes unparked items in Waiting for nate or Delivered with no open question.
 Working includes other unparked items in New or Working.
 Blocked includes other unparked items in Blocked or Paused.
-Scheduled includes items in the Scheduled state.
+Scheduled includes the other items in the Scheduled state.
 All includes every open item, including parked items and Done items.
 The State cell shows the parking end time or delivery condition under the saved state.
 An unread item shows a dot, and the total counts the unread items.
@@ -2544,7 +2554,8 @@ The page title is The Studio.
 The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
 The Tag and Owner chips follow the Producer picture tabs.
-Search sits on the right after the Owner chips and before the Show chips.
+Search sits at the right of the picture tabs when the row has room.
+Search moves below the tabs on phones and in short desktop views.
 The Top priority band follows these filters and scrolls with the page.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
@@ -2741,6 +2752,7 @@ If the asker tries to close it outside **Working**, the List says “Close a que
 **Tell** sends to the question owner. **Ask question** sends to the recipient named in the form.
 When the recipients differ, each button names its recipient.
 The browser keeps those words until it receives confirmation of the save.
+If Studio confirms a refusal, it keeps the draft and says that the words were not sent.
 The saved request keeps one delivery record so a retry sends the same words only once.
 The List checks question state changes when it saves the item.
 The Park control for a Working question shows the parking choices and omits the schedule fields.
@@ -3695,6 +3707,11 @@ If the server cannot write the undone mark, the Undo answers 503 and the send st
 A page can read a result again until the sweep deletes it, 10 minutes after the send.
 A New item that waited through a restart gets the stale token answer. The Studio shows it.
 Other pages load a new token and send again, with a new Undo time.
+Studio checks the signed keeper, item and request before it accepts an Undo hold.
+At release, the server uses the hold ID to commit the saved Studio request.
+The release uses the token check from hold admission.
+It still checks the current item state and action requirements.
+Studio refreshes a form that uses an expired key and keeps its draft.
 The `.review-link-` prefix keeps the folder private: a GET of a saved request gets 404.
 An undo needs the console host and origin, as other POST requests do.
 
