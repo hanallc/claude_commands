@@ -473,7 +473,12 @@ def _signal_frozen_builds_slice(
 
 def stop_builds_slice(run_slice: process_stop.RunSliceIdentity, grace: float, kill_grace: float) -> None:
     """Stop a Builds run through its verified slice and refuse protected work."""
-    if process_stop.slice_has_ended(run_slice):
+    _stop_builds_slice_processes(run_slice, grace, kill_grace)
+    process_stop.stop_gate_controllers(run_slice)
+
+
+def _stop_builds_slice_processes(run_slice: process_stop.RunSliceIdentity, grace: float, kill_grace: float) -> None:
+    if process_stop.slice_processes_end_by(run_slice, time.monotonic()):
         return
     path = process_stop.CGROUP_ROOT / Path(run_slice["path"]).relative_to("/")
     directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -482,10 +487,10 @@ def stop_builds_slice(run_slice: process_stop.RunSliceIdentity, grace: float, ki
         if (identity.st_dev, identity.st_ino) != (run_slice["device"], run_slice["inode"]):
             raise process_stop.SliceStopFailed("the run slice identity changed")
         _ = _signal_frozen_builds_slice(directory, signal.SIGTERM, grace)
-        if process_stop.slice_ends_by(run_slice, time.monotonic() + grace):
+        if process_stop.slice_processes_end_by(run_slice, time.monotonic() + grace):
             return
         checked = _signal_frozen_builds_slice(directory, signal.SIGKILL, kill_grace)
-        if process_stop.slice_ends_by(run_slice, time.monotonic() + kill_grace):
+        if process_stop.slice_processes_end_by(run_slice, time.monotonic() + kill_grace):
             return
         if late_members := _slice_member_pids(directory) - checked:
             raise BuildsSliceProcessSurvived(f"Still running after Kill: pid {min(late_members)}")

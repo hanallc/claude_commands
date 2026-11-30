@@ -426,7 +426,8 @@ def record_gate_controller_cleanup() -> None:
         atomic_file.write_text_atomic(record.with_suffix(".clean"), invocation + "\n", new_file_mode=0o600)
 
 
-def _stop_gate_controllers(run_slice: RunSliceIdentity) -> None:
+def stop_gate_controllers(run_slice: RunSliceIdentity) -> None:
+    """Stop the registered AWS controllers after the local processes end."""
     failures: list[str] = []
     for path in _gate_controller_records(run_slice["unit"]):
         try:
@@ -616,11 +617,15 @@ def _term_slice(directory: int, scope: RunSliceIdentity) -> None:
             continue
 
 
-def slice_ends_by(scope: RunSliceIdentity, deadline: float) -> bool:
+def slice_processes_end_by(scope: RunSliceIdentity, deadline: float) -> bool:
+    """Wait for the kernel to report that the run slice has no processes."""
     with suppress(_SliceRemoved), _slice_events(scope) as (_, descriptor):
-        if not _slice_ends_on(scope, descriptor, deadline):
-            return False
-    return not _gate_controller_records(scope["unit"])
+        return _slice_ends_on(scope, descriptor, deadline)
+    return True
+
+
+def slice_ends_by(scope: RunSliceIdentity, deadline: float) -> bool:
+    return slice_processes_end_by(scope, deadline) and not _gate_controller_records(scope["unit"])
 
 
 def _wait_slice_event(descriptor: int, seconds: float) -> None:
@@ -641,7 +646,7 @@ def _slice_ends_on(scope: RunSliceIdentity, descriptor: int, deadline: float) ->
 def stop_slice(run_slice: RunSliceIdentity, grace: float, kill_grace: float) -> None:
     """Send TERM, then kill the slice if it stays populated through the grace period."""
     _stop_slice_processes(run_slice, grace, kill_grace)
-    _stop_gate_controllers(run_slice)
+    stop_gate_controllers(run_slice)
 
 
 def _stop_slice_processes(run_slice: RunSliceIdentity, grace: float, kill_grace: float) -> None:
