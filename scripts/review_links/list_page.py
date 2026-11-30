@@ -3107,10 +3107,12 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-closed-keys="{html.escape(json.dumps([entry.key for entry in closed]), quote=True)}"'
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
                + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=picture_tabs)
+               + '<div class="studio-search">'
+               + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
+               + '</div>'
                + '<div data-record-filters>'
                + tag_filter(tag_totals, tag_all_count, selection.tags)
                + record_table.chip_row('Owner', owner_chips, owner_selected, encode_values=True)
-               + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
                + '</div>'
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
@@ -4491,7 +4493,20 @@ function sizeListColumns(){
  content.style.setProperty('--list-next-step-width',nextStepWidth+'px');
 }
 addEventListener('resize',sizeListColumns);
+const wideStudio=matchMedia('(width > 640px) and (height > 500px)');
+function alignStudioSearch(){
+ const tabs=content.querySelector('.studio-tabs .record-filter-row>div');
+ const search=content.querySelector('.studio-search .record-filter-words');
+ const count=tabs.children.length;
+ const tabWidth=tabs.firstElementChild?.offsetWidth ?? 0;
+ const gap=parseFloat(getComputedStyle(tabs).columnGap);
+ const reserve=parseFloat(getComputedStyle(search).getPropertyValue('--studio-search-gap'));
+ const width=count*tabWidth+Math.max(0,count-1)*gap+search.offsetWidth+reserve;
+ content.toggleAttribute('data-studio-inline-search',wideStudio.matches && count>0 && width<=content.clientWidth);
+}
+addEventListener('resize',alignStudioSearch);
 function bindListControls(){
+ alignStudioSearch();
  bindListTags();
  const ownerNames=content.querySelectorAll('.list-owner-name');
  ownerNameWidth=0;

@@ -2545,7 +2545,8 @@ The page title is The Studio.
 The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
 The Tag and Owner chips follow the Producer picture tabs.
-Search sits on the right after the Owner chips and before the Show chips.
+Search sits at the right of the picture tabs when the row has room.
+Search moves below the tabs on phones and in short desktop views.
 The Top priority band follows these filters and scrolls with the page.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
