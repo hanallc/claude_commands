@@ -372,6 +372,10 @@ Reduced motion stops the loader icon.
 `page_frame.createPageRefresh` owns the refresh timers, visibility handling, failures and status drawing.
 Each loader checks the request identity before it changes content.
 An older response cannot replace a newer response.
+Studio, List, Review, Changes, Questions, Investigations, Accounts, and Images pause a refresh while the focused text field receives letters.
+The refresh waits before the request and before the page update.
+`page_typing_quiet_seconds` in `config/review_links.conf` sets the quiet time to two seconds.
+The latest refresh continues when the quiet time ends.
 Accounts and List read their rendered page at `page_refresh_seconds` intervals.
 Review checks the snapshot version at that interval.
 It requests the compact index only when the version changes.
@@ -2255,6 +2259,7 @@ The form disables its action controls while the request runs.
 An unread update shows a dot and marks the navigation entry as new.
 The navigation key includes the record ID and update time.
 The page uses `page_refresh_seconds` and the shared refresh helper.
+The List keeps its save and dialog guards when the typing guard releases a refresh.
 A refresh retains the search text, selection, focus, open item, and filters.
 An older response cannot replace a newer response.
 Phone layouts show each row as a card.

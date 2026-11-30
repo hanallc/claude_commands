@@ -1119,14 +1119,18 @@ async function submit(event) {
   }
 }
 const sending = () => [...pictureStates.values()].some(state => state.active);
-async function refresh(_supersede=false,current=()=>true) {
+async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   if (sending()) return;
   const own = ++refreshRequest;
   const isCurrent = () => own === refreshRequest && !sending() && current();
   try {
     const response = await fetch(location.pathname, {cache: 'no-store'});
     if (!response.ok) throw new Error('HTTP ' + response.status);
-    const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+    const markup = await response.text();
+    const pause = pauseForTyping();
+    if (pause) await pause;
+    if (!current()) return;
+    const page = new DOMParser().parseFromString(markup, 'text/html');
     const fresh = page.querySelector('[data-images]');
     if (!isCurrent()) return;
     if (!fresh) throw new Error('The page has no image list.');

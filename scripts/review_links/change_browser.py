@@ -1339,14 +1339,18 @@ function applyHeldPage(){
  if(field && !field.closest('section').hidden){field.focus({preventScroll:true});field.setSelectionRange(...selection);}
  window.scrollTo({left,top,behavior:'instant'});pageRefresh.restart();
 }
-async function refreshPage(supersede=false,current=()=>true){
+async function refreshPage(supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(activeLoads && !supersede) return;
  const request=++newestRequest;
  activeLoads=true;
  try{
   const response=await fetch(location.href,{cache:'no-store'});
   if(!response.ok) throw new Error('HTTP '+response.status);
-  const page=new DOMParser().parseFromString(await response.text(),'text/html');
+  const markup=await response.text();
+  const pause=pauseForTyping();
+  if(pause) await pause;
+  if(!current()) return;
+  const page=new DOMParser().parseFromString(markup,'text/html');
   const fresh=page.querySelector('[data-review-content]');
   if(request!==newestRequest || !current()) return;
   if(!fresh) throw new Error('The page has no review list.');

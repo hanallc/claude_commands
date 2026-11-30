@@ -5844,7 +5844,7 @@ function retainOpenStudioQuestion(item,next){
  offerStudioQuestionUpdate(item,latest);
  return true;
 }
-async function refresh(_supersede=false,current=()=>true){
+async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(listOverlayBlocksRefresh()) return;
  if(saving || document.querySelector('.list-schedule-dialog[open]') || parkPickerBlocksRefresh()) return;
  const signal=listRequestSignal();
@@ -5857,12 +5857,18 @@ async function refresh(_supersede=false,current=()=>true){
  const response=await fetch(location.pathname+query,{cache:'no-store',signal});
  if(!response.ok) throw new Error('HTTP '+response.status);
  void linkedReviewSaveReports.flush();
- const page=new DOMParser().parseFromString(await response.text(),'text/html');
+ const markup=await response.text();
+ const beforeParse=pauseForTyping();
+ if(beforeParse) await beforeParse;
+ if(!current()) return;
+ const page=new DOMParser().parseFromString(markup,'text/html');
  const fresh=page.querySelector('[data-list]');
  if(!fresh) throw new Error('The page has no list.');
  const facts=pageRefreshFacts(page);
  decodeListKeys(fresh);
  await tableView.settled();
+ const beforeApply=pauseForTyping();
+ if(beforeApply) await beforeApply;
  if(saving || document.querySelector('.list-schedule-dialog[open]') || parkPickerBlocksRefresh() || listOverlayBlocksRefresh() || !current()) return;
  const item=tableView.openItem;
  if(!_supersede && document.activeElement?.closest('[data-studio-question-card]') &&

@@ -1361,12 +1361,16 @@ function keepStepFocus(){
 function creditSwitches(label){
  return [...view.querySelectorAll('[data-credit-account]')].filter(button=>button.dataset.creditAccount===label);
 }
-async function refresh(supersede=false,current=()=>true) {
+async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   if (hold()) return;
   const request = ++newestRequest;
   const response = await fetch(location.pathname, {cache: 'no-store'});
   if (!response.ok) throw new Error('HTTP ' + response.status);
-  const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+  const markup = await response.text();
+  const pause = pauseForTyping();
+  if (pause) await pause;
+  if (!current()) return;
+  const page = new DOMParser().parseFromString(markup, 'text/html');
   const fresh = page.querySelector('[data-accounts]');
   if (request !== newestRequest || !current() || hold()) return;
   if (!fresh) throw new Error('The page has no accounts.');

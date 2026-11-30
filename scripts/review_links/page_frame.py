@@ -356,6 +356,9 @@ def title(text: str, page: str, *, status_companion: str = "", frozen_controls: 
                "renderLimit": settings.number("status.render_limit_seconds"),
                "readingDelay": settings.number("status.reading_delay_seconds"),
                "ageLimit": settings.number(f"status.{status_page}.age_limit_seconds"), "zone": str(user_zone())}
+    if status_page in {"list", "review", "accounts", "images"}:
+        options["typingQuietSeconds"] = conf.read_or_repository("review_links").value(
+            "page_typing_quiet_seconds", lambda value: float(conf.decimal(value)), default=2.0)
     icons = ''.join(f'<span data-status-icon="{state}"' + ('' if state == 'Reading' else ' hidden')
                     + '>' + icon_svg(icon) + '</span>' for state, icon in (
                         ('Live', 'radio'), ('Reading', 'loader-circle'), ('Late', 'clock-alert'),
@@ -602,6 +605,22 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  const options=line ? JSON.parse(line.dataset.statusOptions) : {};
  const hidden=()=>document.visibilityState!=='visible' || window.frameElement?.hidden===true;
  const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const quietTime=(options.typingQuietSeconds || 0)*1000;
+ const textField=field=>field?.isContentEditable ||
+  (!field?.readOnly && !field?.disabled && (field?.tagName==='TEXTAREA' ||
+   field?.tagName==='INPUT' && /^(text|search|email|tel|url|password|number)$/.test(field.type)));
+ let lastLetter=-Infinity;
+ if(quietTime>0) document.addEventListener('input',event=>{
+  if(event.data && (event.inputType==='insertText' || event.inputType==='insertCompositionText') &&
+   textField(event.target)) lastLetter=performance.now();
+ },true);
+ const typingDelay=()=>textField(document.activeElement) ? quietTime-(performance.now()-lastLetter) : 0;
+ async function waitUntilQuiet(delay,current){
+  do{
+   await new Promise(resolve=>setTimeout(resolve,Math.ceil(delay)));
+   delay=typingDelay();
+  }while(delay>0 && current());
+ }
  let last=null,failure='',reading=false,busy='';
  let request=0,active=false,started=0,pending=null,timer,clock,delay;
  let trip=null,state='',nextAt=0;
@@ -644,15 +663,24 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  async function refresh(supersede=false){
   if(hidden()){draw();return;}
   if(active && !supersede) return;
-  const own=++request,began=performance.now();active=true;started=began;
-  clearTimeout(delay);if(!last) reading=true;
-  delay=setTimeout(()=>{if(own===request){reading=true;draw();}},options.readingDelay*1000);
-  draw();
+  const own=++request,current=()=>own===request;
+  const pauseForTyping=()=>{
+   const remaining=typingDelay();
+   if(remaining>0 && current()) return waitUntilQuiet(remaining,current);
+  };
+  active=true;clearTimeout(delay);
   try{
-   const value=await load(supersede,()=>own===request);
-   if(own===request && value) await present(value,began,own);
+   const pause=pauseForTyping();
+   if(pause) await pause;
+   if(!current() || hidden()) return;
+   const began=performance.now();started=began;
+   if(!last) reading=true;
+   delay=setTimeout(()=>{if(current()){reading=true;draw();}},options.readingDelay*1000);
+   draw();
+   const value=await load(supersede,current,pauseForTyping);
+   if(current() && value) await present(value,began,own);
   }catch(error){failed(error,own);}
-  finally{if(own===request){active=false;clearTimeout(delay);reading=false;draw();}}
+  finally{if(current()){active=false;clearTimeout(delay);reading=false;draw();}}
  }
  function abandon(){
   request++;active=false;clearTimeout(delay);reading=false;pending=null;draw();
