@@ -870,6 +870,33 @@ def repair_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, repaired:
 
 
 MARK_READ_CLOSES_QUESTION = "Mark read closes this question."
+WORK_ITEM_ACTION_PREFIX = "work-item-"
+WORK_ITEM_LINES: dict[the_list.WorkItemKind, str] = {
+    the_list.WorkItemKind.BUG: "Something is wrong; fix it.",
+    the_list.WorkItemKind.ENHANCEMENT: "Make something better.",
+    the_list.WorkItemKind.INVESTIGATION: "Find out and report.",
+    the_list.WorkItemKind.PROPOSAL: "Suggest a plan to approve.",
+    the_list.WorkItemKind.EFFICIENCY: "Make it faster or cheaper.",
+}
+
+
+def work_item_action(kind: the_list.WorkItemKind) -> str:
+    return WORK_ITEM_ACTION_PREFIX + kind.value.lower()
+
+
+def work_item_kind(action: str) -> the_list.WorkItemKind | None:
+    return next((kind for kind in the_list.WorkItemKind if work_item_action(kind) == action), None)
+
+
+def work_item_menu(number: int) -> str:
+    """Offer each work kind for an answered question item."""
+    choices = ''.join(f'<button role="menuitem" name="action" value="{work_item_action(kind)}">'
+                      + f'<b>{kind.value}</b><span>{html.escape(line)}</span></button>'
+                      for kind, line in WORK_ITEM_LINES.items())
+    return ('<div class="work-item-menu" data-work-item-menu>'
+            + '<button type="button" aria-haspopup="menu" aria-expanded="false" data-work-item-toggle>'
+            + 'Make it a work item ▾</button><div role="menu" hidden>'
+            + f'<p>Item {number} keeps its number and your words.</p>{choices}</div></div>')
 FEEDBACK_FORM = '<form method="post" data-feedback-form onsubmit="return false"'
 
 
@@ -893,7 +920,8 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                 + signed_form_fields(entry, secret, ask_signature=signature) + '<input type="hidden" name="until" value="">'
                 + review_page.words_field(field, "words", 4, maxlength=10000)
                 + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
-                + ask + f'<button {tooltip}name="action" value="read">Mark read</button></div></form>')
+                + ask + f'<button {tooltip}name="action" value="read">Mark read</button>'
+                + work_item_menu(entry.item.number) + '</div></form>')
     read = ('<button name="action" value="read">Mark read</button>'
             if (not question and isinstance(entry.item.unread_since, datetime)
                 or the_list.question_can_mark_read(entry.item, unread_answers)) else '')
@@ -2371,6 +2399,9 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     elif action in ("unlink-item", "undo-unlink-item"):
         changed_item = the_list.save_related_item_action(keeper, identity, the_list.PageRequest(request, action, words))
         delivery = change_page.NoMessageDelivery()
+    elif (kind := work_item_kind(action)) is not None:
+        changed_item = the_list.make_work_item(keeper, identity, kind, source=the_list.PAGE_SOURCE)
+        delivery = change_page.NoMessageDelivery()
     elif action == "read":
         read_edit = the_list.mark_read_edit(keeper, identity, source=the_list.PAGE_SOURCE, update=prefix.seen_update,
                                            page_request=the_list.PageRequest(request, "read", words))
@@ -3572,6 +3603,13 @@ font-weight:600;cursor:pointer}
 }
 .list-table[data-park-overflow],.list-table tbody[data-park-overflow]{overflow:visible}
 .list-tell{display:flex;justify-content:flex-end;align-items:center;gap:10px;flex-wrap:wrap}
+.work-item-menu{position:relative}
+.work-item-menu>[role=menu]{position:absolute;right:0;bottom:calc(100% + 6px);z-index:10;min-width:330px;padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--card);box-shadow:0 6px 20px #0006}
+.work-item-menu>[role=menu] p{margin:4px 8px 6px;color:var(--ink-2);font-size:13px}
+.work-item-menu [role=menuitem]{display:grid;grid-template-columns:110px 1fr;gap:8px;width:100%;padding:7px 8px;border:0;border-radius:5px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.work-item-menu [role=menuitem]:is(:hover,:focus-visible){background:color-mix(in srgb,var(--ink) 8%,transparent)}
+.work-item-menu [role=menuitem] b{font-weight:600}
+.work-item-menu [role=menuitem] span{color:var(--ink-2)}
 .list-tell [value="tell"]{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
 .list-tell button:disabled{opacity:.45;cursor:default}.list-tell [data-send-status]{margin-left:0}
 [data-action-words-retries]{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:8px}
@@ -6887,6 +6925,30 @@ document.addEventListener('submit',event=>{
  event.preventDefault();
  if(!hiddenListControl(event.target)) void submitTitleEditor(event.target);
 });
+// The work item menu opens from its button and closes on a choice, Escape or a click outside it.
+function setWorkItemMenu(menu,open){
+ const toggle=menu.querySelector('[data-work-item-toggle]');
+ toggle.setAttribute('aria-expanded',String(open));
+ menu.querySelector('[role=menu]').hidden=!open;
+}
+document.addEventListener('click',event=>{
+ const target=event.target instanceof Element ? event.target : null;
+ const toggle=target?.closest('[data-work-item-toggle]');
+ for(const menu of document.querySelectorAll('[data-work-item-menu]'))
+  if(!toggle || !menu.contains(toggle)) setWorkItemMenu(menu,false);
+ if(toggle){
+  const menu=toggle.closest('[data-work-item-menu]');
+  setWorkItemMenu(menu,toggle.getAttribute('aria-expanded')!=='true');
+ }
+});
+// The capture phase runs before the card's Escape handler, so Escape closes only the menu.
+document.addEventListener('keydown',event=>{
+ const menu=event.target instanceof Element && event.target.closest('[data-work-item-menu]');
+ if(!menu || event.key!=='Escape' || menu.querySelector('[role=menu]').hidden) return;
+ event.preventDefault();
+ setWorkItemMenu(menu,false);
+ menu.querySelector('[data-work-item-toggle]').focus();
+},true);
 document.addEventListener('keydown',event=>{
  const form=event.target.closest('[data-title-editor]');
  if(!form || event.key!=='Escape' || event.isComposing || form.hidden) return;

@@ -3505,6 +3505,7 @@ class QuestionMove(Enum):
     FOLLOW_UP = "ask a follow-up"
     READ = "mark read"
     ASKER_CLOSE = "asker closes"
+    MAKE_WORK_ITEM = "make it a work item"
     OTHER = "ordinary item action"
 
 
@@ -3520,6 +3521,8 @@ _QUESTION_TRANSITIONS: frozenset[QuestionTransition] = frozenset({
     (QuestionItemKind.FROM_NATE, ItemState.CLOSED, QuestionMove.FILE, ItemState.ANSWERED),
     *((kind, ItemState.WORKING, QuestionMove.REPLY, ItemState.ANSWERED) for kind in QuestionItemKind),
     *((kind, ItemState.ANSWERED, QuestionMove.FOLLOW_UP, ItemState.WORKING) for kind in QuestionItemKind),
+    *((kind, state, QuestionMove.MAKE_WORK_ITEM, ItemState.WORKING) for kind in QuestionItemKind
+      for state in (ItemState.NEW, ItemState.WAITING_FOR_NATE, ItemState.ANSWERED)),
     *((QuestionItemKind.TO_NATE, state, QuestionMove.FILE, target)
       for state in (ItemState.NEW, ItemState.WAITING_FOR_NATE, ItemState.WORKING, ItemState.ANSWERED)
       for target in (ItemState.WAITING_FOR_NATE, ItemState.WORKING, ItemState.CLOSED)),
@@ -4528,7 +4531,9 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             if follow is not None:
                 entries.extend(follow(item, changed, moment))
             stays_unread = unread(changed) if callable(unread) else unread
-            keep_reply_update = (not reads_question and isinstance(item.native_question, NativeQuestionItem)
+            # A question made a work item drops its unread mark with its question kind.
+            keep_reply_update = (not reads_question and question_move is not QuestionMove.MAKE_WORK_ITEM
+                                 and isinstance(item.native_question, NativeQuestionItem)
                                  and bool(unread_answer_ids(item)))
             unread_since = (item.unread_since if tags_only or keep_reply_update and not stays_unread
                             else moment if stays_unread else NoTimestamp.UNSET)
@@ -5908,6 +5913,51 @@ def add_tag(keeper: staff.StaffId, identity: str, tag: Tag, *, source: str,
 def remove_tag(keeper: staff.StaffId, identity: str, tag: Tag, *, source: str,
                assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED) -> ListItem:
     return _change_tags(keeper, identity, tag, remove=True, source=source, assigned_to=assigned_to)
+
+
+class WorkItemKind(StrEnum):
+    """The kinds of work a question item can become."""
+
+    BUG = "Bug"
+    ENHANCEMENT = "Enhancement"
+    INVESTIGATION = "Investigation"
+    PROPOSAL = "Proposal"
+    EFFICIENCY = "Efficiency"
+
+
+# These kinds use the tags of the items moved from their Review sources (List 758, 759 and 760).
+WORK_ITEM_TAGS: dict[WorkItemKind, Tag] = {
+    WorkItemKind.INVESTIGATION: Tag("investigation"),
+    WorkItemKind.PROPOSAL: Tag("proposal"),
+    WorkItemKind.EFFICIENCY: Tag("efficiency"),
+}
+# Bug and Enhancement items name their kind first in the title, as New item files them.
+WORK_ITEM_TITLE_KINDS = (WorkItemKind.BUG, WorkItemKind.ENHANCEMENT)
+QUESTION_TITLE_PREFIX = "Question: "
+
+
+def work_item_title(title: str, kind: WorkItemKind) -> str:
+    """Keep the words of the question title and name a Bug or Enhancement first."""
+    words = title.removeprefix(QUESTION_TITLE_PREFIX)
+    return f"{kind.value}: {words}" if kind in WORK_ITEM_TITLE_KINDS else words
+
+
+def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, source: str) -> ListItem:
+    """Make an open question item a Working item of the kind; it keeps its number, words and log."""
+    def edit(item: ListItem, _: datetime) -> ListItem:
+        if not isinstance(item.question_kind, QuestionItemKind):
+            raise ListError("Only a question item can become a work item.")
+        if item.state is ItemState.CLOSED:
+            raise ListError("This question is closed.")
+        tag = WORK_ITEM_TAGS.get(kind)
+        tags = item.tags if tag is None or tag in item.tags else (*item.tags, tag)
+        return replace(item, title=work_item_title(item.title, kind), state=ItemState.WORKING,
+                       native_question=NoQuestionItem.ORDINARY, keyless_question_kind=NoQuestionItem.ORDINARY, tags=tags)
+
+    # The edit logs the tag change after this entry.
+    return _change(keeper, identity, edit,
+                   lambda item: FieldChange("Updated", {"title": item.title, "state": item.state}), source,
+                   unread=False, question_move=QuestionMove.MAKE_WORK_ITEM).item
 
 
 def park(keeper: staff.StaffId, identity: str, until: Parking, *, source: str,

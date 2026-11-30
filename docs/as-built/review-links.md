@@ -2821,6 +2821,13 @@ A link to another number leaves the reserved destination in use.
 The fallback preserves the route for recovery if the keeper returns before the claim.
 The pending delivery marker remains if row verification or fallback saving fails.
 A reply to the native question or a Studio follow-up changes the item from **Working** to **Answered**.
+An **Answered** question item shows **Make it a work item ▾** after **Mark read**.
+The menu lists Bug, Enhancement, Investigation, Proposal and Efficiency.
+A choice keeps the item number, its words and its log.
+The item becomes an ordinary item in **Working**, and its unread mark clears.
+Bug and Enhancement put the kind before the title, for example `Bug: <title>`.
+Investigation, Proposal and Efficiency add the tag of the same name.
+The save sends no message. `the_list.make_work_item` refuses a closed item and an item that is not a question.
 An open follow-up in **Working** keeps the item under **Producer answering** until it gets a reply.
 A sent question that waits for its first reply also stays under **Producer answering**.
 A closed staff question with an open follow-up files in **Working**.
