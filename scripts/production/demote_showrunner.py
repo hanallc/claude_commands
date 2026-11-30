@@ -20,8 +20,8 @@ from scripts.accounts import accounts
 from scripts.herdr import herdr_types
 from scripts.herdr import herdr, pane_launch
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.production import add_unit, production_lifecycle, promote_showrunner, session_staff, showrunners, staff, transfer_unit, unit_config, unit_lookup, update_registration
-from scripts.production.production_doc import DEMOTED, EnrolledPaths, Production, Refusal, read_new_production, read_production
+from scripts.production import add_unit, production_lifecycle, promote_showrunner, showrunners, staff, transfer_unit, unit_config, unit_lookup, update_registration
+from scripts.production.production_doc import DEMOTED, EnrolledPaths, Production, Refusal, read_production
 from scripts.agents import pane_record, remote, stop_resume
 from scripts.whoami.account import named_account_environment
 
@@ -61,18 +61,16 @@ def check_units(child: Production, record: staff.StaffSnapshot) -> None:
     live = [row.name for row in rows if not isinstance(row.worktree, staff.RemovedWorktree)]
     if live:
         raise Refusal(f"{child.name}: live units: {', '.join(live)}")
-    resolver = session_staff.RowResolver(record)
     unmerged: list[str] = []
     for row in rows:
-        try:
-            branch = production_lifecycle.unit_branch(row, resolver)
-            if not isinstance(branch, session_staff.Branch):
-                print(f"anomaly: {row.name}: {' '.join(branch.reason.splitlines())}", file=sys.stderr)
-                continue
-            if production_lifecycle.branch_merge_state(child, branch.name) is production_lifecycle.BranchMergeState.UNMERGED:
-                unmerged.append(branch.name)
-        except (OSError, ValueError, production_lifecycle.LifecycleStop) as error:
-            print(f"anomaly: {row.name}: {' '.join(str(error).splitlines())}", file=sys.stderr)
+        evidence = production_lifecycle.retirement_branches(child, row)
+        unmerged.extend(branch.name for branch in evidence.branches
+                        if branch.state is production_lifecycle.BranchMergeState.UNMERGED)
+        unknown = (*evidence.unreadable_records, *(branch.reason for branch in evidence.branches
+                   if branch.state is production_lifecycle.BranchMergeState.UNKNOWN))
+        if unknown:
+            reason = " ".join(". ".join(unknown).splitlines())
+            print(f"anomaly: {row.name}: {reason}", file=sys.stderr)
     if unmerged:
         raise Refusal(f"{child.name}: unmerged branches: {', '.join(unmerged)}")
 
@@ -220,7 +218,8 @@ def restore(path: Path) -> int:
         result = stop_resume.stop(source.current_session)
         if not isinstance(result, (stop_resume.Stopped, stop_resume.NotRunning)):
             return 1
-        _ = staff.change_director(source.id, staff.ShowrunnerRole(source.name, source.parent.id, source.doc))
+        _ = staff.change_director(source.id, staff.ShowrunnerRole(source.name, source.parent.id, source.doc,
+                                                                 source.showrunner_log))
         for identity in cast(list[str], fields["directors"]):
             _ = staff.move(staff.StaffId(identity), staff.ReportsTo(source.id))
         entry = pane_record.resume_launch(cast(pane_launch.PaneLaunch, fields["launch"]))
@@ -238,13 +237,13 @@ def restore(path: Path) -> int:
     return 0
 
 
-def finish_demotion(child: staff.StaffRow, doc: Path, parent: Production, plan: Path) -> None:
+def finish_demotion(child: Production, parent: Production, plan: Path) -> None:
     """Remove the completed production's schedule and commit its ended document."""
-    production = read_new_production(doc, child.name).for_owner(child)
+    doc = child.doc
     lines = doc.read_text(encoding="utf-8").splitlines()
     if not any(line.startswith("> **Status: ended") for line in lines):
         status = DEMOTED.format(date=datetime.now(parent.zone).date().isoformat(), child=child.name,
-                                parent=parent.name, plan=plan.relative_to(production.checkout))
+                                parent=parent.name, plan=plan.relative_to(child.checkout))
         for index, line in enumerate(lines):
             if line.startswith("> **Status:"):
                 lines[index] = status
@@ -253,8 +252,8 @@ def finish_demotion(child: staff.StaffRow, doc: Path, parent: Production, plan: 
             lines[1:1] = ["", status]
         write_text_atomic(doc, "\n".join(lines) + "\n")
     if not staff.declares_merge_checkout(lines):
-        _ = add_unit.commit_paths(production, [doc], f"production({child.name}): record the completed demotion")
-    update_registration.remove_updates(child)
+        _ = add_unit.commit_paths(child, [doc], f"production({child.name}): record the completed demotion")
+    update_registration.remove_updates(child.owner)
 
 
 def apply(request: Demotion, path: Path, fields: dict[str, object]) -> int:
@@ -300,7 +299,7 @@ def apply(request: Demotion, path: Path, fields: dict[str, object]) -> int:
         transfer_unit.place_unit(request.child.name, transfer_unit.UnitTransfer(row, request.parent.owner, request.parent, row.name))
         save(path, fields, Step.PLACED)
     if completed < Step.CLEANED:
-        finish_demotion(request.child.owner, request.child.doc, request.parent, request.plan)
+        finish_demotion(request.child, request.parent, request.plan)
         save(path, fields, Step.CLEANED)
     path.unlink()
     print(f"{request.child.name} is now a unit of {request.parent.name}")

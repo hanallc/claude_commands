@@ -201,12 +201,16 @@ def gate_copy_command(command: Sequence[str]) -> list[str]:
     return arguments
 
 
-def gate_step_command(command: list[str], folder: Path, targets: tuple[str, ...], locks: tuple[int, ...]) -> list[str]:
-    """Place a gate in its prepared checkout and keep its environment and lease."""
+def gate_step_command(command: list[str], folder: Path, locks: tuple[int, ...]) -> list[str]:
+    """Place a gate in its prepared checkout and keep its environment and lease.
+
+    gate-step reads the configured targets itself: names passed here would ask the queue
+    for named machines, which only a showrunner can do (List 845).
+    """
     scripts = Path(__file__).resolve().parents[1]
     start = gate_program_start(command)
     return [*command[:start], str(scripts / "lib/py"), str(scripts / "copies/copies.py"), "gate-step",
-            "--repo", str(folder.resolve()), "--targets", ",".join(targets),
+            "--repo", str(folder.resolve()),
             *(word for fd in locks for word in ("--lease-fd", str(fd))),
             "--", *command[start:]]
 
@@ -308,7 +312,7 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
                      "--repo", str(folder.resolve()), "--commit", merge_head, "--",
                      *gate_copy_command(command[start:])]
     elif targets:
-        submitted = gate_step_command(command, folder, targets, locks)
+        submitted = gate_step_command(command, folder, locks)
     try:
         if targets:
             return run_gate_step_command(submitted, folder, locks)

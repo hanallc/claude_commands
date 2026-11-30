@@ -52,8 +52,7 @@ Launch, resume, account move, rename, and compaction select the command from thi
   Launchers use the run's existing transport pin.
   Pane assignments reuse an idle or resumable worker in role-number order.
   Dispatch reads the transcript before submission and completes on the matching `DONE <dispatch id>` reply.
-  Retire, wrap, and promote stop workers and retain their rows and conversations for restore.
-  Only worker end or permanent unit removal deletes worker rows.
+  Wrap and promote stop workers and keep their rows and conversations for restore.
 - **Reviewer** — a unit's read-only worker, role `review`.
   Its native conversation retains context across phases and plans.
   Its standing instructions are in `config/review/code.md`.
@@ -94,7 +93,6 @@ The showrunner staff row gives its path. The row's `name` is the production name
 - **Parent production:** <path to parent production doc> — style productions only:
   the hand-off destination and the doc used to merge hand-offs while a root
 - **Merge checkout:** <absolute integration worktree path> — enrolled productions only
-- **Log:** <repo-relative path> — git-excluded; one line per event
 - **Merge tests:** <backticked commands for the integration checkout on every merge,
   in addition to the changed packages' tests. The nightly run checks types.
   Exclude type checks from Merge tests.
@@ -183,7 +181,15 @@ Git in the integration worktree supplies the branch that receives checkpoints.
 The integration worktree must have a checked out branch.
 The serving merge unit uses a separate staging worktree.
 The live production document uses the name `<old-stem>-live.md`.
-Resolve its relative `Log` path from the main checkout.
+The staff row records the log path in `showrunner_log`.
+Resolve this relative path from the checkout that contains the staff document.
+For a new showrunner, specify `--log` to use a custom path.
+The default is `<showrunner>-log.md` beside the document.
+When the staff row has no path, readers use the document's `Log` field.
+Run `./scripts/lib/py scripts/production/staff.py migrate-showrunner-logs` on natedev after deployment.
+The command copies missing paths into staff and reports each row it checks.
+Keep each legacy `Log` field until the command records its path.
+Write one log line per event.
 Keep both files and the production notes untracked and ignored.
 For a legacy production, Git in the showrunner folder supplies the branch that receives checkpoints.
 
@@ -213,20 +219,27 @@ A showrunner rename with a document move preserves staged document bytes separat
 Recovery restores the staged destination entry before removing the source index entry.
 It completes the pending move without staging the working edits.
 
-Run `/agents retire NAME` to remove the unit worktree and branch.
-Uncommitted work or an unmerged checkpoint prevents removal.
-Retire records a removed worktree in staff and parks `.unit.toml` under the fixed staff id.
-It releases holds, reservations, and Mac claims.
-It stops worker agents and retains their rows, native conversations, and stopped panes for restore.
-`/agents resume NAME --retired` restores the worktree and resumes the director and its retained workers.
+Use `/agents retire NAME` to retire an active unit.
+Uncommitted work or an unmerged checkpoint can prevent retirement.
+Retire releases holds, reservations, and Mac claims.
+It removes the unit and worker rows before cleanup.
+The cleanup stops the sessions and closes their panes.
+It removes the checkout and branch after the Git checks pass.
+Conversation files stay on disk for search.
+An origin mismatch keeps the branch and is reported.
+If cleanup fails, use the retry command in the report.
 
-`agents retire NAME --remove-record` removes the records for a retired unit.
+For an old record, use `/agents retire STAFF_ID`.
+The command checks the recorded branch on the unit machine, in the production checkout, and on the fetch origin.
+It keeps the rows if a checkout remains or a branch tip is unmerged or unreadable.
 Removing a retired unit record also removes its worker rows.
-The showrunner asks the user yes or no before it runs `--retired`.
+Under the staff operation lock, it rechecks checkout absence, then the origin tip, then writes the staff record.
+The two checks share a deadline of half the staff operation lock limit.
+The command keeps Git refs, production checkout files, and busy copies.
+It removes idle registered copies after it writes the copy cleanup receipt.
+When the authority cannot confirm the result, run the retry command in the report.
 
-A retired unit keeps its staff row. The status script, the waits and the stall watch
-skip it. A unit's plan run ending retires nothing, because the unit's next plan keeps the same
-reviewer.
+A unit keeps its reviewer when its plan run ends.
 
 ---
 

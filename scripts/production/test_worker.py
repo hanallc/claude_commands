@@ -479,7 +479,7 @@ class WorkerCommandTests(unittest.TestCase):
             + "# range: 0.001..\nkill_grace=1\n"
             + "# range: 0.001..\ncaller_margin_seconds=2\n"
             + "# range: 0.001..\nremote_transport_seconds=2\n"
-            + "# one of: on, off\nreview_hold=off\n")
+            + "# range: 0.001..\nproducer_batch_minutes=15\n")
         _ = write_config_fixture(config.with_name("scratch.conf"),
             "# whole: 1..\nsuffix_length=6\n"
             + "# whole: 1..\nrecord_lock_attempts=3\n"

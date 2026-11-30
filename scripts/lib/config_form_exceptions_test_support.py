@@ -70,7 +70,6 @@ class InternalLiteral:
 
 
 _TOML_PHASE = RemoveInPhase("TOML tunables to .conf")
-_CLI_PHASE = RemoveInPhase("config/cli.conf")
 
 READER_EXCEPTIONS: tuple[ReaderException, ...] = (
     ReaderException(
@@ -293,10 +292,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/prioritize/strip_generated.py", "PACKET_DATA_LIMIT",
         "Git pkt-line sets the payload limit after the four-byte header.",
     ),
-    TunableLiteral(
-        "scripts/production/hand_made_limit.py", "TAIL_BYTES", "64 * 1024",
-        "cli", "hand_made.output_tail_bytes", "# whole: 1..", _CLI_PHASE,
-    ),
     InternalLiteral(
         "scripts/production/hand_made_route.py", "CHUNK_BYTES",
         "Copy command output in fixed chunks.",
@@ -506,18 +501,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
 
 SECTION_FILES: tuple[FileException, ...] = (
     FileException("config/models.conf", "The registry uses sections.", ExceptionLifetime.PERMANENT),
-)
-
-COMMENT_LIMIT_FILES: tuple[FileException, ...] = tuple(
-    FileException(f"config/{stem}.conf", reason, RemoveInPhase("Comments and limit lines for every setting"))
-    for stem, reason in (
-        ("aws_target", "Some numeric rows lack a limit line."),
-        ("build_steps", "Some key blocks lack a comment."),
-        ("console", "Some key blocks lack a comment."),
-        ("memory_feed", "Some numeric rows lack a limit line."),
-        ("models", "Some key blocks lack comments or numeric limits."),
-        ("production", "Some numeric rows lack a limit line."),
-    )
 )
 
 BLANK_LINE_FILES: tuple[FileException, ...] = ()

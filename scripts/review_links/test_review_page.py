@@ -20,11 +20,12 @@ import tempfile
 import time
 import threading
 from collections.abc import Generator, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta, tzinfo
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, ClassVar, Literal, Self, TextIO, cast
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import atomic_file, conf, conf_reads, urgency
@@ -54,6 +55,7 @@ from scripts.review_links import list_page, send_hold, staff_names, test_change_
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_submissions
 from scripts.review_links.browser_test_support import (
     FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
+    shared_firefox,
 )
 from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.test_review_submissions import PNG
@@ -156,7 +158,12 @@ function traceFixtureSave(stage){
 function fixtureSaveState(){
  let page;
  try{page=window.fixtureSavePage?.();}catch(error){page={error:String(error)};}
- return JSON.stringify({...page,animations:document.getAnimations().map(animation=>animation.playState),
+ // A timeline far behind now means the frame got no refresh ticks; a pending start means no paint started it.
+ const time=value=>value===null ? null : Math.round(Number(value));
+ const animations=document.getAnimations().map(animation=>({state:animation.playState,pending:animation.pending,
+  start:time(animation.startTime),current:time(animation.currentTime),
+  duration:animation.effect?.getComputedTiming().duration,target:animation.effect?.target?.className || ''}));
+ return JSON.stringify({...page,animations,timeline:time(document.timeline.currentTime),
   visibility:document.visibilityState,now:Math.round(performance.now()),trace:fixtureSaveTrace});
 }
 let onSaveRefresh,saveRefreshStep=0;
@@ -372,6 +379,7 @@ class ReviewPageTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.enterContext(accepting_console_text())
+        _ = self.enterContext(fsync_skipped())
         self.fixture = test_change_page.ChangePageTests('runTest')
         self.addCleanup(self.fixture.doCleanups)
         self.fixture.set_up_review(changes=3)
@@ -5323,16 +5331,36 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
 
     def run_browser_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
                           route: str = '/') -> None:
+        self.run_probe_with_tab(handler, complete, route, self.firefox_commands)
+
+    @staticmethod
+    @contextmanager
+    def open_single_origin_tab(destination: str) -> Generator[Callable[..., object]]:
+        browser = shared_firefox()
+        with browser.single_origin_page(destination, 1600, 1100):
+            def command(name: str, **parameters: object) -> object:
+                return browser.command(name, parameters)
+
+            yield command
+
+    def run_single_origin_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
+                                route: str) -> None:
+        self.run_probe_with_tab(handler, complete, route, self.open_single_origin_tab)
+
+    def run_probe_with_tab(
+        self, handler: type[BaseHTTPRequestHandler], complete: threading.Event, route: str,
+        open_tab: Callable[[str], AbstractContextManager[Callable[..., object]]],
+    ) -> None:
         with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
             thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
             thread.start()
             try:
-                with self.firefox_commands(f'http://127.0.0.1:{server.server_port}{route}') as command:
+                with open_tab(f'http://127.0.0.1:{server.server_port}{route}') as command:
                     if not complete.wait(TEST_HANG_GUARD_SECS):
                         try:
                             state = command('WebDriver:ExecuteScript', args=[], script=
                                 'return {visibilityState:document.visibilityState, hasFocus:document.hasFocus()};')
-                        except (AssertionError, OSError) as error:
+                        except (AssertionError, OSError, RuntimeError) as error:
                             state = f'unavailable ({error})'
                         self.fail(f'The browser did not post the probe result. Page state {state!r}.')
             finally:
@@ -5343,6 +5371,14 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
     def firefox_probe_results(self, page: bytes, *, width: int | None = None,
                               reload_page: bytes = b'', image: bytes = b'',
                               legacy_pages: Mapping[str, bytes] | None = None) -> list[list[str]]:
+        return self.probe_results(self.run_browser_probe, page, width=width, reload_page=reload_page,
+                                  image=image, legacy_pages=legacy_pages)
+
+    def probe_results(
+        self, run_probe: Callable[[type[BaseHTTPRequestHandler], threading.Event, str], None], page: bytes, *,
+        width: int | None = None, reload_page: bytes = b'', image: bytes = b'',
+        legacy_pages: Mapping[str, bytes] | None = None,
+    ) -> list[list[str]]:
         results: list[list[str]] = []
         complete = threading.Event()
         frame = b'<iframe src="/accounts"></iframe>' if width is None else (
@@ -5384,7 +5420,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        self.run_browser_probe(Probe, complete)
+        run_probe(Probe, complete, '/')
         return results
 
     def test_reader_projects_states_without_copying_the_records(self) -> None:
@@ -10430,7 +10466,8 @@ window.fetch=async(url)=>{
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>'''
-        self.assertEqual(self.firefox_probe_results(markup.replace(b'</body>', probe.encode() + b'</body>')), [[]])
+        page = markup.replace(b'</body>', probe.encode() + b'</body>')
+        self.assertEqual(self.probe_results(self.run_single_origin_probe, page), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_clears_the_review_save_notice(self) -> None:
@@ -10797,6 +10834,56 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  }catch(error){failures.push(String(error));}
  clearTimeout(guard);
  window.fetch=realFetch;
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""".replace('__RELEASE_GRACE_SECONDS__', str(send_hold.RELEASE_GRACE_SECONDS))
+        html = '<!doctype html><html><body><script>' + page_frame.HELD_SEND_SCRIPT + '</script>' + probe + '</body></html>'
+        self.assertEqual(firefox_probe_results(html.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_held_save_reads_after_the_grace_period_when_the_countdown_ends_early(self) -> None:
+        # A busy page can start the Undo countdown at an older frame time, so the countdown ends early.
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ // The Undo toast shows in the top window, so its countdown uses that window's animate.
+ const view=window.top,realFetch=window.fetch,realAnimate=view.Element.prototype.animate;
+ const hold='e'.repeat(24),undoSeconds=.4,earlyMs=300;
+ let releaseDueAt,readStarted,moved=0;
+ view.Element.prototype.animate=function(keyframes,options){
+  const animation=realAnimate.call(this,keyframes,options);
+  if(options?.duration===undoSeconds*1000){
+   animation.startTime=view.document.timeline.currentTime-earlyMs;
+   moved++;
+  }
+  return animation;
+ };
+ window.fetch=async(url,options)=>{
+  if(url==='/save'){
+   releaseDueAt=performance.now()+(undoSeconds+__RELEASE_GRACE_SECONDS__)*1000;
+   return Response.json({hold,seconds:undoSeconds},{status:202,headers:{'X-Send-Hold':'held'}});
+  }
+  readStarted=performance.now();
+  return new Promise((resolve,reject)=>{
+   const ready=setTimeout(()=>resolve(Response.json({saved:true})),Math.max(0,releaseDueAt-readStarted)+200);
+   options.signal?.addEventListener('abort',()=>{
+    clearTimeout(ready);
+    reject(options.signal.reason);
+   },{once:true});
+  });
+ };
+ let guard;
+ try{
+  const response=await Promise.race([
+   heldFetch('/save',{method:'POST',body:'Early countdown',requestTimeoutSeconds:1}),
+   new Promise((_,reject)=>{guard=setTimeout(()=>reject(new Error('The result wait did not end.')),3200);}),
+  ]);
+  check((await response.json()).saved,'The page reads the saved result.');
+  check(moved>0,'The probe starts the Undo countdown early.');
+  check(readStarted>=releaseDueAt,'The result read starts after the server grace period.');
+ }catch(error){failures.push(String(error));}
+ clearTimeout(guard);
+ window.fetch=realFetch;view.Element.prototype.animate=realAnimate;
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>""".replace('__RELEASE_GRACE_SECONDS__', str(send_hold.RELEASE_GRACE_SECONDS))
@@ -11184,7 +11271,8 @@ window.fetch=async(url,options)=>{
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
-        self.assertEqual(self.firefox_probe_results(markup.replace('</body>', probe+'</body>').encode()), [[]])
+        page = markup.replace('</body>', probe+'</body>').encode()
+        self.assertEqual(self.probe_results(self.run_single_origin_probe, page), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_saved_card_keeps_its_place_when_sorted_by_state(self) -> None:
@@ -11223,7 +11311,9 @@ window.fetch=async(url,options)=>{
  check(scrollY>innerHeight && !current() && copy(panel),'Scrolling away preserves the first fade.');
  firstExit.finish();await firstExit.finished;await nextFrame(2);
  check(!current() && !copy(panel),'The first fade ends while the row is outside the window.');
- scrollTo({top:0,behavior:'instant'});await nextFrame(2);
+ scrollTo({top:0,behavior:'instant'});
+ // The list mounts rows on its scroll event, which can come some frames late under load.
+ for(let frame=0;frame<120 && !current();frame++) await nextFrame(1);
  const remounted=current();
  if(!remounted || remounted===row) throw new Error('The pending row must mount again.');
  const form=await readyReviewCard(remounted);
@@ -11942,6 +12032,8 @@ void fetch('/results',{method:'POST',body:JSON.stringify(hidden && review.datase
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_filters_single_card_refresh_drafts_and_saved_row_removal(self) -> None:
+        # A red shows the full step and page state; the default diff limit cut them at 644 characters.
+        self.maxDiff = None
         question_key = self.question()
         question_item = next(item for item in review_items.read(self.root) if item.key == question_key)
         assert isinstance(question_item.source, review_items.QuestionSource)
@@ -12556,7 +12648,7 @@ window.fetch=async()=>({headers:new Headers(),ok:true,text:async()=>MARKUP});
     def test_review_uses_the_shared_status_with_the_real_loader(self) -> None:
         _ = self.question()
         _ = self.investigation()
-        assert_status_states(self, browser_markup(self.root), 15, run_probe=self.run_browser_probe)
+        assert_status_states(self, browser_markup(self.root), 15, run_probe=self.run_single_origin_probe)
 
 
 if __name__ == '__main__':

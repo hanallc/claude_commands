@@ -25,7 +25,7 @@ from scripts.production.list_exchange import (
     QuestionRecord, QuestionSlot, ReplyOrigin, TaggedReply, UnboundExchange, ReplyWithoutEvent,
 )
 from scripts.review_links import (
-    image_store, images, new_item_dialog, question_path, question_record,
+    image_store, new_item_dialog, question_path, question_record,
     review_events, review_items, review_submissions,
 )
 from scripts.review_links.review_events import ReviewLog
@@ -1695,6 +1695,8 @@ def _picture_links(record: image_store.ImageRecord, keepers: dict[int, list[staf
 
 def _picture_exchanges(root: Path, keepers: dict[int, list[staff.StaffId]], zone: ZoneInfo,
                        records: Iterable[image_store.ImageRecord]) -> Iterator[Exchange]:
+    from scripts.review_links import images
+
     directory = images.images_root(root)
     for record in records:
         answers = [stored for stored in record.get("questions", []) if stored["answer"] is not None]
@@ -1735,6 +1737,8 @@ def _reload_list(keeper: staff.StaffId, identity: str, members: staff.StaffSnaps
 
 
 def _reload_picture(root: Path, identity: str, zone: ZoneInfo) -> Iterator[Exchange]:
+    from scripts.review_links import images
+
     try:
         current = image_store.read_record(images.images_root(root) / identity)
     except FileNotFoundError:
@@ -1755,6 +1759,8 @@ def read_exchanges(root: Path, *, members: staff.StaffSnapshot) -> ExchangeInven
 
 def _read_exchanges(root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
                     reviews: Iterable[review_items.ReviewItem]) -> ExchangeInventory:
+    from scripts.review_links import images
+
     entries, links = _migration_list_records()
     list_items: set[investigation.ListDestination] = set()
     keepers: dict[int, list[staff.StaffId]] = defaultdict(list)
@@ -2330,7 +2336,8 @@ def _saved_exchanges(inventory: ExchangeInventory) -> set[list_exchange.FiledExc
 
 
 def move_open(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply: bool) -> int:
-    """File open questions with the live route, and finish questions the List holds only in part."""
+    """File open questions with the live route, finish questions the List holds only in part,
+    and close a Working question to nate whose prompt is closed."""
     saved = _saved_exchanges(inventory)
     filed: dict[str, list[tuple[investigation.ListDestination, list_exchange.FiledExchange]]] = defaultdict(list)
     for destination, exchange in inventory.filed:
@@ -2338,8 +2345,13 @@ def move_open(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, app
     current: dict[str, list[Exchange]] = defaultdict(list)
     for exchange in inventory.exchanges:
         current[exchange.source_key].append(exchange)
+    rows = {the_list.destination_key(destination): destination for destination, _ in inventory.filed}
+    closable = {key for key, destination in rows.items()
+                if the_list.closed_question_left_working(the_list.load(destination.keeper, f"L{destination.number}"))}
+    left_working = {exchange.source_key for destination, exchange in inventory.filed
+                    if the_list.destination_key(destination) in closable}
     pending = [(key, record) for key, record in sorted(inventory.question_records.items())
-               if (record.status == "open" or key in filed)
+               if key in left_working or (record.status == "open" or key in filed)
                and not all(list_exchange.FiledExchange.from_exchange(exchange) in saved for exchange in current[key])]
     print(f"questions to move: {len(pending)}")
     zone = user_zone()

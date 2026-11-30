@@ -18,14 +18,15 @@ from unittest import mock
 
 from scripts.accounts import accounts
 from scripts.herdr import herdr
+from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.shell_test_support import fixture_zsh_environment
-from scripts.production import add_unit, demote_showrunner as demote, promote_showrunner, session_staff, showrunners, staff, transfer_unit, unit_config, unit_effort, unit_lookup, update_registration
+from scripts.production import add_unit, demote_showrunner as demote, production_lifecycle, promote_showrunner, session_staff, showrunners, staff, transfer_unit, unit_config, unit_effort, unit_lookup, update_registration
 from scripts.production.production_doc import Production, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production.staff_test_support import StaffTestCase, fixture_member
-from scripts.agents import pane_record, remote, stop_resume
+from scripts.agents import pane_record, remote, shutdown, stop_resume
 
 
 class DemoteShowrunnerTests(StaffTestCase):
@@ -59,7 +60,8 @@ class DemoteShowrunnerTests(StaffTestCase):
     @cached_property
     def child(self) -> staff.StaffRow:
         row = fixture_member("showrunner", name=self.child_name, parent=self.parent.id,
-                             doc=staff.LiveDoc(remote.local_machine(), self.child_doc))
+                             doc=staff.LiveDoc(remote.local_machine(), self.child_doc),
+                             showrunner_log=staff.ShowrunnerLog(Path("child.log")))
         return staff.set_home(row.id, staff.SessionHome(self.root / "showrunner-account"))
 
     @cached_property
@@ -129,7 +131,7 @@ class DemoteShowrunnerTests(StaffTestCase):
 
     @staticmethod
     def document(branch: str = "main") -> str:
-        return f"# Production\n\n> **Status: PRODUCTION — running.**\n\n- **Merge branch:** {branch}\n- **Log:** log.md\n"
+        return f"# Production\n\n> **Status: PRODUCTION — running.**\n\n- **Merge branch:** {branch}\n"
 
     def git(self, *args: str) -> str:
         return subprocess.run(["git", "-C", str(self.checkout), *args], capture_output=True, text=True, check=True).stdout.strip()
@@ -178,6 +180,7 @@ class DemoteShowrunnerTests(StaffTestCase):
                                *(["--port", str(self.port.number)] if isinstance(self.port, unit_config.AppPort) else [])])
         self.assertEqual(staff.by_id(self.child.id), replace(self.child, kind="unit", parent=staff.ReportsTo(self.parent.id),
                          unit_type=staff.UnitDetails(self.unit_type),
+                         showrunner_log=staff.SHOWRUNNER_LOG_UNFILLED,
                          doc=staff.DOC_UNFILLED, worktree=staff.PresentWorktree(remote.local_machine(), self.child_tree)))
         config = unit_config.read(self.child_tree)
         assert isinstance(config, unit_config.UnitConfig)
@@ -337,9 +340,7 @@ class DemoteShowrunnerTests(StaffTestCase):
             self.assertEqual(self.git("-C", str(self.child_tree), "status", "--porcelain", "--", "child.md"), "")
             head = self.git("-C", str(self.child_tree), "rev-parse", "HEAD")
             document = self.child_doc.read_bytes()
-            row = staff.by_id(self.child.id)
-            assert row is not None
-            demote.finish_demotion(row, self.child_doc, read_production(self.parent), self.plan)
+            demote.finish_demotion(read_production(self.child), read_production(self.parent), self.plan)
             self.assertEqual(self.git("-C", str(self.child_tree), "rev-parse", "HEAD"), head)
             self.assertEqual(self.child_doc.read_bytes(), document)
         self.start.assert_called_once()
@@ -525,16 +526,34 @@ class DemoteShowrunnerTests(StaffTestCase):
         code, _, errors = self.run_command("--check")
         self.assertEqual(code, 0, errors)
         self.assert_no_actions(before)
+        merged = self.retired_unit("merged", self.child_branch)
+        before = self.staff_file.read_bytes()
+        code, _, errors = self.run_command("--check")
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(errors, "")
+        self.assertEqual(staff.by_id(merged.id), merged)
+        self.assert_no_actions(before)
 
     def test_refuses_unmerged_branches_and_accepts_merged_or_missing_branches(self) -> None:
+        _ = self.enterContext(mock.patch.object(production_lifecycle, "local_machine", return_value=remote.local_machine()))
         commit = self.git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "unmerged work")
         for name in ("handoff-a", "handoff-b"):
             _ = self.git("branch", name, commit)
-            _ = self.retired_unit(name, name)
+            row = self.retired_unit(name, name)
+            path = production_lifecycle.wrap_branch_path(row)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _ = path.write_text(json.dumps({**production_lifecycle.wrap_branch_facts(row), "branch": "absent"}))
+        journal = shutdown.retirement_journal(row)
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        _ = journal.write_text(json.dumps({
+            "session": row.current_session, "worktree": str(self.root / row.name),
+            "checkout": str(self.checkout), "branch": "journal-work", "pane_id": "", "pane_session": "",
+        }))
+        _ = self.git("branch", "journal-work", commit)
         before = self.staff_file.read_bytes()
-        for remote in (False, True):
-            with self.subTest(remote=remote):
-                if remote:
+        for on_origin in (False, True):
+            with self.subTest(remote=on_origin):
+                if on_origin:
                     _ = self.git("push", "origin", "handoff-a", "handoff-b")
                     for name in ("handoff-a", "handoff-b"):
                         _ = self.git("branch", "-D", name)
@@ -542,12 +561,95 @@ class DemoteShowrunnerTests(StaffTestCase):
                 self.assertEqual(code, 2, errors)
                 for name in ("handoff-a", "handoff-b"):
                     self.assertIn(name, errors)
+                self.assertIn("journal-work", errors)
                 self.assert_no_actions(before)
+        with self.subTest(remote="matching branch tips at different fetch and push destinations"):
+            other = self.root / "other-origin.git"
+            _ = self.git("clone", "--bare", str(self.root / "origin.git"), str(other))
+            for name in ("handoff-a", "handoff-b"):
+                self.assertEqual(self.git("-C", str(other), "rev-parse", name),
+                                 self.git("ls-remote", "origin", f"refs/heads/{name}").split()[0])
+            _ = self.git("remote", "set-url", "--push", "origin", str(other))
+            try:
+                code, _, errors = self.run_command("--check")
+                self.assertEqual(code, 2, errors)
+                unmerged = errors.partition("unmerged branches: ")[2].splitlines()
+                self.assertTrue(unmerged, errors)
+                self.assertCountEqual(unmerged[0].split(", "), ("handoff-a", "handoff-b", "journal-work"))
+                self.assert_no_actions(before)
+            finally:
+                _ = self.git("config", "--unset", "remote.origin.pushurl")
         _ = self.git("-C", str(self.child_tree), "merge", "--ff-only", commit)
         self.assertEqual(self.run_command("--check")[0], 0)
         _ = self.git("push", "origin", "--delete", "handoff-a", "handoff-b")
         self.assertEqual(self.run_command("--check")[0], 0)
         self.assert_no_actions(before)
+
+        with self.subTest(remote="origin moves before fetch while the local tip is unmerged"):
+            ref = "refs/heads/handoff-a"
+            origin = str(self.root / "origin.git")
+            local_tip = self.git("commit-tree", f"{commit}^{{tree}}", "-p", commit, "-m", "Unmerged local work")
+            advertised = self.git("-C", origin, "commit-tree", f"{commit}^{{tree}}", "-p", commit, "-m", "Origin work")
+            _ = self.git("update-ref", ref, local_tip)
+            _ = self.git("-C", origin, "update-ref", ref, advertised)
+            retirement_git = shutdown.retirement_git
+
+            def advance_origin(unit: shutdown.RetiringUnit, *args: str,
+                               settings: conf.ConfigRead) -> subprocess.CompletedProcess[str]:
+                result = retirement_git(unit, *args, settings=settings)
+                if args[0] == "ls-remote" and args[-1] == ref:
+                    self.assertEqual(result.stdout.split()[0], advertised)
+                    _ = self.git("-C", origin, "update-ref", ref, commit, advertised)
+                return result
+
+            with mock.patch.object(shutdown, "retirement_git", side_effect=advance_origin):
+                code, _, errors = self.run_command("--check")
+            self.assertEqual(self.git("-C", origin, "rev-parse", ref), commit)
+            self.assertEqual(code, 2, errors)
+            self.assertIn("unmerged branches: handoff-a", errors)
+            self.assert_no_actions(before)
+
+        _ = self.git("branch", "-D", "handoff-a")
+        _ = self.git("update-ref", "refs/heads/journal-work", local_tip)
+        production_lifecycle.wrap_branch_path(row).unlink()
+        location = row.worktree
+        assert isinstance(location, staff.RemovedWorktree)
+        with (mock.patch.object(production_lifecycle, "local_machine", return_value="NateDev"),
+              mock.patch.object(shutdown, "local_machine", return_value="NateDev")):
+            with (self.subTest(machine="natedev", hostname="NateDev"),
+                  mock.patch.object(shutdown, "other_machine", return_value="mac")):
+                local_row = staff.set_worktree(row.id, replace(location, machine="natedev"), expected=location)
+                before = self.staff_file.read_bytes()
+                code, _, errors = self.run_command("--check")
+                self.assertEqual(code, 2, errors)
+                self.assertIn("unmerged branches: journal-work", errors)
+                self.assert_no_actions(before)
+
+            with (self.subTest(machine="mac", hostname="NateDev"),
+                  mock.patch.object(shutdown, "other_machine", return_value="mac")):
+                remote_row = staff.set_worktree(row.id, replace(location, machine="mac"), expected=local_row.worktree)
+                before = self.staff_file.read_bytes()
+                with mock.patch.object(shutdown, "saved_retirement", wraps=shutdown.saved_retirement) as journal_reads:
+                    code, _, errors = self.run_command("--check")
+                self.assertEqual(code, 0, errors)
+                self.assertNotIn(mock.call(remote_row), journal_reads.call_args_list)
+                self.assert_no_actions(before)
+
+            with self.subTest(machine="NateDev", hostname="NateDev", machines_config="unreadable"):
+                _ = staff.set_worktree(row.id, replace(location, machine="NateDev"), expected=remote_row.worktree)
+                before = self.staff_file.read_bytes()
+                unreadable = self.root / "unreadable-machines.conf"
+                unreadable.mkdir()
+                config_path = conf.path
+
+                def fixture_config_path(file: str | Path) -> Path:
+                    return unreadable if file == "machines" else config_path(file)
+
+                with mock.patch.object(conf, "path", side_effect=fixture_config_path):
+                    code, _, errors = self.run_command("--check")
+                self.assertEqual(code, 2, errors)
+                self.assertIn("unmerged branches: journal-work", errors)
+                self.assert_no_actions(before)
 
     def test_unknown_retirement_facts_print_one_anomaly_without_refusal(self) -> None:
         row = fixture_member("unit", name="unknown", parent=self.child.id,
@@ -654,10 +756,10 @@ class DemoteShowrunnerTests(StaffTestCase):
                     write_text_atomic(parent_live, parent_text.replace(
                         "- **Merge branch:** main\n", "")
                         + f"- **{MERGE_CHECKOUT_FIELD}:** {integration}\n")
-                    write_text_atomic(child_live, child_text.replace("- **Log:** log.md", "- **Log:** child.log")
+                    write_text_atomic(child_live, child_text
                         + f"- **{MERGE_CHECKOUT_FIELD}:** {self.child_tree}\n")
                     with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as output:
-                        _ = output.write("\n/*-production-live.md\n/log.md\n/child.log\n")
+                        _ = output.write("\n/*-production-live.md\n/production.log\n/child.log\n")
                     _ = staff.set_doc(self.parent.id, staff.LiveDoc(remote.local_machine(), parent_live))
                     self.doc, self.child_doc = parent_live, child_live
                     _ = staff.set_doc(self.child.id, staff.LiveDoc(remote.local_machine(), self.child_doc))

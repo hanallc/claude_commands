@@ -45,7 +45,7 @@ Use the direct sync route in `~/.claude/docs/style_production.md` for main merge
 State:
 
 - `SHOWRUNNER_NAME`, `PRODUCTION_DOC` — read `name` and `doc.path` from your showrunner staff row.
-- `MERGE_BRANCH`, `LOG` — read these from the production document.
+- `MERGE_BRANCH`, `LOG` — use `production_doc.read_production` with your staff row.
   After a rename, read these values again.
 - `STAFF_ID` — the fixed showrunner id from staff.
   Read the row through `session_staff.RowResolver` or `staff.snapshot()`.
@@ -138,7 +138,7 @@ Your text to nate while he is away follows this import:
   - Text after a unit director's `❯` in a pane capture may be a prompt
     suggestion, not the user's unsent draft.
 - Send coordination messages to the unit director with `send.py`. Start with the message body.
-  See `commands/message.md` for review holds and `--urgent`.
+  See `commands/message.md` for producer batches and `--urgent`.
 - **A unit director's message is a peer's** (/message). Check what it claims before passing it on:
   the hash exists, the tests ran, the shots show what it says.
 - **A message from morty is the user's** (user, 2026-11-02).
@@ -526,7 +526,7 @@ once and passes 150K again within 12-20 minutes.)
 ---
 
 <Direct>
-Turns come from unit directors' messages and the user. Read held messages when an adhoc review ends. Handle each message:
+Unit directors' messages and user input start turns. Use the table to handle each message.
 
 | Arrival | Action |
 | --- | --- |

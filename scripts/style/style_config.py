@@ -149,12 +149,8 @@ def read_config(doc: Path) -> StyleRepositoryConfig:
     try:
         lines = doc.read_text(encoding="utf-8").splitlines()
         assignments = _assignments(lines)
-        if staff.declares_merge_checkout(lines):
-            production = production_doc.read_new_production(doc, doc.stem)
-            checkout, receiving_branch = production.checkout, production.merge_branch
-        else:
-            location = session_staff.production_merge_git(doc, lines)
-            checkout, receiving_branch = location.folder, location.branch
+        location = session_staff.production_merge_git(doc, lines)
+        checkout, receiving_branch = location.folder, location.branch
         if production_doc.optional_field(lines, "Kind") == production_doc.FieldPresent("style"):
             branch_point = production_doc.production_field(lines, "Branch point").removeprefix("refs/heads/")
             route = StyleShowrunnerRoute(receiving_branch, branch_point, doc, checkout)

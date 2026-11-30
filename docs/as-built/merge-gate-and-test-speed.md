@@ -42,6 +42,11 @@ Each executed module attempt records its wall-clock start and end in UTC ISO for
 `gate_modules.started_at` remains the gate run's start for existing keys and window queries.
 `gate_modules.folder_scans_set` and `gate_modules.content_reads_set` name rows of `gate_read_sets`.
 That table keeps each distinct sorted JSON list once. The `gate_module_reads` view gives the JSON per module attempt.
+The gate run row in the JSON lines also keeps each list once. Each module names its lists in
+`folder_scans_set` and `content_reads_set`: the sha256 of the JSON text.
+The file `<host>/read-sets/<first two digest characters>/<digest>.json` holds that text.
+A list whose file cannot be written stays in the row. An older row keeps its lists, and the index reads both forms.
+A missing or changed set file is no record, so that module runs on each change.
 Older records have NULL module times because they did not record them.
 Results from older cloud boxes can omit these times.
 A cloud row with only one of the two times records neither.
@@ -176,6 +181,7 @@ A base check uses the prepared base commit.
 A copy setup failure blocks the checkpoint and reports the test log path.
 The checkpoint skips the rerun and the base check after a copy setup failure.
 Bump gates use `copies.py gate-step` when they have placement targets.
+The checkpoint passes no target names to `gate-step`; `gate-step` selects the configured targets (List 845).
 A claude gate uses the configured targets that its placement rules permit when the caller gives no targets.
 See [Gate placement](build-targets.md#gate-placement).
 If the guest cannot return a result after a test started, the gate reports status 80 and gives the reason.

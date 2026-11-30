@@ -1203,7 +1203,7 @@ class ShowrunnerMoveChanges:
 
     def finish_receipt(self, row: staff.StaffRow, binding: staff.LiveDoc) -> None:
         try:
-            document = production_doc.read_new_production(binding.path, row.name)
+            document = production_doc.read_new_production(binding.path, row.name, log=row.showrunner_log)
             production_admission.require_admission(document.for_owner(row))
         except production_doc.Refusal as error:
             raise RenameRefused(str(error)) from error

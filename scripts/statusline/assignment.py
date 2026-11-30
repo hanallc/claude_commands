@@ -117,12 +117,11 @@ def read_adhoc(session_id: str, members: staff.StaffSnapshot) -> RenderRead[str]
     sources = RenderSources()
     value = ""
     if session_id and Path(session_id).name == session_id and not session_id.startswith("."):
-        from scripts.message import review_hold
         from scripts.statusline import adhoc_items
 
         row = members.by_current_session(session_id)
         try:
-            path = review_hold.count_file(review_hold.ReviewKey(session_id if row is None else str(row.id)))
+            path = adhoc_items.count_file(session_id if row is None else str(row.id))
         except ValueError:
             sources.complete = False
             return RenderRead(value, sources)
@@ -346,7 +345,7 @@ def watch_implementation(sources: RenderSources) -> None:
         "statusline/statusline.sh", "statusline/statusline.jq", "statusline/assignment.py",
         "statusline/rebuild_row.py", "statusline/adhoc_items.py", "statusline/counts_row.py",
         "review_links/for_you.py", "for_you/action.py", "rebuild/need.py", "production/staff.py",
-        "direct/recorder_state.py", "message/review_hold.py", "lib/conf_reads.py", "lib/git_files.py",
+        "direct/recorder_state.py", "lib/conf_reads.py", "lib/git_files.py",
         "lib/conf.py", "lib/user_zone.py", "lib/package_root.py",
     ):
         path = scripts / name

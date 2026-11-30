@@ -37,6 +37,9 @@
 6. **Comments and limits.** Put a comment above each key to describe what it controls.
    Put `# whole: A..B` or `# range: A..B` directly above each numeric key.
    Use `# one of: a, b` for a closed text choice.
+   Use `# agent: claude` or `# agent: codex` to check an `agent[:effort]` value against that family in `config/models.conf`.
+   Use `# text: <form>` to state the form of a text value. Its reader checks the form; `conf.py` does not.
+   A text value that looks like a number, such as a color or an account ID, needs this line directly above it.
 7. **One reader.** Use `conf.read(stem)` in Python and `conf_value` in shell.
    Read values at use on each pass.
    Keep cached values within the pass and define defaults in config.
@@ -56,6 +59,7 @@
     Keep runtime state outside `config/`.
 11. **Model registry.** Keep the sections, parser, and `/default_models` for `config/models.conf`.
     The catalog sync and the publisher use the sections.
+    The CLI task rows live in `config/cli.conf`.
 12. **Blank lines.** Put one blank line between a key row and the next comment or `[section]` line.
 
 ## Live values
@@ -124,6 +128,9 @@ an agent family; `[<function>.<family>]` maps each subtask to an
 `agent[:effort]` row; and `[<family>.agents]` catalogs each valid agent and its
 allowed efforts. Omit `:effort` to use the agent CLI's default.
 
+Each `[section]` line comes before the comment of its first key block.
+A registry write adds the first row of a section below that comment.
+
 `config/models.conf` is the shared registry on both machines; there is no
 local override file. `/default_models` and `/showrunner:effort` write the edit live at once,
 then publish a `config(models): …` commit containing only this path to origin.
@@ -153,6 +160,14 @@ For example, `opus=4.7:1m` sets a window of one million tokens for Opus 4.7 and 
 Use a finite positive window in tokens. The hook skips windows that it cannot parse.
 The hooks and stall watcher check the Claude process for an explicit window.
 The per-call message uses `context_usage.conf`.
+
+## cli.conf
+
+Use `<tool>.<family>.<field>` for family settings and `<tool>.<setting>` for shared settings.
+Copy a block and change `<tool>` to add a CLI tool. Add a `.role` row only when its code reads one.
+`[assignments]` in `models.conf` selects the active family.
+`/default_models` publishes CLI rows through the `/tune` publisher.
+Each CLI Codex task can have a `.codex.service_tier` row. Select `inherit` to remove it.
 
 ## codex_daemon.conf
 
