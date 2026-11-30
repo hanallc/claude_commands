@@ -52,11 +52,17 @@ A new unit or style production uses `worktree` as its main short name. The branc
   The move keeps the Git worktree entry and branch.
   It refuses a numbered build copy before it reads the move record.
   It updates the worktree and staff records and leaves the old worktree path absent.
+  It holds the locks at the old checkout and output names before it moves the checkout.
+  A held lock or a lease with an active or unknown owner prevents the move.
+  It removes an empty old output or moves a nonempty output to a free destination on the same filesystem.
+  It reports the path of a nonempty output that it cannot move.
+  It removes the original lease and lock files for each name that it clears.
   A resume can use the staff worktree or follow the move journal to the new path.
   Claude can still read its transcripts through the link under its projects folder.
   A retry resumes from the move record.
   If a prior copy stopped before it recorded the stage identity, a retry reports that stage and makes a fresh copy.
   A managed unit rename uses `unit_folder_rename` to move the unit's source and build folders together.
+  It removes the lease and lock files for the checkout and output names that it clears.
 - `worktrees.py next-flat` lists one old path with its kind, staff owner, fix command, and the count of other items.
   It lists old links first, old flat checkouts second, and unused folders last. It sorts paths within each kind.
   For an unused folder, it prints `rm -r -- '<path>'` with shell quoting for the path.

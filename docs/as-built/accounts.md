@@ -466,13 +466,17 @@ The quota pass checks the current time and saved weekly reading under the state 
 On Linux, the stop compares directory identity in the process root.
 It selects Codex processes and their descendants with the matching `CODEX_HOME`.
 If the process omits `CODEX_HOME`, the stop uses that process's `$HOME/.codex`.
-It checks each pinned process before SIGSTOP and again before SIGKILL.
-It sends SIGCONT when the final check fails. It skips Claude processes and other users.
-It reports every signal and each process read, signal, or exit check failure.
-One `kill_grace_seconds` deadline covers all signals and exit checks for the account.
+It scans the process table once and skips Claude processes and processes from other users.
+It verifies each pinned process's account home, lifetime, and Codex tree before it sends any signals.
+It sends SIGKILL to each verified process.
+It reports each signal and each signal or exit check failure.
+It reports the number of unverified processes and the first PID for each account.
+One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
 Before the first signal, the quota pass saves the account's staff workers, their open passes, and the selected process lifetimes.
 It holds each available worker lock through the stop.
 It includes workers with busy locks in the cleanup request and continues the stop.
+The quota pass uses Herdr to check process ownership after it sends all signals.
+If Herdr cannot prove ownership, the worker stays unresolved for a later pass.
 Each worker's cleanup can start once its recorded processes have exited.
 The cleanup uses pane proof and checks the account, session, and open pass under the worker lock.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
@@ -660,7 +664,12 @@ After the weekly reset, a low reading in the new window can show an alert again.
 If a reading has no reset time, Clear keeps the last reset time in the account's clear record.
 The server keeps the clear records in `console/.accounts-quota-cleared.json` under the review root.
 If the file is malformed, the table shows the problem, the sidebar hides the icon and Clear refuses to write.
-The Accounts table shows the account, weekly quota, hourly rate, run-out time, role, next move, reset, and credits.
+The Accounts table shows the account, weekly quota, hourly rate, run-out time, role, next move, reset, credits, and whether credit use is enabled.
+The Enabled column has a switch for each configured Codex account.
+Select the switch or press Space or Enter when it has focus to change credit use.
+The switch shows the requested state while the save runs.
+If a save fails, the switch shows the live state when the server can read it.
+The page status shows the reason for the failure.
 Each role on an account has a row with its color swatch.
 When rows for one account are next to each other, the first row shows the account details.
 When sorting separates those rows, the account details appear at the start of each group.

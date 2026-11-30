@@ -4745,20 +4745,49 @@ class HerdrTests(unittest.TestCase):
         pane: dict[str, object] = {"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1",
                                    "agent_session": {"value": current}}
         command = ["codex", "resume", current]
-        fake_unit_host.process(os.environ, 998075, 998070, command, {})
-        for name, parent in (("codex", 998075), ("git", 998070)):
-            with self.subTest(name=name):
-                args = [name, "private-argument"]
-                fake_unit_host.process(os.environ, 998076, parent, args, {})
+        leader, other, shell = 998075, 998076, 998070
+        fake_unit_host.process(os.environ, leader, shell, command, {})
+        leader_status = self.proc / str(leader) / "status"
+        cases = (
+            ("separate Codex process", "codex", leader, other, True, False),
+            ("unrelated foreground process", "git", shell, other, True, False),
+            ("Codex thread", "tokio-rt-worker", shell, leader, True, True),
+            ("unverified Codex leader", "tokio-rt-worker", shell, leader, False, False),
+        )
+        for case, name, parent, group, leader_verified, owner_proved in cases:
+            with self.subTest(case=case):
+                args = ["git" if name == "git" else "codex", "private-argument"]
+                fake_unit_host.process(os.environ, other, parent, args, {})
+                if leader_verified:
+                    _ = leader_status.write_text(f"Tgid:\t{leader}\n")
+                else:
+                    leader_status.unlink()
+                _ = (self.proc / str(other) / "status").write_text(f"Tgid:\t{group}\n")
+                task = self.proc / str(leader) / "task" / str(other)
+                if group == leader:
+                    task.mkdir(exist_ok=True)
+                    _ = (task / "status").write_text(f"Tgid:\t{group}\n")
+                foreground = [{"pid": leader, "name": "codex", "argv": command},
+                              {"pid": other, "name": name, "argv": args}]
+                if group == leader:
+                    foreground.reverse()
+                info: dict[str, object] = {
+                    "shell_pid": shell, "foreground_process_group_id": leader, "foreground_processes": foreground}
                 self.configure_herdr(["pane", "process-info", "--pane", "w1:p1"], json.dumps({
-                    "result": {"process_info": {"shell_pid": 998070, "foreground_process_group_id": 998075,
-                    "foreground_processes": [{"pid": 998075, "name": "codex", "argv": command},
-                                             {"pid": 998076, "name": name, "argv": args}]}}}))
+                    "result": {"process_info": info}}))
                 with fake_unit_host.private_process_registry(), redirect_stderr(io.StringIO()) as errors:
                     scan = self.herdr.scan_row_panes(staff.StaffSnapshot((row,)), [pane])
+                if owner_proved:
+                    self.assertEqual(scan.found[row.id], [pane])
+                    self.assertEqual(herdr.foreground_pane_owner(info), herdr.ProvedCodexForeground(
+                        leader, command, None, ()))
+                    continue
                 self.assertEqual(scan.found, {})
                 self.assertEqual(len(scan.unknown), 1)
-                self.assertIn(f"Foreground programs are codex, {name}", errors.getvalue())
+                programs = f"{name}, codex" if group == leader else f"codex, {name}"
+                self.assertIn(f"Foreground programs are {programs}", errors.getvalue())
+                if case == "separate Codex process":
+                    self.assertIn("expected one foreground codex process, found 2", errors.getvalue())
                 self.assertNotIn("private-argument", errors.getvalue())
                 self.assertNotIn(current, errors.getvalue())
 
