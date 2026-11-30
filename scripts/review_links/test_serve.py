@@ -7983,11 +7983,13 @@ addEventListener('DOMContentLoaded', async () => {
   const frame=()=>document.querySelector('iframe[data-version-card]');
   const studio=document.querySelector('iframe[data-console-page="studio"]');
   const row=page=>page?.querySelector('[data-number="504"]');
+  // The row can parse before the frame's script defines recordDetails.
+  const ready=f=>row(f?.contentDocument) && typeof f.contentWindow.recordDetails==='function';
   if(fromNotice){
    await publish();await until(noticeLink,'The notice did not load.');
    noticeLink().click();
-   await until(()=>row(frame()?.contentDocument),'The notice card did not open.');
-  }else await until(()=>row(studio?.contentDocument),'Studio did not open.');
+   await until(()=>ready(frame()),'The notice card did not open.');
+  }else await until(()=>ready(studio),'Studio did not open.');
   const source=fromNotice ? frame() : studio;
   const page=source.contentDocument,realm=source.contentWindow;
   const toggle=()=>row(page).querySelector('.list-toggle');
@@ -8019,7 +8021,7 @@ addEventListener('DOMContentLoaded', async () => {
    'The held action did not finish.');
   if(fromNotice) check(noticeClosed(),'The result must leave the notice item closed.');
   if(undoSend){
-   if(fromNotice){noticeLink().click();await until(()=>row(frame()?.contentDocument),'The notice card did not reopen.');}
+   if(fromNotice){noticeLink().click();await until(()=>ready(frame()),'The notice card did not reopen.');}
    const restored=fromNotice ? frame() : studio;
    const details=restored.contentWindow.recordDetails(row(restored.contentDocument));
    const draft=details.querySelector('[name="words"]');
