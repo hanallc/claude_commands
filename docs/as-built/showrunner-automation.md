@@ -22,10 +22,10 @@ The showrunner uses those results to decide the next action.
   `Production` holds `doc`, `name`, `merge_branch`, `checkout`, `log` and `zone`.
   It also retains the resolved staff row as `owner`.
   `ProductionDocument` holds an unbound document; `for_owner` produces a `Production`.
-  The reader takes `Log` from that document.
+  The reader takes `showrunner_log` from the staff row.
   For a legacy production, Git in the showrunner folder supplies the merge branch.
   `session_staff.showrunner_folder` reads the document's Git top level.
-  Resolve `Log` from that folder.
+  Resolve the log path from that folder.
 
 Staff supplies unit membership, order, names, parents, and locations.
 Git supplies the current branch.
@@ -36,26 +36,19 @@ A plan has no production-name header; its unit's staff parent selects the produc
 `unit_lookup.doc_owner` resolves a document owner, and `StaffSnapshot.parent_of` resolves a parent.
 Callers share one staff snapshot within an operation.
 
-- **Retired units**: `agents retire NAME` records a completed retirement as a `RemovedWorktree`.
-  The row stays in `staff.json` with its fixed identity and parent.
-  Status, the board, status reports, waits, and the stall watch exclude retired units.
-  `unit_lookup.doc_units(doc, record)` returns every recorded unit in staff order.
-  `merge_checkpoint.py`, `ci_points.py`, and `production_lifecycle.py` retain access to retired rows.
-  `agents resume NAME` refuses a retired unit and names `--retired`.
-  `agents resume NAME --retired` restores the worktree, director, and retained workers.
-  The showrunner asks the user yes or no before it runs `--retired`.
-
 `agents retire NAME` finds the unit and its workers in one staff snapshot.
-It stops each row's `current_session` through `stop_resume.stop`.
-Uncommitted work and commits outside the merge branch prevent removal.
+Uncommitted work and commits outside the merge branch can prevent retirement.
 The recorder's only added `Project started` line does not count as uncommitted work.
-Retire releases build holds, berth reservations, and Mac claims.
-It reports other cleanup failures as anomalies.
-It removes the worktree and branch.
-The staff row stays with a `RemovedWorktree` location.
-Unit settings remain parked under the staff id.
-Retire writes no retired note or saved branch ref.
-Resume restores the folder from the merge branch and resumes `current_session`.
+Retire removes the unit and worker records before it stops sessions and cleans up the checkout.
+It releases build holds, berth reservations, and Mac claims.
+It reports cleanup failures and preserved work after staff removal.
+Conversation files stay on disk for search.
+
+Status, the board, status reports, waits, and the stall watch omit old retired units.
+`unit_lookup.doc_units(doc, record)` includes their rows for merge and production checks.
+Resume refuses an old retired unit.
+`agents retire STAFF_ID` checks the retired branch and removes the unit and worker records when the checks pass.
+The command keeps Git refs and folders.
 
 - **Merged work.** Git ancestry proves whether a checkpoint reached the merge branch. Git merge bases supply the last shared unit commit. Unit checkpoint records supply CI counts. Unit `phase_started` records supply phase starts. Commit subjects supply no state.
 
@@ -82,8 +75,9 @@ The guard merges alternative shell states when their count exceeds this limit.
 It takes `--production <showrunner name>` and the unit name.
 Its mode is `--plan <path>`, `--brief <words>`, or `--standby`.
 Other options include `--permanent`, `--account`, `--model`, `--port`, `--resume`, `--cwd`, `--timeout`, and `--check`.
+When the request omits a mode, `launch_request` reads it from the unit worktree's `.unit.toml`.
 
-- **Request.** `launch_request` keeps the requested staff name. It creates no suffix or alias. `UnitLaunchConfiguration` carries the production, branch, worktree, plan, port, session, timeout, and responsibilities. A resumed session requires `--cwd` and `--plan`.
+- **Request.** `launch_request` keeps the requested staff name. `UnitLaunchConfiguration` carries the production, branch, worktree, plan, port, session, timeout, and responsibilities. A resumed session requires `--cwd`.
   Shutdown restart resumes staff sessions directly. It does not call `add_unit.py`.
 
 - New work and restores launch without an account hold or admission claim.
@@ -257,7 +251,7 @@ For an enrolled production, use the exact staff document for live policy.
 The showrunner starts in the Git checkout that contains its staff document.
 The serving merge unit publishes from the integration worktree at `Merge checkout`.
 Run the enrolled production's merge tests in item 143 test copies.
-Resolve the live LOG relative to the main checkout.
+Resolve the staff log path relative to the main checkout.
 Removal tools protect both checkouts and their branches.
 Sync refuses incoming paths that overlap the live document, LOG, or notes.
 
@@ -273,7 +267,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   It checks the integration repository for checkouts and rebases that use the branch.
   It reports a retained branch and its reason on one line.
   It deletes the origin ref with a lease and the local ref with its expected commit.
-- The showrunner staff row supplies the production name and document path. Git supplies the document's checkout. Git also supplies the current branch of the integration worktree. Unit staff rows supply the worktrees. `.unit.toml` supplies each plan. The document supplies `Merge checkout`, `Log`, and `Merge tests`. It also supplies `Known flakes` and `Known flaky tests`. Flakes name packages. Flaky tests use the form `` `<path::test>`, `<path::test>` ``. `Push` selects `validate_and_push` by default, or `git`. `Promote` accepts `<checkout>[, mac <path>]`. Its type is `NoPromotion | PromoteTo(checkouts, MacCheckout | NoMac)`.
+- The showrunner staff row supplies the production name, document path, and log path. Git supplies the document's checkout. Git also supplies the current branch of the integration worktree. Unit staff rows supply the worktrees. `.unit.toml` supplies each plan. The document supplies `Merge checkout` and `Merge tests`. It also supplies `Known flakes` and `Known flaky tests`. Flakes name packages. Flaky tests use the form `` `<path::test>`, `<path::test>` ``. `Push` selects `validate_and_push` by default, or `git`. `Promote` accepts `<checkout>[, mac <path>]`. Its type is `NoPromotion | PromoteTo(checkouts, MacCheckout | NoMac)`.
 
 - **Input rules.** A code checkpoint needs a `--review-trial` line and a one-line `--delivers`; a shrink refuses `--delivers`.
   [Review regime records](review-regime-trial.md) define the line.
@@ -598,6 +592,13 @@ The [launch receipt contract](build-followups-fn-length-hook.md#production-launc
 
 - `wrap [--close-out-done "<exact item>"]…`: a running doc is held first (`children: held`) while a child showrunner staff row has a live showrunner (**Nested showrunners**, phase 6), except a `**Kind:** style` child, which stays attached (`refuse_running_children -> RunningStyleChildren`); each `## Close-out` item must be passed back verbatim, else held; then the verdicts, clean and merged unit worktrees, push, `promote-main`, cargo-berth reservation release (`retire_reservations` reads `berth_board.read_board` and releases each reservation the unit worktree holds; `BoardUnavailable` prints `retire: skipped — board unavailable (<reason>)`), worktree and branch removal (local and origin), `notifier.sh remove showrunner-<staff id>`, the `children` step (`detach_style_children` detaches each running style child and tells it `<showrunner name> wrapped, so you are a root now: …`), the `tree` step (phase 6), the `tidy` step, the `phase-notes` step (`phase_table.py archive`, reporting `archived N phase note(s)` or `no phase notes to archive`; a failure exits 2 with the doc still `running`, so a rerun repeats it), status `wrapped`, a doc kept in a `productions/` folder moved to `archive/<repository>/<showrunner name>/` beside it, commit `production(<name>): wrapped` and push, and a final `| Area | Result |` table. A doc already `wrapped` (a failed final push) resumes at the doc commit and push. The staff row supplies the archived document path for a repeated command.
 
+- Before `wrap` promotes, it checks the local tip and the tip at each origin URL against the integration tip.
+  After promotion, it checks these tips against main on origin before retiring the unit worktree.
+  Each check requires commit ancestry, including for a protected origin tip.
+  A tip outside that history holds retirement and names the branch on one line.
+  Wrap can remove the retiring unit's own branch after it reaches main.
+  Before each removal, it checks other units' saved branches, Git worktrees, and Git operation markers.
+  The origin lease and the local expected tip protect branch updates during removal.
 - `produce.md` names each subcommand in `<LoadProduction/>`, `<OpenMergeBranch/>`, `<PromoteMain/>` and `<Wrap/>` and keeps the close-out approvals, the live smoke verdict and the CI, smoke and mirror text.
 
 ### The List: `the_list.py`
@@ -1379,7 +1380,8 @@ An unstaffed session requires an explicit native id and an explicit unit name.
     Numbers use thousands commas; times and the date use the production zone.
   - **Style reads and tests:** `unit_phases.main` passes each unit's staff worktree to `style_ledger.ledger_location`. A missing plan folder does not affect this lookup. A worktree that cannot be resolved supplies no ledger data for that row. It passes the explicit unit-to-database map to the renderer even when phase records are unavailable. One read-only SQLite connection serves each distinct database; missing databases or tables supply no data. No ledger lock or migration runs. The command overlaps independent reads. `display_cells.py` owns the shared step and escaping helpers used by both tables. `style_units.table` requires the keyword argument `ledger_paths` (unit id to database path); it never reads ledger paths from phase records. It also accepts `now`, `zone`, and `decision_folder` for fixed test inputs. Relative proposal paths use that folder; absolute paths stay absolute.
 
-- **Open proposals table (`proposals_table.py [--production <showrunner name>]`, `/showrunner:proposals`, user 2026-10-12).** Prints one Markdown table, `| Proposed by | Proposal | Date | State |`, of every proposal still open for the user. It reads only, and finds the doc as the units table does. Three sources, in this order:
+- **Open proposals table (`proposals_table.py [--production <showrunner name>]`, `/showrunner:proposals`, user 2026-10-12).** The command prints a table of open proposals with the columns Proposed by, Proposal, Date, and State.
+  It resolves the production document through staff and reads these three sources.
   - **Issues** (2026-10-15, replacing the `proposals/index.md` table and the `docs/plans/proposal-*.md` scan): each `*.md` directly in the issues folder that the optional `- **Proposals:**` line names, of the production doc only (`proposals_folder.scope_docs`; the productions below list their own, user 2026-10-27), a file read once (`issues_folder`; a relative folder is taken from the showrunner checkout; without the line there are no issue rows). Subfolders hold research notes and are not read. `issues.py` reads the frontmatter between the leading `---` lines, a list inline (`[issue, proposal]`) or as `- item` lines, and strips quotes and a wiki link's brackets, keeping its alias over its target (`"[[2026-10-09]]"` reads `2026-10-09`). A row shows while `status` is `open` and `tags` holds `proposal`; rows sort by `date_created`. Proposed by is `proposed_by`, else `—`; the Proposal is the file's name; the Date is `date_created`.
   - **The plan backlog**: each line ending `proposed` or `deferred` of the ledger the `- **Improvement queue:**` line names (`proposals_folder.ledger`), for the doc only (user 2026-10-27); a production with no such line has no backlog rows. A file a line names is beside its ledger. The proposer is the `Proposed <date> by <who>` words of the file the line names, else `plan backlog`. Proposed lines join the issues waiting for review in `/next proposal` and the For-you proposals count; accepted and deferred lines do not count.
   - **Add-ons**: each top-level entry of `next_items_pending.md` in `<run root>/<run id>/` for each run root `unit_runs.run_roots()` reads at use (`/session/<name>/run`, `/tmp/claude/unit`, `/tmp/claude/delegate`), for every run of the unit's plan (`plan_history.plan_runs`), with the list's last change as its date. A plan that has moved to `docs/as-built` is also looked up under `docs/plans`, the path its runs recorded. An entry's text is its `Title:` line, else its bold lead, else the words after its action word, else the first sentence of its `Proposed`, `Need`, `Why needed` or `Why` line. An action word alone (`add`, `change`, `remove`) is never the text (user 2026-10-12, after two rows read `add`).
