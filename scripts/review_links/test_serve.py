@@ -13447,7 +13447,9 @@ addEventListener('DOMContentLoaded', async () => {
                     state = self.request(f"{path}?{query}")
                     self.assertEqual(state.status, 200)
                     self.assertIn(top, cast(dict[str, str], json.loads(state.body))["detail_html"])
-                    code, body = self.post(path, urlencode(form | {"action": "top", "words": "", "until": ""}))
+                    with patch.object(list_page, "records", side_effect=AssertionError("Make must not read the List")) as scan:
+                        code, body = self.post(path, urlencode(form | {"action": "top", "words": "", "until": ""}))
+                    scan.assert_not_called()
                     self.assertEqual(code, 200, body)
                     write.assert_called_once_with(morty.id, staff.TopItem(item.number))
                     response = cast(dict[str, str], json.loads(body))
@@ -13456,7 +13458,7 @@ addEventListener('DOMContentLoaded', async () => {
                     link = html.escape(list_page.item_link(morty.id, item.number))
                     top_link = (f'<a class="list-top-link" data-record-jump href="{link}">'
                                 + f'#{item.number} {item.title}</a>')
-                    self.assertIn(top_link, response.get("top_bands_html", ""))
+                    self.assertIn(top_link, response["top_band_html"])
                     state = self.request(f"{path}?{query}")
                     self.assertEqual(state.status, 200)
                     self.assertNotIn(top, cast(dict[str, str], json.loads(state.body))["detail_html"])
