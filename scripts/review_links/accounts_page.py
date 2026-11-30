@@ -634,6 +634,9 @@ def _usage_rate_title(rate: run_out.PageUsageRate | run_out.CreditUsageRate, zon
     if isinstance(rate, run_out.WholeWindowRate):
         start, end = stamp(rate.usage.first_reading_at), stamp(rate.usage.last_reading_at)
         return f"Whole last hour: readings from {start} to {end}."
+    if isinstance(rate, run_out.LastStepRate):
+        start, end = stamp(rate.usage.first_reading_at), stamp(rate.usage.last_reading_at)
+        return f"No rise in the last hour. Since the last rise: readings from {start} to {end}."
     if isinstance(rate, run_out.CreditUsageRate):
         start, end = stamp(rate.usage.first_reading_at), stamp(rate.usage.last_reading_at)
         return f"Credit readings from {start} to {end}."
