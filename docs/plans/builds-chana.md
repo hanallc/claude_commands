@@ -8,7 +8,7 @@ your goal is to start testing hana verify steps on aws - using the lowest cost p
 
 ## Status
 
-Draft approach, 2026-11-30. It waits for builds and aws, then for nate through bob.
+builds said yes to the approach at 13:54 EST, with changes (below). builds sent the plan to bob, urgent, for nate.
 No AWS call, run, spend or config change happens before nate approves.
 
 ## Goal
@@ -55,8 +55,9 @@ The cheapest box per hour is not always the cheapest box per step. The timing gi
 ### Phase 1: first number with existing code
 
 - Read the natedev buildlog for Hana step times of the last 14 days: wall time, CPU seconds and peak memory for each step.
-- Run one pinned GPU route run. The route exists and is on:
-  `verify.sh test hana_mimesis_tools --test shader_variants --target hana-gpu`
+- Run one pinned GPU route run. The route exists and is on.
+  A run that names a machine needs a showrunner (List 845). chana sends the command; builds submits it after nate's yes.
+  From `~/rust/hana`: `~/.claude/scripts/direct/verify.sh test hana_mimesis_tools --test shader_variants --target hana-gpu`
 - Record each stage time: box request, boot, source transfer, cold build, test and result return.
 - Cost: about USD 0.15 to 0.60 at the current price. The reservation is about USD 2.
 - Done when the run time and cost of each stage are in this plan.
@@ -68,6 +69,7 @@ The cheapest box per hour is not always the cheapest box per step. The timing gi
 - It records, for each step: wall time, CPU seconds, peak RSS, exit status and the step count.
 - It records the box cost from the ledger after verified termination.
 - It reuses the GPU size trial preparation, reservation, lifetime and cleanup.
+- If `gpu_size_trial.py` is a person-only tool, no session runs it. Then the new command gets its own route through the queue.
 - Fake tests only. No AWS call in this phase.
 - Done when the command passes its fake tests and aws accepts the review.
 
@@ -90,6 +92,9 @@ The cheapest box per hour is not always the cheapest box per step. The timing gi
 2. Should the step trial be a new mode of `gpu_size_trial.py`, or a new module? I propose that chana writes it and aws reviews it.
 3. Which regions have the quota for the three types now?
 4. Is the new kept box image near? If it is, should this work time `check` and `lint` on it too?
+5. Is `gpu_size_trial.py` a person-only tool?
+
+aws works on I221 first, so its answers come after that fix.
 
 ## Approvals that nate gives
 
