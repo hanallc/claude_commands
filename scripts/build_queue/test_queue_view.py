@@ -818,9 +818,11 @@ if __name__ == "__main__":
     _ = unittest.main()
 
 
-class LeftoverAgeTests(unittest.TestCase):
-    def test_leftover_age_ranges(self) -> None:
-        for minutes, expected in ((0, "0 min"), (45, "45 min"), (119, "119 min"),
-                                  (120, "2 h"), (19 * 60, "19 h"), (48 * 60, "2 d")):
-            with self.subTest(minutes=minutes):
-                self.assertEqual(queue_view.leftover_age(minutes), expected)
+class DurationTextTests(unittest.TestCase):
+    def test_duration_text_ranges(self) -> None:
+        # The user, 11-30 (List 882): 30s, 16m, 1h 10m, 2d 3h; a zero second part is left out.
+        for seconds, expected in ((0, "0s"), (30, "30s"), (59.4, "59s"), (59.6, "1m"), (45 * 60, "45m"),
+                                  (70 * 60, "1h 10m"), (119 * 60, "1h 59m"), (120 * 60, "2h"), (19 * 3600, "19h"),
+                                  (48 * 3600, "2d"), (51 * 3600, "2d 3h")):
+            with self.subTest(seconds=seconds):
+                self.assertEqual(queue_view.duration_text(seconds), expected)

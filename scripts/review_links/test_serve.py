@@ -2698,7 +2698,7 @@ addEventListener('DOMContentLoaded', async () => {
             headers={**headers, send_hold.REQUEST_HEADER: hold_id})
         self.assertEqual((status, hold, result["hold"]), (202, "held", hold_id))
 
-        self.assertTrue(self.server.send_holds.stop_if_idle())
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         restarted = send_hold.Holds(self.server.store_folder / send_hold.HOLD_FOLDER,
                                     send_hold.replay_to(self.server.bound_address, self.port),
                                     record_replay=self.server.review_attempts.record_hold_replay)
@@ -10266,7 +10266,7 @@ addEventListener('DOMContentLoaded', async () => {
             with self.assertRaises(RemoteDisconnected):
                 _ = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
         self.assertTrue(hold_file.is_file())
-        self.assertTrue(self.server.send_holds.stop_if_idle())
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         restarted = send_hold.Holds(hold_folder, send_hold.replay_to('127.0.0.1', self.port))
         self.addCleanup(restarted.stop_if_idle)
         with (patch.object(self.server, 'review_attempts', serve.ReviewSaveAttempts(folder)),
@@ -10390,7 +10390,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertTrue(bug.question.endswith(words))
         self.assertIsInstance(result, send_hold.HeldResponse)
         self.assertFalse(self.server.send_holds.send_now(hold_id))
-        self.assertTrue(self.server.send_holds.stop_if_idle())
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         restarted = send_hold.Holds(folder, send_hold.replay_to('127.0.0.1', self.port))
         self.addCleanup(restarted.stop_if_idle)
         reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
@@ -10449,7 +10449,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(held['hold'], hold_id)
         self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'),
                          (202, {'outcome': 'pending'}))
-        self.assertTrue(self.server.send_holds.stop_if_idle())
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         folder = self.server.store_folder / send_hold.HOLD_FOLDER
         guard = send_hold.released_file(send_hold.failed(send_hold.MAY_HAVE_LEFT))
         atomic_file.write_text_atomic(folder / f'{hold_id}.json', json.dumps(guard))
@@ -10621,8 +10621,18 @@ addEventListener('DOMContentLoaded', async () => {
             origin_url = f'http://127.0.0.1:{self.port}'
             native_path = review_items.source_path(snapshot.records[key])
             closed_response = native_path.read_bytes()
+            retrying = self.server.review_attempts.retrying
+
+            @contextmanager
+            def retrying_with_a_slow_end(attempt: str) -> Generator[serve.ReviewSaveOutcome]:
+                # A busy server can still hold a retry after its reply arrives; the next retry must not read pending.
+                with retrying(attempt) as receipt:
+                    yield receipt
+                    time.sleep(0.2)
+
             with (patch.object(cache, 'save') as save,
-                  patch.object(change_page, 'send_to_staff', return_value='sent') as send):
+                  patch.object(change_page, 'send_to_staff', return_value='sent') as send,
+                  patch.object(self.server.review_attempts, 'retrying', retrying_with_a_slow_end)):
                 other = review_page.review_fields(case.card_body(snapshot, 'page-owner/C1', 'works'))
                 wrong_card = urlencode({'row': other['row'][0], 'token': other['token'][0], 'failure_attempt': attempt})
                 self.assertEqual(self.post(review_page.DELIVERY_RETRY_PATH, wrong_card, origin=origin_url)[0], 404)
@@ -11892,11 +11902,11 @@ addEventListener('DOMContentLoaded', async () => {
         body = urlencode({"keeper": keeper.id, "id": item.id, "request": prefix, "token": token,
                           "action": "remove", "words": "", "until": ""})
         page = list_page.render(self.root, include_counts=False)
-        self.assertNotIn(b'<button name="action" value="remove">Remove</button>', page)
+        self.assertNotIn(b'<button name="action" value="remove">Close</button>', page)
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             code, response = self.post(studio_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
         self.assertEqual(code, 400, response)
-        self.assertIn(b"You cannot remove a question.", response)
+        self.assertIn(b"You cannot close a question from the Studio.", response)
         self.assertEqual(the_list.load(keeper.id, item.id), item)
 
     def test_question_ask_and_tell_use_their_own_signed_recipients_on_retry(self) -> None:
@@ -13900,7 +13910,8 @@ addEventListener('DOMContentLoaded', async () => {
 
         visible, chips = self.list_filter_markup("?q=parked")
         self.assertEqual(visible, ["1"])
-        self.assertEqual(chips["show", "needs-me"], ("false", "1"))
+        self.assertEqual(chips["show", "answers"], ("false", "1"))
+        self.assertEqual(chips["show", "needs-me"], ("false", "0"))
         self.assertEqual(chips["show", "parked"], ("false", "0"))
 
     def test_list_drops_a_missing_linked_item_before_counting(self) -> None:
@@ -13971,6 +13982,33 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertNotIn(list_page.REVIEW_UNAVAILABLE, panel)
             self.assertEqual(updates.status, 200)
             self.assertIn(b"1 change for you", updates.body)
+
+    def test_list_fills_a_linked_change_beside_a_missing_key_from_one_read(self) -> None:
+        case = self.review_fixture(changes=1)
+        change = next(item for item in review_items.read(case.root) if item.type == review_items.ReviewType.CHANGE)
+        owner = fixture_member("producer", name="morty").id
+        linked = the_list.add(owner, "Show the linked change", owner=the_list.UnassignedOwner.NATE,
+                              source="nate", changes={})
+        _ = the_list.link(owner, linked.id, (change.key,), source="nate")
+        lost = the_list.add(owner, "Keep a key that has no row", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        _ = the_list.link(owner, lost.id, ("retired/C9",), source="nate")
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        _ = cache.get()
+        limit = conf.read("review_links").whole("page_request_timeout_seconds")
+        with (patch.object(self.server, "root", case.root), patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status),
+              patch.object(list_page, "read_linked_reviews", wraps=list_page.read_linked_reviews) as read):
+            for attempt in range(2):
+                with self.subTest(attempt=attempt):
+                    started = time.monotonic()
+                    updates = self.request(f"{list_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}")
+                    self.assertLess(time.monotonic() - started, limit)
+                    self.assertEqual(updates.status, 200)
+                    self.assertIn(f">{change.id}</a>".encode(), updates.body)
+                    self.assertIn(b"retired/C9", updates.body)
+        # The missing key does not force a second full read while the snapshot stays the same.
+        read.assert_called_once()
 
     def test_list_returns_counts_when_the_linked_change_list_is_malformed(self) -> None:
         case = self.review_fixture(changes=1)
@@ -14192,7 +14230,7 @@ addEventListener('DOMContentLoaded', async () => {
                     else:
                         self.assertTrue(sent.wait(TEST_HANG_GUARD_SECS))
                         expected = ("nate's words for item 1" if action == "tell" else
-                                "nate removed item 1." if action == "remove" else
+                                "nate closed item 1." if action == "remove" else
                                 "nate parked item 1 until 2026-12-03.")
                         self.assertIn(expected, cast(str, delivery.call_args.args[2]))
             self.assertEqual(the_list.load(morty.id, item.id).state, the_list.ItemState.CLOSED)

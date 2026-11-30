@@ -69,13 +69,7 @@ class InternalLiteral:
     reason: str
 
 
-_TOML_PHASE = RemoveInPhase("TOML tunables to .conf")
-
 READER_EXCEPTIONS: tuple[ReaderException, ...] = (
-    ReaderException(
-        "scripts/accounts/accounts.py", ("accounts.toml",),
-        "Read tunables from config/accounts.toml.", _TOML_PHASE,
-    ),
     ReaderException(
         "scripts/accounts/new_account.py", ("statusline.conf",),
         "Read the original rows of config/statusline.conf before adding an account color.",
@@ -99,18 +93,6 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
         "scripts/lint/lint_config.sh", ("lint.conf",),
         "Read config/lint.conf without a subshell and preserve its rows during edits.",
         ExceptionLifetime.PERMANENT,
-    ),
-    ReaderException(
-        "scripts/maintenance/herdr_upkeep.py", ("herdr_upkeep.toml",),
-        "Read tunables from config/herdr_upkeep.toml.", _TOML_PHASE,
-    ),
-    ReaderException(
-        "scripts/maintenance/settings.py", ("agent_notes.toml",),
-        "Read tunables from config/agent_notes.toml.", _TOML_PHASE,
-    ),
-    ReaderException(
-        "scripts/message/session_records.py", ("session_retries.toml",),
-        "Read tunables from config/session_retries.toml.", _TOML_PHASE,
     ),
     ReaderException(
         "scripts/statusline/statusline.sh", ("statusline.conf", "user_zone.conf"),
@@ -149,8 +131,6 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
 VARIABLE_EXCEPTIONS: tuple[VariableException, ...] = (
     VariableException("MODELS_CONFIG_FILE", "Keep the exact registry path in a newly launched Claude worker.",
                       ExceptionLifetime.PERMANENT),
-    VariableException("HERDR_UPKEEP_CONFIG", "Select config/herdr_upkeep.toml.", _TOML_PHASE),
-    VariableException("AGENT_NOTES_JOB_CONFIG", "Select config/agent_notes.toml.", _TOML_PHASE),
     VariableException("CODEX_CONFIG_FILE", "not a config file", ExceptionLifetime.PERMANENT),
 )
 
@@ -349,15 +329,7 @@ DATA_FILES: tuple[FileException, ...] = tuple(
 
 DATA_SUFFIXES: tuple[str, ...] = (".md",)
 
-PENDING_TOML_FILES: tuple[FileException, ...] = tuple(
-    FileException(path, "Tunable values still use TOML.", RemoveInPhase("TOML tunables to .conf"))
-    for path in (
-        "config/herdr_upkeep.toml",
-        "config/session_retries.toml",
-        "config/agent_notes.toml",
-        "config/accounts.toml",
-    )
-)
+PENDING_TOML_FILES: tuple[FileException, ...] = ()
 
 FORMAT_FILES: tuple[FileException, ...] = ()
 
@@ -501,18 +473,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
 
 SECTION_FILES: tuple[FileException, ...] = (
     FileException("config/models.conf", "The registry uses sections.", ExceptionLifetime.PERMANENT),
-)
-
-COMMENT_LIMIT_FILES: tuple[FileException, ...] = tuple(
-    FileException(f"config/{stem}.conf", reason, RemoveInPhase("Comments and limit lines for every setting"))
-    for stem, reason in (
-        ("aws_target", "Some numeric rows lack a limit line."),
-        ("build_steps", "Some key blocks lack a comment."),
-        ("console", "Some key blocks lack a comment."),
-        ("memory_feed", "Some numeric rows lack a limit line."),
-        ("models", "Some key blocks lack comments or numeric limits."),
-        ("production", "Some numeric rows lack a limit line."),
-    )
 )
 
 BLANK_LINE_FILES: tuple[FileException, ...] = ()

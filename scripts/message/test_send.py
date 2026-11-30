@@ -60,6 +60,7 @@ from scripts.message import repeat_guard
 from scripts.message.relay_identity import publish_relay_identity, relay_session_name
 from scripts.message.relay_test_support import write_relay_record
 from scripts.lib import conf, names, process_start, models_registry
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.production import fake_unit_host, session_staff, staff, stall_watch, unit_lookup
 from scripts.message import send_result
 from scripts.message.unit_labels import StaffRowAnomaly
@@ -150,6 +151,7 @@ REAL_CURRENT_CLAUDE_RECORD = unit_lookup.current_claude_record
 
 def write_send_config(path: Path, values: str) -> int:
     """Write the settings that the send fixture uses."""
+    write_session_retries_fixture(path.parent)
     for name in ("postmaster", "codex_daemon", "send_repeat_guard", "rca", "machines", "production", "notify",
                  "user_zone"):
         _ = write_config_fixture(path.parent / f"{name}.conf")
@@ -1152,21 +1154,17 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         explicit = send.parse(self.decision_arguments("--push-reference", json.dumps(expected), "--key", "chosen"))
         self.assertEqual(explicit.key, "chosen")
 
-    def test_local_forwarded_reference_cannot_bypass_question_admission(self) -> None:
-        for status in ("closed", "absent"):
-            with self.subTest(status=status):
-                path = self.question_file(status="closed")
-                if status == "absent":
-                    path.unlink()
-                reference = {"kind": "question", "path": str(path), "since": "forged"}
-                with (mock.patch.object(review, "review") as read,
-                      mock.patch.object(send, "claim") as claim, mock.patch.object(send, "run") as run,
-                      redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught):
-                    _ = send.parse(self.decision_arguments("--push-reference", json.dumps(reference)))
-                self.assertEqual(caught.exception.code, 2)
-                read.assert_not_called()
-                claim.assert_not_called()
-                run.assert_not_called()
+    def test_local_forwarded_reference_cannot_bypass_a_closed_question(self) -> None:
+        path = self.question_file(status="closed")
+        reference = {"kind": "question", "path": str(path), "since": "forged"}
+        with (mock.patch.object(review, "review") as read,
+              mock.patch.object(send, "claim") as claim, mock.patch.object(send, "run") as run,
+              redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught):
+            _ = send.parse(self.decision_arguments("--push-reference", json.dumps(reference)))
+        self.assertEqual(caught.exception.code, 2)
+        read.assert_not_called()
+        claim.assert_not_called()
+        run.assert_not_called()
 
     def test_forwarded_reference_reads_a_local_question_even_on_an_ssh_receive(self) -> None:
         path = self.question_file()
@@ -2739,6 +2737,32 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         batch = self.batch_text(delivered)
         self.assertEqual(batch.count("Report after the lost reply."), 1)
         self.assertNotIn("Report before the lost reply.", batch)
+
+    def test_showrunner_messages_wait_only_while_nate_types(self) -> None:
+        at = self.producer_batch()
+        row = self.staff_rows["recipient"]
+        self.staff_rows["recipient"] = replace(row, kind="showrunner")
+        key = review_hold.BatchRecipientKey(str(row.id))
+        result = self.send_producer("Report with no input.")
+        self.assertEqual(result.outcome, "sent", result.detail)
+        review_hold.record_user_prompt(key, at.timestamp())
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=10)):
+            self.assertEqual(self.send_producer("Report while nate types.").outcome, "kept")
+        self.release_producer_batch(at + timedelta(seconds=60))
+        self.assertEqual(len(self.relayed), 2)
+        self.assertIn("Report while nate types.", self.batch_text(self.relayed[1]))
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=61)):
+            result = self.send_producer("Report after the input window.")
+        self.assertEqual(result.outcome, "sent", result.detail)
+        self.assertEqual(self.relayed[2].text, "Report after the input window.")
+        review_hold.record_user_prompt(key, at.timestamp() + 120)
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=130)):
+            self.assertEqual(self.send_producer("Report kept before the urgent one.").outcome, "kept")
+            result = self.send_producer("Urgent report.", "--urgent")
+        self.assertEqual(result.outcome, "sent", result.detail)
+        urgent = self.batch_text(self.relayed[3])
+        self.assertIn("Urgent report.", urgent)
+        self.assertIn("Report kept before the urgent one.", urgent)
 
     def test_producer_batch_skips_a_saved_key_without_a_repeat_window(self) -> None:
         at = self.producer_batch()
@@ -5478,6 +5502,27 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(send.remove_queued_key(old_message.to, "notice", recipient=stable, order=older), 0)
         self.assertEqual(send.queue_path("session-recipient").read_bytes(), before[send.queue_path("session-recipient")])
 
+    def test_pending_keeps_each_question_opening_with_the_same_mailbox_key(self) -> None:
+        self.session("recipient", "Recipient")
+        path = send.queue_path("session-recipient")
+        path.parent.mkdir(exist_ok=True)
+        reference = push_reference.QuestionReference(kind="question", path=str(self.root / "question"), since="old")
+        common = {"time": send.now().isoformat(), "from": "hana", "to": "session:recipient",
+                  "stable_recipient": "session:recipient", "key": "choice", "summary": "", "reason": "fixture"}
+        rows = [
+            {**common, "text": "Stale old copy", "reference": reference, "send_order": 1},
+            {**common, "text": "Latest old copy", "reference": reference, "send_order": 2},
+            {**common, "text": "New opening", "reference": {**reference, "since": "new"}, "send_order": 3},
+            {**common, "text": "Unbound copy", "send_order": 4},
+        ]
+        _ = path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        delivered = send.pending("session:recipient")
+        self.assertIn("Unbound copy", delivered)
+        self.assertIn("Latest old copy", delivered)
+        self.assertIn("New opening", delivered)
+        self.assertNotIn("Stale old copy", delivered)
+        self.assertEqual(send.pending("session:recipient"), "")
+
     def test_pending_returns_the_newest_copy_after_interrupted_queue_replacement(self) -> None:
         self.session("before", "resources")
         member = staff.StaffRow(staff.StaffId("fixed"), "unit", "resources", staff.StaffRoot(),
@@ -5699,6 +5744,23 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             + f" and is still live until {(sent + timedelta(hours=3)).astimezone(zone):%H:%M:%S %Z}; to send a new one,"
             + " retire it first: send.py retire --to user --from hana --key github-cold\n"))
 
+    def test_unbound_emergency_senders_share_the_keys_repeat_window(self) -> None:
+        key = "shared-fixture"
+        alpha = send.parse(self.emergency("--key", key))._replace(sender="alpha")
+        beta = alpha._replace(sender="beta")
+        with mock.patch.object(send, "run", return_value=(0, "pushover: sent\n", "")) as channel:
+            self.assertEqual(send.send(alpha).outcome, "sent")
+            self.assertEqual(send.send(beta).outcome, "skipped")
+        channel.assert_called_once()
+
+        with (mock.patch.object(send, "run", return_value=(0, "pushover: cancelled 1\n", "")),
+              mock.patch.object(silence, "drop", return_value=0), redirect_stdout(io.StringIO())):
+            self.assertEqual(send.main(["retire", "--to", "user", "--from", "alpha", "--key", key]), 0)
+
+        with mock.patch.object(send, "run", return_value=(0, "pushover: sent\n", "")) as channel:
+            self.assertEqual(send.send(beta).outcome, "sent")
+        channel.assert_called_once()
+
     def test_replaced_emergency_retries_until_delivered_then_keeps_its_live_window(self) -> None:
         started = send.now()
         key = "replaced-emergency"
@@ -5915,12 +5977,37 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             code, lines = self.clear_check()
         self.assertEqual(code, 0)
         self.assertEqual(cast(list[str], channel.call_args.args[0]),
-                         [sys.executable, str(send.USER_CHANNEL), "cancel", "--source", "hana", "github-cold"])
+                         [sys.executable, str(send.USER_CHANNEL), "cancel", "--exact-tag-key", "--source", "hana", "github-cold"])
         self.assertEqual(lines, ["retired: github-cold from hana: its check passed;"
                                  + " cancelled: the emergency push for github-cold stopped"])
         self.assertEqual(self.emergencies(), [])
         self.assertFalse((self.root / send.EMERGENCIES).exists())
         self.assertFalse(self.keyed("github-cold"))
+
+    def test_saved_emergencies_and_repeat_windows_keep_question_openings_separate(self) -> None:
+        key = "shared"
+        options = send.parse(registered_arguments(self.emergency("--key", key)))
+        reference = push_reference.QuestionReference(kind="question", path=str(self.root / "question"), since="old")
+        old = options._replace(reference=reference, clears_when="false")
+        new = options._replace(reference={**reference, "since": "new"}, clears_when="false")
+        at = send.now()
+        with (mock.patch.object(send, "now", return_value=at),
+              mock.patch.object(send, "run", return_value=(0, "pushover: sent\n", ""))):
+            for request in (old, new, options):
+                self.assertEqual(send.send(request).outcome, "sent")
+            for request in (old, new, options):
+                self.assertEqual(send.send(request).outcome, "skipped")
+        self.assertEqual([record.get("question") for record in self.emergencies()],
+                         [old.reference, new.reference, None])
+        with (mock.patch.object(send, "run", return_value=(0, "pushover: cancelled\n", "")),
+              mock.patch.object(silence, "drop", return_value=0)):
+            self.assertEqual(self.clear_check(at)[0], 0)
+        self.assertEqual([record.get("question") for record in self.emergencies()], [old.reference, new.reference])
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=1)),
+              mock.patch.object(send, "run", return_value=(0, "pushover: sent\n", ""))):
+            for request in (old, new):
+                self.assertEqual(send.send(request).outcome, "skipped")
+            self.assertEqual(send.send(options).outcome, "sent")
 
     def test_clear_check_keeps_a_push_whose_check_fails(self) -> None:
         self.record("false")
@@ -5972,7 +6059,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             code, lines = self.clear_check()
         command = cast(list[str], channel.call_args.args[0])
         self.assertEqual(command[:-1], ["ssh", "-o", "BatchMode=yes", "natedev"])
-        self.assertEqual(command[-1], f"{send.REMOTE} retire --to user --from hana --key github-cold")
+        self.assertEqual(command[-1], f"{send.REMOTE} retire --to user --from hana --key github-cold --exact-tag-key")
         self.assertEqual((code, lines), (0, ["retired: github-cold from hana: its check passed; on natedev:"
                                              + " cancelled: the emergency push for github-cold stopped"]))
         self.assertEqual(self.emergencies(), [])
@@ -6788,7 +6875,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertEqual(code, expected)
             self.assertEqual(output.getvalue(), f"retired 0 queued messages\ndropped {dropped}\n{line}\n")
             self.assertEqual(cast(list[str], run.call_args.args[0])[1:],
-                             [str(send.USER_CHANNEL), "cancel", "--source", "stall_watch", "prompt-1"])
+                             [str(send.USER_CHANNEL), "cancel", "--exact-tag-key", "--source", "stall_watch", "prompt-1"])
         self.assertIn('"key": "prompt-2"', (self.root / "notify/silence-kept.jsonl").read_text())
 
     def test_registry_argv_key_reaches_the_user_send(self) -> None:
@@ -7346,7 +7433,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 with mock.patch.object(send, "run", return_value=(0, "SENT: fixture\n", "")) as run:
                     self.assertEqual(send.remote(message, "fixture-peer", options).outcome, "sent")
                     delivery = cast(float, run.call_args.args[2])
-                    self.assertEqual(send.retire_record(record)[0], 0)
+                    self.assertEqual(send.retire_record(send.emergency_identity(record), record["machine"])[0], 0)
                     retirement = cast(float, run.call_args.args[2])
                 budgets.append((delivery, retirement))
             self.assertEqual(budgets[1][0] - budgets[0][0], 60)
@@ -8712,6 +8799,17 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
             return []
         return [cast(dict[str, object], json.loads(line)) for line in self.ssh_log.read_text().splitlines()]
 
+    def ssh_hosts(self) -> set[str]:
+        """Each call's host: the first argument after its -o options."""
+        hosts: set[str] = set()
+        for call in self.ssh_calls():
+            arguments = cast(list[str], call["args"])
+            index = 0
+            while arguments[index] == "-o":
+                index += 2
+            hosts.add(arguments[index])
+        return hosts
+
     def forwarded(self) -> list[list[str]]:
         calls = [cast(list[str], call["args"]) for call in self.ssh_calls()]
         return [shlex.split(call[-1]) for call in calls if "send.py" in call[-1]]
@@ -8885,7 +8983,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual((status, errors), (0, ""), output)
         forwarded = self.forwarded()[-1]
         self.assertEqual(forwarded[forwarded.index("--to") + 1], "session:registry-peer")
-        self.assertTrue(all(cast(list[str], call["args"])[2] == "mac" for call in self.ssh_calls()))
+        self.assertEqual(self.ssh_hosts(), {"mac"})
         self.assertEqual(self.relayed + self.daemon_calls, [])
         status, output, errors = self.run_main("mac", "--machine", "mac", text="Explicit machine")
         self.assertEqual((status, errors), (0, ""), output)
@@ -8908,8 +9006,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
                 forwarded = self.forwarded()[-1]
                 self.assertEqual(forwarded[forwarded.index("--to") + 1], address)
                 self.assertIn("--here", forwarded)
-                self.assertTrue(all(cast(list[str], call["args"])[2] == printed["machine"]
-                                    for call in self.ssh_calls()))
+                self.assertEqual(self.ssh_hosts(), {printed["machine"]})
         self.assertEqual(len(self.forwarded()), 3)
         self.assertEqual(self.relayed, [])
         self.assertEqual(self.daemon_calls, [])

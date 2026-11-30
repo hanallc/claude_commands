@@ -156,7 +156,6 @@ class UnitRenameFixture(StaffTestCase):
     def production_doc(self) -> str:
         return "\n".join([
             "# Production — demo", "", "## Production Context", "", "- **Merge branch:** `demo`",
-            "- **Log:** `production.log`",
             f"- **Proposals:** `{self.root / 'issues'}`", "",
             "## Hub files", "", "| File | Owner unit | Other units that touch it |", "| --- | --- | --- |",
             "| `docs/alpha-unit.md` | alpha | beta (after alpha Phase 2) |",
@@ -246,8 +245,7 @@ class UnitRenameFixture(StaffTestCase):
         _ = self.git("push", "origin", SLUG)
         plan = Path("docs/style-production/units/names-unit.md")
         self.write(self.checkout / ".git/info/exclude", "docs/plans/demo-production.md\ndocs/style-production/\n")
-        self.write(self.doc, self.production_doc().replace(
-            "- **Log:**", f"- **Kind:** style\n- **Repository:** `{self.checkout}`\n- **Log:**"))
+        self.write(self.doc, self.production_doc() + f"- **Kind:** style\n- **Repository:** `{self.checkout}`\n")
         parent = next(row for row in staff.snapshot().find(kind="showrunner") if row.name == SLUG)
         unit = fixture_member("unit", name="names", parent=parent.id,
                            worktree=staff.PresentWorktree(remote.local_machine(), worktree))
@@ -383,8 +381,7 @@ class FolderRenameFixture(StaffTestCase):
         _ = document.write_text(
             "# Folder production\n"
             + f"- **Repository:** `{self.checkout}`\n"
-            + "- **Merge branch:** `main`\n"
-            + "- **Log:** `production.log`\n")
+            + "- **Merge branch:** `main`\n")
         with (self.checkout / ".git/info/exclude").open("a") as excludes:
             _ = excludes.write("\n/production.md\n")
         owner = fixture_member("showrunner", name="folder-production",

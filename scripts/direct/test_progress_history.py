@@ -11,6 +11,7 @@ from scripts.lib.stop_injection_test_support import InjectedStop, stop_once
 
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib import atomic_file, conf_reads, git_files, models_registry
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib import unit_runs
 from scripts.usage.agents_log import Assignment
 
@@ -132,6 +133,7 @@ class ProgressHistoryTests(unittest.TestCase):
         # renders from the machine's own direct.conf and local offset, and the
         # expected header would differ per machine.
         self.config_file = self.root / "direct.conf"
+        write_session_retries_fixture(self.config_file.parent)
         self.write_interval(180)
         # The temporary home's registry path. Named so the digest hashes a file
         # the test controls rather than the machine's own models.conf, which
@@ -8566,7 +8568,6 @@ with patch.object(fcntl, "flock", admission):
                     "# Example production",
                     "",
                     "- **Merge branch:** main",
-                    "- **Log:** logs/showrunner.md",
                     "- **User zone:** UTC",
                     "",
                 )
@@ -8645,7 +8646,6 @@ with patch.object(fcntl, "flock", admission):
                     "# Example production",
                     "",
                     "- **Merge branch:** main",
-                    "- **Log:** logs/showrunner.md",
                     "- **User zone:** UTC",
                     "",
                 )

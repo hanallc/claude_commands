@@ -53,17 +53,19 @@ from scripts.lint.memory_test_support import write_config_fixture
 class NativeClaudeShowrunnerTests(StaffTestCase):
     def test_resume_uses_the_row_name_after_rename_and_conversation_change(self) -> None:
         _ = self.fixture_git(self.root, "init", "-qb", "main")
-        document = self.production("demo")
-        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + "- **Log:** `demo-log.md`\n")
-        owner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
+        document = self.root / "demo-production.md"
+        _ = document.write_text("# Demo production\n")
+        binding = staff.ShowrunnerLog(Path("logs/recorded.md"))
+        owner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document), showrunner_log=binding)
         current = staff.native_id(fixture_runtime_id("renamed-showrunner-current"))
         _ = staff.update_current_session(owner.current_session, current)
         _ = staff.rename(owner.id, "row-name")
         _ = fixture_member("showrunner", name="demo", runtime_id=fixture_runtime_id("decoy-showrunner"))
         with (patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", return_value=
               herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))) as launch):
-            _ = add_showrunner.launch(read_production("row-name"), "fixture", "high", current,
+            resumed = read_production("row-name")
+            self.assertEqual(resumed.log, self.root / binding.path)
+            _ = add_showrunner.launch(resumed, "fixture", "high", current,
                                       self.root, accounts.NamedAccount("claude1", self.root))
         arguments = cast(list[str], launch.call_args.kwargs["agent_arguments"])
         self.assertEqual(arguments[arguments.index("-n") + 1], "row-name")
@@ -75,8 +77,7 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"
         _ = document.write_text("# New production\n")
-        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + "- **Log:** `demo-log.md`\n")
+        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n")
         child = read_new_production(document, "demo")
         self.assertIsNone(staff.initial_snapshot().by_path("demo"))
         identity = fixture_runtime_id("fresh-Claude-showrunner")
@@ -90,6 +91,7 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         row = backend.before_opening.by_id(staff.StaffId(identity))
         assert row is not None
         self.assertEqual((row.id, row.name, row.parent), (identity, "demo", staff.StaffRoot()))
+        self.assertEqual(row.showrunner_log, staff.ShowrunnerLog(Path("demo-log.md")))
         self.assertNotIn("--session-id", backend.arguments)
         self.assertNotIn("--resume", backend.arguments)
         self.assertEqual(backend.arguments.count("--autocompact"), 1)

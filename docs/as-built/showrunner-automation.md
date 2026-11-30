@@ -22,10 +22,10 @@ The showrunner uses those results to decide the next action.
   `Production` holds `doc`, `name`, `merge_branch`, `checkout`, `log` and `zone`.
   It also retains the resolved staff row as `owner`.
   `ProductionDocument` holds an unbound document; `for_owner` produces a `Production`.
-  The reader takes `Log` from that document.
+  The reader takes `showrunner_log` from the staff row.
   For a legacy production, Git in the showrunner folder supplies the merge branch.
   `session_staff.showrunner_folder` reads the document's Git top level.
-  Resolve `Log` from that folder.
+  Resolve the log path from that folder.
 
 Staff supplies unit membership, order, names, parents, and locations.
 Git supplies the current branch.
@@ -251,7 +251,7 @@ For an enrolled production, use the exact staff document for live policy.
 The showrunner starts in the Git checkout that contains its staff document.
 The serving merge unit publishes from the integration worktree at `Merge checkout`.
 Run the enrolled production's merge tests in item 143 test copies.
-Resolve the live LOG relative to the main checkout.
+Resolve the staff log path relative to the main checkout.
 Removal tools protect both checkouts and their branches.
 Sync refuses incoming paths that overlap the live document, LOG, or notes.
 
@@ -267,7 +267,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   It checks the integration repository for checkouts and rebases that use the branch.
   It reports a retained branch and its reason on one line.
   It deletes the origin ref with a lease and the local ref with its expected commit.
-- The showrunner staff row supplies the production name and document path. Git supplies the document's checkout. Git also supplies the current branch of the integration worktree. Unit staff rows supply the worktrees. `.unit.toml` supplies each plan. The document supplies `Merge checkout`, `Log`, and `Merge tests`. It also supplies `Known flakes` and `Known flaky tests`. Flakes name packages. Flaky tests use the form `` `<path::test>`, `<path::test>` ``. `Push` selects `validate_and_push` by default, or `git`. `Promote` accepts `<checkout>[, mac <path>]`. Its type is `NoPromotion | PromoteTo(checkouts, MacCheckout | NoMac)`.
+- The showrunner staff row supplies the production name, document path, and log path. Git supplies the document's checkout. Git also supplies the current branch of the integration worktree. Unit staff rows supply the worktrees. `.unit.toml` supplies each plan. The document supplies `Merge checkout` and `Merge tests`. It also supplies `Known flakes` and `Known flaky tests`. Flakes name packages. Flaky tests use the form `` `<path::test>`, `<path::test>` ``. `Push` selects `validate_and_push` by default, or `git`. `Promote` accepts `<checkout>[, mac <path>]`. Its type is `NoPromotion | PromoteTo(checkouts, MacCheckout | NoMac)`.
 
 - **Input rules.** A code checkpoint needs a `--review-trial` line and a one-line `--delivers`; a shrink refuses `--delivers`.
   [Review regime records](review-regime-trial.md) define the line.
@@ -384,6 +384,8 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Each caller retains its own rollback rule for a failed push.
      `ValidateAndPush` uses `validate_and_push.sh --quick --to <merge branch>` with the configured fix subject and optional `--cancel-prior`.
      Local promotion fast-forwards each main checkout to the pushed tip and keeps its waiting setting rows live.
+     Before it moves the checkout that the running code imports from, `code_pin.pin_before_move` pins later `scripts` imports to that checkout's start commit.
+     So a step after the promotion never imports a new module beside old modules in memory. A checkout with local changes under `scripts` is not pinned.
      It pushes main only when main holds no foreign commits outside origin main and the production merge branch.
      Mac promotion calls `pull_mac_checkout(mac, source)` with the first Promote checkout as source.
      The Mac pulls through [`main_publish.mac_pull_command`](repair-rounds.md#mac-pulls-and-visible-change-ownership).
@@ -629,6 +631,16 @@ Quoted log values preserve line endings as JSON escapes.
 States are `New`, `Working`, `Scheduled`, `Blocked`, `Waiting for nate`, `Delivered`, `Done`, `Paused`, and `Closed`.
 Parking stores a time or a delivery condition and keeps the current item state.
 The List ends a delivery park automatically when the producer sets the item state to Delivered.
+
+Only `the_list.py deliver --id L<N> --how --where --proof` and the Studio **Works** button move an item to Delivered.
+`deliver` writes a fixed status, one line each: `Done.`, `How:`, `Where:`, `When: Live since <time>.` and `Proof:`.
+The script takes the time from the clock. It sets the next step to `Nothing is open.`
+Without `--proof`, the item stays Working, and the status starts with `Live, not proved yet.`
+`add` and `update` refuse `--state Delivered`.
+`update` refuses a new latest status or next step on a Delivered item, and `deliver` refuses a second delivery.
+To change a Delivered item, move it to another state first.
+A producer runs `deliver` only on items it produces.
+The Studio shows the fixed status first in the left panel, with a green Done mark, in place of the latest status.
 Linked changes supply review information on the List.
 The List shows a waiting panel while each unanswered question has a pending send or confirmed delivery.
 If a question send fails, the item shows Question not delivered.
@@ -843,6 +855,12 @@ Repeat `--tag <tag>` on `the_list.py list` to require all selected tags.
 
 Closed and removed records remain on disk with their time, closing words, and log.
 The `.next-number` record in morty's List folder stores the next number.
+The `.list-handoffs.json` index in the showrunner state folder names each List row with a filed exchange key or a report key.
+Each List save updates the index under `.list-handoffs.lock` and writes it only when its content changes.
+Review handoffs read the index and load only the rows that hold a wanted key, so the status line does not watch every List row.
+The `.list-handoffs.stamps` file holds the stamp of each List folder at the last index update.
+A changed stamp means a write the index did not record (old code, a crash), and the next read rebuilds the index from all List rows.
+A reader does not create a missing index: it scans all List rows, and the next List save writes the index.
 The sequence is per machine, and the List's machine is the one source.
 If the counter is missing, the allocator reads the record names and the migration log in all existing List folders.
 This scan includes invalid and Closed records and the migration entries for removed records.
@@ -1095,6 +1113,9 @@ Pane labels do not identify a consultation.
   Successful reads add the `review-cache=1` format tag.
   The status line refreshes a nonempty counts line without the current format tag.
   A refresh reads each proposal issue file once; the watched paths and the proposals count use that one read.
+  A status line refresh keeps decoded proposal and question headers in `<showrunner state>/counts/record-headers.json`.
+  Each saved header holds the file stamp; a header is read again when the stamp changes.
+  Only the status line refresh uses this file; other readers read each header from its file.
   A unit cache ends with `source=unit:<staff id>`.
   A source marker mismatch forces a refresh, even when the cache is newer than staff.
   The status line refreshes only that unit's cache when a watched path changes or the deadline passes.

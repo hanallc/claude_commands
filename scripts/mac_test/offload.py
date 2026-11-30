@@ -87,6 +87,7 @@ from scripts.mac_test.eligibility import (
     step_kind as step_kind,
 )
 from scripts.lib import build_folders
+from scripts.lib import free_space
 
 
 # Version the mirrored repository's development shell exports on the Mac.
@@ -2051,8 +2052,9 @@ def mirror_target(repository: KnownRepository, target: str, slot: int) -> str:
 
 
 _MAC_DISK_PROBE = (
-    'free_gib=$(df -g "$HOME" | awk \'NR == 2 {print $4}\')\n'
-    'printf \'free_gib=%s\\nhost=%s\\nrc=0\\n\' "$free_gib" "$(hostname -s)"'
+    "free_bytes=$(" + free_space.important_usage_shell('"$HOME"') + ")\n"
+    + 'free_gib=$(awk -v bytes="$free_bytes" \'BEGIN { if (bytes ~ /^[0-9]+$/) print bytes / 1073741824 }\')\n'
+    + 'printf \'free_gib=%s\\nhost=%s\\nrc=0\\n\' "$free_gib" "$(hostname -s)"'
 )
 
 

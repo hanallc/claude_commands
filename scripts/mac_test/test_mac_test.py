@@ -4399,6 +4399,21 @@ fi
         send.assert_not_called()
         self.assertIn("released", output)
 
+    def test_idle_release_frees_a_kept_legacy_claim_with_a_relative_worktree(self) -> None:
+        # A takeover refuses this claim (unknown cleanup scope); only the idle rule frees it (List 439).
+        idle_stamp = mac_test.timestamp(self.now - timedelta(minutes=15) + timedelta(seconds=1))
+        record = self.write_claim(worktree=".", pid=1073741824, proc_start="gone",
+                                  idle_since=idle_stamp, work_idle_since=idle_stamp)
+        with mock.patch.object(process_identity, "process_start", return_value=process_identity.Gone()), \
+             mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacIdle()), \
+             mock.patch.object(mac_test, "send_message", return_value=True):
+            _ = self.watch_once()
+            self.assertEqual(self.read_claim(), record)
+            self.now += timedelta(seconds=1)
+            output = self.watch_once()
+        self.assertFalse(self.paths.run.exists())
+        self.assertIn("nothing ran on the Mac for 15 minutes", output)
+
     def test_failed_activity_check_keeps_claim_and_idle_time(self) -> None:
         for idle_recorded in (False, True):
             with self.subTest(idle_recorded=idle_recorded):

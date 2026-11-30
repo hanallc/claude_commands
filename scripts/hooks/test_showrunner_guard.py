@@ -327,8 +327,9 @@ class GuardFixture(unittest.TestCase):
     def member(self, name: str, main: Path, *, enrolled: bool = True, kind: staff.Kind = "showrunner") -> staff.StaffRow:
         doc = main / f"{name}-production-live.md"
         _ = doc.write_text(f"# {name}\n")
+        log = staff.ShowrunnerLog(Path(f"{name}-LOG.md")) if kind == "showrunner" else staff.SHOWRUNNER_LOG_UNFILLED
         row = fixture_member(kind, name=name, runtime_id=fixture_runtime_id(name),
-                             doc=staff.LiveDoc(remote.local_machine(), doc))
+                             doc=staff.LiveDoc(remote.local_machine(), doc), showrunner_log=log)
         if enrolled:
             self.fixtures[str(doc)] = [str(path) for path in (
                 main, doc, main / f"{name}-LOG.md", main / ".showrunner-notes" / row.id,
