@@ -406,7 +406,8 @@ class CloudSlotSample:
 
 
 def queue_cloud_slots(reading: records.QueueRead) -> CloudSlotSample | None:
-    if isinstance(reading, wire.CloudQueueRead) and reading.cloud:
+    """Take the queue's slot limit while a cloud run is listed or holds a slot without a row."""
+    if isinstance(reading, wire.CloudQueueRead) and (reading.cloud or reading.cloud_slots_used):
         return CloudSlotSample(reading.cloud_slots, reading.explanation.now)
     return None
 
