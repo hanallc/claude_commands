@@ -665,19 +665,14 @@ def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRe
             push_tip = (tips.origin if push_url == fetch_url
                         else fetch_retirement_tip(run, push_url, ref, tips.local))
             evidence = merged_branch.CleanupTips(fetch_url, tips, push_url, push_tip)
-            if evidence.commits():
-                target, label = wrap_proof.integration_tip, unit.production.merge_branch
-                if not target:
-                    label = "main"
-                    target = origin_deletion.exact_tip(run, "refs/heads/main", fetch_url)
-                    if not target:
-                        raise ValueError("origin has no main branch")
-                    if run("cat-file", "-t", target).stdout.strip() != "commit":
-                        _ = good(origin_deletion.fetch_without_refs(run, fetch_url, target), "retire")
-                try:
-                    merged_branch.require_ancestors(run, evidence, target, label)
-                except ValueError as error:
-                    return RetirementBranch(branch, BranchMergeState.UNMERGED, tips, f"{branch}: {error}")
+            try:
+                if wrap_proof.integration_tip:
+                    merged_branch.require_ancestors(run, evidence, wrap_proof.integration_tip, unit.production.merge_branch)
+                else:
+                    main_run = partial(run, "-c", "fetch.bundleURI=", "-c", "fetch.pruneTags=false")
+                    merged_branch.require_on_main(main_run, evidence)
+            except ValueError as error:
+                return RetirementBranch(branch, BranchMergeState.UNMERGED, tips, f"{branch}: {error}")
         if (rebasing := shutdown.retirement_rebase(unit, settings=settings)) is not None:
             raise ValueError(f"branch {branch} is rebasing in {rebasing}")
     except RETIREMENT_BRANCH_ERRORS as error:
@@ -1374,33 +1369,39 @@ def retire_wrap_branch(production: Production, unit: UnitRow, checked_branch: Re
     local_tip, origin_tip = checked_branch.tips.local, checked_branch.push_tip
     if isinstance(origin_tip, merged_branch.PresentTip) and not origin.push_url:
         raise LifecycleStop("retire", "held", f"{branch}: no checked push destination")
+    if protection := checked_branch.origin_protection or origin_deletion.protected_ref(ref):
+        report("retire", "kept", f"{ref} on origin: {protection.reason}")
+    else:
+        try:
+            observed = origin_deletion.exact_tip(partial(git, checkout), ref, origin.push_url)
+        except RETIREMENT_BRANCH_ERRORS as error:
+            raise LifecycleStop("retire", "failed", str(error)) from error
+        if observed:
+            if not isinstance(origin_tip, merged_branch.PresentTip) or origin_tip.commit != observed:
+                raise LifecycleStop("retire", "held", wrap_origin_pending(branch))
+            require_unused_wrap_branch(production, unit, branch)
+            expected = local_tip.commit if isinstance(local_tip, merged_branch.PresentTip) else ""
+            try:
+                current = merged_branch.local_tip(partial(git, checkout, "--no-replace-objects"), ref)
+            except RETIREMENT_BRANCH_ERRORS as error:
+                raise LifecycleStop("retire", "held", f"{branch}: {error}") from error
+            if current != expected:
+                raise LifecycleStop("retire", "held", f"{branch}: the local tip changed during wrap")
+            result = origin_deletion.delete_checked(checkout, "origin", ref, origin_tip.commit, expected_push_url=origin.push_url)
+            if isinstance(result, origin_deletion.StaleLease):
+                detail = " ".join(result.reason.splitlines())
+                raise LifecycleStop("retire", "held", f"{wrap_origin_pending(branch)}. {detail}")
+            if isinstance(result, origin_deletion.Kept):
+                detail = " ".join(result.reason.splitlines())
+                if result.cause is origin_deletion.RetentionCause.GIT_FAILURE:
+                    raise LifecycleStop("retire", "failed", f"{ref} on origin: {detail}")
+                report("retire", "kept", f"{ref} on origin: {detail}")
+            elif isinstance(result, origin_deletion.Deleted):
+                report("retire", "ok", f"deleted origin/{branch}")
     if isinstance(local_tip, merged_branch.PresentTip):
         require_unused_wrap_branch(production, unit, branch)
         _ = checked(checkout, "retire", "update-ref", "--no-deref", "-d", ref, local_tip.commit)
         report("retire", "ok", f"deleted local {branch}")
-    if protection := checked_branch.origin_protection or origin_deletion.protected_ref(ref):
-        report("retire", "kept", f"{ref} on origin: {protection.reason}")
-        return
-    try:
-        observed = origin_deletion.exact_tip(partial(git, checkout), ref, origin.push_url)
-    except RETIREMENT_BRANCH_ERRORS as error:
-        raise LifecycleStop("retire", "failed", str(error)) from error
-    if not observed:
-        return
-    if not isinstance(origin_tip, merged_branch.PresentTip) or origin_tip.commit != observed:
-        raise LifecycleStop("retire", "held", wrap_origin_pending(branch))
-    require_unused_wrap_branch(production, unit, branch)
-    result = origin_deletion.delete_checked(checkout, "origin", ref, origin_tip.commit, expected_push_url=origin.push_url)
-    if isinstance(result, origin_deletion.StaleLease):
-        detail = " ".join(result.reason.splitlines())
-        raise LifecycleStop("retire", "held", f"{wrap_origin_pending(branch)}. {detail}")
-    if isinstance(result, origin_deletion.Kept):
-        detail = " ".join(result.reason.splitlines())
-        if result.cause is origin_deletion.RetentionCause.GIT_FAILURE:
-            raise LifecycleStop("retire", "failed", f"{ref} on origin: {detail}")
-        report("retire", "kept", f"{ref} on origin: {detail}")
-    elif isinstance(result, origin_deletion.Deleted):
-        report("retire", "ok", f"deleted origin/{branch}")
 
 
 def tidy_state(production_name: str, document: Path, *, identities: QuestionStaff) -> None:

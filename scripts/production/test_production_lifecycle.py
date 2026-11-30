@@ -1390,7 +1390,7 @@ esac
             snapshot = Path(temporary) / "snapshot"
             _ = shutil.copytree(self.root, snapshot)
             staff_bytes = self.staff.staff_file.read_bytes()
-            for change in ("before check", "before lookup", "stale lease", "timeout", "absent",
+            for change in ("local ref appears", "before check", "before lookup", "stale lease", "timeout", "absent",
                            "incorrect old value provided", "reference does not exist", "other ref rejected"):
                 with self.subTest(change=change):
                     shutil.rmtree(self.root)
@@ -1401,8 +1401,13 @@ esac
                     beta, _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
                     ref = "refs/heads/alpha-branch"
                     advanced = self.git("commit-tree", "main^{tree}", "-p", alpha, "-m", "Unmerged origin work", cwd=self.origin)
-                    checked = production_lifecycle.checked
+                    retire = production_lifecycle.retire_wrap_branch
                     git = origin_deletion._git  # pyright: ignore[reportPrivateUsage]
+                    if change == "local ref appears":
+                        self.park_fixture_unit("alpha", self.alpha, "alpha-branch")
+                        _ = self.git("worktree", "remove", str(self.alpha))
+                        _ = self.git("update-ref", "-d", ref, alpha)
+                        _ = self.git("fetch", "--no-tags", "origin", advanced)
                     if change in ("incorrect old value provided", "reference does not exist"):
                         move = f"update-ref {ref} {advanced} {alpha}"
                         if change == "reference does not exist":
@@ -1420,15 +1425,18 @@ esac
                         )))
                         hook.chmod(0o755)
 
-                    def before_lookup(checkout: Path, step: str, *args: str) -> str:
-                        value = checked(checkout, step, *args)
-                        if args[:4] == ("update-ref", "--no-deref", "-d", ref):
-                            self.assertEqual(args[4:], (alpha,))
+                    def before_deletion(production: Production, unit: production_lifecycle.UnitRow,
+                                        branch: production_lifecycle.RetirementBranch,
+                                        origin: shutdown.RetirementOrigin) -> None:
+                        if branch.name == "alpha-branch":
                             if change == "before lookup":
                                 _ = self.git("update-ref", ref, advanced, alpha, cwd=self.origin)
+                            elif change == "local ref appears":
+                                self.assertEqual(self.git("for-each-ref", "--format=%(objectname)", ref), "")
+                                _ = self.git("update-ref", ref, advanced)
                             elif change == "absent":
                                 _ = self.git("update-ref", "-d", ref, alpha, cwd=self.origin)
-                        return value
+                        retire(production, unit, branch, origin)
 
                     def at_push(repository: Path, timeout: float, *args: str,
                                 stable_locale: bool = False) -> subprocess.CompletedProcess[str]:
@@ -1446,7 +1454,7 @@ esac
 
                     if change == "before check":
                         _ = self.git("update-ref", ref, advanced, alpha, cwd=self.origin)
-                    with (mock.patch.object(production_lifecycle, "checked", side_effect=before_lookup),
+                    with (mock.patch.object(production_lifecycle, "retire_wrap_branch", side_effect=before_deletion),
                           mock.patch.object(origin_deletion, "_git", side_effect=at_push)):
                         result = self.run_lifecycle("wrap", "--no-ci")
                     origin_tip = self.git("ls-remote", "--heads", "origin", ref)
@@ -1457,10 +1465,9 @@ esac
                         self.assertFalse(self.beta.exists())
                         self.assertIn("PRODUCTION — wrapped", self.doc.read_text())
                         continue
-                    expected = f"{advanced}\t{ref}"
-                    if change == "other ref rejected":
-                        expected = f"{alpha}\t{ref}"
-                    self.assertEqual(origin_tip, expected)
+                    remote_commit = alpha if change in ("local ref appears", "other ref rejected") else advanced
+                    self.assertEqual(origin_tip, f"{remote_commit}\t{ref}")
+                    self.assertEqual(self.git("rev-parse", ref), advanced if change == "local ref appears" else alpha)
                     self.assertEqual(self.git("ls-remote", "--heads", "origin", "beta-branch"),
                                      f"{beta}\trefs/heads/beta-branch")
                     self.assertTrue(self.beta.is_dir())
@@ -1477,6 +1484,8 @@ esac
                         if change == "before check":
                             self.assertTrue(self.alpha.is_dir())
                             self.assertIn(f"alpha-branch: work has not reached production (origin): {advanced}", result.stdout)
+                        elif change == "local ref appears":
+                            self.assertIn("alpha-branch: the local tip changed during wrap", result.stdout)
                         else:
                             self.assertIn("retirement is pending", result.stdout)
                             if change == "stale lease":
@@ -1580,6 +1589,24 @@ esac
         self.assertEqual(self.git("cat-file", "-t", advanced), "commit")
         self.assertEqual(self.git("show-ref"), refs)
         self.assertEqual(fetch_head.read_bytes(), original)
+
+    def test_wrap_refuses_an_origin_main_ref_that_points_to_a_tag(self) -> None:
+        self.running()
+        alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
+        _ = self.git("tag", "-a", "not-main", "-m", "A tag that points to alpha", alpha, cwd=self.origin)
+        tag = self.git("rev-parse", "refs/tags/not-main", cwd=self.origin)
+        self.write(self.origin / "refs/heads/main", tag + "\n")
+        production = read_production("example", staff.snapshot())
+        row = unit_membership("example", "alpha")
+        unit = shutdown.RetiringUnit(production, "alpha", self.alpha, "alpha-branch", row)
+
+        state = production_lifecycle.retirement_branch_state(
+            unit, conf.read("production"), protect_origin=True, wrap_proof=production_lifecycle.WrapBranchProof())
+
+        self.assertIs(state.state, production_lifecycle.BranchMergeState.UNKNOWN)
+        self.assertIn(f"{tag} is not a readable commit", state.reason)
+        self.assertEqual(self.git("rev-parse", "refs/heads/alpha-branch"), alpha)
+        self.assertEqual(self.git("rev-parse", "refs/heads/alpha-branch", cwd=self.origin), alpha)
 
     def test_wrap_reports_already_retired_unit_with_no_branches(self) -> None:
         self.running()
