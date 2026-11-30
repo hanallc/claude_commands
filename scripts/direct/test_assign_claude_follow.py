@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from datetime import datetime, timezone
 from dataclasses import replace
-from typing import cast
+from typing import ClassVar, cast
 from unittest.mock import patch
 from scripts.accounts import accounts
 from scripts.production.cli_fixture import process_boundary
@@ -22,6 +22,8 @@ from scripts.production.staff_test_support import CHECKOUT, fixture_runtime_id, 
 
 
 class AssignClaudeLauncherWorkerTests(InProcessAssignClaudeLauncherFixture, ClaudeLauncherFixture):
+    direct_cli_calls: ClassVar[bool] = True
+
     def test_failed_switch_delivery_retries_the_saved_handoff_before_the_assignment(self) -> None:
         session_dir = self.start_phase("claude-switch-retry")
         transcript = self.claude_worker(session_dir)
@@ -214,9 +216,9 @@ class AssignClaudeLauncherWorkerTests(InProcessAssignClaudeLauncherFixture, Clau
 
         entry = self.assign_script.with_suffix(".py")
         pid_file = self.root / "launcher-pid"
-        write_text_atomic(entry, entry.read_text().replace("code = assign_claude.run(",
-            "from scripts.lib.atomic_file import write_text_atomic\n"
-            + f"write_text_atomic(Path({str(pid_file)!r}), str(os.getpid()))\ncode = assign_claude.run(", 1))
+        write_text_atomic(entry, entry.read_text().replace("    code = assign_claude.run(",
+            "    from scripts.lib.atomic_file import write_text_atomic\n"
+            + f"    write_text_atomic(Path({str(pid_file)!r}), str(os.getpid()))\n    code = assign_claude.run(", 1))
         result = self.worker_launch(session_dir, to="fixture-impl", behavior="complete")
 
         self.assertEqual(result.returncode, 0, result.stderr)

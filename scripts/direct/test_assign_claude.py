@@ -17,7 +17,7 @@ from scripts.whoami.account_test_support import write_codex_auth
 from typing import ClassVar, cast
 
 from scripts.accounts import worker_names
-from scripts.direct import assign_claude_test_support as support
+from scripts.direct.assign_claude_native_test_support import SamePathClaudeLauncherFixture
 from scripts.lib.test_models_registry import RegistryReadProbe
 from scripts.lib import models_registry, process_group, process_start, unit_runs
 from scripts.lib.socket_test_support import short_socket_directory
@@ -141,7 +141,7 @@ def private_worker_backend(root: Path, source: str) -> str:
     os.environ['FIXTURE_BACKEND_START'] = sessions.process_start(worker.pid) or ''""")
 
 
-class AssignClaudeLauncherWorkerTests(support.AssignClaudeLauncherFixture):
+class AssignClaudeLauncherWorkerTests(SamePathClaudeLauncherFixture):
     direct_cli_calls: ClassVar[bool] = True
 
     @process_boundary
