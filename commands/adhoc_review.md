@@ -28,7 +28,7 @@ Apply `remaining` from `join` with the Step 3 status command.
 6. Apply Step 3.5 when needed. Use the split, explanation, and choice instructions in Step 4.
 7. Run `record OWNER REVIEW ITEM DECISION --actions ACTIONS` after a decision. Record `Skipped` if the user skips. Apply `remaining`.
 8. Run `leave OWNER REVIEW` when you stop. Skip it if the owner ended the review.
-9. Set this session's count to zero. Use the held message steps in Step 5.
+9. Set this session's count to zero with the Step 3 status command.
 
 ## Step 1: Identify the items
 
@@ -127,9 +127,6 @@ For each item, in order:
 6. **Wait for the user's response.**
    - If the user picks `elaborate` (also: "more", "detail", "expand", "why"): add one new rationale, constraint, or example relevant to the current item. Do not broaden scope or dump the raw item. Then re-present the same choices and wait again.
    - If the user picks `simplify`, follow **Simplify the item** below.
-   - If the user picks `read messages`, run `~/.claude/scripts/lib/py ~/.claude/scripts/message/review_hold.py end-now`.
-     Read each release named by the command or the prompt hook's held-messages notice.
-     Summarize the messages in one line. Show the same item again.
    - If the user says they are lost, confused, or asks what the introduced concepts mean, treat that as a failed initial explanation and stop asking for a decision. Apply repair-downward-then-upward from the shared file: **the upward repair here is Step 3.5** — run it now, whether or not it ran earlier. Re-running it mid-walk costs one turn; iterating item detail at ever finer grain costs many and does not terminate.
    - If the user asks a clarifying question, answer it without recording a decision or advancing. Re-present the choices only when useful.
    - If the user proposes a modification, restate only the revised decision, update the recommendation or example as needed, and wait for explicit acknowledgment before recording it.
@@ -164,8 +161,7 @@ For a shared review, run these steps as the owner:
 If wrap-up stops, use `resume` to recover the IDs. If it returns `closing`, repeat these steps.
 
 Run `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/statusline/adhoc_items.py" 0` when the review ends, including an early end.
-The command output names the held messages file. Read the file at your own pace.
-Each release in the file lists its messages oldest first.
+The count appears on the statusline. Producer message delivery follows `commands/message.md` during the review.
 
 For a transient document, summarize each completed decision inline as `1. <label> → <decision>`.
 List all pending actions, or say `none pending`. Then delete the document.
@@ -178,7 +174,7 @@ When every item is done:
 ## Rules
 
 - One item at a time. Never present two items in the same turn.
-- When you ask another agent for input during an open review, tell it to answer with `send.py --urgent`. Only an urgent message arrives while the review is open.
+- If you need a reply before the next producer batch, ask the other agent to use `send.py --urgent`.
 - **Model-level questions get model-level answers, at Step 3.5's altitude** — participants, what is durable versus transient, how they connect, one worked instance — and then return to the item. Adopt the user's wording verbatim if they restate the model themselves.
 - Step 2's doc question, when asked, is a choice like any other: mark exactly one option recommended.
 - Show before and after code comparisons only when the user asks.
