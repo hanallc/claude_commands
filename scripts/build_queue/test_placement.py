@@ -41,6 +41,7 @@ from scripts.buildlog import store
 from scripts.build_targets import mac_linux, target_config
 from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
+from scripts.agents import worker_lifecycle
 from scripts.lint import memory_test_support
 from scripts.lint.memory_test_support import write_config_fixture as write_config_fixture
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_pressure_reading
@@ -1947,10 +1948,11 @@ class PlacementTests(unittest.TestCase):
                 lock_requested = threading.Event()
                 provider_lock = mac_test.locked
 
-                def observe_lock_request(path: Path) -> AbstractContextManager[None]:
+                def observe_lock_request(path: Path, *, deadline: float = worker_lifecycle.NO_LOCK_DEADLINE,
+                                         ) -> AbstractContextManager[None]:
                     if path == paths.lock:
                         lock_requested.set()
-                    return provider_lock(path)
+                    return provider_lock(path, deadline=deadline)
 
                 def adapter() -> int:
                     args = mac_test.CliArguments()
@@ -5050,6 +5052,12 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 destination = first.constraints.candidates[0].destination
                 _ = publish_candidate(fixture, first, placement.TemporaryExclusion("busy"))
                 reply, = fixture.server.handle_request(first)
+                if not first.identity.name:
+                    # A client older than the identity field names no source, so the queue refuses it.
+                    self.assertEqual(reply, wire.Refused(
+                        "Refused: this request names no source. The session id 'submitting-session' resolves to "
+                        + "no staff row and no session name. Run it from a named session, or set CLAUDE_SESSION_NAME."))
+                    continue
                 self.assertIsInstance(reply, wire.PlacementWait)
                 # A land changes the candidate policy, and the newer client sends its command kind.
                 later = replace(first, constraints=replace(first.constraints, command_kind="test", candidates=(

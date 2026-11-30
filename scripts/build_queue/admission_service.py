@@ -22,6 +22,8 @@ from importlib import import_module
 import math
 import os
 from pathlib import Path
+from queue import SimpleQueue
+import re
 import select
 import shlex
 import socket
@@ -43,6 +45,7 @@ from scripts.lib import conf, inotify
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.path_within import path_within
+from scripts.lib.user_zone import user_zone
 from scripts.build_queue import admission_code
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records
@@ -414,6 +417,28 @@ class ReadingAlertDelivery:
     thread: threading.Thread
 
 
+@dataclass(frozen=True)
+class SourceAlert:
+    key: str
+    message: str
+
+    @property
+    def prefix(self) -> str:
+        return self.key.rpartition(":")[0] + ":"
+
+
+@dataclass(frozen=True)
+class SourceAlertClear:
+    prefix: str
+    observed_at: float
+
+
+@dataclass
+class SourceAlertJob:
+    entry: SourceAlert | SourceAlertClear
+    future: Future[bool] | None = None
+
+
 class AdmissionAlertSend:
     """Track the bounded sender without waiting for the ledger update."""
 
@@ -459,14 +484,14 @@ def run_admission_sender(command: list[str], *, message: str, timeout: float) ->
     return subprocess.CompletedProcess(command, result.status, result.stdout, result.stderr)
 
 
-def send_admission_alert(recipient: str, message: str) -> bool:
+def send_admission_alert(recipient: str, message: str, *, once_key: str = "") -> bool:
     """Send an alert outside the admission pass."""
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
 
     try:
         settings = conf.read("lint")
-        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings)
+        command = session_send_argv(recipient, sender="build-admission", lint_settings=settings, once_key=once_key)
         result = run_admission_sender(command, message=message,
                                       timeout=send_budget.seconds(settings.number("sweep_sender_timeout_seconds")))
         if result.returncode in (send_result.EXIT["sent"], send_result.EXIT["queued"]):
@@ -493,6 +518,188 @@ def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.Ale
     finally:
         if not delivered:
             outage_alerts.release(claimed)
+
+
+def deliver_source_refusal(alert: SourceAlert, *, send: Callable[[str, str], bool],
+                           now: Callable[[], float] = time.time) -> bool:
+    """Claim and send the source alert."""
+    try:
+        claimed = outage_alerts.claim(alert.key)
+        if isinstance(claimed, outage_alerts.AlertClaim):
+            try:
+                if not send("bob", source_refusal_delivery_message(alert.message)):
+                    return False
+                outage_alerts.delivered(claimed, sent_at=now())
+                return True
+            finally:
+                outage_alerts.release(claimed)
+        return isinstance(claimed, outage_alerts.AlertDelivered)
+    except (OSError, ValueError) as error:
+        print(f"memory admission: source refusal alert failed: {error}", file=sys.stderr)
+        return False
+
+
+class AdmissionAlertSender:
+    """Run ledger operations in submission order outside the admission loop."""
+
+    def __init__(self) -> None:
+        self.pending: SimpleQueue[Callable[[], None] | None] = SimpleQueue()
+        self.thread: threading.Thread | None = None
+        self.closed: threading.Event = threading.Event()
+        self.wake_lock: threading.Lock = threading.Lock()
+
+    def submit[T](self, action: Callable[[], T]) -> Future[T]:
+        result: Future[T] = Future()
+
+        def complete() -> None:
+            try:
+                result.set_result(action())
+            except Exception as error:
+                result.set_exception(error)
+                print(f"memory admission: alert operation failed: {error}", file=sys.stderr)
+
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._send, name="admission-alerts", daemon=True)
+            self.thread.start()
+        self.pending.put(complete)
+        return result
+
+    def _send(self) -> None:
+        while (action := self.pending.get()) is not None and not self.closed.is_set():
+            action()
+
+    def wake(self, descriptor: int) -> None:
+        with self.wake_lock:
+            if not self.closed.is_set():
+                try:
+                    os.eventfd_write(descriptor, 1)
+                except BlockingIOError:
+                    pass
+
+    def close(self) -> None:
+        with self.wake_lock:
+            self.closed.set()
+        self.pending.put(None)
+
+
+def clear_source_refusal(prefix: str, observed_at: float) -> bool:
+    try:
+        _ = outage_alerts.clear_prefix(prefix, observed_at, delivered_only=True)
+        return True
+    except (OSError, ValueError) as error:
+        print(f"memory admission: cannot clear source refusal alert: {error}", file=sys.stderr)
+        return False
+
+
+@dataclass(frozen=True)
+class SourceLocation:
+    repository: str
+    folder: str
+
+    @property
+    def alert_prefix(self) -> str:
+        return source_alert_prefix(self.folder)
+
+    def alert_key(self, given: str, program: str) -> str:
+        cause = json.dumps((given, program))
+        return self.alert_prefix + hashlib.sha256(cause.encode()).hexdigest()
+
+
+def source_alert_prefix(folder: str) -> str:
+    location = json.dumps(os.path.normpath(folder) if folder else "")
+    return "source-refused:" + hashlib.sha256(location.encode()).hexdigest() + ":"
+
+
+def start_source_refusal_alert(alert: SourceAlert) -> None:
+    """Send a Mac source alert from outside the feed loop."""
+    try:
+        threading.Thread(target=partial(deliver_source_refusal, send=send_admission_alert), args=(alert,),
+                         name="admission-source-refusal", daemon=True).start()
+    except RuntimeError as error:
+        print(f"memory admission: cannot start source refusal alert: {error}", file=sys.stderr)
+
+
+def source_refusal_message(source: SourceLocation, *, observed_at: float, machine: str,
+                           command: str, process: str, parent: str) -> str:
+    at = datetime.fromtimestamp(observed_at, user_zone()).strftime("%H:%M %Z")
+    return ("Build queue refused a run with no named source.\n"
+            f"Time: {at}. Machine: {machine}.\n"
+            "Given: not resolved.\n"
+            f"Repository: {source.repository}. Folder: {source.folder}.\n"
+            f"Command: {command}.\nProcess: {process}. Parent: {parent}.\n"
+            "Later refusals of this cause send no message until a run from this folder starts with a named source.")
+
+
+def source_refusal_delivery_message(message: str) -> str:
+    """Fill a missing repository name on the alert sender."""
+    match = re.search(r"(?m)^Repository: (.*?)\. Folder: (.*)\.$", message)
+    if match is None:
+        return message
+    name, folder = match[1], match[2]
+    if name and name != store.UNKNOWN_IDENTITY and not Path(name).is_absolute():
+        return message
+    if folder:
+        try:
+            name = repository.repo_name(folder) or store.UNKNOWN_IDENTITY
+        except (OSError, RuntimeError, ValueError):
+            name = store.UNKNOWN_IDENTITY
+    return message[:match.start(1)] + (name or store.UNKNOWN_IDENTITY) + message[match.end(1):]
+
+
+def source_location(request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest) -> SourceLocation:
+    profile = request.profile
+    identity = profile.repository
+    repo = (identity.name or profile.repo or identity.key
+            if isinstance(identity, records.RepositoryIdentity) else profile.repo)
+    if isinstance(request, wire.PlacementRequest):
+        repo = repo or request.constraints.repository
+    return SourceLocation(repo, source_folder(request))
+
+
+def source_folder(request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest) -> str:
+    folder = request.identity.folder or request.profile.worktree
+    if isinstance(request, wire.AdmitRequest):
+        folder = request.cwd or folder
+    elif isinstance(request, wire.PlacementRequest) and isinstance(request.local, wire.LocalAdmissionContext):
+        folder = request.local.cwd or folder
+    return resolved_source_folder(folder) if folder else ""
+
+
+def resolved_source_folder(folder: str) -> str:
+    try:
+        return str(Path(folder).resolve())
+    except (OSError, RuntimeError):
+        return os.path.abspath(folder)
+
+
+def source_program(argv0: str) -> str:
+    """Show only a program name."""
+    name = Path(argv0).name
+    return name if re.fullmatch(r"[\w.+-]+", name) else "unavailable"
+
+
+def source_command_text(args: tuple[str, ...] | str) -> str:
+    """Show only the program name."""
+    if isinstance(args, str):
+        return source_observed_program(args)
+    return source_program(args[0]) if args else "unavailable"
+
+
+def source_observed_program(command: str) -> str:
+    """Read only the program name from a process command."""
+    try:
+        return source_program(shlex.split(command)[0])
+    except (IndexError, ValueError):
+        return "unavailable"
+
+
+def source_process_text(proc: Path, pid: int) -> str:
+    """Show the process ID and program reported by procfs."""
+    try:
+        program = source_program(read_proc_text(proc / str(pid) / "cmdline").partition("\0")[0])
+    except OSError:
+        program = "unavailable"
+    return f"{pid} {program}"
 
 
 @contextmanager
@@ -850,7 +1057,7 @@ def gate_worktree_repository_name(worktree: str) -> str | records.UnknownReposit
 def gate_repository_name(step: str, repository_name: str, worktree: str) -> str:
     """Resolve the Git repository for a gate with a legacy program profile."""
     if step in records.REPOSITORY_GATE_STEPS and Path(repository_name).is_absolute() and Path(worktree).is_absolute():
-        name = gate_worktree_repository_name(worktree)
+        name = gate_worktree_repository_name(resolved_source_folder(worktree))
         if isinstance(name, str):
             return name
     return repository_name
@@ -883,6 +1090,20 @@ class ReplayEntry:
     undo_anchor: QueueAnchor | NoQueueUndoAnchor = NoQueueUndoAnchor()
 
 
+@dataclass(frozen=True)
+class ClientReplayEntry(ReplayEntry):
+    """Identify a client reply that has the shape of an old clear."""
+
+
+def legacy_source_alert_clear(key: str, entry: ReplayEntry) -> SourceAlertClear | None:
+    if (type(entry) is ReplayEntry and isinstance(entry.reply, wire.Ok)
+            and isinstance(entry.ended_at, (int, float)) and not entry.reservation
+            and isinstance(entry.undo_anchor, NoQueueUndoAnchor)
+            and re.fullmatch(r"source-refused:[0-9a-f]{64}:", key)):
+        return SourceAlertClear(key, float(entry.ended_at))
+    return None
+
+
 class ReplayLedger(dict[str, ReplayEntry]):
     """Index live replies and expiry without scanning ended replies each pass."""
 
@@ -898,6 +1119,8 @@ class ReplayLedger(dict[str, ReplayEntry]):
     def __setitem__(self, key: str, entry: ReplayEntry) -> None:
         if self.get(key) is entry:
             return
+        if legacy_source_alert_clear(key, entry) is not None:
+            entry = ClientReplayEntry(entry.reply, entry.ended_at, entry.reservation, entry.undo_anchor)
         super().__setitem__(key, entry)
         self.revision += 1
         if isinstance(entry.ended_at, LiveGrant):
@@ -1053,14 +1276,14 @@ class MacOutageFence:
 class ServiceState:
     reservations: dict[str, ReservationRecord]
     places: dict[str, WaiterPlace]
-    ledger: dict[str, ReplayEntry]
+    ledger: dict[str, ClientReplayEntry | ReplayEntry]
     spacing: records.StartSpacing
     priority: records.QueuePriority | records.NoQueuePriority = records.NO_QUEUE_PRIORITY
     build_history_generation: int = 0
 
     run_places: dict[str, wire.RunPlace] = field(default_factory=dict)
     caller_versions: dict[str, str] = field(default_factory=dict)
-    lifecycle_outbox: tuple[PendingAdmission | PendingLeft, ...] = ()
+    lifecycle_outbox: tuple[PendingAdmission | PendingLeft | SourceAlert | SourceAlertClear, ...] = ()
     placement_requests: dict[str, wire.PlacementRequest] = field(default_factory=dict)
     assignments: dict[str, records.SavedPlacementAssignment] = field(default_factory=dict)
     current_assignments: dict[str, str] = field(default_factory=dict)
@@ -2560,12 +2783,15 @@ class AdmissionServer:
         self.last_cloud_waiters: tuple[WaitingAdmission, ...] = ()
         # The natedev hold of each held local waiter at the last pass.
         self.local_holds: dict[str, records.NatedevHeld | records.ReadingUnavailable] = {}
+        self.alerts: AdmissionAlertSender = AdmissionAlertSender()
+        self.source_alert_jobs: list[SourceAlertJob] = []
         self.reading_hold: UnreadableReadingHold | NoReadingHold = NoReadingHold()
         self.reading_alert_delivery: ReadingAlertDelivery | NoReadingAlertDelivery = NoReadingAlertDelivery()
         self.capture_launch_gate: offload.CaptureLaunchGate = offload.CaptureLaunchGate()
         self.closing: threading.Event = self.capture_launch_gate.closed
         self.reading_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         self.settlement_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
+        self.source_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         self.reading_alert_needs_clear: bool = True
         self.outage_alert_needs_clear: bool = True
         self.listener_started_at: float = float("inf")
@@ -2689,7 +2915,11 @@ class AdmissionServer:
                     self.lost_move_ids.add(place.move_id)
             self.reservations, self.places = state.reservations, state.places
             self.queue_pins = state.queue_pins
-            self.ledger = ReplayLedger(state.ledger)
+            for key, entry in state.ledger.items():
+                if (pending := legacy_source_alert_clear(key, entry)) is not None:
+                    self.source_alert_jobs.append(SourceAlertJob(pending))
+                else:
+                    self.ledger[key] = entry
             self.placement_replacements = ReplayLedger(state.placement_replacements)
             self.spacing, self.priority = state.spacing, state.priority
             self.bumps = state.bumps
@@ -2697,7 +2927,14 @@ class AdmissionServer:
             self.run_places = state.run_places
             self.held_places = state.held_places
             self.verify_run_slots = saved_verify_run_slots(state)
-            self.lifecycle_outbox = state.lifecycle_outbox
+            for pending in state.lifecycle_outbox:
+                if isinstance(pending, SourceAlert):
+                    message = re.sub(r"(?m)^Given: .*", "Given: not resolved.", pending.message, count=1)
+                    self.source_alert_jobs.append(SourceAlertJob(replace(pending, message=message)))
+                elif isinstance(pending, SourceAlertClear):
+                    self.source_alert_jobs.append(SourceAlertJob(pending))
+                else:
+                    self.lifecycle_outbox = (*self.lifecycle_outbox, pending)
             self.caller_versions = state.caller_versions
             self.placement_requests = {
                 key: replace(request, identity=self._named_identity(self._placement_identity(request), members=members))
@@ -2800,6 +3037,17 @@ class AdmissionServer:
         return self._inputs_with_current_slots(inputs, ordered)
 
     def persist(self) -> None:
+        if self.stopped:
+            return
+        pending_alerts: list[SourceAlertJob] = []
+        for job in self.source_alert_jobs:
+            future = job.future
+            if future is not None and future.done():
+                if future.exception() is None and future.result():
+                    continue
+                job.future = None
+            pending_alerts.append(job)
+        self.source_alert_jobs = pending_alerts
         now = self.clock.now()
         live_callers: dict[str, str] = {}
         for key, version in self.caller_versions.items():
@@ -2826,7 +3074,8 @@ class AdmissionServer:
                 self.bumps = replace(self.bumps, moves={episode: move for episode, move in self.bumps.moves.items()
                                                        if episode in active})
         state = ServiceState(self.reservations, self.places, self.ledger, self.spacing, self.priority,
-            self.build_history_generation, self.run_places, self.caller_versions, self.lifecycle_outbox,
+            self.build_history_generation, self.run_places, self.caller_versions,
+            (*self.lifecycle_outbox, *(job.entry for job in self.source_alert_jobs)),
             self.placement_requests, self.assignments, self.current_assignments, self.pending_cloud_groups,
             queue_pins=self.queue_pins, bumps=self.bumps, verify_run_slots=self.verify_run_slots,
             held_places=self.held_places, placement_replacements=self.placement_replacements,
@@ -2869,7 +3118,30 @@ class AdmissionServer:
                 self._persisted = encoded
                 self.fault("after_state_write")
         self.durable_encodings = encodings
+        self._submit_source_alert_jobs()
         self._drain_lifecycle()
+
+    def _submit_source_alert_jobs(self) -> None:
+        folders: set[str] = set()
+        for job in self.source_alert_jobs:
+            pending = job.entry
+            if pending.prefix in folders:
+                continue
+            folders.add(pending.prefix)
+            # Persist this entry's completion before starting the next entry for the folder.
+            if job.future is not None:
+                continue
+            if isinstance(pending, SourceAlert):
+                action = partial(deliver_source_refusal, pending, now=self.clock.now, send=self.source_alert_send.send)
+            else:
+                action = partial(clear_source_refusal, pending.prefix, pending.observed_at)
+            future = self.alerts.submit(action)
+            job.future = future
+            future.add_done_callback(self._wake_for_source_alert)
+
+    def _wake_for_source_alert(self, job: Future[bool]) -> None:
+        if job.exception() is None and job.result():
+            self.alerts.wake(self.priority_events)
 
     def _unwatch(self, descriptor: int) -> None:
         _ = self.watchers.pop(descriptor, None)
@@ -3121,14 +3393,20 @@ class AdmissionServer:
         return self.move_line
 
     def _movable_wait_ids(self, *, check_owners: bool = False) -> set[str]:
+        """A waiting row of a natedev caller can move, whichever host it waits for (List 836)."""
         movable = {waiting.row.get("move_id", "") for episode, waiting in self.waiters.items()
             if episode not in self.current_assignments and waiting.row.get("move_id")
             and (not check_owners or
                 self.proc.owner_start(waiting.request.owner.pid) == LiveOwnerIdentity(waiting.request.owner.start_time))
-            and ((request := self.placement_requests.get(episode)) is None
-                 or (request.owner.host == self.host
-                     and isinstance(self._local_placement_eligibility(request),
-                                    (placement.AllowedHost, placement.EvidenceNeeded))))}
+            and ((request := self.placement_requests.get(episode)) is None or request.owner.host == self.host)}
+        # A wait for another host only has no local waiter. Its place still moves.
+        for request in self.placement_requests.values():
+            if (request.episode in self.waiters or request.owner.host != self.host
+                    or not self._placement_waiting(request)):
+                continue
+            place = self.places.get(_place_key(request.owner, request.since))
+            if place is not None and place.episode == request.episode and place.move_id:
+                movable.add(place.move_id)
         if self.lost_move_ids:
             movable.difference_update(self.lost_move_ids)
         return movable
@@ -3962,7 +4240,8 @@ class AdmissionServer:
         try:
             with target_config.command_configuration():
                 result = self._pass(configuration)
-                self._answer_parked_placements()
+                if not self.stopped:
+                    self._answer_parked_placements()
                 return result
         finally:
             _PASS_PROVIDER_CONFIGURATION.reset(token)
@@ -3983,12 +4262,15 @@ class AdmissionServer:
         self.configuration = configuration
         self.pass_stale = False
         if isinstance(self.configuration, gate.UnusableAdmissionConfiguration):
+            if self._reload_for_unusable_configuration(self.configuration):
+                return self.configuration
             self.local_hold_holders.clear()
             self.provider_hold_holders.clear()
             self.reading_hold = NoReadingHold()
             self.next_pass = self.next_config_watch_retry
-            self.next_source_check = (self.clock.monotonic() + self.last_usable_configuration.source_check_seconds
-                                      if isinstance(self.last_usable_configuration, records.MemoryConfig) else float("inf"))
+            last_config = self.last_usable_configuration
+            self.next_source_check = (min(self.next_source_check, self.clock.monotonic() + last_config.source_check_seconds)
+                                      if isinstance(last_config, records.MemoryConfig) else float("inf"))
             self.last_inputs = self.last_result = self.last_policy = NoPass()
             self.published = NoPass()
             self.last_diagnostics = ()
@@ -4878,6 +5160,7 @@ class AdmissionServer:
                 self.ledger[request.episode] = ReplayEntry(reply, LiveGrant())
                 self._watch_owner(request.owner)
             self._save_place(request, waiting.row)
+            self._stage_source_refusal_clear(request, now)
             if isinstance(admission, wire.LaunchAdmitted):
                 self._end_move(waiting)
             replies.append(reply)
@@ -6071,6 +6354,33 @@ done
                  and _placement_history_applies(saved, request))
             for saved in self.assignments.values())
 
+    def _forget_waiting_placement(self, request: wire.PlacementRequest) -> None:
+        self._end_placement_rank(request)
+        del self.placement_requests[request.episode]
+        _ = self.placement_request_digests.pop(request.episode, None)
+        _ = self.prerequisites.pop(request.episode, None)
+        _ = self.placement_eligibility.pop(request.episode, None)
+        self._remove_waiter(self.waiters.get(request.episode), claim_disposition=WaiterClaimDisposition.RETURN)
+
+    def _retire_previous_verify_wait(self, request: wire.PlacementRequest) -> None:
+        """End the earlier wait when the same Verify coordinator asks for its next step."""
+        verify = request.identity.verify
+        if not isinstance(verify, records.VerifyCall) or not isinstance(request.purpose, placement.NormalStep):
+            return
+        place = self.places.get(_place_key(request.owner, request.since))
+        if place is None or (previous := self.placement_requests.get(place.episode)) is None:
+            return
+        # A copied Verify step can omit its run identity.
+        matches_run = (previous.run == request.run or isinstance(previous.run, wire.NoRun)
+                       or isinstance(request.run, wire.NoRun))
+        earlier = previous.identity.verify
+        if (previous.owner == request.owner and matches_run
+                and isinstance(previous.purpose, placement.NormalStep)
+                and isinstance(earlier, records.VerifyCall) and (earlier.verb, earlier.call) == (verify.verb, verify.call)
+                and self._placement_waiting(previous)):
+            # A failed placement client can leave a wait after its step ends.
+            self._forget_waiting_placement(previous)
+
     def _placement_admission(self, request: wire.PlacementRequest) -> wire.AdmitRequest | wire.LaunchRequest:
         identity = request.identity
         owner = wire.Owner(request.owner.pid, request.owner.start_time)
@@ -7173,7 +7483,8 @@ done
                        and claim.session == assignment.session and claim.host == destination.host
                        and claim.generation == evidence.generation for claim in evidence.claims):
                 return self._placement_status(assignment, "the exact claim is not adopted")
-        saved = replace(saved, permission=placement.PermissionConsumed(self.clock.now()), provider=reference,
+        observed_at = self.clock.now()
+        saved = replace(saved, permission=placement.PermissionConsumed(observed_at), provider=reference,
                         holder=request.holder, guest_proof_required=is_mac_linux_guest(destination) and request.guest_proof_required)
         self.assignments[key] = saved
         # A speculative copy repeats a step of the run, so it is not a step of its own.
@@ -7182,6 +7493,8 @@ done
         self._watch_owner(wire.Owner(request.holder.pid, request.holder.start_time))
         status = wire.DispatchStatus(assignment, saved.state, saved.permission)
         self.ledger["dispatch:" + key] = ReplayEntry(status, LiveGrant())
+        if destination.provider != "local":
+            self._stage_source_refusal_clear(submitted, observed_at)
         self._schedule_pass()
         self.persist()
         if destination.target == mac_linux.TARGET:
@@ -7705,11 +8018,7 @@ done
                     else:
                         self._close_placement(saved, "cancelled", placement.DoNotRetry(request.reason), persist_change=False)
                 elif saved is None:
-                    self._end_placement_rank(submitted)
-                    _ = self.placement_requests.pop(request.episode, None)
-                    _ = self.placement_request_digests.pop(request.episode, None)
-                    self._remove_waiter(self.waiters.get(request.episode),
-                                        claim_disposition=WaiterClaimDisposition.RETURN)
+                    self._forget_waiting_placement(submitted)
                 elif _holds_scaler_slot(saved) and not self._cancel_aws_claim(saved, request.reason):
                     self._schedule_pass()
                     self.persist()
@@ -7734,9 +8043,6 @@ done
             if self._replaced(request.run):
                 return [wire.Refused(status_wire.REPLACED_REASON)]
             previous = self.placement_requests.get(request.episode)
-            identity = self._placement_identity(request)
-            members = records.queue_staff() if identity.session_id else records.NO_STAFF_LOOKUP
-            request = replace(request, identity=self._named_identity(identity, members=members))
             if not self._placement_owner_live(request.owner):
                 if request.owner.host == self.host and not isinstance(self.system_reader, NoSystemReader):
                     pending = self.pending_coordinators.get(request.owner)
@@ -7754,6 +8060,11 @@ done
             if previous is not None and (previous.owner != request.owner or previous.since != request.since
                     or previous.run != request.run or previous.purpose != request.purpose):
                 return [wire.Refused("placement episode changed its owner, start, run or purpose")]
+            identity = self._source_identity(replace(request, identity=self._placement_identity(request)))
+            if isinstance(identity, wire.Refused):
+                self.persist()
+                return [identity]
+            request = replace(request, identity=identity)
             if previous is not None:
                 request = replace(request, constraints=episode_constraints(previous.constraints, request.constraints))
             elif (isinstance(folder := request.constraints.cargo_folder, placement.CargoFolder)
@@ -7763,6 +8074,8 @@ done
                 except (OSError, ValueError) as error:
                     return [wire.Refused(f"cannot resolve the Cargo folder: {error}")]
                 request = replace(request, constraints=replace(request.constraints, cargo_folder=canonical))
+            if previous is None:
+                self._retire_previous_verify_wait(request)
             self._recover_abandoned_attempt(request)
             if self._needs_mac_linux_state(request):
                 setup = self._prepare_mac_linux_state()
@@ -7782,6 +8095,8 @@ done
                 self.parked_placements.append(ParkedPlacement(request, connection))
                 return []
             _ = self.run_pass()
+            if self.stopped:
+                return []
             return [self._placement_reply(request,
                 self.local_hold_holders.get(request.episode, placement.ResourceHolderUnknown()))]
         assignment = request.assignment
@@ -8023,6 +8338,84 @@ done
         caller = self._stored_caller(identity.session_id, identity.name, identity.unit, members=members)
         return replace(identity, name=caller.name, unit=caller.unit)
 
+    def _source_environment(self, owner: wire.Owner | placement.SubmittingOwner) -> dict[str, str]:
+        """Read only the source fields of the live submitting process."""
+        if isinstance(owner, placement.SubmittingOwner) and owner.host != self.host:
+            return {}
+        process = self.proc.owner_process(owner.pid)
+        if not isinstance(process, gate.ProcessIdentity) or process.start != owner.start_time:
+            return {}
+        try:
+            parts = read_proc_text(self.proc.path / str(owner.pid) / "environ").split("\0")
+        except OSError:
+            return {}
+        return {key: value for part in parts for key, _, value in (part.partition("="),)
+                if key in ("BUILDLOG_OWNER_STAFF_ID", "CLAUDE_SESSION_NAME") and value}
+
+    def _source_identity(self, request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest
+                         ) -> wire.Identity | wire.Refused:
+        supplied = request.identity
+        members = records.queue_staff() if supplied.session_id else records.NO_STAFF_LOOKUP
+        identity = self._named_identity(supplied, members=members)
+        if identity.name != codec.UNKNOWN_CALLER:
+            return identity
+        environment = self._source_environment(request.owner)
+        staff_id = environment.get("BUILDLOG_OWNER_STAFF_ID", "")
+        exported_name = environment.get("CLAUDE_SESSION_NAME", "")
+        caller = records.queue_caller("", staff_id, exported_name, "",
+                                      members=records.queue_staff() if staff_id else records.NO_STAFF_LOOKUP,
+                                      unit=identity.unit)
+        if codec.public_queue_text(caller.name):
+            return replace(identity, session_id=caller.session_id or identity.session_id, name=caller.name, unit=caller.unit)
+        name = exported_name or supplied.name
+        if identity.session_id:
+            value, given = identity.session_id, f"session id {identity.session_id!r}"
+        elif staff_id:
+            value, given = staff_id, f"staff id {staff_id!r}"
+        elif name and name != codec.UNKNOWN_CALLER:
+            value, given = name, f"name {name!r}"
+        else:
+            value, given = "", ""
+        reason = "Refused: this request names no source. "
+        reason += (f"The {given} resolves to no staff row and no session name. "
+                   + "Run it from a named session, or set CLAUDE_SESSION_NAME." if given
+                   else "It gives no session id, staff id or name.")
+        source = source_location(request)
+        command = (request.argv if isinstance(request, wire.AdmitRequest)
+                   else request.constraints.command if isinstance(request, wire.PlacementRequest)
+                   else (request.profile.step,))
+        alert = SourceAlert(source.alert_key(value, command[0] if command else ""),
+                            self._source_refusal_message(request, source, source_command_text(command)))
+        prefix = alert.prefix
+        for job in reversed(self.source_alert_jobs):
+            if job.entry == alert:
+                return wire.Refused(reason)
+            if isinstance(job.entry, SourceAlertClear) and job.entry.prefix == prefix:
+                break
+        self.source_alert_jobs.append(SourceAlertJob(alert))
+        return wire.Refused(reason)
+
+    def _source_refusal_message(self, request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest,
+                                source: SourceLocation, command: str) -> str:
+        owner = request.owner
+        machine = owner.host if isinstance(owner, placement.SubmittingOwner) else self.host
+        process, parent = f"{owner.pid} unavailable", "unavailable"
+        if machine == self.host:
+            reading = self.proc.owner_process(owner.pid)
+            if isinstance(reading, gate.ProcessIdentity) and reading.start == owner.start_time:
+                process = source_process_text(self.proc.path, owner.pid)
+                parent = source_process_text(self.proc.path, reading.parent)
+        return source_refusal_message(source, observed_at=self.clock.now(), machine=machine,
+                                      command=command, process=process, parent=parent)
+
+    def _stage_source_refusal_clear(self, request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest,
+                                    observed_at: float) -> None:
+        """Save the clear with the grant before the sender can run it."""
+        if not codec.public_queue_text(request.identity.name):
+            return
+        pending = SourceAlertClear(source_alert_prefix(source_folder(request)), observed_at)
+        self.source_alert_jobs.append(SourceAlertJob(pending))
+
     @staticmethod
     def _placement_identity(request: wire.PlacementRequest) -> wire.Identity:
         identity = request.identity
@@ -8033,11 +8426,15 @@ done
 
     def handle_request(self, request: wire.Request, connection: Connection | NoConnection = NO_CONNECTION
                        ) -> list[wire.Reply]:
+        if self.stopped:
+            return []
         started, cpu_started = self.clock.monotonic(), time.thread_time()
         try:
-            return self._handle_request(request, connection)
+            replies = self._handle_request(request, connection)
+            return [] if self.stopped else replies
         finally:
-            self._log_request_timing(request, started, cpu_started)
+            if not self.stopped:
+                self._log_request_timing(request, started, cpu_started)
 
     def _log_request_timing(self, request: wire.Request, started: float, cpu_started: float) -> None:
         wall = self.clock.monotonic() - started
@@ -8105,7 +8502,7 @@ done
             configuration = self._take_configuration()
             if isinstance(configuration, gate.UnusableAdmissionConfiguration):
                 _ = self._run_pass(configuration)
-                return [wire.Refused(configuration.reason)]
+                return [] if self.stopped else [wire.Refused(configuration.reason)]
             request = self._service_estimate(request, configuration)
             self.input_event_count += 1
             self.pending_configuration = configuration
@@ -8125,6 +8522,8 @@ done
                         self.last_result = gate.admission_pass(self.last_inputs, self.last_inputs.now, self.last_policy)
                     self.pass_stale = False
                     self._publish_replies(self._project_replies(ordered))
+            if self.stopped or self._reload_for_unusable_configuration(self.configuration):
+                return []
             if isinstance(self.configuration, gate.UnusableAdmissionConfiguration):
                 return [wire.Refused(self.configuration.reason)]
             if (not isinstance(self.last_inputs, records.QueueInputs)
@@ -8159,8 +8558,13 @@ done
             if isinstance(request, wire.AdmitRequest) and self._replaced(request.run):
                 return self._mutation_reply(key, wire.Refused(status_wire.REPLACED_REASON))
             if not isinstance(request, ServiceEstimatedAdmission):
-                members = records.queue_staff() if request.identity.session_id else records.NO_STAFF_LOOKUP
-                request = replace(request, identity=self._named_identity(request.identity, members=members))
+                identity = request.identity
+                if isinstance(request, wire.AdmitRequest) and not identity.session_id and isinstance(request.session, OwningSession):
+                    identity = replace(identity, session_id=request.session.session_id)
+                identity = self._source_identity(replace(request, identity=identity))
+                if isinstance(identity, wire.Refused):
+                    return self._mutation_reply(key, identity)
+                request = replace(request, identity=identity)
             if (isinstance(request, wire.AdmitRequest) and isinstance(request.place, wire.CloudPlace)
                     and isinstance(group := request.place.group, status_wire.CloudGroup)):
                 if (refused := self._register_cloud_group(request.place, group, request.identity)) is not None:
@@ -8373,7 +8777,7 @@ done
 
     def _finish_priority_roster(self) -> None:
         pending = self.pending_priority
-        if not isinstance(pending, PendingPriorityRoster) or not pending.result.done():
+        if self.stopped or not isinstance(pending, PendingPriorityRoster) or not pending.result.done():
             return
         self.pending_priority = NoPendingPriorityRoster()
         self._complete_queue_change(pending.change,
@@ -8381,7 +8785,7 @@ done
         self._continue_queue_changes()
 
     def _continue_queue_changes(self) -> None:
-        while self.queue_changes and isinstance(self.pending_priority, NoPendingPriorityRoster):
+        while not self.stopped and self.queue_changes and isinstance(self.pending_priority, NoPendingPriorityRoster):
             change = self.queue_changes.popleft()
             self._complete_queue_change(change,
                 lambda: self._submit_queue_change(change.request, NO_CONNECTION))
@@ -8397,6 +8801,8 @@ done
                 if connection.socket.fileno() >= 0:
                     self._refuse_connection(connection, str(error))
         else:
+            if self.stopped:
+                return
             self._reply_to_queue_change(change, replies)
 
     def _reply_to_queue_change(self, change: OrderedQueueChange, replies: list[wire.Reply]) -> None:
@@ -8551,7 +8957,7 @@ done
             self._close_connection(waiting.connection)
 
     def _send(self, connection: Connection, reply: wire.Reply) -> None:
-        if connection.finished:
+        if self.stopped or connection.finished:
             return
         connection.sending += self.reply_bytes(reply, version=connection.version)
         connection.finished = not (isinstance(reply, (wire.Wait, wire.BuildHistoryReply))
@@ -8640,6 +9046,8 @@ done
         self.parked_placements = [item for item in self.parked_placements if item.connection is not connection]
 
     def _disconnect(self, connection: Connection) -> None:
+        if self.stopped:
+            return
         detached = self._detach_admission(connection)
         self._close_connection(connection)
         if detached:
@@ -8672,6 +9080,8 @@ done
         return changed
 
     def _refuse_connection(self, connection: Connection, reason: str) -> None:
+        if self.stopped:
+            return
         self._drop_deferred_requests(connection)
         connection.received = b""
         connection.sending = b""
@@ -8698,16 +9108,21 @@ done
             if persist_change:
                 self.persist()
 
-    def _read_request(self, connection: Connection) -> None:
+    def _refuse_oversized_request(self, limit: int) -> None:
         config = (self.configuration if isinstance(self.pending_configuration, NoPass)
                   else self.pending_configuration)
+        if isinstance(self.last_usable_configuration, NoPass) and isinstance(config, gate.UnusableAdmissionConfiguration):
+            if self._reload_for_unusable_configuration(config):
+                return
+            raise ValueError(config.reason)
+        raise ValueError(f"admission request exceeds {limit} bytes")
+
+    def _read_request(self, connection: Connection) -> None:
         last = self.last_usable_configuration
         request_limit = last.request_max_bytes if isinstance(last, records.MemoryConfig) else wire.CLEANUP_REQUEST_MAX_BYTES
         limit = max(request_limit, wire.CLEANUP_REQUEST_MAX_BYTES)
-        reason = (config.reason if isinstance(config, gate.UnusableAdmissionConfiguration) and isinstance(last, NoPass)
-                  else f"admission request exceeds {limit} bytes")
         if len(connection.received) > limit:
-            raise ValueError(reason)
+            return self._refuse_oversized_request(limit)
         while not connection.finished:
             chunk = connection.socket.recv(min(65536, limit + 1 - len(connection.received)))
             if not chunk:
@@ -8715,7 +9130,7 @@ done
                 return
             connection.received += chunk
             if len(connection.received) > limit:
-                raise ValueError(reason)
+                return self._refuse_oversized_request(limit)
             if b"\n" in connection.received:
                 line, _, tail = connection.received.partition(b"\n")
                 if tail:
@@ -8723,7 +9138,7 @@ done
                 connection.version, request = wire.parse_request_envelope(line)
                 cleanup = isinstance(request, (wire.ReleaseRequest, wire.TokenWaitRequest))
                 if len(line) + 1 > (wire.CLEANUP_REQUEST_MAX_BYTES if cleanup else request_limit):
-                    raise ValueError(reason)
+                    return self._refuse_oversized_request(limit)
                 if not isinstance(request, wire.BuildHistoryRequest):
                     if not (isinstance(connection.request, NoRequest) or _refreshes(connection.request, request)):
                         raise ValueError("one request for admission per connection")
@@ -8748,10 +9163,12 @@ done
                 raise ValueError(f"admission request exceeds {request_limit} bytes")
 
     def _connection_event(self, connection: Connection, events: int) -> None:
+        if self.stopped:
+            return
         try:
             if events & select.EPOLLIN and not connection.finished:
                 self._read_request(connection)
-                if connection.socket.fileno() < 0:
+                if self.stopped or connection.socket.fileno() < 0:
                     return
             # Send the reply before a later admission pass can delay it.
             if connection.sending and events & (select.EPOLLIN | select.EPOLLOUT):
@@ -8789,33 +9206,54 @@ done
         except FileNotFoundError:
             return SourceMissing()
 
-    def _check_sources(self) -> None:
-        configuration = self.last_usable_configuration
+    def _record_source_changes(self) -> bool:
         if len(sys.modules) != self.source_module_count:
-            # A function-level import loads its module after start. Watch it from the first check after it loads.
+            # Watch modules from the first check after they load.
             self.source_module_count = len(sys.modules)
             for path in self._source_paths() - self.sources.keys():
                 self.sources[path] = self._stamp(path)
         current = {path: self._stamp(path) for path in self.sources}
+        changed_paths = sorted(path for path, stamp in current.items() if self.sources[path] != stamp)
+        if not changed_paths:
+            return False
+        self.changed_sources.update(changed_paths)
+        changed = ", ".join(map(str, changed_paths))
         now = self.clock.monotonic()
-        if current != self.sources:
-            changed_paths = sorted(path for path, stamp in current.items() if self.sources[path] != stamp)
-            self.changed_sources.update(changed_paths)
-            changed = ", ".join(map(str, changed_paths))
-            print(f"memory admission: source watch detected changes at monotonic {now:.3f} in {changed}",
-                  file=sys.stderr)
-            self.sources = current
-            self.source_change_at = now
-        elif (isinstance(configuration, records.MemoryConfig)
-              and not isinstance(self.source_change_at, SourcesUnchanged)
-              and now - self.source_change_at >= configuration.source_settle_seconds):
-            self.persist()
-            self.replace_in_place = self.inherited_listener
-            action = "reload" if self.replace_in_place else "stop"
-            print(f"memory admission: source watch will {action} after the changes settled", file=sys.stderr)
-            _notify(f"RELOADING=1\nMONOTONIC_USEC={time.monotonic_ns() // 1000}" if self.replace_in_place
-                    else "STOPPING=1")
-            self.stopped = True
+        print(f"memory admission: source watch detected changes at monotonic {now:.3f} in {changed}",
+              file=sys.stderr)
+        self.sources = current
+        self.source_change_at = now
+        return True
+
+    def _stop_for_source_change(self, *, configuration_unusable: bool = False) -> None:
+        self.persist()
+        self.replace_in_place = self.inherited_listener
+        action = "reload" if self.replace_in_place else "stop"
+        timing = ("without waiting for changes to settle because the configuration is unusable"
+                  if configuration_unusable else "after the changes settled")
+        print(f"memory admission: source watch will {action} {timing}", file=sys.stderr)
+        _notify(f"RELOADING=1\nMONOTONIC_USEC={time.monotonic_ns() // 1000}" if self.replace_in_place
+                else "STOPPING=1")
+        self.stopped = True
+
+    def _reload_for_unusable_configuration(self,
+            configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration) -> bool:
+        if not isinstance(configuration, gate.UnusableAdmissionConfiguration):
+            return False
+        _ = self._record_source_changes()
+        if not self.changed_sources:
+            return False
+        self._stop_for_source_change(configuration_unusable=True)
+        return True
+
+    def _check_sources(self) -> None:
+        configuration = self.last_usable_configuration
+        changed = self._record_source_changes()
+        now = self.clock.monotonic()
+        if (not changed and isinstance(configuration, records.MemoryConfig)
+                and not isinstance(self.source_change_at, SourcesUnchanged)
+                and now - self.source_change_at >= configuration.source_settle_seconds):
+            self._stop_for_source_change()
         self.next_source_check = (now + configuration.source_check_seconds
                                   if isinstance(configuration, records.MemoryConfig) else float("inf"))
 
@@ -8882,6 +9320,8 @@ done
             print(f"memory admission: cannot clear outage alert: {error}", file=sys.stderr)
 
     def run_once(self, timeout: float = 0) -> None:
+        if self.stopped:
+            return
         self.start()
         now = self.clock.monotonic()
         # While steps wait, the effective pass interval is the larger of the waiting interval and the minimum pass gap.
@@ -8897,6 +9337,8 @@ done
             self.input_event_count += 1
         if any(descriptor == self.priority_events for descriptor, _events in ready):
             _ = os.eventfd_read(self.priority_events)
+            if any(job.future is not None and job.future.done() for job in self.source_alert_jobs):
+                self.persist()
         if any(descriptor == self.reading_events for descriptor, _events in ready):
             _ = os.eventfd_read(self.reading_events)
             self._schedule_pass()
@@ -8914,6 +9356,8 @@ done
                     for reply in self.handle_request(pending.request, connection):
                         if not connection.sending:
                             self._send(connection, reply)
+                    if self.stopped:
+                        return
         configuration_changed = (any(descriptor == self.config_events for descriptor, _events in ready)
                                  and self._configuration_changed())
         if self.clock.monotonic() >= self.next_config_watch_retry:
@@ -8934,11 +9378,15 @@ done
             self._receive_requests(connections, listener_ready)
         finally:
             self.receiving_requests = False
+        if self.stopped:
+            return
         for descriptor, events in ready:
             connection_ready = connections.get(descriptor)
             watch = watches.get(descriptor)
             if connection_ready is not None and self.connections.get(descriptor) is connection_ready.connection:
                 self._connection_event(connection_ready.connection, events & ~select.EPOLLIN)
+                if self.stopped:
+                    return
             elif watch is not None and self.watchers.get(descriptor) is watch:
                 if isinstance(watch, ScopeWatch):
                     try:
@@ -8959,12 +9407,15 @@ done
                 self._prune_watches()
                 self._schedule_pass()
         self._finish_priority_roster()
-        if self.clock.monotonic() >= self.next_pass and self._pass_gap_open():
+        if not self.stopped and self.clock.monotonic() >= self.next_pass and self._pass_gap_open():
             _ = self.run_pass()
+        if self.stopped:
+            return
         if self.clock.monotonic() >= self.next_source_check:
             self._check_sources()
-        self._check_outage_alert()
-        _notify("WATCHDOG=1")
+        if not self.stopped:
+            self._check_outage_alert()
+            _notify("WATCHDOG=1")
 
     def _receive_requests(self, ready: dict[int, ConnectionReadiness], listener_ready: bool) -> None:
         readable = [(descriptor, connection) for descriptor, connection in self.connections.items()
@@ -8985,6 +9436,8 @@ done
         for descriptor, connection in readable:
             if self.connections.get(descriptor) is connection and not connection.finished:
                 self._connection_event(connection, select.EPOLLIN)
+                if self.stopped:
+                    return
 
     def start_reader(self) -> None:
         """Start the reader when a usable configuration exists."""
@@ -9019,6 +9472,7 @@ done
             self.closed = True
             recoveries = tuple(self.mac_disk_recoveries.values())
         self.stopped = True
+        self.alerts.close()
         for worker in self.host_targets.values():
             worker.close()
         self.scaler_reader.close()
@@ -9036,6 +9490,7 @@ done
             self.pending_priority.thread.join()
         self.reading_alert_send.finish()
         self.settlement_alert_send.finish()
+        self.source_alert_send.finish()
         os.close(self.reading_events)
         os.close(self.config_events)
         os.close(self.priority_events)

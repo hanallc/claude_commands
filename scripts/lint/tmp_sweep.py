@@ -132,8 +132,7 @@ RUN_INTERVAL_SECONDS = HOUR_SECONDS
 LOG_KEEP_SECONDS = 7 * 24 * HOUR_SECONDS
 TMP_ROOT = "/tmp/claude"
 SYSTEM_TEMP_ROOT = "/tmp"
-# Each Claude session's TMPDIR is SESSION_TEMP_ROOT/<session id> (hooks/session-start-temp-root.py),
-# and each run's is <run folder>/RUN_TEMP_NAME; the entries in both are judged with the 4 h rule.
+# The hook can use the former session root. A run uses its RUN_TEMP_NAME folder.
 class SessionTemporaryRoot(Protocol):
     ROOT: str
 
@@ -143,7 +142,7 @@ class SessionTemporaryRoot(Protocol):
 _session_temp = cast(SessionTemporaryRoot, cast(object, import_module("scripts.hooks.session-start-temp-root")))
 SESSION_TEMP_ROOT = _session_temp.ROOT
 RUN_TEMP_NAME = unit_runs.RUN_TEMP_NAME
-# Claude Code keeps each session's scratch in /tmp/claude-<uid>/<project>/<session id>/.
+# Older starts left scratch in /tmp/claude-<uid>/<project>/<session id>/.
 SESSION_SCRATCH_PREFIX = "claude-"
 PROC_DIR = "/proc"
 NO_IGNORED_FDS: frozenset[int] = frozenset()
