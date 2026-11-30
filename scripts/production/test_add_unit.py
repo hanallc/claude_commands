@@ -1249,9 +1249,10 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assert_staff_folder("alpha", self.unit_tree("alpha"))
 
     def test_refuses_checkout_off_merge_branch(self) -> None:
-        _ = self.git("checkout", "-b", "wrong-branch")
+        _ = self.git("checkout", "--detach")
         result = self.cli("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+        self.assertIn("detached HEAD", result.stderr)
         self.assertFalse((self.unit_tree("alpha")).exists())
         self.assert_staff_units()
 

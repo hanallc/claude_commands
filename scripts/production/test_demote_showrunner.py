@@ -388,7 +388,7 @@ class DemoteShowrunnerTests(StaffTestCase):
     def test_name_only_without_a_plan_reports_one_refusal_line(self) -> None:
         self.child_doc = self.checkout / "child-production-live.md"
         write_text_atomic(self.child_doc,
-                          self.document(self.child_branch) + f"- **{MERGE_CHECKOUT_FIELD}:** {self.checkout}\n")
+                          self.document(self.child_branch) + f"- **{MERGE_CHECKOUT_FIELD}:** {self.child_tree}\n")
         with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as excluded:
             _ = excluded.write(f"\n/{self.child_doc.name}\n")
         _ = staff.set_doc(self.child.id, staff.LiveDoc(remote.local_machine(), self.child_doc))
@@ -459,19 +459,14 @@ class DemoteShowrunnerTests(StaffTestCase):
         before = self.staff_file.read_bytes()
         original = self.plan.read_text()
         untracked = self.child_tree / "untracked-plan.md"
-        branch_only = self.child_tree / "temporary-plan.md"
         ignored = self.child_tree / "ignored-plan.md"
         exclude = Path(self.git("rev-parse", "--git-path", "info/exclude"))
         if not exclude.is_absolute():
             exclude = self.checkout / exclude
         write_text_atomic(exclude, exclude.read_text() + "\nignored-plan.md\n")
         missing = self.child_tree / "missing-plan.md"
-        _ = self.git("-C", str(self.child_tree), "switch", "-c", "temporary-plan-branch")
-        write_text_atomic(branch_only, "# Temporary plan\n")
-        _ = self.git("-C", str(self.child_tree), "add", "--", branch_only.name)
-        _ = self.git("-C", str(self.child_tree), "commit", "-q", "-m", "commit the temporary plan")
         for plan in (self.plan, untracked, self.checkout / self.plan_relative,
-                     self.child_tree / ".." / "parent" / self.plan_relative, branch_only, ignored, missing):
+                     self.child_tree / ".." / "parent" / self.plan_relative, ignored, missing):
             with self.subTest(plan=plan):
                 if plan in (self.plan, untracked, ignored):
                     write_text_atomic(plan, "changed\n")
@@ -483,10 +478,6 @@ class DemoteShowrunnerTests(StaffTestCase):
                             self.assertEqual(code, 0 if accepted else 2, errors)
                             if accepted:
                                 self.assertEqual(errors, "")
-                            elif plan == branch_only:
-                                self.assertEqual(errors,
-                                    f"demote_showrunner: plan {branch_only.name} is committed only on temporary-plan-branch; "
-                                    + f"commit it on {self.child_branch} or keep it untracked\n")
                             elif plan == missing:
                                 self.assertEqual(errors,
                                     f"demote_showrunner: plan {missing.name} is missing in {self.child_tree}\n")
@@ -501,7 +492,7 @@ class DemoteShowrunnerTests(StaffTestCase):
 
         self.plan = untracked
         self.plan_relative = untracked.relative_to(self.child_tree)
-        content = "# Untracked plan kept across the branch switch\n"
+        content = "# Untracked plan kept during demotion\n"
         write_text_atomic(untracked, content)
 
         def launch_with_plan(args: list[str]) -> int:
@@ -605,12 +596,18 @@ class DemoteShowrunnerTests(StaffTestCase):
                 self.start.assert_not_called()
         self.detach.assert_called_once()
 
-    def test_refuses_the_parent_branch_before_any_change(self) -> None:
-        _ = self.git("switch", "-c", "wrong-parent-branch")
+    def test_refuses_a_detached_parent_before_any_change(self) -> None:
+        journal = self.journal()
+        _ = self.git("switch", "--detach")
         before = self.staff_file.read_bytes()
         for flags in (("--check",), ()):
-            self.assertEqual(self.run_command(*flags)[0], 2)
-            self.assert_no_actions(before)
+            result, _, errors = self.run_command(*flags)
+            self.assertEqual(result, 2)
+            self.assertIn("detached HEAD", errors)
+        self.assertEqual(self.events, [])
+        self.account.assert_not_called()
+        self.assertEqual(self.staff_file.read_bytes(), before)
+        self.assertFalse(journal.exists())
 
     def test_pending_demotion_checks_the_parent_branch_before_any_remaining_step(self) -> None:
         self.stop.side_effect = [False, True]
@@ -626,17 +623,20 @@ class DemoteShowrunnerTests(StaffTestCase):
         _ = self.git("rm", str(self.plan_relative))
         _ = self.git("commit", "-q", "-m", "keep the unit plan on the child branch")
         _ = self.retired_unit("old", "deleted-branch")
-        _ = self.git("-C", str(self.child_tree), "switch", "-c", "temporary-branch")
+        _ = self.git("-C", str(self.child_tree), "branch", "temporary-branch")
         fields: dict[str, object] = {}
         parent_text = self.doc.read_text()
         child_text = self.child_doc.read_text()
         snapshot = Path(self.enterContext(tempfile.TemporaryDirectory())) / "fixture"
         _ = shutil.copytree(self.root, snapshot, symlinks=True)
 
-        def stop_enrolled_child(name: str, marked: unit_lookup.LabeledSession, claude: unit_lookup.LiveClaude) -> bool:
+        def stop_child_after_branch_change(name: str, marked: unit_lookup.LabeledSession,
+                                           claude: unit_lookup.LiveClaude) -> bool:
             self.assertTrue(self.stop_child(name, marked, claude))
             _ = self.git("-C", str(self.child_tree), "switch", "temporary-branch")
             return True
+
+        self.stop.side_effect = stop_child_after_branch_change
 
         for scenario in ("legacy", "saved completion", "enrolled"):
             with self.subTest(scenario=scenario):
@@ -653,16 +653,15 @@ class DemoteShowrunnerTests(StaffTestCase):
                     parent_live = self.checkout / "parent-production-live.md"
                     child_live = self.checkout / "child-production-live.md"
                     write_text_atomic(parent_live, parent_text.replace(
-                        "- **Merge branch:** main", "- **Merge branch:** parent-integration")
-                        + f"- **{MERGE_CHECKOUT_FIELD}:** {self.checkout}\n")
+                        "- **Merge branch:** main\n", "")
+                        + f"- **{MERGE_CHECKOUT_FIELD}:** {integration}\n")
                     write_text_atomic(child_live, child_text.replace("- **Log:** log.md", "- **Log:** child.log")
-                        + f"- **{MERGE_CHECKOUT_FIELD}:** {self.checkout}\n")
+                        + f"- **{MERGE_CHECKOUT_FIELD}:** {self.child_tree}\n")
                     with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as output:
                         _ = output.write("\n/*-production-live.md\n/log.md\n/child.log\n")
                     _ = staff.set_doc(self.parent.id, staff.LiveDoc(remote.local_machine(), parent_live))
                     self.doc, self.child_doc = parent_live, child_live
                     _ = staff.set_doc(self.child.id, staff.LiveDoc(remote.local_machine(), self.child_doc))
-                    self.stop.side_effect = stop_enrolled_child
                 if saved_completion:
                     demote.save(self.journal(), fields, demote.Step.PLACED)
                 main = self.git("symbolic-ref", "HEAD"), self.git("rev-parse", "HEAD"), self.git("ls-files", "--stage")
