@@ -229,7 +229,7 @@ As built (commit 9b0213d940, stacked on `postmaster-nowatch`, on main as 80ccf64
 - A paid-credit push held by silence builds the /tune account list again from live config at release. A failed read uses the saved list and logs one warning.
 - Tests: `scripts/notify/test_push_texts.py`, `test_pushover.py`, `scripts/production/test_stall_watch.py`, the `scripts/whoami/test_quota_*` modules.
 
-### Phase 18 — The needs_go push names the List item to press Go on  · status: sent to linus for bugL after l492b (tip 4b4f03c294, config 7 and l492b merged, gate green)
+### Phase 18 — The needs_go push names the List item to press Go on  · status: in merge run (tip 4b4f03c294, batch bugM, main about 16:45 EST)
 
 Item 325 and item 221: nate approved the session.needs_go before/after pair on the Images page (image b09de2d3d949, 11:23 PST Nov 24).
 
