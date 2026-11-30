@@ -1424,10 +1424,10 @@ The console lists it as **Accounts**, with the Lucide `users` icon.
 The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
 These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
 Other status notes are faults; `scripts/accounts/account_faults.py` files them as List bugs for brain.
-The **Moves** card precedes the Accounts table when a move is in progress or an earlier move exists.
-The card reads batch progress from `~/.local/state/accounts/move-progress/`.
-The page shows progress only while a move is in progress.
-**Earlier moves** appears when at least one batch has ended.
+The **Moves** card precedes the Accounts table only while a move is in progress.
+The heading has a **Moves** button with the Lucide `arrow-right-left` icon, after the owner name and before New item, as on the Builds page.
+The button opens the **Moves** dialog with the **Earlier moves** table, or "No earlier moves." when no batch has ended.
+The card and the dialog read batch progress from `~/.local/state/accounts/move-progress/`.
 A progress record stores the initiator, cause, target, start time, and member order.
 Each member result keeps the requested account. An unknown account shows as moving in the Now line.
 The Now line shows which members move now.
@@ -1441,7 +1441,7 @@ It shows that a member stopped only when the result confirms the stop.
 The holder note appears in the progress and the earlier result.
 The note uses `move.stuck_seconds` in `config/shutdown.conf`.
 The note uses "task" when the command does not identify the type of task.
-Each refresh adds or removes move sections as their content changes.
+Each refresh adds or removes the card and replaces the dialog history, also while the dialog is open.
 The page preserves open move details that still exist.
 The writer saves the current batch with each result and saves the full batch at the end.
 The page offers retry when the member is off the target account and no operation holds it.
