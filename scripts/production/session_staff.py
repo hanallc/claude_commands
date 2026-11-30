@@ -299,12 +299,14 @@ def showrunner_folder(document: Path) -> Path:
     return Path(folder).resolve()
 
 
-def enrolled_launch_directory(lines: list[str], legacy: Path) -> Path:
+def production_session_directory(document: Path) -> Path:
+    """Use the main checkout for an enrolled showrunner."""
     from scripts.production.production_doc import Refusal, production_field
     from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 
+    lines = document.read_text(encoding="utf-8").splitlines()
     if not staff.declares_merge_checkout(lines):
-        return legacy
+        return showrunner_folder(document)
     try:
         directory = Path(production_field(lines, "Repository"))
         if not directory.is_absolute() or directory != Path(production_field(lines, MERGE_CHECKOUT_FIELD)):
@@ -312,14 +314,6 @@ def enrolled_launch_directory(lines: list[str], legacy: Path) -> Path:
         return directory
     except Refusal as error:
         raise ValueError(str(error)) from error
-
-
-def production_session_directory(document: Path) -> Path:
-    """Use the main checkout for an enrolled showrunner."""
-    lines = document.read_text(encoding="utf-8").splitlines()
-    if staff.declares_merge_checkout(lines):
-        return enrolled_launch_directory(lines, document.parent)
-    return showrunner_folder(document)
 
 
 @dataclass(frozen=True)
@@ -421,7 +415,9 @@ def supplied_production_facts(facts: ProductionDocumentFacts | ReadProductionDoc
 
 
 def _read_facts(requests: list[tuple[str, str]]) -> dict[str, tuple[str, str]]:
-    """Read files and git branches on the machine that holds them."""
+    """Read files, Git branches, and session folders on their machine."""
+    from scripts.production.production_doc import Refusal, read_new_production
+
     facts: dict[str, tuple[str, str]] = {}
     for kind, path in requests:
         key = kind + ":" + path
@@ -429,8 +425,6 @@ def _read_facts(requests: list[tuple[str, str]]) -> dict[str, tuple[str, str]]:
             if kind in ("git", "merge-branch"):
                 folder = Path(path)
                 if kind == "merge-branch":
-                    from scripts.production.production_doc import Refusal, read_new_production
-
                     lines = folder.read_text(encoding="utf-8").splitlines()
                     if staff.declares_merge_checkout(lines):
                         try:
@@ -446,6 +440,11 @@ def _read_facts(requests: list[tuple[str, str]]) -> dict[str, tuple[str, str]]:
                 if result.returncode or not result.stdout.strip():
                     raise OSError(result.stderr.strip() or "git returned no branch")
                 facts[key] = ("value", result.stdout.strip())
+            elif kind == "production-session-directory":
+                try:
+                    facts[key] = ("value", str(production_session_directory(Path(path))))
+                except (Refusal, ValueError) as error:
+                    facts[key] = ("unavailable", str(error))
             else:
                 facts[key] = ("value", Path(path).expanduser().read_text(encoding="utf-8"))
         except FileNotFoundError as error:
@@ -499,6 +498,8 @@ class RowResolver:
                 requests.add(("file", str(owner.doc.path)))
                 if not production_documents_only:
                     requests.update((("git", str(owner.doc.path.parent)), ("merge-branch", str(owner.doc.path))))
+                    if owner.kind == "showrunner":
+                        requests.add(("production-session-directory", str(owner.doc.path)))
         return sorted(requests)
 
     def production_document_facts(self) -> ProductionDocumentFacts:
@@ -614,6 +615,20 @@ class RowResolver:
             return LocationUnfilled("the production document is not recorded")
         state, text = self._fact(doc.machine, "file", doc.path)
         return ProductionDoc(doc.machine, doc.path, owner, text) if state == "value" else DocumentUnavailable(text)
+
+    def production_launch_directory(self, document: ProductionDoc) -> Path:
+        """Read the session folder on the machine that holds the document."""
+        from scripts.production.production_doc import Refusal
+
+        if document.machine == remote.local_machine():
+            try:
+                return production_session_directory(document.path)
+            except (Refusal, UnicodeError) as error:
+                raise ValueError(str(error)) from error
+        state, directory = self._fact(document.machine, "production-session-directory", document.path)
+        if state != "value":
+            raise ValueError(directory)
+        return Path(directory)
 
     def merge_branch(self, row: staff.StaffRow) -> Branch | BranchUnreadable:
         doc = self.production_doc(row)

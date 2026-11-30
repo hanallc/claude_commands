@@ -40,8 +40,7 @@ def row_folder(row: staff.StaffRow, record: staff.StaffSnapshot, *,
         if row.kind == "showrunner" and isinstance(row.doc, staff.LiveDoc):
             document = facts.production_doc(row)
             if isinstance(document, session_staff.ProductionDoc):
-                return document.machine, session_staff.enrolled_launch_directory(
-                    document.text.splitlines(), document.path.parent)
+                return document.machine, facts.production_launch_directory(document)
             if row.doc.path.name.endswith(LIVE_DOCUMENT_SUFFIX):
                 raise ValueError(f"{row.name}: {document.reason}")
         return row.doc.machine, row.doc.path.parent
@@ -51,7 +50,7 @@ def row_folder(row: staff.StaffRow, record: staff.StaffSnapshot, *,
         return remote.local_machine(), Path.home()
     document = facts.production_doc(row)
     if isinstance(document, session_staff.ProductionDoc):
-        return document.machine, session_staff.enrolled_launch_directory(document.text.splitlines(), document.path.parent)
+        return document.machine, facts.production_launch_directory(document)
     raise ValueError(f"{row.name}: {document.reason}")
 
 

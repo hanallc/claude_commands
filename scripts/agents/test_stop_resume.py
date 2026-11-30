@@ -1680,6 +1680,7 @@ class StopResumeTests(unittest.TestCase):
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         pane_record.write("agents", self.entry)
+        _ = fixture.fixture_git(fixture.root, "init", "-q")
         doc = fixture.root / "production.md"
         atomic_file.write_text_atomic(doc, f"# Production\n\n- **Merge branch:** `merge`\n"
             + "- **Log:** `log.md`\n\n## Units\n")

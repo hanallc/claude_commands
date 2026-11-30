@@ -145,6 +145,7 @@ Each checkout therefore uses the same question store.
 It returns the Git top level or raises `production_doc.Refusal`.
 The showrunner folder follows a staff document move.
 `production_session_directory(document)` uses that folder for a legacy production.
+Restart reads the session folder on the machine that holds the staff document.
 For an enrolled production, the session uses the main checkout that `Repository` and `Merge checkout` identify.
 The production reader selects the separate integration worktree by `Merge branch` in the same Git repository.
 Resolve the relative `Log` from the document's Git top level.
@@ -154,7 +155,7 @@ The folder change updates these files.
 
 - `commands/showrunner/style_report.md`, `commands/showrunner/units.md`
 - `docs/as-built/showrunner-automation.md`, `docs/as-built/staff-accessors.md`, `docs/plans/builds-production.md`, `docs/plans/natedev-production.md`, `docs/plans/sdlc-production.md`, `docs/production_format.md`
-- `scripts/agents/test_shutdown.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/agents/test_stop_resume.py`
+- `scripts/agents/shutdown_record.py`, `scripts/agents/test_shutdown.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/agents/test_shutdown_record.py`, `scripts/agents/test_stop_resume.py`
 - `scripts/astra/test_design_roles.py`
 - `scripts/bevy_upgrade/cli_test_support.py`, `scripts/bevy_upgrade/test_pins.py`, `scripts/bevy_upgrade/test_upgrade_record.py`, `scripts/bevy_upgrade/test_upgrade_report.py`
 - `scripts/direct/phase_table.py`, `scripts/direct/test_phase_table.py`, `scripts/direct/test_progress_history.py`
