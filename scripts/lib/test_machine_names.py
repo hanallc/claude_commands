@@ -124,7 +124,6 @@ OPEN_FILES: Mapping[str, str] = {
     "scripts/production/gate_rename_deploy/move_gate_state.py": "aws",
     "scripts/production/land_runs.py": "sdlc devtools",
     "scripts/production/log_backup.py": "verify",
-    "scripts/production/merge_checkpoint.py": "natemerge (List 819)",
     "scripts/production/staff.py": "sdlc devtools",
     "scripts/production/the_list.py": "sdlc devtools",
     "scripts/rebuild/need.py": "report",
