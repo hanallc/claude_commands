@@ -107,6 +107,30 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         self.assertRegex(summary[0], r"^quota-alert: codex1: 2 unverified processes \(first pid 3400[12]\); skipped\.$")
         self.assertNotIn("sent SIGKILL", output.getvalue())
 
+    def test_weekly_zero_stops_the_same_login_on_the_mac(self) -> None:
+        _ = self.note(1, "off")
+        requests: list[codex_hard_stop.MacCodexStopRequest] = []
+
+        def mac(arguments: tuple[str, ...], *, machine: str, lease: role_map.RequestChannelLease) -> str:
+            self.assertEqual(machine, "mac")
+            self.assertGreater(lease.seconds, 0)
+            action, payload = arguments
+            self.assertEqual(action, "codex-stop-local")
+            requests.append(codex_hard_stop.MacCodexStopRequest.decode(payload))
+            return '{"killed":[41],"failures":[],"awaiting_exit":[],"unverified":[]}'
+
+        output = StringIO()
+        with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
+              mock.patch.object(accounts, "is_mac_stop_authority", return_value=True),
+              mock.patch.object(role_map, "ssh_role_map", side_effect=mac),
+              mock.patch.object(codex_hard_stop, "stop_live", return_value=codex_hard_stop.HardStopReport((), ())),
+              redirect_stdout(output)):
+            _ = self.alert()
+        login = agent_accounts.codex_email_on_disk(self.root / ".codex1")
+        self.assertEqual([(request.weekly_zero.tool, request.weekly_zero.login) for request in requests],
+                         [("Codex", login)])
+        self.assertIn("codex1 on mac", output.getvalue())
+
     def test_weekly_zero_stop_rechecks_time_and_usage_after_the_state_lock(self) -> None:
         _ = self.note(1, "off")
         state_file = quota_alert.state_file
