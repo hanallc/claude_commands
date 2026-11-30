@@ -31,7 +31,7 @@ from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecu
 from scripts.aws_target.config import AwsOff, AwsOn, aws_switch, read_settings
 from scripts.aws_target.controller_lock import control_lock as control_lock
 from scripts.build_targets.target_config import ssh_target_state_directory
-from scripts.for_you.action import ActionStore, ActionStoreError, action_id
+from scripts.for_you.action import ActionStore, ActionStoreError, PRICE_READ_REQUESTER, action_id
 from scripts.lib import conf
 from scripts.message import send_budget, send_result
 from scripts.message.session_send import send_argv
@@ -52,7 +52,6 @@ SNAPSHOT_DUMP_LINE = re.compile(
     r'(?i)^(?:(?:request|response|headers?)\b|'
     + r'(?:[a-z0-9]+(?:-[a-z0-9]+)+|authorization|host|date|connection|cookie)\s*:|[{\[<])')
 HOURS_GAP_RECIPIENT = 'staff:a898cb38-dbac-4751-b72b-d0b14ab9c38d'
-PRICE_READ_REQUESTER = 'aws-unit'
 PRICE_READ_ACTION_KEY = 'aws-price-read'
 
 

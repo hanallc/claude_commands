@@ -41,16 +41,16 @@ def message_outcome(recipient: str, sender: str, message: str, *options: str
 
 
 def notify(root: Path, listing: str, row: dict[str, str], reason: str, candidates: tuple[str, ...], *,
-           still_unrouted: Callable[[], bool]) -> None:
+           still_unrouted: Callable[[], bool], instruction: str = "") -> None:
     """Try one alert without waiting for another render's lock."""
     try:
-        _notify(root, listing, row, reason, candidates, still_unrouted)
+        _notify(root, listing, row, reason, candidates, still_unrouted, instruction)
     except (OSError, RuntimeError, subprocess.SubprocessError, conf.Unusable) as error:
         print("review-links unrouted alert: " + " ".join(str(error).splitlines()), file=sys.stderr)
 
 
 def _notify(root: Path, listing: str, row: dict[str, str], reason: str, candidates: tuple[str, ...],
-            still_unrouted: Callable[[], bool]) -> None:
+            still_unrouted: Callable[[], bool], instruction: str) -> None:
     key = hashlib.sha256(json.dumps([listing, row["#"], reason]).encode()).hexdigest()
     folder = root / ".review-link-unrouted"
     folder.mkdir(parents=True, exist_ok=True)
@@ -80,6 +80,8 @@ def _notify(root: Path, listing: str, row: dict[str, str], reason: str, candidat
         message = "\n".join(("Change review routing needs attention", f"List: {listing}", f"Row: {row['#']}",
                               f"Change: {row.get('Change', '')}", f"Reason: {reason}",
                               "Candidates: " + ", ".join(candidates)))
+        if instruction:
+            message += "\n" + instruction
         recipient = settings.origin("unrouted_alert_recipient", str)
         if isinstance(recipient, conf.UnavailableValue):
             raise conf.Unusable(recipient.reason)

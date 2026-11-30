@@ -1,16 +1,37 @@
-"""Publish settings from the shared Go button."""
+"""Publish settings from the console."""
 
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
+from pathlib import Path
 import re
-from subprocess import run
+import subprocess
 
 from scripts.lib import conf
-from scripts.review_links.accounts_page import TUNE, Refused, Saved, SaveFailed
 
 PAGE_PATH = "/console/tune"
 DECIMAL_VALUE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)")
+TUNE = (str(Path(__file__).resolve().parents[1] / "lib/py"),
+        str(Path(__file__).resolve().parents[1] / "lib/tune.py"))
+
+
+@dataclass(frozen=True)
+class Saved:
+    """The page change is saved."""
+
+
+@dataclass(frozen=True)
+class Refused:
+    """The page rejected the request."""
+
+    reason: str
+
+
+@dataclass(frozen=True)
+class SaveFailed:
+    """The save attempt failed."""
+
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -51,7 +72,10 @@ def save(page: str, key: str, value: str) -> TuneOutcome:
         reason = "This page cannot change that setting."
         return TuneOutcome(Refused(reason), conf.UnavailableValue(reason))
     checked = setting.validate(value)
-    result = checked if isinstance(checked, Refused) else _publish(setting, key, format(checked, "f"))
+    result: Saved | Refused | SaveFailed = checked if isinstance(checked, Refused) else publish_setting(
+        setting.document, key, format(checked, "f"),
+        why=f"The user confirmed the change with Go on the {setting.page_title} page.",
+        user_words=f"{key} set to {checked:f} with Go on the {setting.page_title} page")
     live = conf.read(setting.document).origin(key, _live_decimal)
     if isinstance(live, conf.RecoveredValue):
         live = conf.UnavailableValue(live.reason)
@@ -64,12 +88,12 @@ def _live_decimal(value: str) -> str:
     return value
 
 
-def _publish(setting: TunableSetting, key: str, value: str) -> Saved | SaveFailed:
+def publish_setting(file: str, key: str, value: str, *, why: str, user_words: str,
+                    arguments: tuple[str, ...] = ()) -> Saved | SaveFailed:
+    """Run tune and report its last error line if it fails."""
     try:
-        done = run((*TUNE, setting.document, key, value,
-                    "--why", f"The user confirmed the change with Go on the {setting.page_title} page.",
-                    "--user-words", f"{key} set to {value} with Go on the {setting.page_title} page"),
-                   capture_output=True, text=True, check=False)
+        done = subprocess.run((*TUNE, file, key, value, "--why", why, "--user-words", user_words, *arguments),
+                              capture_output=True, text=True, check=False)
     except OSError as error:
         return SaveFailed(" ".join(str(error).split()))
     if done.returncode:
