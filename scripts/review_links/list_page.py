@@ -553,6 +553,11 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
     elif isinstance(content, the_list.GoNotDelivered):
         recipient = names.html(content.recipient, owner_name(names.members, content.recipient))
         body = "Go not delivered to " + recipient + by + ": " + item_text_html(content.ask.what)
+    elif isinstance(content, the_list.GoStateChanged):
+        ask = content.ask
+        body = f"Go request {html.escape(ask.ask_id)} is {html.escape(ask.state.replace('_', ' '))}" + by
+        if isinstance(ask.status, the_list.GoResult):
+            body += ": " + item_text_html(ask.status.result)
     elif isinstance(content, str):
         body = item_text_html(content) + by
     else:
