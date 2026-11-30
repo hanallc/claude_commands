@@ -2991,7 +2991,8 @@ def append_row_review_log(cells: dict[str, str], event: review_events.ReviewLog)
     cells["Review log"] = _cell(review_events.encode(review_events.append(events, event)))
 
 
-def _append_review_log(path: Path, lines: list[str], row: str, event: review_events.ReviewLog) -> None:
+def _append_review_log(path: Path, lines: list[str], row: str, event: review_events.ReviewLog, *,
+                       legacy: review_events.ReviewLog | None = None) -> None:
     for section in (SECTION, REVIEWED):
         if not any(line.strip() == section for line in lines):
             continue
@@ -3002,18 +3003,27 @@ def _append_review_log(path: Path, lines: list[str], row: str, event: review_eve
         columns, first, end = _table(path, lines, section)
         index = next(index for index in range(first, end) if lines[index].startswith(f"| {row} |"))
         cells = dict(zip(columns, _cells(lines[index])))
-        append_row_review_log(cells, event)
+        if legacy is None:
+            append_row_review_log(cells, event)
+        else:
+            events = review_events.decode(_plain(cells.get("Review log", "")))
+            if not any(saved.feedback_request_id == event.feedback_request_id for saved in events):
+                event_index = len(events) - 1 - events[::-1].index(legacy)
+                updated = replace(legacy, feedback_request_id=event.feedback_request_id)
+                cells["Review log"] = _cell(review_events.encode(
+                    (*events[:event_index], updated, *events[event_index + 1:])))
         lines[index] = _row(path, columns, cells)+"\n"
         return
 
 
 def record_review_log(path: Path, row: str, words: str, production: Path, who: str = "nate", *,
                       feedback_request_id: str = "",
-                      event_time: datetime | Literal["write-time"] = "write-time") -> None:
+                      event_time: datetime | Literal["write-time"] = "write-time",
+                      legacy: review_events.ReviewLog | None = None) -> None:
     """Keep the user's Review action in the authoritative table row."""
     now = datetime.now().astimezone(user_zone())
     event = review_events.ReviewLog(now if event_time == "write-time" else event_time, who, words, feedback_request_id)
-    _edit(path, production, now.date(), lambda lines: _append_review_log(path, lines, row, event),
+    _edit(path, production, now.date(), lambda lines: _append_review_log(path, lines, row, event, legacy=legacy),
           lambda _: f"review {row}")
 
 
@@ -3117,6 +3127,8 @@ class LinkedVerdictTarget:
     keeper: staff.StaffId
     item: str
     attempt: str
+    validation_attempt: str = ''
+    question_id: str = ''
 
     def apply_fault(self, path: Path, row: str) -> None:
         key = path.stem.removeprefix(PREFIX) + '/' + row
@@ -3177,7 +3189,8 @@ class PendingVerdictCleanup:
         if 'list_target' in fields:
             target = cast(dict[str, str], fields['list_target'])
             cleanup = replace(cleanup, list_target=LinkedVerdictTarget(
-                staff.StaffId(target['keeper']), target['item'], target['attempt']))
+                staff.StaffId(target['keeper']), target['item'], target['attempt'],
+                target.get('validation_attempt', ''), target.get('question_id', '')))
         return cleanup
 
     def commit_failed(self, reason: str) -> None:
@@ -3205,7 +3218,9 @@ class PendingVerdictCleanup:
             fields['wait_log'] = self.wait_log.fields()
         if self.list_target is not None:
             fields['list_target'] = {'keeper': self.list_target.keeper, 'item': self.list_target.item,
-                                     'attempt': self.list_target.attempt}
+                                     'attempt': self.list_target.attempt,
+                                     'validation_attempt': self.list_target.validation_attempt,
+                                     'question_id': self.list_target.question_id}
         write_text_atomic(self.intent, json.dumps(fields)+'\n', new_file_mode=0o600)
 
     def finish(self, closeout: Callable[[PendingVerdictCleanup], None]) -> list[str]:
@@ -3291,7 +3306,7 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
     delivery = change_routing.delivery_path(root, path, local_row)
     with review_delivery_lock(root):
         slots = change_routing.delivery_slots(delivery)
-        if superseded and isinstance(cleanup, PendingVerdictCleanup):
+        if isinstance(cleanup, PendingVerdictCleanup) and (superseded or cleanup.list_target is not None):
             slots = replace(slots, validation=delivery_state.NoDelivery(), question=delivery_state.NoQuestion())
         try:
             _require_verdict_exchange(slots, verdict, validation_id)

@@ -1498,10 +1498,11 @@ def linked_change_actions(item: ReviewItem) -> tuple[str, ...]:
         return ()
     if item.state is ReviewState.DONE:
         return ('works', 'not works', 'feedback')
-    if item.state is ReviewState.WAITING or isinstance(source.slots.question, change_page.OpenQuestion):
-        return ('feedback',)
     if item.state is ReviewState.VALIDATING:
-        return ('feedback', *item.actions)
+        question = () if isinstance(source.slots.question, change_page.OpenQuestion) else item.actions
+        return ('works', 'not works', 'feedback', *question)
+    if item.state is ReviewState.WAITING:
+        return ('works', 'not works', 'feedback')
     return item.actions
 
 
@@ -1521,6 +1522,16 @@ def linked_change_fields(item: ReviewItem, target: change_page.LinkedChange,
 
 
 def linked_change_revision(item: ReviewItem, target: change_page.LinkedChange) -> str:
+    source = item.source
+    assert isinstance(source, review_items.ChangeSource)
+    slots = source.slots
+    question, validation = slots.question, slots.validation
+    # Delivery can finish without changing the exchange shown on the card.
+    if isinstance(question, change_page.OpenQuestion):
+        question = replace(question, delivery=change_page.NoDelivery())
+    if isinstance(validation, change_page.DeliveryIntent):
+        validation = change_page.ValidationRequested(validation.attempt, validation.feedback)
+    item = replace(item, source=replace(source, slots=replace(slots, question=question, validation=validation)))
     return hashlib.sha256(repr((record_revision(item, {}), target)).encode()).hexdigest()[:16]
 
 
@@ -1580,9 +1591,10 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
         return f'<h3>Answer from {who}{marker}</h3>' + time(stamp) + change_browser.answer_html(text)
 
     body: list[str] = []
-    latest = max(recorded_answers, key=lambda entry: entry.time, default=None)
-    if latest is not None and latest not in answers.values() and question_path.has_unread_answer(latest.time, log):
-        body.append(answer_html(latest.words.removeprefix('Answer: '), latest.time, staff.StaffId(latest.who)))
+    matched = set(answers.values())
+    for entry in recorded_answers:
+        if entry not in matched and question_path.has_unread_answer(entry.time, log):
+            body.append(answer_html(entry.words.removeprefix('Answer: '), entry.time, staff.StaffId(entry.who)))
     for index, (text, asked) in enumerate(questions):
         body.append('<h3>Question from nate</h3>' + time(asked) + change_browser.answer_html(text))
         if (answer := answers.get(index)) is not None:
@@ -1869,7 +1881,8 @@ def submit_change(root: Path, item: ReviewItem, browser: change_page.ReviewBrows
     filing = (change_page.linked_change_actions(linked) if linked is not None else
               change_page.file_change_actions(review_actions.file_change_work))
     with change_review.checked_review_write(source.path, root, check) as current, filing:
-        action = change_page.VALIDATION_QUESTION if current.state == ReviewState.VALIDATING else outcome
+        action = (change_page.VALIDATION_QUESTION
+                  if current.state == ReviewState.VALIDATING and outcome == 'question' else outcome)
         delivery = change_browser.submit_review_change(current, browser, action, words, status)
     if linked is None and isinstance(delivery, change_page.MessageDelivery) and outcome not in change_page.CHANGE_HANDOFFS:
         with review_items.after_store_write(item.key):

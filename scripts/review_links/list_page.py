@@ -4584,7 +4584,7 @@ function bindLinkedChange(card,view){
  void load();
 }
 
-async function refreshLinkedChangeOverlay(item,view){
+async function refreshLinkedChangeOverlay(item,view,focusButton){
  if(view.openItem!==item) return;
  const [keeper,id]=item.dataset.key.split('/');
  const request=view.startItemRequest(item.dataset.key);
@@ -4596,12 +4596,16 @@ async function refreshLinkedChangeOverlay(item,view){
  if(typeof revision!=='string' || typeof text!=='string') throw new Error();
  if(!view.currentItemRequest(request)) return;
  const detail=recordDetails(item);
- const focus=detail.contains(document.activeElement) ? document.activeElement.id : '';
+ const active=document.activeElement;
+ const focus=detail.contains(active) ? active.id : '';
+ const restoreAction=focusButton && (active===focusButton || active===document.body);
  const form=detail.querySelector('[data-feedback-form]');
  if(form?.applySavedState) form.applySavedState(result,{hasDetail:true});
  else if(typeof result.item_state==='string') showListState(item,result.item_state);
  installSavedListDetail(request,revision,text,{retainLinks:true},view);
- if(focus) document.getElementById(focus)?.focus({preventScroll:true});
+ const control=restoreAction ? detail.querySelector('button[name="action"][value="'+CSS.escape(focusButton.value)+'"]')
+  : focus ? document.getElementById(focus) : null;
+ control?.focus({preventScroll:true});
 }
 
 function showListState(item,value){
@@ -5699,6 +5703,7 @@ function bindFeedbackForm(form,view=tableView){
    startListSave();
    if(clearsPriority) clearsAwaitingSnapshot.add(key);
    const hadFocus=asksQuestion && recordDetails(item).contains(document.activeElement);
+   const focusedRead=action==='read' && submitter===document.activeElement ? submitter : null;
    let focusChoice;
    const trackFocus=event=>{if(event.target!==document.body) focusChoice=event.target;};
    if(hadFocus) document.addEventListener('focusin',trackFocus);
@@ -6096,6 +6101,13 @@ function bindFeedbackForm(form,view=tableView){
        const target=!saved && submitter?.matches(':enabled') ? submitter : item.querySelector('.list-toggle');
        target.focus({preventScroll:true});
       }
+     }
+    }
+    if(linkedAnswerChanged && action==='read' && view!==tableView && currentRequest()){
+     try{await refreshLinkedChangeOverlay(item,view,focusedRead);}
+     catch(_){
+      view.showActionResult(item,submission,'Item '+item.dataset.number,
+       {kind:'failure',message:'The item could not refresh. Press Mark read to try again.'});
      }
     }
     refreshAfterListSave(latestRequest() && (refreshListToken || refreshQuestionUpdate || linkedAnswerChanged || changesPriority || action==='remove' || stale || Boolean(view.deliveryRequest()) ||
@@ -6724,7 +6736,8 @@ function listOverlayView(item){
  const current=()=>activeListCard?.item===item;
  const notice=message=>{
   actionMessage=message;
-  const status=recordDetails(item).querySelector('[data-send-status]');
+  const detail=recordDetails(item);
+  const status=detail.querySelector('[data-feedback-form] [data-send-status]') ?? detail.querySelector('[data-send-status]');
   if(status) showActionFailure(status,message);
  };
  const update=change=>{
