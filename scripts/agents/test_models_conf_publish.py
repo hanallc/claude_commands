@@ -27,6 +27,12 @@ from scripts.lint.memory_test_support import write_config_fixture
 AGENTS = Path(__file__).resolve().parent
 REPO = AGENTS.parents[1]
 GIT = shutil.which("git") or "git"
+PUBLISH_WAITING_ROWS = """import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import live_settings
+live_settings.publish(Path.cwd(), wait=True)
+"""
 LIVE_REGISTRY = Path.home() / ".claude/config/models.conf"
 DEFAULTS = registry_text({
     "assignments": ExactRows({"direct": "codex", "production": "claude"}),
@@ -153,6 +159,9 @@ class CliPublicationTests(RegistryFixture):
         return self.command("bash", str(AGENTS / "default_models.sh"), *arguments)
 
     def committed(self, path: str) -> str:
+        """Return the file on origin/main after the next merge or the notes timer publishes the waiting rows."""
+        published = self.command(sys.executable, "-c", PUBLISH_WAITING_ROWS, str(REPO))
+        self.assert_ok(published)
         result = self.command(GIT, "show", f"origin/main:{path}")
         self.assert_ok(result)
         return result.stdout

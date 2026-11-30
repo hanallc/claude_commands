@@ -229,7 +229,7 @@ class SetTests(unittest.TestCase):
         _ = (self.fakes / "OFFLINE").write_text("", encoding="utf-8")
         result = self.run_zone("set", "America/Curacao")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("mac: queued (ssh: connect to host mac port 22: No route to host)", result.stdout)
+        self.assertIn("mac: not live yet (ssh: connect to host mac port 22: No route to host)", result.stdout)
         (sent,) = self.log("broadcast.log")
         self.assertEqual(sent[:3], ["--here", "--from", "zone"])
         self.assertTrue(self.queued().exists())
@@ -315,7 +315,7 @@ class SetTests(unittest.TestCase):
             self.assertEqual(live_settings.publish(self.checkout, wait=True), ["main: pushed", "mac: pulled"])
         self.assertEqual(self.git(self.checkout, "show", "origin/main:config/user_zone.conf"),
                          CONF_TEXT.replace(INITIAL_ZONE, "America/Curacao"))
-        self.assertEqual(self.git(self.checkout, "rev-list", "--count", f"{head}..origin/main").strip(), "1")
+        self.assertEqual(self.git(self.checkout, "rev-list", "--count", f"{head.strip()}..origin/main").strip(), "1")
         self.assertEqual(self.git(self.checkout, "log", "-1", "--format=%s").strip(),
                          "zone(America/Curacao): set with /zone (AST)")
         self.assertNotIn("config/user_zone.conf", self.git(self.checkout, "status", "--short"))

@@ -739,7 +739,7 @@ class TuneTests(PublicationTestCase):
         _ = repo.config.write_text(original)
         _ = repo.git(repo.checkout, "commit", "-qam", "host configuration")
         _ = repo.git(repo.checkout, "push", "-q", "origin", "main")
-        result = self.run_tune("example", host_key, "6", "--why", "Approved host capacity", "--user-words", "yes")
+        result = self.save_then_publish("example", host_key, "6", "--why", "Approved host capacity", "--user-words", "yes")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(repo.config.read_text(), original.replace(f"{host_key}=5", f"{host_key}=6"))
         self.assertEqual(repo.git(repo.checkout, "log", "-1", "--format=%s"), f"tune(example): {host_key} 5 -> 6")
