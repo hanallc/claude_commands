@@ -3312,7 +3312,7 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(change_review.pending(target)[0][change_review.ITEM], item.id)
         self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, ("linus/C1",))
 
-    def test_join_keeps_one_list_item_for_a_duplicate_change(self) -> None:
+    def test_join_keeps_only_the_item_named_in_the_retained_row(self) -> None:
         source = self.path.parent / "change-review - natedev.md"
         target = self.path.parent / "change-review - linus.md"
         args = ("add", "--production", DOC, "--change", "Same change", "--check", "Read", "--see", "Result")
@@ -3332,6 +3332,33 @@ class ActionTest(unittest.TestCase):
                                            unit="", source="test")
         self.assertEqual(destination.number, item.number)
         self.assertEqual(the_list.load(KEEPER_ID, kept).reviews, ("linus/C1",))
+        self.assertEqual(the_list.load(KEEPER_ID, dropped).reviews, ("another/C2",))
+
+    def test_join_with_blank_item_cells_keeps_the_retained_rows_original_link(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        target = self.path.parent / "change-review - linus.md"
+        args = ("add", "--production", DOC, "--change", "Same change", "--check", "Read", "--see", "Result")
+        items: list[str] = []
+        for path in (source, target):
+            self.assertEqual(run_with_image(*args, "--list", str(path)), (0, "C1\n", ""))
+            identity = change_review.pending(path)[0][change_review.ITEM]
+            items.append(identity)
+            _ = path.write_text(path.read_text().replace(f" | {identity} | ", " |  | "))
+            self.assertEqual(change_review.pending(path)[0][change_review.ITEM], "")
+        kept, dropped = items
+        _ = the_list.link(KEEPER_ID, dropped, ("another/C2",), source="test")
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus")
+
+        row, = change_review.pending(target)
+        self.assertEqual((row["#"], row[change_review.ITEM]), ("C1", ""))
+        item = the_list.load(KEEPER_ID, kept)
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, "linus/C1", "The shield is missing.")
+        destination = the_list.file_report(KEEPER_ID, report, item.title, owner=item.owner, producer=KEEPER_ID,
+                                           unit="", source="test", retry=the_list.ReportRetry.UPDATE)
+        self.assertEqual(destination.number, item.number)
+        saved = the_list.load(KEEPER_ID, kept)
+        self.assertEqual((saved.reviews, saved.report), (("linus/C1",), report))
         self.assertEqual(the_list.load(KEEPER_ID, dropped).reviews, ("another/C2",))
 
     def test_join_moves_the_report_key_with_its_row(self) -> None:

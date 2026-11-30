@@ -41,6 +41,8 @@ An item with a report for another source keeps that report.
 A report for the same row stays on its original item.
 When a join moves a change row, it updates the review links and report evidence keys for the row.
 If the join drops a duplicate row, only the item in the retained row's `Item` cell keeps the review key.
+If the cell is empty, the item that held the retained row's original key keeps the review key.
+If no single item held that original key, the join removes the review key from all items.
 A join stops if it would give two reports the same evidence key.
 The add request ID follows the row through a join.
 The List refuses to unlink the primary item from its change review row.

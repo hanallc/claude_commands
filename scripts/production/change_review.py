@@ -1077,20 +1077,16 @@ def _join_list_changes(source: Path, destination: Path, root: Path, *, backup: b
     joined = _joined_lists(source, destination, old.decode(), new, report)
     updates = change_routing.remap_review_link_files(root, joined.names, report)
     updates.update(_joined_row_files(joined.names, report))
-    retained = set(joined.names.rows[source].values())
+    retained = joined.names.rows[source]
     incoming = joined.names.rows[destination]
-    duplicate_rows = retained.intersection(incoming.values())
-    moved_rows = retained | {current for previous, current in incoming.items() if current != previous}
-    primary: dict[str, set[str]] = {}
-    kept_item_by_key: dict[str, str] = {}
-    for row in _changes(joined.text):
-        number = row["#"]
-        if number in moved_rows and (identity := row.get(ITEM)):
-            key = joined.names.destination_key + number
-            primary.setdefault(identity, set()).add(key)
-            if number in duplicate_rows:
-                kept_item_by_key[key] = identity
-    updates.update(_list_items_api().remap_change_item_keys(joined.names, primary, kept_item_by_key, locks))
+    duplicate_rows = set(retained.values()).intersection(incoming.values())
+    moved_rows = set(retained.values()) | {current for previous, current in incoming.items() if current != previous}
+    prefix = joined.names.destination_key
+    primary = {prefix + row["#"]: row[ITEM] for row in _changes(joined.text)
+               if row["#"] in moved_rows and row.get(ITEM)}
+    original_keys = {prefix + current: f"{_owner(source)}/{previous}" for previous, current in retained.items()
+                     if current in duplicate_rows}
+    updates.update(_list_items_api().remap_change_item_keys(joined.names, primary, original_keys, locks))
     updates[destination] = joined.text.encode()
     if backup or new is not None:
         stamp = datetime.now().strftime("%Y%m%dT%H%M%S%f")
@@ -2191,7 +2187,7 @@ class _ListItemsAPI(Protocol):
     def file_change_verdict_report(self, identity: str, key: str, words: str, *, title: str) -> object: ...
 
     def remap_change_item_keys(self, names: change_routing.ListRowRemap,
-                               primary: Mapping[str, set[str]], kept_item_by_key: Mapping[str, str],
+                               primary: Mapping[str, str], original_keys: Mapping[str, str],
                                locks: ExitStack | None) -> dict[Path, bytes]: ...
 
 

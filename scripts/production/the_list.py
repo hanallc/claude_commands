@@ -5306,21 +5306,33 @@ def _remap_change_log(entry: ItemChange, remap: Callable[[str], str]) -> ItemCha
 
 
 def remap_change_item_keys(names: change_routing.ListRowRemap,
-                           primary: Mapping[str, set[str]], kept_item_by_key: Mapping[str, str],
+                           primary: Mapping[str, str], original_keys: Mapping[str, str],
                            locks: ExitStack | None) -> dict[Path, bytes]:
     """Prepare List updates for the same write that moves the change rows."""
     if locks is not None:
         _ = locks.enter_context(record_store.list_destination_lock())
 
+    records = scan_list_records()
+    primary_keys: dict[str, list[str]] = {}
+    for key, identity in primary.items():
+        primary_keys.setdefault(identity, []).append(key)
+    linked: dict[str, list[str]] = {original: [] for key, original in original_keys.items() if key not in primary}
+    for row in records:
+        for key in linked.keys() & row.item.reviews:
+            linked[key].append(row.item.id)
+    kept_item_by_key: dict[str, str | None] = {}
+    for key, original in original_keys.items():
+        candidates = linked.get(original, [])
+        kept_item_by_key[key] = primary.get(key) or (candidates[0] if len(candidates) == 1 else None)
+
     def review_keys(item: ListItem) -> tuple[str, ...]:
-        keys = (*map(names.key, item.reviews), *sorted(primary.get(item.id, ())))
+        keys = (*map(names.key, item.reviews), *sorted(primary_keys.get(item.id, ())))
         return tuple(dict.fromkeys(key for key in keys if kept_item_by_key.get(key, item.id) == item.id))
 
     def moves(item: ListItem) -> bool:
-        return (item.id in primary or review_keys(item) != item.reviews
+        return (item.id in primary_keys or review_keys(item) != item.reviews
                 or isinstance(item.report, ListReport) and names.key(item.report.evidence_key) != item.report.evidence_key)
 
-    records = scan_list_records()
     reports: dict[str, tuple[str, str]] = {}
     for row in records:
         if not isinstance(report := row.item.report, ListReport):
@@ -5332,7 +5344,7 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
             raise ListError(f"{key}: the join would give reports on {identity} and {row.item.id} the same evidence key")
 
     rows = [row for row in records if moves(row.item)]
-    for identity in primary.keys() - {row.item.id for row in rows}:
+    for identity in primary_keys.keys() - {row.item.id for row in rows}:
         raise ListError(f"{identity}: the change review Item does not exist")
     if locks is not None:
         for keeper in sorted({row.keeper for row in rows}):
