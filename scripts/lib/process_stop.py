@@ -77,8 +77,17 @@ class GateControllerCleanupUnconfirmed(GateControllerStopFailed):
     """The invocation ended without a matching cleanup receipt."""
 
 
+class SliceRelease(Enum):
+    COMPLETE = auto()
+    POPULATED = auto()
+
+
 class _SliceRemoved(FileNotFoundError):
     """The kernel removed the empty run slice."""
+
+
+class _SliceIdentityChanged(SliceStopFailed):
+    """The path now belongs to a different slice."""
 
 
 def supported() -> bool:
@@ -504,10 +513,70 @@ def command_slice(pid: int, scope: ScopeUnit) -> RunSliceIdentity:
         os.close(directory)
 
 
+def _unlink_held_run_lock(lock_path: Path, identity: os.stat_result) -> None:
+    """Unlink the path if it names the inode that the caller holds."""
+    with suppress(FileNotFoundError):
+        if os.path.samestat(identity, lock_path.lstat()):
+            lock_path.unlink()
+
+
+def remove_idle_run_lock(lock_path: Path) -> None:
+    """Remove a lock for a pruned run if no other holder has it."""
+    try:
+        lock = lock_path.open("r")
+    except FileNotFoundError:
+        return
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        _unlink_held_run_lock(lock_path, os.fstat(lock.fileno()))
+
+
+@contextmanager
+def run_file_lock(record: Path, lock_path: Path, *, blocking: bool = True, create: bool = True) -> Generator[bool]:
+    """Lock the current file for a run. Clean it up if the record is gone."""
+    while True:
+        try:
+            lock = lock_path.open("a" if create else "r")
+        except FileNotFoundError:
+            if blocking and create:
+                raise
+            yield False
+            return
+        with lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            except BlockingIOError:
+                if blocking:
+                    raise
+                yield False
+                return
+            identity = os.fstat(lock.fileno())
+            # Pruning can unlink the file while an opener waits for flock.
+            try:
+                current = lock_path.stat()
+            except FileNotFoundError:
+                continue
+            if not os.path.samestat(identity, current):
+                continue
+            try:
+                yield True
+            finally:
+                if not record.exists():
+                    _unlink_held_run_lock(lock_path, identity)
+                else:
+                    # Prune can skip this lock after the record check and before close.
+                    lock.close()
+                    if not record.exists():
+                        remove_idle_run_lock(lock_path)
+            return
+
+
 def publish_run_slice(record: Path, scope: ScopeUnit) -> None:
     """Save the run slice before it execs the command."""
-    with record.with_suffix(".record.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with run_file_lock(record, record.with_suffix(".record.lock")):
         fields = cast(dict[str, object], json.loads(record.read_text()))
         if fields.get("run_id") != record.stem or fields.get("status") != "running" or fields.get("stop_reason"):
             raise ValueError("the run is no longer starting")
@@ -545,7 +614,7 @@ def _open_saved_slice(scope: RunSliceIdentity) -> int:
         raise SliceStopFailed(f"cannot open run slice: {error}") from error
     if _directory_identity(scope["unit"], path, directory) != scope:
         os.close(directory)
-        raise SliceStopFailed("cannot open run slice: the directory identity changed")
+        raise _SliceIdentityChanged("cannot open run slice: the directory identity changed")
     return directory
 
 
@@ -695,7 +764,7 @@ def _stop_slice_processes(run_slice: RunSliceIdentity, grace: float, kill_grace:
             raise SliceStopFailed("the slice remains populated after KILL")
 
 
-def release_slice(run_slice: RunSliceIdentity) -> None:
+def release_slice(run_slice: RunSliceIdentity) -> SliceRelease:
     """Stop the unit of an empty run slice, so that systemd removes it.
 
     systemd keeps an implicit slice unit active after its last scope ends.
@@ -704,15 +773,16 @@ def release_slice(run_slice: RunSliceIdentity) -> None:
     """
     if sys.platform != "linux" or os.stat(SYSTEM_CGROUP_ROOT).st_dev != run_slice["device"]:
         # systemd has a unit only for a slice in the system cgroup tree.
-        return
+        return SliceRelease.COMPLETE
     try:
         with _slice_events(run_slice) as (_, events):
             if not _slice_is_empty(run_slice, events):
-                return
-    except _SliceRemoved:
-        return
+                return SliceRelease.POPULATED
+    except (_SliceRemoved, _SliceIdentityChanged):
+        return SliceRelease.COMPLETE
     if _gate_controller_records(run_slice["unit"]):
-        return
+        # A gate controller still holds the slice. The retry index keeps it.
+        return SliceRelease.POPULATED
     records = _gate_controllers(run_slice["unit"])
     with suppress(FileNotFoundError):
         if not any(records.iterdir()):
@@ -724,6 +794,7 @@ def release_slice(run_slice: RunSliceIdentity) -> None:
         raise SliceStopFailed(f"cannot stop the slice unit: {error}") from error
     if stopped.returncode != 0:
         raise SliceStopFailed(f"systemctl stop exited {stopped.returncode}: {stopped.stderr.strip()}")
+    return SliceRelease.COMPLETE
 
 
 def stop_group(leader: ProcessLifetime, number: int) -> None:

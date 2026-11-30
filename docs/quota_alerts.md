@@ -28,14 +28,16 @@ A known recovery or reset closes it silently.
 Natedev sends both Claude quota pushes.
 The quota check forecasts when each in-use Claude account will run out of weekly usage.
 It divides the weekly percentage left by the hourly usage rate and adds that duration to the current time.
-The rate divides the total usage rise by the observed hours in the window.
+The rate divides the total usage rise by the observed hours in the lookback.
 The setting `rate.lookback_minutes` defaults to 60 minutes.
-The window ends at the current time.
-The rate needs a reading at or before the window start and a newest reading at most 15 minutes old.
-The reading at or before the window start can be any age.
-The rate skips refills and gaps over 15 minutes, including gaps that cross the window start.
+The lookback ends at the current time.
+The rate needs a reading at or before the lookback start and a newest reading at most 15 minutes old.
+The reading at or before the lookback start can be any age.
+The rate includes valid spans on both sides of a weekly reset.
+It skips refills and gaps over 15 minutes, including gaps that cross the lookback start.
 It also skips spans that start at 100% used or have two readings at 0% used.
 The alert needs a positive rate and a known future reset.
+The weekly balance used for the forecast must come from the current weekly window.
 The quota check sends `quota.claude_expiry` when the forecast is before the reset and fewer than `claude_expiry.alert_hours` away.
 Scheduled moves suppress the push when they cover every group on that account.
 Consumed moves give no coverage.
@@ -100,6 +102,15 @@ natedev checks the credit policy again before each stop request.
 Each machine checks the login before it sends signals.
 Both systems check `CLAUDE_CONFIG_DIR` or the process's default `$HOME/.claude`.
 Linux pins the process with a pidfd.
+Linux excludes processes that no longer exist or belong to another user.
+For an unreadable process, Linux uses the executable link to identify Claude or another program.
+If the link is unreadable or identifies Node, Linux checks the command line.
+The fallback identifies `node` or `nodejs` as Claude when the script's file name is `claude`.
+If the required command line is also unreadable, the identity is unknown.
+Linux excludes processes that it identifies as another program.
+For Claude or an unknown identity, Linux reports the process as unverified if its home matches or the home check fails.
+An unreadable or invalid environment also causes Linux to report the process as unverified.
+A readable environment with no home excludes the process.
 The Mac verifies the executable with `proc_pidpath` and rejects a full `KERN_PROCARGS2` buffer.
 For Node-based Claude, the Mac resolves the script path in the process arguments.
 That path must match a verified Claude Code script.

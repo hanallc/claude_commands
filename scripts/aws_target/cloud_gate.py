@@ -9,18 +9,20 @@ import argparse
 import ast
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
-from functools import partial
+from functools import cache, partial
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import sqlite3
+from statistics import median
 import subprocess
 import sys
 import tempfile
@@ -111,6 +113,7 @@ class RegionalLiveSpotRead:
 SPOT_INTERRUPTION_CODES = frozenset(('Server.SpotInstanceTermination', 'Server.SpotInstanceShutdown'))
 # The downloaded box result; outcome.json names this file and holds no second copy.
 RESULT_FILE = 'remote-result.json'
+GATE_REQUEST_EXPIRED_BEFORE_LAUNCH = 'The gate request expired before launch'
 
 
 class LogUploadFailed(ValueError):
@@ -609,6 +612,41 @@ def cloud_reservation(repo: Path, sidecar: Path, work: gate.SuiteMode | StepJob,
             held.status = reservation.status
 
 
+@dataclass(frozen=True)
+class GateStartupUnmeasured:
+    """No saved run measures the time from a launch reply to the tests."""
+
+
+def gate_startup_seconds(directory: Path, now: float, window_seconds: int) -> float | GateStartupUnmeasured:
+    """Measure the median time from a launch reply to the start of tests."""
+    from scripts.buildlog import index
+
+    launched: dict[str, float] = {}
+    for row in run_cost.gate_launch_history(directory, now, window_seconds):
+        if row.get('result') == 'launched' and isinstance(attempt := row.get('attempt'), str) and attempt:
+            _ = launched.setdefault('gate-' + attempt, float(str(row['time'])))
+    if not launched:
+        return GateStartupUnmeasured()
+    try:
+        with closing(sqlite3.connect(index.read_only_path_uri(index.index_path()), uri=True)) as connection:
+            starts = cast(list[tuple[str, object]], connection.execute(
+                'SELECT id, started_at FROM gate_runs WHERE id IN (SELECT value FROM json_each(?))',
+                (json.dumps(list(launched)),)).fetchall())
+    except (OSError, sqlite3.Error):
+        return GateStartupUnmeasured()
+    seconds: list[float] = []
+    for run, started_at in starts:
+        if not isinstance(started_at, str):
+            continue
+        try:
+            started = datetime.fromisoformat(started_at)
+            if started.utcoffset() is not None and launched[run] < (began := started.timestamp()) <= now:
+                seconds.append(began - launched[run])
+        except (ValueError, OverflowError):
+            continue
+    return median(seconds) if seconds else GateStartupUnmeasured()
+
+
 @final
 class GateWorker:
     """Own one durable launch, result transfer, and confirmed termination."""
@@ -1039,6 +1077,23 @@ class GateWorker:
             and row.get('error_code') in run_cost.QUOTA_REFUSALS
         }
         fresh_assignment = request.get('placement_claim') is not None
+        expires = ledger.instant(request, 'expires')
+
+        @cache
+        def startup_seconds() -> float | GateStartupUnmeasured:
+            window = conf.read(self.settings_path).whole('run_cost_days') * 86400
+            return gate_startup_seconds(self.book.directory, self.clock(), window)
+
+        @cache
+        def history_limit(vcpus: int) -> gate_record.GateTimeLimit | gate_record.NoGateTimeLimit:
+            if request.get('task') == 'paired':
+                return gate_record.NoGateTimeLimit('paired trial')
+            if request.get('named_modules') is True:
+                return gate_record.NoGateTimeLimit('named modules')
+            targeted = gate.SuiteMode(str(request['mode'])) is gate.SuiteMode.TARGETED and not request.get('full', False)
+            return gate.read_time_limit(vcpus, cast(list[str], request['modules']), vcpus, targeted)
+
+        skipped_for_time = False
         for offset in range(index, len(variants)):
             earlier_call_may_have_launched = False
             variant = variants[offset]
@@ -1060,11 +1115,23 @@ class GateWorker:
             prefix = 'artifacts/' + ledger.text(request, 'attempt')
             links = {key: ledger.text(request, key) for key in ('attempt', 'commit', 'tree', 'mode', 'origin')}
             vcpus = int(size.split('.')[1].removesuffix('xlarge')) * 4
-            budget = (gate_record.NoGateTimeLimit('paired trial') if request.get('task') == 'paired'
-                      else gate_record.NoGateTimeLimit('named modules') if request.get('named_modules') is True
-                      else gate.read_time_limit(vcpus, cast(list[str], request['modules']), vcpus,
-                          gate.SuiteMode(str(request['mode'])) is gate.SuiteMode.TARGETED and not request.get('full', False)))
+            if self.clock() >= expires:
+                skipped_for_time = True
+                break
+            budget = history_limit(vcpus)
+            if self.clock() >= expires:
+                skipped_for_time = True
+                break
             seconds = budget.seconds if isinstance(budget, gate_record.GateTimeLimit) else 0.0
+            latest_launch = float('inf')
+            if seconds > 0:
+                startup = startup_seconds()
+                startup_s = 0.0 if isinstance(startup, GateStartupUnmeasured) else startup
+                expected_run_s = seconds / conf.read('gate').number('gate_time_limit_factor')
+                latest_launch = expires - settings().number('result_margin_s') - self.api.timeout_s - expected_run_s - startup_s
+                if self.clock() > latest_launch:
+                    skipped_for_time = True
+                    continue
             links['gate_time_limit_s'] = str(seconds)
             credentials = self.api.call('export-credentials', '--format', 'process', service='configure')
             signing = s3_presign.SigningKey(ledger.text(credentials, 'AccessKeyId'), ledger.text(credentials, 'SecretAccessKey'),
@@ -1106,9 +1173,9 @@ class GateWorker:
             api = self.regional_api(self.box_region)
             self.book.gate_region(attempt, self.box_region)
             self.size_vcpus = vcpus
-            if not fresh_assignment and self.clock() >= ledger.instant(request, 'expires'):
+            if not fresh_assignment and self.clock() >= expires:
                 self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
-                return CloudDeclined('The gate request expired before launch')
+                return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
             launch_json = json.dumps(arguments)
             try:
                 for retry in range(settings().whole('launch_reply_tries')):
@@ -1130,6 +1197,10 @@ class GateWorker:
                                 save(path, launch)
                             self.book.require_gate_launchable(attempt)
                             sent_at = self.clock()
+                            if sent_at > latest_launch:
+                                if earlier_call_may_have_launched:
+                                    return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+                                break
                             try:
                                 reply = api.call('run-instances', '--cli-input-json', launch_json)
                             except subprocess.TimeoutExpired as error:
@@ -1191,7 +1262,13 @@ class GateWorker:
                     raise
                 self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
                 return CloudDeclined(f'{size} in {zone}: {launch_error_code(str(error))}')
+            else:
+                # The time check stopped the send. Clear the launch marker before the next variant.
+                skipped_for_time = True
+                save(path, {**saved_order, 'variant': offset + 1})
         self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
+        if skipped_for_time:
+            return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
         return CloudDeclined('Spot capacity is unavailable in every configured region')
 
     def artifact_etags(self, bucket: str, prefix: str) -> dict[str, str]:

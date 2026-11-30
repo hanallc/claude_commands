@@ -14,6 +14,7 @@ from unittest import mock
 
 from scripts.accounts import accounts, next_moves, role_map
 from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import push_texts, pushover, review, silence
 from scripts.notify.user_action import ActionRequired
 from scripts.review_links import accounts_page
@@ -139,9 +140,12 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
                 self.check(self.now + timedelta(minutes=elapsed + 2))
                 self.assertEqual(len(self.expiry_accounts()), 1)
 
-    def test_reset_excludes_the_same_history_for_the_page_and_the_expiry_push(self) -> None:
-        reset = self.now + timedelta(weeks=1, minutes=-1)
-        self.save_rates(self.now - timedelta(minutes=2), {"claude2": 6}, left=1)
+    def test_page_and_expiry_push_use_the_same_rate_across_a_weekly_reset(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        reset = self.now - timedelta(minutes=2) + run_out.WEEK
+        history = ({"account": "claude2", "at": (self.now - timedelta(minutes=age)).isoformat(), "remaining": left}
+                   for age, left in ((60, 25), (48, 23), (36, 21), (24, 19), (12, 17), (2, 100)))
+        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in history), encoding="utf-8")
         note = self.recorded_note(self.now, 98, reset.isoformat())
         row = accounts.StatusRow(
             label="claude2", tool="claude", folder="~/.claude2", login="", roles=(),
@@ -150,10 +154,23 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         status = accounts.StatusReading((row,), (), (), timezone.utc, self.now)
 
         page = accounts_page.board(status)
-        self.assertEqual(page.count('title="No usage rate is available."'), 2)
-        self.assertNotIn("<time", page)
+        line = page.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
+        empty_at = self.now + timedelta(hours=8, minutes=10)
+        self.assertIn(">12.0%</td>", line)
+        self.assertIn(f'<time datetime="{empty_at.isoformat()}"', line)
         _ = self.alert([note])
-        self.assertEqual(self.expiry_accounts(), [])
+        self.assertEqual(self.expiry_accounts(), ["claude2"])
+        self.assertEqual(self.noted[0].values["empty_at"], "Sun 11-22 01:10 EST")
+
+    def test_weekly_forecast_requires_a_current_weekly_window(self) -> None:
+        self.save_rates(self.now - timedelta(minutes=1), {"claude2": 6}, left=25)
+        readings = run_out.read_readings(run_out.READINGS_LOG)["claude2"]
+        current = readings[-1]
+        self.assertIsInstance(quota_alert.weekly_forecast(readings, self.now, self.now + timedelta(days=1),
+                                                        current=current), quota_alert.WeeklyForecast)
+        for reset in (current.at, self.now, self.now + run_out.WEEK):
+            with self.subTest(reset=reset):
+                self.assertIsNone(quota_alert.weekly_forecast(readings, self.now, reset, current=current))
 
     def test_sender_result_that_proves_no_post_retries_at_the_next_check(self) -> None:
         outcomes = (

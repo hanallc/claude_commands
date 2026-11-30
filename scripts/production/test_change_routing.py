@@ -111,7 +111,7 @@ class StaffRoutingTests(unittest.TestCase):
         doc = self.root / "top-production.md"
         _ = doc.write_text("# Top")
         _ = staff.set_doc(self.top.id, staff.LiveDoc(remote.local_machine(), doc))
-        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=top\n")
+        _ = write_config_fixture(self.root / "fixture-config/review_links.conf", "unrouted_alert_recipient=top\n")
         return doc
 
     def test_a_stored_unit_id_routes_without_history_and_ignores_production_and_merge(self) -> None:
@@ -330,7 +330,7 @@ class StaffRoutingTests(unittest.TestCase):
         _ = staff.set_doc(self.top.id, staff.LiveDoc(remote.local_machine(), doc))
         config = self.root / "config"
         config.mkdir()
-        _ = (config / "review_links.conf").write_text("unrouted_alert_recipient=top\n")
+        _ = (config / "review_links.conf").write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
         row = {"#": "C1", "Producer": self.unit.id}
         stale = self.root / "stale-child.md"
@@ -368,7 +368,7 @@ class StaffRoutingTests(unittest.TestCase):
         config = self.root / "config"
         config.mkdir()
         setting = config / "review_links.conf"
-        _ = setting.write_text("unrouted_alert_recipient=top\n")
+        _ = setting.write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
         router = self.router()
         row = {"#": "C1"}
@@ -395,11 +395,11 @@ class StaffRoutingTests(unittest.TestCase):
         assignment = stamped.owner_and_production(listing, row)
         self.assertEqual(assignment, change_routing.ChangeAssignment(expected, doc))
         self.assertEqual(stamped.owner(row, listing), assignment.owner)
-        _ = setting.write_text("unrouted_alert_recipient=missing\n")
+        _ = setting.write_text("unrouted_alert_recipient=missing\npage_typing_quiet_seconds=2\n")
         self.assertEqual(router.owner_and_production(listing, row).owner, expected)
         assignment = self.router().owner_and_production(listing, row)
         self.assertEqual(assignment, change_routing.ChangeAssignment(original, change_routing.UnavailableProduction(listing)))
-        _ = setting.write_text("unrouted_alert_recipient=top\n")
+        _ = setting.write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
         doc.unlink()
         assignment = self.router().owner_and_production(listing, row)
         self.assertEqual(assignment, change_routing.ChangeAssignment(original, change_routing.UnavailableProduction(listing)))
@@ -647,7 +647,7 @@ class StaffRoutingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with routing_fixture_environment(root):
-                _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
+                _ = write_config_fixture(root / "fixture-config/review_links.conf", "delivery_pause_seconds=0\n")
                 listing = root / "change-review - natedev.md"
                 _ = listing.write_text("## To review\n\n| # | Change | Production |\n| --- | --- | --- |\n| C1 | Known | natedev |\n")
                 checkout = root / "checkout"

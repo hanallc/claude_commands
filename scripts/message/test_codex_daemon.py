@@ -7,6 +7,7 @@ import importlib
 import os
 import socket
 import subprocess
+import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -16,6 +17,7 @@ from unittest import mock
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.message import codex_daemon
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
 
 from scripts.message.codex_test_support import FakeDaemon, receive_frame, reply, send_frame, write_codex_account
@@ -26,8 +28,22 @@ class CodexDaemonTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(short_socket_directory()))
+        with (tempfile.TemporaryDirectory() as configuration,
+              mock.patch.dict(os.environ, {"CONF_DIR": configuration}, clear=True)):
+            directory = short_socket_directory()
+            self.addCleanup(directory.cleanup)
+            self.root = Path(directory.name)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.root)}, clear=True)))
+
+    def test_socket_fixture_does_not_write_inherited_configuration(self) -> None:
+        inherited = self.root / "inherited"
+        config = inherited / "build_folders.conf"
+        _ = write_config_fixture(config, f"roots.system={self.root}\nroots.build=/build\n")
+        before = config.read_bytes()
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(inherited)}), short_socket_directory() as socket_folder:
+            self.assertEqual(Path(socket_folder).parent.parent, self.root)
+        self.assertEqual(config.read_bytes(), before)
+        self.assertEqual(list(inherited.iterdir()), [config])
 
     def test_queue_default_uses_the_current_configured_timeout(self) -> None:
         config = self.root / "config"

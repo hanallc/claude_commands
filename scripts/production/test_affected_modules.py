@@ -31,6 +31,7 @@ from scripts.production import source_facts
 from scripts.production.extraction_worker_test_support import (
     block_extraction_worker, fail_extraction_worker, kill_extraction_worker_for_new_test,
 )
+from scripts.test_times.gate_record import module_read_record
 from scripts.test_times.gate_record_test_support import gate_run
 
 # Pooled tests use three spawn workers: more than two slices, and a fixed
@@ -1688,7 +1689,15 @@ def shadow(root):
                 else:
                     self.write("scripts/component/tool.sh", "# runner.sh calls this file.\nfalse\n")
                 _ = self.commit()
-                self.assertCountEqual([path.name for path in self.selection().modules], expected)
+                plain = self.selection()
+                self.assertCountEqual([path.name for path in plain.modules], expected)
+                explained = affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
+                assert isinstance(explained, affected.AffectedSelection)
+                self.assertEqual(explained.modules, plain.modules)
+                launch = next(row for row in explained.evidence if row.module.name == "test_launch.py")
+                self.assertIn(affected.SelectionMatch(affected.EvidenceKind.NAMED_PATH, "scripts/component/tool.sh",
+                                                      "scripts/checks/test_launch.py", "scripts/entry/launch"),
+                              launch.matches)
                 self.certify()
 
     def test_dirty_paths_include_edits_untracked_files_deletions_and_renames(self) -> None:
@@ -1875,6 +1884,92 @@ def shadow(root):
             with self.subTest(cache=cache):
                 self.assertEqual(affected.select_affected(self.repo, self.base, self.modules, set(),
                                                           state_dir=self.cache_dir()), expected)
+
+    def test_explained_selection_matches_the_gate_and_names_each_kind(self) -> None:
+        self.write("scripts/component/subject.py", "VALUE = 1\n")
+        self.write("scripts/component/old.py", "VALUE = 1\n")
+        self.write("scripts/component/tools_test_support.py", "from scripts.component import subject\n")
+        self.write("assets/listed/seed.txt", "base\n")
+        self.write("config/limits.conf", "limit=one\n")
+        for name, text in (
+            ("changed", "VALUE = 1\n"),
+            ("direct", "from scripts.component import subject\n"),
+            ("historical", "from scripts.component import old\n"),
+            ("fixture", "from scripts.component import tools_test_support\n"),
+            ("named", "FILE = 'assets/named.txt'\n"),
+            ("listed", "VALUE = 1\n"),
+            ("file", "VALUE = 1\n"),
+            ("config", "VALUE = 1\n"),
+            ("root", "from pathlib import Path\nFILES = (Path(__file__).parents[2] / 'scan').rglob('*.txt')\n"),
+            ("unknown", "import os\nROOT = get_root()\nFILES = list(os.walk(ROOT))\n"),
+            ("missing", "VALUE = 1\n"),
+        ):
+            self.add_test(f"checks/test_{name}.py", text)
+        self.certify()
+        self.write("scripts/component/subject.py", "VALUE = 2\n")
+        (self.repo / "scripts/component/old.py").unlink()
+        self.write("scripts/checks/test_changed.py", "VALUE = 2\n")
+        self.write("assets/named.txt", "named\n")
+        self.write("assets/listed/added.txt", "added\n")
+        self.write("assets/file.txt", "read\n")
+        self.write("config/limits.conf", "limit=two\n")
+        self.write("scan/added.txt", "found\n")
+        _ = self.commit()
+        reads = {path.relative_to(self.repo).as_posix(): module_read_record([], [], []) for path in self.modules}
+        reads.update({
+            "scripts/checks/test_listed.py": module_read_record([], ["assets/listed"], []),
+            "scripts/checks/test_file.py": module_read_record([], [], ["assets/file.txt"]),
+            "scripts/checks/test_config.py": module_read_record(["limits"], [], []),
+            "scripts/checks/test_missing.py": module_read_record([], [], None),
+        })
+        with mock.patch.object(affected, "latest_module_reads", return_value=reads):
+            with mock.patch.object(affected, "SelectionMatch", side_effect=AssertionError("Live reason")):
+                plain = self.selection()
+            result = affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
+        assert isinstance(result, affected.AffectedSelection)
+        self.assertEqual(result.modules, plain.modules)
+        self.assertEqual(len(result.modules), 11)
+        self.assertEqual(plain.evidence, ())
+        self.assertCountEqual([row.module for row in result.evidence], plain.modules)
+        by_module = {row.module.stem.removeprefix("test_"): row.matches for row in result.evidence}
+        kind = affected.EvidenceKind
+        for module, expected, changed, source, detail in (
+            ("changed", kind.CHANGED_MODULE, "scripts/checks/test_changed.py", "scripts/checks/test_changed.py", ""),
+            ("direct", kind.IMPORT, "scripts/component/subject.py", "scripts/checks/test_direct.py", ""),
+            ("historical", kind.IMPORT, "scripts/component/old.py", "scripts/checks/test_historical.py",
+             "import in the base"),
+            ("fixture", kind.FIXTURE_IMPORT, "scripts/component/subject.py",
+             "scripts/component/tools_test_support.py", ""),
+            ("named", kind.NAMED_PATH, "assets/named.txt", "scripts/checks/test_named.py", ""),
+            ("listed", kind.RECORDED_FOLDER, "assets/listed/added.txt", "scripts/checks/test_listed.py", "assets/listed"),
+            ("file", kind.RECORDED_FILE, "assets/file.txt", "scripts/checks/test_file.py", ""),
+            ("config", kind.CONFIG_READ, "config/limits.conf", "scripts/checks/test_config.py", "recorded config read"),
+            ("root", kind.SCAN_ROOT, "scan/added.txt", "scripts/checks/test_root.py", "scan/**/*.txt"),
+            ("unknown", kind.UNRESOLVED_SCAN, "assets/named.txt", "scripts/checks/test_unknown.py", "./**/*"),
+            ("missing", kind.MISSING_RECORD, "assets/named.txt", "scripts/checks/test_missing.py", "file reads"),
+        ):
+            with self.subTest(module=module):
+                self.assertIn(affected.SelectionMatch(expected, changed, source, detail), by_module[module])
+
+    def test_explanation_keeps_sibling_evidence_after_a_named_path_match(self) -> None:
+        path = "scripts/checks/test_reader.py"
+        subject = "scripts/checks/subject.py"
+        self.add_test("checks/test_reader.py", "FILE = 'assets/input.txt'\n# Read subject through the fixture.\n")
+        self.write(subject, "VALUE = 1\n")
+        self.write("assets/input.txt", "first\n")
+        self.certify()
+        self.write(subject, "VALUE = 2\n")
+        self.write("assets/input.txt", "second\n")
+        _ = self.commit()
+        plain = self.selection()
+        result = affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
+        assert isinstance(result, affected.AffectedSelection)
+        self.assertEqual(result.modules, plain.modules)
+        self.assertEqual(result.modules, (self.repo / path,))
+        self.assertEqual(result.evidence[0].matches, (
+            affected.SelectionMatch(affected.EvidenceKind.NAMED_PATH, "assets/input.txt", path, ""),
+            affected.SelectionMatch(affected.EvidenceKind.NAMED_PATH, subject, path, "sibling name"),
+        ))
 
     def test_removed_python_sources_reuse_both_graphs_without_parsing_or_cache_writes(self) -> None:
         self.write("scripts/component/subject.py", "VALUE = 1\n")

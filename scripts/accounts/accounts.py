@@ -5151,7 +5151,6 @@ class AccountUsageRateInputs:
     lookback: timedelta
     rows: Mapping[str, StatusRow]
     history: run_out.AccountReadingHistory
-    source_resets: Mapping[str, datetime]
     arrivals: Mapping[str, tuple[run_out.RoleArrival, ...]]
 
 
@@ -5175,12 +5174,9 @@ def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
                          and arrival.destination.label == row.label)
         for row in rows
     }
-    resets = {row.label: row.resets_at for row in rows if isinstance(row.resets_at, datetime)}
-    resets.update({row.label: row.stored_weekly_reset for row in rows
-                   if isinstance(row.stored_weekly_reset, datetime)})
     return AccountUsageRateInputs(now, timedelta(minutes=account_config.whole("rate.lookback_minutes")),
                                   {row.label: row for row in rows}, run_out.read_account_history(run_out.READINGS_LOG),
-                                  resets, arrivals)
+                                  arrivals)
 
 
 def _stored_claude_rate_rows(now: datetime, account_config: conf.ConfigRead,
@@ -5214,8 +5210,10 @@ def account_usage_rate(label: str, now: datetime, *, account_config: conf.Config
     if row is None:
         return run_out.NoUsageRate()
     current, reset = weekly_rate_reading(row)
+    if isinstance(reset, note_file.NoResetKnown) and isinstance(row.stored_weekly_reset, datetime):
+        reset = row.stored_weekly_reset
     return run_out.page_usage_rate(label, current, inputs.now, lookback=inputs.lookback, histories=inputs.history.weekly,
-                                   current_reset=reset, source_resets=inputs.source_resets, arrivals=inputs.arrivals[label])
+                                   current_reset=reset, arrivals=inputs.arrivals[label])
 
 
 class StatusAccountDocument(TypedDict):
