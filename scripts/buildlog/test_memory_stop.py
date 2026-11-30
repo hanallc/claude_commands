@@ -14,12 +14,11 @@ from typing import override
 import unittest
 from unittest import mock
 
-from scripts.build_queue import admission_records as records, admission_service, head_stall, queue_snapshot
-from scripts.build_queue.queue_fixture import fixture_reservation
+from scripts.build_queue import admission_service, head_stall
 from scripts.build_queue.loan_starts import last_kill
 from scripts.buildlog import cli, machine_facts, machine_watch, memory, sample, store
 from scripts.buildlog.test_index import use_test_log
-from scripts.lint.memory_test_support import admission_policy_fixture, config_environment
+from scripts.lint.memory_test_support import config_environment
 
 use_test_log()
 
@@ -110,23 +109,23 @@ class MemoryStopTests(unittest.TestCase):
             self.assertIn(f"natedev:{BOOT}:{cursor}", key)
             self.assertIn(detail, message)
 
-    def queue_end(self, at: int, *, step: str = "nextest") -> None:
+    def queue_row(self, row: dict[str, object]) -> None:
         directory = self.root / "admission"
         directory.mkdir(exist_ok=True)
-        row = {"kind": "ended", "outcome": "killed", "at": at, "ended_at": at,
-               "reservation_id": "reservation-17", "step": step, "folder": "/build/fixture-test", "pid": 77}
-        _ = (directory / "queue_times.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+        with (directory / "queue_times.jsonl").open("a", encoding="utf-8") as handle:
+            _ = handle.write(json.dumps(row) + "\n")
 
-    def queue_reading(self, at: int, *, empty: bool = False) -> None:
-        directory = self.root / "admission"
-        directory.mkdir(exist_ok=True)
-        running = records.RunningStep("id", "worker", "check", "/build/fixture-check", 10 * records.GIB,
-                                      records.MeasuredMemory(records.GIB, observed_peak=4 * records.GIB), pid=55)
-        reservation = fixture_reservation(55, running.promise, step=running.step, folder=running.folder)
-        inputs = records.QueueInputs([], () if empty else (running,), () if empty else (reservation,),
-                                    records.HostMemory(25 * records.GIB, 60 * records.GIB),
-                                    records.NoPressureHold(), records.ReadyToStart(), at)
-        queue_snapshot.write_queue_snapshot(directory, inputs, admission_policy_fixture())
+    def queue_end(self, at: int, *, step: str = "nextest", outcome: str = "killed",
+                  reservation: str = "reservation-17", peak: int | None = None) -> None:
+        row: dict[str, object] = {"kind": "ended", "outcome": outcome, "at": at, "ended_at": at,
+                                  "reservation_id": reservation, "step": step, "folder": "/build/fixture-test", "pid": 77}
+        if peak is not None:
+            row["peak"] = {"kind": "PeakSampled", "bytes": peak}
+        self.queue_row(row)
+
+    def queue_admit(self, at: int) -> None:
+        self.queue_row({"kind": "admitted", "at": at, "admitted_at": at, "reservation_id": "reservation-55",
+                        "step": "check", "folder": "/build/fixture-check", "pid": 55, "need": 10 * memory.GIB})
 
     def test_earlyoom_kill_sends_one_notice_to_each_recipient(self) -> None:
         self.start()
@@ -218,7 +217,7 @@ class MemoryStopTests(unittest.TestCase):
     def test_unreadable_sample_history_sends_the_notice_without_the_join(self) -> None:
         self.start()
         self.queue_end(START + 11)
-        self.queue_reading(START + 9)
+        self.queue_admit(START + 9)
         self.add_journal("stop", START + 10, GLOBAL, kernel=True)
         path = store.sample_file("natedev", self.at)
         path.mkdir(parents=True)
@@ -233,8 +232,7 @@ class MemoryStopTests(unittest.TestCase):
 
     def test_unreadable_queue_history_sends_the_notice_and_advances_the_cursor(self) -> None:
         self.start()
-        self.queue_reading(START + 9)
-        (self.root / "admission/queue_times.jsonl").mkdir()
+        (self.root / "admission/queue_times.jsonl").mkdir(parents=True)
         self.add_journal("stop", START + 10, GLOBAL, kernel=True)
         self.check_sample()
         self.assert_notice("Queue history was not readable.")
@@ -256,19 +254,17 @@ class MemoryStopTests(unittest.TestCase):
     def test_a_journal_stop_without_queue_steps_still_sends(self) -> None:
         self.start()
         self.add_journal("stop", START + 10, GLOBAL, kernel=True)
-        self.queue_reading(START + 9, empty=True)
+        self.queue_admit(START + 5)
+        self.queue_end(START + 8, outcome="succeeded", reservation="reservation-55")
         self.check_sample()
         self.assert_notice("No running queue steps.")
 
-    def test_an_invalid_queue_snapshot_time_does_not_stop_the_notice(self) -> None:
+    def test_a_step_admitted_after_the_stop_is_not_named(self) -> None:
         self.start()
         self.add_journal("stop", START + 10, GLOBAL, kernel=True)
-        self.queue_reading(10**20)
-        self.queue_end(START + 11)
+        self.queue_admit(START + 11)
         self.check_sample()
-        self.assert_notice("Queue reading unavailable.")
-        self.assert_notice("nextest in fixture-test")
-        self.assertEqual(self.cursor.read_text().strip(), "stop")
+        self.assert_notice("No running queue steps.")
 
     def test_a_journal_record_without_a_boot_id_does_not_hide_a_valid_stop(self) -> None:
         self.start()
@@ -279,20 +275,22 @@ class MemoryStopTests(unittest.TestCase):
         self.assert_notice("Kernel global OOM killed cargo")
         self.assertEqual(self.cursor.read_text().strip(), "stop")
 
-    def test_the_step_list_names_a_reading_before_the_stop(self) -> None:
+    def test_the_step_list_names_a_step_running_at_the_stop(self) -> None:
         self.start()
-        self.queue_reading(START + 9)
+        self.queue_admit(START + 9)
         self.add_journal("stop", START + 10, GLOBAL, kernel=True)
         self.check_sample()
-        self.assert_notice("last reading before the stop")
-        self.assertIn("check in fixture-check (pid 55): promise 10.0 GiB, peak 4.0 GiB", self.sent[0][2])
+        self.assert_notice(f"Queue steps that ran at the stop ({store.utc_iso(START + 10)}).")
+        self.assert_notice("- check in fixture-check (pid 55): need 10.0 GiB, peak not recorded")
 
-    def test_the_step_list_names_a_reading_after_the_stop(self) -> None:
+    def test_a_step_that_ended_before_the_sample_is_named_with_its_end_peak(self) -> None:
         self.start()
-        self.queue_reading(START + 11)
+        self.queue_admit(START + 5)
         self.add_journal("stop", START + 10, GLOBAL, kernel=True)
+        self.queue_end(START + 12, outcome="failed", reservation="reservation-55", peak=4 * memory.GIB)
         self.check_sample()
-        self.assert_notice("reading after the stop")
+        self.assert_notice("- check in fixture-check (pid 55): need 10.0 GiB, peak 4.0 GiB")
+        self.assertNotIn("ended as killed", self.sent[0][2])
 
     def test_replaying_the_same_cursor_sends_each_key_once(self) -> None:
         self.start()
@@ -405,20 +403,17 @@ class MemoryStopTests(unittest.TestCase):
         self.assertEqual(sum(recipient == "builds" for recipient, _ in self.attempts), 2)
         self.assertEqual(self.cursor.read_text().strip(), "stop")
 
-    def test_a_retry_labels_a_newer_snapshot_by_its_time(self) -> None:
+    def test_a_retry_names_the_steps_that_ran_at_the_stop(self) -> None:
         self.start()
         self.add_journal("stop", START + 10, GLOBAL, kernel=True)
-        self.queue_reading(START + 11)
+        self.queue_admit(START + 9)
         self.refuse.add("builds")
         self.check_sample()
         self.assertEqual([recipient for recipient, _, _ in self.sent], ["bob"])
-        self.assertIn(store.utc_iso(START + 11), self.sent[0][2])
 
-        self.queue_reading(START + 70, empty=True)
+        self.queue_end(START + 30, outcome="failed", reservation="reservation-55", peak=4 * memory.GIB)
         self.refuse.clear()
         self.at += 60
         self.check_sample()
-        self.assert_notice("reading after the stop")
-        self.assertIn(store.utc_iso(START + 70), self.sent[1][2])
-        self.assertIn("No running queue steps.", self.sent[1][2])
-        self.assertNotIn("first reading after the stop", self.sent[1][2])
+        self.assert_notice("- check in fixture-check (pid 55)")
+        self.assertIn("peak 4.0 GiB", self.sent[1][2])
