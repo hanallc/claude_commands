@@ -350,26 +350,20 @@ The stub `codex app-server` and the interrupted installer child start with less 
 
 ### Phase 11 — Round 10: the Chrome tests of the review server share one fixture Chrome  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** `review_links/test_serve.py` (151 AWS CPU s, 483 tests) uses less AWS CPU, with each test and each assertion kept (round flow step 9 after round 9). Ten tests start their own headless Chrome with `Chrome(self.root.parent)` and close it at the test end. A Chrome start costs about 1 CPU s (`PageChrome` docstring). `Chrome` already keeps one fixture tab and has `close_test_pages`, which closes extra tabs and clears cookies, cache, storage, device metrics and emulated media after a test.
+The ten Chrome tests of `review_links/test_serve.py` share one fixture Chrome in the module. Each test and each assertion stays; the module has 483 tests. The module uses about 12.1 CPU s less on AWS (back-to-back pair, 26 controls of 325 CPU s, control ratio 1.0007): 140.95 to 128.92 CPU s raw.
 
-**Spec:**
-1. In `scripts/review_links/browser_test_support.py`, add `shared_chrome(case: unittest.TestCase) -> Chrome`. It returns the module's fixture Chrome. It starts the Chrome on first use, and again after the Chrome closed or its group leader exited. It registers `close_test_pages` as a cleanup of `case`. A module cleanup closes the Chrome and removes its folder.
-2. `Chrome` starts with `shared_browser_environment()`, as `PageChrome` does, because a shared browser outlives the test that starts it.
-3. In `scripts/review_links/test_serve.py`, the ten Chrome tests call `shared_chrome(self)` in place of `Chrome(self.root.parent)` and `self.addCleanup(browser.close)`. Remove the `Chrome` import when nothing else uses it.
-4. Run three of the ten tests as named single tests.
+- `shared_chrome(case: unittest.TestCase) -> Chrome` returns the module's fixture Chrome. It starts the Chrome on first use, and again after the Chrome closed or its group leader exited. It registers `close_test_pages` as a cleanup of `case`. A module cleanup closes the Chrome and removes its folder.
+- `close_test_pages` closes extra tabs, clears cookies, cache and storage, and resets history, device metrics and emulated media. Each test server listens on a new port, so each test page has a new origin.
+- `Chrome` starts with `shared_browser_environment()`, as `PageChrome` does, because a shared browser outlives the test that starts it.
+- A failed command or cleanup goes through `stop_on_error`, which closes the Chrome; the next `shared_chrome` call starts a new one.
 
 **Files:**
-- `scripts/review_links/browser_test_support.py` — `Chrome`, the new `shared_chrome`. Only `test_serve.py` uses `Chrome`.
-- `scripts/review_links/test_serve.py` — the ten Chrome tests.
+- `scripts/review_links/browser_test_support.py` — `Chrome` and `shared_chrome`. Only `test_serve.py` uses `Chrome`.
+- `scripts/review_links/test_serve.py` — the ten Chrome tests call `shared_chrome(self)`.
 
-**Workers:** none. The Codex workers have no capacity, so the director does the work as director activities.
+**Gotchas:**
+- A test reads `browser.session` after `shared_chrome` returns. The cleanup of the earlier test can open a new fixture tab, so a session saved before the call is stale.
 
-**State:** none.
-
-**Constraints from prior phases:**
-- The version notice tests start one `Firefox` each, but three tests patch `Firefox` and check its close and exit watch. Those tests stay; this round does not share Firefox.
-- The pair runs `test_serve.py` and 26 controls (the Phase 10 controls without `aws_target/test_control.py` and `review_links/test_setting_controls.py`, which import the changed support file).
-
-**Acceptance gate:** the named single tests pass, and `basedpyright` on the changed files prints `0 errors, 0 warnings, 0 notes`. An AWS pair with a control ratio near 1.0 shows a gain of 3 CPU s or more. The Round flow `--affected` run on the tip is green.
+**Ruled out:** a shared Firefox for the version notice tests: three tests patch `Firefox` and check its close and exit watch.
