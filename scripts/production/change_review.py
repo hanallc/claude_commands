@@ -2187,7 +2187,7 @@ class _ListItemsAPI(Protocol):
 
     def file_change_verdict_report(self, identity: str, key: str, words: str, *, title: str) -> object: ...
 
-    def apply_linked_change_fault(self, keeper: staff.StaffId, identity: str, key: str, attempt: str) -> None: ...
+    def apply_linked_change_fault(self, keeper: staff.StaffId, identity: str, key: str, attempt: str, words: str) -> None: ...
 
     def remap_change_item_keys(self, names: change_routing.ListRowRemap,
                                primary: Mapping[str, str], original_keys: Mapping[str, str],
@@ -3129,10 +3129,11 @@ class LinkedVerdictTarget:
     item: str
     attempt: str
     validation_attempt: str = ''
+    fault_words: str = ''
 
     def apply_fault(self, path: Path, row: str) -> None:
         key = path.stem.removeprefix(PREFIX) + '/' + row
-        _list_items_api().apply_linked_change_fault(self.keeper, self.item, key, self.attempt)
+        _list_items_api().apply_linked_change_fault(self.keeper, self.item, key, self.attempt, self.fault_words)
 
 
 @dataclass(frozen=True)
@@ -3190,7 +3191,7 @@ class PendingVerdictCleanup:
             target = cast(dict[str, str], fields['list_target'])
             cleanup = replace(cleanup, list_target=LinkedVerdictTarget(
                 staff.StaffId(target['keeper']), target['item'], target['attempt'],
-                target.get('validation_attempt', '')))
+                target.get('validation_attempt', ''), target.get('fault_words', cleanup.verdict.partition(': ')[2])))
         return cleanup
 
     def commit_failed(self, reason: str) -> None:
@@ -3219,7 +3220,8 @@ class PendingVerdictCleanup:
         if self.list_target is not None:
             fields['list_target'] = {'keeper': self.list_target.keeper, 'item': self.list_target.item,
                                      'attempt': self.list_target.attempt,
-                                     'validation_attempt': self.list_target.validation_attempt}
+                                     'validation_attempt': self.list_target.validation_attempt,
+                                     'fault_words': self.list_target.fault_words}
         write_text_atomic(self.intent, json.dumps(fields)+'\n', new_file_mode=0o600)
 
     def finish(self, closeout: Callable[[PendingVerdictCleanup], None]) -> list[str]:

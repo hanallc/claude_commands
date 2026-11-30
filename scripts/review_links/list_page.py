@@ -1451,13 +1451,16 @@ def mark_linked_changes_read(root: Path, keeper: staff.StaffId, observed: Mappin
     return frozenset(the_list.ReturnedAnswerId(key, revision) for key, revision in observed.items())
 
 
-def render_item_changes(changes: ItemChangesSection, browser: change_page.ReviewBrowser | None,
+def render_item_changes(item: the_list.ListItem, changes: ItemChangesSection, browser: change_page.ReviewBrowser | None,
                         unread: Mapping[str, review_events.ReviewLog]) -> str:
     if not changes.items:
         return ''
     rows: list[str] = []
     closed = 0
+    result = ''
     for change, target in changes.items:
+        if isinstance(item.report, the_list.ListReport) and item.report.evidence_key == change.key:
+            result = validation_result(item.report, item.number, change)
         key = html.escape(change.key, quote=True)
         identity = html.escape(f'{target.keeper}-{target.item}-{change.key}', quote=True)
         verdict = review_page.linked_change_verdict(change)
@@ -1483,10 +1486,10 @@ def render_item_changes(changes: ItemChangesSection, browser: change_page.Review
                     + '</summary><div data-change-card></div></details>'
                     + f'<form hidden data-change-quick="{fields}"></form><div class="change-verdicts">' + pending + buttons
                     + '</div><span class="change-notice" role="status" data-change-notice hidden></span></li>')
-    body = ''.join(rows)
+    body = '<ul>' + ''.join(rows) + '</ul>' + result
     revision = hashlib.sha256(body.encode()).hexdigest()[:16]
     return (f'<section class="list-changes" data-changes-revision="{revision}">'
-            + f'<h3>Changes · {closed} of {len(rows)} closed</h3><ul>' + body + '</ul></section>')
+            + f'<h3>Changes · {closed} of {len(rows)} closed</h3>' + body + '</section>')
 
 
 CHANGE_ICONS = {
@@ -1599,6 +1602,13 @@ def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateR
     return records
 
 
+def validation_result(report: the_list.ListReport, number: int, review: review_items.ReviewItem) -> str:
+    if report.kind is the_list.ReportKind.VALIDATION and (
+            problem := review_items.validation_problem(review, number, report.validation_log)):
+        return review_page.section('Validation result', problem)
+    return ''
+
+
 def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetime, *,
                  change_keys: frozenset[str] = NO_CHANGE_KEYS) -> str:
     links = ''
@@ -1610,9 +1620,7 @@ def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetim
                 and (review := reviews.get(item.report.evidence_key))):
             if words := review_items.list_reply(review):
                 links += review_page.answer_section(words)
-            if item.report.kind is the_list.ReportKind.VALIDATION and (
-                    problem := review_items.validation_problem(review, item.number, item.report.validation_log)):
-                links += review_page.section('Validation result', problem)
+            links += validation_result(item.report, item.number, review)
     return '<div data-list-review-links>' + links + '</div>'
 
 
@@ -2162,7 +2170,8 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
             saved['review_summary_html'] = review_summary(item, reviews, today, change_keys=changes.keys)
         change_answers = changes.unread_answers()
         saved['change_answer_time'] = max((answer.time.timestamp() for answer in change_answers.values()), default=0)
-        changes_html = render_item_changes(changes, change_card_browser(reading.root) if changes.items else None, change_answers)
+        changes_html = render_item_changes(item, changes, change_card_browser(reading.root) if changes.items else None,
+                                           change_answers)
         body = details(entry, local_today, secret, reviews, names,
                        visibility, list_answer_ids(item, changes.keys), parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
@@ -3319,7 +3328,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         search_text=search_text, parked=parked, open_question=open_question, open_ask=open_ask, visibility=visibility,
                         unread_answers=unread_answers, schedule=schedule, mark=mark, routing=routing, selected_tags=selection.tags,
                         hidden=not (visible or linked), linked_items=linked_items_html(entry, linked_records, secret),
-                        changes_html=render_item_changes(linked_changes, change_browser_view, change_answers),
+                        changes_html=render_item_changes(entry.item, linked_changes, change_browser_view, change_answers),
                         change_keys=change_keys, change_unread=change_unread,
                         change_read=change_read_data(change_answers))
         if linked:
@@ -4716,7 +4725,8 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
   const previous=shown.querySelector('.list-changes'),next=incoming.querySelector('.list-changes');
   const form=shown.querySelector('[data-feedback-form]'),nextForm=incoming.querySelector('[data-feedback-form]');
   const answersChanged=form?.elements.change_read?.value!==nextForm?.elements.change_read?.value;
-  if(!answersChanged && previous?.dataset.changesRevision===next?.dataset.changesRevision) return;
+  const changesChanged=previous?.dataset.changesRevision!==next?.dataset.changesRevision;
+  if(!answersChanged && !changesChanged) return;
   if(next){
    const opened=openLinkedChanges(previous);
    // Keep the current fields editable until the refreshed cards are ready.
@@ -4726,16 +4736,20 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     }));
   }
   if(!current() || !view.currentItemRequest(request)) return;
+  // Keep the Park form while its picker is open.
+  const replaceDetails=answersChanged && !dateTimePickerOpen(shown);
+  if(!replaceDetails && !changesChanged) return;
   const focused=document.activeElement;
-  const readFocused=answersChanged && focused===form?.querySelector('[value="read"]');
-  const restoreFocus=(answersChanged ? shown : previous)?.contains(focused) ? restoreFocusAfterRefresh() : null;
-  const revision=answersChanged ? snapshot.dataset.detailRevision : item.dataset.detailRevision;
+  const readFocused=replaceDetails && focused===form?.querySelector('[value="read"]');
+  const restoreFocus=(replaceDetails ? shown : previous)?.contains(focused) ? restoreFocusAfterRefresh() : null;
+  const revision=replaceDetails ? snapshot.dataset.detailRevision : item.dataset.detailRevision;
   view.installOwnItemResult(request,revision,(row,detail)=>{
    restoreLinkedChanges(next,openLinkedChanges(previous));
-   if(answersChanged){
+   if(replaceDetails){
     form?.retainDraft?.();
     detail.replaceChildren(...incoming.childNodes);
     row.dataset.detailRevision=revision;
+    showListState(row,snapshot.dataset.state);
     for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery']){
      if(name in snapshot.dataset) row.dataset[name]=snapshot.dataset[name];
      else delete row.dataset[name];

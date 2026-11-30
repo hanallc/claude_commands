@@ -4064,8 +4064,8 @@ def file_change_verdict_report(identity: str, key: str, words: str, *, title: st
         return row.destination
 
 
-def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, attempt: str) -> None:
-    """Return the linked item to Working once for the saved verdict."""
+def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, attempt: str, words: str) -> None:
+    """Record the verdict words and return the linked item to Working once."""
     store = _store(keeper)
     receipt = PageRequest('change-verdict:' + attempt, ReportVerdict.NOT_FIXED, '')
     with store.locked():
@@ -4078,7 +4078,10 @@ def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, at
             raise ListError(f'{identity}: The change no longer belongs to an active item.')
         moment = now()
         changed = _start_working(item, moment, PAGE_SOURCE) if item.state is not ItemState.WORKING else item
-        _save(store, replace(changed, updated=moment, log=(*changed.log, ItemChange(moment, receipt, PAGE_SOURCE))))
+        log = (*changed.log, ItemChange(moment, receipt, PAGE_SOURCE))
+        if words.strip():
+            log += (ItemChange(moment, ChangeVerdict(key, words), _CHANGE_VERDICT_SOURCE),)
+        _save(store, replace(changed, updated=moment, log=log))
 
 
 def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner: ItemOwner,
