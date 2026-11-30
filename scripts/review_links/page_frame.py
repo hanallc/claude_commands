@@ -5,10 +5,12 @@ from __future__ import annotations
 import html
 import json
 import re
+import secrets
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import count
 from pathlib import Path
 
 from urllib.parse import urlencode
@@ -30,6 +32,18 @@ def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> 
     if only_item:
         fields["key"] = key
     return "#" + urlencode(fields)
+
+
+_snapshot_sequence = count(1)
+_snapshot_generation = secrets.token_hex(12)
+
+
+def next_snapshot_sequence() -> int:
+    return next(_snapshot_sequence)
+
+
+def snapshot_generation() -> str:
+    return _snapshot_generation
 
 
 OWNER_PAGES = frozenset(("accounts", "aws", "builds", "disks", "images", "list", "aws_machines", "placement_disk",
@@ -358,8 +372,7 @@ def title(text: str, page: str, version: str = "", *, status_companion: str = ""
                "readingDelay": settings.number("status.reading_delay_seconds"),
                "ageLimit": settings.number(f"status.{status_page}.age_limit_seconds"), "zone": str(user_zone())}
     if status_page in {"list", "review", "accounts", "images"}:
-        options["typingQuietSeconds"] = conf.read_or_repository("review_links").value(
-            "page_typing_quiet_seconds", lambda value: float(conf.decimal(value)), default=2.0)
+        options["typingQuietSeconds"] = typing_quiet_seconds()
     icons = ''.join(f'<span data-status-icon="{state}"' + ('' if state == 'Reading' else ' hidden')
                     + '>' + icon_svg(icon) + '</span>' for state, icon in (
                         ('Live', 'radio'), ('Reading', 'loader-circle'), ('Late', 'clock-alert'),
@@ -378,9 +391,16 @@ def title(text: str, page: str, version: str = "", *, status_companion: str = ""
             + PAGE_TOP_SCRIPT + HEADING_MEASURE)
 
 
-def rendered(content: bytes, started: float, read_at: float) -> bytes:
+def typing_quiet_seconds() -> float:
+    return conf.read_or_repository("review_links").value(
+        "page_typing_quiet_seconds", lambda value: float(conf.decimal(value)), default=2.0)
+
+
+def rendered(content: bytes, started: float, read_at: float, *, sequence: int = 0) -> bytes:
     """Attach the measured server build time and the data read time."""
     facts = f'data-page-facts data-read-at="{read_at:.6f}" data-render-seconds="{time.perf_counter() - started:.6f}"'
+    if sequence:
+        facts += f' data-snapshot-sequence="{sequence}" data-snapshot-generation="{snapshot_generation()}"'
     return content.replace(b'data-page-facts', facts.encode(), 1)
 
 
@@ -693,7 +713,32 @@ SAVE_TIMEOUT_SCRIPT = r'''function saveTimeoutWords(error,seconds=pageRequestSec
  return error?.name==='TimeoutError' ? 'No answer in '+seconds+' s. The save can still finish.' : '';
 }
 '''
-REFRESH_SCRIPT = r'''// Only what the user can see now holds a script reload: a field with unsaved text, an open dialog, menu or picker, or a selection.
+TYPING_QUIET_SCRIPT = r'''function pageTypingPause(seconds){
+ const quietTime=seconds*1000;
+ const textField=field=>field?.isContentEditable ||
+  (!field?.readOnly && !field?.disabled && (field?.tagName==='TEXTAREA' ||
+   field?.tagName==='INPUT' && /^(text|search|email|tel|url|password|number)$/.test(field.type)));
+ let lastLetter=-Infinity;
+ if(quietTime>0) document.addEventListener('input',event=>{
+  if(event.data && (event.inputType==='insertText' || event.inputType==='insertCompositionText') &&
+   textField(event.target)) lastLetter=performance.now();
+ },true);
+ const typingDelay=()=>textField(document.activeElement) ? quietTime-(performance.now()-lastLetter) : 0;
+ async function waitUntilQuiet(delay,current){
+  do{
+   await new Promise(resolve=>setTimeout(resolve,Math.ceil(delay)));
+   delay=typingDelay();
+  }while(delay>0 && current());
+ }
+ return (current=()=>true)=>{
+  const remaining=typingDelay();
+  if(remaining>0 && current()) return waitUntilQuiet(remaining,current);
+ };
+}
+'''
+
+
+REFRESH_SCRIPT = TYPING_QUIET_SCRIPT + r'''// Only what the user can see now holds a script reload: a field with unsaved text, an open dialog, menu or picker, or a selection.
 function pageHoldsInput(){
  const shown=node=>node.checkVisibility ? node.checkVisibility() : node.getClientRects().length>0;
  if([...document.querySelectorAll('dialog[open],[role=dialog],[role=menu]')].some(shown)) return true;
@@ -745,7 +790,22 @@ function pageRequestSignal(){
  const line=page.querySelector('[data-page-status]');
  if(!line || !line.dataset.readAt) throw new Error('The page has no data time.');
  return {readAt:Number(line.dataset.readAt),renderSeconds:Number(line.dataset.renderSeconds),
-  renderMedian:line.dataset.renderMedian,renderCount:line.dataset.renderCount,failure:line.dataset.readError};
+  renderMedian:line.dataset.renderMedian,renderCount:line.dataset.renderCount,failure:line.dataset.readError,
+  sequence:Number(line.dataset.snapshotSequence),generation:line.dataset.snapshotGeneration};
+}
+function snapshotOrder(){
+ let {sequence:newest,generation}=pageRefreshFacts();
+ const retired=new Set();
+ return facts=>{
+  if(!facts?.generation || !Number.isSafeInteger(facts.sequence) || facts.sequence<1) return false;
+  if(facts.generation!==generation){
+   if(retired.has(facts.generation)) return false;
+   retired.add(generation);generation=facts.generation;newest=0;
+  }
+  if(facts.sequence<newest) return false;
+  newest=facts.sequence;
+  return true;
+ };
 }
 function restoreFocusAfterRefresh(){
  const {id,selectionStart,selectionEnd,selectionDirection}=document.activeElement || {};
@@ -763,22 +823,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  const options=line ? JSON.parse(line.dataset.statusOptions) : {};
  const hidden=()=>document.visibilityState!=='visible' || window.frameElement?.hidden===true;
  const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- const quietTime=(options.typingQuietSeconds || 0)*1000;
- const textField=field=>field?.isContentEditable ||
-  (!field?.readOnly && !field?.disabled && (field?.tagName==='TEXTAREA' ||
-   field?.tagName==='INPUT' && /^(text|search|email|tel|url|password|number)$/.test(field.type)));
- let lastLetter=-Infinity;
- if(quietTime>0) document.addEventListener('input',event=>{
-  if(event.data && (event.inputType==='insertText' || event.inputType==='insertCompositionText') &&
-   textField(event.target)) lastLetter=performance.now();
- },true);
- const typingDelay=()=>textField(document.activeElement) ? quietTime-(performance.now()-lastLetter) : 0;
- async function waitUntilQuiet(delay,current){
-  do{
-   await new Promise(resolve=>setTimeout(resolve,Math.ceil(delay)));
-   delay=typingDelay();
-  }while(delay>0 && current());
- }
+ const typingPause=pageTypingPause(options.typingQuietSeconds || 0);
  let last=null,failure='',reading=false,busy='',heldBeforeData='';
  let request=0,active=false,started=0,pending=null,timer,clock,delay;
  let trip=null,state='',nextAt=0;
@@ -830,10 +875,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
   if(hidden()){draw();return;}
   if(active && !supersede) return;
   const own=++request,current=()=>own===request;
-  const pauseForTyping=()=>{
-   const remaining=typingDelay();
-   if(remaining>0 && current()) return waitUntilQuiet(remaining,current);
-  };
+  const pauseForTyping=()=>typingPause(current);
   active=true;clearTimeout(delay);
   try{
    const pause=pauseForTyping();
@@ -1502,6 +1544,7 @@ return ()=>document.querySelector('[data-send-undo-stack]') || createSendUndoSta
 HELD_SEND_SCRIPT = (f'window.heldFetch || (() => {{\nconst SEND_HOLD_PATH={json.dumps(send_hold.HOLD_PATH)},'
                     f'SEND_REQUEST_HEADER={json.dumps(send_hold.REQUEST_HEADER)},'
                     f'RELEASE_GRACE_SECONDS={send_hold.RELEASE_GRACE_SECONDS},'
+                    f'REPLAY_TIMEOUT_SECONDS={send_hold.REPLAY_TIMEOUT_SECONDS},'
                     f'SEND_UNDO_STACK_SCRIPT={json.dumps(SEND_UNDO_STACK_SCRIPT)};\n') + r'''class SendUndone extends Error{
  constructor(){super('Undone. Edit and send again.');this.name='SendUndone';}
 }
@@ -1572,7 +1615,7 @@ async function showImmediateReceipt(request,response,filedReceipt){
  const {toast,text}=createSendToast();
  showFiledReceipt(toast,text,message,()=>toast.remove());
 }
-function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry}={}){
+function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd}={}){
  const {hold}=request,{host,view,toast,text}=createSendToast();
  const button=host.createElement('button'),bar=host.createElement('div');
  const sent=receiver===null ? 'Saved.' : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
@@ -1583,12 +1626,16 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
  if(canUndo){bar.dataset.sendUndoBar='';toast.append(button,bar);}
  const timing={duration:seconds*1000,easing:'linear',fill:'forwards'};
  const countdown=fadeSendToast(toast,timing.duration);
- const removeUndo=()=>{button.remove();bar.remove();};
+ const removeUndo=()=>{
+  button.remove();bar.remove();
+  const ended=onEnd;onEnd=undefined;ended?.();
+ };
  return new Promise((resolve,reject)=>{
   let done=false,removalTimer=0;
   const remove=()=>{
    view.clearTimeout(removalTimer);
    window.removeEventListener('pagehide',close);
+   removeUndo();
    toast.remove();
   };
   const finish=undone=>{
@@ -1610,9 +1657,12 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
     else remove();
     return;
    }
-   const summary=response?.ok && result && !result.send_failure
-    ? (result.no_message ? 'Saved.' : sent)
-    : result?.send_failure || result?.reason || result?.error || 'The send result is unavailable.';
+   const repair=result?.not_fixed_receipt;
+   const summary=repair?.state==='accepted' && !result.send_failure
+    ? (result.delivery_pending ? 'Saved. Delivery is pending.' : 'Saved. The sender has not confirmed delivery.')
+    : response?.ok && result && !result.send_failure
+     ? (result.no_message ? 'Saved.' : sent)
+     : result?.send_failure || result?.reason || result?.error || 'The send result is unavailable.';
    text.textContent=(late ? 'Too late to undo. ' : '')+summary;
    countdown.cancel();toast.hidden=false;
    removalTimer=view.setTimeout(remove,3000);
@@ -1659,22 +1709,31 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    removeUndo();countdown.cancel();
    if(answer?.status===409){
     text.textContent='Too late to undo. Checking the result…';
-    resolve(response=>reportResult(response,true));
+    resolve((response,pending)=>{
+     if(pending){
+      if(!request.closed && toast.parentNode) text.textContent='Too late to undo. Saved. Delivery is pending.';
+      return;
+     }
+     return reportResult(response,true);
+    });
     return;
    }
    const failed='Undo failed. The send can still leave.';
    text.textContent=failed;
    const warning=pause(3000,view).then(()=>{if(text.textContent===failed) toast.hidden=true;});
-   resolve(response=>reportResult(response,false,warning));
+   resolve((response,pending)=>{if(!pending) return reportResult(response,false,warning);});
   });
  });
 }
-async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,...init}={},receiver,onHold,holdId){
+async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,...init}={},
+                          receiver,onHold,holdId,onUndoEnd){
  const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
- const headers=new Headers(init.headers);headers.set('X-Undo-Hold','1');
+ const headers=new Headers(init.headers);
+ if(allowUndo) headers.set('X-Undo-Hold','1');
  const body=String(init.body ?? '');
  const key=holdId ?? holdRequestId ?? JSON.stringify([new URL(url,location.href).href,headers.get('Content-Type'),body]);
  const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? holdRequestId ?? newHoldId());
+ onRequestId?.(request.id);
  headers.set(SEND_REQUEST_HEADER,request.id);
  const keepalive=body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
  const post=async keepalive=>{
@@ -1700,7 +1759,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,.
  request.hold=hold;
  let undo=false;
  if(!request.closed && seconds>0){
-  const shown=showSendUndo(request,seconds,receiver,{resumable,filedReceipt,onExpiry:()=>{
+  const shown=showSendUndo(request,seconds,receiver,{resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
    undoExpired=true;
    request.releaseDueAt=Math.min(request.releaseDueAt,releaseGraceEndsAt());
   }});
@@ -1708,11 +1767,12 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,.
   undo=await shown;
  }
  if(undo===true){request.finish();throw new SendUndone();}
- const result=await readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired});
+ const result=await readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired,onPending});
  if(filedReceipt && !undo) await showImmediateReceipt(request,result,filedReceipt);
  return result;
 }
-async function readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0}={}){
+async function readHeldResult(hold,request,undo,resumable,
+                              {requestTimeoutSeconds,undoExpired=false,configuredUndoSeconds=0,onPending}={}){
  let signal=resumable ? undoRequestSignal() : undefined;
  if(requestTimeoutSeconds!==undefined){
   // A pending result does not give the remaining Undo time.
@@ -1726,8 +1786,16 @@ async function readHeldResult(hold,request,undo,resumable,{requestTimeoutSeconds
   for(let failures=0;;){
    signal?.throwIfAborted();
    try{
-    const response=await fetch(SEND_HOLD_PATH+'/'+hold,{cache:'no-store',signal});
-    if(response.headers.get('X-Send-Hold')==='pending') continue;
+    const headers=onPending ? {[SEND_REQUEST_HEADER]:hold} : undefined;
+    const response=await fetch(SEND_HOLD_PATH+'/'+hold,{cache:'no-store',signal,headers});
+    if(response.headers.get('X-Send-Hold')==='pending'){
+     if(onPending && onPending(await response.json())){
+      onPending=undefined;
+      signal=AbortSignal.timeout(REPLAY_TIMEOUT_SECONDS*1000);
+      if(typeof undo==='function') await undo(response,true);
+     }
+     continue;
+    }
     if(resumable || response.status!==404 || !request?.expired()) request?.finish();
     if(typeof undo==='function') await undo(response);
     if(resumable && response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone')
@@ -1793,7 +1861,7 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function holdCard(card,changed,{hideDuringUndo=true}={}){
+function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
  let held=false,motion;
  function setHeld(value){
   if(held===value) return false;
@@ -1809,7 +1877,9 @@ function holdCard(card,changed,{hideDuringUndo=true}={}){
   return true;
  }
  return {
-  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id),
+  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
+   releaseAtUndoEnd ? ()=>setHeld(false) : undefined),
+  hide:()=>setHeld(true),
   restore:()=>setHeld(false),
  };
 }

@@ -26,11 +26,12 @@ import sys
 from typing import TYPE_CHECKING, Literal, cast
 
 if TYPE_CHECKING:
-    from scripts.buildlog import index as index, parse, store, treekey
+    from scripts.buildlog import index as index, parse, repository, store, treekey
     from scripts.buildlog.mac_outcome import DURATION_NOT_RECORDED, DurationNotRecorded
 else:
     from scripts.buildlog import index
     from scripts.buildlog import parse
+    from scripts.buildlog import repository
     from scripts.buildlog import store
     from scripts.buildlog import treekey
     from scripts.buildlog.mac_outcome import DURATION_NOT_RECORDED, DurationNotRecorded
@@ -40,6 +41,8 @@ from scripts.lib import conf, file_lock, git_files
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.terminal_cells import print_table, seconds
 from scripts.lib.user_zone import user_zone
+from scripts.production.gate_modules import discover_test_modules
+from scripts.test_times.gate_record import TYPE_CHECK_JOB
 
 # Each AWS gate host name starts with this prefix; `top --host aws` selects every such host.
 AWS_HOST_PREFIX = "ip-"
@@ -316,23 +319,43 @@ def top_histories(connection: sqlite3.Connection, repo: Path, modules: set[tuple
     return histories, code_times
 
 
-def top(connection: sqlite3.Connection, host: str, limit: int, repo: Path) -> None:
-    from scripts.production.gate_modules import discover_test_modules
-    from scripts.test_times.gate_record import TYPE_CHECK_JOB
+def showrunner_checkout(name: str) -> Path:
+    # Load staff and production documents only for a non-AWS module ranking.
+    from scripts.production import session_staff, staff
+    from scripts.production.production_doc import Refusal
 
+    try:
+        found = session_staff.MemberSources(()).member(session_staff.ShowrunnerMember(name), staff.snapshot())
+    except staff.StaffAbsent as error:
+        raise ValueError(f"no staff record for showrunner {name!r}") from error
+    if isinstance(found, session_staff.NoSuchMember):
+        raise ValueError(f"showrunner {name!r} is missing from the staff record")
+    document = found.row.doc
+    if isinstance(document, staff.DocUnfilled):
+        raise ValueError(f"showrunner {name!r} has no production document in the staff record")
+    try:
+        return session_staff.showrunner_folder(document.path, machine=document.machine)
+    except Refusal as error:
+        raise ValueError(str(error)) from error
+
+
+def top(connection: sqlite3.Connection, host: str, limit: int, repo: Path) -> None:
     scripts = repo / "scripts"
     modules = {(suite, path.relative_to(scripts).as_posix().split("/", 1)[1])
                for suite, path in discover_test_modules(repo)}
     config = conf.read("test_times")
-    count = config.whole("top_runs")
-    host_test, host_value, checkout_key = (("LIKE", AWS_HOST_PATTERN, "top_aws_checkout") if host == AWS_HOSTS
-                                           else ("=", host, "top_checkout"))
-    checkout = Path(config.text(checkout_key)).expanduser().resolve()
-    checkouts = [str(row["checkout"]) for row in query(connection,
-                 f"SELECT DISTINCT checkout FROM gate_runs WHERE host {host_test} ?", (host_value,))
-                 if Path(str(row["checkout"])).expanduser().resolve() == checkout]
+    count = config.whole("slowest.claude_commands.runs")
+    if host == AWS_HOSTS:
+        host_test, host_value = "LIKE", AWS_HOST_PATTERN
+        checkout = Path(config.text("slowest.claude_commands.aws_checkout")).expanduser().resolve()
+        checkouts = [str(row["checkout"]) for row in query(connection,
+                     "SELECT DISTINCT checkout FROM gate_runs WHERE host LIKE ?", (host_value,))
+                     if Path(str(row["checkout"])).expanduser().resolve() == checkout]
+    else:
+        host_test, host_value = "=", host
+        checkouts = [str(showrunner_checkout(config.text("slowest.claude_commands.showrunner")))]
     checkout_parameters = ", ".join(["?"] * len(checkouts))
-    oldest = cutoff(config.whole("top_max_age_days"))
+    oldest = cutoff(config.whole("slowest.nextest.max_age_days"))
     histories, code_times = top_histories(connection, repo, modules, count, host_test, host_value, checkouts, oldest)
     type_rows = query(connection, TOP_ATTEMPTS_QUERY + f"""
         WHERE m.suite = ? AND m.module = ? AND m.host {host_test} ? AND m.restart = ''
@@ -407,7 +430,7 @@ def nextest_top(connection: sqlite3.Connection, host: str, limit: int, repo: Pat
         JOIN tests t ON t.step_id = s.id
         WHERE s.repo_identity = ? AND s.host = ? AND s.started_at >= ?
         ORDER BY s.started_at
-    """, (identity, host, cutoff(config.whole("top_max_age_days")))):
+    """, (identity, host, cutoff(config.whole("slowest.nextest.max_age_days")))):
         binary, name = str(row["binary"]), str(row["test"])
         key = binary, name
         if key not in histories:
@@ -460,8 +483,6 @@ def suite(connection: sqlite3.Connection, host: str, folder: str, days: int) -> 
 
 
 def module(connection: sqlite3.Connection, host: str, name: str, runs: int) -> None:
-    from scripts.test_times.gate_record import TYPE_CHECK_JOB
-
     folder, filename = name.split("/", 1)
     attempts = [ModuleAttempt.from_row(row) for row in query(connection, MODULE_ATTEMPTS_QUERY + """
         WHERE m.host = ? AND m.suite = ? AND m.module = ?
@@ -610,6 +631,7 @@ def refresh_trend_index() -> None:
 
 def gate_costs() -> dict[str, Decimal | CostNotRecorded]:
     """Join reservations to runs and price confirmed lifetimes with applied rates."""
+    # Load the AWS cost code only for the trend report.
     from scripts.aws_target import ledger
     from scripts.build_targets import target_config
 
@@ -830,8 +852,6 @@ def main(argv: list[str] | None = None) -> int:
         host = store.host_name()
         match request.command:
             case "top":
-                from scripts.buildlog import repository
-
                 repo = request.repo.expanduser().resolve()
                 repo = Path(treekey.worktree(str(repo)) or str(repo))
                 identity = repository.repository_key(str(repo))

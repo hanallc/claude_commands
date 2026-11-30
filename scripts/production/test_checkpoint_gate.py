@@ -454,7 +454,7 @@ RED_OUTPUT = "  FAIL [  0.1s] (1/1) check known_flake\n--- lib/test_infrastructu
 
 
 class BatchProbeTests(GateSuitesFixture):
-    def test_configured_merge_commands_probe_on_natedev_only(self) -> None:
+    def test_configured_merge_commands_probe_on_the_gate_targets(self) -> None:
         self.check_configured_merge_commands(under_parent=False)
 
     def test_configured_merge_commands_probe_under_the_parent_reservation(self) -> None:
@@ -500,7 +500,7 @@ class BatchProbeTests(GateSuitesFixture):
         with mock.patch.dict(os.environ, self.probe_environment(), clear=True):
             try:
                 with self.assertRaises(KeyboardInterrupt):
-                    _ = merge_checkpoint.run_batch_probe(batch)
+                    _ = merge_checkpoint.run_batch_probes(batch, ("",))
                 self.assertEqual(list(build_folders.held_folder_leases()), [])
                 self.assert_process_stopped(int(pid_file.read_text()))
                 self.assert_gate_released()
@@ -569,7 +569,7 @@ class BatchProbeTests(GateSuitesFixture):
                 for row, expected in (("", "base"), (self.checkpoint, "checkpoint\n")):
                     with self.subTest(prefix=prefix, row=row):
                         observed.unlink(missing_ok=True)
-                        result = merge_checkpoint.run_batch_probe(batch, row)
+                        result, = merge_checkpoint.run_batch_probes(batch, (row,))
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                         self.assertEqual(observed.read_text(), expected)
                         if under_parent:
@@ -578,9 +578,11 @@ class BatchProbeTests(GateSuitesFixture):
                         else:
                             self.assertTrue(requests)
                             for request in requests:
-                                self.assertEqual(request.route, target_config.PinnedTarget("natedev"))
-                                self.assertEqual([candidate.destination.target for candidate in request.constraints.candidates],
-                                                 ["natedev"])
+                                # The probe places like a checkpoint gate step: it asks for the caller's targets.
+                                self.assertEqual(request.route, target_config.ANY_ELIGIBLE_TARGET)
+                                gate_targets = request.identity.gate_targets
+                                assert gate_targets is not None
+                                self.assertEqual(gate_targets.names, ("natedev", "mac-linux"))
                             self.assertEqual(len(grants), 1)
                             grant = grants[0]
                             self.assertIsInstance(grant, admission_wire.LocalPlacementGranted)
