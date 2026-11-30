@@ -385,8 +385,10 @@ class BranchPageTests(unittest.TestCase):
                     _ = fixture.command("commit", "--allow-empty", "-m", "New work after publication")
                     _ = fixture.command("push", "origin", "TEST-merged")
                 if state == "registered after page":
-                    document = fixture.root / "late-production.md"
-                    _ = document.write_text("- **Merge branch:** TEST-merged\n")
+                    checkout = fixture.root / "late-production"
+                    _ = fixture.command("worktree", "add", str(checkout), "TEST-merged")
+                    document = checkout / "late-production.md"
+                    _ = document.write_text("# Late production\n")
                     _ = fixture_member("showrunner", name="late-production",
                                        doc=staff.LiveDoc(remote.local_machine(), document))
                 before = fixture.remote_names()

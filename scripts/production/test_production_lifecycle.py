@@ -684,6 +684,7 @@ class LifecycleTests(LifecycleFixture):
         self.assertEqual(self.git("rev-parse", "HEAD"), before)
 
     def test_open_resumes_at_push_after_rejection(self) -> None:
+        _ = self.git("switch", "-c", "production")
         reject = self.origin / "hooks/pre-receive"
         self.write(reject, "#!/bin/sh\nexit 1\n")
         reject.chmod(0o755)
@@ -852,6 +853,7 @@ class LifecycleTests(LifecycleFixture):
                          self.git("rev-parse", "HEAD"))
 
     def test_open_rerun_does_not_commit_plans_twice_and_writes_no_session_name(self) -> None:
+        _ = self.git("switch", "-c", "production")
         first = self.run_lifecycle("open", "--session", "first-showrunner")
         self.assert_step(first, "ok")
         tip = self.git("rev-parse", "HEAD")

@@ -4263,15 +4263,17 @@ class WorktreeLifecycleTests(unittest.TestCase):
         fallback = self.add_linked_tree(foreign, self.trees / "foreign-fixture-unit-example", "example")
         _ = self.git(fallback, "commit", "--allow-empty", "-m", "shrink(old-fixture-unit-former-foreign): save")
         wrapped = self.add_linked_tree(main, self.trees / "wrapped-fixture-unit", "wrapped")
-        archived = self.home / "rust/hanadocs/archive/vault/wrapped/wrapped-production.md"
-        archived.parent.mkdir(parents=True)
-        _ = archived.write_text(f"- **Showrunner checkout:** `{wrapped}`\n")
+        archived = wrapped / "docs/wrapped-production.md"
+        _ = archived.write_text("# Wrapped production\n")
+        with patch.dict(os.environ, self.environment, clear=True):
+            _ = staff.ensure("showrunner", name="wrapped", runtime_id=staff.StaffId(str(uuid4())),
+                             doc=staff.WrappedDoc(host_name(), archived))
         result = self.command(self.root, [*self.migration_command("--all"), "--dry-run"])
         self.assertEqual(result.returncode, 0, result.stderr)
         for old, _, short in names:
             self.assertIn(f"move {self.trees / old} -> {self.trees}/claude/fixture-unit/{short} |", result.stdout)
         snapshot = staff.StaffSnapshot.decode(Path(self.environment["STAFF_FILE"]).read_text())
-        showrunner = next(row for row in snapshot.rows if row.kind == "showrunner")
+        showrunner = next(row for row in snapshot.rows if row.kind == "showrunner" and row.name == "fixture-production")
         self.assertIn(f"keep {production}: Nate's go required; ", result.stdout)
         self.assertIn(f"unit_move.py move-folder --unit {showrunner.id} --to {self.trees}/claude/fixture-production/worktree",
                       result.stdout)
@@ -5012,9 +5014,9 @@ raise SystemExit(2)
                 before = self.git(self.origin, "rev-parse", f"refs/heads/{branch}")
                 if protected:
                     other_checkout = self.root / "other-production"
-                    _ = self.git(self.root, "init", "--initial-branch=main", str(other_checkout))
+                    _ = self.git(self.root, "clone", "--branch", branch, str(self.origin), str(other_checkout))
                     document = other_checkout / "production.md"
-                    _ = document.write_text(f"- **Merge branch:** {branch}\n")
+                    _ = document.write_text("# Other production\n")
                     with patch.dict(os.environ, self.environment, clear=True):
                         identity = staff.StaffId(str(uuid4()))
                         _ = staff.ensure("showrunner", name="other", runtime_id=identity,

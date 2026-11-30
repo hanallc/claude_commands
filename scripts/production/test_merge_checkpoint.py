@@ -538,7 +538,7 @@ raise SystemExit(1 if (state / "red").exists() else 0)
                         self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_staff_parent_authorizes_a_checkpoint_in_the_units_repository(self) -> None:
-        for outcome in ("parent commit", "wrong branch", "test policy", "push", "promotion", "overlap", "batch"):
+        for outcome in ("parent commit", "detached checkout", "test policy", "push", "promotion", "overlap", "batch"):
             with self.subTest(outcome=outcome):
                 shutil.rmtree(self.root)
                 _ = shutil.copytree(self.fixture_snapshot, self.root)
@@ -560,11 +560,10 @@ raise SystemExit(1 if (state / "red").exists() else 0)
                 _ = self.git("worktree", "add", "-b", repo_branch, str(destination), "production")
                 _ = self.git("push", "-u", "origin", repo_branch, cwd=destination)
                 destination_before = self.git("rev-parse", "HEAD", cwd=destination)
-                doc = self.doc.read_text()
-                repo_text = doc.replace("Merge branch:** `production`", f"Merge branch:** `{repo_branch}`")
-                parent_text = doc.replace(str(self.checkout), str(parent))
-                if outcome == "wrong branch":
-                    _ = self.git("checkout", "-b", "wrong-branch", cwd=destination)
+                repo_text = self.doc.read_text()
+                parent_text = repo_text.replace(str(self.checkout), str(parent))
+                if outcome == "detached checkout":
+                    _ = self.git("checkout", "--detach", cwd=destination)
                 if outcome == "test policy":
                     parent_text = parent_text.replace("`checkpoint-test`", "`checkpoint-test parent-policy`")
                     repo_text = repo_text.replace("`checkpoint-test`", "`checkpoint-test repo-policy`")
@@ -642,8 +641,8 @@ if "-E" not in args:
                     self.assertIn("Alpha result", (review_dir / "change-review - cargo-liner.md").read_text())
                     continue
                 result = self.run_checkpoint(checkpoint, "--production", "sdlc")
-                if outcome == "wrong branch":
-                    self.assert_stopped_before_merge(result, "failed", f"on wrong-branch, expected {repo_branch}")
+                if outcome == "detached checkout":
+                    self.assert_stopped_before_merge(result, "failed", "the Git checkout has a detached HEAD")
                     self.assertEqual(self.git("rev-parse", "HEAD", cwd=destination), destination_before)
                     continue
                 self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
@@ -826,8 +825,13 @@ exec {shlex.quote(real_git)} "$@"
         _ = self.git("commit", "-m", "checkpoint(other): imported paths\n\nChange-Review: none — internal check", cwd=self.other)
         _ = self.git("push", "origin", "HEAD:refs/heads/other-production", cwd=self.other)
         _ = self.git("merge", "--no-ff", "-m", "merge other production", "origin/other-production", cwd=self.unit)
-        doc = self.root / "other-production.md"
-        lines = [f"- **Repository:** `{self.checkout}`", "- **Merge branch:** `other-production`"]
+        return self.other_production_doc(review_rows=review_rows)
+
+    def other_production_doc(self, *, review_rows: bool = True) -> Path:
+        checkout = self.root / "other-production"
+        _ = self.git("worktree", "add", "-b", "other-production", str(checkout), "origin/other-production")
+        doc = checkout / "production.md"
+        lines = ["# Other production"]
         if review_rows:
             lines.append(f"- **Change review:** `{self.root / 'other-review.md'}`")
         _ = doc.write_text("\n".join(lines) + "\n")
@@ -918,10 +922,7 @@ raise SystemExit(1)
         _ = self.git("fetch", "origin", cwd=self.unit)
         _ = self.git("merge", "--no-ff", "-m", "merge other production", "origin/other-production", cwd=self.unit)
         sha = self.checkpoint(subject="checkpoint(alpha): own work\n\nChange-Review: none — internal check")
-        other_doc = self.root / "other-production.md"
-        _ = other_doc.write_text(f"- **Repository:** `{self.checkout}`\n"
-                                 + "- **Merge branch:** `other-production`\n"
-                                 + f"- **Change review:** `{self.root / 'other-review.md'}`\n")
+        other_doc = self.other_production_doc()
         with mock.patch.object(showrunners, "timer_docs", return_value={}):
             held = self.run_checkpoint(sha)
         self.assert_stopped_before_merge(held, "held", "change review: held")
