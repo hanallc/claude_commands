@@ -1,6 +1,6 @@
 ---
-description: Show, pause, exit, resume, clone, retire, rename, move, reboot, restart, or stop sessions; remove strays, transfer sessions, add producers, and set models.
-argument-hint: 'help | status [ACCOUNT] [--json] [--here] | pause NAME [--finish-step] [--keep-workers] --why TEXT | exit NAME [--finish-step] --why TEXT | pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT | resume NAME [--retired] [--why TEXT] [--to ACCOUNT] | resume PRODUCER --resend-opening-prompt | resume --production SHOWRUNNER | clone NAME NEW_NAME | retire NAME [--to PRODUCER] | rename OLD NEW [--to-doc PATH] [--to-branch NAME] | move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT] | reboot [--dry-run] | restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here] | stop SESSION [--dry-run] | stop --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT] | remove-stray NAME SESSION | transfer NAME [--model MODEL --effort EFFORT] | add-producer NAME [--model MODEL] [--effort EFFORT] [--job TEXT] | set-model ROLE MODEL [EFFORT]'
+description: Show, pause, exit, resume, clone, retire, rename, move, reboot, restart, or stop sessions. Remove strays, transfer sessions, add producers, and set models.
+argument-hint: 'help | status [ACCOUNT] [--json] [--here] | pause NAME [--finish-step] [--keep-workers] --why TEXT | exit NAME [--finish-step] --why TEXT | pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT | resume NAME [--why TEXT] [--to ACCOUNT] | resume PRODUCER --resend-opening-prompt | resume --production SHOWRUNNER | clone NAME NEW_NAME | retire NAME [--to PRODUCER] | rename OLD NEW [--to-doc PATH] [--to-branch NAME] | move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT] | reboot [--dry-run] | restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here] | stop SESSION [--dry-run] | stop --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT] | remove-stray NAME SESSION | transfer NAME [--model MODEL --effort EFFORT] | add-producer NAME [--model MODEL] [--effort EFFORT] [--job TEXT] | set-model ROLE MODEL [EFFORT]'
 ---
 
 Use the `agents` program.
@@ -17,16 +17,17 @@ Use the `agents` program.
   For a Codex director, the command refuses `--keep-workers` and offers the default pause.
   A production pause reports each refusal and pauses the other selected directors.
 - Use `agents resume --production SHOWRUNNER` to resume its units.
-- `agents resume NAME [--retired] [--why TEXT] [--to ACCOUNT]`: resume a staff name, staff id, launch reference, or native session id.
+- `agents resume NAME [--why TEXT] [--to ACCOUNT]`: resume a staff name, staff id, launch reference, or native session id.
 - Use `agents clone NAME NEW_NAME` to fork a live Claude or Codex session beside its source tab.
 - Use `agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]` to rename a staff member.
-- `agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]`: move Claude sessions to a numbered account.
-- Use `agents retire NAME` to retire an active unit and keep its staff record.
-- Use `agents retire NAME --remove-record` to remove the staff records of a retired unit and its workers.
-  The command keeps the records if the local branch or the branch on the fetch origin has unmerged work or cannot be read.
-  Retry incomplete retirement cleanup with `agents retire NAME`.
-- Use `agents resume NAME --retired` to restore a retired unit and its retained workers.
-  Ask the user for a yes or no answer before you run the command. Run it only after yes.
+- Use `agents move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT]` to move Claude sessions to a numbered account.
+- Use `agents retire NAME` to remove the staff record and tab. For an active unit, the command also starts checkout cleanup. It keeps conversation files.
+  For a showrunner, retire or transfer its units first. Detach or retire its child showrunners first.
+  Use a staff ID when a unit and a showrunner have the same name.
+  The command checks and removes old retired unit records before it retires the showrunner.
+  Close any pane the command names in an ownership refusal. Then retire the showrunner again.
+  It stops the showrunner's workers and removes their records. It keeps the document and merge branch.
+- Use `agents retire STAFF_ID` to remove an old retired unit record. The command checks each branch tip and keeps the Git refs and folders.
 - Run `agents reboot [--dry-run]` from a terminal outside Herdr. See Reboot below.
 - `agents restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here]`: restore saved rows or restart local live rows with `--all`.
 - `agents stop SESSION [--dry-run]`: stop the session and its workers. Keep their rows, conversations, and panes at the shell.
@@ -104,8 +105,8 @@ Repeat the command after the file exists.
 The command stops the conversation and closes its tab before it moves open List items.
 Open List items move to the selected producer, or to morty by default.
 Use `--to` only with a producer whose conversation is live.
-The command retains the conversation and document folder.
-Use `agents resume NAME --retired` to restore the profile and conversation.
+The command removes the producer key and staff record. It keeps the conversation files and document folder.
+A producer clone needs no handoff.
 You cannot rename or retire morty.
 
 Pause and exit record the time, caller, and reason. The board shows `paused` or `exited`.
@@ -119,7 +120,7 @@ Codex uses the `workers` account. Claude units, showrunners, and producers use t
 Other Claude sessions use the units account; `--to ACCOUNT` overrides the account.
 The default reason is `resumed by name`.
 Retired units do not appear in active status or the board.
-Resume requires `--retired` for a retired unit.
+Resume refuses a retired unit and gives the command to remove its record.
 When resume selects a running conversation, it prints `unchanged` and returns status 0.
 A closed tab uses the existing restore path.
 An empty current pane can resume its own saved session.
@@ -127,7 +128,7 @@ Resume restores retained workers with their native conversations.
 In no-worker mode, resume brings back the director alone and keeps every Codex worker stopped.
 The director's resume message then carries the no-worker notice and no worker lines.
 Resume of a Codex worker row is refused in no-worker mode.
-The short form `resume NAME [--retired] [--why TEXT] [--to ACCOUNT]` stays available from any directory.
+The short form `resume NAME [--why TEXT] [--to ACCOUNT]` stays available from any directory.
 
 Use a staff id, a staff path, or a unique name for rename.
 A bare name first selects the calling showrunner or unit and its direct children.

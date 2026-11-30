@@ -397,7 +397,8 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
                        + ('<span class="new-mark" hidden>' + new_mark + '</span>' if available
                           else '<span class="unavailable-dot" aria-hidden="true"></span>')
                        + ('<span id="nav-quota" role="img" aria-label="" hidden></span>' if quota else '') + '</a>')
-    content = DOCUMENT.replace("<!-- ENTRIES -->", "\n".join(entries)).replace("/* Quota tokens. */", console_theme.QUOTA_TOKENS)
+    content = (DOCUMENT.replace("<!-- ENTRIES -->", "\n".join(entries))
+               .replace("/* Quota tokens. */", console_theme.QUOTA_TOKENS).replace("/* Shell tokens. */", SHELL_TOKENS))
     rebuilds_path = rebuilds.path if isinstance(rebuilds, AvailablePage) else ""
     settings = conf.read("review_links")
     content = content.replace("<!-- REBUILDS -->", f'data-url="{html.escape(rebuilds_path, quote=True)}"')
@@ -513,7 +514,7 @@ function createForYouNotifier(openCard){
    article.querySelector('strong').textContent=item.title;
    article.querySelector('[data-entry-rebuild]').hidden=item.kind!=='rebuild';
    article.querySelector('[data-entry-action]').hidden=item.kind==='rebuild';
-   article.querySelector('[data-entry-machine]').textContent=item.machine+' · '+item.requested_by;
+   article.querySelector('[data-entry-machine]').textContent=[item.machine,item.requested_by].filter(Boolean).join(' · ');
    article.querySelector('code').textContent=item.command;
    article.querySelector('a').href=actionURL(item.href).href;
    return article;
@@ -606,6 +607,14 @@ function createForYouNotifier(openCard){
 }
 '''
 
+_SHELL_LIGHT = ("--nav:#f8f9fc;--page:#fff;--text:#192339;--muted:#525c6e;--border:#e1e5ed;--active:#e8edfd;--accent:#2849a3;"
+                "--hover:#edf0f6;--notice:#fdf1dc;--notice-text:#7a4300;--notice-hover:#fae6c3")
+_SHELL_DARK = ("--nav:#141b28;--page:#10151e;--text:#e4eaf4;--muted:#a4afc2;--border:#2d3748;--active:#253758;--accent:#c2d4ff;"
+               "--hover:#202b3c;--notice:#3a2b12;--notice-text:#ffd28f;--notice-hover:#4a3718")
+_SHELL_CONTRAST = ("--nav:#000000;--page:#000000;--text:#ffffff;--muted:#dedede;--border:#7c7c7c;--active:#1c1c1c;--accent:#8cd2ff;"
+                   "--hover:#1c1c1c;--notice:#2a2000;--notice-text:#ffe08a;--notice-hover:#3a2d00")
+SHELL_TOKENS = console_theme.palette(_SHELL_LIGHT, _SHELL_DARK, _SHELL_CONTRAST, scheme=True)
+
 DOCUMENT = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -613,12 +622,9 @@ DOCUMENT = """<!doctype html>
 <title>Hana console</title>
 <style>
 /* Quota tokens. */
-:root{color-scheme:light dark;font:14px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
---nav:#f8f9fc;--page:#fff;--text:#192339;--muted:#525c6e;--border:#e1e5ed;--active:#e8edfd;--accent:#2849a3;--hover:#edf0f6;
---notice:#fdf1dc;--notice-text:#7a4300;--notice-hover:#fae6c3;
+/* Shell tokens. */
+:root{font:14px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
 --bg:var(--page);--card:var(--nav);--line:var(--border);--ink:var(--text);--ink-2:var(--muted);--ink-3:var(--muted)}
-@media(prefers-color-scheme:dark){:root{--nav:#141b28;--page:#10151e;--text:#e4eaf4;--muted:#a4afc2;
---border:#2d3748;--active:#253758;--accent:#c2d4ff;--hover:#202b3c;--notice:#3a2b12;--notice-text:#ffd28f;--notice-hover:#4a3718}}
 *{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--text);overflow:hidden}
 .shell{display:grid;grid-template-columns:244px minmax(0,1fr);height:100vh;height:100dvh}
 .shell.collapsed{grid-template-columns:72px minmax(0,1fr)}

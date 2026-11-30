@@ -26,6 +26,7 @@ from unittest.mock import patch
 from scripts.whoami import agent_accounts, usage_store
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.whoami.account_test_support import FABLE_LIMIT
 from scripts.whoami.agent_accounts import command_json
 from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES
 
@@ -325,11 +326,21 @@ class SharedUsageReadTests(unittest.TestCase):
         self.assertEqual([quota.label for quota in report.quotas], ["Weekly", "Weekly opus"])
         self.assertEqual(report.weekly_remaining, 75)
 
+    def test_fable_window_comes_from_the_fable_entry_of_the_limits_list(self) -> None:
+        weekly_all: dict[str, object] = {**FABLE_LIMIT, "kind": "weekly_all", "percent": 59, "scope": None, "is_active": True}
+        other_model: dict[str, object] = {**FABLE_LIMIT, "percent": 90, "scope": {"model": {"id": None, "display_name": "Opus"}}}
+        fable = agent_accounts.claude_fable_weekly({"limits": [weekly_all, other_model, {**FABLE_LIMIT, "percent": 31}]})
+        assert isinstance(fable, agent_accounts.Quota)
+        self.assertEqual(fable.used_percent, 31)
+        for limits in ([weekly_all, other_model], {"weekly_scoped": FABLE_LIMIT}, None):
+            with self.subTest(limits=limits):
+                self.assertIsInstance(agent_accounts.claude_fable_weekly({"limits": limits}), agent_accounts.NoFableQuota)
+
     def test_usage_read_preserves_saved_resets_when_a_window_has_an_invalid_reset(self) -> None:
         good_reset = "2026-10-25T12:00:00+00:00"
         weekly: dict[str, object] = {"utilization": 25, "resets_at": good_reset}
-        fable: dict[str, object] = {"percent": 35, "resets_at": good_reset, "is_active": True}
-        good = {"seven_day": weekly, "limits": {"weekly_scoped": fable}}
+        fable: dict[str, object] = {**FABLE_LIMIT, "percent": 35, "resets_at": good_reset}
+        good = {"seven_day": weekly, "limits": [fable]}
         with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(good).encode())):
             self.assertEqual(self.read().usage_read_outcome, agent_accounts.UsageReadOutcome.OK)
         before, = usage_store.load().values()
@@ -339,8 +350,8 @@ class SharedUsageReadTests(unittest.TestCase):
             {**good, "seven_day": {**weekly, "resets_at": "2026-10-26T12:00:00"}},
             {**good, "seven_day_opus": {**weekly, "resets_at": ""}},
             {**good, "five_hour": {**weekly, "resets_at": False}},
-            {**good, "limits": {"weekly_scoped": {**fable, "resets_at": "garbled"}}},
-            {**good, "limits": {"weekly_scoped": {**fable, "percent": None, "resets_at": "garbled"}}},
+            {**good, "limits": [{**fable, "resets_at": "garbled"}]},
+            {**good, "limits": [{**fable, "percent": None, "resets_at": "garbled"}]},
         ):
             with self.subTest(response=invalid):
                 self.now += timedelta(minutes=2)

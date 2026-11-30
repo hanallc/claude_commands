@@ -28,7 +28,7 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from enum import Enum
-from functools import partial
+from functools import cache, partial
 from hashlib import sha256
 from pathlib import Path
 from threading import Barrier, Lock, local
@@ -46,6 +46,7 @@ from scripts.agents import (member_account, producer_creation, producer_transfer
 from scripts.lib import (agent_program, atomic_file, autocompact, conf, lock_holder, models_registry, operation_deadline,
                          process_start, process_stop, unit_runs)
 from scripts.lib.transcript_test_support import compressed_copy
+from scripts.lib.fixture_test_support import FixtureConfiguration
 from scripts.herdr import worker_panes
 from scripts.agents.stop_results import ClaudeStartState, StopResult, shutdown_state_root
 
@@ -76,6 +77,8 @@ SAVE_PANE_RECORD = pane_record.save
 WRITE_PANE_RECORD = pane_record.write
 SEED_PANE_RECORDS = pane_record.seed
 SEND_MOVE_PUSH = stop_resume._send_move_push  # pyright: ignore[reportPrivateUsage]
+WRITE_CONFIG_FIXTURE = write_config_fixture
+WRITE_MACHINE_CONFIG = write_machine_config
 
 
 class ProducerAdmissionWorld:
@@ -107,8 +110,9 @@ class ProducerAdmissionWorld:
     def start_agent(self, name: str, pane: str, kind: str, agent_arguments: list[str],
                     opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
                     publication: herdr.LaunchPublicationTiming = herdr.LaunchPublicationTiming.ON_START,
+                    claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
                     ) -> herdr.PromptSubmissionNotRequired:
-        del name, timeout_ms, publication
+        del name, timeout_ms, publication, claude_pane
         self.openings.append(opening)
         if kind != self.kind or pane != self.pane:
             raise AssertionError("unexpected producer launch")
@@ -238,6 +242,27 @@ def confirmed_fixture_move(result: stop_resume.ClaudeUp, _requester: str, _why: 
 
 class ResumeClock(local):
     elapsed: float = 0.0
+
+
+def write_stop_resume_configuration(configuration: Path) -> None:
+    for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
+        _ = write_config_fixture(configuration / source.name)
+    write_machine_config(configuration)
+    _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
+    _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\nstop_grace_seconds=2\n")
+    _ = write_registry(configuration / "models.conf", {"producers": {
+        "alpha": "claude:opus:max", "renamed-alpha": "claude:opus:max",
+        "TEST-account-home": "claude:opus:max", "row-name": "claude:opus:max",
+        "own-codex": "codex:gpt-test:high"}})
+
+
+@cache
+def stop_resume_configuration() -> FixtureConfiguration:
+    """Prepare the common configuration once for the private test folders."""
+    with tempfile.TemporaryDirectory() as folder:
+        configuration = Path(folder)
+        write_stop_resume_configuration(configuration)
+        return FixtureConfiguration.capture(configuration)
 
 
 class WorkerResumeTests(unittest.TestCase):
@@ -424,8 +449,9 @@ class StopResumeTests(unittest.TestCase):
                 original_close = case.client.close_tab_of
 
                 def launch(name: str, pane: str, kind: Literal["claude", "codex"], agent_arguments: list[str],
-                           opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt,
-                           timeout_ms: int) -> herdr.PromptSubmissionNotRequired:
+                           opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
+                           claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
+                           ) -> herdr.PromptSubmissionNotRequired:
                     if world.arguments:
                         self.assertEqual((kind, pane), (configured, world.pane))
                         self.assertEqual(case.client.closed, [world.started_panes[0]])
@@ -437,7 +463,8 @@ class StopResumeTests(unittest.TestCase):
                         world.identity = new_identity
                         world.record_start(pane, agent_arguments)
                     else:
-                        _ = world.start_agent(name, pane, kind, agent_arguments, opening, timeout_ms)
+                        _ = world.start_agent(name, pane, kind, agent_arguments, opening, timeout_ms,
+                                              claude_pane=claude_pane)
                     for row in case.client.rows:
                         if row["pane_id"] == pane:
                             row["agent_session"] = {"kind": "id", "value": world.identity}
@@ -542,7 +569,8 @@ class StopResumeTests(unittest.TestCase):
 
                         def change_registry(section: str, name: str,
                                             family: Literal["claude", "codex", "assigned"] = "assigned", *,
-                                            configuration: models_registry.LaunchModelConfiguration | None = None
+                                            configuration: models_registry.LaunchModelConfiguration
+                                            | models_registry.FreshLaunchConfiguration = models_registry.FRESH_LAUNCH_CONFIGURATION
                                             ) -> models_registry.LaunchSettings:
                             selected = launch_settings(section, name, family, configuration=configuration)
                             _ = write_registry(registry, {"producers": {name: "codex:gpt-test:high"},
@@ -656,9 +684,11 @@ class StopResumeTests(unittest.TestCase):
             _ = write_registry(registry, {"compact_windows": {"producer": "300000"}}, update=True)
 
             def launch(name: str, pane: str, kind: str, agent_arguments: list[str],
-                       opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt,
-                       timeout_ms: int) -> herdr.PromptSubmissionNotRequired:
-                outcome = world.start_agent(name, pane, kind, agent_arguments, opening, timeout_ms)
+                       opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
+                       claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
+                       ) -> herdr.PromptSubmissionNotRequired:
+                outcome = world.start_agent(name, pane, kind, agent_arguments, opening, timeout_ms,
+                                            claude_pane=claude_pane)
                 _ = write_registry(registry, {"producers": {"dwight": "codex:gpt-test:high"},
                                              "compact_windows": {"producer": "100000"}}, update=True)
                 return outcome
@@ -1013,6 +1043,16 @@ class StopResumeTests(unittest.TestCase):
             self.assertEqual(stop_resume.stop_unit_workers(parent, staff.StaffSnapshot((row,))), ["impl: not proved stopped"])
         self.assertEqual(errors.getvalue().splitlines(), ["warning: recovered shutdown configuration",
             "impl: restart anomaly: no shell proof"])
+        record = staff.StaffSnapshot((row,))
+        with patch.object(worker_panes, "observe", side_effect=PermissionError("pane session is unreadable")):
+            with redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(stop_resume.stop_unit_workers(parent, record),
+                                 ["holder: pane session is unreadable"])
+            self.assertEqual(errors.getvalue().splitlines(), ["anomaly: holder: pane session is unreadable"])
+            with redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(stop_resume.stop_unit_workers(parent, record, report_read_failure=False),
+                                 ["holder: pane session is unreadable"])
+            self.assertEqual(errors.getvalue(), "")
 
     def test_worker_stop_proves_the_retained_pane_without_a_director_tab(self) -> None:
         parent = staff.StaffId("holder")
@@ -1761,7 +1801,7 @@ class StopResumeTests(unittest.TestCase):
         _ = fixture.fixture_git(fixture.root, "init", "-q")
         doc = fixture.root / "production.md"
         atomic_file.write_text_atomic(doc, f"# Production\n\n- **Merge branch:** `merge`\n"
-            + "- **Log:** `log.md`\n\n## Units\n")
+            + "- **Log:** `log.md`\n")
         owner = fixture_member("showrunner", name="owner", runtime_id=self.entry["session_id"],
                                doc=staff.LiveDoc(remote.local_machine(), doc))
         _ = staff.set_home(owner.id, staff.SessionHome(self.root / ".claude3"))
@@ -2307,7 +2347,9 @@ class StopResumeTests(unittest.TestCase):
     def test_own_empty_pane_executes_the_saved_launch(self) -> None:
         self.entry["ended"] = True
         pane_record.write("agents", self.entry)
-        with (patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2"}),
+        session_root = self.root / "session"
+        session_root.mkdir(exist_ok=True)
+        with (patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2", "SESSION_TEMP_ROOT": str(session_root)}),
               patch.object(os, "chdir") as directory,
               patch.object(os, "execvpe", side_effect=SystemExit(0)) as execute):
             with self.assertRaises(SystemExit):
@@ -2315,9 +2357,13 @@ class StopResumeTests(unittest.TestCase):
         directory.assert_called_once_with(str(self.root))
         arguments = cast(list[str], execute.call_args.args[1])
         self.assertEqual(arguments[0], str(self.root / "bin" / "claude"))
+        self.assertEqual(arguments[arguments.index("--resume") + 1], self.entry["session_id"])
+        self.assertNotIn("--session-id", arguments)
         self.assertIn("resumed by name", arguments[-1])
         environment = cast(dict[str, str], execute.call_args.args[2])
         self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(cast(staff.SessionHome, pane_launch.config_home(self.entry)).path))
+        self.assertEqual(Path(environment["TMPDIR"]).parent, session_root)
+        self.assertEqual(Path(environment["TMPDIR"]).name, environment["CLAUDE_SESSION_FOLDER"])
         self.assertTrue(pane_record.read("agents")["w1:p2"].get("ended", False))
         self.start.assert_not_called()
         observed = pane_record.launch("w1:p2", self.entry["session_id"], str(self.root),
@@ -2908,15 +2954,10 @@ class StopResumeTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         configuration = self.root / "configuration"
-        for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
-            _ = write_config_fixture(configuration / source.name)
-        write_machine_config(configuration)
-        _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
-        _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\nstop_grace_seconds=2\n")
-        _ = write_registry(configuration / "models.conf", {"producers": {
-            "alpha": "claude:opus:max", "renamed-alpha": "claude:opus:max",
-            "TEST-account-home": "claude:opus:max", "row-name": "claude:opus:max",
-            "own-codex": "codex:gpt-test:high"}})
+        if write_config_fixture is WRITE_CONFIG_FIXTURE and write_machine_config is WRITE_MACHINE_CONFIG:
+            stop_resume_configuration().copy_to(configuration)
+        else:
+            write_stop_resume_configuration(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration)})))
         _ = self.enterContext(redirect_stderr(io.StringIO()))

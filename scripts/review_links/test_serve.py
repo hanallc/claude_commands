@@ -31,6 +31,8 @@ import textwrap
 import threading
 import time
 import unittest
+
+from scripts.production.staff_test_support import legacy_producer_fixture
 import zlib
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -47,7 +49,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, Mock, ThreadingMock, call, patch
 
 
-from typing import IO, BinaryIO, Literal, TextIO, TypedDict, cast, override
+from typing import IO, BinaryIO, ClassVar, Literal, TextIO, TypedDict, cast, override
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -62,11 +64,11 @@ from scripts.build_queue import admission_wire, kill_action, memory_feed, memory
 from scripts.for_you.action import ActionStore
 from scripts.message import send_result, session_send
 from scripts.review_links.test_page_question import question_outcome
-from scripts.review_links.browser_test_support import Chrome, Firefox
+from scripts.review_links.browser_test_support import Chrome, Firefox, browser_stall_text, shared_chrome
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
     list_exchange,
-    change_review, change_routing, delivery_state, investigation, next_item, proposal_issue,
+    change_review, change_routing, delivery_state, investigation, log_backup, next_item, proposal_issue,
     record_store, staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
@@ -130,6 +132,28 @@ VERSION_BROWSER_PROBE = version_probe(br"""
  const list=()=>document.querySelector('iframe[data-console-page="studio"]');
  const frame=()=>document.querySelector('iframe[data-version-card]');
  const overlay=()=>frame()?.contentDocument.querySelector('[data-version-list-dialog][open] [data-list]');
+ const workspace=document.querySelector('.workspace');
+ // The item shows whole under its row, above the next row, and the Studio page moves down below the notice.
+ const fitted=()=>{
+  const card=frame(),window=card?.contentDocument.querySelector('[data-version-list-dialog][open]');
+  return window && Math.abs(card.clientHeight-window.getBoundingClientRect().bottom)<=1;
+ };
+ const placedUnder=async index=>{
+  await until(fitted,'The item did not take its whole height.');
+  const card=frame(),window=card.contentDocument.querySelector('[data-version-list-dialog][open]');
+  const row=links()[index].closest('li'),next=links()[index+1]?.closest('li');
+  const box=card.getBoundingClientRect();
+  check(notice.contains(card) && box.top>=row.getBoundingClientRect().bottom-1,'The item opens under its row.');
+  check(!next || next.getBoundingClientRect().top>=box.bottom-1,'The next row moves below the item.');
+  check(window.scrollHeight<=window.clientHeight+1 && notice.scrollHeight<=notice.clientHeight+1,
+        'The item and the notice have no scroll bar of their own.');
+  const area=document.querySelector('.frame-area').getBoundingClientRect();
+  check(area.top>=notice.getBoundingClientRect().bottom && Math.abs(area.height-workspace.clientHeight)<=1,
+        'The Studio page moves down below the notice with its full height.');
+  const buttons=[...window.querySelectorAll('button')].filter(button=>button.getClientRects().length);
+  const last=box.top+buttons.at(-1).getBoundingClientRect().bottom;
+  check(last<=workspace.getBoundingClientRect().bottom,'The page scroll shows the item down to its buttons.');
+ };
   await until(()=>list()?.contentDocument.querySelector('[data-list-count]')?.textContent,'Studio did not load.');
   const page=list().contentDocument;
   const proof=new URLSearchParams(location.search).has('shot');
@@ -153,6 +177,7 @@ VERSION_BROWSER_PROBE = version_probe(br"""
   check(close.getBoundingClientRect().bottom<overlay().getBoundingClientRect().top,
         'The Close button is above the List row.');
   check(links()[0].getAttribute('aria-expanded')==='true','The link is selected when the item opens.');
+  await placedUnder(0);
   const relatedReview=()=>overlay()?.querySelector('a[data-list-review-card]');
   await until(relatedReview,'The List item did not show its Review link.');
   relatedReview().click();
@@ -174,11 +199,13 @@ VERSION_BROWSER_PROBE = version_probe(br"""
   check(frame()===listCard && overlay().querySelectorAll('[data-list-item]').length===1,
         'One overlay shows the selected item.');
   check(notice.querySelector('a[aria-expanded="true"]')===links()[1],'The replacement link is selected.');
+  await placedUnder(1);
   const dialog=listCard.contentDocument.querySelector('dialog[open]');
   const realm=listCard.contentWindow;
   dialog.dispatchEvent(new realm.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
   await until(()=>!frame(),'Escape did not close the overlay.');
   check(list().contentDocument===page && document.activeElement===links()[1],'Escape restores the page and link.');
+  check(workspace.scrollTop===0 && workspace.scrollHeight<=workspace.clientHeight,'Escape gives back the page in place.');
   links()[2].click();
   await until(()=>overlay()?.textContent.includes('The List item is closed.'),'The closed List item did not open.');
   frame().contentDocument.querySelector('dialog[open] [data-close]').click();
@@ -417,6 +444,15 @@ class ReviewLinksServerTests(unittest.TestCase):
     outside: Path = Path()
     port: int = 0
     _server: serve.ReviewLinksServer | None = None
+    configuration_seed: ClassVar[Path | None] = None
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="review-server-config-"))) / "config"
+        seed.mkdir()
+        _ = write_server_config(seed)
+        _ = cls.enterClassContext(patch.object(cls, "configuration_seed", seed))
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -428,6 +464,15 @@ class ReviewLinksServerTests(unittest.TestCase):
     def server(self) -> serve.ReviewLinksServer:
         assert self._server is not None
         return self._server
+
+    def finish_background_writes(self) -> None:
+        """Finish each write that can reach the state folders, so none reaches the live folders after the test."""
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
+        self.assertTrue(self.review_posts.wait_until_none_run(), "A Review POST did not finish.")
+        self.assertTrue(self.new_item_posts.wait_until_none_run(), "A New item POST did not finish.")
+        for delivery in self.new_item_deliveries:
+            delivery.join(TEST_HANG_GUARD_SECS)
+            self.assertFalse(delivery.is_alive(), "A New item delivery did not finish.")
 
     @override
     def setUp(self) -> None:
@@ -442,9 +487,19 @@ class ReviewLinksServerTests(unittest.TestCase):
         _ = staff_file.write_text('{"schema":2,"rows":[]}', encoding="utf-8")
         # The class owns its configuration folder, so a subclass in another module writes no live configuration.
         configuration = temporary / "config"
-        configuration.mkdir()
+        seed = self.configuration_seed
+        if seed is None:
+            configuration.mkdir()
+            _ = write_server_config(configuration)
+        else:
+            _ = shutil.copytree(seed, configuration, copy_function=shutil.copyfile)
+            for name, old_root, new_root in (("review_links.conf", seed / "studio-avatars", configuration / "studio-avatars"),
+                                             ("staff.conf", seed.parent / "vault", temporary / "vault")):
+                path = configuration / name
+                text = path.read_text(encoding="utf-8").replace(str(old_root), str(new_root))
+                _ = path.write_text(text, encoding="utf-8")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
-            **write_server_config(configuration),
+            "CONF_DIR": str(configuration), "USER_ZONE": "America/New_York",
             "SHOWRUNNER_STATE_DIR": str(temporary / "investigations-state"),
             "CHANGE_REVIEW_DIR": str(temporary / "change-reviews"),
             "NEXT_STATE_DIR": str(temporary / "next"),
@@ -461,6 +516,8 @@ class ReviewLinksServerTests(unittest.TestCase):
             server = self.enterContext(started_review_server(("127.0.0.1", 0), self.root))
         server.review_cache.synchronize()
         self._server = server
+        # Handler threads and held sends can outlive the test body. They finish before the state folders are restored.
+        self.addCleanup(self.finish_background_writes)
         review_posts = self.review_posts
         new_item_posts = self.new_item_posts
         self.new_item_deliveries.clear()
@@ -510,7 +567,17 @@ class ReviewLinksServerTests(unittest.TestCase):
         _ = case.enterContext(patch.object(feature_log, "project_of", return_value=project))
         case.fixture.set_up_review(changes=changes, list_keeper=list_keeper)
         case.configure_review()
+        _ = write_config_fixture(conf.path("review_links"), "review_attachments_root=review-attachments\n")
         return case
+
+    @contextmanager
+    def isolated_tidy(self) -> Generator[None]:
+        """Keep tidy off the live backup folder, whose lock the hourly backup holds."""
+        backup_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-backups-")))
+        with (patch.object(tidy_wrapped, "STATE_DIR", record_store.state_root()),
+              patch.object(log_backup, "production_backup_root", return_value=backup_root),
+              patch("scripts.copies.copies.remove_trees")):
+            yield
 
     def configure_list_keeper(self) -> staff.StaffRow:
         keeper = fixture_member("producer", name="morty")
@@ -802,7 +869,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         morty = fixture_member("producer", name="morty")
         dwight = fixture_member("producer", name="dwight")
         retired = fixture_member("producer", name="retired")
-        _ = staff.set_producer_retirement(retired.id, staff.RetiredProducer("test-profile"))
+        _ = legacy_producer_fixture(retired.id, "test-profile")
         _ = write_config_fixture(conf.path("console"), f"page.review.owner={owner.id}\n"
                                  + f"page.builds.owner={unit.id}\npage.list.owner={morty.id}\nowner.default={owner.id}\n")
         _ = conf.path("producer_map").write_text(f"{owner.id} = {dwight.id}\n", encoding="utf-8")
@@ -1659,8 +1726,7 @@ addEventListener('DOMContentLoaded', async () => {
 
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.settings.owner={morty.id}\n")
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         session = browser.session
         _ = browser.command("Emulation.setDeviceMetricsOverride",
                             {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
@@ -1724,6 +1790,33 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.post_undo_time("20", token="wrong")[0], 403)
             self.assertFalse((self.root / settings_page.SETTINGS_FILE).exists())
 
+    def test_settings_saves_a_theme_that_marks_every_console_document(self) -> None:
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            page = self.request(settings_page.PAGE_PATH)
+            self.assertEqual(page.status, 200, page.body)
+            self.assertIn(b'<html lang="en"><head>', page.body)
+            self.assertLess(page.body.index(b'id="theme"'), page.body.index(b'id="undo-time"'))
+            self.assertRegex(page.body, rb'value="dark" aria-pressed="false">Dark</button>.*'
+                             + rb'value="light" aria-pressed="false">Light</button>.*'
+                             + rb'value="contrast" aria-pressed="false">High contrast</button>')
+            body = urlencode({"theme": "contrast", "token": self.server.new_item_token}).encode()
+            form = {"Content-Type": "application/x-www-form-urlencoded"}
+            status, _, saved = self.held_http("POST", settings_page.PAGE_PATH, body, headers=form)
+            self.assertEqual((status, saved), (200, {"theme": "contrast"}))
+            self.assertEqual(settings_page.theme(self.root), settings_page.Theme.CONTRAST)
+            for path in (settings_page.PAGE_PATH, "/console/"):
+                with self.subTest(path=path):
+                    response = self.request(path)
+                    self.assertEqual(response.status, 200, response.body)
+                    self.assertIn(b'<html data-theme="contrast" lang="en">', response.body)
+            self.assertIn(b'value="contrast" aria-pressed="true">High contrast</button>',
+                          self.request(settings_page.PAGE_PATH).body)
+            refused = urlencode({"theme": "blue", "token": self.server.new_item_token}).encode()
+            self.assertEqual(self.held_http("POST", settings_page.PAGE_PATH, refused, headers=form)[0], 400)
+            expired = urlencode({"theme": "light", "token": "wrong"}).encode()
+            self.assertEqual(self.held_http("POST", settings_page.PAGE_PATH, expired, headers=form)[0], 403)
+            self.assertEqual(settings_page.theme(self.root), settings_page.Theme.CONTRAST)
+
     def test_studio_tag_undo_uses_the_saved_settings_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
@@ -1785,8 +1878,7 @@ addEventListener('DOMContentLoaded', async () => {
                 raise OSError("Directory sync failed.")
             sync_folder(folder)
 
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(atomic_file, "sync_folder", side_effect=sync) as sync_mock):
             browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
@@ -1831,8 +1923,7 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_settings_can_undo_an_unconfirmed_save_until_expiry(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         failure = OSError("Directory sync failed.")
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(atomic_file, "sync_folder", side_effect=[failure, None, failure]) as sync):
@@ -1905,8 +1996,7 @@ addEventListener('DOMContentLoaded', async () => {
     def test_collapsed_labels_are_visible_beside_the_scrolling_sidebar(self) -> None:
         pages = tuple(console.ConsolePage(f"page{index}", f"Page {index}", "inbox", f"Page {index}",
                                           console.UnavailablePage()) for index in range(16))
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         _ = browser.command("Emulation.setDeviceMetricsOverride",
                             {"width": 1440, "height": 700, "deviceScaleFactor": 1, "mobile": False}, browser.session)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -1953,8 +2043,7 @@ addEventListener('DOMContentLoaded', async () => {
     def test_collapsed_keyboard_focus_replaces_the_pointer_label(self) -> None:
         pages = tuple(console.ConsolePage(f"page{index}", f"Page {index}", "inbox", f"Page {index}",
                                           console.UnavailablePage()) for index in range(4))
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(console, "read_pages", return_value=pages),
               patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
@@ -2015,8 +2104,7 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_settings_shows_saved_after_undo_expires(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             browser.navigate(f"http://127.0.0.1:{self.port}{settings_page.PAGE_PATH}")
             result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
@@ -2062,8 +2150,7 @@ addEventListener('DOMContentLoaded', async () => {
         def undo_clock() -> int:
             return time.time_ns() + elapsed
 
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(settings_page, "time", SimpleNamespace(time_ns=undo_clock)),
               patch.object(atomic_file, "sync_folder", side_effect=sync)):
@@ -2103,8 +2190,7 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_opens_settings_and_saves_with_undo_in_dark_mode(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=20\n")
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         session = browser.session
         _ = browser.command("Emulation.setDeviceMetricsOverride",
                             {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
@@ -2163,6 +2249,60 @@ addEventListener('DOMContentLoaded', async () => {
 })();
 """)
             self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 20)
+
+    def test_browser_settings_theme_changes_the_shell_and_the_page_at_once(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+        browser = Chrome(self.root.parent)
+        self.addCleanup(browser.close)
+        session = browser.session
+        _ = browser.command("Emulation.setDeviceMetricsOverride",
+                            {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+        _ = browser.command("Emulation.setEmulatedMedia", {"features": [
+            {"name": "prefers-color-scheme", "value": "dark"}]}, session)
+
+        def evaluate(expression: str) -> None:
+            result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True}, session)
+            self.assertNotIn("exceptionDetails", result, result)
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
+            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=settings")
+            evaluate(r"""
+(async()=>{
+ window.themeCheck=(ok,message)=>{if(!ok) throw new Error(message);};
+ window.themeWhen=find=>new Promise((resolve,reject)=>{
+  const started=performance.now();
+  (function poll(){
+   if(find()) resolve();
+   else if(performance.now()-started>4000) reject(new Error('The theme did not change.'));
+   else requestAnimationFrame(poll);
+  })();
+ });
+ const frame=document.querySelector('.workspace iframe[data-console-page=settings]');
+ await themeWhen(()=>frame.contentDocument?.querySelector('#theme button'));
+ window.themeDocument=frame.contentDocument;
+ window.themeBackgrounds=()=>[getComputedStyle(document.body).backgroundColor,
+  getComputedStyle(themeDocument.body).backgroundColor].join(' ');
+ const form=themeDocument.getElementById('theme'), undo=themeDocument.getElementById('undo-time');
+ themeCheck(form.compareDocumentPosition(undo) & Node.DOCUMENT_POSITION_FOLLOWING,'Theme is above Undo time.');
+ window.themeChoices=[...form.querySelectorAll('button')];
+ themeCheck(themeChoices.map(button=>button.textContent+':'+button.getAttribute('aria-pressed')).join(',')===
+  'Dark:true,Light:false,High contrast:false','With no saved theme, the dark system mode selects Dark.');
+ themeCheck(themeBackgrounds()==='rgb(16, 21, 30) rgb(18, 18, 17)','The pages follow the dark system mode.');
+ themeChoices[1].click();
+ await themeWhen(()=>themeBackgrounds()==='rgb(255, 255, 255) rgb(246, 245, 242)');
+ themeCheck(document.documentElement.dataset.theme==='light' && themeChoices[1].getAttribute('aria-pressed')==='true',
+  'Light changes the shell and Settings at once.');
+ themeChoices[2].click();
+ await themeWhen(()=>themeBackgrounds()==='rgb(0, 0, 0) rgb(0, 0, 0)');
+ themeCheck(themeChoices[2].getAttribute('aria-pressed')==='true' && !themeDocument.getElementById('theme-error').textContent,
+  'High contrast is selected with no error.');
+})();
+""")
+            if proof := os.environ.get("THEME_PROOF"):
+                picture = cast(dict[str, str], browser.command("Page.captureScreenshot", {"format": "png"}, session))
+                _ = Path(proof).write_bytes(base64.b64decode(picture["data"]))
+            self.assertEqual(settings_page.theme(self.root), settings_page.Theme.CONTRAST)
 
     def held_new_item(self) -> tuple[test_review_page.ReviewPageTests, staff.StaffRow, bytes]:
         case = self.review_fixture()
@@ -2257,8 +2397,7 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = self.configure_list_keeper()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         self.server.verified_tailscale_address = self.server.bound_address
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{studio_page.PAGE_PATH}"
         words = "Can the queue show the next check?"
 
@@ -2676,6 +2815,25 @@ addEventListener('DOMContentLoaded', async () => {
         bug, = investigation.records(keeper.id)
         self.assertIn('The owner is offline.', bug.question)
         self.assertEqual(len(items), 2)
+
+    def test_a_held_send_after_the_test_body_writes_no_state(self) -> None:
+        case = self.review_fixture(changes=1)
+        keeper = fixture_member('producer', name='morty')
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        form = case.card_body(cache.get(), "page-owner/C1", "not works", "The proof failed.")
+        marked = {send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded"}
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status),
+              patch.object(send_hold, "RELEASE_GRACE_SECONDS", 0.0),
+              patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline.")) as sender):
+            status, hold, _fields = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=marked)
+            self.assertEqual((status, hold), (202, "held"))
+            # The cleanup runs before the Undo time ends, as a test that ends at once does.
+            self.finish_background_writes()
+            time.sleep(1.5)
+        sender.assert_not_called()
+        self.assertEqual(investigation.records(keeper.id), [])
 
     def test_list_owner_control_and_sends_use_the_configured_producer(self) -> None:
         case = self.review_fixture()
@@ -3134,9 +3292,8 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = fixture_member("producer", name="recovering-keeper")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
         owner = fixture_member("producer", name="layout-owner")
-        retired = staff.RetiredProducer("claude:sonnet:high")
         if route_state != "valid":
-            _ = staff.set_producer_retirement(keeper.id, retired)
+            _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
         saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
@@ -3156,7 +3313,7 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertIsInstance(review_submissions.list_filing_route(saved), review_submissions.NoListFiling)
 
         # Hide the route to reproduce a move from before the Studio filing guard.
-        _ = staff.set_producer_retirement(keeper.id, staff.Active())
+        _ = legacy_producer_fixture(keeper.id, "")
         backup = route.rename(route.with_suffix(".bak"))
         destination, = the_list.move_review_waits(case.root, staff.snapshot())
         _ = backup.rename(route)
@@ -3165,7 +3322,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIsInstance(row.report, the_list.ListReport)
         self.assertIs(row.native_question, the_list.NoQuestionItem.ORDINARY)
 
-        _ = staff.set_producer_retirement(keeper.id, retired)
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         self.assertIsNone(record_store.list_keeper(conf.read_or_repository("console"), staff.snapshot()))
         before = route.read_bytes()
         pending, = review_submissions.pending_initial_deliveries(case.root)
@@ -3213,7 +3370,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(the_list.original_question_link(row), review_key)
         self.assertEqual(row.native_question, native)
 
-        _ = staff.set_producer_retirement(keeper.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         before = route.read_bytes()
         pending, = review_submissions.pending_initial_deliveries(case.root)
         restarted = change_page.DeliveryStatus(case.root)
@@ -3316,7 +3473,7 @@ addEventListener('DOMContentLoaded', async () => {
         folder.parent.mkdir(parents=True, exist_ok=True)
         target = self.root / "missing-list-folder"
         folder.symlink_to(target, target_is_directory=True)
-        _ = staff.set_producer_retirement(keeper.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         restarted = change_page.DeliveryStatus(case.root)
         with (new_item_notice_log(self.root, keeper.id) as log, redirect_stderr(StringIO()) as errors,
               patch.object(restarted, "write_slots", wraps=restarted.write_slots) as claim):
@@ -3554,7 +3711,7 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = fixture_member("producer", name="recovering-keeper")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
         owner = fixture_member("producer", name="layout-owner")
-        _ = staff.set_producer_retirement(keeper.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
         saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
@@ -3572,7 +3729,7 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(the_list.records(keeper.id, include_closed=True), [])
                 self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [pending])
                 claim.reset_mock()
-            _ = staff.set_producer_retirement(keeper.id, staff.Active())
+            _ = legacy_producer_fixture(keeper.id, "")
             members = staff.snapshot()
             self.assertTrue(review_items.can_move_wait(review_items.submission_item(saved, members)))
             self.assertEqual(the_list.move_review_waits(case.root, members), [])
@@ -3602,7 +3759,7 @@ addEventListener('DOMContentLoaded', async () => {
         keeper = fixture_member("producer", name="recovering-keeper")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
         owner = fixture_member("producer", name="layout-owner")
-        _ = staff.set_producer_retirement(keeper.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
         saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
@@ -3613,7 +3770,7 @@ addEventListener('DOMContentLoaded', async () => {
             review_actions.recover_submission_deliveries(case.status, review_page.PAGE_PATH)
             self.assertFalse(marker.exists())
             self.assertIsInstance(review_submissions.list_filing_route(saved), review_submissions.NoListFiling)
-            _ = staff.set_producer_retirement(keeper.id, staff.Active())
+            _ = legacy_producer_fixture(keeper.id, "")
             # A retry can restore the marker after the first claim.
             _ = marker.write_bytes(pending)
             review_actions.recover_submission_deliveries(case.status, review_page.PAGE_PATH)
@@ -3686,7 +3843,7 @@ addEventListener('DOMContentLoaded', async () => {
             assert isinstance(original.submission, new_item_dialog.ReviewSubmission)
             pending_request_id = original.submission.request_id
             if retire_producer:
-                _ = staff.set_producer_retirement(owner.id, staff.RetiredProducer("claude:sonnet:high"))
+                _ = legacy_producer_fixture(owner.id, "claude:sonnet:high")
 
             restarted = change_page.DeliveryStatus(case.root)
             change_page.recover_pending(restarted)
@@ -3730,7 +3887,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIn(request.words, notice["words"])
 
             if retire_producer:
-                _ = staff.set_producer_retirement(owner.id, staff.Active())
+                _ = legacy_producer_fixture(owner.id, "")
             retry = self.new_item_http(body, finished=True)
             self.assertEqual(retry.status, 200, retry.body)
         self.assertEqual(the_list.records(morty.id, include_closed=True), rows)
@@ -3796,8 +3953,7 @@ addEventListener('DOMContentLoaded', async () => {
             wrapped = replace(members, rows=tuple(children.get(row.id, row) for row in members.rows))
             _ = staff.record_path().write_text(wrapped.encode())
             def transfer() -> None:
-                with (patch.object(tidy_wrapped, "STATE_DIR", record_store.state_root()),
-                      patch("scripts.copies.copies.remove_trees")):
+                with self.isolated_tidy():
                     for child in children.values():
                         assert isinstance(child.doc, staff.WrappedDoc)
                         _ = tidy_wrapped.tidy(child.name, child.doc.path,
@@ -6090,23 +6246,35 @@ addEventListener('DOMContentLoaded', async () => {
         </style><button autofocus>First</button>
         <button id="focused" data-capture-focus="visible">Second</button>"""
 
+        stalls: list[str] = []
+
         def capture_in_active_browser(command: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
             # Chrome keeps the page active in screenshot mode. Firefox does not.
             profile = command[command.index("--profile") + 1]
             size = command[command.index("--window-size") + 1]
             output = command[command.index("--screenshot") + 1]
-            return run_process_group(
-                ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--no-first-run",
-                 f"--user-data-dir={profile}", f"--window-size={size}", f"--screenshot={output}", command[-1]],
-                timeout=timeout,
-            )
+            started = time.monotonic()
+            try:
+                result = run_process_group(
+                    ["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--no-first-run",
+                     f"--user-data-dir={profile}", f"--window-size={size}", f"--screenshot={output}", command[-1]],
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                stalls.append(browser_stall_text("Chrome --screenshot did not finish", "--screenshot",
+                                                 time.monotonic() - started, f"Chrome alive at the {timeout:g} s limit"))
+                raise
+            if result.returncode != 0:
+                stalls.append(browser_stall_text("Chrome --screenshot failed", "--screenshot",
+                                                 time.monotonic() - started, f"Chrome exited {result.returncode}"))
+            return result
 
         self.server.verified_tailscale_address = "127.0.0.1"
         with (patch.object(shutil, "which", side_effect=fake_firefox),
               patch.object(serve, "run_process_group", side_effect=capture_in_active_browser)):
             key = self.start_page_capture(document=document)
             image = self.page_capture_preview(key)
-        self.assertEqual((image.status, image.content_type), (200, "image/png"))
+        self.assertEqual((image.status, image.content_type), (200, "image/png"), "; ".join(stalls))
         pixel = subprocess.run(
             ["magick", "-", "-alpha", "on", "-format", "%[hex:p{98,110}]", "info:"],
             input=image.body, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS,
@@ -6304,8 +6472,7 @@ addEventListener('DOMContentLoaded', async () => {
         members = staff.local_snapshot()
         wrapped = replace(members, rows=tuple(wrapped_child if row.id == child.id else row for row in members.rows))
         _ = staff.record_path().write_text(wrapped.encode())
-        with (patch.object(tidy_wrapped, "STATE_DIR", record_store.state_root()),
-              patch("scripts.copies.copies.remove_trees")):
+        with self.isolated_tidy():
             _ = tidy_wrapped.tidy(child.name, child_doc, identities=update_registration.QuestionStaff.for_record(wrapped))
         self.assertFalse(filed.saved.path.exists())
 
@@ -6627,8 +6794,7 @@ addEventListener('DOMContentLoaded', async () => {
         producer = fixture_member("producer", name="dwight")
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n")
         self.server.verified_tailscale_address = self.server.bound_address
-        browser = Chrome(self.root.parent)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
         with (patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
               capture_sender("send_message")):
@@ -7432,7 +7598,7 @@ addEventListener('DOMContentLoaded', async () => {
         directory = self.root.parent / "former-producer"
         directory.mkdir()
         producer = fixture_member("producer", name="former-list-owner", doc=staff.LiveDoc(local_machine(), directory))
-        _ = staff.set_producer_retirement(producer.id, staff.RetiredProducer("test-profile"))
+        _ = legacy_producer_fixture(producer.id, "test-profile")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={producer.id}\nowner.default={owner.id}\n")
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         for page in ("", "list", "review"):
@@ -7744,20 +7910,24 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(version_notice.read(root), cleared)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_scrollbars_use_the_dark_theme(self) -> None:
+    def test_browser_version_notice_item_scrolls_with_the_page_and_its_clear_closes_it(self) -> None:
         _ = self.check_version_notice_browser(version_card_probe(br"""
   const studio=document.querySelector('iframe[data-console-page="studio"]');
   await until(()=>studio?.contentDocument.querySelector('[data-list]'),'Studio did not load.');
-  const studioRoot=studio.contentDocument.documentElement;
-  const studioStyle=studio.contentWindow.getComputedStyle(studioRoot);
+  const studioStyle=studio.contentWindow.getComputedStyle(studio.contentDocument.documentElement);
   const dialog=page.querySelector('[data-version-list-dialog][open]');
-  const dialogStyle=page.defaultView.getComputedStyle(dialog);
+  const workspace=document.querySelector('.workspace'),workspaceStyle=getComputedStyle(workspace);
   const colors='rgb(154, 152, 143) rgb(18, 18, 17)';
   check(studioStyle.scrollbarGutter==='stable','Studio keeps its scrollbar gutter.');
-  check(dialogStyle.overflowY==='auto' && dialog.scrollHeight>dialog.clientHeight,'The overlay can scroll.');
-  check(studioStyle.scrollbarColor===colors && dialogStyle.scrollbarColor===colors,
-        'Studio and the overlay use dark scrollbar colors. Found '+
-        studioStyle.scrollbarColor+' and '+dialogStyle.scrollbarColor+'.');
+  check(page.defaultView.getComputedStyle(dialog).overflowY==='visible','The item has no scroll bar of its own.');
+  check(workspaceStyle.overflowY==='auto' && workspace.scrollHeight>workspace.clientHeight,
+        'The page scrolls while the item is open.');
+  check(studioStyle.scrollbarColor===colors && workspaceStyle.scrollbarColor===colors,
+        'Studio and the page use dark scrollbar colors. Found '+
+        studioStyle.scrollbarColor+' and '+workspaceStyle.scrollbarColor+'.');
+  banner(504).closest('li').querySelector('button').click();
+  await until(()=>!banner(504) && !frame(),'The Clear of the open item did not close it.');
+  check(getComputedStyle(workspace).overflowY!=='auto','The page stops its scroll when the item closes.');
 """))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
@@ -7894,7 +8064,7 @@ addEventListener('DOMContentLoaded', async () => {
 """), linked_items=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_tell_keeps_the_card_visible_during_undo(self) -> None:
+    def test_browser_version_notice_tell_hides_the_item_during_undo(self) -> None:
         with capture_sender("send_to_staff") as send:
             _ = self.check_version_notice_browser(version_probe(br"""
   const studio=()=>document.querySelector('iframe[data-console-page="studio"]');
@@ -7928,24 +8098,18 @@ addEventListener('DOMContentLoaded', async () => {
   const dialog=()=>card()?.contentDocument.querySelector('[data-version-list-dialog][open]');
   const item=()=>dialog()?.querySelector('[data-number="504"]');
   await until(item,'The notice item did not open.');
-  const list=item().closest('[data-list]');
   tell(card().contentWindow,item(),'Tell from the notice.');
   await until(toast,'Tell from the notice did not show Undo.');
-  const empty=()=>dialog()?.querySelector('[data-empty]:not([hidden])');
-  check(!empty() && item().getClientRects().length,'The notice must show its item during Undo.');
-  await until(()=>!list.isConnected && dialog()?.textContent.includes('Tell from the notice.'),
-   'The notice did not refresh after Tell.');
-  check(!empty() && item().getClientRects().length,'The notice must show its saved item.');
-  dialog().querySelector('[data-close]').click();
-  await until(()=>!card(),'Close did not dismiss the saved item.');
-  check(studio().contentDocument===page && visibleRows().length===51,'Close keeps the filtered Studio.');
+  check(card().hidden && !link().getClientRects().length,'Tell hides the notice item and its row during Undo.');
+  await until(()=>!card() && !link(),'The saved Tell did not close the item and clear its row.');
+  check(studio().contentDocument===page && visibleRows().length===51,'The saved Tell keeps the filtered Studio.');
 """), undo_seconds=2, extra_items=49)
         tells = [cast(str, call.args[2]) for call in send.call_args_list]
         self.assertTrue(any(words.endswith("Tell from the row.") for words in tells))
         self.assertTrue(any(words.endswith("Tell from the notice.") for words in tells))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_closes_one_second_after_tell(self) -> None:
+    def test_browser_version_notice_tell_closes_the_item_and_clears_its_row(self) -> None:
         self.check_browser_close_during_tell(from_notice=True, seconds=1)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
@@ -7957,12 +8121,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.check_browser_close_during_tell(from_notice=False, seconds=1, escape=True, undo=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_escape_preserves_tell_undo(self) -> None:
-        self.check_browser_close_during_tell(from_notice=True, seconds=1, escape=True, undo=True)
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_escape_saves_tell_once(self) -> None:
-        self.check_browser_close_during_tell(from_notice=True, seconds=1, escape=True)
+    def test_browser_version_notice_undo_brings_back_the_item_and_row(self) -> None:
+        self.check_browser_close_during_tell(from_notice=True, seconds=1, undo=True)
 
     def check_browser_close_during_tell(self, *, from_notice: bool, seconds: int,
                                        escape: bool = False, undo: bool = False) -> None:
@@ -7975,11 +8135,13 @@ addEventListener('DOMContentLoaded', async () => {
   const frame=()=>document.querySelector('iframe[data-version-card]');
   const studio=document.querySelector('iframe[data-console-page="studio"]');
   const row=page=>page?.querySelector('[data-number="504"]');
+  // The row can parse before the frame's script defines recordDetails.
+  const ready=f=>row(f?.contentDocument) && typeof f.contentWindow.recordDetails==='function';
   if(fromNotice){
    await publish();await until(noticeLink,'The notice did not load.');
    noticeLink().click();
-   await until(()=>row(frame()?.contentDocument),'The notice card did not open.');
-  }else await until(()=>row(studio?.contentDocument),'Studio did not open.');
+   await until(()=>ready(frame()),'The notice card did not open.');
+  }else await until(()=>ready(studio),'Studio did not open.');
   const source=fromNotice ? frame() : studio;
   const page=source.contentDocument,realm=source.contentWindow;
   const toggle=()=>row(page).querySelector('.list-toggle');
@@ -7993,25 +8155,26 @@ addEventListener('DOMContentLoaded', async () => {
   await until(undo,'Tell did not show Undo.');
   if(!fromNotice) check(!row(page).getClientRects().length,'The Studio row leaves when the Undo toast appears.');
   await new Promise(resolve=>setTimeout(resolve,Math.max(0,seconds*1000-(performance.now()-start))));
-  const noticeClosed=()=>!source.isConnected || source.hidden;
   const pressEscape=control=>control.dispatchEvent(new realm.KeyboardEvent('keydown',{
    key:'Escape',bubbles:true,cancelable:true}));
+  const noticeRow=()=>noticeLink()?.closest('li');
+  const notice=document.querySelector('.version-notice');
   if(fromNotice){
-   const control=page.querySelector('[data-version-list-dialog] [data-close]');
-   check(control.getClientRects().length && !control.disabled,'The close control must be available.');
-   if(escape) pressEscape(control);
-   else control.click();
-   check(noticeClosed(),'The first Close or Escape must hide the notice item during Undo.');
-   check(document.activeElement===noticeLink(),'Close must restore focus to the notice link.');
+   check(source.hidden && noticeRow()?.hidden,'The notice item and its row leave when the Undo toast appears.');
+   check(notice.hidden===!notice.querySelector('li:not([hidden])'),'The notice leaves with its last row.');
   }else check(!row(page).getClientRects().length,'The Studio row stays hidden during Undo.');
   check(undo()?.getClientRects().length && undo().previousElementSibling.textContent==='Sent to morty.',
    'The console must keep the recipient and Undo visible.');
   if(undoSend) undo().click();
-  await until(()=>!undo() && (fromNotice ? !source.isConnected : !form.hasAttribute('data-sending')),
-   'The held action did not finish.');
-  if(fromNotice) check(noticeClosed(),'The result must leave the notice item closed.');
+  await until(()=>!undo() && (fromNotice ? (undoSend ? !source.hidden : !source.isConnected)
+   : !form.hasAttribute('data-sending')),'The held action did not finish.');
+  if(fromNotice && !undoSend){
+   await until(()=>!noticeLink(),'The saved Tell did not clear its notice row.');
+   check(!frame(),'The saved Tell closes the notice item.');
+  }
+  if(fromNotice && undoSend)
+   check(frame()===source && !notice.hidden && !noticeRow().hidden,'Undo brings back the notice item and its row.');
   if(undoSend){
-   if(fromNotice){noticeLink().click();await until(()=>row(frame()?.contentDocument),'The notice card did not reopen.');}
    const restored=fromNotice ? frame() : studio;
    const details=restored.contentWindow.recordDetails(row(restored.contentDocument));
    const draft=details.querySelector('[name="words"]');
@@ -14053,6 +14216,95 @@ addEventListener('DOMContentLoaded', async () => {
                 finally:
                     restarted.server_close()
 
+    def held_repair(self) -> tuple[str, dict[str, str], str]:
+        keeper = self.configure_list_keeper()
+        owner = fixture_member("showrunner", name="repair-owner")
+        members = staff.StaffSnapshot((keeper, owner))
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
+        _ = self.enterContext(patch.object(staff, "authority_snapshot", return_value=members))
+        _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\ndelivery_tries=1\n")
+        native = investigation.file(owner.id, "Check the menu", "The menu hides a choice.",
+                                    waiting_why="The owner checks the menu.")
+        report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native), native.question)
+        target = the_list.file_report(keeper.id, report, native.title, owner=owner.id, producer=keeper.id,
+                                     unit="", source="nate", state=the_list.ItemState.WORKING)
+        item = the_list.update(keeper.id, f"L{target.number}", {"state": the_list.ItemState.REPAIRED,
+                                                              "next_step": "Check the menu."}, source=keeper.name)
+        request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item),
+                                                      list_page.form_secret(self.root))
+        fields = {"keeper": keeper.id, "id": item.id, "request": request, "token": token,
+                  "action": "not works", "words": "The choice is still missing.", "until": ""}
+        hold = send_hold.new_hold_id()
+        endpoint = f"{send_hold.HOLD_PATH}/{hold}"
+        headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: hold,
+                   "Content-Type": "application/x-www-form-urlencoded"}
+        self.assertEqual(self.held_http("POST", studio_page.PAGE_PATH, urlencode(fields).encode(), headers=headers)[:2],
+                         (202, "held"))
+        return endpoint, fields, hold
+
+    def test_not_fixed_replay_defers_code_restart_until_delivery_finishes(self) -> None:
+        _ = self.enterContext(patch.object(self.server, "service_actions"))
+        endpoint, fields, hold = self.held_repair()
+        started, release = threading.Event(), threading.Event()
+        module = self.root / "changed.py"
+
+        def send(*_args: object, **_kwargs: object) -> None:
+            started.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+
+        with patch.object(change_page, "send_to_staff", side_effect=send):
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            try:
+                self.assertTrue(started.wait(5), "The held replay did not start the sender.")
+                headers = {send_hold.REQUEST_HEADER: hold}
+                status, marker, preview = self.held_http("GET", endpoint, headers=headers)
+                with (patch.object(serve, "loaded_module_stamps", return_value={module: (serve.STARTED_NS, 1)}),
+                      patch.object(self.server, "next_code_check", 0.0)):
+                    serve.ReviewLinksServer.service_actions(self.server)
+                self.assertEqual((status, marker, preview.get("item_state")), (202, "pending", "Working"))
+            finally:
+                release.set()
+            status, _, reply = self.held_http("GET", endpoint)
+            self.assertEqual(status, 200)
+            self.assertEqual(reply["not_fixed_receipt"], {"request": fields["request"],
+                                                        "state": "delivered"})
+            with (patch.object(serve, "loaded_module_stamps", return_value={module: (serve.STARTED_NS, 1)}),
+                  patch.object(self.server, "next_code_check", 0.0), self.assertRaises(serve.CodeChanged)):
+                serve.ReviewLinksServer.service_actions(self.server)
+
+    def test_not_fixed_hold_keeps_the_refusal_after_restart(self) -> None:
+        endpoint, _, hold = self.held_repair()
+        reason = "The owner cannot receive messages."
+        with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError(reason)),
+              patch.object(change_page, "alert_delivery_failures", return_value=False)):
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+        restarted = send_hold.Holds(self.root / send_hold.HOLD_FOLDER, Mock())
+        restarted.recover()
+        reply = restarted.result(hold, wait=0)
+        self.assertIsInstance(reply, send_hold.HeldResponse)
+        assert isinstance(reply, send_hold.HeldResponse)
+        self.assertEqual(json.loads(reply.body)["send_failure"], f"Delivery failed: {reason}")
+
+    def test_not_fixed_refusals_need_no_memory_sweep(self) -> None:
+        endpoint, fields, hold = self.held_repair()
+        reason = "The owner cannot receive messages."
+        with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError(reason)),
+              patch.object(change_page, "alert_delivery_failures", return_value=False)):
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            status, _, reply = self.held_http("GET", endpoint)
+            self.assertEqual(status, 200)
+            check = reply.get("delivery", hold)
+            query = urlencode({"item-state": fields["id"], "keeper": fields["keeper"],
+                               "not-fixed-request": fields["request"], "delivery": check})
+            with (patch.object(self.server, "next_sweep", 0.0),
+                  patch.object(self.server.send_holds, "expire", side_effect=OSError("Sweep failed."))):
+                self.server.service_actions()
+                current = self.request(f"{studio_page.PAGE_PATH}?{query}")
+                self.assertNotIn("send_failure", cast(dict[str, object], json.loads(current.body)))
+                self.assertEqual(self.held_http("GET", endpoint)[2]["send_failure"], f"Delivery failed: {reason}")
+
     def test_list_not_fixed_with_empty_or_blank_words_sends_only_the_notice(self) -> None:
         keeper = self.configure_list_keeper()
         producer = fixture_member("producer", name="dwight")
@@ -14075,12 +14327,16 @@ addEventListener('DOMContentLoaded', async () => {
                                     "action": "not works", "words": words, "until": ""})
                 with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
                       patch.object(change_page, "send_to_staff", return_value=None) as send):
-                    self.assertEqual(self.post(studio_page.PAGE_PATH, fields)[0], 200)
                     code, body = self.post(studio_page.PAGE_PATH, fields)
                     self.assertEqual(code, 200)
-                    result = cast(list_page.SavedActionState, json.loads(body))
-                    self.assertEqual(result.get("not_fixed_receipt"), {"request": request, "state": "delivered"})
-                    self.assertIn("<p>Not fixed</p>", result.get("detail_html", ""))
+                    result = cast(dict[str, object], json.loads(body))
+                    receipt = {"request": request, "state": "delivered"}
+                    self.assertEqual(result.get("not_fixed_receipt"), receipt)
+                    self.assertFalse(result["delivery_pending"])
+                    self.assertIn("<p>Not fixed</p>", cast(str, result.get("detail_html", "")))
+                    code, repeated = self.post(studio_page.PAGE_PATH, fields)
+                    self.assertEqual(code, 200)
+                    self.assertEqual(json.loads(repeated)["not_fixed_receipt"], receipt)
                     notice = f"Studio: Not fixed for item {number}"
                     self.assertCountEqual([(sent.args[0], sent.args[2]) for sent in send.call_args_list],
                                           [(producer.id, notice), (owner.id, notice)])
@@ -14115,7 +14371,9 @@ addEventListener('DOMContentLoaded', async () => {
                                       "action": "not works", "words": words, "until": ""})
                     code, reply = self.post(list_page.PAGE_PATH, body)
                     self.assertEqual(code, 200, reply)
-                    self.assertEqual(json.loads(reply)["not_fixed_receipt"], {"request": request, "state": "delivered"})
+                    result = cast(dict[str, object], json.loads(reply))
+                    self.assertEqual(result["not_fixed_receipt"], {"request": request, "state": "delivered"})
+                    self.assertFalse(result["delivery_pending"])
                     saved = the_list.load(keeper.id, identity)
                     self.assertEqual((saved.state, saved.next_step), (the_list.ItemState.WORKING, ""))
                     self.assertEqual(the_list.feedback_requests(saved)[request].words, "")

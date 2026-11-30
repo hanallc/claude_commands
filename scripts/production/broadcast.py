@@ -206,7 +206,11 @@ def _send(session: str, sender: str, text: str, *options: str) -> tuple[Outcome,
     result = send_result.send_outcome(done.returncode, done.stdout)
     if isinstance(result, send_result.ConfirmedSendOutcome):
         if result.header.outcome == "kept":
-            return "kept", "in a review"
+            detail = result.header.detail
+            address_prefix = f"{session} is "
+            if detail.startswith(address_prefix):
+                detail = detail.removeprefix(address_prefix).partition(";")[0]
+            return "kept", detail
         if result.header.outcome in ("sent", "skipped", "replaced"):
             return "sent", ""
     if SEND != session_send.SEND_SCRIPT and done.returncode == 0 and not done.stdout.strip():

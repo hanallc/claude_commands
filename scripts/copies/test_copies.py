@@ -234,7 +234,9 @@ class RemoteMirrorLeaseTests(unittest.TestCase):
 
 
 class StandingTests(unittest.TestCase):
-    source_seed: ClassVar[ImmutableGitSeed]
+    fixture_root: ClassVar[Path]
+    fixture_seed: ClassVar[Path]
+    copy_environment: ClassVar[Mapping[str, str]]
     base: Path = Path()
     source: Path = Path()
     gates: Path = Path()
@@ -247,8 +249,7 @@ class StandingTests(unittest.TestCase):
     @classmethod
     @override
     def setUpClass(cls) -> None:
-        root = Path(tempfile.mkdtemp(prefix="copies-source-seed-")).resolve()
-        cls.addClassCleanup(shutil.rmtree, root)
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="copies-fixture-"))).resolve()
         home = root / "home"
         home.mkdir()
         environment = {key: value for key, value in os.environ.items()
@@ -260,29 +261,31 @@ class StandingTests(unittest.TestCase):
             "GIT_COMMITTER_EMAIL": "gate-tests@example.invalid",
         })
         with mock.patch.dict(os.environ, environment, clear=True):
-            cls.source_seed = ImmutableGitSeed.create(
-                root, "main", "Gate Tests", "gate-tests@example.invalid",
+            source_seed = ImmutableGitSeed.create(
+                root / "source-seed", "main", "Gate Tests", "gate-tests@example.invalid",
                 {"Cargo.toml": "[workspace]\n", "tracked.txt": "published\n", "stable.txt": "unchanged\n",
                  ".gitignore": "target/\nignored.txt\n"},
             )
             builder = cls()
-            _ = builder.git(cls.source_seed.origin, "remote", "add", "origin", "https://example.invalid/checkout.git")
-            cls.published = builder.git(cls.source_seed.checkout, "rev-parse", "HEAD")
-            _ = (cls.source_seed.checkout / "tracked.txt").write_text("source HEAD\n")
-            _ = builder.git(cls.source_seed.checkout, "commit", "-qam", "unpushed source commit")
-            cls.head = builder.git(cls.source_seed.checkout, "rev-parse", "HEAD")
+            _ = builder.git(source_seed.origin, "remote", "add", "origin", "https://example.invalid/checkout.git")
+            cls.published = builder.git(source_seed.checkout, "rev-parse", "HEAD")
+            _ = (source_seed.checkout / "tracked.txt").write_text("source HEAD\n")
+            _ = builder.git(source_seed.checkout, "commit", "-qam", "unpushed source commit")
+            cls.head = builder.git(source_seed.checkout, "rev-parse", "HEAD")
 
-    @override
-    def setUp(self) -> None:
-        _ = self.enterContext(fake_cargo_output_roots(children=True))
-        self.base = Path(tempfile.mkdtemp(prefix="copies-fixture-")).resolve()
-        self.addCleanup(shutil.rmtree, self.base)
-        temporary = self.base / "temporary"
-        temporary.mkdir()
-        _ = self.enterContext(mock.patch.object(tempfile, "tempdir", str(temporary)))
-        copy_configuration = private_copy_config(self.base)
+        cls.fixture_root = root / "case"
+        cls.fixture_seed = root / "fixture-seed"
+        cls.copy_environment = cls.build_fixture(cls.fixture_root)
+        source_seed.copy_to(cls.fixture_root / "checkout", cls.fixture_root / "origin.git")
+        _ = cls.fixture_root.rename(cls.fixture_seed)
+
+    @staticmethod
+    def build_fixture(base: Path) -> Mapping[str, str]:
+        base.mkdir(mode=0o700)
+        (base / "temporary").mkdir()
+        copy_configuration = private_copy_config(base)
         configuration = Path(copy_configuration.environment["CONF_DIR"])
-        home = self.base / "home"
+        home = base / "home"
         home.mkdir()
         _ = write_config_fixture(copy_configuration.settings, """\
 locks.probe_wait_seconds=0.25
@@ -300,8 +303,8 @@ prefixes.admit-sock=admit-sock-
 prefixes.copies-index=copies-index-
 roots.system=/tmp
 roots.temporary=${TMPDIR}/builds
-""" + f"roots.scratch={self.base / 'scratch'}\n"
-            + f"roots.scratch.{conf.local_host_key_name()}={self.base / 'scratch'}\n")
+""" + f"roots.scratch={base / 'scratch'}\n"
+            + f"roots.scratch.{conf.local_host_key_name()}={base / 'scratch'}\n")
         _ = write_config_fixture(configuration / "scratch.conf", f"""\
 default_life_seconds=86400
 record_lock_attempts=3
@@ -341,7 +344,20 @@ remote_start_hold_seconds=1200
 # range: 5e-324..
 source_check_seconds=1
 """ + ADMISSION_CONFIG_FIXTURE.read_text())
-        self.configuration = configuration / "copies.conf"
+        return copy_configuration.environment
+
+    @override
+    def setUp(self) -> None:
+        _ = self.enterContext(fake_cargo_output_roots(children=True))
+        self.base = self.fixture_root
+        self.base.mkdir(mode=0o700)
+        self.addCleanup(shutil.rmtree, self.base)
+        # The configuration and Git remote name this path. Each test gets private files.
+        _ = subprocess.run(["cp", "-a", "--", f"{self.fixture_seed}/.", str(self.base)], check=True)
+        temporary = self.base / "temporary"
+        _ = self.enterContext(mock.patch.object(tempfile, "tempdir", str(temporary)))
+        home = self.base / "home"
+        self.configuration = Path(self.copy_environment["CONF_DIR"]) / "copies.conf"
         self.settings = {"owner.verify": "verify",
                          "remote_registry": str(self.base / "remote-mirrors"),
                          "git_timeout_seconds": "10",
@@ -353,7 +369,7 @@ source_check_seconds=1
                            "UNIT_RUN_DIR", "CARGO_BUILD_BUILD_DIR", "CARGO_TARGET_DIR", "COPIES_RUN_PID",
                            "BASH_ENV", admission_client.RESERVED_STEP_ENV)}
         environment.update({
-            **copy_configuration.environment,
+            **self.copy_environment,
             "HOME": str(home),
             "USER_ZONE": "UTC",
             "GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": "Gate Tests",
@@ -373,7 +389,6 @@ source_check_seconds=1
         os.environ["CODEX_THREAD_ID"] = ""
         os.environ["CLAUDE_CODE_SESSION_ID"] = owner.current_session
         self.source = self.base / "checkout"
-        self.source_seed.copy_to(self.source, self.base / "origin.git")
         self.gates = self.base / "build/origin/copy-owner"
 
     def lease_machine(self) -> str:
@@ -863,6 +878,72 @@ source_check_seconds=1
         self.assertEqual([entry.path for entry in scratch.end("gate:camera")], [checkout])
         self.assertTrue(checkout.is_dir())
         self.assertEqual((self.source / "tracked.txt").read_text(), "source HEAD\n")
+
+        with self.subTest(holder="retired explicit owner"):
+            folder = scratch.target("gate:camera", "retired-owner").parent
+            before = set(folder.iterdir())
+            missing_owner = "00000000-0000-4000-8000-000000000001"
+            refused = self.cli(*arguments, "--name", "retired-owner", "--owner", missing_owner)
+            self.assertEqual(set(folder.iterdir()), before, refused.stderr)
+            self.assertNotEqual(refused.returncode, 0, refused.stdout)
+            self.assertIn("copy owner is absent from staff", refused.stderr)
+
+        with self.subTest(holder="implicit Mac clone has a natedev owner"):
+            from scripts.agents import remote
+
+            row = staff.by_id(staff.StaffId(self.owner_id))
+            assert row is not None
+            staff_file = Path(os.environ["STAFF_FILE"])
+            saved = staff_file.read_bytes()
+            _ = staff.set_worktree(row.id, staff.PresentWorktree("natedev", self.source), expected=row.worktree)
+            try:
+                with mock.patch.object(remote, "local_machine", return_value="mac"):
+                    result = self.cli(*arguments, "--name", "peer-owner")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((Path(result.stdout.strip()) / "tracked.txt").read_text(), "source HEAD\n")
+            finally:
+                _ = staff_file.write_bytes(saved)
+
+        for explicit in (True, False):
+            with self.subTest(holder="owner disappears during clone", explicit=explicit):
+                staff_file = Path(os.environ["STAFF_FILE"])
+                saved = staff_file.read_bytes()
+                initialize = copies.initialize_git
+                created: list[Path] = []
+
+                def retire_during_clone(path: Path, source: Path) -> None:
+                    initialize(path, source)
+                    created.append(path)
+                    _ = staff_file.write_text('{"schema": 2, "rows": []}\n')
+
+                try:
+                    with mock.patch.object(copies, "initialize_git", side_effect=retire_during_clone):
+                        result = self.cli(*arguments, "--name", "owner-lost",
+                                          *(("--owner", self.owner_id) if explicit else ()))
+                finally:
+                    _ = staff_file.write_bytes(saved)
+                (created_path,) = created
+                self.assertEqual((created_path / "tracked.txt").read_text(), "source HEAD\n")
+                self.assertIsInstance(scratch.task_of(created_path), copy_record.Registered)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("copy owner is absent from staff", result.stderr)
+                self.assertIn(f"localhost:{created_path}", result.stderr)
+
+        dashless = self.owner_id.replace("-", "")
+        partly_dashed = self.owner_id.replace("-", "", 1)
+        for maker_owner, caller_owner in ((self.owner_id, dashless), (dashless, self.owner_id),
+                                          (partly_dashed, self.owner_id), (partly_dashed, partly_dashed)):
+            with self.subTest(maker=maker_owner, caller=caller_owner), \
+                    tempfile.TemporaryDirectory(prefix="clone-spelling-", dir=checkout.parent) as directory, \
+                    mock.patch.dict(os.environ, {copy_record.ROOT_ENV: directory}):
+                with self.clone_lease_fixture(Path(directory), maker_owner, "fixture", [], second=False) as (maker, trees):
+                    assert maker.stdin is not None
+                    maker.stdin.close()
+                    self.assertEqual(maker.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+                    result = self.cli(*arguments, "--name", "new-clone", "--owner", caller_owner)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("The holder ended for these clones.", result.stderr)
+                    self.assertIn(str(trees[0]), result.stderr)
 
         for holder in ("gone", "implicit owner", "live", "registration exited", "another owner",
                        "another host", "reused", "unreadable", "malformed start", "replaced clone",

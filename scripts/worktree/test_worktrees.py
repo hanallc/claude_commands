@@ -241,17 +241,18 @@ NEW_INTERPRETER_PROC_DIR = tmp_sweep.PROC_DIR
 
 def forked_worktrees(arguments: list[str], folder: Path, environment: dict[str, str],
                      timeout: float) -> subprocess.CompletedProcess[str]:
-    """Run `python3 worktrees.py ...` in a forked child instead of a new interpreter.
+    """Run worktrees.main in a child with the script's startup settings."""
+    no_bytecode = arguments[:1] == ["-B"]
+    argv = arguments[1:] if no_bytecode else arguments
 
-    The child gets the process folder of a new interpreter and the changes of the script's own start.
-    """
     def prepare() -> None:
         tmp_sweep.PROC_DIR = NEW_INTERPRETER_PROC_DIR
-        if "--dry-run" in arguments:
+        if no_bytecode or "--dry-run" in argv:
             sys.dont_write_bytecode = True
+        if "--dry-run" in argv:
             _ = os.environ.pop("CONF_READ_LOG", None)
 
-    return forked_main(worktrees.main, arguments, environment, folder, timeout=timeout, prepare=prepare)
+    return forked_main(worktrees.main, argv, environment, folder, timeout=timeout, prepare=prepare)
 
 
 class SessionTempMoveTests(unittest.TestCase):
@@ -478,7 +479,8 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.state = self.root / "worktrees-state"
         template = type(self).template
         if template is not None:
-            _ = shutil.copytree(template, self.root, symlinks=True)
+            # Copy the helper files, Git metadata, and links in one command.
+            _ = subprocess.run(["cp", "-a", "--", str(template), str(self.root)], check=True)
             self.base = type(self).template_base
         else:
             self.root.mkdir()
@@ -2695,11 +2697,12 @@ class WorktreeLifecycleTests(unittest.TestCase):
         for short in ("awsconfig", "awspage"):
             _ = self.add_linked_tree(main, self.trees / "origin/bob" / short, f"bob-awsrun-{short}")
         queue = self.add_linked_tree(main, self.trees / "origin/queue/holdstart", "queue-holdstart")
+        home = self.add_linked_tree(main, self.trees / "origin/synth/worktree", "synth")
         extras = self.add_linked_tree(main, self.home / "rust/origin_input-modifiers", "extras-input-modifiers")
         unknown = self.add_linked_tree(main, self.home / "rust/origin_input-filters", "extras-input-others")
         dry = self.command(self.root, self.migration_command("--all", "--dry-run"))
         self.assertEqual(dry.returncode, 0, dry.stderr)
-        for folder in (queue, self.trees / "origin/bob/awsconfig", self.trees / "origin/bob/awspage"):
+        for folder in (queue, home, self.trees / "origin/bob/awsconfig", self.trees / "origin/bob/awspage"):
             self.assertIn(f"keep {folder}: already at the destination", dry.stdout)
         new = self.trees / "origin/extras/input-modifiers"
         self.assertIn(f"move {extras} -> {new} | extras | input-modifiers | branch name | retired-unit", dry.stdout)
@@ -4317,14 +4320,20 @@ class WorktreeLifecycleTests(unittest.TestCase):
 
     def test_layout_make_records_names_and_lists_output_with_the_source(self) -> None:
         self.layout_fixture()
-        tree = self.make_layout("demo", "probe")
-        self.assertEqual(tree, self.trees / "origin/demo/probe")
-        self.assertEqual(self.git(tree, "branch", "--show-current"), "demo-probe")
+        for unit, short_name, branch in (("demo", "probe", "demo-probe"),
+                                         ("pulse-shape", "extra", "pulse-shape-extra")):
+            with self.subTest(unit=unit, short_name=short_name):
+                tree = self.make_layout(unit, short_name)
+                self.assertEqual(tree, self.trees / "origin" / unit / short_name)
+                self.assertEqual(self.git(tree, "branch", "--show-current"), branch)
+                output = self.root / "build/origin" / unit / short_name
+                self.assertEqual((tree / "target").readlink(), output)
+                saved = cast(dict[str, object], json.loads(self.record_path(tree).read_text()))
+                self.assertEqual((saved["unit"], saved["short_name"], saved["output"]),
+                                 (unit, short_name, str(output)))
+                self.assertEqual((saved["owner"], saved["merge_branch"]), ("fixture-unit", "integration"))
+        tree = self.trees / "origin/demo/probe"
         output = self.root / "build/origin/demo/probe"
-        self.assertEqual((tree / "target").readlink(), output)
-        saved = cast(dict[str, object], json.loads(self.record_path(tree).read_text()))
-        self.assertEqual((saved["unit"], saved["short_name"], saved["output"]), ("demo", "probe", str(output)))
-        self.assertEqual((saved["owner"], saved["merge_branch"]), ("fixture-unit", "integration"))
         _ = (output / "artifact").write_text("output")
         with output.with_suffix(".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -4538,7 +4547,11 @@ raise SystemExit(2)
                     _ = source_rc.write_bytes(b"export FIXTURE=modified\n" if name == "different" else original)
                 _ = log.write_text("")
                 command = [sys.executable, "-B", str(WORKTREES), "make", "origin", "demo", name]
-                result = self.command(self.repository, command)
+                # Check the script start in the equal case. The other cases check the direnv behavior.
+                if name == "equal":
+                    result = self.command(self.repository, command)
+                else:
+                    result = forked_worktrees(command[1:], self.repository, self.environment, timeout=20)
                 if name in {"source-symlink", "checkout-symlink"}:
                     _ = self.git(source, "restore", source_rc.name)
                 tree = self.trees / "origin/demo" / name
@@ -4664,6 +4677,36 @@ raise SystemExit(2)
             self.assertFalse(os.path.lexists(self.trees / "origin/demo/taken"))
             kept = worktrees.make("origin", "demo", "kept", source)
         self.assertEqual(self.git(kept, "branch", "--show-current"), "demo-kept")
+
+    def commit_and_remove(self, tree: Path, repository: Path) -> str:
+        _ = (tree / "work.txt").write_text("branch work")
+        _ = self.git(tree, "add", "work.txt")
+        _ = self.git(tree, "commit", "-q", "-m", "Branch work")
+        moved = self.git(tree, "rev-parse", "HEAD")
+        _ = self.git(repository, "worktree", "remove", "--force", str(tree))
+        self.assertFalse(os.path.lexists(tree))
+        return moved
+
+    def test_make_again_after_removal_keeps_the_moved_branch(self) -> None:
+        self.layout_fixture()
+        tree = self.make_layout("demo", "probe")
+        moved = self.commit_and_remove(tree, self.home / "rust/origin")
+
+        self.assertEqual(self.make_layout("demo", "probe"), tree)
+
+        self.assertEqual(self.git(tree, "branch", "--show-current"), "demo-probe")
+        self.assertEqual(self.git(tree, "rev-parse", "HEAD"), moved)
+        self.assertEqual((tree / "work.txt").read_text(), "branch work")
+        self.assertEqual(worktree_records.read_record(self.record_path(tree)).base, moved)
+
+    def test_frozen_make_again_refuses_a_moved_branch(self) -> None:
+        self.layout_fixture()
+        source = worktrees.FrozenWorktreeSource(self.repository, self.base)
+        with patch.dict(os.environ, self.environment, clear=True):
+            tree = worktrees.make("origin", "demo", "frozen", source)
+            _ = self.commit_and_remove(tree, self.repository)
+            with self.assertRaisesRegex(ValueError, "the saved worktree branch changed"):
+                _ = worktrees.make("origin", "demo", "frozen", source)
 
     def test_remove_keeps_the_checkout_and_output_when_mounts_cannot_be_verified(self) -> None:
         self.layout_fixture()
@@ -5050,6 +5093,13 @@ raise SystemExit(2)
         self.assertEqual((self.merge_tree / "code.txt").read_text(), "cherry-picked\n")
         self.assertTrue(tree.is_dir())
         self.assertTrue(self.record_path(tree).is_file())
+        _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+        _ = self.git(self.repository, "worktree", "remove", str(tree))
+        before = self.repository_state()
+        self.assertEqual(self.finish_landed(),
+                         [{"kind": "Kept", "path": str(tree),
+                           "detail": f"{branch}: work has not reached main (local, origin): {checkpoint}"}])
+        self.assertEqual(self.repository_state(), before)
 
     def test_allow_existing_reuses_unrecorded_checkouts_without_adoption(self) -> None:
         self.layout_fixture()
@@ -5312,7 +5362,7 @@ raise SystemExit(2)
     def test_landed_cleanup_waits_for_manual_removal_before_finishing_git_records(self) -> None:
         tree, branch = self.trees / "partial", "partial"
         self.make(tree, branch)
-        _ = self.commit(tree, "code.txt", "landed work\n")
+        tip = self.commit(tree, "code.txt", "landed work\n")
         self.publish(tree, branch)
         self.land(branch)
         record = self.record_path(tree).read_bytes()
@@ -5324,8 +5374,111 @@ raise SystemExit(2)
         self.assertEqual(self.repository_state(), before)
 
         _ = self.git(self.repository, "worktree", "remove", str(tree))
+        removed = self.repository_state()
+        self.assertEqual(self.finish_landed(),
+                         [{"kind": "Kept", "path": str(tree),
+                           "detail": f"{branch}: work has not reached main (local, origin): {tip}"}])
+        self.assertEqual(self.repository_state(), removed)
+        _ = self.git(self.merge_tree, "push", "origin", "integration:main")
         self.assertEqual(self.finish_landed(), [{"kind": "Ended", "path": str(tree), "detail": branch}])
         self.assert_ended(tree, branch)
+
+    def test_absent_worktree_keeps_a_unit_branch_and_plan_only_commits(self) -> None:
+        for case in ("parked unit", "remote unit", "plan-only", "push-only tip", "replacement record", "concurrent make"):
+            with self.subTest(case=case):
+                if case != "parked unit":
+                    self.setUp()
+                tree, branch = self.trees / "work", "work"
+                self.make(tree, branch)
+                tip = self.commit(tree, "code.txt", "landed work\n")
+                self.publish(tree, branch)
+                self.land(branch)
+                _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+                if case in ("replacement record", "concurrent make"):
+                    _ = self.git(self.repository, "worktree", "remove", str(tree))
+                    self.check_worktree_change_before_cleanup(tree, branch, tip, reopen=case == "concurrent make")
+                    continue
+                push_origin: Path | None = None
+                push_tip = ""
+                if case == "parked unit":
+                    with patch.dict(os.environ, self.environment, clear=True):
+                        unit, = staff.snapshot().find(kind="unit")
+                        parked = staff.RemovedWorktree(socket.gethostname().split(".", 1)[0],
+                                                       self.root / "parked-unit", staff.ParkedBranch(branch))
+                        _ = staff.set_worktree(unit.id, parked, expected=unit.worktree)
+                    reason = "fixture-unit uses this unit branch"
+                elif case == "remote unit":
+                    unit_tree = self.root / "remote-unit"
+                    remote_state = self.root / "remote-records"
+                    _ = self.git(self.root, "clone", "-b", branch, str(self.origin), str(unit_tree))
+                    _ = self.git(unit_tree, "switch", "-c", "different-branch")
+                    with patch.dict(os.environ, {**self.environment, "WORKTREES_STATE_DIR": str(remote_state)},
+                                    clear=True):
+                        unit, = staff.snapshot().find(kind="unit")
+                        _ = staff.set_worktree(unit.id, staff.PresentWorktree(remote.other_machine(), unit_tree),
+                                               expected=unit.worktree)
+                        worktrees.write_record(worktrees.new_record(unit_tree, branch, unit_tree, self.base,
+                                                                   unit.name, "integration"))
+                    bin_dir = self.root / "bin"
+                    bin_dir.mkdir()
+                    ssh = bin_dir / "ssh"
+                    _ = ssh.write_text("#!/bin/sh\nexport WORKTREES_STATE_DIR=" + shlex.quote(str(remote_state))
+                                       + '\nexec /bin/sh -c "$4"\n')
+                    ssh.chmod(0o755)
+                    self.environment["PATH"] = str(bin_dir) + os.pathsep + self.environment["PATH"]
+                    reason = "fixture-unit uses this unit branch"
+                elif case == "plan-only":
+                    tip = self.commit(tree, "docs/plans/phase.md", "# Completed phase\n")
+                    self.publish(tree, branch)
+                    reason = f"{branch}: work has not reached main (local, origin): {tip}"
+                else:
+                    push_origin = self.root / "push.git"
+                    _ = self.git(self.root, "init", "--bare", str(push_origin))
+                    writer = self.root / "writer"
+                    _ = self.git(self.root, "clone", "-b", branch, str(self.origin), str(writer))
+                    push_tip = self.commit(writer, "push-only.txt", "Work only at the push URL.\n")
+                    _ = self.git(writer, "push", str(push_origin), branch)
+                    _ = self.git(self.origin, "update-ref", "-d", f"refs/heads/{branch}")
+                    _ = self.git(self.repository, "remote", "set-url", "--push", "origin", str(push_origin))
+                    reason = f"{branch}: work has not reached main (push URL): {push_tip}"
+                _ = self.git(self.repository, "worktree", "remove", str(tree))
+                before = self.repository_state()
+                self.assertEqual(self.finish_landed(), [{"kind": "Kept", "path": str(tree), "detail": reason}])
+                self.assertEqual(self.repository_state(), before)
+                if push_origin is not None:
+                    self.assertEqual(self.git(push_origin, "rev-parse", f"refs/heads/{branch}"), push_tip)
+
+    def check_worktree_change_before_cleanup(self, tree: Path, branch: str, tip: str, *, reopen: bool) -> None:
+        lock = worktrees.move_lock
+        other = tree.with_name("reopened")
+        with patch.dict(os.environ, self.environment, clear=True):
+            prior = worktrees.read_record(self.record_path(tree))
+            replacement = replace(prior, owner="replacement")
+
+            @contextmanager
+            def lock_for_cleanup() -> Generator[None]:
+                if reopen:
+                    with patch.object(worktrees, "move_lock", lock):
+                        _ = worktrees.create_checkout(
+                            other, self.repository, build_folders.ExistingWorktreeBranch(branch),
+                            worktree_records.UnassignedOutput(), owner=prior.owner, merge_branch=prior.merge_branch)
+                else:
+                    with lock():
+                        worktrees.write_record(replacement)
+                with lock():
+                    yield
+
+            with patch.object(worktrees, "move_lock", lock_for_cleanup):
+                result, = worktrees.end_landed(self.repository, "integration")
+            if reopen:
+                self.assertEqual(result, worktrees.Kept(tree, f"worktree {other} uses this branch"))
+                self.assertEqual(self.git(self.repository, "rev-parse", f"refs/heads/{branch}"), tip)
+                self.assertEqual(self.git(other, "symbolic-ref", "HEAD"), f"refs/heads/{branch}")
+                self.assertEqual(worktrees.read_record(self.record_path(tree)), prior)
+                self.assertEqual(worktrees.read_record(self.record_path(other)).branch, branch)
+            else:
+                self.assertEqual(result, worktrees.Kept(tree, "the worktree record changed during cleanup"))
+                self.assertEqual(worktrees.read_record(self.record_path(tree)), replacement)
 
 
 if __name__ == "__main__":

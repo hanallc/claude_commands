@@ -34,7 +34,9 @@ The unit word names the unit. Use a unit word for only one active unit. A new un
 
 A short name is one nonempty path component. It must contain a character other than an ASCII digit. The tool refuses `.`, `..`, slashes, and NUL characters. A short name must be free within its repo and unit. A copy number is a positive decimal integer without leading zeroes.
 
-A new unit or style production uses `worktree` as its main short name. The branch is `<unit>-worktree`.
+A new unit uses `worktree` as its main short name and the unit name as its main branch.
+Existing units keep their recorded branches.
+A style production uses `worktree` as its main short name and `<style>-worktree` as its standalone branch.
 
 ## Worktree commands
 

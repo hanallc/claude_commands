@@ -30,7 +30,7 @@ from scripts.lib import atomic_file, conf
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production import (
-    investigation, issues, producer_map, proposal_issue, record_store, staff, unrouted_alert, update_registration,
+    investigation, issues, proposal_issue, record_store, staff, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
 from scripts.production.production_doc import WRAPPED, Refusal
@@ -1311,6 +1311,8 @@ class ListFilingUnavailable:
 def _list_filing_producer(member: staff.StaffRow, members: staff.StaffSnapshot
                          ) -> staff.StaffRow | ListFilingUnavailable:
     """Use the nearest map row or producer on the owner chain without Git recovery."""
+    from scripts.production import producer_map
+
     config = conf.read(producer_map.STEM)
     if not isinstance(config.settings, dict) and config.settings.missing:
         repository = Path(__file__).resolve().parents[2] / "config" / f"{producer_map.STEM}.conf"
@@ -1345,6 +1347,8 @@ def _list_filing_producer(member: staff.StaffRow, members: staff.StaffSnapshot
 
 def _plan_list_filing(assignee: ListCommandAssignee | ListWindowAssignee, recipient: staff.StaffRow,
                       members: staff.StaffSnapshot) -> ListFilingRoute | ListFilingUnavailable:
+    from scripts.production import producer_map
+
     keeper = record_store.list_keeper(conf.read_or_repository("console"), members)
     if keeper is None:
         return ListFilingUnavailable("The List has no active producer.", assignee)
@@ -1368,6 +1372,8 @@ def _plan_list_filing(assignee: ListCommandAssignee | ListWindowAssignee, recipi
 def assigned_member(assignment: new_item_dialog.Assignment, recipient: staff.StaffRow,
                     members: staff.StaffSnapshot) -> staff.StaffRow:
     """Resolve the assignee from the selected producer route."""
+    from scripts.production import producer_map
+
     if isinstance(assignment, new_item_dialog.ProducerAssigns) or assignment.id == recipient.id:
         return recipient
     row = members.rows_by_id.get(assignment.id)
@@ -1596,7 +1602,8 @@ class PageOwners:
 
 
 def _page_owner_is_active(row: staff.StaffRow, members: staff.StaffSnapshot) -> bool:
-    return (row.id not in members.pending_retire and not isinstance(row.exited, staff.Exited)
+    return (not row.awaits_legacy_removal and row.id not in members.pending_retire
+            and not isinstance(row.exited, staff.Exited)
             and not isinstance(row.doc, staff.WrappedDoc) and not isinstance(row.worktree, staff.RemovedWorktree)
             and (row.kind != "showrunner" or isinstance(row.doc, staff.LiveDoc)))
 

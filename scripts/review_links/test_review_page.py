@@ -20,11 +20,12 @@ import tempfile
 import time
 import threading
 from collections.abc import Generator, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta, tzinfo
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, ClassVar, Literal, Self, TextIO, cast
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import atomic_file, conf, conf_reads, urgency
@@ -36,7 +37,7 @@ from pathlib import Path
 from typing import override
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
 from scripts.agents.remote import local_machine
@@ -54,6 +55,7 @@ from scripts.review_links import list_page, send_hold, staff_names, test_change_
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_submissions
 from scripts.review_links.browser_test_support import (
     FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
+    shared_firefox,
 )
 from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.test_review_submissions import PNG
@@ -147,12 +149,31 @@ function showReview(){
  return waitForFixtureRefresh(()=>dispatchEvent(
   new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'})));
 }
-let onSaveRefresh;
+// The trace only adds words to the failure message; it changes no wait and no check.
+const fixtureSaveTrace=[];
+function traceFixtureSave(stage){
+ fixtureSaveTrace.push(Math.round(performance.now())+' '+stage);
+ if(fixtureSaveTrace.length>40) fixtureSaveTrace.shift();
+}
+function fixtureSaveState(){
+ let page;
+ try{page=window.fixtureSavePage?.();}catch(error){page={error:String(error)};}
+ // A timeline far behind now means the frame got no refresh ticks; a pending start means no paint started it.
+ const time=value=>value===null ? null : Math.round(Number(value));
+ const animations=document.getAnimations().map(animation=>({state:animation.playState,pending:animation.pending,
+  start:time(animation.startTime),current:time(animation.currentTime),
+  duration:animation.effect?.getComputedTiming().duration,target:animation.effect?.target?.className || ''}));
+ return JSON.stringify({...page,animations,timeline:time(document.timeline.currentTime),
+  visibility:document.visibilityState,now:Math.round(performance.now()),trace:fixtureSaveTrace});
+}
+let onSaveRefresh,saveRefreshStep=0;
 function nextSaveRefresh(){
+ const step=++saveRefreshStep;
+ traceFixtureSave('arm '+step);
  return new Promise((resolve,reject)=>{
   const timeout=setTimeout(()=>{
    onSaveRefresh=undefined;
-   reject(new Error('The Review save did not request a refresh.'));
+   reject(new Error('The Review save did not request a refresh. Step '+step+': '+fixtureSaveState()));
   },8000);
   onSaveRefresh=refresh=>{
    clearTimeout(timeout);
@@ -161,6 +182,7 @@ function nextSaveRefresh(){
  });
 }
 function refreshAfterSave(pageRefresh){
+ traceFixtureSave('refresh '+(onSaveRefresh ? 'armed' : 'unarmed'));
  const notify=onSaveRefresh;
  onSaveRefresh=undefined;
  if(notify) notify(waitForFixtureRefresh(()=>pageRefresh.refresh(true)));
@@ -246,7 +268,7 @@ def browser_pages(snapshot: review_page.ReviewSnapshot, shows: Sequence[str], *,
     bodies = {key:snapshot.body(key).decode() for key in snapshot.records}
     bridge = r"""
 const fixtureFetch=fetch,fixtureBodies=FIXTURE_BODIES;
-let fixtureVersion=0,fixtureIndexResponse;
+let fixtureVersion=0,fixtureIndexResponse,fixtureSequence;
 window.fetch=async(url,options={})=>{
  if(options.method==='POST') return fixtureFetch(url,options);
  const params=new URL(url,location.href).searchParams;
@@ -261,6 +283,8 @@ window.fetch=async(url,options={})=>{
  const text=await response.text(),page=new DOMParser().parseFromString(text,'text/html');
  const data=page.querySelector('[data-review-index]');
  const facts=pageRefreshFacts(page),version='fixture-'+(++fixtureVersion);
+ const previous=fixtureSequence ?? pageRefreshFacts().sequence;
+ facts.sequence=fixtureSequence=Math.max(facts.sequence,previous+1);
  fixtureIndexResponse={version,index:JSON.parse(data.textContent),facts};
  return {ok:true,json:async()=>fixtureIndexResponse,text:async()=>text};
 };
@@ -269,12 +293,36 @@ window.fetch=async(url,options={})=>{
     script = '<script>' + BODY_READY_SCRIPT + refresh_script + bridge + '</script><script>'
     pages = {show: snapshot.render(show=show).decode().replace('<script>', script, 1) for show in shows}
     if track_refresh:
-        return {show: (page.replace('createPageRefresh(refresh,()=>content.dataset.refreshSeconds)',
-                                    'createPageRefresh(trackFixtureRefresh(refresh),()=>content.dataset.refreshSeconds)')
-                       .replace('if(!pendingSaves.size) void pageRefresh.refresh(true);',
-                                'if(!pendingSaves.size) refreshAfterSave(pageRefresh);'))
+        return {show: _traced_saves(page.replace('createPageRefresh(refresh,()=>content.dataset.refreshSeconds)',
+                                                 'createPageRefresh(trackFixtureRefresh(refresh),()=>content.dataset.refreshSeconds)')
+                                    .replace('if(!pendingSaves.size) void pageRefresh.refresh(true);',
+                                             "traceFixtureSave('settled saves='+pendingSaves.size);"
+                                             + 'if(!pendingSaves.size) refreshAfterSave(pageRefresh);'))
                 for show, page in pages.items()}
     return pages
+
+
+# Each mark records one save stage for the failure message of nextSaveRefresh.
+SAVE_STAGE_MARKS = {
+    'const pendingSaves=new Map(),recovering=new Map();':
+        'const pendingSaves=new Map(),recovering=new Map();'
+        + 'window.fixtureSavePage=()=>({saves:pendingSaves.size,rowMotion:view.hasActiveRowAnimations});',
+    'await saved(result);': "traceFixtureSave('saved start');await saved(result);traceFixtureSave('saved end');",
+    'await finished(conflict);':
+        "traceFixtureSave('finished start');await finished(conflict);traceFixtureSave('finished end');",
+    "if(outcome==='later') await afterRowAnimations(applySaved);":
+        "if(outcome==='later'){traceFixtureSave('later wait');await afterRowAnimations(applySaved);"
+        + "traceFixtureSave('later applied');}",
+}
+
+
+def _traced_saves(page: str) -> str:
+    """Add the save stage marks; each page anchor must occur once."""
+    for anchor, marked in SAVE_STAGE_MARKS.items():
+        if page.count(anchor) != 1:
+            raise AssertionError(f'The save stage anchor is not unique in the page: {anchor}')
+        page = page.replace(anchor, marked)
+    return page
 
 
 class ReviewPageTests(unittest.TestCase):
@@ -331,6 +379,7 @@ class ReviewPageTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.enterContext(accepting_console_text())
+        _ = self.enterContext(fsync_skipped())
         self.fixture = test_change_page.ChangePageTests('runTest')
         self.addCleanup(self.fixture.doCleanups)
         self.fixture.set_up_review(changes=3)
@@ -3330,6 +3379,18 @@ function installCardTransport(view){
                 saves=True, end=EXPIRE_SAVE), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_an_open_page_reloads_after_rollback_to_a_script_without_snapshot_order(self) -> None:
+        markup = browser_markup(self.root).replace('<body>', '<body style="min-height:1800px">', 1)
+        older = r"""(url,options)=>{
+ const query=new URL(url,location.href).searchParams;
+ if(!query.has('version') || query.has('index') || query.has('body')) return undefined;
+ const {sequence,generation,...facts}=pageRefreshFacts();
+ return Promise.resolve(Response.json({version:'older-rows',script:'older-script',facts}));
+}"""
+        self.assertEqual(newer_script_reload_results(markup, newer=older, holds=False, start='',
+                                                     place="scrollTo({top:120,behavior:'instant'});"), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_review_ask_keeps_later_edits_and_ignores_a_response_after_reopen(self) -> None:
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         validating = replace(change, state=review_items.ReviewState.VALIDATING, actions=('question',))
@@ -3995,7 +4056,7 @@ function installCardTransport(view){
         results: list[list[str]] = []
         requested_bodies: list[str] = []
         complete = threading.Event()
-        current = [initial]
+        current = [(initial, initial.sequence)]
         with patch.object(review_items,'read',return_value=[
                 replace(item,title='A newer summary') if item.key=='page-owner/C4' else item
                 for item in changed]):
@@ -4014,6 +4075,14 @@ function installCardTransport(view){
         with patch.object(review_items, 'read', return_value=[
                 item for item in revised_again.records.values() if item.key != 'page-owner/C6']):
             deleted = review_page.build_snapshot(self.root)
+        transitions = {
+            '/advance': fresh,
+            '/advance-again': newer,
+            '/resolve-conflict': accepted,
+            '/revise-conflict': revised,
+            '/revise-conflict-again': revised_again,
+            '/remove-conflict': deleted,
+        }
         probe = (probe.replace('WAIT_FOR_BROWSER_STATE', WAIT_FOR_BROWSER_STATE)
                  .replace('DRAFT_KEY', json.dumps(key)).replace('EXPECTED_TOKEN', json.dumps(expected_token))
                  .replace('EXPECTED_REVISION', json.dumps(expected_revision))
@@ -4047,27 +4116,12 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
             def do_GET(self) -> None:
                 route=urlsplit(self.path)
                 fields=parse_qs(route.query)
-                snapshot=current[0]
+                snapshot, sequence = current[0]
                 content_type='text/html; charset=utf-8'
-                if route.path=='/advance':
-                    current[0]=fresh
-                    body=b''
-                elif route.path=='/advance-again':
-                    current[0]=newer
-                    body=b''
-                elif route.path=='/resolve-conflict':
-                    current[0]=accepted
-                    body=b''
-                elif route.path=='/revise-conflict':
-                    current[0]=revised
-                    body=b''
-                elif route.path=='/revise-conflict-again':
-                    current[0]=revised_again
+                if next_snapshot := transitions.get(route.path):
+                    current[0] = (next_snapshot, sequence + 1)
                     body=b''
                 elif route.path=='/stall-conflict':
-                    body=b''
-                elif route.path=='/remove-conflict':
-                    current[0]=deleted
                     body=b''
                 elif route.path=='/reset-counts':
                     counts.update(version=0,index=0)
@@ -4080,11 +4134,14 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
                     body=snapshot.body(fields['body'][0])
                 elif 'index' in fields:
                     counts['index']+=1
-                    body=snapshot.index_response()
+                    payload = cast(dict[str, object], json.loads(snapshot.index_response()))
+                    payload['facts'] = {**snapshot.facts(), 'sequence': sequence}
+                    body=json.dumps(payload).encode()
                     content_type='application/json'
                 elif 'version' in fields:
                     counts['version']+=1
-                    body=json.dumps({'version':snapshot.version,'facts':snapshot.facts()}).encode()
+                    facts = {**snapshot.facts(), 'sequence': sequence}
+                    body=json.dumps({'version':snapshot.version,'facts':facts}).encode()
                     content_type='application/json'
                 else:
                     body=markup.encode()
@@ -4121,6 +4178,163 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
         return built.render(show='all').decode(), {
             'version': built.version, 'facts': built.facts(), 'index': built.index_response().decode(),
             'bodies': {key: built.body(key).decode() for key in built.records}}
+
+    def studio_card_refresh_probe(self, steps: str) -> None:
+        key = self.change_with_unread_answer()
+        snapshot = review_page.build_snapshot(self.root)
+        card = snapshot.body(key, view=review_page.ReviewBodyView.CARD)
+        revision = re.search(rb'name="revision" value="([^"]+)"', card)
+        self.assertIsNotNone(revision)
+        assert revision is not None
+        fresh = card.replace(revision[0], b'name="revision" value="fresh-revision"', 1)
+        probe = r"""<div data-list-review-dialog><iframe style="width:960px;height:800px"></iframe></div><script>
+(async()=>{
+ const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
+ const frame=document.querySelector('iframe');
+ const loaded=new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+ frame.src='/reload';
+ await loaded;
+ const win=frame.contentWindow,doc=frame.contentDocument;
+ const form=()=>doc.querySelector('[data-review-form]');
+ const original=form(),field=original.elements.feedback,revision=()=>form().elements.revision.value;
+ const show=doc.querySelector('[data-show-record-updates]');
+ const fresh=()=>new win.Response(FRESH_CARD);
+ const refresh=()=>win.dispatchEvent(new win.MessageEvent('message',
+  {source:window,origin:location.origin,data:'console-shown'}));
+ const frames=()=>new Promise(resolve=>win.requestAnimationFrame(()=>win.requestAnimationFrame(resolve)));
+ WAIT_FOR_BROWSER_STATE
+ win.matchMedia=()=>({matches:true});
+ try{
+STEPS
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        probe = probe.replace("WAIT_FOR_BROWSER_STATE", WAIT_FOR_BROWSER_STATE).replace("STEPS", steps)
+        probe = probe.replace("FRESH_CARD", json.dumps(fresh.decode()).replace('</', '<\\/'))
+        self.assertEqual(self.firefox_probe_results(probe.encode(), reload_page=card), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_studio_refresh_keeps_the_pending_show_updates_action(self) -> None:
+        self.studio_card_refresh_probe(r"""
+ const url=win.location.href;
+ let reads=0;
+ win.fetch=(target,options)=>{
+  if(options?.method==='POST') return Promise.resolve(win.Response.json({reason:'The item changed.'},{status:409}));
+  if(target===url){reads++;return Promise.resolve(fresh());}
+  throw new Error('Unexpected request '+target);
+ };
+ original.requestSubmit(original.querySelector('[value="works"]'));
+ await until(()=>!show.hidden && !original.dataset.sending,'Show updates',doc.body);
+ refresh();
+ await frames();
+ if(reads!==1 || form()!==original || show.hidden)
+  throw new Error('The refresh replaced the form while Show updates was pending.');
+ show.click();
+ await until(()=>show.hidden,'the accepted revision',doc.body);
+ check(revision()==='fresh-revision','Show updates applies the replacement.');
+""")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_studio_waits_to_apply_a_refresh_while_the_user_types(self) -> None:
+        self.studio_card_refresh_probe(r"""
+ const reply=Promise.withResolvers();
+ let reads=0;
+ win.fetch=()=>{reads++;return reply.promise;};
+ field.focus();
+ refresh();
+ field.value='Keep my words.';
+ field.dispatchEvent(new win.InputEvent('input',{bubbles:true,data:'.',inputType:'insertText'}));
+ const typed=performance.now();
+ reply.resolve(fresh());
+ await frames();
+ check(reads===1 && form()===original,'The response waits while the user types.');
+ await until(()=>revision()==='fresh-revision' && !form().dataset.sending,'the fresh card',doc.body);
+ check(performance.now()-typed>=1900,'The form waits for the typing delay.');
+ check(form().elements.feedback.value==='Keep my words.','The new form keeps the draft.');
+""")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_studio_defers_refresh_until_the_later_picker_closes(self) -> None:
+        self.studio_card_refresh_probe(r"""
+ const reply=Promise.withResolvers();
+ let reads=0;
+ win.fetch=()=>++reads===1 ? reply.promise : Promise.resolve(fresh());
+ refresh();
+ const toggle=original.querySelector('[data-later-toggle]');
+ toggle.click();
+ const picker=original.querySelector('[data-later-menu]');
+ picker.querySelector('[data-later-choose]').click();
+ const time=picker.querySelector('[data-later-time]');
+ time.value='14:';
+ time.dispatchEvent(new win.Event('input',{bubbles:true}));
+ reply.resolve(fresh());
+ await frames();
+ if(form()!==original || picker.hidden || time.value!=='14:')
+  throw new Error('The refresh replaced the open picker or changed its partial time.');
+ win.matchMedia=()=>({matches:false});
+ const oldCard=original.closest('article'),animate=oldCard.animate.bind(oldCard);
+ let fades=0;
+ oldCard.animate=(...args)=>{fades++;return animate(...args);};
+ toggle.click();
+ await until(()=>revision()==='fresh-revision','the refresh after the picker closes',doc.body);
+ check(reads===2,'Closing the picker reads the current card.');
+ check(fades===0,'Automatic replacement leaves no fade that can block typing.');
+""")
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_review_snapshot_sequence_accepts_a_clock_rollback(self) -> None:
+        key = self.change_with_unread_answer()
+        record = replace(next(item for item in review_items.read(self.root) if item.key == key), key='change-1')
+        page, initial = self.browser_snapshot([record])
+        with patch.object(time, 'time', return_value=time.time() - 60):
+            _, fresh = self.browser_snapshot([])
+        steps = r"""
+ const content=document.querySelector('[data-review]');
+ check(snapshots.fresh.facts.readAt<snapshots.initial.facts.readAt,'The server clock moves backward.');
+ refresh();
+ await until(()=>content.dataset.version===snapshots.fresh.version,'the new snapshot after clock rollback');
+ check(!row(1),'The new snapshot removes the row.');
+"""
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
+            page, {'initial': initial, 'fresh': fresh}, steps)), [[]])
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        first = cache.get()
+        after = cache.publish_item(first, key, review_page.ReviewRecordNotPublished(), first.members)
+        self.assertGreater(after.sequence, first.sequence)
+        self.assertEqual(after.read_at, first.read_at)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_ignores_a_snapshot_older_than_the_saved_review(self) -> None:
+        key = self.change_with_unread_answer()
+        record = next(item for item in review_items.read(self.root) if item.key == key)
+        record = replace(record, key='change-1')
+        page, initial = self.browser_snapshot([record])
+        _, fresh = self.browser_snapshot([])
+        steps = r"""
+  const content=document.querySelector('[data-review]'),pageFetch=window.fetch;
+  const olderReply=Promise.withResolvers();
+  window.fetch=async(url,options={})=>{
+   if(options.method==='POST')
+    return Response.json({answer:'read',words_saved:true,state:'Done',detail_closed:true});
+   const response=await pageFetch(url,options);
+   if(shown==='initial' && new URL(url,location.href).searchParams.get('version')==='1') olderReply.resolve();
+   return response;
+  };
+  row(1).querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row(1));
+  check(row(1).dataset.unreadAnswer==='true','The row starts with an unread answer.');
+  shown='fresh';
+  form.querySelector('[value="read"]').click();
+  await until(()=>content.dataset.version===snapshots.fresh.version,'the snapshot without the saved row');
+  shown='initial';
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await olderReply.promise;
+  await nextFrame(4);
+  check(content.dataset.version===snapshots.fresh.version && !row(1),'The older snapshot cannot restore the unread answer.');
+"""
+        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(
+            page, {'initial': initial, 'fresh': fresh}, steps)), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_loads_the_new_card_before_or_after_the_index(self) -> None:
@@ -5117,16 +5331,36 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
 
     def run_browser_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
                           route: str = '/') -> None:
+        self.run_probe_with_tab(handler, complete, route, self.firefox_commands)
+
+    @staticmethod
+    @contextmanager
+    def open_single_origin_tab(destination: str) -> Generator[Callable[..., object]]:
+        browser = shared_firefox()
+        with browser.single_origin_page(destination, 1600, 1100):
+            def command(name: str, **parameters: object) -> object:
+                return browser.command(name, parameters)
+
+            yield command
+
+    def run_single_origin_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
+                                route: str) -> None:
+        self.run_probe_with_tab(handler, complete, route, self.open_single_origin_tab)
+
+    def run_probe_with_tab(
+        self, handler: type[BaseHTTPRequestHandler], complete: threading.Event, route: str,
+        open_tab: Callable[[str], AbstractContextManager[Callable[..., object]]],
+    ) -> None:
         with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
             thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
             thread.start()
             try:
-                with self.firefox_commands(f'http://127.0.0.1:{server.server_port}{route}') as command:
+                with open_tab(f'http://127.0.0.1:{server.server_port}{route}') as command:
                     if not complete.wait(TEST_HANG_GUARD_SECS):
                         try:
                             state = command('WebDriver:ExecuteScript', args=[], script=
                                 'return {visibilityState:document.visibilityState, hasFocus:document.hasFocus()};')
-                        except (AssertionError, OSError) as error:
+                        except (AssertionError, OSError, RuntimeError) as error:
                             state = f'unavailable ({error})'
                         self.fail(f'The browser did not post the probe result. Page state {state!r}.')
             finally:
@@ -5137,6 +5371,14 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
     def firefox_probe_results(self, page: bytes, *, width: int | None = None,
                               reload_page: bytes = b'', image: bytes = b'',
                               legacy_pages: Mapping[str, bytes] | None = None) -> list[list[str]]:
+        return self.probe_results(self.run_browser_probe, page, width=width, reload_page=reload_page,
+                                  image=image, legacy_pages=legacy_pages)
+
+    def probe_results(
+        self, run_probe: Callable[[type[BaseHTTPRequestHandler], threading.Event, str], None], page: bytes, *,
+        width: int | None = None, reload_page: bytes = b'', image: bytes = b'',
+        legacy_pages: Mapping[str, bytes] | None = None,
+    ) -> list[list[str]]:
         results: list[list[str]] = []
         complete = threading.Event()
         frame = b'<iframe src="/accounts"></iframe>' if width is None else (
@@ -5178,7 +5420,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        self.run_browser_probe(Probe, complete)
+        run_probe(Probe, complete, '/')
         return results
 
     def test_reader_projects_states_without_copying_the_records(self) -> None:
@@ -5198,6 +5440,15 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         self.assertEqual(states[f'investigation/{waiting.owner}/{waiting.id}'],review_items.ReviewState.WAITING)
         _ = investigation.mark_read(ready.owner,ready.id)
         self.assertEqual(next(item.state for item in review_items.read(self.root) if item.key.endswith('/'+ready.id)),review_items.ReviewState.DONE)
+
+    def test_an_owner_without_a_staff_row_shows_a_name_and_never_the_id(self) -> None:
+        missing = staff.StaffId(str(uuid5(NAMESPACE_URL, "review-owner-without-row")))
+        filed = investigation.file(missing, "Review save failed", "Review save failed",
+                                   waiting_why="morty answers this", kind=investigation.InvestigationKind.BUG)
+        item = next(item for item in review_items.read(self.root) if item.key == f"investigation/{missing}/{filed.id}")
+        self.assertEqual(review_page.owner_name(item, staff.snapshot()), review_items.OWNER_UNAVAILABLE)
+        self.assertEqual(item.id, f"{staff.NAME_UNAVAILABLE}/{filed.id}")
+        self.assertIn(review_items.OWNER_UNAVAILABLE, review_page.render(self.root).decode())
 
     def test_reader_retains_questions_without_an_owner(self) -> None:
         key = self.question()
@@ -5556,7 +5807,8 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   check(count('open')===2 && rows().length===2 && count('Done')===1,'The initial counts match the rows.');
   detail(KEY).querySelector('[value=done]').click();
   const notice=()=>review().querySelector('[data-hidden-action-status]').textContent;
-  await until(()=>notice()==='Saved: Done','the saved notice');
+  await until(()=>!row(KEY) && count('Done')===2,'the saved Done');
+  check(!notice(),'Done shows no second message beside the fading Undo message.');
   check(!row(KEY) && count('open')===1 && rows().length===1,'Open loses the completed action and its count.');
   chip('Done').click();
   check(count('Done')===2 && rows().length===2 && row(KEY)?.dataset.state==='Done' && row(COMPLETED),
@@ -10216,7 +10468,8 @@ window.fetch=async(url)=>{
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>'''
-        self.assertEqual(self.firefox_probe_results(markup.replace(b'</body>', probe.encode() + b'</body>')), [[]])
+        page = markup.replace(b'</body>', probe.encode() + b'</body>')
+        self.assertEqual(self.probe_results(self.run_single_origin_probe, page), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_clears_the_review_save_notice(self) -> None:
@@ -10583,6 +10836,56 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  }catch(error){failures.push(String(error));}
  clearTimeout(guard);
  window.fetch=realFetch;
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""".replace('__RELEASE_GRACE_SECONDS__', str(send_hold.RELEASE_GRACE_SECONDS))
+        html = '<!doctype html><html><body><script>' + page_frame.HELD_SEND_SCRIPT + '</script>' + probe + '</body></html>'
+        self.assertEqual(firefox_probe_results(html.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_held_save_reads_after_the_grace_period_when_the_countdown_ends_early(self) -> None:
+        # A busy page can start the Undo countdown at an older frame time, so the countdown ends early.
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ // The Undo toast shows in the top window, so its countdown uses that window's animate.
+ const view=window.top,realFetch=window.fetch,realAnimate=view.Element.prototype.animate;
+ const hold='e'.repeat(24),undoSeconds=.4,earlyMs=300;
+ let releaseDueAt,readStarted,moved=0;
+ view.Element.prototype.animate=function(keyframes,options){
+  const animation=realAnimate.call(this,keyframes,options);
+  if(options?.duration===undoSeconds*1000){
+   animation.startTime=view.document.timeline.currentTime-earlyMs;
+   moved++;
+  }
+  return animation;
+ };
+ window.fetch=async(url,options)=>{
+  if(url==='/save'){
+   releaseDueAt=performance.now()+(undoSeconds+__RELEASE_GRACE_SECONDS__)*1000;
+   return Response.json({hold,seconds:undoSeconds},{status:202,headers:{'X-Send-Hold':'held'}});
+  }
+  readStarted=performance.now();
+  return new Promise((resolve,reject)=>{
+   const ready=setTimeout(()=>resolve(Response.json({saved:true})),Math.max(0,releaseDueAt-readStarted)+200);
+   options.signal?.addEventListener('abort',()=>{
+    clearTimeout(ready);
+    reject(options.signal.reason);
+   },{once:true});
+  });
+ };
+ let guard;
+ try{
+  const response=await Promise.race([
+   heldFetch('/save',{method:'POST',body:'Early countdown',requestTimeoutSeconds:1}),
+   new Promise((_,reject)=>{guard=setTimeout(()=>reject(new Error('The result wait did not end.')),3200);}),
+  ]);
+  check((await response.json()).saved,'The page reads the saved result.');
+  check(moved>0,'The probe starts the Undo countdown early.');
+  check(readStarted>=releaseDueAt,'The result read starts after the server grace period.');
+ }catch(error){failures.push(String(error));}
+ clearTimeout(guard);
+ window.fetch=realFetch;view.Element.prototype.animate=realAnimate;
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>""".replace('__RELEASE_GRACE_SECONDS__', str(send_hold.RELEASE_GRACE_SECONDS))
@@ -10970,7 +11273,8 @@ window.fetch=async(url,options)=>{
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
-        self.assertEqual(self.firefox_probe_results(markup.replace('</body>', probe+'</body>').encode()), [[]])
+        page = markup.replace('</body>', probe+'</body>').encode()
+        self.assertEqual(self.probe_results(self.run_single_origin_probe, page), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_saved_card_keeps_its_place_when_sorted_by_state(self) -> None:
@@ -11009,7 +11313,9 @@ window.fetch=async(url,options)=>{
  check(scrollY>innerHeight && !current() && copy(panel),'Scrolling away preserves the first fade.');
  firstExit.finish();await firstExit.finished;await nextFrame(2);
  check(!current() && !copy(panel),'The first fade ends while the row is outside the window.');
- scrollTo({top:0,behavior:'instant'});await nextFrame(2);
+ scrollTo({top:0,behavior:'instant'});
+ // The list mounts rows on its scroll event, which can come some frames late under load.
+ for(let frame=0;frame<120 && !current();frame++) await nextFrame(1);
  const remounted=current();
  if(!remounted || remounted===row) throw new Error('The pending row must mount again.');
  const form=await readyReviewCard(remounted);
@@ -11728,6 +12034,8 @@ void fetch('/results',{method:'POST',body:JSON.stringify(hidden && review.datase
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_filters_single_card_refresh_drafts_and_saved_row_removal(self) -> None:
+        # A red shows the full step and page state; the default diff limit cut them at 644 characters.
+        self.maxDiff = None
         question_key = self.question()
         question_item = next(item for item in review_items.read(self.root) if item.key == question_key)
         assert isinstance(question_item.source, review_items.QuestionSource)
@@ -11999,7 +12307,8 @@ window.fetch=async(_url,options={})=>{
   const laterResponse=holdPost();
   week.click();
   check(laterMenu.hidden && window.posts.length===laterPosts+1,'One click after midnight submits Later');
-  Date.now=chooserNow;
+  // The clock runs on from the fixture night, so the Monday deadline stays ahead on any real date.
+  const laterClicked=chooserNow();Date.now=()=>Date.parse('2026-11-23T05:01:00Z')+chooserNow()-laterClicked;
   check(leavingNow(fresh),'Later starts the departure before the response');
   check(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent==='0' &&
     filterControl.ownerId(selectedOwner())===retained.owner,'Later updates the count and keeps the owner while the request runs');
@@ -12341,7 +12650,7 @@ window.fetch=async()=>({headers:new Headers(),ok:true,text:async()=>MARKUP});
     def test_review_uses_the_shared_status_with_the_real_loader(self) -> None:
         _ = self.question()
         _ = self.investigation()
-        assert_status_states(self, browser_markup(self.root), 15, run_probe=self.run_browser_probe)
+        assert_status_states(self, browser_markup(self.root), 15, run_probe=self.run_single_origin_probe)
 
 
 if __name__ == '__main__':

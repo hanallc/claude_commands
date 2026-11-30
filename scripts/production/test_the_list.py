@@ -34,6 +34,7 @@ from scripts.lib import atomic_file, conf, main_publish, operation_deadline
 from scripts.message import send_result, session_send
 from scripts.notify import review
 from scripts.production import change_review, delivery_state, go_notice, investigation, list_exchange, record_store, repeat_rule, session_pane, staff, the_list, update_registration
+from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
 from scripts.review_links import change_page, go_ledger, list_page, new_item_dialog, question_record, review_items, review_submissions
 
@@ -522,6 +523,23 @@ class TheListTests(unittest.TestCase):
         item = replace(item, log=(*item.log, the_list.ItemChange(START, delivered, "the List"),
                                   the_list.ItemChange(START, update, "morty")))
         self.assertEqual(list(the_list.log_field_changes(item))[-2:], [{}, {"next_step": "Read the page."}])
+
+    def test_log_field_changes_shows_only_new_sentences_of_text_fields(self) -> None:
+        item = self.add()
+        steps = ("Ask a question. The repair is due about 06:15 EST.",
+                 "Ask a question. The repair is due about 06:45 EST.",
+                 "Ask a question.\nThe repair is due about 06:45 EST. Then press Works.",
+                 "Ask a question.")
+        for step in steps:
+            _ = the_list.update(MORTY.id, item.id, {"next_step": step, "latest_status": "The repair is live."},
+                                source="morty")
+        shown = list(the_list.log_field_changes(the_list.load(MORTY.id, item.id)))[-len(steps):]
+        self.assertEqual(shown, [
+            {"next_step": steps[0], "latest_status": "The repair is live."},
+            {"next_step": "The repair is due about 06:45 EST."},
+            {"next_step": "Then press Works."},
+            {"next_step": "Ask a question."},
+        ])
 
     def test_log_field_changes_replays_legacy_reopened(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WORKING})
@@ -2151,13 +2169,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIn("| 1 | show | dwight | Plan the year |", table)
         self.assertIn("| 2 | show | morty | Ship it |", table)
 
-    def test_open_saves_refuse_a_retired_producer_even_with_a_supplied_snapshot(self) -> None:
+    def test_open_saves_refuse_an_old_producer_mark_even_with_a_supplied_snapshot(self) -> None:
         open_item = self.add("Update this")
         old_item = self.add("Close this", changes={"producer": OTHER.id})
         closed_item = self.add("Keep closed", changes={"producer": OTHER.id})
         closed_item = the_list.close(MORTY.id, closed_item.id, "Done", source="fixture")
         with staff.supplied_snapshot(staff.snapshot()):
-            _ = staff.set_producer_retirement(OTHER.id, staff.RetiredProducer("claude:sonnet:high"))
+            _ = legacy_producer_fixture(OTHER.id, "claude:sonnet:high")
             self.assertEqual(staff.snapshot().by_id(OTHER.id), OTHER)
             for arguments in (
                 ("add", "--title", "Add this", "--owner", RUNNER.id, "--producer", OTHER.id),
@@ -2560,9 +2578,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(saved.latest_status, "The plan is ready.")
         self.assertEqual(saved.log[-1].source, OTHER.name)
 
-    def test_producer_scoped_update_refuses_a_retired_producer(self) -> None:
+    def test_producer_scoped_update_refuses_an_old_producer_mark(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
-        retired = staff.set_producer_retirement(OTHER.id, staff.RetiredProducer("claude:sonnet:high"))
+        retired = legacy_producer_fixture(OTHER.id, "claude:sonnet:high")
         with self.assertRaisesRegex(the_list.ListError, "dwight: retired producer"):
             _ = scoped_update(MORTY.id, item.id, {"state": the_list.ItemState.WORKING},
                               source=retired.name, assigned_to=retired, schedule_edits={})
@@ -5096,7 +5114,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with self.assertRaisesRegex(the_list.ListError, "item numbers must be unique"):
             the_list.create_records(MORTY.id, [typed, typed])
         self.assertEqual(the_list.records(MORTY.id), [])
-        _ = staff.set_producer_retirement(OTHER.id, staff.RetiredProducer("claude:sonnet:high"))
+        _ = legacy_producer_fixture(OTHER.id, "claude:sonnet:high")
         with self.assertRaisesRegex(the_list.ListError, f"{OTHER.name}: retired producer"):
             the_list.create_records(MORTY.id, [typed, replace(dependent, producer=OTHER.id)])
         self.assertEqual(the_list.records(MORTY.id), [])
