@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from enum import Enum, auto
 import fcntl
 import json
 import os
@@ -58,8 +59,17 @@ class SliceStopFailed(OSError):
     """The stop could not confirm an empty run slice."""
 
 
+class SliceRelease(Enum):
+    COMPLETE = auto()
+    POPULATED = auto()
+
+
 class _SliceRemoved(FileNotFoundError):
     """The kernel removed the empty run slice."""
+
+
+class _SliceIdentityChanged(SliceStopFailed):
+    """The path now belongs to a different slice."""
 
 
 def supported() -> bool:
@@ -204,7 +214,7 @@ def _open_saved_slice(scope: RunSliceIdentity) -> int:
         raise SliceStopFailed(f"cannot open run slice: {error}") from error
     if _directory_identity(scope["unit"], path, directory) != scope:
         os.close(directory)
-        raise SliceStopFailed("cannot open run slice: the directory identity changed")
+        raise _SliceIdentityChanged("cannot open run slice: the directory identity changed")
     return directory
 
 
@@ -343,7 +353,7 @@ def stop_slice(run_slice: RunSliceIdentity, grace: float, kill_grace: float) -> 
             raise SliceStopFailed("the slice remains populated after KILL")
 
 
-def release_slice(run_slice: RunSliceIdentity) -> None:
+def release_slice(run_slice: RunSliceIdentity) -> SliceRelease:
     """Stop the unit of an empty run slice, so that systemd removes it.
 
     systemd keeps an implicit slice unit active after its last scope ends.
@@ -352,13 +362,13 @@ def release_slice(run_slice: RunSliceIdentity) -> None:
     """
     if sys.platform != "linux" or os.stat(SYSTEM_CGROUP_ROOT).st_dev != run_slice["device"]:
         # systemd has a unit only for a slice in the system cgroup tree.
-        return
+        return SliceRelease.COMPLETE
     try:
         with _slice_events(run_slice) as (_, events):
             if not _slice_is_empty(run_slice, events):
-                return
-    except _SliceRemoved:
-        return
+                return SliceRelease.POPULATED
+    except (_SliceRemoved, _SliceIdentityChanged):
+        return SliceRelease.COMPLETE
     try:
         stopped = subprocess.run(["systemctl", "--user", "--no-block", "stop", "--", run_slice["unit"]],
                                  capture_output=True, text=True, check=False)
@@ -366,6 +376,7 @@ def release_slice(run_slice: RunSliceIdentity) -> None:
         raise SliceStopFailed(f"cannot stop the slice unit: {error}") from error
     if stopped.returncode != 0:
         raise SliceStopFailed(f"systemctl stop exited {stopped.returncode}: {stopped.stderr.strip()}")
+    return SliceRelease.COMPLETE
 
 
 def stop_group(leader: ProcessLifetime, number: int) -> None:

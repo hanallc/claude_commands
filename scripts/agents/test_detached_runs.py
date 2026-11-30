@@ -1756,6 +1756,36 @@ sys.exit(1)
                 self.assertEqual(released, [(saved_slice, "finished", "populated 0\n")])
                 self.sent.clear()
 
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_start_retries_a_failed_slice_stop_after_the_run_files_move(self) -> None:
+        record, cgroups, events = self.record_populated_slice()
+        identity = worker_lifecycle.read_json_object(record)["command_slice"]
+        assert process_stop.is_slice_identity(identity)
+        _ = events.write_text("populated 0\n")
+        index = self.root / "state/detached-runs/failed-slice-stops.json"
+        systemctl = MagicMock(side_effect=[
+            subprocess.CompletedProcess[str]([], 1, "", "fixture manager unavailable"),
+            subprocess.CompletedProcess[str]([], 0, "", ""),
+        ])
+        stop = ["systemctl", "--user", "--no-block", "stop", "--", identity["unit"]]
+        with (patch.object(process_stop, "CGROUP_ROOT", cgroups),
+              patch.object(process_stop, "SYSTEM_CGROUP_ROOT", cgroups),
+              patch.object(process_stop, "subprocess", SimpleNamespace(run=systemctl)),
+              patch.object(detached_runs, "_run", return_value=0),
+              patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker()),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(self.supervise(record)["status"], "finished")
+            systemctl.assert_called_once_with(stop, capture_output=True, text=True, check=False)
+            self.assertIn("fixture manager unavailable", errors.getvalue())
+            self.assertTrue(index.is_file(), "the failed stop must survive outside the run folder")
+            self.assertEqual(cast(object, json.loads(index.read_text())), [identity])
+
+            _ = record.parent.rename(self.root / "old-run-files")
+            supervisor, _ = self.start(["next command"])
+            supervisor.assert_called_once()
+            self.assertEqual(systemctl.call_args_list, [call(stop, capture_output=True, text=True, check=False)] * 2)
+            self.assertEqual(cast(object, json.loads(index.read_text())), [])
+
     def record_populated_slice(self) -> tuple[Path, Path, Path]:
         path = self.record(["fixture command"])
         cgroups = self.root / "cgroups"

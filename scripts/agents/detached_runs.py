@@ -284,9 +284,62 @@ def _release_run_slice(record: RunRecord) -> None:
     if not process_stop.is_slice_identity(run_slice):
         return
     try:
-        process_stop.release_slice(run_slice)
+        _ = process_stop.release_slice(run_slice)
     except OSError as error:
         print(f"detached_runs: {record['run_id']}: the run slice unit did not stop: {error}", file=sys.stderr)
+        path = _failed_slice_stop_index()
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with record_lock(path):
+                pending = _read_failed_slice_stops(path)
+                if run_slice not in pending:
+                    _write_failed_slice_stops(path, [*pending, run_slice])
+        except (OSError, ValueError) as index_error:
+            print(f"detached_runs: cannot save the failed slice stop in {path}: {index_error}", file=sys.stderr)
+
+
+def _failed_slice_stop_index() -> Path:
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return state / "detached-runs" / "failed-slice-stops.json"
+
+
+def _read_failed_slice_stops(path: Path) -> list[process_stop.RunSliceIdentity]:
+    try:
+        saved = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return []
+    if isinstance(saved, list):
+        entries = cast(list[object], saved)
+        if all(process_stop.is_slice_identity(entry) for entry in entries):
+            return cast(list[process_stop.RunSliceIdentity], entries)
+    raise ValueError("expected a list of run slice identities")
+
+
+def _write_failed_slice_stops(path: Path, pending: list[process_stop.RunSliceIdentity]) -> None:
+    atomic_file.write_locked_atomic(path, json.dumps(pending) + "\n", mode=0o600)
+
+
+def _retry_failed_slice_stops() -> None:
+    if sys.platform != "linux":
+        return
+    path = _failed_slice_stop_index()
+    try:
+        with record_lock(path):
+            saved = _read_failed_slice_stops(path)
+            pending: list[process_stop.RunSliceIdentity] = []
+            for run_slice in saved:
+                try:
+                    if process_stop.release_slice(run_slice) is process_stop.SliceRelease.COMPLETE:
+                        continue
+                except OSError as error:
+                    print(f"detached_runs: {run_slice['unit']}: the run slice unit did not stop: {error}", file=sys.stderr)
+                pending.append(run_slice)
+            if pending != saved:
+                _write_failed_slice_stops(path, pending)
+    except FileNotFoundError:
+        pass  # The state folder does not exist before the first failed stop.
+    except (OSError, ValueError) as error:
+        print(f"detached_runs: cannot retry slice stops from {path}: {error}", file=sys.stderr)
 
 
 def _recover_staged_pane_stop(path: Path, record: RunRecord) -> RunRecord:
@@ -2189,6 +2242,7 @@ def command_start(args: argparse.Namespace) -> int:
     if _uses_unsupported_systemd_run(command):
         print(SCOPE_REFUSAL, file=sys.stderr)
         return 2
+    _retry_failed_slice_stops()
     session_dir = str(getattr(args, "session_dir", "") or "")
     requested_name = str(getattr(args, "to", "") or "")
     environment = dict(os.environ)
