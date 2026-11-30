@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
 from scripts.message.test_send_budget import write_configs
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -33,7 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TextIO, cast, final, override
@@ -87,10 +87,18 @@ from scripts.production.staff_test_support import fixture_member, fixture_worker
 RELAY = send.relay
 
 
+@contextmanager
+def relay_proxy_fixture() -> Generator[str]:
+    """Allocate a short socket path for relay tests in this process."""
+    with tempfile.TemporaryDirectory(prefix="claude-send-", dir="/tmp") as directory:
+        yield directory
+
+
 def setUpModule() -> None:
     install_signal_pid_guard()
     install_guard_test_budget()
     run_guard_in_process()
+    _ = unittest.enterModuleContext(mock.patch.object(send, "_relay_proxy_directory", new=relay_proxy_fixture))
     notice_sender = mock.patch.object(failed_lookup, "send_notice")
     _ = notice_sender.start()
     unittest.addModuleCleanup(notice_sender.stop)
@@ -152,6 +160,16 @@ def write_send_config(path: Path, values: str) -> int:
     write_configs(path.parent)
     return write_config_fixture(path, values)
 
+
+@cache
+def default_send_configuration() -> FixtureConfiguration:
+    """Prepare the default send config once for tests with a fresh folder."""
+    with tempfile.TemporaryDirectory() as folder:
+        directory = Path(folder)
+        _ = write_send_config(directory / "send.conf", "")
+        return FixtureConfiguration.capture(directory)
+
+
 def fixture_bound_message(address: str, sender: str, summary: str, text: str, shown_sender: str = "") -> send.Message:
     attempt = send.ClaudeDeliveryAttempt(send.RelayProcessRecipient(send.machine(), os.getpid(), "fixture-start"), os.getpid(),
                                          "fixture-start", address.removeprefix("uds:"))
@@ -176,15 +194,26 @@ def relay_guard_command(command: list[str]) -> list[str]:
     return shlex.split(send.as_str(send.as_dict(send.as_list(group["hooks"])[0])["command"]))
 
 
-def run_relay_guard(command: list[str], target: str, text: str, summary: str,
-                    tool_id: str = "t1") -> subprocess.CompletedProcess[str]:
-    return subprocess.run(relay_guard_command(command), text=True, capture_output=True, check=False,
-        input=json.dumps({"tool_name": "SendMessage", "tool_use_id": tool_id,
-                          "tool_input": {"to": target, "message": text, "summary": summary}}))
+def relay_guard_input(target: str, text: str, summary: str, tool_id: str) -> str:
+    return json.dumps({"tool_name": "SendMessage", "tool_use_id": tool_id,
+                       "tool_input": {"to": target, "message": text, "summary": summary}})
 
 
 def approve_relay_call(command: list[str], target: str, text: str, summary: str, tool_id: str = "t1") -> int:
-    return run_relay_guard(command, target, text, summary, tool_id).returncode
+    """Run the guard source that the relay supplies to the fixture sender."""
+    arguments = relay_guard_command(command)
+    program, expected, approved = arguments[-3:]
+    assert arguments[0] == sys.executable and arguments[-4] == "-c"
+    assert program == send.RELAY_TOOL_GUARD
+    request = relay_guard_input(target, text, summary, tool_id)
+    with (mock.patch.object(sys, "argv", ["-c", expected, approved]),
+          mock.patch.object(sys, "stdin", io.StringIO(request)), redirect_stdout(io.StringIO())):
+        try:
+            exec(compile(program, "<relay guard>", "exec"), {})
+        except SystemExit as result:
+            assert isinstance(result.code, int)
+            return result.code
+    return 0
 
 
 def expected_relay_text(command: list[str]) -> str:
@@ -195,7 +224,8 @@ def expected_relay_text(command: list[str]) -> str:
 
 def guarded_payload(command: list[str], target: str, summary: str) -> str:
     """Run the guard on a stand-in call, as Claude does, and return the message that Claude then sends."""
-    result = run_relay_guard(command, target, STAND_IN, summary)
+    result = subprocess.run(relay_guard_command(command), text=True, capture_output=True, check=False,
+                            input=relay_guard_input(target, STAND_IN, summary, "t1"))
     assert result.returncode == 0, result.stderr
     output = send.as_dict(send.loads(result.stdout))
     return send.as_str(send.as_dict(send.as_dict(output["hookSpecificOutput"])["updatedInput"])["message"])
@@ -1309,8 +1339,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         _ = self.enterContext(
             mock.patch.object(roster, "roster", return_value=self.recipient_roster([], []))
         )
-        (self.root / "config").mkdir()
-        _ = write_send_config(self.root / "config/send.conf", "")
+        default_send_configuration().copy_to(self.root / "config")
         _ = self.enterContext(mock.patch.object(staff, "runtime_id", return_value=""))
         _ = self.enterContext(mock.patch.object(unit_lookup, "checked_conversation", side_effect=self.checked_recipient))
         _ = self.enterContext(mock.patch.object(unit_lookup, "current_claude_record", side_effect=self.current_fixture_record))
@@ -8791,8 +8820,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         (self.homes[0] / "sessions").mkdir()
         (self.homes[1] / "sessions").symlink_to(self.homes[0] / "sessions", target_is_directory=True)
         (self.root / "claude-sessions").mkdir()
-        (self.root / "config").mkdir()
-        _ = write_send_config(self.root / "config/send.conf", "")
+        default_send_configuration().copy_to(self.root / "config")
         binaries = self.root / "bin"
         binaries.mkdir()
         # The fake ps prints an empty process table.
@@ -9417,6 +9445,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 self.fixture.world.locations["w1:p1"]["agent_status"] = status
                 result = send.deliver_worker_text(self.row, staff.snapshot(), message, sender="detached-runs", timeout=60)
                 self.assertIsInstance(result, send.PaneTextDelivered)
+                assert isinstance(result, send.PaneTextDelivered)
                 self.assertEqual(result.outcome, "sent", result.detail)
                 prompts = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
                 self.assertEqual(prompts, [("agent", "prompt", "w1:p1", script_prompt(message),
@@ -9504,6 +9533,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 prompts = [command for command in world.commands if command[:2] == ("agent", "prompt")]
                 if submitted:
                     self.assertIsInstance(result, send.WorkerMessageUnconfirmed)
+                    assert isinstance(result, send.WorkerMessageUnconfirmed)
                     self.assertEqual(result.outcome, "failed", result.detail)
                     self.assertEqual(result.detail,
                                      f"worker message delivery unconfirmed: {reason}. "
@@ -9512,6 +9542,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                     self.assertEqual(prompts, [("agent", "prompt", "w1:p1", script_prompt(message),
                                                 "--wait", "--until", "working", "--until", "blocked", "--timeout", "60000")])
                 else:
+                    assert isinstance(result, send.Result)
                     self.assertEqual(result.outcome, "queued", result.detail)
                     self.assertIn(f"Worker impl: {reason}", retained)
                     self.assertIn(message, retained)
@@ -9604,6 +9635,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
         membership = staff.StaffSnapshot(tuple(item for item in staff.snapshot().rows if item.id != row.id))
         result = send.deliver_worker_text(row, membership, "Keep the absent observation message.",
                                           sender="fixture", timeout=send.delivery_timeout())
+        assert isinstance(result, send.Result)
         self.assertEqual(result.outcome, "queued", result.detail)
         retained = send.pending(f"staff:{self.fixture.parent.id}")
         self.assertEqual(retained.count("Worker impl: worker observation is unavailable"), 1)
@@ -9725,6 +9757,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
     def test_transcript_read_failure_routes_the_result_to_the_holder_without_pane_input(self) -> None:
         result = send.deliver_worker_text(self.row, staff.snapshot(), "Run result 42.", sender="detached-runs",
                                            timeout=send.delivery_timeout(), reason="transcript read failed")
+        assert isinstance(result, send.Result)
         self.assertEqual(result.outcome, "queued", result.detail)
         retained = send.pending(f"staff:{self.fixture.parent.id}")
         self.assertIn("Worker impl: transcript read failed", retained)
@@ -9740,6 +9773,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
             result = send.deliver_worker_text(self.row, staff.snapshot(), marker,
                 sender="detached-runs", timeout=send.delivery_timeout(), receipt=receipt)
         self.assertIsInstance(result, send.WorkerResultUnconfirmed)
+        assert isinstance(result, send.WorkerResultUnconfirmed)
         self.assertEqual((result.outcome, result.detail),
                          ("retry", "worker transcript is unavailable: fixture read failure"))
         prompts = [command[:3] for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
@@ -9775,6 +9809,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                     result = send.deliver_worker_text(row, staff.snapshot(), marker,
                         sender="detached-runs", timeout=send.delivery_timeout(),
                         receipt=send.WorkerResultReceipt(marker))
+                    assert isinstance(result, send.BlockedWorkerResult)
                     self.assertEqual(result.outcome, "retry", result.detail)
                     self.assertEqual(result.detail, "worker is blocked")
                     self.assertEqual(self.fixture.world.commands, before)
@@ -9791,6 +9826,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                     receipt = send.WorkerResultReceipt("Detached run: fixture", worker_only=True)
                     result = send.deliver_worker_text(row, staff.snapshot(), "Detached run: fixture",
                         sender="detached-runs", timeout=send.delivery_timeout(), receipt=receipt)
+                assert isinstance(result, send.Result)
                 self.assertEqual(result.outcome, "retry", result.detail)
                 self.assertEqual(send.pending(f"staff:{self.fixture.parent.id}"), "")
                 fallback.assert_not_called()
@@ -9803,6 +9839,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
             with mock.patch.object(send, "_send") as fallback:
                 result = send.deliver_worker_text(row, staff.StaffSnapshot(()), "Detached run: fixture",
                     sender="detached-runs", timeout=send.delivery_timeout(), receipt=receipt)
+            assert isinstance(result, send.Result)
             self.assertEqual(result.outcome, "retry")
             self.assertIn("worker holder is unavailable", result.detail)
             fallback.assert_not_called()
