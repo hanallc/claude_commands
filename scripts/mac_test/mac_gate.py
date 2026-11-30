@@ -709,7 +709,7 @@ def run_remote(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limi
                 try:
                     output = read_queue_output(process, folder)
                 except subprocess.TimeoutExpired as expired:
-                    keep_queue_output(cast(bytes, expired.output) + stop_queue_call(process))
+                    keep_queue_output((cast(bytes | None, expired.output) or b'') + stop_queue_call(process))
                     raise
                 except BaseException:
                     with suppress(ProcessLookupError):
