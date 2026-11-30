@@ -401,3 +401,27 @@ A statusline counts child of `assignment.py` loads 335 modules (128 repo modules
 **Gotchas:**
 - `lib/test_conf.py` patches `TEST_CONFIG_DEFAULTS`, so the merge key holds the defaults text, not the file name.
 - cProfile showed 10.1 s in `config_lines` for `review_links/test_review_page.py`; AWS shows about 1.3 s. A profile of millions of small calls overstates the AWS gain.
+
+### Phase 14 — Round 13: the live state walker reads names and calls with less work  · status: todo
+
+#### Work Order
+
+**Goal:** `lib/test_live_state_tests.py` (37.02 median AWS CPU s per run) uses less CPU. Each test and each assertion stays. The cost is `test_repository_uses_private_state_or_named_kept_places`: it parses 740 test files, then an AST walker reads each test. In the queued cProfile (165.9 s, 208.8M calls), `dotted` takes 23.9 s (15.9M calls) and `calls_in` takes 43.6 s.
+
+**Spec:**
+1. `dotted` walks an attribute chain in a loop: no recursion and no `lstrip`. The text stays the same for each node.
+2. `calls_in` reads its cache with one lookup and builds its list without a generator. It does not visit child nodes that hold no call: a name, a constant, a load or store context, or an operator.
+3. `TestSource.qualified(name)` does the import lookup of a dotted name. `target` calls it. `value` gives it the dotted key it has, so the key is not computed a second time.
+4. The per-test helper analysis stays as it is: its result depends on the frame of each test.
+
+**Files:** `scripts/lib/live_state_tests.py`.
+
+**Workers:** none. The Codex workers have no capacity, so the director does the work as director activities.
+
+**State:** none.
+
+**Constraints from prior phases:**
+- builds 12:41 EST: keep the walker as easy to read as now. If the AWS pair is under 3 CPU s, revert and close the lever.
+- builds 12:34 EST: after List 845 is on main, builds runs the pair. Send builds the module, the two shas and the controls.
+
+**Acceptance gate:** a parity check of the old and new walker on every node of every repo test file gives the same `dotted`, `target` and `calls_in` results, and the old and new `violations` and `findings` of the repository are the same. The module's 35 tests pass. `basedpyright` on the changed file prints `0 errors, 0 warnings, 0 notes`. An AWS pair (`--targets claude-aws` on both sides, run by builds) on `lib/test_live_state_tests.py` plus 20 controls shows a gain of 3 CPU s or more with a control ratio near 1.0. The Round flow `--affected` run on the tip is green.
