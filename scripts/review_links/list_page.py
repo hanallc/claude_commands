@@ -5542,6 +5542,16 @@ function bindFeedbackForm(form,view=tableView){
     const hiddenMessage=delivered ? undefined : label+': '+message;
     resultView.showActionResult(row,submission,label,{kind:'success',message,hiddenMessage});
    };
+   const showSavedActionResult=result=>{
+    if(action==='unpark'){
+     showUnparkResult(result);
+    }else if(rejectsRepair){
+     showRepairDelivery(item,view,result,repairDelivered);
+    }else if(action==='tell' && !stale){
+     const message='sent to '+receiver+(result.unread==='true' ? '; update remains unread' : '');
+     view.showActionResult(item,submission,'Item #'+item.dataset.number,{kind:'success',message});
+    }else view.applyAction();
+   };
    const followRepairDelivery=async pending=>{
     function currentCard(){
      const card=activeListCard?.item?.dataset.key===key ? activeListCard : null;
@@ -5693,8 +5703,7 @@ function bindFeedbackForm(form,view=tableView){
      view.preserveRecordRowTop(()=>{
       const currentForm=reopened && recordDetails(view.openItem)?.querySelector('[data-feedback-form]');
       (currentForm?.applySavedState ?? applySavedState)(result,{metadataOnly:!reopened});
-      if(action==='unpark') showUnparkResult(result);
-      else view.applyAction();
+      showSavedActionResult(result);
      });
      return;
     }
@@ -5739,14 +5748,7 @@ function bindFeedbackForm(form,view=tableView){
       retainDraft();
       installSavedListDetail(request,revision,text,undefined,view);
      }
-     if(action==='unpark'){
-      showUnparkResult(result);
-     }else if(rejectsRepair){
-      showRepairDelivery(item,view,result,repairDelivered);
-     }else if(action==='tell'){
-      const message='sent to '+receiver+(result.unread==='true' ? '; update remains unread' : '');
-      view.showActionResult(item,submission,'Item #'+item.dataset.number,{kind:'success',message});
-     }else view.applyAction();
+     showSavedActionResult(result);
      if(wasVisible && item.hidden && view.opened.has(key)){
       const focus=document.activeElement;
       const inside=recordDetails(item).contains(focus);

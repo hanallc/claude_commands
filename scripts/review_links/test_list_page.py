@@ -14148,6 +14148,40 @@ window.fetch=async(_url,options)=>{
                         release.set()
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_not_fixed_shows_pending_after_another_card_opens_during_undo(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=4\ndelivery_tries=1\n")
+        item = self.file_repaired_report("Fix the menu")
+        other = self.file_repaired_report("Fix the toolbar")
+        release = threading.Event()
+        reason = "The owner cannot receive messages."
+
+        def send(*_args: object, **_options: object) -> None:
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+            raise RuntimeError(reason)
+
+        status = 'document.querySelector("[data-hidden-action-status]")'
+        other_toggle = f'document.querySelector(\'[data-number="{other.number}"] .list-toggle\')'
+        with (patch.object(change_page, "send_to_staff", side_effect=send),
+              patch.object(change_page, "alert_delivery_failures", return_value=False),
+              self.studio_review_server() as origin):
+            try:
+                self.open_not_fixed_probe(origin, item, show="needs-me")
+                self.studio_click("repairButton()")
+                self.studio_wait("repairRow().hasAttribute('data-send-held')")
+                self.studio_click(other_toggle)
+                self.assertIs(self.studio_evaluate(f"{other_toggle}.getAttribute('aria-expanded')==='true' && "
+                                                   + "repairRow().hasAttribute('data-send-held')"), True)
+                self.studio_wait("repairRow()?.dataset.state==='Working' && repairRow().hidden")
+                pending = self.studio_evaluate(f"[{status}.hidden,{status}.textContent]")
+                release.set()
+                final = f"Item #{item.number}: Delivery failed: {reason}"
+                self.studio_wait(f"!{status}.hidden && {status}.textContent==={json.dumps(final)}")
+                self.assertEqual(pending, [False, f"Item #{item.number}: Saved. Delivery is pending."])
+                self.assertEqual(self.studio_evaluate(f"{other_toggle}.getAttribute('aria-expanded')"), "true")
+            finally:
+                release.set()
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_not_fixed_sender_timeout_shows_a_saved_status(self) -> None:
         item = self.file_repaired_report("Fix the menu")
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\ndelivery_tries=1\n")
