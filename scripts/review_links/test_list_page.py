@@ -1730,7 +1730,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
         _ = the_list.close(MORTY.id, closed.id, "The check passed.", source="morty")
         item = the_list.update(MORTY.id, item.id, {"related_to": (closed.number,)}, source="morty")
         with self.studio_title_browser() as browser:
-            self.assertIs(self.title_eval(browser, "!titleRow(1).querySelector('[data-edit-title]').getClientRects().length"), True)
+            self.assertIs(self.title_eval(browser, "!titleRow(1).querySelector('[data-edit-title]')"), True)
             _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
             self.assertEqual(self.title_eval(browser,
                 "titleRow(1).querySelector('[data-edit-title] svg').getBoundingClientRect().width"), 15)
@@ -1742,6 +1742,12 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
  document.activeElement===titleRow(1).querySelector('[data-edit-title]')
 """), True)
             self.assertEqual(self.title_eval(browser, "titleText(1)"), item.title)
+            _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
+            self.assertIs(self.title_eval(browser, """
+ !titleRow(1).querySelector('[data-edit-title]') &&
+ titleRow(1).querySelector('[data-label="Item"] > strong').textContent===titleText(1)
+"""), True)
+            _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
             _ = self.title_eval(browser, "titleRow(1).querySelector('[data-list-linked-card]').click()")
             self.assertIs(self.title_eval(browser, """
  (() => {

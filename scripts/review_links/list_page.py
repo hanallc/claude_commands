@@ -1592,18 +1592,19 @@ TITLE_PENCIL = (
 )
 
 
-def item_title(entry: ListRecord, secret: str, row_id: str) -> str:
-    title = '<strong>' + html.escape(entry.item.title) + '</strong>'
+def title_controls(entry: ListRecord, secret: str, row_id: str) -> str:
     if entry.item.state is the_list.ItemState.CLOSED:
-        return title
+        return ''
     request = secrets.token_hex(16)
     token = signed_token(secret, entry.keeper, entry.item.id, request)
-    return (f'<span data-title-line>{title}<button type="button" data-edit-title id="edit-title-{row_id}"'
+    return ('<template data-list-title-template><div data-title-controls>'
+            f'<span data-title-line><button type="button" data-edit-title id="edit-title-{row_id}"'
             f' aria-label="Edit title" title="Edit title">{TITLE_PENCIL}</button></span>'
             f'<form data-title-editor data-request="{html.escape(request, quote=True)}" data-token="{token}" hidden>'
             '<input type="text" name="title" aria-label="Item title" required>'
             '<button type="submit">Save</button><button type="button" data-cancel-title>Cancel</button></form>'
-            '<p data-title-error role="status" hidden></p><div data-title-undo aria-live="polite"></div>')
+            '<p data-title-error role="status" hidden></p><div data-title-undo aria-live="polite"></div>'
+            '</div></template>')
 
 
 def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
@@ -1656,8 +1657,9 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     row_id = html.escape(key.replace("/", "-"))
     number = (f'<button type="button" class="list-toggle" aria-expanded="false" aria-controls="{panel}" '
               + f'aria-label="Show item {item.number}" id="list-toggle-{row_id}">'
-              + f'<span class="list-chevron" aria-hidden="true">›</span>{item.number}</button>')
-    title = item_title(entry, secret, row_id)
+              + f'<span class="list-chevron" aria-hidden="true">›</span>{item.number}</button>'
+              + title_controls(entry, secret, row_id))
+    title = '<strong>' + html.escape(item.title) + '</strong>'
     if mark is TopPriorityMark.TOP_ITEM:
         title = TOP_ITEM_MARK + title
     if item.unit:
@@ -3299,6 +3301,7 @@ overflow:auto;padding:4px;border:1px solid var(--line);border-radius:8px;backgro
 border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);font-size:13px;
 overflow-wrap:anywhere;pointer-events:auto}
 .list-tag-notice button{border:none;background:none;color:var(--accent);font:inherit;cursor:pointer;padding:2px}
+[data-title-controls]{display:contents}
 [data-title-line] [data-edit-title]{display:none}
 [data-list-item]:not([data-state="Closed"]) .list-row.open [data-edit-title]{display:inline-flex;
 vertical-align:middle;align-items:center;justify-content:center;min-width:24px;min-height:24px;
@@ -4511,6 +4514,7 @@ const tableView=createRecordTable({content:()=>content,
  keepItemOnMissingLink:true,
  rememberItem:item=>{
   resetTitleEditor(item.querySelector('[data-title-editor]'));
+  if(!recordIsOpen(item)) unmountTitleControls(item);
   listTagEditor(item)?.remove();
   recordDetails(item).querySelector('[data-feedback-form]')?.retainDraft?.();
  },
@@ -4536,6 +4540,7 @@ const tableView=createRecordTable({content:()=>content,
  },
  applied:(_items,active,{rows,matches})=>{
   showListTagSelection(active,rows,matches);
+  mountTitleControls(tableView.openItem);
   placeUndoNotices();
  },
  eligibleChip:(data,search,{filters})=>{
@@ -6413,6 +6418,7 @@ function showListCard(link,key){
   const fallback=detail.querySelector('[data-studio-question-card]');
   if(fallback?.dataset.loaded==='loading') delete fallback.dataset.loaded;
   item.hidden=false;
+  mountTitleControls(item);
   resetTitleEditor(item.querySelector('[data-title-editor]'));
   nameOverlayFields(item);
   item.querySelector('[data-detail]').hidden=false;
@@ -6463,6 +6469,19 @@ function studioReviewCard(link,row){
  return new URL(reviewPagePath+'?'+new URLSearchParams({body:key,view:'card',from:studioCardSource}),location.href).href;
 }
 const titleSaves=new Set();
+function mountTitleControls(item){
+ const template=item?.querySelector('[data-list-title-template]');
+ const cell=item?.querySelector('[data-label="Item"]');
+ if(!template || cell.querySelector('[data-title-controls]')) return;
+ const controls=template.content.firstElementChild.cloneNode(true);
+ const title=cell.querySelector('strong');
+ title.before(controls);
+ controls.querySelector('[data-title-line]').prepend(title);
+}
+function unmountTitleControls(item){
+ const controls=item.querySelector('[data-title-controls]');
+ if(controls) controls.replaceWith(controls.querySelector('strong'));
+}
 function resetTitleEditor(form,focus=false){
  if(!form || form.hidden) return;
  form.hidden=true;
