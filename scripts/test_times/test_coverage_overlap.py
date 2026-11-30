@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-import compileall
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
@@ -14,9 +13,8 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-from typing import TYPE_CHECKING, ClassVar, cast, override
+from typing import TYPE_CHECKING, cast
 import unittest
-from unittest import mock
 
 
 from scripts.lib.checkout_test_support import copy_test_runner
@@ -203,83 +201,53 @@ def run_child() -> subprocess.CompletedProcess[str]:
 
 
 class CoverageOverlapTests(unittest.TestCase):
-    fixture_repository: ClassVar[Path]
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
-        cls.fixture_repository = root
-        folder = root / "scripts" / "fixture"
-        folder.mkdir(parents=True)
-        tooling = root / "scripts" / "test_times"
-        (tooling / "coverage_child").mkdir(parents=True)
-        library = root / "scripts" / "lib"
-        copy_test_runner(root)
-        for source, destination in (
-            (TOOL, tooling / TOOL.name),
-            (TOOL.with_name("line_collector.py"), tooling / "line_collector.py"),
-            (CHILD_STARTUP / "sitecustomize.py", tooling / "coverage_child" / "sitecustomize.py"),
-            (TOOL.parents[1] / "lib" / "code_kind.py", library / "code_kind.py"),
-            *((TOOL.parents[1] / relative, root / "scripts" / relative) for relative in (
-                "lib/terminal_cells.py", "buildlog/treekey.py",
-                "production/gate_modules.py",
-            )),
-        ):
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            _ = shutil.copy2(source, destination)
-        _ = (root / "scripts/__init__.py").write_text("")
-        _ = (folder / "product.py").write_text(PRODUCT, encoding="utf-8")
-        _ = write_config_fixture(root / "config" / "test_times.conf",
-                                 "coverage_leaf_programs=git\n# whole: 1..\nmodule_cost.max_output_replay_bytes=1048576\n"
-                                 + DIRECT_TEST_LIMIT)
-        _ = interpreter_cache_environment(root / "cache")
-        environment = cls.fixture_environment(root)
-        _ = subprocess.run(
-            ["git", "init", "--quiet", str(root)], env=environment, capture_output=True,
-            check=True, timeout=TEST_HANG_GUARD_SECS,
-        )
-        excluded = root / ".git/info/exclude"
-        excluded.parent.mkdir(parents=True, exist_ok=True)
-        _ = excluded.write_text("__pycache__/\n", encoding="utf-8")
-        with mock.patch.object(sys, "pycache_prefix", None):
-            if not compileall.compile_dir(root / "scripts", quiet=1, stripdir=str(root)):
-                raise RuntimeError("Cannot compile the coverage fixture tools")
-        _ = commit_repository(root, "Create coverage fixtures", env=environment)
-
-    @staticmethod
-    def fixture_environment(root: Path) -> dict[str, str]:
-        environment = {key: value for key, value in os.environ.items()
-                       if not key.startswith(("GIT_", "NATEST_COVERAGE_"))
-                       and key not in ("CLAUDE_PYTHON", "PYTHONPYCACHEPREFIX")}
-        return {
-            **environment,
-            "XDG_CACHE_HOME": str(root / "cache"),
-            "HOME": str(root / "home"),
-            "CONF_DIR": str(root / "config"),
-            "BUILDLOG_DIR": str(root / "buildlog"),
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "COVERAGE_OUT": str(root / "coverage.json"),
-        }
-
     @contextmanager
     def fixture_command(self, sources: dict[str, str]) -> Generator[tuple[subprocess.CompletedProcess[str], Path]]:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            _ = shutil.copytree(self.fixture_repository, root, dirs_exist_ok=True)
             folder = root / "scripts" / "fixture"
+            folder.mkdir(parents=True)
             tooling = root / "scripts" / "test_times"
+            (tooling / "coverage_child").mkdir(parents=True)
             library = root / "scripts" / "lib"
+            copy_test_runner(root)
+            for source, destination in (
+                (TOOL, tooling / TOOL.name),
+                (TOOL.with_name("line_collector.py"), tooling / "line_collector.py"),
+                (CHILD_STARTUP / "sitecustomize.py", tooling / "coverage_child" / "sitecustomize.py"),
+                (TOOL.parents[1] / "lib" / "code_kind.py", library / "code_kind.py"),
+                *((TOOL.parents[1] / relative, root / "scripts" / relative) for relative in (
+                    "lib/terminal_cells.py", "buildlog/treekey.py",
+                    "production/gate_modules.py", "production/production_names.py",
+                )),
+            ):
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                _ = shutil.copy2(source, destination)
+            _ = (root / "scripts/__init__.py").write_text("")
+            _ = write_config_fixture(root / "config" / "test_times.conf",
+                                     "coverage_leaf_programs=git\n# whole: 1..\nmodule_cost.max_output_replay_bytes=1048576\n"
+                                     + DIRECT_TEST_LIMIT)
+            sources = {
+                "scripts/fixture/product.py": PRODUCT,
+                **sources,
+            }
             for relative, source in sources.items():
                 destination = root / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 _ = destination.write_text(textwrap.dedent(source).replace(
                     "from product import", "from scripts.fixture.product import"), encoding="utf-8")
             output = root / "coverage.json"
-            env = self.fixture_environment(root)
-            _ = commit_repository(root, "Add coverage case", *sources, env=env)
+            env = {key: value for key, value in os.environ.items()
+                   if not key.startswith(("GIT_", "NATEST_COVERAGE_"))}
+            env.update({**interpreter_cache_environment(root / "cache"), "HOME": str(root / "home"), "CONF_DIR": str(root / "config"),
+                   "BUILDLOG_DIR": str(root / "buildlog"), "PYTHONDONTWRITEBYTECODE": "1",
+                   "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                   "COVERAGE_OUT": str(output)})
+            _ = subprocess.run(
+                ["git", "init", "--quiet", str(root)], env=env, capture_output=True,
+                check=True, timeout=TEST_HANG_GUARD_SECS,
+            )
+            _ = commit_repository(root, "Create coverage fixtures", env=env)
             patterns = sorted(Path(name).name for name in sources
                               if Path(name).name.startswith("test_") and Path(name).suffix == ".py")
             result = subprocess.run(

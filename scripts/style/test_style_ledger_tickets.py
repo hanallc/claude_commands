@@ -730,7 +730,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         # A crash here leaves the committed dropped state and its pending release intact.
         self.assertEqual(self.ticket_row("3001"), ("dropped", str(session), "7"))
         self.write("README.md", "Move off the held checkpoint.\n")
-        _ = self.commit_tracked("Reservation release must wait")
+        _ = self.commit("Reservation release must wait")
         with self.ledger() as reopened:
             changes = reopened.reconcile("main", "main")
         self.assertTrue(any("reservation r1 stays held" in line for line in changes), changes)
@@ -1432,7 +1432,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.assertEqual(self.states(crate_rule)[self.sources[0]], "current")
         self.assertEqual(self.states(manifest_rule)["crates/alpha"], "current")
-        self.set_tip(self.commit_tracked("Commit changed crate and manifest"))
+        self.set_tip(self.commit("Commit changed crate and manifest"))
         self.assertEqual(self.states(crate_rule)[self.sources[0]], "stale")
         self.assertEqual(self.states(manifest_rule)["crates/alpha"], "stale")
 
@@ -1514,12 +1514,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         _ = self.cli("set-tip", "--tip", self.initial_tip, "--style-branch", "style/main")
         _ = self.git("checkout", "-q", "-b", "style/main")
         self.write(self.sources[0], "pub fn corrected() {}\n")
-        checked_tip = self.commit_tracked("Correct source on style branch")
+        checked_tip = self.commit("Correct source on style branch")
         self.record(rule_id, self.sources[0], checked_tip, "fixed", detail=checked_tip)
         self.assertEqual(self.states(rule_id)[self.sources[0]], "awaiting merge")
 
         self.write(self.sources[0], "pub fn subsequently_changed() {}\n")
-        _ = self.commit_tracked("Change checked source again")
+        _ = self.commit("Change checked source again")
 
         self.assertEqual(self.states(rule_id)[self.sources[0]], "stale")
 
@@ -2093,11 +2093,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = ledger.ticket_base(ticket)
         original = (self.repo / path).read_text()
         (self.repo / path).unlink()
-        first = self.commit_tracked("Another ticket deletes the file")
+        first = self.commit("Another ticket deletes the file")
         self.write(path, original)
         restored = self.commit("The file comes back")
         (self.repo / path).unlink()
-        second = self.commit_tracked("A third ticket deletes the file")
+        second = self.commit("A third ticket deletes the file")
         self.write(path, original)
         restored_again = self.commit("The file comes back again")
         self.record(rule, path, restored_again, ticket="1")
@@ -2106,7 +2106,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         # The first removal is the newest row, so the next row can take its id once the yield deletes it.
         self.record_removed(ledger, rule, path, first, ticket="8001")
         self.write(path, "fn edited() {}\n")
-        checkpoint = self.commit_tracked("Ticket edits the file brought back")
+        checkpoint = self.commit("Ticket edits the file brought back")
         prepared = style_ledger.Ledger.checkpoint_restamps
         other = self.ledger()
 
@@ -2320,7 +2320,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         session = self.held_reservation("3001")
         self.checkpointed_structure_ticket("3001", "--session-dir", str(session), "--phase", "7")
         self.write("README.md", "moved on\n")
-        moved = self.commit_tracked("Move the unit worktree off its checkpoint")
+        moved = self.commit("Move the unit worktree off its checkpoint")
         refused = self.cli("ticket", "merge", "--id", "3001", success=False)
         self.assertEqual(refused.returncode, 2)
         self.assertIn(f"style_ledger: ticket 3001: phase_reservation: {self.repo} is at {moved[:7]}, not checkpoint "
@@ -2339,7 +2339,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         session = self.held_reservation("3001")
         self.checkpointed_structure_ticket("3001", "--session-dir", str(session), "--phase", "7")
         self.write("README.md", "moved on\n")
-        moved = self.commit_tracked("Move the unit worktree off its checkpoint")
+        moved = self.commit("Move the unit worktree off its checkpoint")
         changes = self.ledger().reconcile("main", "main")
         self.assertIn("ticket 3001: checkpointed -> merged", changes)
         self.assertIn(f"ticket 3001: phase_reservation: {self.repo} is at {moved[:7]}, not checkpoint "
@@ -2805,7 +2805,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     def test_a_proposal_yield_reads_again_when_the_synced_tip_moves_before_its_lock(self) -> None:
         _ = self.yield_proposal(self.kept_rename, self.freed_rename, self.yield_files)
         self.write("crates/alpha/src/c.rs", "macro_rules! made { () => {} }\n")
-        moved = self.commit_tracked("Add a macro")
+        moved = self.commit("Add a macro")
         ledger = self.ledger()
         read = style_ledger.Ledger._yielded_findings  # pyright: ignore[reportPrivateUsage]
         calls: list[str] = []

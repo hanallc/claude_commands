@@ -33,7 +33,6 @@ from scripts.production.rename_test_support import RenameDisplays
 from scripts.production.staff_test_support import fixture_member, fixture_unit_saved_name, fixture_worker
 from scripts.agents import pane_record, restart, shutdown_record
 from scripts.lib import build_folders
-from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr import herdr
@@ -43,7 +42,6 @@ from scripts.worktree import worktree_links, worktrees
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(fsync_skipped())
     # Session fixtures have no panes unless a test supplies pane evidence.
     _ = unittest.enterModuleContext(mock.patch.object(herdr.Herdr, "panes", return_value=[]))
 

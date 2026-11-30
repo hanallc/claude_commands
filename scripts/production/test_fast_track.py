@@ -295,12 +295,6 @@ class FastTrackTests(MergeCheckpointFixture):
         type(self).fixture_common_directory = Path(self.git(
             "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=self.unit))
         type(self).fixture_initial_main = self.git("rev-parse", "refs/heads/main", cwd=self.origin)
-        # Pack the seed once so each case copies fewer Git objects.
-        for checkout in (self.checkout, self.origin):
-            _ = self.git("repack", "-adq", cwd=checkout)
-        for directory in (type(self).fixture_common_directory, self.origin):
-            for sample in (directory / "hooks").glob("*.sample"):
-                sample.unlink()
 
     @override
     def setUp(self) -> None:

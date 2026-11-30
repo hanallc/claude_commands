@@ -12,7 +12,6 @@ import tempfile
 import threading
 import unittest
 from contextlib import redirect_stderr
-from functools import cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from xml.etree import ElementTree
@@ -24,7 +23,6 @@ from scripts.review_links.browser_test_support import assert_status_states
 from scripts.disks import disks_page
 from scripts.production import staff
 from scripts.lib import file_lock, session_folder, test_hang_guard
-from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.process_group import run_process_group
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import page_frame, test_page_frame
@@ -63,12 +61,9 @@ SESSIONS: dict[str, object] = {"root": "/session", "sessions": [
 
 
 class DisksPageTests(unittest.TestCase):
-    page_folder: Path = Path()
-
     @override
     def setUp(self) -> None:
         configuration = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.page_folder = configuration / "page"
         _ = write_config_fixture(configuration / "disks.conf", "cache_seconds=600\n")
         _ = write_config_fixture(configuration / "statusline.conf",
             "role.unit-director=#ffaf02\nrole.showrunner=#a379fd\nrole.producer=#90fe42\nrole.worker=#ff9898\n")
@@ -652,7 +647,8 @@ START
 """)
 
     def assert_status_scenario(self, scenario: str) -> None:
-        page = self.page_html()
+        with tempfile.TemporaryDirectory() as directory:
+            page = disks_page.publish(Path(directory), SETTINGS).read_text()
         match = re.search(r'data-status-options="([^"]+)"', page)
         assert match is not None
         environment = test_page_frame.PageStatusTests.environment(html.unescape(match[1])) + """
@@ -669,7 +665,7 @@ const localStorage={getItem:()=>null};
         start = re.search(r'const pageRefresh=createPageRefresh.*?(?=void pageRefresh.refresh\(\);)', page, re.DOTALL)
         assert start is not None
         scenario = scenario.replace("START", start[0])
-        node = shutil.which("node") or nix_node()
+        node = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
         script = environment + functions + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + scenario
         done = subprocess.run([node, "--unhandled-rejections=strict", "-"], input=script,
                               capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
@@ -1147,7 +1143,7 @@ with file_lock.exclusive(folder / disks_page.COORD_FILE):
             let result = null;
         """)
         javascript = fake + functions + script + "\nPromise.resolve(result).then(value => process.stdout.write(JSON.stringify(value)));\n"
-        executable = shutil.which("node") or nix_node()
+        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
         completed = subprocess.run([executable, "-e", javascript], input=json.dumps({"tree": TREE, "settings": SETTINGS, "keep": KEEP, "storage": storage,
                                                                                 **(extra or {})}),
                                    text=True, capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
@@ -1160,24 +1156,19 @@ with file_lock.exclusive(folder / disks_page.COORD_FILE):
 
     def page_html(self) -> str:
         """The published page, with the shared step tooltip code in place."""
-        with fsync_skipped():
-            return disks_page.publish(self.page_folder, SETTINGS).read_text()
+        with tempfile.TemporaryDirectory() as directory:
+            return disks_page.publish(Path(directory), SETTINGS).read_text()
 
     def run_page(self, expression: str) -> object:
         html = self.page_html()
         functions = html[html.index("const GIB ="):html.index("const settings =")]
         javascript = functions + "\nconst data = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n" + (
             "process.stdout.write(JSON.stringify(" + expression + "));\n")
-        executable = shutil.which("node") or nix_node()
+        executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
         result = subprocess.run([executable, "-e", javascript], input=json.dumps({"tree": TREE, "settings": SETTINGS}),
                                 text=True, capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return cast(object, json.loads(result.stdout))
-
-
-@cache
-def nix_node() -> str:
-    return str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
 
 
 if __name__ == "__main__":

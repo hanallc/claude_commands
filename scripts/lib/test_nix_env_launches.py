@@ -9,8 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
-from typing import ClassVar, cast, override
+from typing import cast, override
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -32,7 +31,6 @@ from scripts.production.production_doc import Production
 from scripts.production.staff_test_support import isolated_staff_file, unit_membership
 from scripts.agents.remote import local_machine
 from scripts.lib.nix_env_test_support import NixFixture
-from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.whoami import account
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -261,33 +259,19 @@ class HerdrLaunchTests(NixFixture):
 
 
 class ShellLaunchTests(NixFixture):
-    helper_seed: ClassVar[Path]
     scripts: Path = Path()
     started: Path = Path()
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        super().setUpClass()
-        home = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="nix-launch-helpers-")))
-        scripts = copy_helpers(home, *VERIFY_HELPERS, "scripts/accounts", "scripts/maintenance",
-                               "scripts/astra", "scripts/usage", "scripts/cli_agent", "scripts/make_a_worktree")
-        cls.helper_seed = scripts.parent
-        _ = (scripts / "agents/claude_account.sh").write_text('claude_launch_environment() { return 0; }\n')
-        _ = (scripts / "agents/models_config.sh").write_text(
-            (ROOT / "scripts/agents/models_config.sh").read_text()
-            + "\nagents_resolve() { AGENT_FAMILY=claude; AGENT_MODEL=fixture; AGENT_CLAUDE_ACCOUNT=workers; }\n"
-            + "agents_claude_args() { echo '--model fixture'; }\n")
 
     @override
     def setUp(self) -> None:
         super().setUp()
-        installed = self.home / ".claude"
-        installed.mkdir()
-        _ = subprocess.run(["cp", "-Rp", f"{self.helper_seed}/.", str(installed)],
-                           check=True, timeout=TEST_HANG_GUARD_SECS)
-        self.scripts = installed / "scripts"
-        self.env.update(interpreter_cache_environment(self.root / "cache"))
+        self.scripts = copy_helpers(self.home, *VERIFY_HELPERS, "scripts/accounts", "scripts/maintenance",
+                                    "scripts/astra", "scripts/usage", "scripts/cli_agent", "scripts/make_a_worktree")
+        _ = (self.scripts / "agents/claude_account.sh").write_text('claude_launch_environment() { return 0; }\n')
+        _ = (self.scripts / "agents/models_config.sh").write_text(
+            (ROOT / "scripts/agents/models_config.sh").read_text()
+            + "\nagents_resolve() { AGENT_FAMILY=claude; AGENT_MODEL=fixture; AGENT_CLAUDE_ACCOUNT=workers; }\n"
+            + "agents_claude_args() { echo '--model fixture'; }\n")
         _ = write_registry(Path(self.env["CONF_DIR"]) / "models.conf")
         self.env.update(MODELS_CONFIG_PUBLISH="0", MODELS_CONFIG_TIER_ONLY="1")
         self.started = self.root / "started.jsonl"

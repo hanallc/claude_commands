@@ -46,9 +46,6 @@ from scripts.whoami import agent_accounts, note_file, quota_alert
 class NativeHookEntryTests(unittest.TestCase):
     def test_native_entry_starts_a_separate_handler_without_calling_handle(self) -> None:
         real_popen = subprocess.Popen
-        bytecode = self.enterContext(TemporaryDirectory())
-        environment = {**os.environ, "PYTHONPYCACHEPREFIX": bytecode}
-        _ = environment.pop("PYTHONDONTWRITEBYTECODE", None)
         for family, size in (("codex", 1), ("claude", 1), ("codex", 5_000)):
             with self.subTest(family=family, size=size), TemporaryDirectory() as folder:
                 reply = 'The work is complete.\nDONE "dispatch"' * size
@@ -72,8 +69,7 @@ class NativeHookEntryTests(unittest.TestCase):
                 def receive(arguments: list[str], *, start_new_session: bool, stdin: int,
                             stdout: int, stderr: int) -> subprocess.Popen[bytes]:
                     child = real_popen([arguments[0], str(receiver), str(receipt), *arguments[2:]],
-                        start_new_session=start_new_session, stdin=stdin, stdout=stdout, stderr=stderr,
-                        env=environment)
+                        start_new_session=start_new_session, stdin=stdin, stdout=stdout, stderr=stderr)
                     self.addCleanup(child.wait, timeout=TEST_HANG_GUARD_SECS)
                     self.addCleanup(child.kill)
                     children.append(child)
@@ -1883,10 +1879,7 @@ class TurnEndTests(unittest.TestCase):
                 self.case.agent.complete(pane)
                 self.assertEqual(self.case.finish(name), turn_end.TurnOutcome.DONE)
 
-        self.write_result_retry_config()
-        registry = self.case.fixture.root / "conf/models.conf"
         for family in ("claude", "codex"):
-            _ = write_registry(registry, {"assignments": {"direct": family}})
             for case in ("question", "empty-turn", "old-marker", "stale-transcript", "outage", "end-worker"):
                 with self.subTest(family=family, case=case):
                     self.check_native_stop_notifies_while_pending(family, case)
@@ -1909,6 +1902,8 @@ class TurnEndTests(unittest.TestCase):
         self.assertEqual(delivered.to, "session:" + current)
 
     def check_native_stop_notifies_while_pending(self, family: str, case: str) -> None:
+        _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": family}})
+        self.write_result_retry_config()
         self.case.agent.finish_after = 1
         run = self.case.run_dir
         name = staff.WorkerName.parse(f"{family}-notice-{case}")
@@ -2004,6 +1999,8 @@ class TurnEndTests(unittest.TestCase):
             _ = stream.write(json.dumps(record) + "\n")
 
     def check_transcript_notice_order(self, family: str, case: str) -> None:
+        _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": family}})
+        self.write_result_retry_config()
         self.case.agent.finish_after = 1
         name = f"{family}-notice-{case}"
         run = self.case.run_dir
@@ -3095,15 +3092,14 @@ class TurnEndTests(unittest.TestCase):
         self.assertNotIn(pane, self.case.fixture.world.locations)
         self.assertEqual(sum(": done; reply " in message for message in self.case.agent.notices), 1)
 
-        self.write_result_retry_config()
-        registry = self.case.fixture.root / "conf/models.conf"
         for family in ("claude", "codex"):
-            _ = write_registry(registry, {"assignments": {"direct": family}})
             for change in ("preserved-prefix", "divergent-prefix"):
                 with self.subTest(family=family, change=change):
                     self.check_notice_stream_change(family, change)
 
     def check_notice_stream_change(self, family: str, change: str) -> None:
+        _ = write_registry(self.case.fixture.root / "conf/models.conf", {"assignments": {"direct": family}})
+        self.write_result_retry_config()
         self.case.agent.finish_after = 1
         run = self.case.run_dir
         name = staff.WorkerName.parse(f"{family}-notice-{change}")

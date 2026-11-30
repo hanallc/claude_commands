@@ -16,7 +16,7 @@ from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
 from scripts.lib.release_waiter import IntervalReleasePolling
 from pathlib import Path
-from typing import ClassVar, cast
+from typing import cast
 import json
 import os
 import hashlib
@@ -32,13 +32,6 @@ from scripts.lib.test_models_registry import RegistryReadProbe, claude_catalog_e
 
 
 class ReviewLauncherPassTests(support.ReviewLauncherFixture):
-    launcher_bytecode: ClassVar[Path]
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        super().setUpClass()
-        cls.launcher_bytecode = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
 
     def test_review_reads_one_registry_snapshot_across_its_child_processes(self) -> None:
         session = self.start_implementation("registry-snapshot")
@@ -127,8 +120,6 @@ exec bash "''' + str(agent_exec) + '''" "$@"
     def environment(self) -> dict[str, str]:
         environment = super().environment()
         environment["FAST_TRACK_REVIEW_PROMPT"] = str(self.root / "received-fast-track-prompt.md")
-        environment["PYTHONPYCACHEPREFIX"] = str(self.launcher_bytecode)
-        _ = environment.pop("PYTHONDONTWRITEBYTECODE", None)
         return environment
 
     def prepare_fast_track_review(self, name: str) -> tuple[Path, dict[str, str], str]:

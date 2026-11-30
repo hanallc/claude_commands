@@ -20,9 +20,7 @@ from typing import cast, override
 from unittest import mock
 
 from scripts.direct import phase_reservation  # noqa: E402
-from scripts.direct.test_phase_reservation import (
-    fixture_git_patch, isolate_fixture_git, make_fixture_worktree, model_worktree_environment,
-)
+from scripts.direct.test_phase_reservation import isolate_fixture_git, make_fixture_worktree, model_worktree_environment
 from scripts.astra import design_roles  # noqa: E402
 from scripts.production import staff  # noqa: E402
 from scripts.production.staff_test_support import (  # noqa: E402
@@ -64,72 +62,54 @@ def patch_text(*headers: str) -> str:
 
 
 class BerthHookTests(unittest.TestCase):
-    template: Path = Path()
     root: Path = Path()
     main: Path = Path()
     repo: Path = Path()
     session_dir: Path = Path()
     bin_dir: Path = Path()
-    fixture_environment: dict[str, str] = {}
     environment: dict[str, str] = {}
     held_head: str = ""
     owner_id: staff.StaffId = staff.StaffId(fixture_runtime_id("berth-unit"))
 
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        folder = Path(cls.enterClassContext(tempfile.TemporaryDirectory())).resolve()
-        cls.template = folder / "template"
-        cls.root = folder / "case"
-        cls.main = cls.root / "rust" / "fixture"
-        cls.session_dir = cls.root / "unit" / "run-1"
-        cls.bin_dir = cls.root / "bin"
-        (cls.main / "src").mkdir(parents=True)
-        cls.session_dir.mkdir(parents=True)
-        cls.bin_dir.mkdir()
-        fake = cls.bin_dir / "cargo-berth"
-        _ = fake.write_text(FAKE_BERTH.replace("__PYTHON__", sys.executable))
-        fake.chmod(0o755)
-        with fixture_git_patch(cls.root):
-            _ = (cls.main / "src" / "lib.rs").write_text("fn a() {}\n")
-            for command in (
-                ["init", "-q", "-b", "main"], ["config", "user.name", "t"], ["config", "user.email", "t@example.invalid"],
-                ["config", "gc.auto", "0"], ["config", "maintenance.auto", "false"],
-                ["add", "-A"], ["commit", "-q", "-m", "base"],
-            ):
-                _ = subprocess.run(["git", "-C", str(cls.main), *command], check=True, capture_output=True)
-            environment = {
-                **os.environ,
-                "PATH": f"{cls.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
-                "CODEX_THREAD_ID": "",
-                "CLAUDE_CODE_SESSION_ID": DIRECTOR,
-                "STAFF_FILE": str(cls.root / "unit" / "staff.json"),
-                "FAKE_BERTH_LOG": str(cls.root / "berth.log"),
-                "FAKE_BERTH_ANSWER": str(cls.root / "answer.json"),
-                "DESIGN_ROLES_STATE": str(cls.root / "design-roles"),
-                "DESIGN_OWNERSHIP_STATE": str(cls.root / "design-ownership"),
-                "DESIGN_ROLES_HOST": "fixture-host",
-                **model_worktree_environment(cls.root, cls.root / "config"),
-                "HERDR_BIN": MISSING_HERDR_BIN,
-            }
-            with mock.patch.dict(os.environ, environment, clear=True):
-                cls.repo = make_fixture_worktree(cls.main, "design-unit", "home")
-            with isolated_staff_file(cls.root / "staff.json", environment):
-                owner = fixture_unit_location(showrunner_relationship("demo"), "design-unit", cls.repo)
-                owner = staff.update_current_session(owner.id, staff.native_id(DIRECTOR))
-                _ = staff.set_run(owner.id, staff.OpenRun(cls.session_dir))
-                cls.owner_id = owner.id
-        cls.fixture_environment = environment
-        _ = cls.root.rename(cls.template)
-
     @override
     def setUp(self) -> None:
-        # Restore the same path because the Git and staff records contain absolute paths.
-        _ = shutil.copytree(self.template, self.root, symlinks=True)
-        self.addCleanup(shutil.rmtree, self.root)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         isolate_fixture_git(self, self.root)
-        self.environment = self.fixture_environment.copy()
+        self.main = self.root / "rust" / "fixture"
+        (self.main / "src").mkdir(parents=True)
+        for command in (["init", "-q", "-b", "main"], ["config", "user.name", "t"], ["config", "user.email", "t@example.invalid"],
+                        ["config", "gc.auto", "0"], ["config", "maintenance.auto", "false"]):
+            _ = subprocess.run(["git", "-C", str(self.main), *command], check=True, capture_output=True)
+        _ = (self.main / "src" / "lib.rs").write_text("fn a() {}\n")
+        _ = subprocess.run(["git", "-C", str(self.main), "add", "-A"], check=True, capture_output=True)
+        _ = subprocess.run(["git", "-C", str(self.main), "commit", "-q", "-m", "base"], check=True, capture_output=True)
+        self.session_dir = self.root / "unit" / "run-1"
+        self.session_dir.mkdir(parents=True)
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        fake = self.bin_dir / "cargo-berth"
+        _ = fake.write_text(FAKE_BERTH.replace("__PYTHON__", sys.executable))
+        fake.chmod(0o755)
+        self.environment = {
+            **os.environ,
+            "PATH": f"{self.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "CLAUDE_CODE_SESSION_ID": DIRECTOR,
+            "STAFF_FILE": str(self.root / "unit" / "staff.json"),
+            "FAKE_BERTH_LOG": str(self.root / "berth.log"),
+            "FAKE_BERTH_ANSWER": str(self.root / "answer.json"),
+            "DESIGN_ROLES_STATE": str(self.root / "design-roles"),
+            "DESIGN_OWNERSHIP_STATE": str(self.root / "design-ownership"),
+            "DESIGN_ROLES_HOST": "fixture-host",
+            **model_worktree_environment(self.root, self.root / "config"),
+            "HERDR_BIN": MISSING_HERDR_BIN,
+        }
+        with mock.patch.dict(os.environ, self.environment, clear=True):
+            self.repo = make_fixture_worktree(self.main, "design-unit", "home")
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", self.environment))
+        owner = fixture_unit_location(showrunner_relationship("demo"), "design-unit", self.repo)
+        owner = staff.update_current_session(owner.id, staff.native_id(DIRECTOR))
+        _ = staff.set_run(owner.id, staff.OpenRun(self.session_dir))
+        self.owner_id = owner.id
         self.recorder_phases("15")
         _ = self.environment.pop("CARGO_BERTH_SESSION_ID", None)
         # A test run from inside a seat inherits its run; each test names the run it wants.

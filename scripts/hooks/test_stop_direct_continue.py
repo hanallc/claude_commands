@@ -14,14 +14,12 @@ import unittest
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
-from functools import cache
 from importlib import import_module
 from pathlib import Path
 from typing import cast
 from unittest import mock
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
-from scripts.lib.fixture_test_support import FixtureConfiguration
 from scripts.lib.python_startup.sitecustomize import startup_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -141,17 +139,6 @@ class DirectorStopFixture:
         return subprocess.CompletedProcess([str(HOOK)], code, stdout.getvalue(), stderr.getvalue())
 
 
-@cache
-def director_stop_configuration() -> FixtureConfiguration:
-    with tempfile.TemporaryDirectory(prefix="stop-hook-config-") as temporary:
-        root = Path(temporary)
-        _ = write_registry(root / "models.conf", {'claude.context': {'default': '200k'}},
-                           replace_sections=('claude.context',))
-        _ = write_config_fixture(root / "context_usage.conf", "transcript.tail_bytes=524288\n")
-        _ = write_config_fixture(root / "stall_watch.conf")
-        return FixtureConfiguration.capture(root)
-
-
 @contextmanager
 def director_stop_fixture() -> Generator[DirectorStopFixture]:
     with tempfile.TemporaryDirectory(prefix="stop-hook-") as temporary:
@@ -169,12 +156,15 @@ def director_stop_fixture() -> Generator[DirectorStopFixture]:
             "open_phases": [{"id": "1", "instance_id": "fixture-phase", "status": "active"}],
             "pass": {},
         }), encoding="utf-8")
-        config = root / "config"
-        director_stop_configuration().copy_to(config)
-        staff_file = root / "staff.json"
+        config = root / "models.conf"
+        _ = write_registry(config, {'claude.context': {'default': '200k'}}, replace_sections=('claude.context',))
+        _ = write_config_fixture(root / "context_usage.conf", "transcript.tail_bytes=524288\n")
+        _ = write_config_fixture(root / "stall_watch.conf")
+        from scripts.lib.atomic_file import write_text_atomic
+
         row = staff.StaffRow(staff.StaffId(SESSION), "showrunner", "director", staff.StaffRoot(),
                              current_session=staff.StaffId(SESSION), run=staff.OpenRun(run))
-        _ = staff_file.write_text(json.dumps({"schema": 2, "rows": [row.to_json()]}), encoding="utf-8")
+        write_text_atomic(root / "staff.json", json.dumps({"schema": 2, "rows": [row.to_json()]}))
         # The startup hook gives the hook starts the dataclass code cache, as scripts/lib/py does.
         # This environment inherits no PYTHONPATH, so the hook path is the only entry.
         environment = startup_environment({
@@ -184,9 +174,9 @@ def director_stop_fixture() -> Generator[DirectorStopFixture]:
             "UNIT_HISTORY_DIR": str(history.parent), "UNIT_SYNC_WRITES": "0",
             "SCRATCH_ROOT": str(root / "scratch"),
             "CLAUDE_PROBE_SESSION": "0",
-            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200k", "STAFF_FILE": str(staff_file), "CONF_DIR": str(config),
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200k", "STAFF_FILE": str(root / "staff.json"), "CONF_DIR": str(root),
         }, inherit=False)
-        fixture = DirectorStopFixture(root, run, staff_file, root / "transcript.jsonl", environment)
+        fixture = DirectorStopFixture(root, run, root / "staff.json", root / "transcript.jsonl", environment)
         fixture.write_usage(160_000)
         yield fixture
 
