@@ -1551,7 +1551,8 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
 
 
 def owner_name(item: ReviewItem, members: staff.StaffSnapshot) -> str:
-    return 'Owner unavailable' if isinstance(item.source, review_items.UnownedQuestionSource) else review_items.name(item.owner, members)
+    return (review_items.OWNER_UNAVAILABLE if isinstance(item.source, review_items.UnownedQuestionSource)
+            else review_items.owner_name(item.owner, members))
 
 
 def render(root: Path, *, show: str = 'open') -> bytes:
@@ -3482,7 +3483,7 @@ function bindForm(row){
     const showOwnDetail=view.currentItemRequest(request) && keepOpen && !result.detail_closed;
     const savedMessage=result.detail_unavailable && !showOwnDetail
      ? {kind:'failure',message:'Saved; the item could not refresh.'}
-     : {kind:'success',message:outcome==='done' ? 'Saved: '+result.answer : ''};
+     : {kind:'success',message:''};
     if(showOwnDetail){
      view.startDeliveryWindow(request,result);
      let text=result.detail_html;
@@ -3522,8 +3523,7 @@ function bindForm(row){
      if(marker.closes) storeSavedVerdicts();
      pendingSaves.delete(key);
      if(outcome==='done' && mountedRow(key)) bind();
-     showResult({
-      ...savedMessage,hiddenMessage:outcome==='done' && savedMessage.kind==='success' ? savedMessage.message : undefined});
+     showResult(savedMessage);
      if((handed || outcome==='done') && parent!==window) parent.postMessage('for-you-completed',location.origin);
     });
     if(outcome==='later') await afterRowAnimations(applySaved);

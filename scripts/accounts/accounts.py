@@ -5164,6 +5164,7 @@ class AccountUsageRateInputs:
 
     now: datetime
     lookback: timedelta
+    last_rise_reach: timedelta
     rows: Mapping[str, StatusRow]
     history: run_out.AccountReadingHistory
     arrivals: Mapping[str, tuple[run_out.RoleArrival, ...]]
@@ -5190,6 +5191,7 @@ def read_account_usage_rate_inputs(rows: Sequence[StatusRow], now: datetime, *,
         for row in rows
     }
     return AccountUsageRateInputs(now, timedelta(minutes=account_config.whole("rate.lookback_minutes")),
+                                  timedelta(minutes=account_config.whole("rate.last_rise_reach_minutes")),
                                   {row.label: row for row in rows}, run_out.read_account_history(run_out.READINGS_LOG),
                                   arrivals)
 
@@ -5227,7 +5229,8 @@ def account_usage_rate(label: str, now: datetime, *, account_config: conf.Config
     current, reset = weekly_rate_reading(row)
     if isinstance(reset, note_file.NoResetKnown) and isinstance(row.stored_weekly_reset, datetime):
         reset = row.stored_weekly_reset
-    return run_out.page_usage_rate(label, current, inputs.now, lookback=inputs.lookback, histories=inputs.history.weekly,
+    return run_out.page_usage_rate(label, current, inputs.now, lookback=inputs.lookback,
+                                   last_rise_reach=inputs.last_rise_reach, histories=inputs.history.weekly,
                                    current_reset=reset, arrivals=inputs.arrivals[label])
 
 

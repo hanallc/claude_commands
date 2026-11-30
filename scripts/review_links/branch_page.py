@@ -25,7 +25,7 @@ from scripts.agents import remote
 from scripts.lib import atomic_file, file_lock, origin_deletion, unit_runs
 from scripts.production import session_staff, staff
 from scripts.production.production_doc import Refusal
-from scripts.review_links import change_page, page_frame, review_link
+from scripts.review_links import change_page, console_theme, page_frame, review_link
 from scripts.review_links import staff_names
 
 MANIFEST = ".review-link-branches.json"
@@ -515,12 +515,10 @@ Merged into main: {html.escape(row.merge[:12])} · {render_date(row.merge_date, 
     content += f'''<p>Clear each branch that you want to keep.</p>
 <form method="post"{action_attribute}><input type="hidden" name="token" value="{html.escape(page.token, quote=True)}">
 {"".join(unit_rows)}<h2>{unowned_heading}</h2>{"".join(unowned_rows)}<button>Delete</button></form>'''
-    styles = b"""
-:root{--date-in-order:#166534;--date-out-of-order:#b91c1c}
-@media(prefers-color-scheme:dark){:root{--date-in-order:#86efac;--date-out-of-order:#fca5a5}}
-.date-in-order{color:var(--date-in-order)}
-.date-out-of-order{color:var(--date-out-of-order)}
-"""
+    styles = (console_theme.palette("--date-in-order:#166534;--date-out-of-order:#b91c1c",
+                                    "--date-in-order:#86efac;--date-out-of-order:#fca5a5",
+                                    "--date-in-order:#b9f8cf;--date-out-of-order:#ffc9c9")
+              + ".date-in-order{color:var(--date-in-order)}\n.date-out-of-order{color:var(--date-out-of-order)}\n").encode()
     return change_page.document(content, "Branches to delete").replace(b"</style>", styles + b"</style>", 1)
 
 
