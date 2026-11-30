@@ -56,6 +56,9 @@ Native staff restart, producer admission, and both Claude exec paths also use th
 The bare launcher and the stop read `~/.claude/.claude.json` when `CLAUDE_CONFIG_DIR` explicitly selects `~/.claude`.
 The implicit home uses `~/.claude.json`.
 If an alternate `HOME` links `.claude` to a numbered directory, the stop checks the alternate home's `.claude.json`.
+Accepted limits: the stop does not detect a separate mount of `.claude.json` inside the process.
+It also does not stop a session whose alternate `.claude.json` names a login other than its linked directory.
+Restart refuses that layout, and no tool makes it.
 The launch and its preview report a refusal with the reset in the user zone.
 A stale or missing reading permits launch preparation. Credit use on also permits launch preparation.
 A zero reading for a known future reset triggers the prepared move check for its groups on natedev.
