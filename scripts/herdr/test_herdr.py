@@ -3751,7 +3751,8 @@ with open({str(published)!r}, 'w') as output:
                 cwd.mkdir(exist_ok=True)
                 name = "independent" if case == "unowned" else "boss"
                 arguments = [] if case == "unowned" else ["--resume", str(member.current_session)]
-                environment = {**os.environ, "CLAUDE_CONFIG_DIR": str(account),
+                inherited = {key: value for key, value in os.environ.items() if key != session_folder.FOLDER_ENV}
+                environment = {**inherited, "CLAUDE_CONFIG_DIR": str(account),
                                "PATH": f"{self.root}{os.pathsep}{os.defpath}", "TMPDIR": str(self.root)}
                 prepared = herdr.PreparedAgentEnvironment(cwd, environment)
 
