@@ -1471,8 +1471,9 @@ def linked_change_answer(item: ReviewItem) -> review_events.ReviewLog | None:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
     log = review_items.dated_review_log(source.row.get('Review log', ''), user_zone())
-    answer = max(linked_change_answers(source, log), key=lambda event: event.time, default=None)
-    return answer if answer is not None and question_path.has_unread_answer(answer.time, log) else None
+    unread = (answer for answer in linked_change_answers(source, log)
+              if question_path.has_unread_answer(change_page.linked_reply_time(answer), log))
+    return max(unread, key=lambda event: event.time, default=None)
 
 
 def linked_change_answers(source: review_items.ChangeSource,
@@ -1480,12 +1481,11 @@ def linked_change_answers(source: review_items.ChangeSource,
     feedback_ids = {event.feedback_request_id for event in log
                     if event.feedback_request_id and event.words.casefold().startswith('feedback: ')}
     answers = [event for event in log if event.words.startswith('Answer: ')
-               and event.feedback_request_id.removeprefix('answer:') not in feedback_ids]
+               and change_page.linked_reply_id(event) not in feedback_ids]
     question = source.slots.question
     if isinstance(question, change_page.AnsweredQuestion) and not isinstance(question, change_page.CompletedFeedback):
         answer_id = question_path.answer_log_id(question.question_id)
-        if isinstance(source.answered_at, datetime) and not any(
-                entry.feedback_request_id in (question.question_id, answer_id) for entry in answers):
+        if isinstance(source.answered_at, datetime) and change_page.logged_linked_reply(log, question) is None:
             answers.append(review_events.ReviewLog(source.answered_at, source.answered_by,
                            'Answer: ' + question.answer, answer_id))
     return answers
@@ -1548,7 +1548,7 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
     for entry in log:
         if entry.words.casefold().startswith('question: '):
             text = entry.words[len('question: '):]
-            identity = entry.feedback_request_id
+            identity = entry.feedback_request_id.removeprefix(change_page.RETAINED_QUESTION_PREFIX)
             preceding = question_ids.get(identity)
             if preceding is None:
                 preceding = len(questions)
@@ -1571,12 +1571,16 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
     # Match saved IDs before using log order for older entries.
     recorded_answers = linked_change_answers(source, log)
     answers = {question_ids[identity]: entry for entry in recorded_answers
-               if (identity := entry.feedback_request_id.removeprefix('answer:')) in question_ids}
+               if (identity := change_page.linked_reply_id(entry)) in question_ids}
+    if current is not None and isinstance(question, change_page.AnsweredQuestion):
+        if (saved_reply := change_page.logged_linked_reply(log, question)) is not None:
+            answers[current] = saved_reply
     keyed_questions = set(question_ids.values())
     for entry in recorded_answers:
-        identity = entry.feedback_request_id.removeprefix('answer:')
+        identity = change_page.linked_reply_id(entry)
         preceding = preceding_questions.get(entry)
-        if identity not in question_ids and preceding is not None and (not identity or preceding not in keyed_questions):
+        if (entry not in answers.values() and identity not in question_ids and preceding is not None
+                and (not identity or preceding not in keyed_questions)):
             _ = answers.setdefault(preceding, entry)
 
     def time(stamp: question_path.AnswerTime | None) -> str:
@@ -1593,12 +1597,13 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
     body: list[str] = []
     matched = set(answers.values())
     for entry in recorded_answers:
-        if entry not in matched and question_path.has_unread_answer(entry.time, log):
+        if entry not in matched and question_path.has_unread_answer(change_page.linked_reply_time(entry), log):
             body.append(answer_html(entry.words.removeprefix('Answer: '), entry.time, staff.StaffId(entry.who)))
     for index, (text, asked) in enumerate(questions):
         body.append('<h3>Question from nate</h3>' + time(asked) + change_browser.answer_html(text))
         if (answer := answers.get(index)) is not None:
-            body.append(answer_html(answer.words.removeprefix('Answer: '), answer.time, staff.StaffId(answer.who)))
+            body.append(answer_html(answer.words.removeprefix('Answer: '), change_page.linked_reply_time(answer),
+                                    staff.StaffId(answer.who)))
         elif isinstance(question, change_page.AnsweredQuestion) and index == current:
             body.append(answer_html(question.answer, source.answered_at, source.answered_by))
     return '<section class="page-question" data-change-exchange>' + ''.join(body) + '</section>' if body else ''
@@ -1908,7 +1913,7 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
         item = review_items.read_current(root, retained, current_members, include_filed=True)
         current_target = review_actions.read_linked_change_target(address, item)
         if revision != linked_change_revision(item, current_target):
-            raise review_items.ReviewRecordChanged('This change changed. Open it again before saving.')
+            raise review_items.ReviewRecordChanged('This change changed. Check it again before saving.')
         if outcome not in linked_change_actions(item):
             raise question_record.AnswerRefused('Choose an action on this change.')
         if outcome == 'not works':
@@ -2900,7 +2905,7 @@ async function saveReviewAction(data,{
    }
    if(refusedAttempt) noteFailure(error.message,false,refusedAttempt);
    if(conflict) await recover(error.message);
-   else failed(error.message);
+   else await failed(error.message);
   }
  }finally{
   await finished(conflict);

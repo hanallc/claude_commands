@@ -4541,14 +4541,20 @@ function bindLinkedChange(card,view){
  const notice=card.querySelector('[data-change-notice]');
  const showNotice=text=>showActionFailure(notice,text);
  const quick=card.querySelectorAll('[data-change-verdict]:enabled');
- const send=async(form,data,button)=>{
+ const send=async(form,data,button,control=button)=>{
   if(card.dataset.changeSaving || cardSubmitBlocked(form) || !active()) return;
   const key=card.dataset.studioChange;
   const draft=form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
   const hold=holdCard(card,undefined,{hideDuringUndo:false});
+  const focus=control===document.activeElement ? control : null;
   let refresh=false;
   startListSave();
   showNotice('');
+  const refused=async reason=>{
+   refresh=true;
+   showNotice(reason);
+   if(view!==tableView) await refreshRefusedListOverlay(item,view,{changeKey:key,reason,focus});
+  };
   await saveReviewAction(data,{
    url:reviewPagePath,form,hold,button,saveOnly:!button,
    sending:()=>{
@@ -4559,10 +4565,9 @@ function bindLinkedChange(card,view){
     refresh=true;
     if(draft) confirmReviewDraft(key,draft,confirmedReviewWords(data,result),form);
    },
-   saved:()=>view===tableView ? undefined : refreshLinkedChangeOverlay(item,view),
-   failed:showNotice,undone:showNotice,
+   saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
+   failed:refused,recover:refused,unconfirmed:showNotice,undone:showNotice,
    deliveryFailed:reason=>{refresh=true;showNotice(reason);},
-   recover:reason=>{refresh=true;showNotice(reason);},
    displayFailed:()=>showNotice('Saved; the change could not refresh.'),
    finished:()=>{
     saving--;
@@ -4579,12 +4584,12 @@ function bindLinkedChange(card,view){
   const data=form===quickForm
    ? new URLSearchParams({...JSON.parse(quickForm.dataset.changeQuick),outcome:action,feedback:reviewDraftWords(card.dataset.studioChange)})
    : reviewActionData(form,action);
-  void send(form,data);
+  void send(form,data,undefined,button);
  });
  void load();
 }
 
-async function refreshLinkedChangeOverlay(item,view,focusButton){
+async function refreshListOverlay(item,view,{focusButton,changeKey,reason}={}){
  if(view.openItem!==item) return;
  const [keeper,id]=item.dataset.key.split('/');
  const request=view.startItemRequest(item.dataset.key);
@@ -4592,20 +4597,40 @@ async function refreshLinkedChangeOverlay(item,view,focusButton){
  const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
  if(!response.ok) throw new Error();
  const result=await response.json();
- const {detail_revision:revision,detail_html:text}=result;
+ const {detail_html:text}=result;
+ const revision=result.detail_closed ? 'action:closed' : result.detail_revision;
  if(typeof revision!=='string' || typeof text!=='string') throw new Error();
  if(!view.currentItemRequest(request)) return;
  const detail=recordDetails(item);
  const active=document.activeElement;
- const focus=detail.contains(active) ? active.id : '';
- const restoreAction=focusButton && (active===focusButton || active===document.body);
+ const restoreButton=focusButton && (active===focusButton || active===document.body);
+ const focusID=restoreButton ? focusButton.id : detail.contains(active) ? active.id : '';
  const form=detail.querySelector('[data-feedback-form]');
- if(form?.applySavedState) form.applySavedState(result,{hasDetail:true});
+ if(result.detail_closed) closedKeys.add(item.dataset.key);
+ if(!result.detail_closed && form?.applySavedState) form.applySavedState(result,{hasDetail:true});
  else if(typeof result.item_state==='string') showListState(item,result.item_state);
  installSavedListDetail(request,revision,text,{retainLinks:true},view);
- const control=restoreAction ? detail.querySelector('button[name="action"][value="'+CSS.escape(focusButton.value)+'"]')
-  : focus ? document.getElementById(focus) : null;
+ const control=focusID ? document.getElementById(focusID) :
+  restoreButton && !changeKey ? detail.querySelector('button[name="action"][value="'+CSS.escape(focusButton.value)+'"]') : null;
  control?.focus({preventScroll:true});
+ if(changeKey){
+  const card=detail.querySelector('[data-studio-change="'+CSS.escape(changeKey)+'"]');
+  const notice=card?.querySelector('[data-change-notice]');
+  if(notice) showActionFailure(notice,reason);
+ }
+}
+
+async function refreshRefusedListOverlay(item,view,{changeKey,reason,focus}={}){
+ try{await refreshListOverlay(item,view,{focusButton:focus,changeKey,reason});}
+ catch(_){
+  if(view.openItem!==item) return;
+  const message=(reason ?? view.actionNotice(item))+' The item could not refresh.';
+  if(changeKey){
+   const card=recordDetails(item).querySelector('[data-studio-change="'+CSS.escape(changeKey)+'"]');
+   const notice=card?.querySelector('[data-change-notice]');
+   if(notice) showActionFailure(notice,message);
+  }else view.showActionResult(item,undefined,'Item '+item.dataset.number,{kind:'failure',message});
+ }
 }
 
 function showListState(item,value){
@@ -4776,6 +4801,12 @@ function bindStudioQuestion(item,card,form,view){
   let saved=false;
   startListSave();
   showNotice('');
+  const refuse=async reason=>{
+   const message='Not saved: '+reason;
+   if(view===tableView){showNotice(message);return;}
+   view.showActionResult(item,undefined,'Item '+item.dataset.number,{kind:'failure',message});
+   await refreshRefusedListOverlay(item,view);
+  };
   await saveReviewAction(data,{
    url:reviewPagePath,form,hold,button,saveOnly:true,
    sending:()=>setCardSubmitting(form,true),
@@ -4786,15 +4817,15 @@ function bindStudioQuestion(item,card,form,view){
    },
    saved:()=>{},
    refused:code=>{if(action==='later' && code==='parking-deadline-passed') clearLaterRequest();},
-   failed:reason=>showNotice('Not saved: '+reason),
+   failed:refuse,unconfirmed:reason=>showNotice('Not saved: '+reason),
    undone:message=>{
     if(action==='later') clearLaterRequest();
     showNotice(message);form.elements.feedback.focus({preventScroll:true});
    },
    displayFailed:()=>showNotice('Saved; the item could not refresh.'),
    recover:async reason=>{
-    await loadStudioQuestion(item,card,view);
-    if(card.isConnected) showNotice('Not saved: '+reason);
+    if(view===tableView) await loadStudioQuestion(item,card,view);
+    await refuse(reason);
    },
    finished:()=>{
     hold.restore();
@@ -5703,13 +5734,14 @@ function bindFeedbackForm(form,view=tableView){
    startListSave();
    if(clearsPriority) clearsAwaitingSnapshot.add(key);
    const hadFocus=asksQuestion && recordDetails(item).contains(document.activeElement);
-   const focusedRead=action==='read' && submitter===document.activeElement ? submitter : null;
+   const focus=submitter===document.activeElement ? submitter : null;
    let focusChoice;
    const trackFocus=event=>{if(event.target!==document.body) focusChoice=event.target;};
    if(hadFocus) document.addEventListener('focusin',trackFocus);
    let saved=false,refused=false,retried=false,stale=false,focusParkedAfterClose=false,focusDraft=false,nextForm;
    let removeConfirmedClosed=false;
    let refreshQuestionUpdate=false,linkedAnswerChanged=false;
+   let refreshRefusal=false;
    let refreshListToken=false;
    let repairDelivered=false;
    const clearsUnread=action==='read' || usesWords && (!asksQuestion || item.dataset.questionItem===undefined);
@@ -6011,6 +6043,7 @@ function bindFeedbackForm(form,view=tableView){
      }else if(clearsUnread) item.dataset.unread=unreadBefore;
      if(restore) restoreLink?.();
      if(!confirmedByReadback){
+      refreshRefusal=refused && !undone;
       if(!stale && (refused || hidUnread) && !view.opened.size) view.openCard(key);
       const refusedWords=data.get('words') || data.get('schedule_words');
       if(!refreshQuestionUpdate || linkedAnswerChanged || refusedWords?.trim()){
@@ -6103,14 +6136,8 @@ function bindFeedbackForm(form,view=tableView){
       }
      }
     }
-    if(linkedAnswerChanged && action==='read' && view!==tableView && currentRequest()){
-     try{await refreshLinkedChangeOverlay(item,view,focusedRead);}
-     catch(_){
-      view.showActionResult(item,submission,'Item '+item.dataset.number,
-       {kind:'failure',message:'The item could not refresh. Press Mark read to try again.'});
-     }
-    }
-    refreshAfterListSave(latestRequest() && (refreshListToken || refreshQuestionUpdate || linkedAnswerChanged || changesPriority || action==='remove' || stale || Boolean(view.deliveryRequest()) ||
+    if(refreshRefusal && view!==tableView && currentRequest()) await refreshRefusedListOverlay(item,view,{focus});
+    refreshAfterListSave(latestRequest() && (refreshListToken || refreshQuestionUpdate || linkedAnswerChanged || refreshRefusal && view!==tableView || changesPriority || action==='remove' || stale || Boolean(view.deliveryRequest()) ||
       (saved && (changesParking || item.dataset.waitingForAnswer!=='true')) ||
       (!saved && (refused && asksQuestion || !refused && (parkingReceipt || action==='remove')))));
    }

@@ -2992,7 +2992,8 @@ def append_row_review_log(cells: dict[str, str], event: review_events.ReviewLog)
 
 
 def _append_review_log(path: Path, lines: list[str], row: str, event: review_events.ReviewLog, *,
-                       legacy: review_events.ReviewLog | None = None) -> None:
+                       legacy: review_events.ReviewLog | None = None,
+                       before: review_events.ReviewLog | None = None) -> None:
     for section in (SECTION, REVIEWED):
         if not any(line.strip() == section for line in lines):
             continue
@@ -3003,15 +3004,19 @@ def _append_review_log(path: Path, lines: list[str], row: str, event: review_eve
         columns, first, end = _table(path, lines, section)
         index = next(index for index in range(first, end) if lines[index].startswith(f"| {row} |"))
         cells = dict(zip(columns, _cells(lines[index])))
-        if legacy is None:
+        if legacy is None and before is None:
             append_row_review_log(cells, event)
         else:
             events = review_events.decode(_plain(cells.get("Review log", "")))
             if not any(saved.feedback_request_id == event.feedback_request_id for saved in events):
-                event_index = len(events) - 1 - events[::-1].index(legacy)
-                updated = replace(legacy, feedback_request_id=event.feedback_request_id)
-                cells["Review log"] = _cell(review_events.encode(
-                    (*events[:event_index], updated, *events[event_index + 1:])))
+                anchor = legacy or before
+                assert anchor is not None
+                event_index = len(events) - 1 - events[::-1].index(anchor)
+                tail = event_index
+                if legacy is not None:
+                    event = replace(legacy, feedback_request_id=event.feedback_request_id)
+                    tail += 1
+                cells["Review log"] = _cell(review_events.encode((*events[:event_index], event, *events[tail:])))
         lines[index] = _row(path, columns, cells)+"\n"
         return
 
@@ -3019,11 +3024,13 @@ def _append_review_log(path: Path, lines: list[str], row: str, event: review_eve
 def record_review_log(path: Path, row: str, words: str, production: Path, who: str = "nate", *,
                       feedback_request_id: str = "",
                       event_time: datetime | Literal["write-time"] = "write-time",
-                      legacy: review_events.ReviewLog | None = None) -> None:
+                      legacy: review_events.ReviewLog | None = None,
+                      before: review_events.ReviewLog | None = None) -> None:
     """Keep the user's Review action in the authoritative table row."""
     now = datetime.now().astimezone(user_zone())
     event = review_events.ReviewLog(now if event_time == "write-time" else event_time, who, words, feedback_request_id)
-    _edit(path, production, now.date(), lambda lines: _append_review_log(path, lines, row, event, legacy=legacy),
+    _edit(path, production, now.date(), lambda lines: _append_review_log(
+        path, lines, row, event, legacy=legacy, before=before),
           lambda _: f"review {row}")
 
 
@@ -3128,7 +3135,6 @@ class LinkedVerdictTarget:
     item: str
     attempt: str
     validation_attempt: str = ''
-    question_id: str = ''
 
     def apply_fault(self, path: Path, row: str) -> None:
         key = path.stem.removeprefix(PREFIX) + '/' + row
@@ -3190,7 +3196,7 @@ class PendingVerdictCleanup:
             target = cast(dict[str, str], fields['list_target'])
             cleanup = replace(cleanup, list_target=LinkedVerdictTarget(
                 staff.StaffId(target['keeper']), target['item'], target['attempt'],
-                target.get('validation_attempt', ''), target.get('question_id', '')))
+                target.get('validation_attempt', '')))
         return cleanup
 
     def commit_failed(self, reason: str) -> None:
@@ -3219,8 +3225,7 @@ class PendingVerdictCleanup:
         if self.list_target is not None:
             fields['list_target'] = {'keeper': self.list_target.keeper, 'item': self.list_target.item,
                                      'attempt': self.list_target.attempt,
-                                     'validation_attempt': self.list_target.validation_attempt,
-                                     'question_id': self.list_target.question_id}
+                                     'validation_attempt': self.list_target.validation_attempt}
         write_text_atomic(self.intent, json.dumps(fields)+'\n', new_file_mode=0o600)
 
     def finish(self, closeout: Callable[[PendingVerdictCleanup], None]) -> list[str]:
@@ -3280,11 +3285,11 @@ def clear_change_later(path: Path, row: str) -> Generator[None, None, None]:
         yield
 
 
-def _cleared_validation(delivery: Path, slots: delivery_state.DeliverySlots) -> str:
+def _cleared_validation(delivery: Path, slots: delivery_state.DeliverySlots, *, linked: bool) -> str:
     fields = cast(dict[str, object], json.loads(delivery.read_text()))
     # A null slot prevents older fields from restoring the completed validation.
     fields["validation"] = None
-    if isinstance(slots.question, delivery_state.OpenQuestion):
+    if not linked and isinstance(slots.question, delivery_state.OpenQuestion):
         fields["question"] = None
     return json.dumps(fields)+"\n"
 
@@ -3312,8 +3317,11 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
             _require_verdict_exchange(slots, verdict, validation_id)
         except ChangeReviewError as error:
             return VerdictRefused([], str(error))
-        if slots.validation_requested and not lands(verdict) and any(item["#"] == local_row for item in pending(path)):
-            cleared = _cleared_validation(delivery, slots)
+        checking = (next((record for record in review_rows(path) if record["#"] == local_row), None)
+                    if slots.validation_requested else None)
+        linked = checking is not None and bool(checking.get(ITEM))
+        if checking is not None and not checking.get("Verdict") and not lands(verdict):
+            cleared = _cleared_validation(delivery, slots, linked=linked)
             event = _validation_fault_event(production, verdict)
             _edit(path, production, event.time.date(), lambda lines: _append_review_log(path, lines, local_row, event),
                   lambda _: f"review {local_row}", report_warning=warnings.append)
@@ -3345,7 +3353,7 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
                                     commit_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append)
         if slots.validation_requested and not isinstance(result, VerdictConflict):
             with clear_change_later(path, local_row):
-                write_text_atomic(delivery, _cleared_validation(delivery, slots))
+                write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=linked))
     return _verdict_output(path, local_row, shown, verdict, result, warnings, cleanup=cleanup)
 
 
@@ -3953,10 +3961,12 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
             delivery = change_routing.delivery_path(review_root, path, target.row)
             slots = change_routing.delivery_slots(delivery)
             _require_verdict_exchange(slots, verdict, validation_id)
-            if slots.validation_requested and not lands(verdict):
-                _, first, end = _table(path, lines, SECTION)
-                if any(line.startswith(f"| {target.row} |") for line in lines[first:end]):
-                    cleared_validations[target] = _cleared_validation(delivery, slots)
+            linked = False
+            if slots.validation_requested:
+                pending_row = next((row for row in _review_table(path, lines, SECTION) if row["#"] == target.row), None)
+                linked = bool(pending_row and pending_row.get(ITEM))
+                if pending_row is not None and not lands(verdict):
+                    cleared_validations[target] = _cleared_validation(delivery, slots, linked=linked)
                     _append_review_log(path, lines, target.row, _validation_fault_event(doc, verdict))
                     return lambda: _validation_fault_output(shown)
             result = change_verdict.write(lines)
@@ -3964,7 +3974,7 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
                 raise ChangeReviewError(f'{target.row} has the verdict "{result.recorded}" from {result.day}')
 
             if slots.validation_requested:
-                cleared_validations[target] = _cleared_validation(delivery, slots)
+                cleared_validations[target] = _cleared_validation(delivery, slots, linked=linked)
 
             def after() -> list[str]:
                 change_verdict.after()

@@ -37,17 +37,18 @@ The Studio shows a **Changes** section after **Done when** on an open item with 
 The section counts the changes with a **Works** verdict.
 Both verdicts stay available while a change waits for a reply.
 A verdict ends a pending showrunner check.
+An open question can still receive its reply after either verdict.
 **Works** closes the change and keeps the List item in its current state.
 **Does not work** keeps the change open and returns the List item to **Working**.
 Each new **Does not work** verdict sends the user's words to the item owner and producer, even when the words repeat.
 Each verdict record sends the words once.
 The linked item dialog updates the selected thumb, the count of closed changes, and the item state after the save.
 The change card keeps each question and shows its answer below it, including questions from older logs.
-A follow-up preserves the earlier question and its answer from the delivery record.
+A follow-up preserves the earlier exchange and its saved read state.
 An unread change answer marks the change and the List item with **New answer**.
 An unparked item appears under **Answers** until the user selects **Mark read** on the item.
 **Mark read** reads the item's answers and the linked change answers shown on the item.
-If a new answer arrives before **Mark read** saves, the linked item dialog refreshes in place.
+When a save fails with a refusal, the linked item dialog refreshes in place and keeps the draft.
 A Question that waits for nate offers **Mark read** when either source has an unread answer.
 The List refuses **Mark read** if a linked answer arrives after the form loads.
 A parked item with an unread change answer appears under **Needs me**.

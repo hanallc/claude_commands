@@ -25,7 +25,7 @@ from collections.abc import Callable, Generator, Iterable
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import Enum
 from functools import partial
 from importlib import import_module
@@ -1942,7 +1942,7 @@ class DeliveryStatus:
             if isinstance(question, AnsweredQuestion):
                 return NO_ANSWER_TIME
             record = answer_row(page, row)
-            if record.get("Verdict"):
+            if not change_accepts_question_answer(record):
                 raise question_record.AnswerRefused("this row already has a saved answer")
             production = row_production(page, record)
             completed = AnsweredQuestion
@@ -2686,8 +2686,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
         with status.locked():
             slots = status.slots(page, row_id)
             if slots.validation_requested:
-                pending = NoQuestion() if isinstance(slots.question, OpenQuestion) else slots.question
-                status.write_slots(page, row_id, replace(slots, validation=NoDelivery(), question=pending))
+                status.write_slots(page, row_id, replace(slots, validation=NoDelivery()))
 
     if outcome in CHANGE_HANDOFFS:
         with change_review.checked_review_write(page.review_list, status.root, lambda: None):
@@ -2797,12 +2796,9 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
                 raise ChangeHandoffRefused("Open the report on the List.")
             list_target = None
             if linked is not None:
-                validation, question = slots.validation, slots.question
+                validation = slots.validation
                 list_target = change_review.LinkedVerdictTarget(linked.keeper, linked.item, attempt or secrets.token_hex(),
-                    validation.attempt if not isinstance(validation, NoDelivery) else '',
-                    question.question_id if isinstance(question, OpenQuestion) else '')
-                if list_target.question_id:
-                    retain_linked_exchange(status, page, current, slots, production)
+                    validation.attempt if not isinstance(validation, NoDelivery) else '')
             cleanup = replace(change_review.PendingVerdictCleanup.for_row(status.root, page.review_list, row_id),
                               verdict=verdict, feature_review=review, require_git_commit=defer_verdict_cleanup or bool(review),
                               list_target=list_target)
@@ -2852,35 +2848,64 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             if recipients else NoMessageDelivery(result.cleanup))
 
 
+RETAINED_QUESTION_PREFIX = 'question:'
+UNDATED_ANSWER_PREFIX = 'undated-answer:'
+
+
+def linked_reply_id(event: review_events.ReviewLog) -> str:
+    return event.feedback_request_id.removeprefix(UNDATED_ANSWER_PREFIX).removeprefix('answer:')
+
+
+def linked_reply_time(event: review_events.ReviewLog) -> AnswerTime:
+    return NO_ANSWER_TIME if event.feedback_request_id.startswith(UNDATED_ANSWER_PREFIX) else event.time
+
+
+def logged_linked_reply(events: tuple[review_events.ReviewLog, ...],
+                        question: AnsweredQuestion) -> review_events.ReviewLog | None:
+    """Find the saved reply without changing its words, time, or ID."""
+    keyed = next((event for event in reversed(events) if event.words.startswith('Answer: ')
+                  and linked_reply_id(event) == question.question_id), None)
+    if keyed is not None:
+        return keyed
+    for event in reversed(events):
+        if (event.words.startswith('Answer: ') and not event.feedback_request_id
+                and event.words.removeprefix('Answer: ').strip() == question.answer.strip()):
+            return event
+        if event.words.casefold().startswith('question: ') and (
+                event.feedback_request_id.removeprefix(RETAINED_QUESTION_PREFIX) == question.question_id
+                or not event.feedback_request_id and event.words.partition(': ')[2].strip() == question.text.strip()):
+            break
+    return None
+
+
 def retain_linked_exchange(status: DeliveryStatus, page: ReviewPage, row: dict[str, str], slots: DeliverySlots,
                            production: Path) -> None:
-    """Keep the question and answer before the action replaces the slot."""
+    """Keep the prior exchange before replacing its delivery slot."""
     question = slots.question
-    if not isinstance(question, (OpenQuestion, AnsweredQuestion)) or isinstance(question, (OpenFeedback, CompletedFeedback)):
+    if not isinstance(question, AnsweredQuestion) or isinstance(question, CompletedFeedback):
         return
     row_id = row["#"]
     events = review_events.decode(row.get("Review log", ""))
     metadata = saved_delivery_metadata(status.path(page, row_id))
-    if isinstance(question, AnsweredQuestion):
-        answer_id = answer_log_id(question.question_id)
-        words = "Answer: " + question.answer
-        stamp = datetime.fromisoformat(saved) if (saved := metadata.get("answered_at")) else None
-        if not any(event.feedback_request_id == answer_id and event.words.startswith("Answer: ") for event in events):
-            legacy = next((event for event in reversed(events) if event.words == words
-                           and (event.feedback_request_id == question.question_id
-                                or not event.feedback_request_id and (stamp is None or event.time == stamp))), None)
-            change_review.record_review_log(page.review_list, row_id, words, production,
-                                            metadata.get("answered_by", ""), feedback_request_id=answer_id,
-                                            event_time=stamp or "write-time", legacy=legacy)
-    if not any(event.feedback_request_id == question.question_id and event.words.casefold().startswith("question: ")
-               for event in events):
+    answer = logged_linked_reply(events, question)
+    asked = metadata.get("handed_at") or metadata.get("answered_at")
+    prompt_id = RETAINED_QUESTION_PREFIX + question.question_id
+    if not any(event.feedback_request_id in (question.question_id, prompt_id)
+               and event.words.casefold().startswith("question: ") for event in events):
         prompt = next((event for event in reversed(events) if not event.feedback_request_id
                        and event.words.casefold().startswith("question: ")
-                       and event.words[len("question: "):] == question.text), None)
-        asked = metadata.get("handed_at") or metadata.get("answered_at")
+                       and event.words.partition(': ')[2].strip() == question.text.strip()), None)
         change_review.record_review_log(page.review_list, row_id, "question: " + question.text, production,
-                                        feedback_request_id=question.question_id, legacy=prompt,
-                                        event_time=datetime.fromisoformat(asked) if asked else "write-time")
+                                        feedback_request_id=prompt_id, legacy=prompt, before=answer,
+                                        event_time=datetime.fromisoformat(asked) if asked
+                                        else answer.time if answer is not None else "write-time")
+    if answer is None:
+        # Move the only saved reply out of the delivery slot. Keep its saved time.
+        stamp = metadata.get("answered_at")
+        answer_id = answer_log_id(question.question_id) if stamp else UNDATED_ANSWER_PREFIX + question.question_id
+        change_review.record_review_log(page.review_list, row_id, "Answer: " + question.answer, production,
+                                        metadata.get("answered_by", ""), feedback_request_id=answer_id,
+                                        event_time=datetime.fromisoformat(stamp) if stamp else datetime(1970, 1, 1, tzinfo=UTC))
 
 
 def clear_saved_verdict_wait(status: DeliveryStatus,
@@ -2900,17 +2925,13 @@ def apply_saved_linked_verdict(cleanup: change_review.PendingVerdictCleanup, sta
     if target is None:
         return
     try:
-        if target.validation_attempt or target.question_id:
+        if target.validation_attempt:
             page = ReviewPage(cleanup.path, cleanup.path, (cleanup.row,), "")
             with status.locked():
                 slots = status.slots(page, cleanup.row)
-                validation, question = slots.validation, slots.question
+                validation = slots.validation
                 if not isinstance(validation, NoDelivery) and validation.attempt == target.validation_attempt:
-                    validation = NoDelivery()
-                if isinstance(question, OpenQuestion) and question.question_id == target.question_id:
-                    question = NoQuestion()
-                updated = replace(slots, validation=validation, question=question)
-                if updated != slots:
+                    updated = replace(slots, validation=NoDelivery())
                     if updated.waits_for_user(False):
                         updated = replace(updated, waiting_why="")
                     with change_review.clear_change_later(cleanup.path, cleanup.row):
@@ -3136,6 +3157,11 @@ def review_open_question(page: ReviewPage, slots: DeliverySlots, intent: Deliver
     return NoQuestion()
 
 
+def change_accepts_question_answer(row: dict[str, str]) -> bool:
+    verdict = row.get("Verdict")
+    return not verdict or (bool(row.get(change_review.ITEM)) and change_review.lands(verdict))
+
+
 def check_review_question_source(page: ReviewPage, row: str, question: OpenQuestion) -> None:
     """Check the record that owns the open Review exchange."""
     path = page.review_list
@@ -3172,7 +3198,8 @@ def check_review_question_source(page: ReviewPage, row: str, question: OpenQuest
                     if (not isinstance(submission, new_item_dialog.ReviewSubmission)
                             or new_item_dialog.matches_reply_reference(submission, question.question_id)):
                         return
-        elif any(record["#"] == row and not record.get("Verdict") for record in change_review.review_rows(path)):
+        elif any(record["#"] == row and change_accepts_question_answer(record)
+                 for record in change_review.review_rows(path)):
             return
     except FileNotFoundError:
         pass
@@ -3684,7 +3711,8 @@ def recover_pending(status: DeliveryStatus, *,
                             status.clear_locked(record_page, row_id, decoded, "verdict")
                             decoded = decoded.updated("verdict", NoDelivery())
                     intents = tuple(intent for intent in decoded.intents()
-                                    if not row.get("Verdict") or intent.kind == "verdict")
+                                    if not row.get("Verdict") or intent.kind == "verdict"
+                                    or intent.kind == "question" and change_accepts_question_answer(row))
                     recovered_attempts = tuple(intent.attempt for intent in intents)
                     for attempt in recovered_attempts:
                         status.request_attempts[attempt] = AttemptOwnership(path, "claimed")
