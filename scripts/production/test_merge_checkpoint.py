@@ -155,18 +155,18 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 # The ignore rule applies to the unit worktree too.
                 checkpoint = self.checkpoint(path, content)
                 live_doc = self.checkout / "docs/plans/example-production-live.md"
-                self.write(self.checkout, str(live_doc.relative_to(self.checkout)), self.doc.read_text().replace(
-                    "- **Log:** `production.log`", "- **Log:** `live/ledger`")
+                self.write(self.checkout, str(live_doc.relative_to(self.checkout)), self.doc.read_text()
                     + f"- **Merge checkout:** `{integration}`\n")
                 self.write(self.checkout, "live/ledger", "live bytes\n")
                 with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
                     _ = exclude.write("\n/live/ledger\n")
                 with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
                     if merge_on_main:
-                        _ = recorded_showrunner("other", live_doc)
+                        _ = recorded_showrunner("other", live_doc, log=Path("live/ledger"))
                     else:
                         owner = showrunners.owner_for("example")
                         _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), live_doc))
+                        _ = staff.rename(owner.id, owner.name, showrunner_log=staff.ShowrunnerLog(Path("live/ledger")))
                 main = self.git("rev-parse", "main")
                 original_index = self.git("write-tree")
                 original_tip = self.git("rev-parse", "production", cwd=self.origin)
@@ -1019,9 +1019,8 @@ raise SystemExit(1)
                     _ = self.git("worktree", "add", str(other), "alpha-phase")
                     live = self.checkout / "docs/plans/other-production-live.md"
                     self.write(self.checkout, str(live.relative_to(self.checkout)),
-                               f"- **Merge checkout:** `{other}`\n"
-                               + "- **Log:** `other.log`\n")
-                    _ = recorded_showrunner("other", live)
+                               f"- **Merge checkout:** `{other}`\n")
+                    _ = recorded_showrunner("other", live, log=Path("other.log"))
                     target = self.root / "integration"
                     _ = self.git("worktree", "add", str(target), "production")
                     source = self.doc

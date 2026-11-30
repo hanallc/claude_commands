@@ -154,7 +154,12 @@ It reads the current branch from Git in the showrunner folder.
 The reader refuses a detached HEAD.
 `Merge checkout` gives the path of the separate integration worktree in the same Git repository.
 Git in that worktree supplies the branch that receives checkpoints.
-Resolve the relative `Log` from the document's Git top level.
+The showrunner staff row stores `showrunner_log` as a relative path.
+`session_staff.showrunner_log` resolves the path below the document's Git top level.
+The log must be a separate file in that checkout.
+`session_staff.showrunner_log_binding` reads the legacy document field when the staff row has no path.
+`staff.py migrate-showrunner-logs` records those paths under the staff lock.
+`agents rename` renames the log and saves the new path with the staff name.
 Worktree migration uses the staff document for live and wrapped showrunners.
 
 The folder change updates these files.

@@ -94,7 +94,6 @@ The showrunner staff row gives its path. The row's `name` is the production name
 - **Parent production:** <path to parent production doc> — style productions only:
   the hand-off destination and the doc used to merge hand-offs while a root
 - **Merge checkout:** <absolute integration worktree path> — enrolled productions only
-- **Log:** <repo-relative path> — git-excluded; one line per event
 - **Merge tests:** <backticked commands for the integration checkout on every merge,
   in addition to the changed packages' tests. The nightly run checks types.
   Exclude type checks from Merge tests.
@@ -183,7 +182,15 @@ Git in the integration worktree supplies the branch that receives checkpoints.
 The integration worktree must have a checked out branch.
 The serving merge unit uses a separate staging worktree.
 The live production document uses the name `<old-stem>-live.md`.
-Resolve its relative `Log` path from the main checkout.
+The staff row records the log path in `showrunner_log`.
+Resolve this relative path from the checkout that contains the staff document.
+For a new showrunner, specify `--log` to use a custom path.
+The default is `<showrunner>-log.md` beside the document.
+When the staff row has no path, readers use the document's `Log` field.
+Run `./scripts/lib/py scripts/production/staff.py migrate-showrunner-logs` on natedev after deployment.
+The command copies missing paths into staff and reports each row it checks.
+Keep each legacy `Log` field until the command records its path.
+Write one log line per event.
 Keep both files and the production notes untracked and ignored.
 For a legacy production, Git in the showrunner folder supplies the branch that receives checkpoints.
 

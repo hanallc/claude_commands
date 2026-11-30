@@ -182,7 +182,6 @@ class RegistrationFixture(unittest.TestCase):
         _ = self.doc.write_text("\n".join((
             "# Production — example", "", "## Production Context", "",
             "- **Merge branch:** `production`",
-            "- **Log:** `production.log`",
             "- **User zone:** America/Los_Angeles", "- **Updates:** every 15 minutes",
             f"- **Proposals:** `{self.root / 'issues'}`", "",
         )), encoding="utf-8")

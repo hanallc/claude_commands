@@ -69,8 +69,7 @@ class NativeClaudeUnitTests(StaffTestCase):
     def pending_opening_fixture(self) -> tuple[add_unit.UnitLaunch, add_unit.LabeledSessionFound, Path, str, str]:
         native = fixture_runtime_id("pending-opening-rerun")
         document = self.production("demo")
-        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + "- **Log:** `demo-log.md`\n")
+        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n")
         production = read_production("demo")
         request = add_unit.UnitLaunch(production=production, branch="demo-alpha", worktree=self.root,
             plan=add_unit.PlanGiven(Path("plan.md")), port=add_unit.OmittedCell(),
@@ -203,8 +202,7 @@ class NativeClaudeUnitTests(StaffTestCase):
 
     def test_resume_uses_the_renamed_native_owner_for_arguments_and_tab(self) -> None:
         document = self.production("demo")
-        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + "- **Log:** `demo-log.md`\n")
+        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n")
         runner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
         owner = fixture_member("unit", name="saved-name", parent=runner.id)
         current = staff.native_id(fixture_runtime_id("renamed-unit-current"))
@@ -249,8 +247,7 @@ class NativeClaudeUnitTests(StaffTestCase):
 
     def test_fresh_unit_uses_the_observed_claude_id_before_its_opening_prompt(self) -> None:
         document = self.production("demo")
-        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + "- **Log:** `demo-log.md`\n")
+        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n")
         runner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
         production = read_production(runner.name)
         folder = self.root / "fresh"
@@ -1230,9 +1227,13 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 self.assertEqual(self.git("rev-parse", "HEAD"), head)
                 self.assertFalse(self.config.exists())
 
-    def test_refuses_missing_production_field(self) -> None:
-        original = self.doc.read_text()
-        _ = self.doc.write_text(original.replace("- **Log:** `docs/plans/build-followups-log.md` — git-excluded\n", ""))
+    def test_refuses_missing_staff_log(self) -> None:
+        path = Path(self.env["STAFF_FILE"])
+        saved = cast(dict[str, object], json.loads(path.read_text()))
+        rows = cast(list[dict[str, object]], saved["rows"])
+        owner = next(row for row in rows if row["name"] == "build-followups")
+        _ = owner.pop("showrunner_log")
+        _ = path.write_text(json.dumps(saved))
         result = self.cli("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertFalse((self.unit_tree("alpha")).exists())

@@ -52,6 +52,7 @@ import os
 import sys
 from pathlib import Path
 
+from scripts.production.staff import ShowrunnerLog
 from scripts.production.production_doc import read_new_production, read_production
 from scripts.production.staff_test_support import recorded_showrunner, showrunner_relationship
 
@@ -64,7 +65,8 @@ if name == "style_sync.py":
     raise SystemExit(0)
 elif name == "launch.py":
     production_name = arguments[arguments.index("--production") + 1]
-    production = (read_new_production(Path(arguments[arguments.index("--doc") + 1]), production_name)
+    production = (read_new_production(Path(arguments[arguments.index("--doc") + 1]), production_name,
+                                      log=ShowrunnerLog(Path(arguments[arguments.index("--log") + 1])))
                   if "--doc" in arguments else read_production(production_name))
     doc = production.doc
     if "--doc" in arguments and os.environ.get("TEST_REQUIRE_ADMISSION"):
@@ -82,7 +84,7 @@ elif name == "launch.py":
     if os.environ.get("TEST_FAIL_LAUNCH") == "1":
         raise SystemExit(2)
     name = production.name
-    owner = recorded_showrunner(name, doc)
+    owner = recorded_showrunner(name, doc, log=production.log_binding.path)
     if os.environ.get("TEST_OPEN_SESSION_EXIT"):
         (Path(os.environ["TEST_LIVE_SESSIONS"]) / name).touch()
         raise SystemExit(int(os.environ["TEST_OPEN_SESSION_EXIT"]))
@@ -270,13 +272,12 @@ class AddStyleTests(unittest.TestCase):
         path = folder / f"{name}-production.md"
         fields = [
             f"# Production — {name}", "", "## Production Context", "",
-            f"- **Log:** docs/{name}-log.md",
             "- **Merge tests:** `sample`, `support` — packages tested on every merge",
         ]
         if proposals:
             fields.append(f"- **Proposals:** `{self.root / (name + '-issues')}`")
         _ = path.write_text("\n".join([*fields, ""]))
-        owner = recorded_showrunner(name, path)
+        owner = recorded_showrunner(name, path, log=Path(f"docs/{name}-log.md"))
         if proposals:
             staging = self.root / name / "staging"
             staging.mkdir(parents=True)
@@ -303,7 +304,8 @@ class AddStyleTests(unittest.TestCase):
     def bootstrap_arguments(self, arguments: tuple[str, ...], parent: Path | None) -> list[str]:
         production = next(row.name for row in staff.snapshot().find(kind="showrunner")
                           if isinstance(row.doc, staff.LiveDoc) and row.doc.path == (parent or self.parent))
-        return ["--production", production, "--model", "test-model", "--effort", "high", *arguments]
+        log = ["--log", self.env["TEST_STYLE_LOG"]] if "TEST_STYLE_LOG" in self.env else []
+        return ["--production", production, "--model", "test-model", "--effort", "high", *log, *arguments]
 
     def run_bootstrap(self, *arguments: str, parent: Path | None = None, success: bool = True) -> subprocess.CompletedProcess[str]:
         argv = self.bootstrap_arguments(arguments, parent)
@@ -581,9 +583,10 @@ class AddStyleTests(unittest.TestCase):
             "Kind": "style", "Branch point": "main",
             MERGE_CHECKOUT_FIELD: str(self.checkout),
             "Proposals": str(self.root / "parent-issues"),
-            "Log": "docs/sample-style-log.md", "Updates": "on demand", "Push": "git",
+            "Updates": "on demand", "Push": "git",
         }.items():
             self.assertEqual(production_field(lines, field), value)
+        self.assertEqual(production.log, self.repo / "docs/sample-style-log.md")
         self.assertFalse(any(line.startswith(("- **Repository:**", "- **Merge branch:**")) for line in lines))
         self.assertIn("- **Merge tests:** `sample`, `support` — packages tested on every merge", lines)
         for family in add_style.FAMILIES:
@@ -612,6 +615,7 @@ class AddStyleTests(unittest.TestCase):
         self.assertEqual(self.calls(), [{
             "command": "launch.py",
             "arguments": ["--production", "sample-style", "--doc", str(self.doc),
+                          "--log", "docs/sample-style-log.md",
                           "--model", "test-model", "--effort", "high"],
         }, {"command": "showrunners.py", "arguments": ["attach", "sample-style", "parent"]}])
 
@@ -1024,6 +1028,7 @@ class AddStyleTests(unittest.TestCase):
 
     def legacy_bootstrap(self) -> tuple[Path, Path, Path]:
         self.env["TEST_REQUIRE_ADMISSION"] = "1"
+        self.env["TEST_STYLE_LOG"] = "docs/custom-style-log.md"
         _ = self.git("worktree", "remove", str(self.checkout))
         checkout = self.checkout.parent.with_name("sample-style") / "production"
         _ = self.git("worktree", "add", "-qb", "style/main", str(checkout), self.initial_tip)
@@ -1037,7 +1042,7 @@ class AddStyleTests(unittest.TestCase):
             "# Legacy style production", "", "## Production Context", "",
             f"- **Repository:** {self.repo}", "- **Kind:** style", "- **Branch point:** main",
             "- **Merge branch:** style/main",
-            "- **Log:** docs/custom-style-log.md", f"- **Proposals:** {self.root / 'parent-issues'}",
+            f"- **Proposals:** {self.root / 'parent-issues'}",
             "- **Pilot units:** sample-style-custom", "- **Custom field:** Keep this field.", "",
             "## Style units", "", "| Unit | Families | Open tickets |", "| --- | --- | --- |",
             "| sample-style-custom | names, values, types, modules | 2 |", "",
@@ -1056,13 +1061,15 @@ class AddStyleTests(unittest.TestCase):
         failed = self.run_bootstrap(success=False)
 
         self.assertIn("launch.py exited 2", failed.stderr)
-        enrolled = production_doc.read_new_production(self.doc, "sample-style")
+        enrolled = production_doc.read_new_production(self.doc, "sample-style",
+            log=staff.ShowrunnerLog(log.relative_to(checkout)))
         self.assertEqual((enrolled.enrolled_main, enrolled.checkout, enrolled.merge_branch, enrolled.log),
                          (self.repo, checkout, "style/main", live_log))
         self.assertEqual(live_log.read_bytes(), before[log])
         expected = legacy.read_text().replace(f"- **Repository:** {self.repo}\n", "")
         expected = expected.replace("- **Merge branch:** style/main\n", "")
-        expected = expected.replace("- **Log:**", f"- **{MERGE_CHECKOUT_FIELD}:** {checkout}\n- **Log:**", 1)
+        expected = expected.replace("## Production Context\n\n",
+            f"## Production Context\n\n- **{MERGE_CHECKOUT_FIELD}:** `{checkout}`\n", 1)
         self.assertEqual(self.doc.read_text(), expected)
         self.assertEqual(style_config.read_config(self.doc).assignments,
                          (style_config.StyleUnitAssignment("sample-style-custom", add_style.FAMILIES, 2),))
@@ -1210,8 +1217,8 @@ class AddStyleTests(unittest.TestCase):
         self.assertEqual(legacy.exists(), bool(field))
         self.assertEqual(len(Path(self.env["TEST_LAUNCH_DESTINATIONS"]).read_text().splitlines()), 2)
 
-    def test_enrolled_bootstrap_retries_after_the_legacy_log_field_is_removed(self) -> None:
-        self.check_enrolled_retry_after_legacy_document_change("Log")
+    def test_enrolled_bootstrap_retries_after_the_legacy_proposals_field_is_removed(self) -> None:
+        self.check_enrolled_retry_after_legacy_document_change("Proposals")
 
     def test_enrolled_bootstrap_retries_after_the_legacy_merge_branch_is_removed(self) -> None:
         self.check_enrolled_retry_after_legacy_document_change("Merge branch")
@@ -1241,7 +1248,7 @@ class AddStyleTests(unittest.TestCase):
 
     def test_registered_legacy_bootstrap_keeps_its_document_without_a_timer(self) -> None:
         legacy, log, _ = self.legacy_bootstrap()
-        _ = recorded_showrunner("sample-style", legacy)
+        _ = recorded_showrunner("sample-style", legacy, log=log.relative_to(legacy.parent.parent))
         _ = self.run_bootstrap()
 
         self.assertFalse(self.doc.exists())

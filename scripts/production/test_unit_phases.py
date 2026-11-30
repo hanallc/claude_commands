@@ -419,7 +419,7 @@ class UnitPhasesTests(unittest.TestCase):
 
     def test_old_recorder_state_refuses_each_entry_point_before_writing(self) -> None:
         doc = self.root / "production.md"
-        _ = doc.write_text("# Production\n- **Merge branch:** main\n- **Log:** log.md\n")
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n")
         owner = fixture_member("showrunner", name="shape-owner", doc=staff.LiveDoc("natedev", doc))
         member = fixture_member("unit", name="shape", parent=owner.id,
                                 worktree=staff.PresentWorktree("natedev", self.root))
@@ -1459,7 +1459,7 @@ class UnitPhasesTests(unittest.TestCase):
         self.assertTrue(waits_on.on_main(repository, base))
         self.assertFalse(waits_on.on_main(self.root, base))
         doc = repository / "cargo-production.md"
-        _ = doc.write_text("# Production\n- **Merge branch:** main\n- **Log:** LOG\n")
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n")
         owner = fixture_member("showrunner", name="cargo-liner", doc=staff.LiveDoc("natedev", doc))
         members: list[staff.StaffRow] = []
         for name in ("handler", "port"):
@@ -1500,7 +1500,7 @@ class UnitPhasesTests(unittest.TestCase):
         _ = subprocess.run(["git", "-C", str(foreign), "update-ref", "refs/remotes/origin/main", "HEAD"],
                            check=True, capture_output=True)
         foreign_doc = foreign / "aws-production.md"
-        _ = foreign_doc.write_text("# Production\n- **Merge branch:** main\n- **Log:** LOG\n")
+        _ = foreign_doc.write_text("# Production\n- **Merge branch:** main\n")
         foreign_owner = fixture_member("showrunner", name="aws-owner", doc=staff.LiveDoc("natedev", foreign_doc))
         targets = [fixture_member("unit", name=name, parent=owner.id,
                                   worktree=staff.PresentWorktree(machine, self.root / f"{name}-worktree"))
@@ -2727,7 +2727,7 @@ class UnitPhasesTests(unittest.TestCase):
         first = fixture_member("unit", name="first", parent=owner.id)
         second = fixture_member("unit", name="second", parent=owner.id)
         doc = self.root / "status-production.md"
-        _ = doc.write_text("# Production\n- **Merge branch:** main\n- **Log:** log.md\n")
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n")
         owner = staff.set_doc(owner.id, staff.LiveDoc("natedev", doc))
         first_session = unit("first", live("first")).session
         assert first_session is not None
@@ -2857,7 +2857,7 @@ class UnitPhasesTests(unittest.TestCase):
         from scripts.production import session_staff
 
         doc = self.root / "production.md"
-        _ = doc.write_text("# Production\n- **Merge branch:** main\n- **Log:** log.md\n")
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n")
         owner = fixture_member("showrunner", name="anomaly-owner", doc=staff.LiveDoc("natedev", doc))
         member = fixture_member("unit", name="member", parent=owner.id)
         config = self.root / "config"
@@ -2923,7 +2923,7 @@ class UnitPhasesTests(unittest.TestCase):
     def test_table_without_anomalies_sends_no_message(self) -> None:
         _ = self.git("init", "-q", "-b", "main")
         doc = self.root / "production.md"
-        _ = doc.write_text("# Production\n- **Merge branch:** main\n- **Log:** log.md\n")
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n")
         owner = fixture_member("showrunner", name="quiet-owner", doc=staff.LiveDoc("natedev", doc))
         member = fixture_member("unit", name="member", parent=owner.id)
         from scripts.production import session_staff
@@ -2944,7 +2944,7 @@ class UnitPhasesTests(unittest.TestCase):
     def test_census_failure_preserves_director_presence_and_reports_workers_unknown(self) -> None:
         _ = self.git("init", "-q", "-b", "main")
         doc = self.root / "production.md"
-        _ = doc.write_text("# Production\n- **Merge branch:** main\n- **Log:** log.md\n")
+        _ = doc.write_text("# Production\n- **Merge branch:** main\n")
         owner = fixture_member("showrunner", name="failed-owner", doc=staff.LiveDoc("natedev", doc))
         _ = fixture_member("unit", name="member", parent=owner.id)
         from scripts.production import session_staff
@@ -2973,7 +2973,7 @@ class UnitPhasesTests(unittest.TestCase):
 
     def production_document(self, doc: Path) -> None:
         _ = self.git("init", "-q", "-b", "main")
-        _ = doc.write_text(doc.read_text() + "\n- **Merge branch:** main\n- **Log:** log.md\n")
+        _ = doc.write_text(doc.read_text() + "\n- **Merge branch:** main\n")
         _ = fixture_member("showrunner", name="show", doc=staff.LiveDoc(remote.local_machine(), doc))
 
     def test_main_keeps_plan_history_functions_intact_while_it_reads_and_renders(self) -> None:
