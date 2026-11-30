@@ -82,8 +82,6 @@ READ_SETS_ABOUT = "each distinct sorted JSON list of module folder scans or file
 STAGING_SUFFIX = ".building"
 BUILD_LOCK_SUFFIX = ".build-lock"
 MARK_BYTES = 256
-# A full read takes the JSON lines in parts of this size, so its memory does not grow with the file.
-READ_CHUNK_BYTES = 64 * 1024 * 1024
 BUSY_TIMEOUT_MS = 30_000
 # A Mac "no tests to run" (status 4) and a natedev nextest step stopped because
 # a Mac copy of its call finished first keep their raw status without counting.
@@ -1246,21 +1244,14 @@ def read_file(connection: sqlite3.Connection, path: Path, src: str, known: tuple
         if offset == size and known is not None:
             return 0
         _ = handle.seek(offset)
-        remaining = size - offset
-        consumed = 0
-        pending = b""
+        # One line at a time, so a full read does not hold a whole month file in memory.
+        new_offset = offset
         lines = 0
-        while remaining > 0:
-            chunk = handle.read(min(READ_CHUNK_BYTES, remaining))
-            if not chunk:
+        for raw in handle:
+            if not raw.endswith(b"\n") or new_offset + len(raw) > size:
                 break
-            remaining -= len(chunk)
-            pending += chunk
-            end = pending.rfind(b"\n") + 1
-            complete, pending = pending[:end], pending[end:]
-            consumed += end
-            lines += read_lines(connection, complete, src, touched_calls)
-        new_offset = offset + consumed
+            new_offset += len(raw)
+            lines += read_line(connection, raw, src, touched_calls)
         stored = marks(handle, new_offset)
     _ = connection.execute(
         "INSERT OR REPLACE INTO files (path, offset, marks) VALUES (?, ?, ?)", (src, new_offset, stored)
@@ -1268,33 +1259,31 @@ def read_file(connection: sqlite3.Connection, path: Path, src: str, known: tuple
     return lines
 
 
-def read_lines(connection: sqlite3.Connection, complete: bytes, src: str, touched_calls: set[str]) -> int:
-    """Index complete JSON lines; returns the lines read."""
-    lines = 0
-    for raw in complete.splitlines():
-        if not raw.strip():
-            continue
-        try:
-            record = cast(object, json.loads(raw))
-        except ValueError:
-            continue
-        if not isinstance(record, dict):
-            continue
-        typed = cast(dict[str, object], record)
-        if typed.get("kind") in ("step", "call"):
-            for old, new in FORMER_FIELDS:
-                if old in typed:
-                    _ = typed.setdefault(new, typed[old])
-        adder = ADDERS.get(str(typed.get("kind")))
-        if adder is not None:
-            adder(connection, typed, src)
-            lines += 1
-            kind = typed.get("kind")
-            if kind in ("step", "call", "ssh_attempt"):
-                call_id = typed.get("id" if kind == "call" else "call_id")
-                if isinstance(call_id, str) and call_id:
-                    touched_calls.add(call_id)
-    return lines
+def read_line(connection: sqlite3.Connection, raw: bytes, src: str, touched_calls: set[str]) -> int:
+    """Index one complete JSON line; returns 1 when it adds a record."""
+    if not raw.strip():
+        return 0
+    try:
+        record = cast(object, json.loads(raw))
+    except ValueError:
+        return 0
+    if not isinstance(record, dict):
+        return 0
+    typed = cast(dict[str, object], record)
+    if typed.get("kind") in ("step", "call"):
+        for old, new in FORMER_FIELDS:
+            if old in typed:
+                _ = typed.setdefault(new, typed[old])
+    adder = ADDERS.get(str(typed.get("kind")))
+    if adder is None:
+        return 0
+    adder(connection, typed, src)
+    kind = typed.get("kind")
+    if kind in ("step", "call", "ssh_attempt"):
+        call_id = typed.get("id" if kind == "call" else "call_id")
+        if isinstance(call_id, str) and call_id:
+            touched_calls.add(call_id)
+    return 1
 
 
 def cleanup_unused_indexes(root: Path, current: Path, settings: conf.ConfigRead) -> None:

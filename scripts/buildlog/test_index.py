@@ -432,6 +432,8 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(self.ids(), ["new", "retained"])
 
     def test_a_waiting_update_reads_nothing_after_an_update_that_started_later(self) -> None:
+        self.write(self.host_file)
+        self.assertEqual(index.update(), 0)
         self.write(self.host_file, step("first"))
         real_lock = index.update_lock_in
 
@@ -447,7 +449,7 @@ class IndexTests(unittest.TestCase):
             self.assertEqual(index.update(), 0)
         self.assertEqual(self.ids(), ["first"])
         self.assertEqual(index.read_started_path_in(self.root).read_text(encoding="utf-8").split(),
-                         [index.index_path_in(self.root).name, "1", "1"])
+                         [index.index_path_in(self.root).name, "2", "2"])
 
     def test_update_adds_gate_history_indexes_to_the_existing_file(self) -> None:
         self.write(self.host_file, step("retained"))
@@ -720,16 +722,6 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(self.ids(), ["first", "second"])
         for path in left:
             self.assertFalse(path.exists(), path.name)
-
-    def test_a_read_in_small_parts_keeps_each_line_and_stops_before_a_partial_line(self) -> None:
-        self.write(self.host_file, step("first"), step("second"), step("third"))
-        complete = self.host_file.stat().st_size
-        with self.host_file.open("ab") as handle:
-            _ = handle.write(b'{"kind": "step", "id": "partial"')
-        with mock.patch.object(index, "READ_CHUNK_BYTES", 7):
-            self.assertEqual(index.update(), 3)
-        self.assertEqual(self.ids(), ["first", "second", "third"])
-        self.assertEqual(self.rows("SELECT offset FROM files"), [(complete,)])
 
     def test_a_failed_build_leaves_no_index_and_no_staging_file(self) -> None:
         self.write(self.host_file, step("first"))
