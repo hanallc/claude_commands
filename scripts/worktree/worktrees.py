@@ -1059,14 +1059,14 @@ def create_checkout(path: Path, source: Path,
                     owner: str = "", merge_branch: str = "", allow_empty: bool = False,
                     allow_existing: bool = False, fixed_base: bool = False,
                     use_recorded_branch: bool = False, record_adoption: bool = False,
-                    carry_envrc_permission: bool = False) -> Path:
+                    carry_envrc_permission: bool = False, create_move_lock: bool = True) -> Path:
     """Finish a recorded checkout or make one through the shared allocator.
 
     Unit admission opts in to setting up and recording an existing checkout.
     """
     path = path.absolute()
     repo = main_checkout(source)
-    with move_lock():
+    with move_lock(create=create_move_lock):
         record = checkout_record(path)
         exists = os.path.lexists(path)
         if record is not None:

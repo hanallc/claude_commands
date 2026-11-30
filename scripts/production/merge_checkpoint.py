@@ -1489,7 +1489,8 @@ def push_validate(production: ProductionDocument, fix_commit: str, may_undo: boo
 
 
 def promote_local_checkout(checkout: Path, merge_branch: str, approved: promotion.ApprovedPromotion,
-                           *, integration: Path | None = None, report_worktrees: bool = True) -> (
+                           *, integration: Path | None = None, report_worktrees: bool = True,
+                           purge_policy: purge.PurgeMode | None = None) -> (
         PromotionAlreadyAtTip | PromotionOriginPushed | PromotionAdvanced | PromotionNotPushed |
         PromotionRetainedNewerCheckout):
     """Fast-forward a main checkout and publish the requested commit."""
@@ -1541,7 +1542,8 @@ def promote_local_checkout(checkout: Path, merge_branch: str, approved: promotio
             raise checkpoint_gate.Stop("promote", "failed", str(error), "repair the landing and rerun this checkpoint") from error
         hook = landed.hook
         if report_worktrees:
-            _ = purge.end_finished_worktrees(purge.CheckpointPublication(source, purge.PublishedCheckpoint("main", tip)))
+            _ = purge.end_finished_worktrees(purge.CheckpointPublication(
+                source, purge.PublishedCheckpoint("main", tip)), policy=purge_policy)
         checkpoint_gate.report("post-push", "warning" if isinstance(hook, land_main.HookFailed) else "ok",
                                land_main.hook_report(hook))
         if head != tip:

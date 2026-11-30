@@ -1256,12 +1256,14 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
         if bounds.protects(path):
             raise _Unsafe(f"{path}: protected path")
     key = _record_key(record)
-    _canonical(_purge_folder())
-    journal = _pending_file(key)
-    saved_pending = pending = _read_pending(journal) if journal is not None else None
+    journal = None
+    if mode is PurgeMode.REMOVE:
+        _canonical(_purge_folder())
+        journal = _pending_file(key)
+    pending = _read_pending(journal) if journal is not None else None
     pending_path = journal or _purge_folder() / f"{key}-{key[:32]}.json"
     saved = worktrees.checkout_record(checkout)
-    if journal is None and _present(_purge_folder() / worktrees.record_file(checkout).name):
+    if mode is PurgeMode.REMOVE and journal is None and _present(_purge_folder() / worktrees.record_file(checkout).name):
         raise _Unsafe("an earlier purge journal requires review")
     if pending is not None and (pending.original != checkout or pending.branch != record.branch):
         raise _Unsafe("the purge transaction names a different checkout or branch")
@@ -1535,9 +1537,6 @@ def _purge(record: WorktreeRecord, reason: EndReason, checkout: Path,
     try:
         if mode is PurgeMode.REPORT:
             stack.enter_context(worktrees.move_lock(create=False))
-            current = _pending_file(key)
-            if (_read_pending(current) if current is not None else None) != saved_pending:
-                raise _Unsafe("the pending purge changed during the report")
             cleanup.check_protected_masks()
             if targets:
                 first, *additional = targets
@@ -1600,13 +1599,14 @@ def purge_finished_worktree(record: WorktreeRecord, reason: EndReason, mode: Pur
     except (OSError, ValueError, RuntimeError, removal_guard.Refused,
             production_doc.ProductionPathsError, worktrees.Refused, subprocess.SubprocessError) as error:
         result = WorktreeNeedsReview(paths, (str(error),))
-        with suppress(OSError, ValueError):
-            journal = _pending_file(_record_key(record))
-            state = _read_transaction(journal) if journal is not None else None
-            pending = state.purge if state is not None else None
-            if (state is not None and pending is not None and (state.unknown or not pending.done)
-                    and pending.registration.parent == Path(record.repo) / ".git" / "worktrees"):
-                result = _pending_result((*paths, pending.registration), (str(error),), pending)
+        if mode is PurgeMode.REMOVE:
+            with suppress(OSError, ValueError):
+                journal = _pending_file(_record_key(record))
+                state = _read_transaction(journal) if journal is not None else None
+                pending = state.purge if state is not None else None
+                if (state is not None and pending is not None and (state.unknown or not pending.done)
+                        and pending.registration.parent == Path(record.repo) / ".git" / "worktrees"):
+                    result = _pending_result((*paths, pending.registration), (str(error),), pending)
     return replace(result, outside_main=status[-1].outside_main, on_destination=status[-1].on_destination) if status else result
 
 
@@ -1873,6 +1873,13 @@ def read_retirement(row: staff.StaffRow) -> RetirementReceipt | None:
         if isinstance(location, staff.RemovedWorktree) and (evidence is None or not evidence.removed):
             raise _Unsafe(f"{path}: the checkout generation has no completed retirement")
         return RetirementReceipt(path, state.generation, evidence, state.successor)
+    return read_legacy_retirement(row)
+
+
+def read_legacy_retirement(row: staff.StaffRow) -> RetirementReceipt | None:
+    location = row.worktree
+    if isinstance(location, staff.WorktreeUnfilled):
+        return None
     path = retirement_journal(row)
     saved = read_retirement_json(path)
     if saved is None:

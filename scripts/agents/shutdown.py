@@ -91,7 +91,7 @@ from scripts.production.production_doc import (
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.production.unit_move import RenameRefused, read_json, write_json
 from scripts.lib import origin_deletion
-from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
+from scripts.lib.atomic_file import create_text_atomic, prepared_replacement, sync_folder, write_text_atomic
 from scripts.worktree import purge, worktree_records, worktrees
 from scripts.worktree.purge import retirement_journal as retirement_journal
 from scripts.agents import (
@@ -1578,52 +1578,72 @@ def unit_local_command() -> int:
                     print(f"anomaly: {reason}")
                 stopped = stop_resume.stop(row.current_session, deadline=worker_lifecycle.effective_deadline())
                 result["code"] = int(bool(max(_result_code(stopped), int(bool(reasons)))))
-            elif fields["action"] == "retire-complete":
-                if not isinstance(location, staff.RemovedWorktree) or os.path.lexists(location.path):
-                    raise ValueError("retirement completion requires a retired row and an absent checkout")
-                receipt = purge.read_retirement(row)
-                evidence = receipt.evidence if receipt is not None else None
-                if evidence is not None and evidence.pane_id and evidence.pane_terminal:
-                    pane = RetiringPane(evidence.pane_session, evidence.pane_id, evidence.pane_terminal)
-                else:
-                    pane = retirement_pane(row, record)
-                if receipt is not None and receipt.legacy:
-                    receipt.path.unlink()
-                    sync_folder(receipt.path.parent)
-                retirement_close_idle_shell(pane, row, record)
-                result["code"] = 0
-            elif fields["action"] == "retire":
-                receipt = purge.read_retirement(row)
-                saved_record = worktrees.checkout_record(location.path)
-                if location.path.is_dir():
-                    checkout = worktrees.main_checkout(location.path)
-                    branch = retirement_branch(location.path)
-                elif receipt is not None:
-                    checkout, branch = receipt.generation.repo, receipt.generation.branch
-                elif saved_record is not None:
-                    checkout, branch = Path(saved_record.repo), saved_record.branch
-                else:
-                    raise ValueError("the checkout and its saved branch are unavailable")
-                production = Production(Path(), "", str(fields["merge_branch"]), checkout, Path(),
-                                        ZoneInfo(str(fields["zone"])), row)
-                unit = RetiringUnit(production, row.name, location.path, branch, row)
-                outcome = retire_unit(unit, settings=conf.read("production"), record=record, remote_request=True)
-                result["branch"] = outcome.branch
-                if isinstance(outcome, RetirementComplete) and outcome.generation:
-                    result["generation"] = outcome.generation
-                result["code"] = (0 if isinstance(outcome, RetirementComplete) and not outcome.retains_branch
-                                  else report_retirement(unit, outcome))
-                if isinstance(outcome, RetirementComplete) and outcome.retains_branch:
-                    result["retains_branch"] = True
+            elif fields["action"] in ("retire", "retire-complete"):
+                _remote_retirement(fields, row, location, record, result)
             else:
                 raise ValueError("unknown remote lifecycle action")
         except (OSError, ValueError, staff.StaffRefused, staff.StaffNotFound,
-                herdr_types.HerdrFailure, unit_config.ConfigRefused, conf.Unusable, subprocess.SubprocessError) as error:
+                herdr_types.HerdrFailure, unit_config.ConfigRefused, conf.Unusable, worktrees.Refused,
+                subprocess.SubprocessError) as error:
             result["code"] = 1
             print(f"anomaly: {row.name}: {' '.join(str(error).splitlines())}")
     result["output"] = output.getvalue()
     print(json.dumps(result))
     return result["code"]
+
+
+def _remote_retirement(fields: dict[str, object], row: staff.StaffRow,
+                       location: staff.PresentWorktree | staff.RemovedWorktree,
+                       record: staff.StaffSnapshot, result: LocalUnitOutcome) -> None:
+    policy = purge.purge_policy()
+    if isinstance(policy, purge.PolicyUnavailable):
+        _ = purge.end_finished_worktrees(purge.Retirement(
+            location.path, purge.UnitRetirement(row.id), location.path), policy=policy)
+        return
+    receipt = _retirement_receipt(row, policy)
+    saved = worktrees.checkout_record(location.path)
+    if location.path.is_dir():
+        checkout = worktrees.main_checkout(location.path)
+        branch = retirement_branch(location.path)
+    elif receipt is not None:
+        checkout = worktrees.main_checkout(receipt.generation.repo)
+        branch = receipt.generation.branch
+    elif saved is not None:
+        checkout, branch = Path(saved.repo), saved.branch
+    else:
+        raise ValueError("the checkout and its saved branch are unavailable")
+    if saved is not None and (saved.branch != branch or Path(saved.repo) != checkout):
+        raise ValueError("the saved worktree record does not match the retirement")
+    production = Production(Path(), "", str(fields["merge_branch"]), checkout, Path(),
+                            ZoneInfo(str(fields["zone"])), row)
+    unit = RetiringUnit(production, row.name, location.path, branch, row)
+    settings = conf.read("production")
+    if fields["action"] == "retire-complete":
+        if not isinstance(location, staff.RemovedWorktree):
+            raise ValueError("retirement completion requires a retired staff row")
+        _check_retirement_receipt(unit, receipt)
+        evidence = receipt.evidence if receipt is not None else None
+        retained = bool(evidence is not None and evidence.removed and evidence.retains_branch)
+        _check_retirement_refs(unit, settings, permit_checkout=policy is purge.PurgeMode.REPORT, retained=retained)
+        if evidence is not None and evidence.pane_id and evidence.pane_terminal:
+            pane = RetiringPane(evidence.pane_session, evidence.pane_id, evidence.pane_terminal)
+        else:
+            pane = retirement_pane(row, record)
+        if receipt is not None and receipt.legacy:
+            receipt.path.unlink()
+            sync_folder(receipt.path.parent)
+        retirement_close_idle_shell(pane, row, record)
+        result["code"] = 0
+        return
+    outcome = retire_unit(unit, settings=settings, record=record, remote_request=True, policy=policy)
+    result["branch"] = outcome.branch
+    result["code"] = (0 if isinstance(outcome, RetirementComplete) and not outcome.retains_branch
+                      else report_retirement(unit, outcome))
+    if isinstance(outcome, RetirementComplete):
+        if outcome.retains_branch:
+            result["retains_branch"] = True
+        if outcome.generation:
+            result["generation"] = outcome.generation
 
 
 def retirement_stop_members(row: staff.StaffRow, record: staff.StaffSnapshot) -> tuple[list[worker_panes.WorkerPane], list[str]]:
@@ -1828,154 +1848,205 @@ def _retirement_config(unit: RetiringUnit, *, exact: bool) -> None:
         _ = unit_config.write_parked(row.id, replace(live, retired=facts))
 
 
-def retirement_branch_from_evidence(row: staff.StaffRow) -> str:
-    if isinstance(location := row.worktree, staff.WorktreeUnfilled):
-        return ""
-    if location.path.is_dir():
-        return retirement_branch(location.path)
-    receipt = purge.read_retirement(row)
+# Local retirement, remote retirement, wrap, and recovery select the policy before they use retirement evidence.
+def _retirement_receipt(row: staff.StaffRow, policy: purge.PurgeMode) -> purge.RetirementReceipt | None:
+    return purge.read_legacy_retirement(row) if policy is purge.PurgeMode.REPORT else purge.read_retirement(row)
+
+
+def _saved_retirement_branch(row: staff.StaffRow, receipt: purge.RetirementReceipt | None) -> str:
     if receipt is not None:
         return receipt.generation.branch
+    if isinstance(location := row.worktree, staff.WorktreeUnfilled):
+        return ""
     if isinstance(location, staff.RemovedWorktree) and isinstance(location.branch, staff.ParkedBranch):
         return location.branch.value
     saved = worktrees.checkout_record(location.path)
     return saved.branch if saved is not None else ""
 
 
-def _retirement_evidence(unit: RetiringUnit, pane: RetiringPane | herdr.NoPane, remote_request: bool,
-                         receipt: purge.RetirementReceipt | None) -> purge.RetirementEvidence:
-    if receipt is not None and receipt.evidence is not None:
-        return receipt.evidence
+def retirement_branch_from_evidence(row: staff.StaffRow, policy: purge.PurgeMode) -> str:
+    return _saved_retirement_branch(row, _retirement_receipt(row, policy))
+
+
+def _check_retirement_receipt(unit: RetiringUnit, receipt: purge.RetirementReceipt | None) -> None:
+    location = unit.staff_member.worktree
+    if (isinstance(location, staff.RemovedWorktree) and isinstance(location.branch, staff.ParkedBranch)
+            and location.branch.value != unit.branch):
+        raise ValueError("the recorded retirement branch changed")
+    if receipt is not None and (receipt.generation.branch != unit.branch or receipt.successor
+            or worktrees.main_checkout(receipt.generation.repo) != worktrees.main_checkout(unit.production.checkout)):
+        raise ValueError("the retirement receipt does not match the checkout")
+
+
+def _check_retirement_refs(unit: RetiringUnit, settings: conf.ConfigRead, *,
+                           permit_checkout: bool = False, retained: bool = False) -> None:
+    if not unit.branch:
+        raise ValueError("the checkout and its saved branch are unavailable")
+    if os.path.lexists(unit.worktree):
+        if (not permit_checkout or retained or retirement_branch(unit.worktree) != unit.branch
+                or not worktree_records.registered_checkout(unit.worktree,
+                                                            worktrees.main_checkout(unit.production.checkout), unit.branch)):
+            raise ValueError(f"{unit.worktree}: checkout removal is not confirmed")
+    elif not retained and retirement_branch_commits(unit, unit.branch, settings=settings):
+        raise ValueError(f"{unit.branch}: branch removal is not confirmed")
+
+
+def _legacy_remote_receipt(unit: RetiringUnit, pane: RetiringPane | herdr.NoPane) -> purge.RetirementEvidence:
     row = unit.staff_member
-    data = ""
     config = unit.worktree / ".unit.toml"
-    if remote_request and config.exists():
-        data = config.read_text(encoding="utf-8")
+    data = config.read_text(encoding="utf-8") if config.exists() else ""
+    if data:
         _ = unit_config.parse(data)
-    return purge.RetirementEvidence(
-        str(row.id), row.current_session, data, datetime.now(unit.production.zone).date().isoformat(),
-        pane.session if isinstance(pane, RetiringPane) else "", pane.pane if isinstance(pane, RetiringPane) else "",
-        pane.terminal if isinstance(pane, RetiringPane) else "")
+    date = datetime.now(unit.production.zone).date().isoformat()
+    pane_session, pane_id, terminal = (pane.session, pane.pane, pane.terminal) if isinstance(pane, RetiringPane) else ("", "", "")
+    evidence = purge.RetirementEvidence(str(row.id), row.current_session, data, date, pane_session, pane_id, terminal)
+    path = retirement_journal(row)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fields = {"session": row.current_session, "worktree": str(unit.worktree), "branch": unit.branch,
+              "checkout": str(worktrees.main_checkout(unit.production.checkout)), "config": data, "date": date,
+              "pane_session": pane_session, "pane_id": pane_id, "pane_terminal": terminal}
+    if not create_text_atomic(path, json.dumps(fields) + "\n"):
+        raise ValueError(f"{path}: the retirement receipt changed")
+    return evidence
+
+
+def _retire_legacy(unit: RetiringUnit, location: staff.PresentWorktree | staff.RemovedWorktree,
+                   event: purge.Retirement, settings: conf.ConfigRead, record: staff.StaffSnapshot, *,
+                   remote_request: bool, legacy_wrap: Callable[[RetiringUnit], bool] | None) -> RetirementResult:
+    row = unit.staff_member
+    receipt = purge.read_legacy_retirement(row)
+    present = os.path.lexists(unit.worktree)
+    branch = unit.branch if present else _saved_retirement_branch(row, receipt) or unit.branch
+    if not branch:
+        return RetirementPending(branch, "the checkout and its saved branch are unavailable")
+    unit = replace(unit, branch=branch)
+    _check_retirement_receipt(unit, receipt)
+    if legacy_wrap is not None:
+        if not legacy_wrap(unit):
+            return RetirementPending(branch)
+        _check_retirement_refs(unit, settings)
+        _ = _publish_legacy_retirement(row, location, branch)
+        return RetirementComplete(branch)
+
+    pane = retirement_pane(row, record)
+    mode = purge.PurgeMode.REPORT
+    if isinstance(location, staff.RemovedWorktree):
+        if not present and retirement_branch_commits(unit, branch, settings=settings):
+            _ = purge.end_finished_worktrees(event, policy=mode)
+            failed = retirement_refusals(unit, settings=settings, check_absent_branch=True)
+            if not failed:
+                failed = retirement_remove(unit, settings=settings)
+            if failed:
+                return RetirementPending(branch, "\n".join(failed))
+        _check_retirement_refs(unit, settings, permit_checkout=True)
+        try:
+            copies.remove_trees(str(row.id))
+        except admission_records.CopyError as error:
+            print(f"anomaly: {error}".replace("\n", " "))
+        retirement_close_idle_shell(pane, row, record)
+        return RetirementComplete(branch, already_retired=True)
+
+    refused = retirement_refusals(unit, settings=settings, check_absent_branch=True)
+    if refused:
+        return RetirementPending(branch, "\n".join(refused))
+    evidence = receipt.evidence if receipt is not None else None
+    if remote_request:
+        if evidence is None:
+            evidence = _legacy_remote_receipt(unit, pane)
+    else:
+        _retirement_config(unit, exact=False)
+    panes, reasons = retirement_stop_members(row, record)
+    for reason in reasons:
+        print(f"anomaly: {reason}")
+    if remote_request and reasons:
+        return RetirementPending(branch)
+    _ = purge.end_finished_worktrees(event, policy=mode)
+    if retirement_clear_worktree(unit, settings=settings, record=record, pane_workers=panes, pane=pane,
+                                 require_cleanup=remote_request):
+        return RetirementPending(branch)
+    _check_retirement_refs(unit, settings, permit_checkout=present)
+    if remote_request:
+        if evidence is not None and evidence.config:
+            saved = unit_config.read_parked(row.id, cleanup=False)
+            facts = (saved.retired if isinstance(saved, unit_config.UnitConfig)
+                     and isinstance(saved.retired, unit_config.RetiredSession) else
+                     unit_config.RetiredSession(evidence.date, row.current_session))
+            _ = unit_config.write_parked(row.id, replace(unit_config.parse(evidence.config), retired=facts))
+    else:
+        _ = _publish_legacy_retirement(row, location, branch)
+        retirement_close_idle_shell(pane, row, record)
+    return RetirementComplete(branch)
 
 
 def retire_unit(unit: RetiringUnit, *, settings: conf.ConfigRead, record: staff.StaffSnapshot,
-                remote_request: bool = False,
-                legacy_wrap: Callable[[RetiringUnit], bool] | None = None) -> RetirementResult:
+                remote_request: bool = False, legacy_wrap: Callable[[RetiringUnit], bool] | None = None,
+                policy: purge.PurgeMode | None = None) -> RetirementResult:
     """Retire the unit on the machine that can verify its worktree."""
+    mode = purge.purge_policy() if policy is None else policy
     row = unit.staff_member
     location = row.worktree
     event = purge.Retirement(unit.production.checkout, purge.UnitRetirement(row.id), unit.worktree)
-    mode = purge.purge_policy()
     if isinstance(mode, purge.PolicyUnavailable):
         _ = purge.end_finished_worktrees(event, policy=mode)
         return RetirementPending(unit.branch)
     if isinstance(location, staff.WorktreeUnfilled) or not unit_machine_is_local(location.machine):
         return RetirementPending(unit.branch, "the worktree is not on this machine")
-    if mode is purge.PurgeMode.REMOVE and (not staff.is_owner() or staff.authority_snapshot().by_id(row.id) != row):
+    if mode is purge.PurgeMode.REPORT:
+        try:
+            return _retire_legacy(unit, location, event, settings, record, remote_request=remote_request,
+                                  legacy_wrap=legacy_wrap)
+        except (OSError, ValueError, worktree_records.Refused) as error:
+            return RetirementPending(unit.branch, str(error))
+    if not staff.is_owner() or staff.authority_snapshot().by_id(row.id) != row:
         return RetirementPending(unit.branch, "cannot verify the current worktree on the staff owner")
 
     try:
         receipt = purge.read_retirement(row)
         repo = worktrees.main_checkout(unit.production.checkout)
         present = os.path.lexists(unit.worktree)
-        branch = unit.branch if present else retirement_branch_from_evidence(row) or unit.branch
-        if receipt is not None and (receipt.generation.branch != branch or receipt.generation.repo != repo
-                                    or receipt.successor):
-            return RetirementPending(branch, "the retirement receipt does not match the checkout generation")
+        branch = unit.branch if present else _saved_retirement_branch(row, receipt) or unit.branch
+        unit = replace(unit, branch=branch)
+        _check_retirement_receipt(unit, receipt)
         if isinstance(location, staff.RemovedWorktree):
-            if present:
-                return RetirementPending(branch, "the retired worktree path is occupied")
-            if receipt is not None and receipt.evidence is not None and receipt.evidence.removed:
-                retained = receipt.evidence.retains_branch
-                if not retained and retirement_branch_commits(replace(unit, branch=branch), branch, settings=settings):
-                    return RetirementPending(branch, f"{branch}: branch removal is not confirmed")
-                return RetirementComplete(branch, retained, True, location.generation)
-            if mode is purge.PurgeMode.REMOVE:
-                return RetirementComplete(branch, already_retired=True)
-            if branch:
-                unit = replace(unit, branch=branch)
-                _ = purge.end_finished_worktrees(event, policy=mode)
-                failed = retirement_refusals(unit, settings=settings, check_absent_branch=True)
-                if not failed:
-                    failed = retirement_remove(unit, settings=settings)
-                if failed:
-                    return RetirementPending(branch, "\n".join(failed))
-            try:
-                copies.remove_trees(str(row.id))
-            except admission_records.CopyError as error:
-                print(f"anomaly: {error}")
-            retirement_close_idle_shell(retirement_pane(row, record), row, record)
-            return RetirementComplete(branch, already_retired=True)
+            evidence = receipt.evidence if receipt is not None else None
+            retained = bool(evidence is not None and evidence.removed and evidence.retains_branch)
+            _check_retirement_refs(unit, settings, retained=retained)
+            return RetirementComplete(branch, retained, True, location.generation)
         if not branch:
             return RetirementPending(branch, "the checkout and its saved branch are unavailable")
-        unit = replace(unit, branch=branch)
         pane = retirement_pane(row, record) if legacy_wrap is None else herdr.NoPane(row.name)
-        evidence = _retirement_evidence(unit, pane, remote_request, receipt)
+        evidence = receipt.evidence if receipt is not None else None
+        if evidence is None:
+            evidence = purge.RetirementEvidence(
+                str(row.id), row.current_session, "", datetime.now(unit.production.zone).date().isoformat(),
+                pane.session if isinstance(pane, RetiringPane) else "", pane.pane if isinstance(pane, RetiringPane) else "",
+                pane.terminal if isinstance(pane, RetiringPane) else "")
     except (OSError, ValueError, worktree_records.Refused) as error:
         return RetirementPending(unit.branch, str(error))
 
-    if mode is purge.PurgeMode.REMOVE:
-        if legacy_wrap is None:
-            _, reasons = retirement_stop_members(row, record)
-        else:
-            reasons = stop_resume.stop_unit_workers(row.id, record)
-        for reason in reasons:
-            print(f"anomaly: {reason}")
-        preparation = ""
-        try:
-            assigned = worktrees.checkout_record(unit.worktree)
-            if present and (assigned is None or assigned.branch != branch or assigned.repo != str(repo)):
-                raise ValueError(f"{unit.worktree}: the saved worktree identity does not match")
-            row = purge.begin_retirement(row, repo, branch, evidence)
-            if present:
-                _retirement_config(replace(unit, staff_member=row), exact=True)
-        except (OSError, ValueError, RetirementRefused, staff.StaffRefused, worktree_records.Refused) as error:
-            preparation = str(error)
-        ended = purge.end_finished_worktrees(replace(event, primary_ready=not preparation), policy=mode)
-        result = ended.results.get(unit.worktree)
-        if preparation or not purge.removed_checkout(result, unit.worktree):
-            return RetirementPending(branch, preparation or ("no retirement proof" if result is None else ""))
-        retirement_close_idle_shell(pane, row, record)
-        generation = row.worktree.generation if isinstance(row.worktree, staff.PresentWorktree) else ""
-        return RetirementComplete(branch, retains_branch=True, generation=generation)
-
     if legacy_wrap is None:
-        refused = retirement_refusals(unit, settings=settings, check_absent_branch=True)
-        if refused:
-            return RetirementPending(branch, "\n".join(refused))
-    row = purge.begin_retirement(row, repo, branch, evidence)
-    assert isinstance(location := row.worktree, staff.PresentWorktree)
-    unit = replace(unit, staff_member=row)
-    if legacy_wrap is not None:
-        if not legacy_wrap(unit):
-            return RetirementPending(branch)
+        _, reasons = retirement_stop_members(row, record)
     else:
-        if not remote_request:
-            _retirement_config(unit, exact=False)
-        panes, reasons = retirement_stop_members(row, record)
-        for reason in reasons:
-            print(f"anomaly: {reason}")
-        if remote_request and reasons:
-            return RetirementPending(branch)
-        _ = purge.end_finished_worktrees(event, policy=mode)
-        if retirement_clear_worktree(unit, settings=settings, record=record, pane_workers=panes, pane=pane,
-                                     require_cleanup=remote_request):
-            return RetirementPending(branch)
-    if os.path.lexists(unit.worktree):
-        return RetirementPending(branch, f"{unit.worktree}: checkout removal is not confirmed")
-    if retirement_branch_commits(unit, branch, settings=settings):
-        return RetirementPending(branch, f"{branch}: branch removal is not confirmed")
-    if remote_request and evidence.config:
-        saved = unit_config.read_parked(row.id, cleanup=False)
-        facts = (saved.retired if isinstance(saved, unit_config.UnitConfig)
-                 and isinstance(saved.retired, unit_config.RetiredSession) else
-                 unit_config.RetiredSession(evidence.date, row.current_session))
-        _ = unit_config.write_parked(row.id, replace(unit_config.parse(evidence.config), retired=facts))
-    purge.finish_retirement(row, retains_branch=False)
-    if not remote_request:
-        _ = _publish_legacy_retirement(row, location, branch)
-        retirement_close_idle_shell(pane, row, record)
-    return RetirementComplete(branch, generation=location.generation)
+        reasons = stop_resume.stop_unit_workers(row.id, record)
+    for reason in reasons:
+        print(f"anomaly: {reason}")
+    preparation = ""
+    try:
+        assigned = worktrees.checkout_record(unit.worktree)
+        if present and (assigned is None or assigned.branch != branch or assigned.repo != str(repo)):
+            raise ValueError(f"{unit.worktree}: the saved worktree identity does not match")
+        row = purge.begin_retirement(row, repo, branch, evidence)
+        if present:
+            _retirement_config(replace(unit, staff_member=row), exact=True)
+    except (OSError, ValueError, RetirementRefused, staff.StaffRefused, worktree_records.Refused) as error:
+        preparation = str(error)
+    ended = purge.end_finished_worktrees(replace(event, primary_ready=not preparation), policy=mode)
+    result = ended.results.get(unit.worktree)
+    if preparation or not purge.removed_checkout(result, unit.worktree):
+        return RetirementPending(branch, preparation or ("no retirement proof" if result is None else ""))
+    retirement_close_idle_shell(pane, row, record)
+    generation = row.worktree.generation if isinstance(row.worktree, staff.PresentWorktree) else ""
+    return RetirementComplete(branch, retains_branch=True, generation=generation)
 
 
 def _publish_legacy_retirement(row: staff.StaffRow, location: staff.PresentWorktree | staff.RemovedWorktree,
@@ -2042,12 +2113,16 @@ class RetiredUnitRecovery:
     session_id: str
     account: accounts.NamedAccount | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS
     retains_branch: bool = False
+    policy: purge.PurgeMode = purge.PurgeMode.REPORT
 
     def __post_init__(self) -> None:
         if not self.session_id.strip():
             raise RecoveryRefused(f"{self.name}: recovery requires a session id")
 
 def recovery_find_unit(production_name: str, given: str, *, record: staff.StaffSnapshot | None = None) -> RetiredUnitRecovery | NoRecoveryRequired:
+    policy = purge.purge_policy()
+    if isinstance(policy, purge.PolicyUnavailable):
+        raise RecoveryRefused(policy.reason)
     record = staff.initial_snapshot() if record is None else record
     production = retirement_production_of(production_name, record=record)
     row = record.by_id(staff.StaffId(given))
@@ -2077,11 +2152,11 @@ def recovery_find_unit(production_name: str, given: str, *, record: staff.StaffS
     branch = (location.branch.value if isinstance(location, staff.RemovedWorktree)
               and isinstance(location.branch, staff.ParkedBranch) else member.row.name)
     try:
-        receipt = purge.read_retirement(member.row)
+        receipt = _retirement_receipt(member.row, policy)
         if receipt is not None:
             if receipt.evidence is not None and not receipt.evidence.removed:
                 raise RecoveryRefused(f"{worktree}: retirement is still pending")
-            if (receipt.generation.repo != worktrees.main_checkout(production.checkout)
+            if (worktrees.main_checkout(receipt.generation.repo) != worktrees.main_checkout(production.checkout)
                     or isinstance(location, staff.RemovedWorktree) and isinstance(location.branch, staff.ParkedBranch)
                     and receipt.generation.branch != branch):
                 raise RecoveryRefused(f"{worktree}: the retirement receipt does not match the unit")
@@ -2090,7 +2165,7 @@ def recovery_find_unit(production_name: str, given: str, *, record: staff.StaffS
         raise RecoveryRefused(str(error)) from error
     retains_branch = bool(receipt is not None and receipt.evidence is not None and receipt.evidence.retains_branch)
     return RetiredUnitRecovery(production, name, worktree, branch, saved.plan, member.row.current_session,
-                               retains_branch=retains_branch)
+                               retains_branch=retains_branch, policy=policy)
 
 def recovery_resume_record(production: Production, name: str) -> Path:
     try:
@@ -2167,7 +2242,7 @@ def recovery_make_worktree(unit: RetiredUnitRecovery) -> None:
                       unit.worktree, build_folders.repo_word(unit.production.checkout), unit.name))
         _ = worktrees.create_checkout(unit.worktree, unit.production.checkout, branch,
                                       layout, owner=unit.name, merge_branch=unit.production.merge_branch,
-                                      allow_existing=True)
+                                      allow_existing=True, create_move_lock=unit.policy is purge.PurgeMode.REMOVE)
     except (OSError, ValueError, worktree_records.Refused) as error:
         raise RecoveryRefused(f"worktree {unit.worktree}: {error}") from error
     if not had_checkout:
@@ -2201,13 +2276,14 @@ def recovery_resume(unit: RetiredUnitRecovery, record: staff.StaffSnapshot) -> i
     if isinstance(member, staff_sources.NoSuchMember):
         raise RecoveryRefused(f"{unit.name}: no retained staff row")
     recovery_make_worktree(unit)
-    successor = worktrees.checkout_record(unit.worktree)
-    if successor is None:
-        raise RecoveryRefused(f"{unit.worktree}: the successor generation is unavailable")
-    generation = purge.record_successor(member.row, successor)
+    location = staff.PresentWorktree(remote.local_machine(), unit.worktree)
+    if unit.policy is purge.PurgeMode.REMOVE:
+        successor = worktrees.checkout_record(unit.worktree)
+        if successor is None:
+            raise RecoveryRefused(f"{unit.worktree}: the successor generation is unavailable")
+        location = replace(location, generation=purge.record_successor(member.row, successor))
     unit_config.restore(member.row.id, unit.worktree)
-    row = staff.restore_unit(member.row.id, staff.PresentWorktree(remote.local_machine(), unit.worktree,
-                                                                  generation=generation))
+    row = staff.restore_unit(member.row.id, location)
     recovery_launch(unit)
     if not recovery_resumed_session_proven(unit.production.name, unit.name, unit.session_id, row):
         raise RecoveryRefused(f"{unit.name}: resumed native session identity is not proven; parked facts kept")
