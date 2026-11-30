@@ -6066,6 +6066,29 @@ def has_open_question(item: ListItem) -> bool:
     return any(question.answer is None for question in item.questions) or _native_answer_pending(item)
 
 
+def asked_after_park(item: ListItem) -> bool:
+    """Tell if nate asked a question after the latest park, and its answer is not read yet.
+
+    That question goes through the answer chips. A park set after the question keeps the item in Parked.
+    The log order decides, because the question time and the log time can come from different clocks.
+    """
+    parked = False
+    asked_after: set[str] = set()
+    for change in item.log:
+        content = change.what
+        if (isinstance(content, FieldChange) and content.action == "Parked"
+                and content.fields.get("parked_until", NoTimestamp.UNSET) is not NoTimestamp.UNSET):
+            parked = True
+            asked_after.clear()
+        elif isinstance(content, QuestionRequestReceipt):
+            asked_after.add(content.question_id)
+    if not (parked and asked_after):
+        return False
+    unread = unread_answer_ids(item)
+    return any(question.question_id in asked_after and (question.answer is None or question.question_id in unread)
+               for question in item.questions)
+
+
 def _native_answer_pending(item: ListItem) -> bool:
     """Check if a working native question item waits for a producer answer to nate."""
     return item.state is ItemState.WORKING and any(

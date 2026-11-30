@@ -8053,7 +8053,7 @@ document.body.append(result);
         markup = list_page.render(root, status=status, include_counts=False).decode()
         controls = markup.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
         # A park at or after the answer reads the answer and puts item 21 in Parked.
-        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["21", "2", "0", "1", "2", "2", "2", "9", "2"])
+        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["21", "2", "0", "1", "3", "2", "2", "8", "2"])
         probe = '''<script>
 const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
 const chips=[...document.querySelectorAll('[data-filter-row="show"] button')];
@@ -8061,8 +8061,8 @@ const chip=name=>chips.find(button=>button.dataset.filterValue===name);
 const total=document.querySelector('[data-list-count]');
 const entries=[
  ['all',[1,2,3,4,5,6,7,9,10,11,12,13,14,15,17,18,19,20,21,22,23],[1,3,4,6,9,11,13,15,18,19,20,21,22]],
- ['needs-me',[4,5],[4]],['questions',[],[]],['answers',[20],[20]],['producer-answering',[17,19],[19]],['working',[1,2],[1]],['blocked',[3,7],[3]],
- ['parked',[9,10,11,12,13,14,15,18,21],[9,11,13,15,18,21]],
+ ['needs-me',[4,5],[4]],['questions',[],[]],['answers',[20],[20]],['producer-answering',[17,18,19],[18,19]],['working',[1,2],[1]],
+ ['blocked',[3,7],[3]],['parked',[9,10,11,12,13,14,15,21],[9,11,13,15,21]],
  ['scheduled',[22,23],[22]],
 ];
 const count=button=>Number(button.dataset.filterCount);
@@ -8090,13 +8090,13 @@ check(!row(19).hidden && detail(19)?.textContent.includes('Which check passed?')
  !detail(19).querySelector('[data-question-delivery-failed]'),
  'Producer answering keeps the question with no delivery warning.');
 const producerChips=document.querySelector('[data-filter-row="producer"]');
-for(const number of [17,19]){
+for(const [number,shown] of [[17,'17'],[19,'18,19']]){
  producerChips.querySelector('[data-filter-value="staff:'+row(number).dataset.producer+'"]').click();
- check(count(chip('producer-answering'))===1 && visible().join()===String(number),
-  'Producer answering shows and counts the selected producer’s item.');
+ check(count(chip('producer-answering'))===shown.split(',').length && visible().join()===shown,
+  'Producer answering shows and counts the selected producer’s items.');
 }
 producerChips.querySelector('[data-filter-value="all"]').click();
-chip('parked').click();expand(18);
+chip('producer-answering').click();expand(18);
 const waitingPanel=detail(18);
 check(!row(18).hidden && waitingPanel?.querySelector('[data-waiting-note]') &&
  waitingPanel.querySelector('[data-parked-detail]').getClientRects().length &&
@@ -12578,19 +12578,13 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                       list_page.ListChip.ALL)
         for state in (the_list.ItemState.WORKING, the_list.ItemState.REPAIRED):
             with self.subTest(parked_state=state):
-                self.assertIs(list_page.list_chip(state, parked=True, open_question=True),
-                              list_page.ListChip.PRODUCER_ANSWERING)
-                self.assertIs(list_page.list_chip(state, parked=True, open_question=True, waiting_for_answer=False),
-                              list_page.ListChip.PARKED)
+                self.assertIs(list_page.list_chip(state, parked=True, open_question=True), list_page.ListChip.PARKED)
                 self.assertIs(list_page.list_chip(state, parked=True, open_question=True, unread_answer=True),
-                              list_page.ListChip.ANSWERS)
-                self.assertIs(list_page.list_chip(state, parked=True, open_question=False, unread_answer=True),
-                              list_page.ListChip.ANSWERS)
+                              list_page.ListChip.NEEDS_ME)
                 self.assertIs(list_page.list_chip(state, parked=True, open_question=True, open_ask=True),
                               list_page.ListChip.NEEDS_ME)
         self.assertIs(list_page.list_chip(the_list.ItemState.WORKING, parked=True, open_question=True,
-                                         open_followup=True, question_item=True),
-                      list_page.ListChip.PRODUCER_ANSWERING)
+                                         open_followup=True, question_item=True), list_page.ListChip.PARKED)
 
     def test_a_question_on_a_parked_item_goes_through_the_answer_chips(self) -> None:
         # nate, Review I219 (List 868): a question on a parked item goes into the answer process.

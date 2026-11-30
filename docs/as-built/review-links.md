@@ -1809,15 +1809,18 @@ Backspace uses the tag order after the pending edits.
 If a save fails, the List reads the item's current tags.
 The editor shows a save error only for the latest edit.
 
-Answers includes an ordinary item, parked or not, with an unread answer to Nate's question in any open state.
+Answers includes an ordinary unparked item with an unread answer to Nate's question in any open state.
 Mark read clears the unread mark and applies the chip for the saved state.
-Parked includes items with an active park, no unread answer, no open Go request, and no question that waits for the producer.
-A question from Nate on a parked item shows under Producer answering, then under Answers, until Mark read returns it to Parked.
+Parked includes items with an active park, no unread answer, and no open Go request.
+An unread answer on an ordinary parked item shows under Needs me until Mark read returns it to Parked.
+A question that Nate asks after the latest park is different: the item acts as unparked until Mark read.
+It shows under Producer answering, then under Answers, and Mark read returns it to Parked.
+The log order decides which came first.
 Needs me includes items with an open Go request.
 It also includes each unparked item with an unread delivery release.
-Producer answering includes each item, parked or not, with an open question that waits for the producer.
+Producer answering includes each unparked item with an open question that waits for the producer.
 This applies in every state except Closed, including Repaired and Scheduled.
-It also applies to question items with an open follow-up.
+It also applies to unparked question items with an open follow-up.
 A question item in Working whose filed question still waits for a staff answer also shows there.
 The Producer selection limits which items the chip shows and counts.
 Producer answering uses the Show value `producer-answering`.
@@ -2194,7 +2197,8 @@ A new Ask on a Closed item is refused.
 An Ask with a saved request ID can resume its existing attempt.
 A replay after a confirmed failure returns the saved result without sending again.
 After a confirmed failure, Ask requires a new request ID to start a new attempt for the same question.
-An item with an active park shows under Producer answering while it waits for its first answer.
+An item parked after its question stays in Parked while it waits for its first answer.
+An item asked after its park shows under Producer answering while it waits.
 A signed Unpark request from an earlier page can clear parking while the item waits for an answer.
 That request moves the item to Producer answering and shows its confirmation next to Show.
 An unread answer appears in the panel with the question, both times, and an Unread mark.
