@@ -232,62 +232,17 @@ Proposal steps to plan phases: step 1 → Phases 1 and 3; step 2 → Phase 2; st
 - Quota alert fixtures need the `cli.conf` rows: use `write_quota_cli_fixture` in `quota_alert_test_support.py`.
 - `live_settings.editable_setting` takes `accepted=False` for a new save.
 
-### Phase 7 — TOML tunables to .conf  · status: todo
-**Depends on:** Phase 5
-
-#### Work Order
-
-**Goal:** The 35 tunable keys of the four TOML files are commented, limit-checked rows in `.conf` files, read through `conf.read`, and the four TOML files are gone.
-
-**Spec:**
-
-0. **Wait.** nate gave the go for all four moves on 11-24 at 07:50 PST (Questions page); the 35 working names stand. Start only after Phases 1 and 2 (the rules and checks) are on main. Item 229 (it changes `scripts/maintenance/herdr_upkeep.py`) was on main by 11-27. Merge main first.
-1. **Moves**, values byte for byte. A TOML table becomes a dotted prefix, so the full name `<stem>.<table>.<key>` stays the same:
-   - `config/herdr_upkeep.toml` → `config/herdr_upkeep.conf`: `job.interval_seconds=120`, `job.timeout_seconds=60`.
-   - `config/session_retries.toml` → `config/session_retries.conf`: `registry_reads=4`, `registry_delay_seconds=0.1`.
-   - `config/accounts.toml` `[trust] folders = ["~/worktrees"]` → `config/accounts.conf` row `trust.folders=~/worktrees`: folder paths separated by `:`, as in `PATH`; an empty value means no folders (showrunner, 11-24 08:03 PST). `config/accounts.conf` has no `trust.folders` key today.
-   - `config/agent_notes.toml` → `config/agent_notes.conf`: each `[table] key` becomes `table.key`. 30 keys: `job.interval_seconds`, `job.timeout_seconds`, `mac_usage.interval_seconds`, `mac_usage.codex_interval_seconds`, `parts.<part>.interval_seconds` and `parts.<part>.timeout_seconds` for `notes`, `quota`, `pacer`, `refusals`, `watchdog`, `logins`, `prune`, `folder_size`, `vault`, `vault_save`, then `vault.git_seconds`, `vault.named_paths`, `watchdog.dispatch_seconds`, `watchdog.recovery_seconds`, `watchdog.pass_dispatch_seconds`, `watchdog.result_seconds`.
-2. **Comments and limits.** Carry each TOML comment over. Replace prose limits ("Use a positive finite number") with a `# whole:` or `# range:` line that states the limit the reader checks today. One blank line between blocks.
-3. **Readers**, each read at use, no module-level copy:
-   - `scripts/maintenance/herdr_upkeep.py` (line 28) → `conf.read("herdr_upkeep")`; remove `HERDR_UPKEEP_CONFIG`.
-   - `scripts/maintenance/settings.py` (line 88) → `conf.read("agent_notes")`; remove `AGENT_NOTES_JOB_CONFIG`. The notes timer reads values on each pass; keep that. Keep the separate failure paths: `part_cadence()` reads one part, `settings()` reports an invalid part through `InvalidPartSchedule` while other parts run, and `usage_only_intervals()` stays independent. Test that an unusable part leaves unrelated work eligible. The agent-notes lane owns the shared `job_config_fixture` in `scripts/maintenance/test_vault_save.py` and its users in `test_vault_commit.py` and `test_agent_notes_job.py`.
-   - `scripts/message/session_records.py` (line 100) → `conf.read("session_retries")`.
-   - `scripts/accounts/accounts.py` (line 875) → `conf.read("accounts").value("trust.folders", str, allow_blank=True)`. Map an empty value to no folders. Split a nonempty value on `:`. Keep today's handling of a bad part: `_trusted_folders` (line 887) prints `accounts: anomaly: trust folder is not an absolute path` and skips a part that is empty or not absolute after `~` expansion; it refuses nothing. Add no new refusal (nate's rule of 11-05). Keep the tests of `~/other trees` (`test_accounts.py` line 3087) and the empty list (line 3244). Keep the test that `trust` and `setup` read one configuration before they take the home locks. `conf.py` (line 477) strips text after ` #`, so a folder path that holds ` #` cannot be stored in the row. The live value `~/worktrees` holds none; say so in the reply, and test that the moved row reads the same folders as the TOML file.
-   - `config/gate.conf` `scan_roots` (line 35) maps `maintenance/test_vault_commit.py` to `config/agent_notes.toml`. With that file gone, `declared_scan_roots()` refuses the gate configuration. Change the path to `config/agent_notes.conf`, and prove that a change to that file selects `test_vault_commit.py` (architect after Phase 14).
-4. **Tests** write `CONF_DIR` fixtures with `write_config_fixture`.
-5. Delete the four TOML files. Remove their rows from the format, reader and variable allow lists in `scripts/lib/config_form_exceptions_test_support.py`.
-6. **README.** Replace the TOML descriptions of these files with `.conf` sections.
-
-**Files:**
-- `config/herdr_upkeep.toml`, `config/session_retries.toml`, `config/accounts.toml`, `config/agent_notes.toml` — deleted
-- `config/herdr_upkeep.conf`, `config/session_retries.conf`, `config/agent_notes.conf` — new
-- `config/accounts.conf` — `trust.folders` row
-- `scripts/maintenance/herdr_upkeep.py`, `scripts/maintenance/test_herdr_upkeep.py`
-- `scripts/maintenance/settings.py`, `scripts/maintenance/test_agent_notes_job.py`, `scripts/maintenance/test_*.py` — the agent notes reader, and the tests that set `AGENT_NOTES_JOB_CONFIG`
-- `scripts/message/session_records.py`, `scripts/message/test_session_records.py`
-- `scripts/whoami/test_agent_notes.py`, `scripts/accounts/test_refusal_watch.py` — they set `AGENT_NOTES_JOB_CONFIG`
-- `scripts/accounts/accounts.py`, `scripts/accounts/test_accounts.py`, `scripts/accounts/home_test_support.py`, `scripts/production/unit_status_test_support.py`
-- `config/gate.conf` — the `test_vault_commit.py` scan path
-- `scripts/lib/config_form_exceptions_test_support.py`, `config/README.md`
-
-**Workers:** 2 writers — split by file pair.
-- `impl` — the `agent_notes` and `herdr_upkeep` files and their readers and tests, `config/gate.conf`, with the agent notes fixtures in `scripts/whoami/test_agent_notes.py` and `scripts/accounts/test_refusal_watch.py`; hub: `scripts/lib/config_form_exceptions_test_support.py` (this slot owns every edit to it; the other slot sends its row removals here)
-- `test` opens as impl — the `session_retries` and `accounts` files, readers and tests. Own `scripts/accounts/test_accounts.py`, `scripts/production/unit_status_test_support.py`, `scripts/accounts/home_test_support.py`, the trust fixtures, and `config/README.md`.
-
-**State:** none
-
-**Constraints from prior phases:**
-- Phase 3 put the four TOML files on the format allow list, their four readers on the reader allow list, and `HERDR_UPKEEP_CONFIG` and `AGENT_NOTES_JOB_CONFIG` on the variable allow list, under "TOML tunables to .conf".
-- Phase 14 moved `accounts.json` out of `config/` and changed `scripts/accounts/worker_names.py`, `role_map.py` and `accounts.py` (`resolve_history_label`, `migrate-accounts-state`). The `trust.folders` edit at line 875 does not touch those parts. `test_config_form.py` now fails on an untracked `.json` or `.lock` file in `config/`.
-- Phase 2 and Phase 1 rules apply: a limit line directly above each number key; a blank line between blocks.
-
-**Acceptance gate:**
-- Each changed module's tests pass on `CONF_DIR` fixtures.
-- The `/tune` key-and-limit check accepts `agent_notes job.interval_seconds 120` with no write.
-- `test_config_form.py` passes with the rows removed.
-- `scripts/production/fixture_conf_keys.py --repo <worktree> --base <phase start> --tip <candidate commit>` exits 0. It does not check dotted keys, so the director also reads each `CONF_DIR` fixture of each changed reader, shell and subprocess fixtures included.
-- The queued `gate.py --affected` run passes, except a red that also fails on the base commit.
-- basedpyright reports zero errors and zero warnings on each changed Python file.
+### Phase 7 — TOML tunables to .conf  · status: done
+#### As-built
+- On main as a52de9173e (tip cfc03216e6, batch bugK).
+- `config/herdr_upkeep.toml`, `session_retries.toml`, `accounts.toml` and `agent_notes.toml` are gone. Their 35 keys are commented, limit-checked rows in `herdr_upkeep.conf`, `session_retries.conf`, `agent_notes.conf` and `accounts.conf`, with the same full names and values.
+- `herdr_upkeep.py`, `settings.py`, `session_records.py` and `accounts.py` read through `conf.read` at use. `HERDR_UPKEEP_CONFIG` and `AGENT_NOTES_JOB_CONFIG` are gone.
+- `trust.folders=~/worktrees` separates folders with `:`; an empty value means no folders. An empty or relative part prints an anomaly and is skipped. Trust and setup read it once before they take the home locks.
+- The notes timer keeps its separate failure paths: an unusable part leaves the other parts eligible.
+- `config/gate.conf` maps `test_vault_commit.py` to `config/agent_notes.conf`. The allow-list rows in `config_form_exceptions_test_support.py` are removed. `config/README.md` describes the `.conf` sections.
+**Gotchas:**
+- `conf.py` strips text after ` #`, so a trust folder path that holds ` #` cannot be stored.
+- Tests that read another module's moved settings need a `CONF_DIR` fixture for that file too (the detached runs test writes `session_retries.conf`).
 
 ### Phase 8 — Remove section lines  · status: done
 #### As-built
