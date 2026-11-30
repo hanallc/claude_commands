@@ -24,6 +24,13 @@ For the selected account, follow these steps.
 1. Sign out of claude.ai in the browser.
 2. Sign in as that account.
 3. On each named machine, run `/login` in a Claude session on that account.
+4. On the natedev Accounts page, click **Read now** to read the latest saved usage on each machine.
+
+A new login appears after that machine's next usage read.
+In `config/agent_notes.toml`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
+On natedev, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
+A renewed login leaves the Logins part. When no login is due, the part is hidden.
+If the Mac read fails, the part shows a message while a login is due.
 
 A token refresh does not extend the server end date.
 The timer records when it first sees a later stored end on each machine.
@@ -729,10 +736,11 @@ An omitted duration or zero moves the group immediately.
 The hold uses the rate shown on the Accounts page. The rate includes usage from all groups on the account.
 The key `rate.lookback_minutes` in `config/accounts.conf` sets the window to 60 minutes by default.
 The window ends at the current time.
-After a weekly reset or an account move, the rate can use the readings since that event.
+The rate includes valid spans before and after a weekly reset. It excludes the refill span.
+After a role moves, the page uses readings since the move for its measured rate.
 For a role that moved recently, the rate can use the last known rate from its prior account.
 The Accounts page can combine these two rates.
-The Claude expiry push still uses the whole-window rate.
+The Claude expiry push uses the same rule for valid spans in the whole lookback.
 The hold uses the 40-minute default when no positive rate is available.
 One point per hour gives a 30-minute hold. The estimate rounds up to whole minutes.
 The list shows “showrunners 1: at 1% → claude2, hold half a point (≈30 min)” or “hold half a point (40 min default: no pace history)”.

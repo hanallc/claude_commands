@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import stat
 import tempfile
 import unittest
@@ -15,7 +14,6 @@ from pathlib import Path
 from threading import Barrier
 from typing import cast, final, override
 from unittest.mock import patch
-from uuid import uuid4
 
 from scripts.adhoc_review import shared_review
 from scripts.copies.copies_test_support import copies_environment
@@ -39,8 +37,7 @@ class SharedReviewTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        fixture = Path(tempfile.gettempdir()) / f"adhoc-review-tests-{uuid4().hex}"
-        self.addCleanup(shutil.rmtree, fixture, ignore_errors=True)
+        fixture = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="adhoc-review-tests-")))
         environment = copies_environment(fixture)
         with (patch.dict(os.environ, {**environment, "SESSION_TEMP_ROOT": str(fixture / "session"),
                                      "SESSION_FORMER_ROOT": str(fixture / "former"),

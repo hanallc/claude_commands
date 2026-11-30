@@ -23,7 +23,7 @@ from unittest import mock
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import build_folders, conf, removal_guard, scratch
 from scripts.lib.checkout_test_support import write_stdlib_tool
-from scripts.lib.process_group import send_process_group
+from scripts.lib.process_group import send_process_group, signal_descendant
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.build_hold import override_guard
@@ -871,7 +871,10 @@ raise SystemExit(mac_queue_run.main(sys.argv[2:]))
                                 if len(fields) == 3 and fields[1] == str(queue.pid) and " watch-caller " in fields[2]:
                                     watchers.append(int(fields[0]))
                             self.assertEqual(len(watchers), 1)
-                            os.kill(watchers[0], signal.SIGKILL)
+                            if sys.platform == "linux":
+                                signal_descendant(watchers[0], signal.SIGKILL)
+                            else:
+                                os.kill(watchers[0], signal.SIGKILL)
                             output, errors = queue.communicate(timeout=10)
                     finally:
                         end_queue_fixture(queue, caller, queue_group=True)
@@ -1534,10 +1537,14 @@ print('mac_gate_cleaned')
         if zsh is None or setsid is None:
             self.skipTest("zsh or setsid is not installed")
         for closes in (True, False):
-            with self.subTest(closes=closes), tempfile.TemporaryDirectory() as temporary:
+            with self.subTest(closes=closes), tempfile.TemporaryDirectory() as temporary, ExitStack() as cleanup:
                 root = Path(temporary)
+                lifeline = root / "app-lifeline"
+                os.mkfifo(lifeline)
+                _ = cleanup.enter_context(lifeline.open("r+b", buffering=0))
+                _ = cleanup.callback(lifeline.unlink)
                 # The app starts outside the group, as Terminal starts hana on the Mac.
-                work = (f"{setsid} -f sh -c 'echo $$ > {root}/app.new; mv {root}/app.new {root}/app; exec sleep 60' </dev/null >/dev/null 2>&1; "
+                work = (f"{setsid} -f sh -c 'echo $$ > {root}/app.new; mv {root}/app.new {root}/app; exec cat {lifeline}' </dev/null >/dev/null 2>&1; "
                         + f"while [[ ! -s {root}/app ]]; do sleep 0.05; done; echo started $$; "
                         + ("exec sleep 60" if closes else "exit 7"))
                 on_close = (f"kill -0 $(<{root}/work) 2>/dev/null && print alive > {root}/order"
@@ -1569,7 +1576,7 @@ print('mac_gate_cleaned')
                             self.assertEqual(output.splitlines()[-1], "mac_exit=7")
                             # A run that ends by itself leaves the close step to its own cleanup.
                             self.assertFalse((root / "order").exists())
-                            os.kill(int((root / "app").read_text()), signal.SIGTERM)
+                            self.assertFalse(select.select([app_end], [], [], 0)[0])
                     finally:
                         if process.poll() is None:
                             send_process_group(process.pid, signal.SIGKILL)

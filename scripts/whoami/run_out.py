@@ -360,10 +360,6 @@ def is_current_weekly_reading(current: Reading | WeeklyReadingUnavailable, now: 
             and (isinstance(reset, NoResetKnown) or reset - WEEK <= current.at and now < reset))
 
 
-def _weekly_window_start(at: datetime, reset: datetime) -> datetime:
-    return at - (at - reset) % WEEK
-
-
 def _partial_window_usage(readings: Iterable[Reading], since: datetime, now: datetime) -> ObservedUsage | NoUsageRate:
     recent = {reading.at: reading for reading in readings
               if since <= reading.at <= now and 0 <= reading.used_percent <= 100}
@@ -371,48 +367,35 @@ def _partial_window_usage(readings: Iterable[Reading], since: datetime, now: dat
 
 
 def _rate_before_move(arrival: RoleArrival, histories: Mapping[str, list[Reading]],
-                      resets: Mapping[str, datetime], lookback: timedelta) -> LastKnownRoleRate | NoUsageRate:
+                      lookback: timedelta) -> LastKnownRoleRate | NoUsageRate:
     source = arrival.source
     if not isinstance(source, NumberedAccountLabel) or source.tool != arrival.destination.tool:
         return NoUsageRate()
     readings = histories.get(source.label, [])
-    cutoff = arrival.at - lookback
-    if reset := resets.get(source.label):
-        start = _weekly_window_start(arrival.at, reset)
-        readings = [reading for reading in readings if reading.at >= start]
-    else:
-        start = cutoff
-    usage = (_partial_window_usage(readings, start, arrival.at) if start > cutoff
-             else _whole_window_usage(readings, arrival.at, lookback, _weekly_spend))
-    if isinstance(usage, NoUsageRate) or usage.used <= 0:
+    usage = _whole_window_usage(readings, arrival.at, lookback, _weekly_spend)
+    if isinstance(usage, NoUsageRate):
         return NoUsageRate()
     return LastKnownRoleRate(arrival.role, source, usage.per_hour, arrival.at)
 
 
 def page_usage_rate(label: str, current: Reading | WeeklyReadingUnavailable, now: datetime, *, lookback: timedelta,
                     histories: Mapping[str, list[Reading]], current_reset: datetime | NoResetKnown,
-                    source_resets: Mapping[str, datetime],
                     arrivals: Sequence[RoleArrival]) -> PageUsageRate:
     """Estimate the page rate from this account and the roles that moved onto it."""
     cutoff = now - lookback
     recent = [arrival for arrival in arrivals if cutoff < arrival.at <= now]
     sources = tuple(rate for arrival in recent
-                    if isinstance(rate := _rate_before_move(arrival, histories, source_resets, lookback), LastKnownRoleRate))
+                    if isinstance(rate := _rate_before_move(arrival, histories, lookback), LastKnownRoleRate))
     prior = LastKnownRate(sources) if sources else NoUsageRate()
-    reset = current_reset if isinstance(current_reset, datetime) else source_resets.get(label, NoResetKnown())
     stored = histories.get(label, [])
-    since = cutoff
-    if isinstance(reset, datetime):
-        since = reset - WEEK if reset > now else _weekly_window_start(now, reset)
-        stored = [reading for reading in stored if reading.at >= since]
-    since = max(since, max((arrival.at for arrival in recent), default=since))
-    if since <= cutoff:
-        if not is_current_weekly_reading(current, now, reset):
+    if not recent:
+        if not is_current_weekly_reading(current, now, current_reset):
             return prior
         readings = [reading for reading in stored if reading.at < current.at] + [current]
         usage = _whole_window_usage(readings, now, lookback, _weekly_spend)
         return WholeWindowRate(usage) if isinstance(usage, ObservedUsage) else usage
 
+    since = max(arrival.at for arrival in recent)
     readings = [*stored, current] if isinstance(current, Reading) else stored
     partial = _partial_window_usage(readings, since, now)
     return PartialWindowRate(since, partial, lookback, prior) if isinstance(partial, ObservedUsage) else prior

@@ -734,7 +734,7 @@ window.fetch=(path,options)=>{
         self.assertIn('style="color:#b294bb" data-color-text="account.claude2">claude2</span>', card)
         self.assertIn('Next request: claude3 on mac, Fri 11-20', card)
         self.assertNotIn("fixture@example.invalid", card)
-        self.assertNotIn("<button", card)
+        self.assertIn('<button type="button" data-read-logins data-login-read-timeout-ms="60000">Read now</button>', card)
         status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
 
     def test_login_card_uses_configured_tones_and_the_user_zone(self) -> None:
@@ -749,21 +749,85 @@ window.fetch=(path,options)=>{
 
     def test_login_card_removes_only_the_machine_date_that_changes(self) -> None:
         reading = self.login_card_reading()
+        state = login_sittings.load_state(self.reminder_state)
+        state.local = tuple(end for end in state.named if end.machine == "natedev")
+        login_sittings.save_state(self.reminder_state, state)
         original = self.reminder_state.read_bytes()
-        renewed = replace(reading.rows[1], login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=30)))
-        with patch.object(remote, "local_machine", return_value="natedev"):
-            card = accounts_page.logins_board(replace(reading, rows=(reading.rows[0], renewed)))
-        self.assertNotIn("/login in a claude1 session on natedev", card)
-        self.assertIn("/login in a claude1 session on mac", card)
-        self.assertIn("/login in a claude2 session on mac", card)
+        for days in (1, 30):
+            with self.subTest(days=days):
+                changed = replace(reading.rows[1], login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=days)))
+                card = accounts_page.logins_board(replace(reading, rows=(reading.rows[0], changed)))
+                self.assertNotIn("/login in a claude1 session on natedev", card)
+                self.assertIn("/login in a claude1 session on mac", card)
+                self.assertIn("/login in a claude2 session on mac", card)
         self.assertEqual(self.reminder_state.read_bytes(), original)
 
-    def test_login_card_shows_the_empty_line_without_a_table(self) -> None:
+    def test_login_card_is_hidden_when_no_login_is_due(self) -> None:
         reading = accounts.StatusReading((), (), (), timezone.utc, AT)
-        card = accounts_page.logins_board(reading)
-        self.assertIn('<p class="lg-next next-muted">No login request.</p>', card)
-        self.assertNotIn("<table", card)
-        self.assertNotIn("Next request:", card)
+        self.assertEqual(accounts_page.logins_board(reading), "")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
+    def test_read_now_shows_failures_enables_retry_and_removes_the_empty_card(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=15\naccounts_page_seconds=2.5\n")
+        _ = write_config_fixture(conf.path("accounts"), "login_peer_read_timeout_seconds=11\n")
+        reading = self.login_card_reading()
+        with patch.object(accounts, "read_status", return_value=reading):
+            page = accounts_page.page().decode()
+            login_sittings.save_state(self.reminder_state, login_sittings.ReminderState(sitting=AT))
+            after = accounts_page.page().decode()
+        setup = f"""<script>
+const realFetch=window.fetch.bind(window), requests=[];
+const after={json.dumps(after).replace("<", "\\u003c")};
+window.fetch=(url,options)=>{{
+ if(url!==location.pathname) return realFetch(url,options);
+ if(options?.method==='POST') return new Promise(reply=>{{
+  requests.push({{reply,signal:options.signal,body:new URLSearchParams(options.body).toString()}});
+ }});
+ return Promise.resolve({{ok:true,text:async()=>after}});
+}};
+</script>"""
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ try{
+  const button=document.querySelector('[data-read-logins]');
+  const message=document.querySelector('[data-login-read-error]');
+  const rows=document.querySelector('.lg-card tbody').textContent;
+  button.focus();button.click();button.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+  check(button.disabled && requests.length===1,'One read starts while the button is disabled.');
+  check(requests[0].body==='read_logins=now','The read uses the Accounts POST.');
+  requests[0].reply({ok:false,json:async()=>({reason:'The Mac login dates could not be read.'})});
+  await paint();
+  check(!button.disabled && !message.hidden,'A failed read enables the button and shows a message.');
+  check(message.textContent==='The Mac login dates could not be read.','The card shows one short message.');
+  check(document.querySelector('.lg-card tbody').textContent===rows,'A failed read keeps the rows.');
+  const timeout=AbortSignal.timeout, deadline=new AbortController();
+  let timeoutMs;
+  AbortSignal.timeout=ms=>{timeoutMs=ms;return deadline.signal;};
+  try{button.click();}finally{AbortSignal.timeout=timeout;}
+  check(timeoutMs===13500,'The deadline uses the configured peer and local read limits.');
+  const pending=requests[1];
+  check(pending.signal===deadline.signal,'The POST uses the deadline signal.');
+  pending.reply({ok:true,json:()=>new Promise((resolve,reject)=>{
+   pending.signal.addEventListener('abort',()=>reject(pending.signal.reason),{once:true});
+  })});
+  await paint();
+  check(button.disabled && message.hidden,'The button stays disabled while the body is pending.');
+  deadline.abort(new DOMException('Deadline','TimeoutError'));
+  await paint();
+  check(!button.disabled && !message.hidden,'The deadline enables the button and shows a message.');
+  check(message.textContent==='The read timed out. Try again.','The deadline shows one retry message.');
+  button.click();
+  requests[2].reply({ok:true,json:async()=>({state:'saved'})});
+  await paint();
+  check(!document.querySelector('.lg-card'),'A successful read removes the empty card.');
+  check(document.querySelector('.accounts-table'),'The Accounts table stays on the page.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        page = page.replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     def test_login_card_shows_safety_before_the_next_sitting(self) -> None:
         reading = self.login_card_reading()
@@ -813,7 +877,9 @@ window.fetch=(path,options)=>{
             stale = accounts_page.logins_board(replace(mac_reading, checked_at=boundary + timedelta(seconds=1)))
             self.assertIn("Login requests unavailable.", stale)
             self.assertNotIn("<table", stale)
-        self.assertEqual(card, accounts_page.logins_board(leader_reading))
+        self.assertNotIn("Read now", card)
+        leader_card = accounts_page.logins_board(leader_reading)
+        self.assertEqual(card.split("<table", 1)[1], leader_card.split("<table", 1)[1])
 
     def test_page_reads_quota_clear_state_from_the_fixture_root(self) -> None:
         reading = accounts.StatusReading((replace(status_row("claude1"), weekly_left_percent=4),),
@@ -2567,7 +2633,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertIn('title="No current weekly reading is available."><span class="next-muted">—</span>', line)
         self.assertNotIn("<time", line)
 
-    def test_move_after_source_reset_excludes_readings_from_the_previous_week(self) -> None:
+    def test_move_uses_valid_source_spans_across_a_weekly_reset(self) -> None:
         lookback = 40
         _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
         reset = AT - timedelta(minutes=7)
@@ -2576,6 +2642,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         status = accounts.AccountStatus("~/.claude1", self.review_root.parent / ".claude1", True, True, True,
                                         "claude1", "fixture-source", "", (), (), accounts.McpServerDifferences())
         weekly = usage_store.StoredWindow(left=62, at=history[-1].at.isoformat(), resets=reset.isoformat())
+        history.extend((run_out.Reading(reset, 0), run_out.Reading(reset + timedelta(minutes=2), 1)))
         make_row = cast(Callable[..., accounts.StatusRow], getattr(accounts, "_status_row"))
         source = replace(make_row(status, usage_store.StoredUsage(weekly=weekly), AT, ()), login="")
         self.assertIsInstance(source.resets_at, accounts.StatusUnavailable)
@@ -2583,18 +2650,15 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         reading = accounts.StatusReading((source, destination), (), (), timezone.utc, AT)
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
-            for offset in (timedelta(minutes=-2), timedelta(minutes=2)):
+            for offset, expected_time, expected_rate in ((-2, "14:51", 12.0), (2, "14:55", 13.2)):
                 with self.subTest(offset=offset):
-                    moved_at = reset + offset
+                    moved_at = reset + timedelta(minutes=offset)
                     self._write_rate_role_selections(("units", "claude1", reset - timedelta(days=1)),
                                                      ("units", "claude2", moved_at))
                     markup = accounts_page.page().decode()
                     line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
-                    if moved_at < reset:
-                        self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until '
-                                      + 'Sun 11-15 14:51 UTC.">12.0%</td>', line)
-                    else:
-                        self.assertEqual(line.count('title="No usage rate is available."'), 2)
+                    self.assertIn(f'title="Last known good: units used {expected_rate:.1f}%/hour on claude1 until '
+                                  + f'Sun 11-15 {expected_time} UTC.">{expected_rate:.1f}%</td>', line)
 
     def test_first_producers_move_uses_the_inherited_account_at_selection_time(self) -> None:
         lookback = 40
@@ -2669,23 +2733,24 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                     self.assertIn('title="Last known good: producers used 12.0%/hour on claude1 until '
                                   + 'Sun 11-15 14:50 UTC.">12.0%</td>', line)
 
-    def test_weekly_forecast_excludes_history_before_a_reset_and_skips_the_refill_span(self) -> None:
+    def test_weekly_forecast_keeps_spans_across_a_reset_and_skips_the_refill(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=50\n")
+        reset = AT - timedelta(minutes=1)
         rows = (
-            replace(status_row("claude1"), weekly_left_percent=98,
-                    resets_at=AT + timedelta(days=7, minutes=-1)),
+            replace(status_row("claude1"), weekly_left_percent=98, resets_at=reset + run_out.WEEK),
             replace(status_row("claude2"), weekly_left_percent=98),
         )
         history = [run_out.Reading(AT - timedelta(minutes=2 + 10 * step), 99 - step)
                    for step in range(12, -1, -1)]
+        histories = {"claude1": [*history, run_out.Reading(reset, 1)], "claude2": history}
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT)
-        with patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({row.label: history for row in rows}, {})):
+        with patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {})):
             markup = accounts_page.board(reading)
 
         table = markup.split('aria-label="Accounts"', 1)[1].split("</table>", 1)[0]
         lines = table.split("<tbody>", 1)[1].split("</tr>")[:-1]
-        self.assertEqual(lines[0].count('title="No usage rate is available."'), 2)
-        self.assertNotIn("<time", lines[0])
+        self.assertIn(">7.1%</td>", lines[0])
+        self.assertIn(">Mon 04:47</time>", lines[0])
         self.assertIn(">6.0%</td>", lines[1])
         self.assertIn(">Mon 07:20</time>", lines[1])
 
