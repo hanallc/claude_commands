@@ -747,7 +747,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         super().setUp()
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.root / "buildlog")})))
         override_fixture_settings(self.root / "gate.conf", "gate_time_limit_factor=2")
-        override_fixture_settings(self.root / "test_times.conf", "top_runs=3\ngate_failure_log_kib=4")
+        override_fixture_settings(self.root / "test_times.conf", "slowest.claude_commands.runs=3\ngate_failure_log_kib=4")
         # The fixture keeps two sizes, so the shipped type list can change without these cases.
         override_fixture_settings(self.root / 'cloud_gate.conf',
             '# one of: on, off\nenabled=on\n'

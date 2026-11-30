@@ -49,7 +49,7 @@ class GateRecordTests(unittest.TestCase):
 
     def test_time_limits_use_passing_history_on_the_same_vcpu_count(self) -> None:
         _ = write_config_fixture(self.config / "gate.conf", "gate_time_limit_factor=2")
-        _ = write_config_fixture(self.config / "test_times.conf", "top_runs=3")
+        _ = write_config_fixture(self.config / "test_times.conf", "slowest.claude_commands.runs=3")
         connection = sqlite3.connect(":memory:")
         self.addCleanup(connection.close)
         index.create_schema(connection)
@@ -82,13 +82,13 @@ class GateRecordTests(unittest.TestCase):
                                       gate_record.NoGateTimeLimit)
         _ = write_config_fixture(self.config / "gate.conf", "gate_time_limit_factor=3")
         self.assertEqual(gate_record.history_time_limit(connection, 8, (), 2, False), gate_record.GateTimeLimit(60))
-        _ = write_config_fixture(self.config / "test_times.conf", "top_runs=1")
+        _ = write_config_fixture(self.config / "test_times.conf", "slowest.claude_commands.runs=1")
         self.assertEqual(gate_record.history_time_limit(connection, 8, (), 2, False), gate_record.GateTimeLimit(90))
 
     def test_full_time_limit_uses_only_runs_with_the_same_job_count(self) -> None:
         """A 16-job run on natedev never takes its limit from 32-job cloud runs on the same vCPU count."""
         _ = write_config_fixture(self.config / "gate.conf", "gate_time_limit_factor=1.5")
-        _ = write_config_fixture(self.config / "test_times.conf", "top_runs=5")
+        _ = write_config_fixture(self.config / "test_times.conf", "slowest.claude_commands.runs=5")
         connection = sqlite3.connect(":memory:")
         self.addCleanup(connection.close)
         index.create_schema(connection)
@@ -108,7 +108,7 @@ class GateRecordTests(unittest.TestCase):
     def test_full_time_limit_skips_runs_of_the_type_check_alone(self) -> None:
         """Five passing --full runs of the type check alone set a 175 s limit that cut the 11-15 nightly."""
         _ = write_config_fixture(self.config / "gate.conf", "gate_time_limit_factor=1.5")
-        _ = write_config_fixture(self.config / "test_times.conf", "top_runs=5")
+        _ = write_config_fixture(self.config / "test_times.conf", "slowest.claude_commands.runs=5")
         connection = sqlite3.connect(":memory:")
         self.addCleanup(connection.close)
         index.create_schema(connection)
