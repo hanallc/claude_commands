@@ -216,7 +216,8 @@ class CoverageOverlapTests(unittest.TestCase):
                 (CHILD_STARTUP / "sitecustomize.py", tooling / "coverage_child" / "sitecustomize.py"),
                 (TOOL.parents[1] / "lib" / "code_kind.py", library / "code_kind.py"),
                 *((TOOL.parents[1] / relative, root / "scripts" / relative) for relative in (
-                    "lib/terminal_cells.py", "buildlog/treekey.py", "production/gate_modules.py",
+                    "lib/terminal_cells.py", "buildlog/treekey.py",
+                    "production/gate_modules.py", "production/production_names.py",
                 )),
             ):
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -224,7 +225,8 @@ class CoverageOverlapTests(unittest.TestCase):
             _ = (root / "scripts/__init__.py").write_text("")
             sources = {
                 "scripts/fixture/product.py": PRODUCT,
-                "config/test_times.conf": "coverage_leaf_programs=git\n" + DIRECT_TEST_LIMIT,
+                "config/test_times.conf": "coverage_leaf_programs=git\n"
+                + "# whole: 1..\nmodule_cost.max_output_replay_bytes=1048576\n" + DIRECT_TEST_LIMIT,
                 **sources,
             }
             for relative, source in sources.items():

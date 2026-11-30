@@ -816,6 +816,8 @@ def _joined_lists(source: Path, destination: Path, old: str, new: str | None, re
     incoming_ids: dict[str, str] = {}
     renumbered: set[str] = set()
     additions: dict[str, list[dict[str, str]]] = {SECTION: [], REVIEWED: []}
+    dropped: list[tuple[dict[str, str], dict[str, str]]] = []
+    source_name, destination_name = _owner(source), _owner(destination)
     number = next_number(old)
     numbered = ((section, row) for section, rows in added.items() for row in rows)
     for section, row in sorted(numbered, key=lambda entry: _number(entry[1]["#"])):
@@ -824,17 +826,13 @@ def _joined_lists(source: Path, destination: Path, old: str, new: str | None, re
         verdict = _plain(row.get("Verdict", ""))
         if duplicate is not None and not verdict:
             incoming_ids[previous] = duplicate["#"]
-            if log := row.get("Review log"):
-                before = review_events.decode(_plain(duplicate.get("Review log", "")))
-                events = dict.fromkeys((*before, *review_events.decode(_plain(log))))
-                duplicate["Review log"] = _cell(review_events.encode(tuple(sorted(events, key=lambda event: event.time.timestamp()))))
+            dropped.append((duplicate, row))
         else:
             row["#"] = incoming_ids[previous] = f"C{number}"
             renumbered.add(row["#"])
             additions[section].append(row)
             number += 1
             if duplicate is not None:
-                source_name, destination_name = _owner(source), _owner(destination)
                 saved = json.dumps(_plain(duplicate.get("Verdict", "")), ensure_ascii=False)
                 incoming_verdict = json.dumps(verdict, ensure_ascii=False)
                 report.append(f"held {source_name}/{duplicate['#']} ({saved}) and "
@@ -842,10 +840,23 @@ def _joined_lists(source: Path, destination: Path, old: str, new: str | None, re
                 held += 1
     old_ids = {row["#"]: row["#"] for rows in base.values() for row in rows}
     names = change_routing.ListRowRemap(destination, {source: old_ids, destination: incoming_ids}, producers)
+    for rows in base.values():
+        for row in rows:
+            _remap_prerequisite(row, names, source, destination)
+    for kept, row in dropped:
+        _remap_prerequisite(row, names, destination, destination)
+        for column, value in row.items():
+            if not value:
+                continue
+            if not kept.get(column):
+                kept[column] = value
+                report.append(f"carry {column.lower()} {destination_name}/{row['#']} -> {source_name}/{kept['#']}")
+            elif column == "Review log":
+                before = review_events.decode(_plain(kept[column]))
+                events = dict.fromkeys((*before, *review_events.decode(_plain(value))))
+                kept[column] = _cell(review_events.encode(tuple(sorted(events, key=lambda event: event.time.timestamp()))))
     for section in (SECTION, REVIEWED):
         joined = base[section]
-        for row in joined:
-            _remap_prerequisite(row, names, source, destination)
         for row in additions[section]:
             _remap_prerequisite(row, names, destination, destination)
             joined.append(row)
