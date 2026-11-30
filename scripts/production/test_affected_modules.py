@@ -548,7 +548,23 @@ FILES = collect(Path(__file__).parent)
             self.assertIn("SEARCH gate_modules USING INDEX sqlite_autoindex_gate_modules_1 (run_id=?)", details)
             self.assertFalse(any(detail.startswith("SCAN gate_modules") for detail in details), details)
 
-            _ = connection.executemany("INSERT INTO gate_runs (id, started_at, selection, aborted) VALUES (?, ?, ?, ?)", (
+            # The old query reads the JSON text columns that the read sets replaced. Both get the same rows.
+            before = self.enterContext(closing(sqlite3.connect(":memory:")))
+            _ = before.executescript("CREATE TABLE gate_runs (id, started_at, selection, aborted, host);"
+                                     + "CREATE TABLE gate_modules (run_id, suite, module, attempt, config_reads, "
+                                     + "folder_scans, content_reads)")
+
+            def record(rows: Iterable[tuple[str, int, str | None, str | None, str | None]]) -> None:
+                for run_id, attempt, config, folders, contents in rows:
+                    _ = before.execute("INSERT INTO gate_modules VALUES (?, 'checks', 'test_reader.py', ?, ?, ?, ?)",
+                                       (run_id, attempt, config, folders, contents))
+                    _ = connection.execute(
+                        "INSERT INTO gate_modules (run_id, suite, module, attempt, config_reads, folder_scans_set, "
+                        + "content_reads_set) VALUES (?, 'checks', 'test_reader.py', ?, ?, ?, ?)",
+                        (run_id, attempt, config, buildlog_index.read_set_id(connection, folders),
+                         buildlog_index.read_set_id(connection, contents)))
+
+            runs = (
                 ("shared", "2026-01-01", "full", 0),
                 ("folder", "2026-01-02", "full", 0),
                 ("older-tie", "2026-01-03", "full", 0),
@@ -556,15 +572,16 @@ FILES = collect(Path(__file__).parent)
                 ("null", "2026-01-04", "full", 0),
                 ("aborted", "2026-01-05", "full", 1),
                 ("affected", "2026-01-06", "affected", 0),
-            ))
-            insert = ("INSERT INTO gate_modules (run_id, suite, module, attempt, config_reads, folder_scans, "
-                      + "content_reads) VALUES (?, 'checks', 'test_reader.py', ?, ?, ?, ?)")
-            _ = connection.execute(insert, ("shared", 1, '["shared"]', '[]', '["assets/x"]'))
+            )
+            for database in (connection, before):
+                _ = database.executemany("INSERT INTO gate_runs (id, started_at, selection, aborted) VALUES (?, ?, ?, ?)",
+                                         runs)
+            record([("shared", 1, '["shared"]', '[]', '["assets/x"]')])
             shared = cast(list[tuple[object, ...]], connection.execute(query, (MAC_LINUX_TARGET,)).fetchall())
-            self.assertCountEqual(shared, cast(list[tuple[object, ...]], connection.execute(old_query).fetchall()))
+            self.assertCountEqual(shared, cast(list[tuple[object, ...]], before.execute(old_query).fetchall()))
             self.assertEqual(shared, [("checks", "test_reader.py", '["shared"]', '[]', '["assets/x"]')])
 
-            _ = connection.executemany(insert, (
+            record((
                 ("folder", 1, None, '["assets"]', None),
                 ("older-tie", 1, '["loser"]', None, None),
                 ("winner-tie", 1, '[]', None, None),
@@ -574,7 +591,7 @@ FILES = collect(Path(__file__).parent)
                 ("affected", 1, '[]', '[]', '[]'),
             ))
             separate = cast(list[tuple[object, ...]], connection.execute(query, (MAC_LINUX_TARGET,)).fetchall())
-            self.assertCountEqual(separate, cast(list[tuple[object, ...]], connection.execute(old_query).fetchall()))
+            self.assertCountEqual(separate, cast(list[tuple[object, ...]], before.execute(old_query).fetchall()))
             self.assertCountEqual(separate, [
                 ("checks", "test_reader.py", None, None, '["assets/x"]'),
                 ("checks", "test_reader.py", None, '["assets"]', None),
