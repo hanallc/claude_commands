@@ -11,6 +11,8 @@ import unicodedata
 import unittest
 
 from scripts.lib.py_floor_test_support import floor
+from scripts.lib.test_machine_names import (OPEN_FILES, file_places, machine_name_failures, may_name_a_machine,
+                                             refused_names, scans_machine_names)
 from scripts.lib.test_claude_launch_scan import UnguardedLaunch, file_launches, scans_launches
 from scripts.lib.test_one_hang_guard import file_violations, names_a_hang_guard
 from scripts.lib.test_process_failure import scans_stream_fallbacks, tree_stream_fallbacks
@@ -103,6 +105,7 @@ class SourceScanTests(unittest.TestCase):
     floor_failures: ClassVar[list[str]] = []
     group_signals: ClassVar[list[str]] = []
     launches: ClassVar[list[UnguardedLaunch]] = []
+    machine_names: ClassVar[dict[str, list[str]]] = {}
     hang_guard_copies: ClassVar[list[str]] = []
     mirror_lease_uses: ClassVar[list[str]] = []
     mirror_unheld_readers: ClassVar[list[str]] = []
@@ -121,12 +124,15 @@ class SourceScanTests(unittest.TestCase):
         cls.hang_guard_copies, cls.origin_mutations = [], []
         cls.mirror_lease_uses, cls.mirror_unheld_readers, cls.stream_fallbacks = [], [], []
         cls.transcript_files, cls.transcript_seconds = 0, 0.0
+        cls.machine_names = {}
+        names = refused_names()
         for path in sorted(scripts.rglob("*")):
             if not path.is_file():
                 continue
             relative = path.relative_to(scripts.parent).as_posix()
             group, launch, transcript = scans_group_signals(path), scans_launches(path), reads_transcripts(path, relative)
-            if path.suffix != ".py" and not group and not launch:
+            machine = scans_machine_names(relative)
+            if path.suffix != ".py" and not group and not launch and not machine:
                 continue
             source = path.read_text(encoding="utf-8")
             tree: ast.Module | None = None
@@ -152,6 +158,8 @@ class SourceScanTests(unittest.TestCase):
                     if "local_path" in source:
                         cls.mirror_unheld_readers.extend(scan_tree(relative, source, tree,
                                                                    lambda parsed: module_unheld_readers(relative, parsed)))
+            if machine and may_name_a_machine(source, names):
+                cls.machine_names[relative] = file_places(relative, source, tree, names)
             if group:
                 cls.group_signals.extend(group_signal_findings(path, path.relative_to(scripts), source, tree))
             if launch:
@@ -194,6 +202,11 @@ class SourceScanTests(unittest.TestCase):
 
     def test_callers_never_discard_a_failure_stream(self) -> None:
         self.assertEqual(self.stream_fallbacks, [])
+
+    def test_scripts_read_machine_names_from_configuration(self) -> None:
+        print(f"Machine name scan: {len(OPEN_FILES)} open files.")
+        failures = machine_name_failures(self.machine_names)
+        self.assertEqual(failures, [], "\n" + "\n".join(failures))
 
     def test_repository_launches_use_shell_guards_and_shared_lookup(self) -> None:
         self.assertEqual(self.launches, [])
