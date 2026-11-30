@@ -30,6 +30,7 @@ from scripts.lib.build_steps import (
     OtherCommand, VerifyCommand, command_job, command_program, gate_job_from_process, parse_command_program,
     read_step_names, verify_command,
 )
+from scripts.lib.process_stat import PROC_ROOT
 from scripts.mac_test import claim_state
 
 
@@ -494,6 +495,8 @@ def admitted_run(command: Sequence[str], source: Path, *,
     names = selection.names if selection is not None else ()
     if names and not gate:
         raise FirstStepRefused('named gate targets require a gate command')
+    if gate and not PROC_ROOT.is_dir():
+        raise FirstStepRefused('gate.py runs only on Linux; this host has no /proc')
     inherited = os.environ.get('BUILDLOG_PLACEMENT_FILE') if gate else None
     if inherited is not None:
         try:
