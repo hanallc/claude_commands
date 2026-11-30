@@ -1393,39 +1393,57 @@ class LinkedReviewProjection:
 
 
 class LinkedReviewCache:
-    """Reuse a full disk projection while its sources match."""
+    """Reuse the disk projection and checked missing links while their sources match."""
 
     def __init__(self) -> None:
         self._lock: threading.Lock = threading.Lock()
         self.projection: LinkedReviewProjection | Literal[LinkedReviewRead.FROM_DISK] = LinkedReviewRead.FROM_DISK
+        self._missing: tuple[set[str], Mapping[Path, record_store.FileStamp]] | None = None
 
-    def read(self, root: Path, members: staff.StaffSnapshot) -> ReviewRecords:
+    def read(self, root: Path, members: staff.StaffSnapshot, *, keys: Iterable[str] = ()) -> ReviewRecords:
         with self._lock:
             projection = self.projection
             zone = user_zone()
             if (isinstance(projection, LinkedReviewProjection) and projection.root == root
                     and projection.members == members and projection.zone == zone
                     and review_sources_current(projection.stamps)):
-                return projection.records
-
-            self.projection = LinkedReviewRead.FROM_DISK
-            sources = review_items.LinkedReviewSourceStamps()
-            sources.extend((root, record_store.state_root(), conf.path('change_review'), conf.path('production')))
-            history_scope = record_store.HistoryScope.CHECKOUT
-            try:
-                items = read_linked_reviews(root, members=members, sources=sources, history_scope=history_scope)
-            except change_review.ChangeReviewError:
-                raise
-            except (*console.ITEM_ERRORS, staff.StaffRefused, RegistrationFailure):
-                pass
+                reviews = projection.records
             else:
-                if not sources.notices:
-                    reviews = {item.key: item for item in items}
-                    if review_sources_current(sources.before_read):
-                        self.projection = LinkedReviewProjection(root, members, zone, sources.before_read, reviews)
-                    return reviews
+                self.projection = LinkedReviewRead.FROM_DISK
+                self._missing = None
+                reviews, stamps = self._read_disk(root, members, record_store.HistoryScope.CHECKOUT)
+                if stamps is not None:
+                    self.projection = LinkedReviewProjection(root, members, zone, stamps, reviews)
 
-            return {item.key: item for item in read_linked_reviews(root, members=members, history_scope=history_scope)}
+            missing = {key for key in keys if key not in reviews and key.startswith(('question/', 'proposal/'))}
+            if not missing:
+                return reviews
+            if self._missing is not None:
+                known, stamps = self._missing
+                if missing <= known and review_sources_current(stamps):
+                    return reviews
+            full, stamps = self._read_disk(root, members, record_store.HistoryScope.ALL)
+            absent = missing - full.keys()
+            self._missing = (absent, stamps) if absent and stamps is not None else None
+            return {**reviews, **{key: full[key] for key in missing & full.keys()}}
+
+    @staticmethod
+    def _read_disk(root: Path, members: staff.StaffSnapshot, history_scope: record_store.HistoryScope
+                   ) -> tuple[ReviewRecords, Mapping[Path, record_store.FileStamp] | None]:
+        sources = review_items.LinkedReviewSourceStamps()
+        sources.extend((root, record_store.state_root(), conf.path('change_review'), conf.path('production')))
+        try:
+            items = read_linked_reviews(root, members=members, sources=sources, history_scope=history_scope)
+        except change_review.ChangeReviewError:
+            raise
+        except (*console.ITEM_ERRORS, staff.StaffRefused, RegistrationFailure):
+            pass
+        else:
+            if not sources.notices:
+                stamps = sources.before_read if review_sources_current(sources.before_read) else None
+                return {item.key: item for item in items}, stamps
+        items = read_linked_reviews(root, members=members, history_scope=history_scope)
+        return {item.key: item for item in items}, None
 
 
 def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateReviewRecords,
@@ -1436,12 +1454,7 @@ def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateR
         return records
     if disk_cache is None:
         return {review.key: review for review in read_linked_reviews(root, members=members)}
-    reviews = disk_cache.read(root, members)
-    missing = {key for key in keys - reviews.keys() if key.startswith(('question/', 'proposal/'))}
-    if not missing:
-        return reviews
-    # A former store can exist only on another ref. Keep that lookup out of the cache.
-    return {**reviews, **{item.key: item for item in read_linked_reviews(root, members=members) if item.key in missing}}
+    return disk_cache.read(root, members, keys=keys)
 
 
 def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetime) -> str:

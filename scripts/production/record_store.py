@@ -279,8 +279,12 @@ def _history_inputs(root: Path, doc: Path, sources: list[Path] | None,
             if not child.name.endswith(".lock"):
                 track_tree(child)
 
+    def track_link(path: Path) -> None:
+        _ = track(path)
+
     # A new nested checkout changes the repository that Git finds.
     for parent in doc.parents:
+        _ = track(parent / ".gitattributes")
         if parent == root:
             break
         _ = track(parent / ".git")
@@ -288,7 +292,7 @@ def _history_inputs(root: Path, doc: Path, sources: list[Path] | None,
     if marker.exists():
         if not marker.is_dir() or marker.is_symlink():
             _ = track(marker)
-        checkout = git_files.at(root)
+        checkout = git_files.at(root, on_link=track_link)
         git_dir, common = checkout.git_dir, checkout.common_dir
         _ = track(git_dir / "commondir")
         if git_files.at(root) != checkout:
@@ -296,7 +300,7 @@ def _history_inputs(root: Path, doc: Path, sources: list[Path] | None,
     else:
         _ = track(marker)
         git_dir = common = root
-    for name in ("shallow", "info/grafts"):
+    for name in ("shallow", "info/grafts", "info/attributes"):
         _ = track(common / name)
 
     if history_scope is HistoryScope.CHECKOUT:
@@ -377,12 +381,12 @@ def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
     """Reuse successful Git history until a repository input changes."""
     doc = legacy_document_path(doc)
     if os.environ.get("GIT_DIR"):
-        if sources is not None and history_scope is HistoryScope.CHECKOUT:
+        if sources is not None:
             raise OSError(f"Cannot track a Git directory override for {doc}.")
         yield from _read_folder_history(doc, review_scan=review_scan, history_scope=history_scope) or ()
         return
     with review_scan_input(doc, enabled=review_scan):
-        resolved = doc.resolve()
+        resolved = doc.parent.resolve() / doc.name
     query = doc.absolute()
     key = (resolved, history_scope)
     environment = tuple(sorted((key, value) for key, value in os.environ.items()
@@ -418,11 +422,11 @@ def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
         try:
             stamps = _history_inputs(root, resolved, sources, history_scope)
         except (OSError, RuntimeError, ValueError) as error:
-            if sources is not None and history_scope is HistoryScope.CHECKOUT:
+            if sources is not None:
                 raise OSError(f"Cannot track Git history for {doc}: {error}") from error
             # Git still reports the original result or error when metadata cannot be stamped.
             pass
-    elif sources is not None and history_scope is HistoryScope.CHECKOUT:
+    elif sources is not None:
         raise OSError(f"Cannot track Git history with overrides for {doc}.")
     folders = _read_folder_history(doc, review_scan=review_scan, history_scope=history_scope)
     if folders is None:

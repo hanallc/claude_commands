@@ -999,11 +999,14 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
     for path, identities_in_path in paths.items():
         with guard_source(path, sources, skip=(FileNotFoundError,)):
             allowed = tuple(dict.fromkeys(identities_in_path))
-            legacy_owner = allowed[0] if len(allowed) == 1 else ''
+            # Another ref can link this store to a second owner.
+            legacy_owner = allowed[0] if len(allowed) == 1 and history_scope is record_store.HistoryScope.ALL else ''
             shared = count_shared_legacy and len(allowed) > 1
             for record in update_registration.selected_question_records(
                     [path], statuses, identities_found, sources, legacy_owner, strict=sources is not None,
                     allowed_owners=(*allowed, staff.StaffId('')) if shared else allowed):
+                if not record.owner and history_scope is record_store.HistoryScope.CHECKOUT:
+                    continue
                 if shared and not record.owner:
                     for owner in allowed:
                         append(replace(record, owner=owner))

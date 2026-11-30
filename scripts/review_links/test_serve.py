@@ -13113,6 +13113,128 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertFalse(list_page.review_sources_current(sources.before_read))
         self.assertEqual(change_routing.routing_setting('review_links', key), 'new-owner')
 
+    @staticmethod
+    def studio_history_git(root: Path, *words: str) -> str:
+        return subprocess.run(
+            ['git', '-C', str(root), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+             '-c', 'commit.gpgsign=false', *words], check=True, capture_output=True, text=True).stdout.strip()
+
+    def studio_former_proposal(self) -> tuple[test_review_page.ReviewPageTests, str, str]:
+        case = self.review_fixture()
+        document = case.fixture.production
+        root = document.parent
+        git = partial(self.studio_history_git, root)
+        _ = git('init', '-b', 'main')
+        _ = git('add', '--', document.name)
+        _ = git('commit', '-m', 'Add the production document')
+        first = git('rev-parse', 'HEAD')
+        folder = root / 'former-proposals'
+        folder.mkdir()
+        proposal = folder / 'former.md'
+        owner = case.fixture.showrunner_id
+        _ = proposal.write_text('---\nstatus: open\ntags: [proposal]\nstage: backlog\n'
+                                + f'proposed_by: {owner}\ndate_created: 2026-11-01\n---\nKeep the former proposal.\n')
+        original = document.read_text()
+        _ = document.write_text(original + f'- **Proposals:** `{folder}`\n')
+        _ = git('commit', '-am', 'Declare the former store')
+        _ = document.write_text(original)
+        _ = git('commit', '-am', 'Use the default store')
+        return case, review_items.proposal_record_key(proposal), first
+
+    def test_studio_leaves_legacy_question_ownership_to_all_refs(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        question = record_store.default_question_folder(case.fixture.showrunner_id) / key.rsplit('/', 1)[-1]
+        text = question.read_text()
+        legacy = re.sub(r'^production_id: .*\n', '', text, flags=re.MULTILINE)
+        self.assertNotEqual(legacy, text)
+        _ = question.write_text(legacy)
+        members = staff.snapshot()
+        self.assertIn(key, {item.key for item in list_page.read_linked_reviews(case.root, members=members)})
+
+        root = case.fixture.temporary / 'other-owner'
+        root.mkdir()
+        document = root / 'other.md'
+        _ = fixture_member('showrunner', name='other-history-owner', doc=staff.LiveDoc(local_machine(), document))
+        git = partial(self.studio_history_git, root)
+        _ = git('init', '-b', 'main')
+        _ = document.write_text('# Other owner\n')
+        _ = git('add', '--', document.name)
+        _ = git('commit', '-m', 'Add the other owner')
+        _ = git('switch', '-c', 'former')
+        _ = document.write_text(f'- **Proposals:** `{question.parent}`\n')
+        _ = git('commit', '-am', 'Share the former Question store')
+        _ = git('switch', 'main')
+
+        keeper = fixture_member('producer', name='morty').id
+        item = the_list.add(keeper, 'Read the linked Question', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={})
+        item = the_list.link(keeper, item.id, (key,), source='nate')
+        members = staff.snapshot()
+        self.assertNotIn(key, {entry.key for entry in list_page.read_linked_reviews(case.root, members=members)})
+        cache = list_page.LinkedReviewCache()
+        self.assertNotIn(key, list_page.linked_reviews(case.root, members, list_page.LinkedReviewRead.FROM_DISK,
+                                                       (item,), disk_cache=cache))
+
+    def test_studio_refreshes_history_after_git_attributes_change(self) -> None:
+        case, key, _ = self.studio_former_proposal()
+        document = case.fixture.production
+        root = document.parent
+        paths = (root / '.git/info/attributes', root / '.gitattributes')
+        for path in paths:
+            _ = path.write_text('')
+        cache = list_page.LinkedReviewCache()
+        members = staff.snapshot()
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertIn(key, cache.read(case.root, members))
+                self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+                try:
+                    _ = path.write_text(f'{document.name} -diff\n')
+                    self.assertNotIn(key, cache.read(case.root, members))
+                finally:
+                    _ = path.write_text('')
+
+    def test_studio_refreshes_history_after_a_git_directory_link_moves(self) -> None:
+        case, key, first = self.studio_former_proposal()
+        root = case.fixture.production.parent
+        marker = root / '.git'
+        original = marker.rename(root / 'first-metadata')
+        alternate = shutil.copytree(original, root / 'second-metadata')
+        _ = (alternate / 'HEAD').write_text(first + '\n')
+        link = root / 'metadata'
+        link.symlink_to(original, target_is_directory=True)
+        _ = marker.write_text('gitdir: metadata\n')
+        cache = list_page.LinkedReviewCache()
+        members = staff.snapshot()
+        self.assertIn(key, cache.read(case.root, members))
+        self.assertIsInstance(cache.projection, list_page.LinkedReviewProjection)
+        link.unlink()
+        link.symlink_to(alternate, target_is_directory=True)
+        self.assertEqual(self.studio_history_git(root, 'rev-parse', 'HEAD'), first)
+        self.assertNotIn(key, cache.read(case.root, members))
+
+    def test_studio_reuses_a_missing_link_until_a_full_read_source_changes(self) -> None:
+        case, key, first = self.studio_former_proposal()
+        git = partial(self.studio_history_git, case.fixture.production.parent)
+        former = git('rev-parse', 'HEAD')
+        _ = git('update-ref', 'refs/heads/main', first)
+        keeper = fixture_member('producer', name='morty').id
+        item = the_list.add(keeper, 'Read the missing Proposal', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={})
+        item = the_list.link(keeper, item.id, (key,), source='nate')
+        cache = list_page.LinkedReviewCache()
+        members = staff.snapshot()
+        read = partial(list_page.linked_reviews, case.root, members, list_page.LinkedReviewRead.FROM_DISK,
+                       (item,), disk_cache=cache)
+        with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as scans:
+            self.assertNotIn(key, read())
+            self.assertNotIn(key, read())
+            self.assertEqual(scans.call_count, 2)
+            _ = git('update-ref', 'refs/heads/former', former)
+            self.assertIn(key, read())
+            self.assertEqual(scans.call_count, 3)
+
     def test_studio_git_history_ignores_unrelated_refs_and_checks_head(self) -> None:
         case = self.review_fixture()
         document = case.fixture.production

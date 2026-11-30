@@ -2431,8 +2431,11 @@ Studio uses the disk projection while the snapshot is partial.
 A missing key or stale source uses the full Review projection.
 The server reuses that projection while its files, folders, staff and time zone match.
 The source check tracks store discovery paths, folder aliases, and the exact reply proof for each submitted record.
-Studio caches history from each production checkout's HEAD and checks the files that resolve that revision.
+Studio caches history from each production checkout's HEAD.
+The source check tracks Git directory links and the attributes that affect the history patches.
+Only the full read can assign an owner to a legacy Question with no recorded owner.
 If a Question or Proposal link is missing, Studio also searches the other refs for that link.
+It remembers which links were missing while the sources of the full read still match.
 An incomplete projection uses the existing disk read and bypasses the cache.
 If a source changes during the read, the server returns the result and checks the sources again on the next request.
 
