@@ -61,7 +61,7 @@ from typing import Literal, TypedDict, NamedTuple, NotRequired, cast
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
-from scripts.accounts import accounts, moves, session_state
+from scripts.accounts import accounts, session_state
 from scripts.build_hold import override_guard
 from scripts.buildlog import repository as build_repository
 from scripts.herdr import herdr_types
@@ -805,59 +805,7 @@ def _restart_account(requested: str | None) -> restart.AllRestartAccounts | acco
     return accounts.NamedAccount(named.label, accounts.account_dir(named.label))
 
 
-def main(argv: list[str] | None = None) -> int:
-    arguments = sys.argv[1:] if argv is None else argv
-    if arguments[:1] == ["status"]:
-        return status_entry.main(arguments, usage=_usage)
-    if not arguments or arguments in (["help"], ["--help"], ["-h"]):
-        print(_usage(), end="")
-        return 0
-    if arguments[0] == set_model.LOCAL_COMMAND:
-        try:
-            return set_model.on_remote(arguments[1:])
-        except (OSError, ValueError, conf.Unusable) as error:
-            print(error)
-            return 2
-    if arguments == ["_unit-local"]:
-        return unit_local_command()
-    if arguments[:1] == ["_retire-showrunner"] and len(arguments) <= 2:
-        return retirement_showrunner_command(arguments[1:])
-    if arguments[:1] == ["_retire-production"] and (
-            len(arguments) == 2 or len(arguments) == 3 and arguments[2] == "--legacy"):
-        return retirement_production_command(staff.StaffId(arguments[1]), legacy=len(arguments) == 3)
-
-    if len(arguments) == 3 and arguments[0] == "_retired-origin-tip":
-        try:
-            tip = retired_origin_tip_at(Path(arguments[1]), arguments[2])
-            print(json.dumps(tip if isinstance(tip, str) else None))
-            return 0
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            print(str(error))
-            return 1
-    if len(arguments) == 3 and arguments[0] == "_retired-checkout-absent":
-        machine, path = arguments[1:]
-        try:
-            if not unit_machine_is_local(machine):
-                raise ValueError(f"checkout belongs to {machine}")
-            check_retired_checkout(staff.RemovedWorktree(machine, Path(path)))
-            return 0
-        except (OSError, ValueError, RetirementRefused) as error:
-            print(str(error))
-            return 1
-    if len(arguments) == 4 and arguments[0] == "_retired-copy-cleanup":
-        owner, token, machine = arguments[1:]
-        try:
-            request = staff.RetiredCopyCleanupRequest(staff.StaffId(owner), token, machine)
-            state = cleanup_retired_copies_here(request)
-            print(f"{COPY_CLEANUP_RESULT}{state.value}")
-            return 0
-        except (RetirementDeferred, *RETIREMENT_IO_ERRORS) as error:
-            print(error)
-            return 1
-    if len(arguments) == 2 and arguments[0] == "_retired-retry-journal":
-        return retry_retirement_journal_here(arguments[1])
-    if len(arguments) == 3 and arguments[0] == "_keep-workers-check":
-        return _remote_keep_workers_check(arguments[1], arguments[2])
+def _parse_command(arguments: list[str]) -> CommandLine:
     parser = argparse.ArgumentParser(prog="agents", usage=_usage().removeprefix("usage: ").rstrip())
     commands = parser.add_subparsers(prog=parser.prog, dest="command", required=True, metavar="COMMAND")
     command = commands.add_parser("stop")
@@ -938,7 +886,158 @@ def main(argv: list[str] | None = None) -> int:
     _ = command.add_argument("--proc-start", required=True)
     _ = command.add_argument("--who", required=True)
     _ = command.add_argument("--session", dest="account", required=True)
-    options = parser.parse_args(arguments, namespace=CommandLine())
+    return parser.parse_args(arguments, namespace=CommandLine())
+
+
+def _save_held_sessions(options: CommandLine) -> int:
+    record = staff.StaffSnapshot(())
+    rows: list[staff.StaffRow] = []
+    account = _restart_account(options.account)
+    scoped = bool(options.only) or not isinstance(account, restart.AllRestartAccounts)
+    try:
+        record = staff.initial_snapshot()
+        if options.only:
+            selection = restart.SelectedRestartRows(frozenset(row.id for reference in options.only.split(",")
+                if (row := record.by_member_reference(reference)) is not None))
+            reading = restart.live_rows(record, herdr.Herdr(herdr.shared_session()), save_tabs=True,
+                                     account=account, selection=selection)
+        else:
+            reading = restart.live_rows(record, herdr.Herdr(herdr.shared_session()), save_tabs=True, account=account)
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
+        print(f"restart: save anomaly: {error}", file=sys.stderr)
+    else:
+        rows = reading.rows
+        if not scoped:
+            restart.prune_live_rows(reading)
+        else:
+            for row in rows:
+                if restart.leaves_record(row, record) is not None:
+                    continue
+                try:
+                    with staff.row_operation(str(row.id)):
+                        shutdown_record.update(started=[], pending=[str(row.id)])
+                except staff.StaffRefused as error:
+                    print(f"restart: save anomaly: {error}", file=sys.stderr)
+    saved = "rows for restart" if scoped else "live row tabs"
+    print(f"saved {len(rows)} {saved} at {time.strftime('%H:%M')}", flush=True)
+    wait_for_workers(record)
+    return 0
+
+
+def _retire_member(options: CommandLine) -> int:
+    record = staff.initial_snapshot()
+    if (producer_lifecycle.pending_admission(options.session)
+            or producer_lifecycle.lookup(options.session, record) is not None):
+        return producer_lifecycle.retire(options.session, to=options.to)
+    if "/" not in options.session and not any(options.session in (row.name, row.id, row.current_session)
+               for row in record.all_rows) and producer_lifecycle.finish_removed(options.session, record):
+        return 0
+    if options.to:
+        raise ValueError("--to is only for producer retirement")
+    member = record.by_member_reference(options.session)
+    if member is None:
+        member = next((row for row in record.find(kind="showrunner") if row.name == options.session), None)
+        if member is not None:
+            units = [row for row in record.find(kind="unit") if row.name == member.name]
+            if units:
+                matches = [f"showrunner {member.name} ({member.id})"]
+                matches.extend(f"unit {record.qualified_name(row)} ({row.id})" for row in units)
+                raise ValueError(f"{member.name}: several staff rows match: {', '.join(matches)}. Use a staff ID.")
+    if member is not None and member.kind == "showrunner":
+        return retire_showrunner(member)
+    return retire_named_unit(options.session)
+
+
+def _stop_session(options: CommandLine) -> int:
+    record = staff.initial_snapshot()
+    session = options.session
+    row = _row_at_path(session, record) if "/" in session else None
+    if row is not None:
+        target = row
+        session = str(row.id)
+    else:
+        matches = [member for member in record.rows if member.name == session]
+        target = record.by_member_reference(session) or (matches[0] if len(matches) == 1 else None)
+        row = target or record.by_path(session)
+    if options.dry_run:
+        stop_target = stop_resume.stop_target(session)
+        if isinstance(stop_target, (stop_resume.SessionNotFound, stop_resume.StopFailed)):
+            return _result_code(stop_target)
+        if row is not None and row.kind in ("unit", "showrunner"):
+            for child in record.find(kind="worker", parent=row.id):
+                print(f"{child.name}: would stop")
+        print(f"{row.name if row is not None else session}: would stop")
+        return 0
+    unresolved = stop_resume.stop_unit_workers(row.id, record) if row is not None and row.kind in ("unit", "showrunner") else []
+    worker_was_stopped = (row is not None and row.kind == "worker" and isinstance(row.parent, staff.ReportsTo)
+        and isinstance(worker_panes.observe_worker(row.parent.id, row, record),
+                       (worker_panes.ClosedWorker, worker_panes.StoppedWorker)))
+    deadline = worker_lifecycle.effective_deadline()
+    result = (stop_resume.stop_producer(target.id, "agents stop ran", deadline=deadline)
+              if target is not None and target.kind == "producer" else stop_resume.stop(session, deadline=deadline))
+    if (worker_was_stopped and isinstance(result, stop_resume.NotRunning)
+            and row is not None and row.current_session == result.session_id):
+        try:
+            return _cancel_closed_worker_passes(row, result, deadline=deadline)
+        except recorder_state.OldRecorderState as error:
+            return _result_code(stop_resume.StopFailed(result.session_id, str(error)))
+    return max(_result_code(result), int(bool(unresolved)))
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments[:1] == ["status"]:
+        return status_entry.main(arguments, usage=_usage)
+    if not arguments or arguments in (["help"], ["--help"], ["-h"]):
+        print(_usage(), end="")
+        return 0
+    if arguments[0] == set_model.LOCAL_COMMAND:
+        try:
+            return set_model.on_remote(arguments[1:])
+        except (OSError, ValueError, conf.Unusable) as error:
+            print(error)
+            return 2
+    if arguments == ["_unit-local"]:
+        return unit_local_command()
+    if arguments[:1] == ["_retire-showrunner"] and len(arguments) <= 2:
+        return retirement_showrunner_command(arguments[1:])
+    if arguments[:1] == ["_retire-production"] and (
+            len(arguments) == 2 or len(arguments) == 3 and arguments[2] == "--legacy"):
+        return retirement_production_command(staff.StaffId(arguments[1]), legacy=len(arguments) == 3)
+
+    if len(arguments) == 3 and arguments[0] == "_retired-origin-tip":
+        try:
+            tip = retired_origin_tip_at(Path(arguments[1]), arguments[2])
+            print(json.dumps(tip if isinstance(tip, str) else None))
+            return 0
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(str(error))
+            return 1
+    if len(arguments) == 3 and arguments[0] == "_retired-checkout-absent":
+        machine, path = arguments[1:]
+        try:
+            if not unit_machine_is_local(machine):
+                raise ValueError(f"checkout belongs to {machine}")
+            check_retired_checkout(staff.RemovedWorktree(machine, Path(path)))
+            return 0
+        except (OSError, ValueError, RetirementRefused) as error:
+            print(str(error))
+            return 1
+    if len(arguments) == 4 and arguments[0] == "_retired-copy-cleanup":
+        owner, token, machine = arguments[1:]
+        try:
+            request = staff.RetiredCopyCleanupRequest(staff.StaffId(owner), token, machine)
+            state = cleanup_retired_copies_here(request)
+            print(f"{COPY_CLEANUP_RESULT}{state.value}")
+            return 0
+        except (RetirementDeferred, *RETIREMENT_IO_ERRORS) as error:
+            print(error)
+            return 1
+    if len(arguments) == 2 and arguments[0] == "_retired-retry-journal":
+        return retry_retirement_journal_here(arguments[1])
+    if len(arguments) == 3 and arguments[0] == "_keep-workers-check":
+        return _remote_keep_workers_check(arguments[1], arguments[2])
+    options = _parse_command(arguments)
     if options.command == set_model.COMMAND:
         try:
             return set_model.run(options.role, options.model, options.effort)
@@ -988,38 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(shutdown_record.read()))
             return 0
         if options.command == "held-sessions":
-            record = staff.StaffSnapshot(())
-            rows: list[staff.StaffRow] = []
-            account = _restart_account(options.account)
-            scoped = bool(options.only) or not isinstance(account, restart.AllRestartAccounts)
-            try:
-                record = staff.initial_snapshot()
-                if options.only:
-                    selection = restart.SelectedRestartRows(frozenset(row.id for reference in options.only.split(",")
-                        if (row := record.by_member_reference(reference)) is not None))
-                    reading = restart.live_rows(record, herdr.Herdr(herdr.shared_session()), save_tabs=True,
-                                             account=account, selection=selection)
-                else:
-                    reading = restart.live_rows(record, herdr.Herdr(herdr.shared_session()), save_tabs=True, account=account)
-            except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
-                print(f"restart: save anomaly: {error}", file=sys.stderr)
-            else:
-                rows = reading.rows
-                if not scoped:
-                    restart.prune_live_rows(reading)
-                else:
-                    for row in rows:
-                        if restart.leaves_record(row, record) is not None:
-                            continue
-                        try:
-                            with staff.row_operation(str(row.id)):
-                                shutdown_record.update(started=[], pending=[str(row.id)])
-                        except staff.StaffRefused as error:
-                            print(f"restart: save anomaly: {error}", file=sys.stderr)
-            saved = "rows for restart" if scoped else "live row tabs"
-            print(f"saved {len(rows)} {saved} at {time.strftime('%H:%M')}", flush=True)
-            wait_for_workers(record)
-            return 0
+            return _save_held_sessions(options)
         if options.command == "remote-control":
             result = remote_control.fix(options.session, options.pid, options.proc_start,
                                         options.who, options.account or "")
@@ -1033,62 +1101,10 @@ def main(argv: list[str] | None = None) -> int:
                 return producer_lifecycle.rename(options.old, options.new, rename_repair_displays)
             return rename_named_member(options.old, options.new, to_doc=options.to_doc, to_branch=options.to_branch)
         if options.command == "retire":
-            record = staff.initial_snapshot()
-            if (producer_lifecycle.pending_admission(options.session)
-                    or producer_lifecycle.lookup(options.session, record) is not None):
-                return producer_lifecycle.retire(options.session, to=options.to)
-            if "/" not in options.session and not any(options.session in (row.name, row.id, row.current_session)
-                       for row in record.all_rows) and producer_lifecycle.finish_removed(options.session, record):
-                return 0
-            if options.to:
-                raise ValueError("--to is only for producer retirement")
-            member = record.by_member_reference(options.session)
-            if member is None:
-                member = next((row for row in record.find(kind="showrunner") if row.name == options.session), None)
-                if member is not None:
-                    units = [row for row in record.find(kind="unit") if row.name == member.name]
-                    if units:
-                        matches = [f"showrunner {member.name} ({member.id})"]
-                        matches.extend(f"unit {record.qualified_name(row)} ({row.id})" for row in units)
-                        raise ValueError(f"{member.name}: several staff rows match: {', '.join(matches)}. Use a staff ID.")
-            if member is not None and member.kind == "showrunner":
-                return retire_showrunner(member)
-            return retire_named_unit(options.session)
+            return _retire_member(options)
         if options.command in ("pause", "exit", "resume"):
             return _lifecycle(options)
-        record = staff.initial_snapshot()
-        session = options.session
-        row = _row_at_path(session, record) if "/" in session else None
-        if row is not None:
-            target = row
-            session = str(row.id)
-        else:
-            matches = [member for member in record.rows if member.name == session]
-            target = record.by_member_reference(session) or (matches[0] if len(matches) == 1 else None)
-            row = target or record.by_path(session)
-        if options.dry_run:
-            stop_target = stop_resume.stop_target(session)
-            if isinstance(stop_target, (stop_resume.SessionNotFound, stop_resume.StopFailed)):
-                return _result_code(stop_target)
-            if row is not None and row.kind in ("unit", "showrunner"):
-                for child in record.find(kind="worker", parent=row.id):
-                    print(f"{child.name}: would stop")
-            print(f"{row.name if row is not None else session}: would stop")
-            return 0
-        unresolved = stop_resume.stop_unit_workers(row.id, record) if row is not None and row.kind in ("unit", "showrunner") else []
-        worker_was_stopped = (row is not None and row.kind == "worker" and isinstance(row.parent, staff.ReportsTo)
-            and isinstance(worker_panes.observe_worker(row.parent.id, row, record),
-                           (worker_panes.ClosedWorker, worker_panes.StoppedWorker)))
-        deadline = worker_lifecycle.effective_deadline()
-        result = (stop_resume.stop_producer(target.id, "agents stop ran", deadline=deadline)
-                  if target is not None and target.kind == "producer" else stop_resume.stop(session, deadline=deadline))
-        if (worker_was_stopped and isinstance(result, stop_resume.NotRunning)
-                and row is not None and row.current_session == result.session_id):
-            try:
-                return _cancel_closed_worker_passes(row, result, deadline=deadline)
-            except recorder_state.OldRecorderState as error:
-                return _result_code(stop_resume.StopFailed(result.session_id, str(error)))
-        return max(_result_code(result), int(bool(unresolved)))
+        return _stop_session(options)
     except herdr.RebootLockBusy as error:
         print(error, file=sys.stderr)
         return 1
