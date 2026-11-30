@@ -1126,6 +1126,41 @@ window.fetch=async (path,options={})=>{
 '''.replace('OWNER', json.dumps(OWNER.id)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_blocks_remove_clicks_in_hidden_details(self) -> None:
+        hidden = self.add("Review the earlier change", number=406, evidence="Check this inside the change of item 512.")
+        visible = self.add("Check a result", number=512)
+        with (patch.object(serve.ReviewLinksHandler, "do_POST", autospec=True,
+                           side_effect=serve.ReviewLinksHandler.do_POST) as post,
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "?q=512#sort=%23&dir=asc")
+            self.studio_review_check(r"""
+ const match=[...document.querySelectorAll('tbody tr')].find(row=>/512/.test(row.cells?.[0]?.innerText||''));
+ check(match?.closest('[data-list-item]')===row(406) && row(406).hidden && match.hidden,
+  'The text selector picks the hidden detail of item 406.');
+ const checkRemove=detail=>{
+  const button=detail.querySelector('button');
+  check(button.value==='remove','The first detail button is Remove.');
+  let clicks=0,submits=0,cancelled=false;
+  button.addEventListener('click',()=>clicks++);
+  button.form.addEventListener('submit',event=>{
+   submits++;cancelled=event.defaultPrevented;
+  });
+  button.click();
+  check(clicks===0 && submits===0,'The hidden Remove click never reaches the button or submits.');
+  button.form.requestSubmit(button);
+  check(submits===1 && cancelled,'The rendered form cancels submit before a List handler binds.');
+ };
+ checkRemove(match);
+ const collapsed=row(512).querySelector('[data-detail]');
+ check(!row(512).hidden && collapsed.hidden,'The matching item is visible with its detail closed.');
+ checkRemove(collapsed);
+ await paint();
+""")
+            post.assert_not_called()
+        self.assertEqual(the_list.load(MORTY.id, hidden.id), hidden)
+        self.assertEqual(the_list.load(MORTY.id, visible.id), visible)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_filter_chip_applies_words_before_the_search_timer_ends(self) -> None:
         _ = self.add("Deploy alpha", number=1)
         _ = self.add("Deploy beta", number=2)
@@ -1974,7 +2009,7 @@ window.fetch=()=>new Promise(resolve=>{
             return studio.split(f'data-number="{item.number}"', 1)[1].split('</tbody>', 1)[0]
 
         waiting = waiting_row()
-        self.assertIn('<form method="post" data-feedback-form>', waiting)
+        self.assertIn('<form method="post" data-feedback-form onsubmit="return false">', waiting)
         self.assertIn('data-send-receiver="morty" name="action" value="tell" disabled>Tell morty</button>', waiting)
         self.assertIn('<button name="action" value="top">Make top priority</button>'
                       + '<div class="list-parking-actions">', waiting)
@@ -11629,7 +11664,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             current = the_list.load(MORTY.id, identity)
             markup = (list_page.render(root, include_counts=False, status=status).decode() if full_page else
                       list_page.action_state(MORTY.id, current, status=status, include_detail=True).get("detail_html", ""))
-            feedback = markup.split('<form method="post" data-feedback-form>', 1)[1].split('</form>', 1)[0]
+            feedback = markup.split('<form method="post" data-feedback-form onsubmit="return false">', 1)[1].split('</form>', 1)[0]
             fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', feedback))
             button = re.search(r'<button[^>]+value="question"[^>]+>', feedback)
             assert button is not None

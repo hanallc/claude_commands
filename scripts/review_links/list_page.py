@@ -847,6 +847,7 @@ def repair_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, repaired:
 
 
 MARK_READ_CLOSES_QUESTION = "Mark read closes this question."
+FEEDBACK_FORM = '<form method="post" data-feedback-form onsubmit="return false"'
 
 
 def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapshot, parking_label: str,
@@ -865,7 +866,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
         signature = route.signature if route is not None else the_list.ListQuestionRoute.CURRENT
         tooltip = (f'aria-description="{MARK_READ_CLOSES_QUESTION}" '
                    if entry.item.question_kind is the_list.QuestionItemKind.FROM_NATE else "")
-        return (f'<form method="post" data-feedback-form data-question-read data-read-receiver="{receiver}">'
+        return (FEEDBACK_FORM + f' data-question-read data-read-receiver="{receiver}">'
                 + signed_form_fields(entry, secret, ask_signature=signature) + '<input type="hidden" name="until" value="">'
                 + review_page.words_field(field, "words", 4, maxlength=10000)
                 + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
@@ -912,7 +913,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     tell = page_frame.send_button("Tell", page_frame.SendTo(recipient_name),
                                   'name="action" value="tell" disabled', show_receiver=True)
     studio_question = ' data-studio-question' if entry.item.question_kind is not the_list.NoQuestionItem.ORDINARY else ''
-    return (f'<form method="post" data-feedback-form{studio_question}>' + hidden
+    return (FEEDBACK_FORM + studio_question + '>' + hidden
             + f'<p data-parked-detail{parked}>{note}</p>'
             + '<div class="list-actions">' + remove + read + top
             + f'<div class="list-parking-actions">{start_now}<button name="action" value="unpark" id="unpark-{key}"{parked}>Unpark</button>'
@@ -1437,7 +1438,7 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
     key = html.escape(entry.key.replace('/', '-'), quote=True)
     note = 'Parked until ' + parking_label if parking_label else ''
     read = '<button name="action" value="read">Mark read</button>' if unread else ''
-    return ('<form method="post" data-feedback-form data-waiting-actions>' + signed_form_fields(entry, secret)
+    return (FEEDBACK_FORM + ' data-waiting-actions>' + signed_form_fields(entry, secret)
             + '<input type="hidden" name="words"><input type="hidden" name="until">'
             + f'<p data-parked-detail{parked}>{note}</p>'
             + '<div class="list-actions">' + read + top
@@ -3822,6 +3823,9 @@ const chipFor=data=>{
   parked,data.unreadDelivery==='true',data.openQuestion==='true')];
 };
 let content=document.querySelector('[data-list]');
+function hiddenListControl(control){
+ return control.closest('[data-list-item][hidden],[data-list-item] [data-detail][hidden],[data-record-motion]');
+}
 /** @type {{item: HTMLTableSectionElement, latest: HTMLTableSectionElement, session: number, revision: string} | undefined} */
 let pendingStudioQuestionUpdate;
 const listAliases=new WeakMap();
@@ -5570,6 +5574,7 @@ function bindFeedbackForm(form,view=tableView){
   };
   form.addEventListener('submit',event=>{
    event.preventDefault();
+   if(hiddenListControl(form)) return;
    void submit(event.submitter);
   });
 }
@@ -6295,6 +6300,11 @@ function studioReviewCard(link,row){
  if(!key || (!marked && !JSON.parse(row.dataset.listReviewKeys).includes(key))) return;
  return new URL(reviewPagePath+'?'+new URLSearchParams({body:key,view:'card',from:studioCardSource}),location.href).href;
 }
+document.addEventListener('click',event=>{
+ if(!(event.target instanceof Element) || !hiddenListControl(event.target)) return;
+ event.preventDefault();
+ event.stopPropagation();
+},true);
 document.addEventListener('click',event=>{
  const link=event.target instanceof Element && event.target.closest('a[href]');
  if(!link || event.defaultPrevented || event.button!==0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
