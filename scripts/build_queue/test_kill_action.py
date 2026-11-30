@@ -1009,6 +1009,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         events = process_stop.CGROUP_ROOT / member_scope.parent.relative_to("/") / "cgroup.events"
         _ = events.write_text("populated 0\n")
         install_aws_fixture_settings(self.root)
+        _ = write_config_fixture(self.root / "user_zone.conf")
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
         folder = self.root / ("a" * 32)
         unit = cloud_gate.gate_unit(folder)
