@@ -30,18 +30,19 @@ from scripts.accounts import accounts
 from scripts.lib.state_home_test_support import isolate_state_home
 from scripts.herdr import herdr_types
 from scripts.agents import set_model, status_entry, test_stop_resume, worker_lifecycle
+from scripts.build_queue import admission_records
 from scripts.direct import progress_history
 from scripts.copies import copies
 from scripts.copies import remote_test_support
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.copies.copies_test_support import fake_remote_removal, publish_mirror
-from scripts.copies.remote_test_support import local_remote_transport
+from scripts.copies.remote_test_support import local_mirror_removal_transport
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.herdr.herdr import HerdrPlace
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib import (
     atomic_file, build_folder_lock, build_folders, build_copies, build_copies_test_support, conf, git_files, process_group, process_start,
-    socket_test_support, unit_runs,
+    unit_runs,
 )
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
@@ -50,18 +51,20 @@ from scripts.lib.git_test_support import fixture_git_environment as shared_fixtu
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.unit_runs_test_support import bind_private_run_roots
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import session_records, sessions, session_send
+from scripts.message import roster, session_records, sessions, session_send
 from scripts.message.sessions import SessionRecord
 from scripts.production import (
     unit_lookup, unit_move, staff, staff_test_support, unit_config, add_unit, completion_receipt, worker,
-    production_admission, production_doc, production_lifecycle, rename_unit_test_support, update_registration,
+    change_review, production_admission, production_doc, production_lifecycle, rename_unit_test_support, update_registration,
 )
+from scripts.production.change_review_test_support import pictured_changes
 from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production.add_showrunner_test_support import write_guard_proof
 from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT_FIELD
 from scripts.production.staff import StaffId
 from scripts.production.staff_test_support import (
     foreign_hostname,
+    stop_at_staff_write,
     fixture_member,
     fixture_unit_saved_name,
     fixture_worker,
@@ -72,11 +75,11 @@ from scripts.production.staff_test_support import (
 )
 from scripts.agents import shutdown, remote, stop_resume, restart, pane_record as staff_pane_record, pane_record, producer_transfer
 from scripts.agents.stop_results import StopResult
-from scripts.worktree import worktree_records, worktrees
+from scripts.worktree import worktree_links, worktree_records, worktrees
 
 from scripts.production import rename_test_support as support
 from scripts.production.rename_test_support import (
-    FAIL_GIT_MOVE_INDEX, NEW, OLD, ProductionRenameFixture, RenameDisplays, stop_at_staff_write,
+    FAIL_GIT_MOVE_INDEX, NEW, OLD, ProductionRenameFixture, RenameDisplays,
 )
 from scripts.production.rename_rerun_test_support import file_versions, final_files, saved_fixture
 from scripts.production.cli_fixture import invoke_cli
@@ -222,7 +225,7 @@ class AgentsUsageTests(unittest.TestCase):
         self.assertIn("pause NAME [--finish-step] [--keep-workers] --why TEXT", output)
         self.assertIn("pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT", output)
         self.assertIn("resume PRODUCER --resend-opening-prompt", output)
-        self.assertIn("clone NAME --as NEW", output)
+        self.assertIn("clone NAME NEW_NAME", output)
         self.assertIn("transfer NAME [--model MODEL --effort EFFORT]", output)
         self.assertIn("add-producer NAME [--model MODEL] [--effort EFFORT] [--job TEXT]", output)
         self.assertIn("set-model ROLE MODEL [EFFORT]", output)
@@ -286,18 +289,15 @@ runpy.run_path(sys.argv[0], run_name="__main__")
              "Example: agents set-model producers fable high", ()),
         )
         for command, usage, guidance, forbidden_text in cases:
-            with self.subTest(command=command):
-                result = subprocess.run(
-                    [sys.executable, str(Path(__file__).with_name("shutdown.py")), command, "--help"],
-                    capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
-                    env={**os.environ, "COLUMNS": "100"},
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stderr, "")
-                lines = [line for line in result.stdout.splitlines() if line]
+            # The script start is tested in test_help_option_prints_the_same_public_usage; this help runs in this process.
+            with self.subTest(command=command), mock.patch.dict(os.environ, {"COLUMNS": "100"}):
+                status, output, errors = self.invoke([command, "--help"])
+                self.assertEqual(status, 0, errors)
+                self.assertEqual(errors, "")
+                lines = [line for line in output.splitlines() if line]
                 self.assertEqual(lines[:2], [usage, guidance])
                 for forbidden in forbidden_text:
-                    self.assertNotIn(forbidden, result.stdout)
+                    self.assertNotIn(forbidden, output)
 
     def test_unknown_command_prints_usage_and_exits_two(self) -> None:
         status, output, errors = self.invoke(["unknown-command"])
@@ -392,7 +392,6 @@ names.repository_key_length=8
 names.suffix_characters=abcdefghijklmnopqrstuvwxyz0123456789_
 roots.system=/tmp
 roots.temporary=${TMPDIR}/builds
-roots.gate=/tmp
 roots.session=~/session
 roots.workspace=~/worktrees
 roots.scratch=~/scratch
@@ -508,6 +507,12 @@ stall_minutes=5
 # whole: 1..
 max_records=4096
 """,
+    "change_review": """\
+# text: nonempty path
+lists_directory=RENAME_FIXTURE/change-review
+# text: nonempty path
+review_links_directory=RENAME_FIXTURE/review-links
+""",
 }
 
 
@@ -519,13 +524,14 @@ def shutdown_fixture_configuration(root: Path) -> dict[str, str]:
         if not destination.exists():
             if stem == "copies":
                 content = content.replace("~/remote-mirrors", str(root / "remote-mirrors"))
+            elif stem == "change_review":
+                content = content.replace("RENAME_FIXTURE", str(root))
             _ = write_config_fixture(destination, content)
-    return {"CONF_DIR": str(root), "COPIES_CONFIG": str(root / "copies.conf"),
-            "BUILD_TARGETS_CONFIG": str(root / "build_targets.conf")}
+    return {"CONF_DIR": str(root)}
 
 
 def retirement_copies_environment(root: Path) -> dict[str, str]:
-    private = build_copies_test_support.private_copy_config(root)
+    private = build_copies_test_support.private_copy_config(root, configuration=root)
     return {**private.environment, "HOME": str(root), "SCRATCH_COPIES_ROOT": str(root / "copies")}
 
 
@@ -538,6 +544,8 @@ def write_pinned_fixture_setting(path: Path, overrides: str = "") -> int:
         return 0
     lines = content.splitlines()
     for assignment in overrides.splitlines():
+        if not assignment.strip() or assignment.lstrip().startswith("#"):
+            continue
         key, _, _ = assignment.partition("=")
         index = next(index for index, line in enumerate(lines) if line.startswith(key + "="))
         lines[index] = assignment
@@ -577,7 +585,6 @@ def setUpModule() -> None:
     _ = unittest.enterModuleContext(mock.patch.object(build_copies_test_support, "config_environment", shutdown_fixture_configuration))
     _ = unittest.enterModuleContext(mock.patch.object(rename_unit_test_support, "config_environment", shutdown_fixture_configuration))
     _ = unittest.enterModuleContext(mock.patch.object(remote_test_support, "copies_environment", retirement_copies_environment))
-    _ = unittest.enterModuleContext(mock.patch.object(socket_test_support, "config_environment", shutdown_fixture_configuration))
     _ = unittest.enterModuleContext(mock.patch.object(PaneWorld, "setup", setup_pinned_panes))
 
 def git(where: Path, *arguments: str) -> str:
@@ -1020,6 +1027,352 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.assertEqual(git(self.checkout, "rev-parse", branch), tip)
         self.assertEqual(git(self.root / "origin.git", "rev-parse", branch), tip)
 
+    def test_retired_record_removal_preserves_a_tree_kept_while_busy(self) -> None:
+        with copies.standing(str(self.unit_staff_id), self.checkout, copies.CommittedSource("HEAD")) as tree:
+            code, output = self.retire()
+            self.assertEqual(code, 0, output)
+            self.assertNotIn(": busy; held by ", output)
+            self.assert_slot_held(tree)
+        with mock.patch.object(copies, "remove_trees") as remove_trees:
+            code, output = self.retire("--remove-record")
+            self.assertEqual(code, 1, output)
+            self.assertIn(f"checkout {self.worktree} still exists", output)
+            self.assertIsInstance(self.unit_worktree(), staff.RemovedWorktree)
+            _ = git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
+            code, output = self.retire("--remove-record")
+        self.assertEqual(code, 0, output)
+        self.assertIn("retired record removed", output)
+        remove_trees.assert_not_called()
+        self.assertTrue(tree.exists())
+
+
+    def test_retired_record_removal_checks_each_branch_tip_and_preserves_refs(self) -> None:
+        cases = (
+            ("merged", ""),
+            ("absent", ""),
+            ("origin merge", ""),
+            ("squashed", ""),
+            ("local unmerged", "unmerged commits on alpha-branch (local)"),
+            ("origin unmerged", "unmerged commits on alpha-branch (origin)"),
+            ("local unreadable", "cannot read local branch alpha-branch"),
+            ("origin unreadable", "cannot read origin branch alpha-branch"),
+            ("local unmerged and origin unreadable", "unmerged commits on alpha-branch (local)"),
+            ("origin unmerged and local unreadable", "unmerged commits on alpha-branch (origin)"),
+            ("unrecorded", "the retired record has no branch"),
+            ("peer checkout remains", "still exists on mac"),
+            ("peer unreachable", "cannot reach mac"),
+            ("peer unmerged", "unmerged commits on alpha-branch (mac)"),
+            ("peer checkout record is missing", "no recorded repository for checkout"),
+            ("local checkout returns during liveness check", "still exists on"),
+            ("peer checkout returns during liveness check", "still exists on mac"),
+            ("peer checkout request changes the origin tip", "origin branch alpha-branch changed before record removal"),
+            ("origin changes during liveness check", "origin branch alpha-branch changed before record removal"),
+            ("local origin timeout keeps the rows", "Origin branch alpha-branch check did not finish in time"),
+            ("remote origin timeout keeps the rows", "Origin branch alpha-branch check did not finish in time"),
+            ("peer checkout timeout keeps the rows", "Checkout absence check did not finish in time"),
+            ("caller times out after record removal", ""),
+            ("caller loses SSH after record removal", ""),
+            ("caller receives invalid JSON after record removal", ""),
+            ("caller receives an invalid result after record removal", ""),
+            ("retry reaches the authority after record removal", ""),
+            ("record removal uses a ten second staff timeout", ""),
+        )
+        for scenario, refusal in cases:
+            with self.subTest(scenario=scenario):
+                case = RetireUnitTests()
+                case.setUp()
+                try:
+                    case.park_without_worktree()
+                    origin = case.root / "origin.git"
+                    ref = "refs/heads/alpha-branch"
+                    base = git(origin, "rev-parse", "main")
+                    tip = git(origin, "rev-parse", ref)
+                    checkout_returns = "checkout returns" in scenario
+                    missing_peer_record = scenario == "peer checkout record is missing"
+                    origin_changes_during_checkout = scenario == "peer checkout request changes the origin tip"
+                    unconfirmed_removal = scenario.startswith("caller ")
+                    already_removed = scenario == "retry reaches the authority after record removal"
+                    short_staff_timeout = scenario == "record removal uses a ten second staff timeout"
+                    slow_final_check = scenario.endswith("timeout keeps the rows")
+                    peer_checkout = scenario.startswith("peer") or scenario == "remote origin timeout keeps the rows"
+                    if peer_checkout:
+                        location = case.unit_worktree()
+                        assert isinstance(location, staff.RemovedWorktree)
+                        _ = staff.set_worktree(case.unit_staff_id, replace(location, machine="mac"), expected=location)
+                        if scenario == "peer checkout remains":
+                            case.worktree.mkdir()
+                        elif scenario == "peer unmerged":
+                            _ = git(case.checkout, "push", "-q", "origin", "main")
+                            peer = case.root / "mac-checkout"
+                            _ = git(case.root, "clone", "-q", "--branch", "alpha-branch", str(origin), str(peer))
+                            _ = (peer / "work.txt").write_text("Work only on the Mac\n")
+                            _ = git(peer, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                    "commit", "-qam", "Mac work")
+                            _ = git(case.checkout, "update-ref", "-d", ref, tip)
+                            _ = git(origin, "update-ref", "-d", ref, tip)
+                            worktrees.write_record(worktrees.new_record(
+                                case.worktree, "alpha-branch", peer, base, "alpha", "main"))
+                        elif checkout_returns or origin_changes_during_checkout or slow_final_check:
+                            worktrees.write_record(worktrees.new_record(
+                                case.worktree, "alpha-branch", case.checkout, base, "alpha", "main"))
+                        elif missing_peer_record:
+                            _ = git(case.checkout, "update-ref", "-d", ref, tip)
+                            _ = git(origin, "update-ref", "-d", ref, tip)
+                    if scenario == "merged":
+                        _ = git(case.checkout, "checkout", "alpha-branch")
+                    if scenario == "absent":
+                        _ = git(case.checkout, "update-ref", "-d", ref, tip)
+                        _ = git(origin, "update-ref", "-d", ref, tip)
+                        _ = git(origin, "update-ref", f"refs/heads/archive/{ref}", tip)
+                    if scenario == "origin merge":
+                        _ = git(case.checkout, "push", "-q", "origin", "main")
+                        _ = git(case.checkout, "reset", "--hard", base)
+                    if scenario == "squashed":
+                        _ = git(case.checkout, "reset", "--hard", base)
+                        _ = git(case.checkout, "merge", "--squash", "alpha-branch")
+                        _ = git(case.checkout, "commit", "-qm", "Squash alpha")
+                    if "local unmerged" in scenario:
+                        _ = git(case.checkout, "checkout", "alpha-branch")
+                        _ = (case.checkout / "work.txt").write_text("Unmerged local work\n")
+                        _ = git(case.checkout, "commit", "-qam", "Local work")
+                        _ = git(case.checkout, "checkout", "main")
+                    if "origin unmerged" in scenario:
+                        writer = case.root / "writer"
+                        _ = git(case.root, "clone", "-q", "--branch", "alpha-branch", str(origin), str(writer))
+                        _ = (writer / "work.txt").write_text("Unmerged origin work\n")
+                        _ = git(writer, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                "commit", "-qam", "Origin work")
+                        _ = git(writer, "push", "-q", "origin", "alpha-branch")
+                        _ = git(case.checkout, "remote", "set-url", "--push", "origin", str(case.root / "absent.git"))
+                    if "local unreadable" in scenario:
+                        write_text_atomic(case.checkout / ".git" / ref, "invalid reference\n")
+                    if scenario == "unrecorded":
+                        location = case.unit_worktree()
+                        assert isinstance(location, staff.RemovedWorktree)
+                        _ = staff.set_worktree(case.unit_staff_id, replace(location, branch=staff.BranchUnrecorded()),
+                                               expected=location)
+
+                    _ = git(case.checkout, "config", "fetch.prune", "true")
+                    _ = git(case.checkout, "update-ref", "refs/remotes/origin/stale", base)
+                    local_refs = git(case.checkout, "for-each-ref")
+                    origin_refs = git(origin, "for-each-ref")
+                    record = staff.snapshot()
+                    members = record.find(kind="worker", parent=case.unit_staff_id)
+                    staff.defer_retire((case.unit_staff_id,))
+                    _ = case.stop_session(DIRECTOR)
+                    _ = case.stop_session(SEAT)
+                    case.calls.clear()
+                    require_stopped = staff.require_stopped
+
+                    def change_origin() -> None:
+                        nonlocal origin_refs
+                        changed = git(origin, "commit-tree", "main^{tree}", "-p", tip, "-m", "New tip")
+                        _ = git(origin, "update-ref", ref, changed, tip)
+                        origin_refs = git(origin, "for-each-ref")
+
+                    def change_facts_after_stop_check(identity: staff.StaffId) -> None:
+                        require_stopped(identity)
+                        if identity == members[-1].id:
+                            if checkout_returns:
+                                case.worktree.mkdir()
+                            else:
+                                change_origin()
+
+                    def peer_request(args: list[str], stdin: str = "",
+                                     limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT, *,
+                                     propagate_timeout: bool = False) -> tuple[int, str]:
+                        del propagate_timeout
+                        result = case.remote_call(args, stdin=stdin, limit=limit)
+                        if origin_changes_during_checkout and args[0] == "_retired-checkout-absent":
+                            change_origin()
+                        return result
+
+                    def run(argv: list[str], cwd: Path | None = None, *,
+                            settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT
+                            ) -> subprocess.CompletedProcess[str]:
+                        if "origin unreadable" in scenario and argv[3:] == [
+                            "ls-remote", "--exit-code", "--heads", "origin", ref,
+                        ]:
+                            return subprocess.CompletedProcess(argv, 128, "", "origin is unavailable")
+                        return case.fake_run(argv, cwd=cwd, settings=settings)
+
+                    with ExitStack() as checks:
+                        _ = checks.enter_context(mock.patch.object(shutdown, "retirement_run", side_effect=run))
+                        if peer_checkout:
+                            if scenario == "peer unreachable":
+                                _ = checks.enter_context(mock.patch.object(shutdown, "run_remote", return_value=(255, "")))
+                            else:
+                                _ = checks.enter_context(mock.patch.object(shutdown, "run_remote", side_effect=peer_request))
+                        guess_clone = checks.enter_context(mock.patch.object(worktree_records, "main_checkout_for_word",
+                            return_value=case.checkout))
+                        if scenario.endswith("during liveness check"):
+                            _ = checks.enter_context(mock.patch.object(staff, "require_stopped",
+                                side_effect=change_facts_after_stop_check))
+                        if peer_checkout and (
+                            checkout_returns or origin_changes_during_checkout or slow_final_check
+                        ):
+                            _ = checks.enter_context(mock.patch.object(roster, "peer_snapshot",
+                                return_value=roster.Roster([], [])))
+                        if unconfirmed_removal or already_removed or short_staff_timeout:
+                            code, output = case.retire_through_authority(tip, scenario)
+                        elif slow_final_check:
+                            code, output = case.retire_with_slow_final_check(tip, scenario)
+                        else:
+                            code, output = case.retire("--remove-record")
+                    authority_refusal = (scenario.endswith("during liveness check") or origin_changes_during_checkout
+                                         or slow_final_check)
+                    expected_code = 2 if authority_refusal else int(bool(refusal))
+                    case.assertEqual(code, expected_code, output)
+                    if missing_peer_record:
+                        guess_clone.assert_not_called()
+                    confirmed = "staff record is absent" if unconfirmed_removal or already_removed else "retired record removed"
+                    case.assertIn(refusal or confirmed, output)
+                    if slow_final_check:
+                        case.assertIn(f"{refusal}. Run agents retire {case.unit_staff_id} --remove-record again.", output)
+                        case.assertNotIn("removal", output)
+                        case.assertNotIn("removed", output)
+                    if refusal.startswith("unmerged"):
+                        case.assertNotIn("cannot read", output)
+                    case.assertEqual(staff.by_id(case.unit_staff_id), record.by_id(case.unit_staff_id) if refusal else None)
+                    case.assertTrue(members)
+                    for member in members:
+                        case.assertEqual(staff.by_id(member.id), member if refusal else None)
+                    case.assertEqual(staff.snapshot().pending_retire, (case.unit_staff_id,) if refusal else ())
+                    case.assertEqual(git(case.checkout, "for-each-ref"), local_refs)
+                    case.assertEqual(git(origin, "for-each-ref"), origin_refs)
+                    case.assertEqual(case.worktree.exists(), scenario == "peer checkout remains" or checkout_returns)
+                    case.assertEqual(case.calls, [])
+                finally:
+                    case.doCleanups()
+
+        with self.subTest(scenario="unused staff id reports absence"):
+            unused = fixture_runtime_id("TEST-unused-retired-unit")
+            before = staff.snapshot().rows
+            with (mock.patch.object(shutdown, "run_remote", side_effect=self.remote_call),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                code = shutdown.main(["retire", unused, "--remove-record"])
+            self.assertEqual((code, output.getvalue(), errors.getvalue()),
+                             (0, f"{unused}: staff record is absent\n", ""))
+            self.assertEqual(staff.snapshot().rows, before)
+
+
+    def retire_with_slow_final_check(self, tip: str, scenario: str) -> tuple[int, str]:
+        _ = self.staff.staff_config(lock_seconds=2)
+        remove = staff.remove_retired_unit
+        run = subprocess.run
+        read_origin = shutdown.retired_origin_tip_at
+        read_peer = shutdown.run_remote
+        writers: list[subprocess.Popen[str]] = []
+        writer_id = fixture_runtime_id("other-staff-writer")
+        local_origin = scenario.startswith("local")
+        remote_origin = scenario.startswith("remote")
+        peer_command = "_retired-checkout-absent" if scenario.startswith("peer") else "_retired-origin-tip"
+        peer_limits: dict[str, float] = {}
+
+        def slow_reply(argv: list[str], *, timeout: float, **_options: object) -> subprocess.CompletedProcess[str]:
+            started = time.monotonic()
+            self.assertEqual(writers, [])
+            with self.staff.lock_notice(self.staff.staff_file.with_name("operation.lock")) as listener:
+                writer = self.staff.start_script(Path(staff.__file__), "ensure", "showrunner",
+                                                 "--name=other-writer", f"--runtime-id={writer_id}")
+                writers.append(writer)
+                self.staff.assert_operation_blocks(writer, listener)
+            _ = run([sys.executable, "-c", "import time; time.sleep(3)"],
+                    timeout=timeout - (time.monotonic() - started), check=True)
+            if local_origin:
+                output = f"{tip}\trefs/heads/alpha-branch\n"
+            else:
+                output = "rc=0\n" if scenario.startswith("peer") else f"{json.dumps(tip)}\nrc=0\n"
+            return subprocess.CompletedProcess(argv, 0, output, "")
+
+        def slow_origin(checkout: Path, branch: str) -> str | staff.OriginBranchAbsent:
+            with (mock.patch.object(subprocess, "run", side_effect=slow_reply),
+                  mock.patch.object(shutdown, "retirement_run", new=RUN_COMMAND)):
+                return read_origin(checkout, branch)
+
+        def slow_peer(args: list[str], stdin: str = "", limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT, *,
+                      propagate_timeout: bool = False) -> tuple[int, str]:
+            if args[0] in ("_retired-checkout-absent", "_retired-origin-tip") and limit["kind"] == "time limit":
+                peer_limits[args[0]] = limit["seconds"]
+            if args[0] != peer_command:
+                if args[0] == "_retired-checkout-absent":
+                    time.sleep(0.1)
+                return read_peer(args, stdin, limit)
+            with mock.patch.object(subprocess, "run", side_effect=slow_reply):
+                if propagate_timeout:
+                    return remote.run_remote(args, stdin, limit, propagate_timeout=True)
+                return remote.run_remote(args, stdin, limit)
+
+        def remove_on_authority(row: staff.StaffRow, origin: staff.RetiredUnitOrigin) -> staff.RetiredUnitRemoval:
+            if remote_origin:
+                origin = replace(origin, machine="mac")
+            return remove(row, origin)
+
+        check = (mock.patch.object(shutdown, "retired_origin_tip_at", side_effect=slow_origin) if local_origin
+                 else mock.patch.object(shutdown, "run_remote", side_effect=slow_peer))
+        with check, mock.patch.object(staff, "remove_retired_unit", side_effect=remove_on_authority):
+            code, output = self.retire("--remove-record")
+        self.assertEqual(len(writers), 1, output)
+        writer = writers[0]
+        written, errors = writer.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(writer.returncode, 0, written + errors)
+        self.assertIsNotNone(staff.by_current_session(writer_id))
+        if remote_origin:
+            self.assertLessEqual(peer_limits["_retired-origin-tip"], peer_limits["_retired-checkout-absent"] - 0.1)
+        return code, output
+
+
+    def retire_through_authority(self, tip: str, scenario: str) -> tuple[int, str]:
+        remove = staff.remove_retired_unit
+        short_timeout = scenario == "record removal uses a ten second staff timeout"
+
+        def authority_reply(argv: list[str], request: str) -> subprocess.CompletedProcess[str]:
+            with (mock.patch.object(staff, "is_owner", return_value=True),
+                  mock.patch.object(staff, "remove_retired_unit", new=remove),
+                  mock.patch.object(sys, "stdin", io.StringIO(request)),
+                  mock.patch.object(staff, "require_stopped"),
+                  mock.patch.object(shutdown, "retired_origin_tip_at", return_value=tip),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                code = staff.main(shlex.split(argv[-1])[2:])
+            return subprocess.CompletedProcess(argv, code, output.getvalue(), errors.getvalue())
+
+        def request(argv: list[str], *, input: str, timeout: float, **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(argv[:4], ["ssh", "-o", "BatchMode=yes", "natedev"])
+            self.assertEqual(timeout, 10.0 if short_timeout else 20.0)
+            reply = authority_reply(argv, input)
+            self.assertEqual(reply.returncode, 0, reply.stderr)
+            match scenario:
+                case "caller times out after record removal":
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                case "caller loses SSH after record removal":
+                    return subprocess.CompletedProcess(argv, 255, "", "Connection closed")
+                case "caller receives invalid JSON after record removal":
+                    return subprocess.CompletedProcess(argv, 0, "Incomplete reply", "")
+                case "caller receives an invalid result after record removal":
+                    return subprocess.CompletedProcess(argv, 0, "{}", "")
+                case "retry reaches the authority after record removal":
+                    return authority_reply(argv, input)
+                case _:
+                    return reply
+
+        def remove_through_authority(row: staff.StaffRow, origin: staff.RetiredUnitOrigin) -> staff.RetiredUnitRemoval:
+            with (mock.patch.object(staff, "is_owner", return_value=False),
+                  mock.patch.object(subprocess, "run", side_effect=request)):
+                return remove(row, origin)
+
+        if short_timeout:
+            _ = write_pinned_fixture_setting(conf.path("staff"), "remote_seconds=10")
+        with mock.patch.object(staff, "remove_retired_unit", side_effect=remove_through_authority):
+            code, output = self.retire("--remove-record")
+        if not scenario.startswith("caller "):
+            return code, output
+        self.assertEqual(code, 1, output)
+        self.assertIn(f"retired record removal result is not confirmed. Run agents retire {self.unit_staff_id} --remove-record again.", output)
+        self.assertIsNone(staff.by_id(self.unit_staff_id))
+        with mock.patch.object(shutdown, "run_remote", side_effect=self.remote_call):
+            return self.retire("--remove-record")
+
+
     def test_retirement_refuses_a_failed_worktree_scan_before_inspecting_git_files(self) -> None:
         def fail_scan(argv: list[str], cwd: Path | None = None, *,
                       settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT
@@ -1164,8 +1517,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.worktree = self.root / "alpha-wt"
         self.doc = self.checkout / "alpha-production.md"
         _ = self.doc.write_text(
-            "# Production\n\n- **Merge branch:** main\n"
-            + f"- **Showrunner checkout:** {self.checkout}\n- **Log:** log.md\n",
+            "# Production\n\n- **Merge branch:** main\n- **Log:** log.md\n",
             encoding="utf-8")
         _ = git(self.checkout, "add", "-A")
         _ = git(self.checkout, "commit", "-q", "-m", "production")
@@ -1192,7 +1544,6 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         config = shutdown_fixture_configuration(self.root)
         _ = self.limits()
         environment = retirement_copies_environment(self.root)
-        _ = (Path(environment["CONF_DIR"]) / "build_folders.conf").replace(self.root / "build_folders.conf")
         self.enterContext(mock.patch.dict(os.environ, {**config, **environment, "CONF_DIR": str(self.root)}))
         runs = self.root / "runs"
         self.run_folder = runs / "run-1"
@@ -1281,7 +1632,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.transcript(self.worktree)
 
     def transcript(self, cwd: Path) -> None:
-        folder = self.config / "projects" / unit_move.project_folder(str(cwd))
+        folder = self.config / "projects" / worktree_links.project_folder(cwd)
         folder.mkdir(parents=True, exist_ok=True)
         _ = (folder / f"{DIRECTOR}.jsonl").write_text(json.dumps({"entrypoint": "cli", "cwd": str(cwd)}) + "\n")
 
@@ -1318,8 +1669,9 @@ class RetireUnitTests(ShutdownRepositoryFixture):
             code = shutdown.main(["retire", str(self.unit_staff_id), *arguments])
         return code, output.getvalue()
 
-    def remote_call(self, args: list[str], stdin: str = "", limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT) -> tuple[int, str]:
-        del limit
+    def remote_call(self, args: list[str], stdin: str = "", limit: remote.RemoteCallLimit = remote.STANDARD_TIME_LIMIT, *,
+                    propagate_timeout: bool = False) -> tuple[int, str]:
+        del limit, propagate_timeout
         output = io.StringIO()
         receiver = "mac"
         row = staff.by_id(self.unit_staff_id)
@@ -1957,7 +2309,7 @@ fi
                           mock.patch.object(copies, "remove_trees", wraps=copies.remove_trees) as trees,
                           mock.patch.object(shutdown, "retirement_holds", wraps=shutdown.retirement_holds) as holds):
                         if failure == "copy":
-                            trees.side_effect = copies.CopyError("TEST copy removal failed")
+                            trees.side_effect = admission_records.CopyError("TEST copy removal failed")
                         if failure in ("ssh", "answer"):
                             ssh.side_effect = None
                             ssh.return_value = (255, "") if failure == "ssh" else (0, "unreadable answer")
@@ -2029,7 +2381,7 @@ fi
 
     def outside_director(self) -> Path:
         self.claude = []
-        old = self.config / "projects" / unit_move.project_folder(str(self.worktree)) / f"{DIRECTOR}.jsonl"
+        old = self.config / "projects" / worktree_links.project_folder(self.worktree) / f"{DIRECTOR}.jsonl"
         old.unlink()
         folder = self.root / "original-checkout"
         self.transcript(folder)
@@ -2037,7 +2389,7 @@ fi
 
     def test_retirement_keeps_the_transcript_in_its_original_folder(self) -> None:
         folder = self.outside_director()
-        transcript = self.config / "projects" / unit_move.project_folder(str(folder)) / f"{DIRECTOR}.jsonl"
+        transcript = self.config / "projects" / worktree_links.project_folder(folder) / f"{DIRECTOR}.jsonl"
         old = self.root / "old-checkout"
         _ = transcript.write_text("\n".join(json.dumps({"cwd": str(cwd)})
                                             for cwd in (old, old, folder, folder)) + "\n")
@@ -2115,12 +2467,13 @@ fi
     def test_retirement_removes_an_idle_remote_mirror_through_the_remote_command(self) -> None:
         mirror = copies.RemoteMirror(str(self.unit_staff_id), copies.SelectedRepository("hana"), "mac",
                                      str(self.root / "mirrors/alpha"), "alpha-session")
-        with local_remote_transport(self.root):
+        with local_mirror_removal_transport(self.root):
+            _ = write_config_fixture(self.root / ".claude/config/mac_test.conf", "mirror_root=~/mirrors\n")
             self.assertEqual(publish_mirror(mirror), 0)
             code, output = self.retire()
         self.assertEqual(code, 0, output)
-        self.assertFalse(Path(mirror.path).exists())
-        self.assertFalse(copies.remote_record_path(mirror).exists())
+        self.assertFalse(Path(mirror.path).exists(), output)
+        self.assertFalse(copies.remote_record_path(mirror).exists(), output)
 
 @final
 class ResumeUnitTests(ShutdownRepositoryFixture):
@@ -2279,8 +2632,7 @@ class ResumeUnitTests(ShutdownRepositoryFixture):
             _ = git(self.checkout, "config", *setting)
         self.worktree = self.root / "alpha-wt"
         self.doc = self.checkout / "alpha-production.md"
-        _ = self.doc.write_text("# Production\n\n- **Merge branch:** main\n"
-                                + f"- **Showrunner checkout:** {self.checkout}\n- **Log:** log.md\n", encoding="utf-8")
+        _ = self.doc.write_text("# Production\n\n- **Merge branch:** main\n- **Log:** log.md\n", encoding="utf-8")
         _ = git(self.checkout, "add", "-A")
         _ = git(self.checkout, "commit", "-q", "-m", "production")
         _ = git(self.checkout, "push", "-q", "origin", "main")
@@ -2338,7 +2690,7 @@ class ResumeUnitTests(ShutdownRepositoryFixture):
 
     def transcript(self, config: Path, cwd: Path | None = None) -> None:
         cwd = self.worktree if cwd is None else cwd
-        folder = config / "projects" / unit_move.project_folder(str(cwd))
+        folder = config / "projects" / worktree_links.project_folder(cwd)
         folder.mkdir(parents=True, exist_ok=True)
         _ = (folder / f"{DIRECTOR}.jsonl").write_text(json.dumps({"entrypoint": "cli", "cwd": str(cwd)}) + "\n", encoding="utf-8")
 
@@ -2714,7 +3066,7 @@ class ResumeUnitTests(ShutdownRepositoryFixture):
                 self.assertEqual(self.doc.read_bytes(), before)
 
     def test_parked_session_survives_newer_worker_transcripts(self) -> None:
-        older = self.configs[0] / "projects" / unit_move.project_folder(str(self.worktree)) / "older.jsonl"
+        older = self.configs[0] / "projects" / worktree_links.project_folder(self.worktree) / "older.jsonl"
         _ = older.write_text(json.dumps({"entrypoint": "cli", "cwd": str(self.worktree)}) + "\n")
         os.utime(older, (1, 1))
         worker = older.with_name("worker.jsonl")
@@ -2754,7 +3106,7 @@ class ResumeUnitTests(ShutdownRepositoryFixture):
         self.assertTrue(self.worktree.is_dir())
 
     def test_renamed_transcript_keeps_the_staff_resume_folder(self) -> None:
-        transcript = self.configs[0] / "projects" / unit_move.project_folder(str(self.worktree)) / f"{DIRECTOR}.jsonl"
+        transcript = self.configs[0] / "projects" / worktree_links.project_folder(self.worktree) / f"{DIRECTOR}.jsonl"
         old = self.root / "alpha-old-wt"
         _ = transcript.write_text("\n".join(json.dumps({"cwd": str(cwd)})
                                             for cwd in (old, old, self.worktree, self.worktree)) + "\n")
@@ -2766,7 +3118,7 @@ class ResumeUnitTests(ShutdownRepositoryFixture):
         self.assertEqual(len(self.calls), 1)
 
     def test_resume_ignores_the_transcript_folder_and_recorded_cwd(self) -> None:
-        transcript = self.configs[0] / "projects" / unit_move.project_folder(str(self.worktree)) / f"{DIRECTOR}.jsonl"
+        transcript = self.configs[0] / "projects" / worktree_links.project_folder(self.worktree) / f"{DIRECTOR}.jsonl"
         _ = transcript.write_text(json.dumps({"cwd": str(self.root / "alpha-old-wt")}) + "\n")
         before = transcript.read_bytes(), transcript.stat().st_mtime_ns
         self.assert_resumed(*self.resume())
@@ -3408,11 +3760,9 @@ class ProductionRenameTests(support.ProductionRenameFixture):
             with excludes.open("a", encoding="utf-8") as output:
                 for path in (source, log):
                     _ = output.write(f"\n/{path.relative_to(self.checkout).as_posix()}\n")
-            self.write(source, legacy.read_text().replace(
-                f"- **Showrunner checkout:** `{self.checkout}`",
-                f"- **Showrunner checkout:** `{integration}`\n"
-                + f"- **Repository:** `{self.checkout}`\n"
-                + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`"))
+            self.write(source, legacy.read_text()
+                       + f"- **Repository:** `{self.checkout}`\n"
+                       + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`\n")
             if form == "migrated":
                 production_admission.record_verified_move(read_production(owner), source)
             owner = staff.set_doc(owner.id, staff.LiveDoc(machine, source))
@@ -3483,7 +3833,10 @@ class ProductionRenameTests(support.ProductionRenameFixture):
                 _ = staff.set_doc(owner.id, rejected)
             self.assertEqual(staff.by_id(owner.id), renamed)
         uncaptured = fixture_member("showrunner", name="uncaptured", doc=staff.LiveDoc(machine, unrelated))
-        with self.assertRaisesRegex(Refusal, GUARD_READY_FILE):
+        # Without an inventory, a legacy document with no receipt is told to capture one, not to prove the guard.
+        captured = form in ("legacy", "migrated")
+        refusal = GUARD_READY_FILE if captured else f"no admission receipt.+--staff-id {uncaptured.id}"
+        with self.assertRaisesRegex(Refusal, refusal):
             production_admission.require_admission(read_production(uncaptured))
 
     def check_rename_refuses_without_receipt(self, owner: staff.StaffRow, destination: Path) -> None:
@@ -3525,11 +3878,103 @@ class ProductionRenameTests(support.ProductionRenameFixture):
 
     def test_bare_showrunner_name_renames_the_showrunner_and_keeps_its_id(self) -> None:
         row = self.production_row()
-        row = staff.rename(row.id, "tools")
-        self.assert_success(self.run_command("tools", NEW))
+        row = staff.rename(row.id, "old-pr")
+        _ = self.git("branch", "-m", "old-provision")
+        result = self.run_command("old-pr", NEW)
+        self.assert_success(result)
+        self.assertNotIn("Suggested", result.stdout)
         self.assertEqual(staff.by_id(row.id), replace(row, name=NEW))
         self.assertTrue(self.doc.is_file())
         self.assertFalse(self.new_doc.exists())
+        self.assertEqual(self.git("branch", "--show-current"), "old-provision")
+
+    def test_showrunner_rename_suggests_a_document_and_branch_before_writes(self) -> None:
+        row = self.production_row()
+        before = self.file_versions()
+        result = self.run_rename()
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        document, branch, command = result.stdout.splitlines()
+        self.assertEqual(document, f"Suggested document {self.new_doc}")
+        self.assertEqual(branch, f"Suggested branch {NEW}")
+        self.assertEqual(shlex.split(command), ["agents", "rename", OLD, NEW, "--to-doc", str(self.new_doc),
+                                                "--to-branch", NEW])
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertEqual(self.file_versions(), before)
+
+        self.assert_success(self.run_command(*shlex.split(command)[2:]))
+        self.assertEqual(staff.by_id(row.id), replace(row, name=NEW, doc=replace(row.doc, path=self.new_doc)))
+        self.assertFalse(self.doc.exists())
+        self.assertTrue(self.new_doc.is_file())
+        self.assertEqual(self.git("branch", "--show-current"), NEW)
+        self.assertEqual(self.git("branch", "--list", OLD), "")
+
+    def test_showrunner_rename_suggests_the_live_integration_branch(self) -> None:
+        _ = self.git("switch", "-c", "main")
+        integration = self.root / "integration"
+        branch = "merge-notes_notes.noteshare"
+        _ = self.git("worktree", "add", "-b", branch, str(integration))
+        source = self.doc.with_name("shared production-live.md")
+        self.write(source, self.production_doc().replace(f"`{OLD}`", f"`{branch}`")
+                   + f"- **{MERGE_CHECKOUT_FIELD}:** `{self.checkout}`\n")
+        row = fixture_member("showrunner", name="notes", doc=staff.LiveDoc(remote.local_machine(), source))
+        before = self.file_versions()
+
+        result = self.run_command(str(row.id), NEW)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        document, branch_line, command = result.stdout.splitlines()
+        self.assertEqual(document, f"Suggested document {source}")
+        self.assertEqual(branch_line, "Suggested branch merge-new_new.noteshare")
+        self.assertEqual(shlex.split(command), ["agents", "rename", row.id, NEW, "--to-doc", str(source),
+                                                "--to-branch", "merge-new_new.noteshare"])
+        self.assertEqual(staff.by_id(row.id), row)
+        self.assertEqual(self.file_versions(), before)
+
+    def test_showrunner_rename_carries_the_list_and_its_next_number(self) -> None:
+        self.check_review_list_rename("move")
+
+    def test_showrunner_rename_joins_two_review_lists(self) -> None:
+        self.check_review_list_rename("join")
+
+    def test_showrunner_rename_without_a_review_list_keeps_the_folder_empty(self) -> None:
+        self.check_review_list_rename("absent")
+
+    def check_review_list_rename(self, action: str) -> None:
+        folder = self.root / "change-review"
+        folder.mkdir()
+        environment = {"CHANGE_REVIEW_DIR": str(folder), "REVIEW_LINKS_ROOT": str(self.root / "review-links"),
+                       "NEXT_STATE_DIR": str(self.root / "next"), "SCRATCH_HOLDS": str(self.root / "holds.json")}
+        with mock.patch.dict(os.environ, {**self.env, **environment}, clear=True):
+            source = change_review.list_file(OLD)
+            target = change_review.list_file(NEW)
+            before = change_review.skeleton(source, self.doc, change_review.today()).replace(
+                "\n\n## Reviewed", "\n| C20 | Kept change | 2026-11-01 | Read it |\n\n## Reviewed")
+            if action != "absent":
+                _ = source.write_text(before)
+            if action == "join":
+                _ = target.write_text(change_review.skeleton(target, self.doc, change_review.today()).replace(
+                    "\n\n## Reviewed", "\n| C1 | Joined change | 2026-11-01 | Read it |\n\n## Reviewed"))
+            _ = self.doc.write_text(self.doc.read_text() + f"\n- **Change review:** `{source}`\n")
+            self.assert_success(self.run_command(OLD, NEW, "--to-doc", str(self.doc), "--to-branch", OLD,
+                                                 **environment))
+            self.assertFalse(source.exists())
+            if action == "absent":
+                self.assertEqual(list(folder.iterdir()), [])
+                return
+            content = target.read_text()
+            self.assertIn(f"showrunner: {NEW}\n", content)
+            self.assertIn(f"# {NEW} showrunner: changes to review\n", content)
+            self.assertIn("| C20 | Kept change |", content)
+            recovered = list(folder.glob(source.name + ".backup-*"))
+            if action == "join":
+                self.assertIn("| C21 | Joined change |", content)
+                self.assertEqual([path.read_text() for path in recovered], [before])
+            else:
+                self.assertEqual(recovered, [])
+            record = staff.snapshot()
+            self.assertEqual(change_review.list_path(self.doc, record=record), target)
+            rows = change_review.append_rows(target, pictured_changes([change_review.Visible("Next", "Read", "See")]),
+                                             change_review.today(), "", self.doc, record=record)
+            self.assertEqual([change_review.row_id(row) for row in rows], ["C22" if action == "join" else "C21"])
 
     def test_taken_staff_name_refuses_before_sources_change(self) -> None:
         _ = fixture_member("showrunner", name=NEW)
@@ -3717,7 +4162,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         displays.pane = displays.tab = displays.workspace = OLD
         with (displays.installed(), mock.patch.object(sessions, "running_session", return_value=True),
               mock.patch.object(session_records, "running_session", return_value=True)):
-            self.assert_success(self.run_rename())
+            self.assert_success(self.run_command(OLD, NEW, "--to-doc", str(self.doc), "--to-branch", branch))
         self.assertEqual(staff.by_id(row.id), replace(row, name=NEW))
         self.assertEqual((displays.pane, displays.tab, displays.workspace), (NEW,) * 3)
         self.assertEqual(json.loads(path.read_text())["name"], NEW)
@@ -3773,7 +4218,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         displays = support.RenameDisplays(row)
         displays.pane = displays.tab = displays.workspace = OLD
         with displays.installed():
-            self.assert_success(self.run_rename())
+            self.assert_success(self.run_command(OLD, NEW, "--to-doc", str(self.doc), "--to-branch", OLD))
             before = self.file_versions()
             commands = list(displays.commands)
             result = self.run_rename()
@@ -3815,7 +4260,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
                  for path in (listed, pin, aggregate, watch, lock, job, run)}
         displays = support.RenameDisplays(row)
         with displays.installed():
-            self.assert_success(self.run_rename())
+            self.assert_success(self.run_command(OLD, NEW, "--to-doc", str(self.doc), "--to-branch", OLD))
         self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in fixed}, fixed)
         self.assertEqual(json.loads(pin.read_text()), question)
         self.assertEqual(json.loads(aggregate.read_text()), {"current": "C1", "source": "change-old"})
@@ -3905,7 +4350,13 @@ class ProductionRenameBranchTests(support.ProductionRenameFixture):
         _ = self.git("push", "origin", "merge-main")
         tip = self.git("rev-parse", "HEAD")
         document = self.doc.read_bytes(), self.doc.stat().st_mtime_ns
-        self.assert_success(self.run_rename())
+        suggestion = self.run_rename()
+        self.assertEqual(suggestion.returncode, 3, suggestion.stdout + suggestion.stderr)
+        self.assertIn(f"Suggested document {self.new_doc}\n", suggestion.stdout)
+        self.assertIn("Suggested branch merge-main\n", suggestion.stdout)
+        owner = next(row for row in staff.find(kind="showrunner") if row.name == OLD)
+        _ = staff.rename(owner.id, "legacy")
+        self.assert_success(self.run_command("legacy", NEW))
         self.assertEqual(self.git("branch", "--show-current"), "merge-main")
         self.assertEqual(self.git("for-each-ref", "--format=%(refname)", f"refs/heads/{NEW}"), "")
         self.assertEqual(self.git("ls-remote", "origin", f"refs/heads/{NEW}"), "")
@@ -3921,20 +4372,23 @@ class ProductionRenameBranchTests(support.ProductionRenameFixture):
 class ProductionRenameRerunTests(ProductionRenameFixture):
     def test_rename_rerun(self) -> None:
         self.env.update(GIT_AUTHOR_DATE="2026-10-29T12:00:00Z", GIT_COMMITTER_DATE="2026-10-29T12:00:00Z")
+        owner = next(row for row in staff.find(kind="showrunner") if row.name == OLD)
+        _ = staff.rename(owner.id, "legacy")
+        rename = ("legacy", NEW)
         with saved_fixture(self.root) as restore:
-            self.assert_success(self.run_rename())
+            self.assert_success(self.run_command(*rename))
             expected = self.outcome()
             for after in (False, True):
                 with self.subTest(after=after):
                     restore()
 
                     with stop_at_staff_write("rename", after=after):
-                        failed = self.run_rename()
+                        failed = self.run_command(*rename)
                     self.assertNotEqual(failed.returncode, 0)
                     self.assertIn("stopped at staff step", failed.stderr)
-                    self.assert_success(self.run_rename())
+                    self.assert_success(self.run_command(*rename))
                     self.assertEqual(self.outcome(), expected)
-                    finished = self.run_rename()
+                    finished = self.run_command(*rename)
                     self.assert_success(finished)
                     self.assertIn("unchanged", finished.stdout)
                     self.assertEqual(self.outcome(), expected)
@@ -4167,7 +4621,6 @@ class UnitRenameTests(UnitRenameFixture):
         output = build_root / "origin/alpha"
         self.write(output / "director/artifact", "director")
         self.write(output / "review/artifact", "review")
-        self.env["COPIES_CONFIG"] = str(Path(self.env["CONF_DIR"]) / "copies.conf")
         with mock.patch.dict(os.environ, self.env, clear=True):
             with build_copies.take_copy(self.checkout, "HEAD", showrunner="demo", unit="alpha",
                                        work="rename", purpose="fixture") as copy:
@@ -4240,21 +4693,15 @@ class UnitRenameTests(UnitRenameFixture):
         for checkout in (destination, moved_review):
             self.assertEqual((checkout / "target").readlink(), new_output / checkout.name)
             self.assertEqual((checkout / "target/artifact").read_text(), checkout.name)
-        new_internal = destination.with_name(internal.name)
-        self.assertEqual(alias.readlink(), new_internal)
-        self.assertEqual(new_internal.readlink(), destination)
-        self.assertEqual(alias.resolve(), destination)
+        self.assertFalse(os.path.lexists(destination.with_name(internal.name)))
+        self.assertEqual(alias.readlink(), internal)
         self.assertFalse((new_output / "1").exists())
         self.assertFalse((new_output / copy_lock.name).exists())
         self.assertEqual(git_files.at(copy.path).git_dir, copy_git)
         with mock.patch.dict(os.environ, self.env):
             self.assertEqual(worktree_records.read_record(worktree_records.record_file(destination)).branch, "gamma-director")
-            journal = worktrees.read_move(worktrees.move_file(alias))
-            self.assertEqual((journal.move.new, journal.move.unit), (new_internal, "gamma"))
-            self.assertFalse(worktrees.move_file(internal).exists())
-            journal = worktrees.read_move(worktrees.move_file(new_internal))
-            self.assertEqual((journal.move.old, journal.move.new), (new_internal, destination))
-            self.assertEqual(journal.stage, worktrees.MoveStage.PLANNED)
+            self.assertEqual(worktree_records.resolve_saved_path(internal), destination)
+            self.assertEqual(worktree_records.resolve_saved_path(alias), destination)
             self.assertEqual(worktrees.worktree_output(destination),
                              worktrees.output_record("origin", "gamma", "director"))
             self.assertFalse(worktree_records.record_file(source).exists())
@@ -4639,7 +5086,6 @@ class UnitRenameTests(UnitRenameFixture):
                         self.write(document, document.read_text() + "\n".join((
                             "", "## Production Context", "",
                             f"- **Merge branch:** `{final_branch}`",
-                            f"- **Showrunner checkout:** `{destination}`",
                             "- **Log:** `production.log`", "",
                         )))
                         content = document.read_bytes()

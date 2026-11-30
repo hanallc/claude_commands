@@ -78,6 +78,8 @@ class DemoteShowrunnerTests(StaffTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
+        # The fixture files live in a temporary folder; no test reads their durability on disk.
+        _ = self.enterContext(mock.patch.object(os, "fsync", return_value=None))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **fixture_git_environment(self.root), "GIT_CONFIG_SYSTEM": os.devnull,
         }, clear=True)))
@@ -91,9 +93,9 @@ class DemoteShowrunnerTests(StaffTestCase):
         for args in (("init", "-q", "-b", "main"), ("config", "user.email", "test@example.invalid"),
                      ("config", "user.name", "test"), ("config", "commit.gpgsign", "false")):
             _ = self.git(*args)
-        for path, text in ((self.doc, self.document(self.checkout) +
+        for path, text in ((self.doc, self.document() +
                             "\n## Units\n\n| Unit | Owns |\n| --- | --- |\n| existing | retained |\n"),
-                           (self.child_doc, self.document(self.child_tree, self.child_branch) +
+                           (self.child_doc, self.document(self.child_branch) +
                             ("- **Kind:** style\n" if self.style else "")), (self.plan, "# Unit plan\n")):
             write_text_atomic(path, text)
         _ = self.git("add", ".")
@@ -127,8 +129,8 @@ class DemoteShowrunnerTests(StaffTestCase):
         _ = self.enterContext(mock.patch.object(update_registration.QuestionStaff, "read", side_effect=self.question_staff))
 
     @staticmethod
-    def document(checkout: Path, branch: str = "main") -> str:
-        return f"# Production\n\n> **Status: PRODUCTION — running.**\n\n- **Merge branch:** {branch}\n- **Showrunner checkout:** {checkout}\n- **Log:** log.md\n"
+    def document(branch: str = "main") -> str:
+        return f"# Production\n\n> **Status: PRODUCTION — running.**\n\n- **Merge branch:** {branch}\n- **Log:** log.md\n"
 
     def git(self, *args: str) -> str:
         return subprocess.run(["git", "-C", str(self.checkout), *args], capture_output=True, text=True, check=True).stdout.strip()
@@ -230,7 +232,7 @@ class DemoteShowrunnerTests(StaffTestCase):
             _ = self.fixture_notifier(["new", f"showrunner-{row.id}", "--every", "15",
                                       "--to", f"session:{row.current_session}", "--command", "fixture"])
         other_doc = self.checkout / "other-production.md"
-        write_text_atomic(other_doc, self.document(self.checkout))
+        write_text_atomic(other_doc, self.document())
         other = self.root / "notifier" / f"showrunner-{self.parent.id}"
         unchanged = {path: path.read_bytes() for path in (*files[1:], other_doc, *other.iterdir())}
         before = int(self.git("-C", str(self.child_tree), "rev-list", "--count", "HEAD"))
@@ -384,7 +386,11 @@ class DemoteShowrunnerTests(StaffTestCase):
         self.assertEqual(self.events, ["detach", "timer", "stop", "start", "place"])
 
     def test_name_only_without_a_plan_reports_one_refusal_line(self) -> None:
-        self.child_doc = self.checkout / "child.md"
+        self.child_doc = self.checkout / "child-production-live.md"
+        write_text_atomic(self.child_doc,
+                          self.document(self.child_branch) + f"- **{MERGE_CHECKOUT_FIELD}:** {self.checkout}\n")
+        with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as excluded:
+            _ = excluded.write(f"\n/{self.child_doc.name}\n")
         _ = staff.set_doc(self.child.id, staff.LiveDoc(remote.local_machine(), self.child_doc))
         with redirect_stderr(io.StringIO()) as errors:
             code = demote.main([self.child_name, "--check"])
@@ -647,9 +653,7 @@ class DemoteShowrunnerTests(StaffTestCase):
                     parent_live = self.checkout / "parent-production-live.md"
                     child_live = self.checkout / "child-production-live.md"
                     write_text_atomic(parent_live, parent_text.replace(
-                        "- **Merge branch:** main", "- **Merge branch:** parent-integration").replace(
-                        f"- **Showrunner checkout:** {self.checkout}",
-                        f"- **Showrunner checkout:** {integration}")
+                        "- **Merge branch:** main", "- **Merge branch:** parent-integration")
                         + f"- **{MERGE_CHECKOUT_FIELD}:** {self.checkout}\n")
                     write_text_atomic(child_live, child_text.replace("- **Log:** log.md", "- **Log:** child.log")
                         + f"- **{MERGE_CHECKOUT_FIELD}:** {self.checkout}\n")

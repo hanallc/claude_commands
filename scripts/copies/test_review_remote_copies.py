@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 import fcntl
 import io
@@ -23,20 +23,19 @@ import unittest
 from unittest import mock
 
 from scripts.build_hold.owning_session import NoOwningSession
-from scripts.build_queue import admission_client, admission_wire as wire, execution_identity, placement
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.copies.copies_test_support import mirror_arguments, publish_mirror
-from scripts.copies.remote_test_support import local_remote_transport, warm_claim_servers
+from scripts.copies.remote_test_support import local_remote_transport, own_cgroup_process_scan, warm_claim_servers
 from scripts.lint import sweep, tmp_sweep
 from scripts.lib import build_folders, conf, scratch
 from scripts.lib import process_start as process_identity
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.fork_test_support import ForkChildren
-from scripts.lib.process_group import send_process_group
+from scripts.lib.process_group import open_descendant_pidfd, send_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, write_config_fixture
 from scripts.mac_test import eligibility, offload
@@ -87,9 +86,13 @@ class RemoteEntryTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(local_remote_transport(self.root))
         private = private_copy_config(self.root)
-        self.enterContext(mock.patch.dict(os.environ, private.environment))
+        self.enterContext(mock.patch.dict(os.environ, {
+            **private.environment,
+            "BUILD_TARGETS_STATE_DIR": str(self.root / "build-targets"),
+        }))
         self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         self.enterContext(warm_claim_servers())
+        self.enterContext(own_cgroup_process_scan())
         _ = self.enterContext(mock.patch("scripts.mac_test.offload", offload))
         self.source = self.root / "checkout"
         self.source_seed.copy_to(self.source, self.root / "origin.git")
@@ -98,6 +101,33 @@ class RemoteEntryTests(unittest.TestCase):
     def mirror_record(self, owner: str = "alpha", path: Path | None = None) -> copies.RemoteMirror:
         return copies.RemoteMirror(owner, copies.SelectedRepository("repository"), "host",
                                    str(self.mirror if path is None else path), "holder-session")
+
+    def test_legacy_mirror_removal_respects_the_shared_floor_lease(self) -> None:
+        _ = write_config_fixture(conf.path("mac_test"), "mirror_root=~/mirrors\n")
+        self.assertEqual(self.mirror.parent, Path.home() / "mirrors")
+        mirror = self.mirror_record()
+        self.assertEqual(publish_mirror(mirror), 0)
+        args = mirror_arguments(mirror, "mirror-remove")
+        with (build_folders.mac_mirror_hold(self.mirror, build_folders.MacMirrorHold.SHARED),
+              self.assertRaisesRegex(copies.CopyError, "busy")):
+            _ = copies.mirror_remove(args)
+        self.assertTrue(self.mirror.is_dir())
+        self.assertEqual(copies.mirror_remove(args), 0)
+        self.assertFalse(self.mirror.exists())
+
+    def test_direct_mac_receive_recovers_a_pending_removal_under_its_own_hold(self) -> None:
+        _ = write_config_fixture(conf.path("mac_test"), "mirror_root=~/mirrors\n")
+        original = self.mirror_record()
+        self.assertEqual(publish_mirror(original), 0)
+        _ = (self.mirror / "old-payload").write_text("old content")
+        authority = floor_claims.removal_authority_path(self.mirror)
+        write_text_atomic(authority, (self.mirror / floor_claims.MIRROR_RECORD).read_text())
+        receive = mirror_arguments(replace(original, owner="beta", session="beta-session"), "mirror-receive")
+        # No wrapper passed a lease down, so the receiver upgrades the shared hold it took itself.
+        with mock.patch.dict(os.environ, {floor_claims.MIRROR_LEASE_FDS: ""}):
+            self.assertEqual(copies.mirror_run(receive), 0)
+        self.assertFalse(authority.exists())
+        self.assertFalse((self.mirror / "old-payload").exists())
 
     def test_idle_removal_exempts_its_lease_and_keeps_a_busy_sibling(self) -> None:
         mine = self.mirror_record()
@@ -537,10 +567,10 @@ assert Path(sys.argv[1]).read_text() == 'complete replacement'
                 original = self.mirror_record(path=self.mirror.parent / "slot-1")
                 authority = self.interrupt_mirror_removal(original, moment)
                 tree = Path(original.path)
-                with self.admission(free_gib=0) as (controller, config, request):
+                with self.admission() as (controller, config, request):
                     def receive(current: offload.ProcessController, settings: eligibility.OffloadConfig,
                                 selected: offload.OffloadRequest,
-                                repository: eligibility.KnownRepository) -> offload.CopiedTree:
+                                repository: eligibility.KnownRepository) -> offload.TreeCopyFailed:
                         self.assertIs(current, controller)
                         self.assertEqual(settings.host, config.host)
                         mirror = offload.request_mirror(settings, selected, repository)
@@ -549,10 +579,11 @@ assert Path(sys.argv[1]).read_text() == 'complete replacement'
                                         str(tree / "source.txt")]
                         self.assertEqual(copies.mirror_run(args), 0)
                         self.assertFalse(authority.exists())
-                        return offload.CopiedTree(offload.KnownTreeKey("tree"))
+                        return offload.TreeCopyFailed("The copy stopped after mirror receive")
 
-                    with mock.patch.object(offload, "copy_tree_with_key", side_effect=receive):
+                    with mock.patch.object(offload, "copy_tree_with_key", side_effect=receive) as copy:
                         result = offload.run_offload(controller, config, request, 0)
+                    copy.assert_called_once()
                 self.assertIsInstance(result, offload.DeclinedMacRun)
                 expected_owner = "alpha"
                 self.assertEqual(json.loads((tree / ".copy-record.json").read_text())["owner"], expected_owner)
@@ -657,24 +688,33 @@ assert Path(sys.argv[1]).read_text() == 'complete replacement'
             with self.subTest(moment=moment):
                 original = self.mirror_record(path=self.mirror.parent / "slot-1")
                 _ = self.interrupt_mirror_removal(original, moment)
-                with self.admission(free_gib=0) as (controller, config, request):
+                with self.admission() as (controller, config, request):
                     def receive(current: offload.ProcessController, settings: eligibility.OffloadConfig,
                                 selected: offload.OffloadRequest,
-                                repository: eligibility.KnownRepository) -> offload.CopiedTree:
+                                repository: eligibility.KnownRepository) -> offload.TreeCopyFailed:
                         self.assertIs(current, controller)
                         mirror = offload.request_mirror(settings, selected, repository)
                         args = mirror_arguments(mirror, "mirror-receive")
                         self.assertEqual(copies.mirror_run(args), 0)
-                        return offload.CopiedTree(offload.KnownTreeKey("tree"))
+                        return offload.TreeCopyFailed("The copy stopped after mirror receive")
 
-                    with mock.patch.object(offload, "copy_tree_with_key", side_effect=receive):
+                    with mock.patch.object(offload, "copy_tree_with_key", side_effect=receive) as copy:
                         result = offload.run_offload(controller, config, request, 0)
+                    copy.assert_called_once()
                 self.assertIsInstance(result, offload.DeclinedMacRun)
                 self.assertEqual(copies.owned_remote_mirrors("alpha"), [original])
                 self.assertEqual(copies.owned_remote_mirrors("new-owner"), [])
                 self.remove_trees_through_cli("alpha")
                 self.assertFalse(Path(original.path).exists())
                 self.assertEqual(copies.owned_remote_mirrors("alpha"), [])
+
+    def reported_pid(self, output: TextIO, label: str) -> int:
+        for line in output:
+            if line.startswith(label + " "):
+                pid = int(line.split()[1])
+                self.assertGreater(pid, 0)
+                return pid
+        self.fail(f"The fixture did not report {label}")
 
     def test_slot_shell_child_keeps_the_lease_after_both_parents_end(self) -> None:
         mirror = self.mirror_record()
@@ -684,67 +724,58 @@ assert Path(sys.argv[1]).read_text() == 'complete replacement'
         lint.parent.mkdir(parents=True)
         _ = lint.write_text("#!/bin/bash\n(cd /; exec sleep 600) &\nprintf 'SHELL %s\\n' \"$$\"\nprintf 'CHILD %s\\n' \"$!\"\nwait\n")
         lint.chmod(0o755)
-        exports = self.root / "exports"
-        _ = exports.write_text("export HOME=" + shlex.quote(str(tool_home)) + "\n")
         program = '''
-from pathlib import Path
-import os, sys
-from unittest import mock
+import os
+import subprocess
+import sys
 from scripts.mac_test import linux_runner
-root, exports = Path(sys.argv[1]), Path(sys.argv[2])
 print('RUNNER', os.getpid(), flush=True)
-values = dict(kinds='test', devshell='default', shell_cache='cache', shell_timeout_s='1',
-              build_budget_gib='20', target_budget_gib='10', free_floor_gib='1', abandoned_session_minutes='1')
-with (mock.patch.object(linux_runner, 'prepare_shell', return_value=linux_runner.ShellEnvironment('key', exports, exports)),
-      mock.patch.object(linux_runner, 'output_free_bytes', return_value=100 * 1024**3),
-      mock.patch.object(linux_runner, 'trim_build_folder', return_value=0)):
-    linux_runner.execute_slot(root, values, 'repository', 'nextest', (), 'call', 'tree')
+subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.execution_descriptors())
 '''
         command = [sys.executable, str(Path(copies.__file__)), "mirror-use", "--path", mirror.path,
                    "--owner", mirror.owner, "--repository", mirror.repository.name,
-                   "--session", mirror.session, "--", sys.executable, "-c", program, mirror.path, str(exports)]
+                   "--session", mirror.session, "--", sys.executable, "-c", program, str(lint)]
         owner: subprocess.Popen[str] = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                  start_new_session=True)
-        runner, shell, child = 0, 0, 0
-        try:
-            if owner.stdout is None:
-                self.fail("The owner has no output stream")
-            output = cast(TextIO, owner.stdout)
-            while True:
-                line = output.readline()
-                if not line:
-                    break
-                if line.startswith("RUNNER "):
-                    runner = int(line.split()[1])
-                if line.startswith("SHELL "):
-                    shell = int(line.split()[1])
-                if line.startswith("CHILD "):
-                    child = int(line.split()[1])
-                    break
-            self.assertGreater(runner, 0)
-            self.assertGreater(child, 0)
-            owner.terminate()
+        with ExitStack() as descriptors:
             try:
-                _ = owner.wait(timeout=TEST_HANG_GUARD_SECS)
-            except subprocess.TimeoutExpired:
-                self.fail(f"owner {owner.pid} did not exit after SIGTERM")
-            for pid in (runner, shell):
-                descriptor = os.pidfd_open(pid)
+                if owner.stdout is None:
+                    self.fail("The owner has no output stream")
+                output = cast(TextIO, owner.stdout)
+                runner = self.reported_pid(output, "RUNNER")
+                shell = self.reported_pid(output, "SHELL")
+                child = self.reported_pid(output, "CHILD")
+                self.assertGreater(runner, 0)
+                self.assertGreater(child, 0)
+                runner_end = open_descendant_pidfd(runner)
+                _ = descriptors.callback(os.close, runner_end)
+                shell_end = open_descendant_pidfd(shell)
+                _ = descriptors.callback(os.close, shell_end)
+                child_end = open_descendant_pidfd(child)
+                _ = descriptors.callback(os.close, child_end)
                 try:
-                    os.kill(pid, signal.SIGKILL)
-                    self.assertTrue(select.select([descriptor], [], [], TEST_HANG_GUARD_SECS)[0],
-                                    f"process {pid} did not exit after SIGKILL")
+                    owner.terminate()
+                    try:
+                        _ = owner.wait(timeout=TEST_HANG_GUARD_SECS)
+                    except subprocess.TimeoutExpired:
+                        self.fail(f"owner {owner.pid} did not exit after SIGTERM")
+                    for pid, descriptor in ((runner, runner_end), (shell, shell_end)):
+                        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                        self.assertTrue(select.select([descriptor], [], [], TEST_HANG_GUARD_SECS)[0],
+                                        f"process {pid} did not exit after SIGKILL")
+                    with self.assertRaisesRegex(copies.CopyError, "holder-session"):
+                        _ = copies.mirror_remove(mirror_arguments(mirror, "mirror-remove"))
+                    self.assertTrue((self.mirror / ".copy-record.json").exists())
                 finally:
-                    os.close(descriptor)
-            with self.assertRaisesRegex(copies.CopyError, "holder-session"):
-                _ = copies.mirror_remove(mirror_arguments(mirror, "mirror-remove"))
-            self.assertTrue((self.mirror / ".copy-record.json").exists())
-        finally:
-            send_process_group(owner.pid, signal.SIGKILL)
-            try:
-                _ = owner.communicate(timeout=TEST_HANG_GUARD_SECS)
-            except subprocess.TimeoutExpired:
-                self.fail(f"owner {owner.pid} did not close its output and exit after SIGKILL")
+                    with suppress(ProcessLookupError):
+                        signal.pidfd_send_signal(child_end, signal.SIGKILL)
+            finally:
+                if owner.poll() is None:
+                    send_process_group(owner.pid, signal.SIGKILL)
+                try:
+                    _ = owner.communicate(timeout=TEST_HANG_GUARD_SECS)
+                except subprocess.TimeoutExpired:
+                    self.fail(f"owner {owner.pid} did not close its output and exit after cleanup")
 
     def test_workspace_repairs_a_stale_lock_and_a_damaged_index(self) -> None:
         for damaged in (False, True):
@@ -770,21 +801,23 @@ with (mock.patch.object(linux_runner, 'prepare_shell', return_value=linux_runner
             eligibility.OffloadConfig, offload.OffloadRequest]]:
         settings = self.root / "target.conf"
         _ = write_config_fixture(settings, "offload=on\n", template="mac_test")
-        target = target_config.SshTarget("linux", "linux", settings)
+        target = target_config.SshTarget("mac", "macos", settings)
         config = eligibility.OffloadConfig(True, eligibility.SshConnectionSettings("host", 1, 1, UNREACHABLE_WAIT_FIXTURE_SECONDS),
                                       1, 1, 1, "1", {"mirror_busy_backoff_s": "120"})
         request = offload.OffloadRequest(self.source, "package", "call", offload.NO_RESULT_FILE, (),
-                                        target="linux", owner="new-owner", holder_session="new-session")
+                                        target="mac", owner="new-owner", holder_session="new-session")
         controller = offload.ProcessController()
+        mirror = claim_state.mac_repository_identity(str(self.source))
+        assert isinstance(mirror, claim_state.ResolvedMacMirror), mirror
 
         def claim(arguments: Sequence[str], attempt: offload.LocalClaimAttempt) -> None:
             args = mac_test.parser().parse_args(list(arguments[2:]), namespace=mac_test.CliArguments())
             output = io.StringIO()
             with redirect_stdout(output):
                 status = mac_test.command_claim(args, mac_test.state_paths(args.target))
-            attempt.answer = offload.read_claim_answer(offload.CommandOutput(status, output.getvalue(), ""))
-            if status in (0, 13):
-                controller.claim_identity = claim_state.reply_claim_identity(output.getvalue())
+            reply = offload.CommandOutput(status, output.getvalue(), "")
+            attempt.answer = offload.read_claim_answer(reply)
+            _ = controller.accept_claim_reply(reply)
 
         def release(current: offload.ProcessController, name: str) -> None:
             self.assertIs(current, controller)
@@ -808,18 +841,16 @@ with (mock.patch.object(linux_runner, 'prepare_shell', return_value=linux_runner
 
         def mirror_path(repository: eligibility.KnownRepository, target: str = "mac", slot: int = 1) -> str:
             self.assertEqual(repository.name, "repository")
-            self.assertEqual(target, "linux")
+            self.assertEqual(target, "mac")
             return str(self.mirror.parent / f"slot-{slot}")
 
         with (
             mock.patch.object(eligibility, "mac_step_eligibility", return_value=eligibility.KnownRepository("repository")),
-            mock.patch.object(offload, "trusted_linux_source", return_value=True),
+            mock.patch.object(claim_state, "mac_repository_identity", return_value=replace(mirror, mirror_name="repository")),
             mock.patch.object(target_config, "configured_ssh_target", return_value=target),
             mock.patch.object(offload, "remote_mirror", side_effect=mirror_path),
-            mock.patch.object(mac_test, "target_claim_scope", return_value=mac_test.RepositoryScope("repository", "key")),
             mock.patch.object(mac_test, "start_claim_watcher"),
             mock.patch.object(controller, "complete_claim", side_effect=claim),
-            mock.patch.object(offload, "expected_linux_parity", return_value={}),
             mock.patch.object(offload, "copy_tracked_scripts", return_value=True),
             mock.patch.object(offload, "copy_tree_with_key", return_value=offload.CopiedTree(offload.KnownTreeKey("tree"))),
             mock.patch.object(offload, "probe_mac", return_value=offload.ProbeSnapshot(free_gib, "host")),
@@ -839,61 +870,12 @@ with (mock.patch.object(linux_runner, 'prepare_shell', return_value=linux_runner
         with (self.admission() as (controller, config, request), copies.remote_lease(first),
               mock.patch.object(offload, "write_mirror_busy") as record_busy):
             result = offload.run_offload(controller, config, request, 0)
-            record_busy.assert_called_once_with(config, "repository", "linux")
+            record_busy.assert_called_once_with(config, "repository", "mac")
         self.assertIsInstance(result, offload.BusyMacDecline)
         self.assertEqual(copies.owned_remote_mirrors("new-owner"), [])
         for mirror in (first, second):
             self.assertEqual(copies.owned_remote_mirrors(mirror.owner), [mirror])
             self.assertEqual(json.loads((Path(mirror.path) / ".copy-record.json").read_text())["owner"], mirror.owner)
-
-    def test_saved_linux_assignment_adopts_the_second_mirror_while_the_first_is_leased(self) -> None:
-        first = self.mirror_record("first-owner", self.mirror.parent / "slot-1")
-        second = self.mirror_record("second-owner", self.mirror.parent / "slot-2")
-        self.assertEqual(publish_mirror(first), 0)
-        self.assertEqual(publish_mirror(second), 0)
-        pid = os.getpid()
-        start = process_identity.process_start(pid)
-        assert isinstance(start, process_identity.Started)
-        session = NoOwningSession()
-        scope = claim_state.RepositoryScope("repository", "key")
-        destination = placement.PlacementDestination("ssh", "linux", second.host, scope, 2)
-        assignment = placement.PlacementAssignment("episode", "attempt", destination,
-            execution_identity.SourceKeyKnown("tree"), placement.SubmittingOwner("natedev", pid, start.start), session, 0)
-        identity = claim_state.ClaimIdentity(execution_identity.assigned_claim_id(assignment.episode, assignment.attempt),
-                                             assignment.episode, assignment.attempt)
-        reference = placement.ProviderClaimReference("ssh", "linux", scope, identity.claim_id,
-                                                     identity.episode, identity.attempt)
-        command_claim = mac_test.command_claim
-
-        def claim_with_mirror_lease(args: mac_test.CliArguments, paths: claim_state.StatePaths) -> int:
-            self.assertEqual(args.from_pid, pid)
-            with self.assertRaisesRegex(copies.BusyRemoteMirror, "slot-2: busy"), copies.remote_lease(second):
-                self.fail("The runner must hold the mirror lease before it adopts the claim.")
-            return command_claim(args, paths)
-
-        with (self.admission() as (controller, config, request), copies.remote_lease(first),
-              mock.patch.object(admission_client, "consume_permission",
-                                return_value=wire.FirstAuthorization(assignment, reference)) as consume):
-            paths = claim_state.state_paths("linux")
-            args = mac_test.CliArguments()
-            args.pid, args.target, args.worktree = pid, "linux", str(request.repo_root)
-            self.assertEqual(mac_test.command_claim(args, paths, watch_claim=False, assignment=assignment), 0)
-            saved, = claim_state.read_claims(paths)
-            legacy = saved.path.with_name(saved.path.stem + ".slot-2.json")
-            _ = saved.path.rename(legacy)
-            request = replace(request, placement=offload.AssignedOffloadRequest(assignment),
-                              admission=offload.MacClaimFromWait(pid, identity, session))
-            with mock.patch.object(mac_test, "command_claim", side_effect=claim_with_mirror_lease) as adopt:
-                result = offload.run_offload(controller, config, request, 0)
-            adopt.assert_called_once()
-            consume.assert_called_once()
-            self.assertFalse(legacy.exists())
-        self.assertIsInstance(result, offload.PassedOnTarget)
-        self.assertEqual(controller.attempt_evidence.slot, 2)
-        self.assertEqual(copies.owned_remote_mirrors("first-owner"), [first])
-        self.assertEqual([record.path for record in copies.owned_remote_mirrors("new-owner")], [second.path])
-        self.assertEqual(json.loads((Path(first.path) / ".copy-record.json").read_text())["owner"], "first-owner")
-        self.assertEqual(json.loads((Path(second.path) / ".copy-record.json").read_text())["owner"], "new-owner")
 
     def test_busy_refusal_names_the_session_from_the_unit_owner_chain(self) -> None:
         run = self.root / "unit-run"
@@ -938,10 +920,46 @@ with (mock.patch.object(linux_runner, 'prepare_shell', return_value=linux_runner
         self.assertEqual(publish_mirror(second), 0)
         with self.admission() as (controller, config, request):
             result = offload.run_offload(controller, config, request, 0)
-        self.assertIsInstance(result, offload.PassedOnTarget)
+        self.assertIsInstance(result, offload.PassedOnMac)
         self.assertEqual(copies.owned_remote_mirrors("second-owner"), [second])
         self.assertEqual([record.path for record in copies.owned_remote_mirrors("new-owner")], [first.path])
         self.assertEqual(json.loads((Path(second.path) / ".copy-record.json").read_text())["owner"], "second-owner")
+
+    def test_mac_adopts_a_wait_claim_after_leasing_its_mirror(self) -> None:
+        selected = self.mirror_record("selected-owner", self.mirror.parent / "slot-1")
+        unused = self.mirror_record("unused-owner", self.mirror.parent / "slot-2")
+        self.assertEqual(publish_mirror(selected), 0)
+        self.assertEqual(publish_mirror(unused), 0)
+        with self.admission() as (controller, config, request), copies.remote_lease(unused):
+            paths = mac_test.state_paths("mac")
+            session = NoOwningSession()
+            args = mac_test.CliArguments()
+            args.pid, args.target = os.getpid(), "mac"
+            args.repo_root, args.package = str(request.repo_root), request.package
+            args.settings = str(self.root / "target.conf")
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(mac_test.command_claim_wait(args, paths, session=session), 0)
+            reserved, = claim_state.read_claims(paths)
+            identity = claim_state.claim_identity(reserved.record)
+            request = replace(request, admission=offload.MacClaimFromWait(args.pid, identity, session))
+            complete = controller.complete_claim
+
+            def adopt(arguments: Sequence[str], attempt: offload.LocalClaimAttempt) -> None:
+                self.assertEqual(arguments[arguments.index("--from-pid") + 1], str(args.pid))
+                with self.assertRaises(copies.BusyRemoteMirror), copies.remote_lease(selected):
+                    self.fail("Claim adoption must hold the selected mirror lease.")
+                complete(arguments, attempt)
+
+            with mock.patch.object(controller, "complete_claim", side_effect=adopt) as adoption:
+                result = offload.run_offload(controller, config, request, 0)
+            adoption.assert_called_once()
+            self.assertEqual(claim_state.read_claims(paths), ())
+        self.assertIsInstance(result, offload.PassedOnMac)
+        self.assertEqual(controller.attempt_evidence.slot, 1)
+        self.assertEqual(copies.owned_remote_mirrors("unused-owner"), [unused])
+        self.assertEqual([record.path for record in copies.owned_remote_mirrors("new-owner")], [selected.path])
+        self.assertEqual(json.loads((Path(unused.path) / ".copy-record.json").read_text())["owner"], unused.owner)
+        self.assertEqual(json.loads((Path(selected.path) / ".copy-record.json").read_text())["owner"], "new-owner")
 
     def test_refresh_keeps_the_owner_until_the_selected_run_starts(self) -> None:
         mirror = self.mirror_record()
@@ -953,6 +971,7 @@ with (mock.patch.object(linux_runner, 'prepare_shell', return_value=linux_runner
 
     def test_cancelled_sweep_releases_real_locks_for_admission_and_owner_removal(self) -> None:
         from scripts.mac_test.mirror_root import MacMirrorRoot
+        self.assertEqual(target_config.ssh_target_state_directory("linux"), self.root / "build-targets/linux")
         mirror = self.mirror_record(path=MacMirrorRoot.read(conf.read("mac_test")).local_path() / "repository")
         self.assertEqual(publish_mirror(mirror), 0)
         entered, cancel = Event(), Event()
@@ -960,9 +979,11 @@ with (mock.patch.object(linux_runner, 'prepare_shell', return_value=linux_runner
         def hold(*arguments: object, **keywords: object) -> int:
             self.assertTrue(arguments)
             self.assertIn("policy", keywords)
-            entered.set()
-            self.assertTrue(cancel.wait(TEST_HANG_GUARD_SECS), "the sweep did not receive cancellation")
-            raise InterruptedError("cancelled sweep")
+            # The sweep holds a mirror only while it removes one group from it.
+            with build_folders.mac_mirror_hold(Path(mirror.path), build_folders.MacMirrorHold.EXCLUSIVE):
+                entered.set()
+                self.assertTrue(cancel.wait(TEST_HANG_GUARD_SECS), "the sweep did not receive cancellation")
+                raise InterruptedError("cancelled sweep")
 
         with (mock.patch.object(floor_claims, "subprocess", subprocess),
               mock.patch.object(sweep, "hold_floor", side_effect=hold),
@@ -990,7 +1011,7 @@ with (mock.patch.object(linux_runner, 'prepare_shell', return_value=linux_runner
                             result = admission.result(timeout=TEST_HANG_GUARD_SECS)
                         except TimeoutError:
                             self.fail("admission did not finish after the sweep was cancelled")
-                self.assertIsInstance(result, offload.PassedOnTarget)
+                self.assertIsInstance(result, offload.PassedOnMac)
                 self.assertTrue(Path(mirror.path).exists())
             finally:
                 cancel.set()

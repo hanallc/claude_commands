@@ -97,7 +97,6 @@ The showrunner staff row gives its path. The row's `name` is the production name
   to sync from and hand back to
 - **Parent production:** <path to parent production doc> — style productions only:
   the hand-off destination and the doc used to merge hand-offs while a root
-- **Showrunner checkout:** <path, on the merge branch>
 - **Merge checkout:** <absolute main checkout path> — add for an enrolled production
 - **Log:** <repo-relative path> — git-excluded; one line per event
 - **Merge tests:** <backticked commands for the integration checkout on every merge,
@@ -182,7 +181,8 @@ Direct units use `style_sync.py` for normal main merges; see `docs/style_product
 
 An enrolled production uses `Repository` for the showrunner session directory.
 `Merge checkout` names the same main checkout as an absolute path.
-`Showrunner checkout` names the integration worktree on `Merge branch`.
+The staff document's Git top level identifies the showrunner folder.
+For an enrolled production, Git identifies the separate integration worktree on `Merge branch`.
 The serving merge unit uses a separate staging worktree.
 The live production document uses the name `<old-stem>-live.md`.
 Resolve its relative `Log` path from the main checkout.
@@ -219,6 +219,9 @@ Retire records a removed worktree in staff and parks `.unit.toml` under the fixe
 It releases holds, reservations, and Mac claims.
 It stops worker agents and retains their rows, native conversations, and stopped panes for restore.
 `/agents resume NAME --retired` restores the worktree and resumes the director and its retained workers.
+
+`agents retire NAME --remove-record` removes the records for a retired unit.
+Removing a retired unit record also removes its worker rows.
 The showrunner asks the user yes or no before it runs `--retired`.
 
 A retired unit keeps its staff row. The status script, the waits and the stall watch
@@ -287,14 +290,29 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
 
    1. Run `git fetch origin`, then `git merge --no-ff origin/main` on the tip.
       Push the join commit. Do not fetch again before step 3.
-   2. Run the affected tests of the join through the queue, with no `--module`:
-      `~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo ~/.claude --commit <join> -- ./scripts/lib/py scripts/production/gate.py --affected`.
-      The selector finds each module that imports, embeds, copies or reads a
-      changed file. Do not choose the modules by hand. Single cases do not
-      replace this run.
+   2. Set `JOIN_COMMIT` to the join commit hash.
+      Start the affected tests as one detached run. Omit `--module`.
+
+      ```sh
+      ~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
+        --session-dir "${SESSION_DIR}" --kind python-tests --label "Checkpoint affected gate" -- \
+        ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+        --repo ~/.claude --commit "${JOIN_COMMIT}" -- \
+        ./scripts/lib/py scripts/production/gate.py --affected
+      ```
+
+      The selector finds each module that imports, embeds, copies or reads a changed file.
+      Do not choose the modules by hand. Single cases do not replace this run.
+      Resume at step 3 when the result message arrives.
+      See [Targeted tests](as-built/merge-gate-and-test-speed.md#targeted-tests).
    3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/fixture_conf_keys.py --repo ~/.claude --base origin/main --tip <join>`.
       It names each literal test fixture of a config file that lacks a key
       the row adds. Add the key to each named fixture.
+      It refuses matching literal file and key reads of a removed key in the same source on main and tip, with other reads advisory.
+      A Python loader needs one positional string literal and no keyword arguments to qualify for refusal.
+      A shell source with a `conf_value` function definition stays advisory.
+      It counts tip sources that it cannot scan.
+      A line inside a shell here-document can cause a false advisory report.
 
    Send the notice only when both runs are green. Name the join hash and both
    results in it.

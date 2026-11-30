@@ -1,5 +1,63 @@
 # Config Files
 
+## One common way
+
+1. **Format.** Write each tunable setting as a `key=value` row in a `.conf` file.
+2. **Location.** Use `~/.claude/config/<stem>.conf` and give each tool or area one stem.
+   Use only the shared config folder for live files.
+   Do not use a per-file environment variable to select a config file.
+   Use only `CONF_DIR` to select a test folder.
+3. **Full key name.** The full name is `<stem>.<key>`.
+   The stem is the file name without `.conf`.
+   Write only `<key>` in the file.
+4. **Key form.**
+
+   - The stem is the first part of the full name.
+     The `hand_made.claude.model` key in `config/cli.conf` has the full name `cli.hand_made.claude.model`.
+   - Start the key with the feature name.
+     Use the same first part for all keys of the feature.
+     Each part narrows the meaning.
+     The last part names the field.
+   - Use lowercase snake case for each descriptive part.
+     Put the unit on the field, such as `_seconds`, `_bytes`, `_minutes`, `_kib`, or `_chars`.
+   - Use `paths` for a list of folder paths.
+     Use `path_templates` when the values contain substitution names.
+   - Use one value for all machines that need the same setting.
+     Add a machine part only when the machines need different values.
+     Put a comment above the row to explain the difference.
+   - Use the lowercase machine or host name, as in `enabled.mac-linux` and `slots.nates-macbook-pro-2023.hana.max`.
+     Keep the host override form `<key>.<short-host>`.
+   - Use the name that the code looks up for a repository, program, build step, path, model, or ID.
+     Write it in lowercase.
+   - Approved examples include `machines.window_days`, `enabled.mac`, and `slots.<host>.<repo>.max`.
+
+5. **Groups.** Use dots in keys and a plain comment to name a group of keys.
+   Omit `[section]` lines.
+   `conf.py` ignores `[section]` lines, so sections can cause a read to return the wrong value.
+6. **Comments and limits.** Put a comment above each key to describe what it controls.
+   Put `# whole: A..B` or `# range: A..B` directly above each numeric key.
+   Use `# one of: a, b` for a closed text choice.
+7. **One reader.** Use `conf.read(stem)` in Python and `conf_value` in shell.
+   Read values at use on each pass.
+   Keep cached values within the pass and define defaults in config.
+8. **Change and approval.** Get the user's approval for each value change.
+   Run `/tune` with the user's words.
+   Send each key change, rename, or deletion to the showrunner for Nate's approval before merge.
+   Merge a new key with the working name that Bob gives through the showrunner.
+   Bob asks Nate about the name after the merge.
+   A later name change is a rename.
+   You can delete a key without approval if no code reads it.
+9. **Tests.** Set `CONF_DIR` and write fixtures with `write_config_fixture`.
+   Use `CONF_DIR` as the only config path variable in tests.
+   The gate uses the confsweep audit hook in `scripts/test_times/module_run.py` on main.
+   This hook alone fails tests that write to the live config folder.
+10. **Data files.** Keep the formats of lists, tables, and documents that people do not tune.
+    Examples include `config/names.toml`, `config/cargo-fmt-allowlist.json`, `config/aws-build-tailscale.json`, and the `.md` prompts.
+    Keep runtime state outside `config/`.
+11. **Model registry.** Keep the sections, parser, and `/default_models` for `config/models.conf`.
+    The catalog sync and the publisher use the sections.
+12. **Blank lines.** Put one blank line between a key row and the next comment or `[section]` line.
+
 ## Live values
 
 Python callers use `scripts/lib/conf.py`. Each `conf.read(file)` reads and parses
@@ -15,17 +73,36 @@ A comment directly above a key sets its limits: `# whole: A..B`,
 `# range: A..B` or `# one of: a, b, c`.
 
 The reader resolves a missing or invalid key when the caller uses it.
+A path to a `.conf` file in the active configuration folder recovers like its stem.
 An absent default file or key can use the repository value when `CONF_DIR` is unset.
 Otherwise, the reader warns and uses the newest valid committed value under that revision's limits.
 Recovery prefers a value that also passes the current setting's limit.
 With no usable value, it raises `conf.Unusable`.
 `ConfigRead.origin(key, convert)` distinguishes a usable live value, a recovered value and an unavailable value without a warning.
 
-Only the user approves a value change. A session asks the user and runs `/tune`
-on approval, with the user's words. `/tune` makes the value live on both
-machines at once, then commits it on main and pulls the Mac, without a test or
-release cycle. Moving an unchanged value from code
-to config needs no approval and does not use `/tune`.
+`/tune` makes an approved value live on both machines.
+It commits the value on main and pulls main on the Mac.
+
+## accounts.conf
+
+`login_sitting_first` sets the first sitting and its time zone offset.
+`login_sitting_interval_days` sets the number of days between sittings.
+Each sitting selects the account with the earliest unreported login end.
+`login_safety_margin_days` sets the number of days before a login end that requires a safety reminder.
+Only the safety reminder can name more than one account.
+`login_card.error_days` and `login_card.warning_days` set the Logins card color limits.
+
+## waits.conf
+
+Use `scripts/lib/waits.py` to read wait limits from `waits.conf`.
+Choose a kind or a size from the file.
+Use a key in the `# own` group only when its comment explains the separate limit.
+
+## design_roles.conf
+
+`host` selects the authority for design identities and checkout mappings.
+Both the request router and the local authority check ignore host overrides for this key.
+`new_open` accepts `true` or `false` and controls new role opens and adoptions.
 
 ## machines.conf
 
@@ -68,10 +145,13 @@ five minutes, and when a source is newer than the last successful sync. The
 Claude catalog is hand-maintained; the sync warns when the Claude CLI
 advertises a model alias that `[claude.agents]` does not yet list.
 
+`[compact_windows]` sets the Claude auto-compact window for producer, showrunner, unit, or worker at launch.
+
 `[claude.context]` sets the windows for the auto-compaction trigger.
 It contains `default=<window>` and one `<family>=<first version>:<window>` row per Claude family.
 For example, `opus=4.7:1m` sets a window of one million tokens for Opus 4.7 and later.
 Use a finite positive window in tokens. The hook skips windows that it cannot parse.
+The hooks and stall watcher check the Claude process for an explicit window.
 The per-call message uses `context_usage.conf`.
 
 ## codex_daemon.conf
@@ -81,7 +161,7 @@ Both callers read the value when they use it.
 
 ## gate.conf
 
-`merge_gate.conf` links to `gate.conf` for running gates; chunk 6 removes the link.
+`merge_gate.conf` links to `gate.conf`.
 
 `nightly_result_push=on` sends the nightly result or the reason that the checks did not run.
 `off` disables both pushes. The user can remove this push later.
@@ -92,37 +172,53 @@ The gate reads the retry count at use. It must be a whole number of at least zer
 Each memory stop sends sdlc the module, peak, limit, gate, and next action.
 An exhausted retry count fails the gate. A failed message does not change the result.
 
+## behavior_check.conf
+
+`enabled = false` skips the required review of changed tests and stops new reviewer launches.
+`enabled = true` enables both operations.
+The check reads the setting on each call. `find` and `status` ignore the setting.
+
 ## context_usage.conf
 
 `message = off` disables the per-call context message for main threads and subagents.
 `on` enables the existing thresholds and messages.
 A missing file, missing key, or invalid value means `on`.
 The hook reads the file on each call through `scripts.lib.conf`.
+The hook uses `transcript.tail_bytes` for the first scan.
+If this value is unusable, the hook scans once with the 4 MiB retry limit.
 Tests select a temporary config folder with `CONF_DIR`.
 The hook still reads the transcript and writes its debug log.
 Compaction runs by itself during work.
 
 ## context_deferral.conf
 
-Each non-comment line uses `kind: value`; `#` starts a comment.
 `window` sets the maximum region length in characters, after whitespace is collapsed.
-`action`, `marker`, `state`, `later`, and `exclude` hold case-insensitive regular expressions.
+The hook reads the positive whole number through `conf.read` at each stop.
+`context_deferral_patterns.txt` contains `kind: expression` rows.
+`#` starts a comment in the data file.
+The kinds are `action`, `marker`, `state`, `later`, and `exclude`.
+The regular expressions are case-insensitive.
 The hook joins the expressions of each kind with `|`.
 It blocks an `action` with a `marker`, or an `action` with both a `state` and a `later` phrase.
 Each region must fit the window and contain no `exclude` match.
-`window`, `action`, and `exclude` are required; absent `marker`, `state`, or `later` entries disable their rule.
-`stop-context-deferral.py` reads this file at each stop through the same `CONF_DIR` folder selection.
+`action` and `exclude` are required.
+A missing `marker`, `state`, or `later` entry disables its rule.
+Tests select the folder for both files with `CONF_DIR`.
 The hook removes code, paired quotations, and block quotes, including continuation lines, before it collapses whitespace.
 It blocks once with exit 2 and permits a stop with `stop_hook_active` set.
-A missing file, invalid entry, or hook error permits the stop without output.
+The hook uses a valid `window` recovered by the common reader.
+A repeated `window` row uses the first value, as in every `.conf` file.
+An unusable `window` permits the stop without output.
+A missing or invalid pattern file or a hook error permits the stop without output.
 
 ## lint.conf
 
-Which lint checks run, everywhere they run: `cache`, `mend`, `style_review`,
-`clippy`, `doc`, `fmt`, under an `[operations]` section. Values are `on` or
-`off`; a missing key or missing file means `on`. One key per check with no
-per-consumer override — `clippy=off` means cargo clippy does not run in a
-`/unit:direct` phase or the lint CLI.
+The `# operations` group lists the lint switches.
+The switches are `cache`, `mend`, `style_review`, `clippy`, `doc`, and `fmt`.
+Each switch accepts `on` or `off`.
+The current reader uses `on` if the file or key is missing.
+Each switch applies to all callers.
+`clippy=off` disables cargo clippy in a `/unit:direct` phase and in the lint CLI.
 
 Use `/lint_config` to view or change them. Consumers read it on their
 next run, so a change is immediate:
@@ -277,7 +373,7 @@ Linux-only packages, and Mac nextest exclusions. A repository needs a
 `linux_only.<repo>` key, even when its value is empty, before tests can run on
 the Mac. An empty `ci_repo` disables CI calls. `CONF_DIR` selects the fixture folder in tests.
 
-`abandoned_session_minutes` sets the minimum age for removing abandoned compiler sessions before builds on Mac and Linux targets.
+`abandoned_session_minutes` sets the minimum age for removing abandoned compiler sessions before builds on the Mac.
 
 The Mac floor sweep reads `sweep_floor_gib=150` from this file.
 The value must meet `free_floor_gib`. A missing or lower floor refuses the pass.
@@ -303,21 +399,18 @@ Cloud gates use `cloud_gate.conf` and `gate-deployment.json`; they do not depend
 `host=aws-build` names the Tailscale SSH host. `region` selects the AWS region.
 The controller reads the instance ID from `deployment.json`.
 `credentials_profile=build-scaler` names the user's AWS CLI profile. This file contains no credential.
-`kinds=test,check,doc,lint,example,build` permits tests, checks, docs, lint judgments, examples, and builds.
-A build or final uses AWS only when a flag pins the command.
 An empty `ci_repo` disables GitHub calls.
 
 `monthly_limit_usd` and `daily_limit_usd` are the user's spending limits. `aws_target.conf` holds each value on one line.
 The AWS Budget must read `monthly_limit_usd`. Code must never raise either limit.
 The spending reserve and maximum drain time come from `limit_reserve_usd` and `drain_max_minutes`.
-Each repository budget stays within the 32 GiB build budget.
 The fixed and hourly costs are estimates from the design's queue replay.
 
 Cloud gates use `~/.claude/config/aws_target.conf` for the account money check, regardless of the checkout's `CONF_DIR`.
 The route passes this path to the installed worker through `--settings`.
 The worker uses this path for billing reads and ledger reservations.
 The ledger guard also accepts this explicit path.
-`AWS_TARGET_CONFIG` supplies an explicit account config path for fixtures.
+Tests set `HOME` to a private folder and place the account file at `.claude/config/aws_target.conf`.
 Tests can also pass their own file through `--settings` or the `GateWorker` constructor.
 Reports use the same account config path for money calculations.
 The older builder's SSH eligibility guard retains its target settings.
@@ -333,7 +426,7 @@ The installed account file supplies these settings:
 
 The checkout retains its source, module selection, build settings, and settings from `cloud_gate.conf`.
 These include `instance_types`, `clone_url`, `lifetime_minutes`, `module_time_limit_s`, `spot_max_usd_per_hour`, and `attempt_allowance_usd`.
-They also include `log_push_s`, `result_poll_s`, `launch_reply_tries`, `api_timeout_s`, `termination_timeout_s`, and `credential_file`.
+They also include `log_push_s`, `result_poll_s`, `result_margin_s`, `launch_reply_tries`, `api_timeout_s`, `termination_timeout_s`, and `credential_file`.
 `spot_quota_request_vcpus=136` requests capacity through `deploy.py quota-request`.
 This covers four 32-vCPU gates and one 8-vCPU Hana box.
 The gate records its own bid and allowance in each reservation.
@@ -520,12 +613,11 @@ A retained `.linux-run.json` marker includes boot identity. Recovery preserves n
 
 Commands read the SSH, retry, storage, hold and claim settings from this file.
 Block and claim settings use the same units as `mac_test.conf`.
-`build_budget_gib`, `target_budget_gib` and `free_floor_gib` use GiB.
-`target_budget_gib.<repo>` sets the storage budget for one repository.
+`free_floor_gib` uses GiB.
 
 Configured SSH targets use `~/.local/state/build-targets/<target>/` for claims, locks, blocks and retry records.
 The Mac retains `~/.local/state/mac-test/` and its existing fixture overrides.
-Checkout tests use a temporary `HOME` for other targets and `BUILD_TARGETS_CONFIG` for their settings paths.
+Checkout tests set a temporary `HOME` for other targets and put `build_targets.conf` under `CONF_DIR`.
 `mac_test.py <command> --target <name>` selects a configured SSH target.
 Explicit target status reads local records without probes or cleanup.
 
@@ -536,7 +628,6 @@ The origin name does not change legacy Mac mirror or claim paths.
 Origins with the same repository name take turns on the Mac.
 Each SSH target permits one claim per repository.
 Mac and mac-linux work share this limit.
-Linux runs use the first mirror and its `target` folder.
 Cleanup uses the saved mirror for each old numbered claim.
 Takeover retries require cleanup until the owner releases the claim.
 Another worktree of the same repository can take over a lost run.
@@ -547,6 +638,13 @@ The configured platform selects the mirror layout.
 `targets` lists active targets in routing order. The AWS target remains inactive before the user gate.
 Each SSH target names its platform and settings file.
 Natedev reads the SSH host from each active target's settings file before each record exchange.
+
+`notices.<machine>` controls the phone push when that machine does not answer.
+Set `notices.mac=off` to disable the Mac push.
+The allowed values are `on` and `off`.
+The default is `on`.
+`off` stops a new push only. A push that was already sent can repeat until its alert clears.
+The machine watch ignores keys for machines outside its target list.
 
 `unreachable_wait_seconds` is one value for every machine that the queue sends a run to.
 A run on a machine that does not answer for this many seconds ends as failed with the reason `unreachable`.
@@ -608,12 +706,27 @@ The text colors exceed 4.5:1 contrast against both backgrounds in their theme.
 The service publishes the repository page with an atomic write at each start.
 The service retains the last successful reading when the admission service does not answer.
 
+## screen_record.conf
+
+`recording.max_bytes` sets the ffmpeg file cap and the size that marks a clip as capped.
+`retention.max_directory_bytes` sets the size limit for stored clips before recording.
+
+## shot_report.conf
+
+`transcripts.parallel_scan_bytes` sets the total file size above which a transcript scan uses parallel workers.
+The scan runs in series if the setting is unusable.
+
+## style_ledger.conf
+
+`write.lock_attempts` sets the maximum number of attempts when ledger rows change before the write lock.
+
 ## test_times.conf
 
 `slow_test_s` sets the minimum gate test time retained in the build log.
 `nextest_slow_test_s` sets the recording threshold for nextest rows.
 Failed tests, errors, and unexpected successes remain in the log at every duration.
 `top_runs` sets the number of recent gate runs used to rank each module by its median CPU time.
+`module_cost.max_output_replay_bytes` limits the bytes replayed from each module cost output stream.
 Callers read these settings through `scripts/lib/conf.py` at each use.
 `CONF_DIR` selects a fixture folder for tests.
 
@@ -711,51 +824,14 @@ List of crate names to exclude from `cargo fmt` checks. Used when running format
 
 MCP server definitions for reference when setting up Claude Code on a new machine. Copy these entries into `~/.claude.json` under the `mcpServers` key.
 
+## orphans.conf
+
+`corpus.max_file_bytes` sets the largest file that `/orphans` reads for references.
+The command reads this setting at the start of each scan.
+
 ## orphans_expected.json
 
 Files that the `/orphans` command should ignore when checking for unreferenced scripts and configs. Lists scripts and config files that are intentionally not referenced by any command.
-
-## Linux development shells
-
-Linux SSH targets use the admission repository name for `devshell.<repo>`, `skip.<repo>`, and `target_budget_gib.<repo>`.
-The source directory name still selects the legacy Mac mirror and claim.
-`kinds=test,check,doc,lint,example,build` permits tests, checks, docs, lint judgments, examples, and builds on Linux targets.
-
-`devshell` selects the default shell. `devshell.hana=ci` selects Hana's CI shell.
-`shell_cache` gives the cache path relative to the remote home.
-`shell_timeout_s` bounds shell evaluation.
-The Linux probe first checks SSH within `probe_timeout_s`.
-Its shell probe then permits `shell_timeout_s` plus `probe_timeout_s` for evaluation and the probe reply.
-The SSH connection still uses `connect_timeout_s`.
-This adds one short SSH call per Linux probe.
-The runner hashes `flake.nix`, `flake.lock`, `nix/` paths, file contents, and the selector.
-It evaluates only this small copy. It publishes exports after successful evaluation.
-An unchanged shell key reuses exports while their referenced Nix store paths exist.
-Missing store paths force a new evaluation. Each claimed slot retains its own warm build folder.
-
-`parity.rustc`, `parity.nextest`, `parity.mend`, and `parity.scripts_commit` can pin the public tool versions and script commit.
-An empty pin uses the sender's version. A mismatch prevents execution.
-`aws_target.conf` sets `version_pin_file=nixos hosts/aws-build.nix`.
-A version refusal names each mismatched tool, both versions, and this file.
-The verify output and the step attempt record keep this reason.
-The sender transfers every tracked file under `scripts/` and `config/` before the probe.
-It checks their contents and commit before and after transfer. A dirty script set prevents execution.
-Source transfers include untracked files and omit ignored paths, Git metadata, and the target folder.
-Directory transfers delete removed source files from warm mirrors.
-The probe checks disk capacity, the script commit, and tool versions inside the selected shell.
-The runner checks tool versions again before execution. A mismatch permits local fallback without a test result.
-The local trust rules must permit shell evaluation before the sender claims Linux capacity.
-`build_budget_gib` bounds the repository build folder budgets on disk.
-After each step, the runner uses the existing lint budget sweep on the selected build folder.
-The sweep removes the least recently used output and keeps the remaining output warm.
-Only a disk floor violation removes the whole folder.
-The runner adds no size scan beside the sweep. Explicit build folders must remain inside the claimed slot.
-The `.linux-run.json` marker identifies the runner and its process group before shell evaluation starts.
-Cleanup checks the runner's process start time and the token inherited by its children.
-Cleanup ignores zombies and retains ownership when it cannot inspect a live process.
-Remaining children report `mac_cleanup=unconfirmed`. The sender confirms their termination before it releases the claim.
-Disk cleanup failures retain the separate `mac_cleanup=1` result.
-`leftover_timeout_s` bounds cleanup confirmation. Failed confirmation retains the claim.
 
 ## dev_shell.conf
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+from contextvars import ContextVar
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -20,6 +21,7 @@ from pathlib import Path
 from scripts.build_queue import execution_identity
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import placement
+from scripts.build_queue import remote_use as remote
 from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, HAND_MADE, VERIFY_VERBS as VERIFY_VERBS,
     GateJobNotRecorded, NotVerifyCall as NotVerifyCall, StepJob, VerifyCall as VerifyCall,
     VerifyStep as VerifyStep, VerifyVerb as VerifyVerb)
@@ -30,7 +32,9 @@ from scripts.build_queue.scope_activity import (EmptyBuildScope, IdleService, Li
 from scripts.build_targets import target_config
 from scripts.build_targets.target_config import LocalRequired, StepRoute
 from scripts.buildlog import parse
-from scripts.lib import conf
+from scripts.buildlog.store import host_name
+from scripts.lib import conf, copy_record
+from scripts.lib.copy_record import COPY_ERROR_STATUS as COPY_ERROR_STATUS, CopyError as CopyError
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.process_stat import PROC_ROOT, process_fields
 from scripts.lib.showrunner_state import state_root
@@ -129,6 +133,7 @@ class SavedPlacementAssignment:
     guest_proof_required: bool = False
     confirmed_guest_start: ConfirmedGuestStart | GuestStartNotRecorded = GuestStartNotRecorded()
     guest_start: execution_identity.GuestExecution | GuestStartNotReported = GuestStartNotReported()
+    guest_settlement_requested_by_coordinator: bool = False
 
 # Historical multiplier for saved dev bases from the Phase 24 replay.
 DEV_HEADROOM = 4.2034275337646125
@@ -752,6 +757,7 @@ class Waiter(TypedDict):
     route: NotRequired[StepRoute]
     verify: NotRequired[VerifyCall]
     job: NotRequired[StepJob]
+    gate_targets: NotRequired[placement.GateTargets]
     # The caller's own text for the work, such as the mac_queue_run --what text.
     what: NotRequired[str]
 
@@ -1325,6 +1331,7 @@ class WaitingStep:
     ci_job_start: CiJobStart = field(default=NO_JOB_START, kw_only=True)
     placement_candidates: tuple[placement.CandidateEligibility, ...] = field(default=(), kw_only=True)
     placement_targets: tuple[str, ...] = field(default=(), kw_only=True)
+    gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
     speculative_copy: bool = field(default=False, kw_only=True)
     # "failed" or "waiting": the run took the place of an older run of its unit (rules 13 and 20).
     took_place: str = field(default="", kw_only=True)
@@ -1356,8 +1363,10 @@ class RunningStep:
     assignment_host: str = ""
     assignment_target: str = field(default="", kw_only=True)
     placement_candidates: tuple[placement.CandidateEligibility, ...] = field(default=(), kw_only=True)
+    gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
     confirmed_guest_run: ConfirmedGuestRun | None = field(default=None, kw_only=True)
     counter: progress.ProgressCounter | progress.NoCounter = field(default_factory=progress.NoCounter, kw_only=True)
+    remote_use: remote.RemoteUse | remote.NoRemoteUse = field(default=remote.NOT_READ, kw_only=True)
     mac_placement: str = field(default="", kw_only=True)
     package: str | PackageNotRecorded = field(default=PackageNotRecorded(), kw_only=True)
     route: StepRoute = field(default=DIRECT_CARGO, kw_only=True)
@@ -2225,15 +2234,57 @@ def request_owner(worktree: str) -> QueueCaller | OwnerNotGiven:
     return QueueCaller("", owner, unit)
 
 
-def folder_owner(worktree: Path) -> str:
-    """The owner that copies records for a worktree: a gate, a copy, or the staff member that holds it."""
-    from scripts.copies import copies
+OWNER = re.compile(r"[a-z0-9][a-z0-9_-]*")
+
+
+@dataclass(frozen=True)
+class ActiveGate:
+    """The caller holds the copy for the gate."""
+
+    tree: Path
+    source: Path
+    owner: str
+
+
+ACTIVE_GATES: ContextVar[tuple[ActiveGate, ...]] = ContextVar("active_gate_checkouts", default=())
+
+
+def checked_owner(owner: str) -> str:
+    if not OWNER.fullmatch(owner):
+        raise CopyError(f"{owner!r}: owner must match [a-z0-9][a-z0-9_-]*")
+    return owner
+
+
+def recorded_owner(source: Path, *,
+                   intent: copy_record.RemovalIntentAccess = copy_record.RemovalIntentAccess.RECOVER) -> str:
+    """Use the standing checkout owner, copy owner or staff owner; empty when none is recorded."""
+    for active in reversed(ACTIVE_GATES.get()):
+        if active.tree == source.resolve():
+            return active.owner
     from scripts.lib import scratch
 
+    record = scratch.task_of(source, intent=intent)
+    if isinstance(record, copy_record.Registered):
+        owner = record.fields.get("owner_unit")
+        if isinstance(owner, str):
+            return checked_owner(owner)
+    try:
+        snapshot = staff.local_snapshot()
+        machine = host_name() or ("mac" if sys.platform == "darwin" else "natedev")
+        member = snapshot.by_worktree(machine, source.resolve())
+        if member is not None:
+            return str(member.id)
+    except staff.StaffUnreadable:
+        pass
+    return ""
+
+
+def folder_owner(worktree: Path) -> str:
+    """The owner that copies records for a worktree: a gate, a copy, or the staff member that holds it."""
     try:
         # The queue request reads the owner only; it never clears a stale removal intent.
-        return copies.recorded_owner(worktree, intent=scratch.RemovalIntentAccess.READ_ONLY)
-    except (copies.CopyError, OSError):
+        return recorded_owner(worktree, intent=copy_record.RemovalIntentAccess.READ_ONLY)
+    except (CopyError, OSError):
         return ""
 
 

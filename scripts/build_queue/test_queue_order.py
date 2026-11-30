@@ -15,7 +15,7 @@ from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records, execution_identity, head_stall, placement, queue_snapshot
 from scripts.build_queue.admission_service import QueueHeadAnchor, QueuePin, QueueRowAnchor
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB
-from scripts.build_queue.test_placement import (
+from scripts.build_queue.placement_test_support import (
     PlacementFixture, adopt_assignment, assignment_for, consume_permission, local_candidate,
     placement_request, publish_candidate,
 )
@@ -629,7 +629,7 @@ class QueueMoveTests(unittest.TestCase):
             self.assertEqual(fixture.server.queue_pins, (QueuePin(last, QueueRowAnchor(hidden)),))
 
     def test_a_waiting_mac_linux_copy_counts_for_the_kept_place_after_a_move(self) -> None:
-        from scripts.build_queue.test_placement import mac_linux_candidate, mac_linux_fixture
+        from scripts.build_queue.placement_test_support import mac_linux_candidate, mac_linux_fixture
 
         with AdmissionFixture(private=True) as fixture:
             backoff = mac_linux_fixture(fixture)
@@ -1420,7 +1420,8 @@ class QueueMoveTests(unittest.TestCase):
             held, next_waiter = move_line(fixture).members
             self.assertEqual((held.row_id, held.movable, next_waiter.row_id), (after, False, before))
 
-            fixture.free(60 * GIB)
+            # The first row fits alone but not beside the Mac start's kept need (List 705).
+            fixture.free(12 * GIB)
             write_pressure_reading(fixture.root / "pressure")
             _ = fixture.run_pass()
             self.assertFalse(fixture.caller_reservations())
@@ -1674,16 +1675,16 @@ class QueueMoveTests(unittest.TestCase):
                 self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
 
             fixture.allow_next_start()
-            fixture.free(16 * GIB)
+            fixture.free(14 * GIB)
             write_pressure_reading(fixture.root / "pressure")
             _ = publish_candidate(fixture, head)
             result = fixture.run_pass()
             self.assertFalse(fixture.caller_reservations())
             self.assertEqual(fixture.queue_pids(), [head.owner.pid, later.owner.pid])
+            # The Mac start keeps its need on natedev, so the later row waits for room (List 705).
             later_decision = result.rows[1].decision
-            self.assertTrue(later_decision.room.passes)
-            assert isinstance(later_decision.order_hold, records.HeldBehindHead)
-            self.assertEqual(later_decision.order_hold.waiter["pid"], head.owner.pid)
+            self.assertIsInstance(later_decision.order_hold, records.NoOrderHold)
+            self.assertIsInstance(later_decision.room.basis, records.DoesNotFit)
             claim = fixture.server.slots[slot_key]
             assert isinstance(claim, records.ContinuationSlot)
             self.assertEqual(claim.owner, records.run_owner(head.owner.pid, head.owner.start_time))
@@ -1804,9 +1805,11 @@ class QueueMoveTests(unittest.TestCase):
                 else:
                     self.assertFalse(fixture.server.reservations)
                     self.assertEqual(set(fixture.server.current_assignments), {b.episode})
-                    hold = result.rows[1].decision.order_hold
-                    assert isinstance(hold, records.HeldBehindHead)
-                    self.assertEqual(hold.waiter["pid"], b.owner.pid)
+                    # The Mac start keeps its need on natedev, so the row behind waits for room (List 705).
+                    behind = result.rows[1]
+                    self.assertEqual(behind.owner, records.run_owner(a.owner.pid, a.owner.start_time))
+                    self.assertIsInstance(behind.decision.order_hold, records.NoOrderHold)
+                    self.assertIsInstance(behind.decision.room.basis, records.DoesNotFit)
 
     def test_move_preserves_the_landing_test_hold(self) -> None:
         with (AdmissionFixture() as fixture,

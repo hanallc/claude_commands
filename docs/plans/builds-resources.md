@@ -175,7 +175,7 @@ Own what a build may use and when it starts: memory admission and the memory que
 #### As-built
 
 - `scripts/build_targets/working_set.py` prints memory by category from `/proc`: cargo/rustc, Claude sessions, Codex, Python helpers and other. The Python row breaks down by script path and names the owning unit. Each row gives PSS, swap and its top three processes. The machine totals are total, available and swap used. The script writes nothing. A process that is unreadable or that exited is counted on its own line.
-- Owner rules come from `scripts/build_targets/working_set_owners.json`, generated from the production docs' Owns cells (73 rules, 13 units at checkpoint; 69 rules, 12 units since the retired enh-showrunner rows dropped out). `load_owners` validates the file; a bad file exits 1 and names the file. The rules are not in the script, because the push-text gate read an owner tuple that named `pushover.py` as a phone send.
+- The Owns cells in production docs supplied 73 rules for 13 units at the checkpoint. Removal of the retired enh-showrunner rows left 69 rules for 12 units. `scripts/build_targets/working_set_owners.json` stores only the date and owner rules. `load_owners` reports the file path in validation errors. The rules moved to JSON after the push-text gate identified an owner tuple for `pushover.py` as a phone send.
 - Argv parsing finds the entry point past interpreter options, Node runtime options included. Phase 28 closed the `node --redirect-warnings` gap: space-form value options skip their value.
 - `scripts/lint/tmp_sweep.py` streams its scan. The process-use boundary returns `ProcessUsesKnown | ProcessUsesUnavailable`. `scripts/lint/folder_audit.py` uses the same types.
 - Measured on natedev 2026-10-29: `working_set.py` ran in 1.25 s, and its available and swap totals matched `free -m`. `tmp_sweep.py --dry-run` over the live `/tmp` peaked at 36 MB (was 1.3–3.9 GB).
@@ -184,13 +184,13 @@ Own what a build may use and when it starts: memory admission and the memory que
 **Files:**
 - `scripts/build_targets/working_set.py` — new — the category table, the owner lookup and the argv parsing.
 - `scripts/build_targets/test_working_set.py` — new — tests on a fixture `/proc` tree, owner file checks and argv forms.
-- `scripts/build_targets/working_set_owners.json` — new — the owner rules generated from the production docs' Owns cells.
+- `scripts/build_targets/working_set_owners.json` stores the date and the rules from the Owns cells.
 - `scripts/lint/tmp_sweep.py` — the streamed scan and the typed process-use result.
 - `scripts/lint/test_tmp_sweep.py` — tests for the streamed scan and both process-use results.
 - `scripts/lint/folder_audit.py` — the same process-use types; an unavailable process scan keeps a due folder.
 - `scripts/lint/test_folder_audit.py` — tests for a known empty and an unavailable process-use result, a kept due folder and the lsof fallback.
 
-**Binds later work:** A new script whose owner must show in the table needs an Owns entry in its production doc. Regenerate `working_set_owners.json` from the production docs after an Owns cell changes.
+**Binds later work** Add an Owns entry to the production doc for each new script that needs an owner in the table. Update the rules in `working_set_owners.json` when an Owns cell changes. Keep document paths in the staff record.
 
 ### Phase 8 — Shared build state is written only by the installed copy  · status: done
 
@@ -1545,7 +1545,7 @@ The `sweep.disk_floor` push body is `natedev has {free} free, below the {floor} 
 - `sweep.disk_floor_push(free: int, floor: int, choices: FolderChoices) -> RenderedPush` adds the push-only words: the measure and delete-nothing choices for the unavailable state, and `; the natedev session lists every folder.` for the insufficient state. The unavailable action is `In the natedev Claude session, reply measure or delete nothing.`
 - `sweep.fit_disk_floor_push(free, floor, choices, *, lint_settings) -> RenderedPush | NoPhoneAlert` renders the measured choices, then the unavailable form, and returns `NO_PHONE_ALERT` with a stderr line when both reach `sweep_push_text_limit`.
 - `sweep.folder_choice_lines(choices, shortfall, *, path_limit) -> list[str]` writes the session lines: one line per folder with its size and effect, the folder fact, `Delete nothing: builds can fail when the disk is full.` and `natedev checks your choice before it deletes anything.` The unavailable state has the fact, `Measure first (recommended): …` and `Delete nothing: the disk stays low and builds can fail.` `notify_floor_problem` computes the shortfall once and runs `folder_choices` once per crossing for both channels.
-- `folder_choices` returns every measured choice; the `sweep_page_paths` cut is gone. The measured list comes from the folder audit rows at depth 1-2 of at least `MIN_OUTSIDE_DIRECTORY_BYTES`.
+- `folder_choices` returns every measured choice. The folder audit lists directories at depth 1 or 2. Each listed directory meets `disk.min_outside_directory_bytes` in `config/buildlog.conf`.
 - `page_paths` and `classified_folder_choices` are deleted. The out-of-reach floor sends no phone page; holder sessions and natedev get their messages.
 - Catalog examples (longest message 285 characters): available 248, unavailable 283, insufficient 285, protected 253. Purpose: `A low-disk alert recommends one folder for natedev review.`
 

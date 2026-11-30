@@ -177,10 +177,11 @@ def main(*, budgeted: bool = False) -> None:
         from scripts.message import review_hold
 
         try:
+            key = review_hold.key_in(record, session_id)
             if typed:
-                review_hold.record_user_prompt(session_id, now, emit, record_keys=review_hold_delivery.record_keys)
+                review_hold.record_user_prompt(key, now, emit, record_keys=review_hold_delivery.record_keys)
             else:
-                review_hold.deliver_if_disabled(session_id, now, emit, record_keys=review_hold_delivery.record_keys)
+                review_hold.deliver_if_disabled(key, now, emit, record_keys=review_hold_delivery.record_keys)
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f"review hold: {error}", file=sys.stderr)
         if not emitted:

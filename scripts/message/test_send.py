@@ -44,6 +44,7 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.herdr import herdr_types
 from scripts.herdr.place import HerdrPlace
 from scripts.lib.signal_test_support import install_signal_pid_guard
+from scripts.lib import atomic_file
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.stop_injection_test_support import InjectedStop, stop_once, stop_in_child
@@ -144,8 +145,9 @@ REAL_CURRENT_CLAUDE_RECORD = unit_lookup.current_claude_record
 
 
 def write_send_config(path: Path, values: str) -> int:
-    """Keep timing settings when a test writes its own send settings."""
-    for name in ("postmaster", "codex_daemon", "send_repeat_guard", "rca", "machines", "production"):
+    """Write the settings that the send fixture uses."""
+    for name in ("postmaster", "codex_daemon", "send_repeat_guard", "rca", "machines", "production", "notify",
+                 "user_zone"):
         _ = write_config_fixture(path.parent / f"{name}.conf")
     write_configs(path.parent)
     return write_config_fixture(path, values)
@@ -290,6 +292,23 @@ send._bound_relay(message, 2, [], {}, attempt)
         self.assertEqual(result.outcome, "queued", result.detail)
         self.assertEqual(result.receiver, "session:recipient")
         relay.assert_called_once_with(message, 2)
+
+    def test_a_review_batch_retry_follows_the_staff_member_after_a_clear(self) -> None:
+        address = "uds:/fixture/missing.sock"
+        target = send.StaffClaudeRecipient(staff.StaffId("member"), send.ConversationRecipient(send.machine(), "before-clear"))
+        attempt = send.ClaudeDeliveryAttempt(target, os.getpid(), "fixture-start", address[4:])
+        message = send.Message(address, "fixture", "Preview", "body", None, claude_attempt=attempt)
+        member = staff.StaffRow(staff.StaffId("member"), "unit", "Member", staff.StaffRoot(),
+                                current_session=staff.StaffId("after-clear"), unit_type=staff.UnitDetails("direct"))
+        with (mock.patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())),
+              mock.patch.object(unit_lookup, "checked_conversation", return_value=unit_lookup.ProvedAbsentUnit()),
+              mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((member,))),
+              mock.patch.object(send, "relay", return_value=send.ConfirmedSocketMiss("queued", "ENOENT"))):
+            kept, result = send.relay_socket(message, 2, review_session="before-clear")
+        self.assertEqual(result.outcome, "queued", result.detail)
+        self.assertEqual(result.receiver, "session:after-clear")
+        # The sender queues the batch to this staff mailbox, which the new session reads.
+        self.assertEqual(kept.claude_attempt, attempt)
 
     def test_routing_refuses_two_live_generations_when_one_environment_is_unreadable(self) -> None:
         from scripts.herdr import herdr
@@ -2237,6 +2256,22 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
         self.assertEqual(self.relayed, [])
 
+    def test_a_queued_review_batch_to_a_staff_name_waits_under_the_staff_id(self) -> None:
+        _ = write_send_config(self.root / "config/send.conf", "review_hold=on\nreview_hold_idle_minutes=1")
+        self.session("recipient", "Recipient")
+        at = send.now()
+        review_hold.set_count("recipient", 2, at.timestamp(), self.fail, record_keys=send.record_released_acceptances)
+        self.assertEqual(send.send(local_options(["--to", "Recipient", "--text", "Held update."])).outcome, "kept")
+        (self.root / "sessions/recipient.json").unlink()
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+            normal = send.send(local_options(["--to", "Recipient", "--text", "An ordinary update."]))
+        self.assertEqual(normal.outcome, "queued")
+        # A /clear before delivery gives a new session id; the staff queue still reaches it.
+        queued = send.queue_path(send.staff_queue_key(staff.StaffId("recipient"))).read_text()
+        self.assertIn('"review_batch": true', queued)
+        self.assertIn("1 held message from the review", queued)
+        self.assertFalse(send.queue_path("session:recipient").exists())
+
     def test_normal_mail_queues_when_an_offline_review_holds_a_continuation(self) -> None:
         _ = write_send_config(self.root / "config/send.conf", "review_hold=on\nreview_hold_idle_minutes=1")
         self.session("recipient", "Recipient")
@@ -2770,6 +2805,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn("Read the phase report.", self.held_text())
 
     def test_repeat_guard_holds_the_third_delivery_and_logs_each_held_copy(self) -> None:
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
         with mock.patch.object(repeat_guard, "check", wraps=repeat_guard.check) as guard:
             results = [self.send("--text", "Morty stopped at 02:00 EDT, pid 100") for _ in range(5)]
         outcomes = [result.outcome for result in results]
@@ -3948,17 +3984,17 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 if mode == "accepted":
                     (self.root / "postmaster/heartbeat.json").unlink()
                 keys = self.root / "keys.json"
-                write = write_text_atomic
+                write_keys = review_hold.write_message_keys
                 replace_entry = os.replace
 
-                def fail_stage(path: Path, text: str) -> None:
+                def fail_stage(directory: Path, records: object) -> None:
                     stage = "resolved" if mode == "resolved" else "publishing"
-                    if path == keys:
-                        stored = cast(send.KeyStates, json.loads(text))
+                    if directory == self.root:
+                        stored = cast(send.KeyStates, records)
                         marker = send.pending_deliveries(stored.get(mode, {"last": {}})).get("session:recipient")
                         if marker is not None and "postmaster" in marker and marker["postmaster"]["stage"] == stage:
                             raise OSError("stage write failed")
-                    write(path, text)
+                    write_keys(directory, records)
 
                 def interrupt_publication(source: str | Path, target: str | Path) -> None:
                     if Path(target).parent == self.root / "postmaster/outbox" and str(target).endswith(".json"):
@@ -3973,7 +4009,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
                 patcher = (mock.patch.object(send, "remove_queued_key", side_effect=KeyboardInterrupt)
                            if mode in ("accepted", "postmaster-accepted")
-                           else mock.patch.object(send, "write_atomic", fail_stage) if mode != "interrupt"
+                           else mock.patch.object(review_hold, "write_message_keys", fail_stage)
+                           if mode != "interrupt"
                            else mock.patch.object(os, "replace", interrupt_publication))
                 with patcher, self.assertRaises(failure), redirect_stdout(io.StringIO()):
                     _ = send.main(options)
@@ -4425,14 +4462,14 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.session("after", "Replacement")
         options = local_options(["--to", "session:before", "--key", "notice", "--repeat-minutes", "30",
                                  "--recipient-key", "logical-recipient", "--from", "fixture", "--text", "Notice"])
-        keys = self.root / "keys.json"
+        write_keys = review_hold.write_message_keys
 
-        def stop_after_first_acceptance_write(path: Path, text: str) -> None:
-            write_text_atomic(path, text)
-            if path == keys and self.relayed:
+        def stop_after_first_acceptance_write(directory: Path, records: object) -> None:
+            write_keys(directory, records)
+            if directory == self.root and self.relayed:
                 raise KeyboardInterrupt
 
-        with (mock.patch.object(send, "write_atomic", side_effect=stop_after_first_acceptance_write),
+        with (mock.patch.object(review_hold, "write_message_keys", side_effect=stop_after_first_acceptance_write),
               self.assertRaises(KeyboardInterrupt)):
             _ = send.send(options)
         accepted = self.claims("notice")
@@ -5064,6 +5101,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(len(self.relayed), 2)
 
     def test_flood_guard_counts_a_staff_recipient_across_session_restarts(self) -> None:
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
         outcomes: list[str] = []
         for identity in ("first", "second", "third"):
             self.session(identity, "resources")
@@ -6752,7 +6790,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 "--timeout", "0.5", "--key", "review:codex", "--recipient-key", "stable-staff",
                 "--review-delivery", "--repeat-minutes", "60"]
         recipient.socket.parent.mkdir(parents=True, exist_ok=True)
+        # The Sent line names the minute. Both sends use one minute, so a minute boundary cannot change the request.
         with (FakeDaemon(recipient.socket, daemon, repeat=True),
+              mock.patch.object(send, "now", return_value=send.now()),
               mock.patch.object(roster, "roster", return_value=self.recipient_roster([row], []))):
             first = io.StringIO()
             with redirect_stdout(first):
@@ -7933,7 +7973,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertTrue(result.detail.endswith(send.UNREVIEWED_FALLBACK))
         marker = send.as_dict(send.loads(self.failure_marker().read_text()))
         self.assertIsNone(marker["action"])
-        self.assertEqual(marker["message"], "No action needed.\nUpdate is ready.")
+        self.assertEqual(marker["message"], "Update is ready.")
         with (mock.patch.object(send, "run", return_value=(1, reviewed, "post failed")),
               mock.patch.object(send, "write_atomic", side_effect=OSError("state unavailable")),
               redirect_stderr(io.StringIO()) as errors):
@@ -8755,13 +8795,29 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         _ = write_send_config(self.root / "config/send.conf", "")
         binaries = self.root / "bin"
         binaries.mkdir()
+        # The fake ps prints an empty process table.
+        # On macOS, the start of one process comes from /bin/ps, because process_start reads it with ps.
         ps = binaries / "ps"
-        _ = ps.write_text("#!/bin/sh\nexit 0\n")
+        _ = ps.write_text("\n".join((
+            "#!/bin/sh",
+            *(('[ "$#:$1 $3 $4 $5 $6" = "6:-p -o lstart= -o stat=" ] && exec /bin/ps "$@"',
+               '[ "$#:$1 $2 $3" = "4:-o lstart= -p" ] && exec /bin/ps "$@"') if sys.platform == "darwin" else ()),
+            "exit 0", "")))
         ps.chmod(0o755)
         for command in ("ssh", "codex", "claude"):
             blocked = binaries / command
             _ = blocked.write_text("#!/bin/sh\necho 'unexpected external tool' >&2\nexit 91\n")
             blocked.chmod(0o755)
+        # Without herdr on PATH, installed_tool would find the live herdr in the system profile.
+        # This herdr gives the reply of the live herdr for a home with no running session.
+        herdr = binaries / "herdr"
+        listing = ('{"sessions":[{"default":true,"name":"default","running":false,'
+                   + '"session_dir":"%s/.config/herdr","socket_path":"%s/.config/herdr/herdr.sock"}]}')
+        _ = herdr.write_text("\n".join((
+            "#!/bin/sh",
+            f'[ "$*" = "--session default session list --json" ] && printf \'{listing}\\n\' "$HOME" "$HOME" && exit 0',
+            "echo 'unexpected external tool' >&2", "exit 91", "")))
+        herdr.chmod(0o755)
         for command in ("bash", "dirname"):
             program = shutil.which(command)
             assert program is not None
@@ -8770,7 +8826,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
             **interpreter_cache_environment(self.root / "cache"),
             "HOME": str(self.root), "PATH": str(binaries), "AGENT_NOTES_DIR": str(notes),
             "CONF_DIR": str(self.root / "config"),
-            "PROCESS_TABLE_PS": str(ps), "XDG_STATE_HOME": str(self.root / "state"),
+            "PROCESS_TABLE_PS": shlex.quote(str(ps)), "XDG_STATE_HOME": str(self.root / "state"),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "claude-sessions"),
             "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
             "ROSTER_RUN_ROOT": str(self.root / "runs"),
@@ -9027,8 +9083,9 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 submit.assert_called_once()
                 self.assertEqual(submit.call_args.args[0], "w2:p1")
                 self.assertIn("Read the private report.", cast(str, submit.call_args.args[1]))
-                self.assertEqual(submit.call_args.kwargs,
-                                 {"target": row.current_session, "proof": herdr.SubmitStarts(40000)})
+                self.assertEqual(submit.call_args.kwargs["target"], row.current_session)
+                self.assertEqual(submit.call_args.kwargs["proof"], herdr.SubmitStarts(40000))
+                self.assertIsInstance(cast(object, submit.call_args.kwargs["on_submission"]), herdr.TrackedPromptSubmission)
         prompts = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
         self.assertEqual([command[2] for command in prompts], ["w2:p1", "w2:p1"])
 
@@ -9049,6 +9106,205 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertEqual(output.getvalue(), "FAILED: agent_prompt_stalled: private pane did not start\n")
         self.assertEqual(send.pending(f"staff:{row.id}"), "")
+
+    def test_keyed_codex_pane_retry_stays_pending_after_lost_confirmation(self) -> None:
+        row, observed = self.codex_agent()
+        address = f"codex:{row.current_session}"
+        route = send.resolve_recipient(address, send.LocalOnly(), observed, membership=staff.snapshot())
+        assert isinstance(route, send.CodexPaneRecipient)
+        message = send.Message(address, "fixture", "Read the report.", "", "report", review_delivery=True)
+        copies: list[str] = []
+
+        def prompt(_place: HerdrPlace, text: str, *, target: str, timeout: float) -> None:
+            self.assertEqual((target, timeout), (row.current_session, 1))
+            copies.append(text)
+            if len(copies) == 1:
+                raise OSError("The pane lost confirmation.")
+
+        with mock.patch("scripts.message.send._prompt_pane", side_effect=prompt):
+            first = send.deliver_codex(message, route, 1, selection=send.RosterLookup(address))
+            with mock.patch.object(send, "now", return_value=send.now() + timedelta(minutes=2)):
+                retry = send.deliver_codex(message, route, 1, selection=send.RosterLookup(address))
+        self.assertEqual(len(copies), 1)
+        self.assertEqual([first.outcome, retry.outcome], ["pending", "pending"])
+
+    def test_codex_pane_addresses_share_one_claim_until_the_repeat_window_ends(self) -> None:
+        row, observed = self.codex_agent()
+        options = send.parse(["--here", "--to", row.name, "--from", "fixture", "--text", "Read the report.",
+                              "--key", "report", "--repeat-minutes", "5", "--timeout", "600"])
+        native = options._replace(selection=send.RosterLookup(f"session:{row.current_session}"))
+        started = send.now()
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch("scripts.message.send._prompt_pane", side_effect=[OSError("The pane lost confirmation."), None]) as prompt,
+              mock.patch.object(send, "now", return_value=started) as clock):
+            first = send.send(options)
+            clock.return_value = started + timedelta(minutes=1)
+            retry = send.send(native)
+            self.assertEqual((first.outcome, retry.outcome), ("pending", "pending"))
+            prompt.assert_called_once()
+
+            clock.return_value = started + timedelta(minutes=5)
+            after_expiry = send.send(native._replace(repeat_minutes=30))
+            after_acceptance = send.send(options)
+        self.assertEqual((after_expiry.outcome, after_acceptance.outcome), ("sent", "skipped"))
+        self.assertEqual(prompt.call_count, 2)
+
+    def test_codex_pane_staff_retry_stays_pending_after_the_thread_changes(self) -> None:
+        row, observed = self.codex_agent()
+        options = send.parse(["--here", "--to", row.name, "--from", "fixture", "--text", "Read the report.",
+                              "--key", "report", "--repeat-minutes", "5"])
+        started = send.now()
+        with (mock.patch.object(roster, "roster", return_value=observed) as observe,
+              mock.patch("scripts.message.send._prompt_pane", side_effect=[OSError("The pane lost confirmation."), None]) as prompt,
+              mock.patch.object(send, "now", return_value=started) as clock):
+            first = send.send(options)
+            new_thread = staff.native_id(fixture_runtime_id("pane-agent-new-thread"))
+            _ = staff.update_current_session(row.current_session, new_thread)
+            entry, = observed.entries
+            observe.return_value = roster.Roster([
+                replace(entry, thread=roster.CodexThread(new_thread), reach=roster.Messageable(f"codex:{new_thread}")),
+            ], [])
+            clock.return_value = started + timedelta(minutes=1)
+            retry = send.send(options)
+        self.assertEqual((first.outcome, retry.outcome), ("pending", "pending"))
+        prompt.assert_called_once()
+
+    def test_codex_pane_late_confirmation_keeps_the_newer_staff_send_time(self) -> None:
+        row, observed = self.codex_agent()
+        options = send.parse(["--here", "--to", row.name, "--from", "fixture", "--text", "Read the report.",
+                              "--key", "report", "--repeat-minutes", "5"])
+        started = send.now()
+        thread_a = row.current_session
+        thread_b = staff.native_id(fixture_runtime_id("pane-agent-thread-b"))
+        thread_c = staff.native_id(fixture_runtime_id("pane-agent-thread-c"))
+        entry, = observed.entries
+        submitted: list[str] = []
+
+        def prompt(_place: HerdrPlace, _text: str, *, target: str, timeout: float) -> None:
+            self.assertEqual(timeout, options.timeout)
+            submitted.append(target)
+            if target == thread_a:
+                move_staff(thread_a, thread_b, minutes=6)
+                self.assertEqual(send.send(options).outcome, "sent")
+
+        with (mock.patch.object(roster, "roster", return_value=observed) as observe,
+              mock.patch("scripts.message.send._prompt_pane", side_effect=prompt),
+              mock.patch.object(repeat_guard, "check", return_value=repeat_guard.Decision()),
+              mock.patch.object(send, "now", return_value=started) as clock):
+            def move_staff(previous: staff.StaffId, current: staff.StaffId, *, minutes: int) -> None:
+                _ = staff.update_current_session(previous, current)
+                observe.return_value = roster.Roster([
+                    replace(entry, thread=roster.CodexThread(current), reach=roster.Messageable(f"codex:{current}")),
+                ], [])
+                clock.return_value = started + timedelta(minutes=minutes)
+
+            first = send.send(options)
+            move_staff(thread_b, thread_c, minutes=7)
+            retry = send.send(options)
+        self.assertEqual((first.outcome, retry.outcome), ("sent", "skipped"))
+        self.assertEqual(submitted, [thread_a, thread_b])
+
+    def test_codex_pane_releases_a_claim_when_its_folder_sync_fails_before_input(self) -> None:
+        row, observed = self.codex_agent()
+        options = send.parse(["--here", "--to", row.name, "--from", "fixture", "--text", "Read the report.",
+                              "--key", "report", "--repeat-minutes", "5"])
+        keys = self.state / "keys.json"
+        sync_folder = atomic_file.sync_folder
+        claim_sync_failed = False
+
+        def sync(folder: Path) -> None:
+            nonlocal claim_sync_failed
+            if not claim_sync_failed and folder == self.state and keys.is_file():
+                claim_sync_failed = True
+                raise OSError("The key folder sync failed.")
+            sync_folder(folder)
+
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(atomic_file, "sync_folder", side_effect=sync),
+              mock.patch("scripts.message.send._prompt_pane") as prompt):
+            first = send.send(options)
+            self.assertTrue(claim_sync_failed)
+            prompt.assert_not_called()
+            retry = send.send(options)
+        self.assertEqual((first.outcome, retry.outcome), ("failed", "sent"))
+        prompt.assert_called_once()
+
+    def test_codex_pane_keeps_confirmation_when_the_key_file_disappears_after_input(self) -> None:
+        row, observed = self.codex_agent()
+        started = send.now()
+        for key, repeat_args, delay, retry_outcome, copies in (
+                ("no-window", [], timedelta(days=1), "sent", 2),
+                ("repeat-window", ["--repeat-minutes", "5"], timedelta(minutes=1), "skipped", 1)):
+            with self.subTest(key=key):
+                options = send.parse(["--here", "--to", row.name, "--from", "fixture", "--text", f"Read report {key}.",
+                                      "--key", key, *repeat_args])
+
+                def prompt(_place: HerdrPlace, _text: str, *, target: str, timeout: float) -> None:
+                    self.assertEqual((target, timeout), (row.current_session, options.timeout))
+                    (self.state / "keys.json").unlink()
+
+                with (mock.patch.object(roster, "roster", return_value=observed),
+                      mock.patch("scripts.message.send._prompt_pane", side_effect=prompt) as submit,
+                      mock.patch.object(send, "now", return_value=started) as clock):
+                    first = send.send(options)
+                    clock.return_value = started + delay
+                    retry = send.send(options)
+                self.assertEqual((first.outcome, retry.outcome), ("sent", retry_outcome))
+                self.assertEqual(submit.call_count, copies)
+
+    def test_codex_pane_once_per_key_keeps_confirmation_when_the_key_file_disappears(self) -> None:
+        row, observed = self.codex_agent()
+        options = send.parse(["--here", "--to", row.name, "--from", "fixture", "--text", "Read the report.",
+                              "--key", "report", "--once-per-key"])
+
+        def prompt(_place: HerdrPlace, _text: str, *, target: str, timeout: float) -> None:
+            self.assertEqual((target, timeout), (row.current_session, options.timeout))
+            (self.state / "keys.json").unlink()
+
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch("scripts.message.send._prompt_pane", side_effect=prompt) as submit):
+            first = send.send(options)
+            retry = send.send(options)
+        self.assertEqual(first.outcome, "sent")
+        self.assertEqual(retry, send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertEqual(send.pending_deliveries(send.read_key_states()["report"]), {})
+        submit.assert_called_once()
+
+    def test_keyed_codex_pane_confirms_one_copy_on_the_first_send(self) -> None:
+        row, observed = self.codex_agent()
+        options = send.parse(["--here", "--to", row.name, "--from", "fixture", "--text", "Read the report.",
+                              "--key", "report", "--repeat-minutes", "1"])
+        with mock.patch.object(roster, "roster", return_value=observed):
+            first = send.send(options)
+            retry = send.send(options)
+        self.assertEqual((first.outcome, retry.outcome), ("sent", "skipped"))
+        prompt, = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
+        self.assertIn("Read the report.", prompt[3])
+
+    def test_codex_pane_sends_the_same_text_with_a_different_key(self) -> None:
+        row, observed = self.codex_agent()
+        options = send.parse(["--here", "--to", row.name, "--from", "fixture", "--text", "Read the report.",
+                              "--key", "report", "--recipient-key", "reader", "--review-delivery"])
+        pane_run = self.fixture.world.run
+        copies: list[str] = []
+
+        def run(*arguments: str, deadline: float = math.inf) -> str:
+            result = pane_run(*arguments, deadline=deadline)
+            if arguments[:2] == ("agent", "prompt"):
+                copies.append(arguments[3])
+                if len(copies) == 1:
+                    raise OSError("The pane lost confirmation.")
+            return result
+
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(self.fixture.world, "run", side_effect=run)):
+            first = send.send(options)
+            retry = send.send(options)
+            other = send.send(options._replace(key="next-report"))
+        self.assertEqual(len(copies), 2)
+        self.assertEqual([first.outcome, retry.outcome, other.outcome], ["pending", "pending", "sent"])
+        for copy in copies:
+            self.assertIn("Read the report.", copy)
 
     def live_codex_worker(self) -> tuple[staff.StaffRow, str, roster.Roster]:
         worker = self.fixture.worker("codex-impl", family="codex")

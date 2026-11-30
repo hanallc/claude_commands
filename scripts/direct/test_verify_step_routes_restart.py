@@ -1,8 +1,10 @@
 """Real verify step routing: restart."""
 from __future__ import annotations
 
-from typing import override
+import os
 from pathlib import Path
+import signal
+from typing import override
 import unittest
 
 from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture
@@ -70,21 +72,60 @@ if arguments[:1] == ["check"]:
         # then gets SIGPIPE while the last command status is 0.
         self.fixture.environment["TEST_MAC_ALLOWED"] = "0"
         self.fixture.environment["UNIT_RUN_DIR"] = str(self.fixture.board)
+        readers = self.fixture.root / "run-log-readers"
+        readers.mkdir()
+        tee = self.fixture.bin_directory / "tee"
+        self.fixture.environment.update({
+            "TEST_RUN_LOG_READERS": str(readers),
+            "TEST_REAL_TEE": str(tee.parent / tee.readlink()),
+            "TEST_VERIFY_PARENT": str(os.getpid()),
+        })
+        self.fixture.write_executable(tee, r"""#!/bin/sh
+if [ "${1:-}" = -i ] && [ "${2:-}" = -a ]; then
+    printf '%s\n' "$3" > "$TEST_RUN_LOG_READERS/$$"
+fi
+exec "$TEST_REAL_TEE" "$@"
+""")
         holders = Path(self.fixture.environment["BUILD_HOLD_DIR"])
         (holders / "other").unlink()
         cargo = self.fixture.bin_directory / "cargo"
         source = cargo.read_text().replace('arguments = sys.argv[1:]', '''arguments = sys.argv[1:]
 first = Path(os.environ["PACKAGE_ROOT"]) / "first-nextest"
 if arguments[:2] == ["nextest", "--version"] and first.exists():
+    from contextlib import ExitStack
+    import select
     import signal
-    run_log = f"/run.{os.environ['BUILDLOG_CALL_ID'].split('-')[1]}.log"
-    for entry in Path("/proc").iterdir():
-        try:
-            words = (entry / "cmdline").read_bytes().split(b"\\0")
-        except OSError:
-            continue
-        if words[:3] == [b"tee", b"-i", b"-a"] and words[3].decode().endswith(run_log):
-            os.kill(int(entry.name), signal.SIGKILL)
+
+    def parent(pid: int) -> int:
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+
+    verify = int(os.environ["BUILDLOG_CALL_ID"].split("-")[1])
+    if parent(verify) != int(os.environ["TEST_VERIFY_PARENT"]) or os.getsid(verify) != verify:
+        raise AssertionError("the test does not own the verify process")
+    run_log = Path(os.environ["UNIT_RUN_DIR"]) / "verify_cache" / f"run.{verify}.log"
+    readers = Path(os.environ["TEST_RUN_LOG_READERS"])
+    tee = Path(os.environ["TEST_REAL_TEE"]).resolve()
+    with ExitStack() as cleanup:
+        descriptors = []
+        for entry in readers.iterdir():
+            if entry.read_text().strip() != str(run_log):
+                continue
+            pid = int(entry.name)
+            descriptor = os.pidfd_open(pid)
+            cleanup.callback(os.close, descriptor)
+            ancestor = parent(pid)
+            while ancestor > 1 and ancestor != verify:
+                ancestor = parent(ancestor)
+            if ancestor != verify or Path(f"/proc/{pid}/exe").readlink() != tee:
+                raise AssertionError(f"verify does not own a tee at PID {pid}")
+            descriptors.append(descriptor)
+        if len(descriptors) != 2:
+            raise AssertionError("verify did not start two run-log readers")
+        for descriptor in descriptors:
+            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+        for descriptor in descriptors:
+            select.select([descriptor], [], [])
+    (readers / "stopped").touch()
 if arguments[:2] == ["nextest", "run"] and not first.exists():
     import socket
     first.write_text("stopped")
@@ -100,7 +141,8 @@ if arguments[:2] == ["nextest", "run"] and not first.exists():
 ''')
         _ = cargo.write_text(source)
         result = self.run_verify("test", "sample")
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((readers / "stopped").exists(), result.stdout + result.stderr)
+        self.assertEqual(result.returncode, -signal.SIGPIPE, result.stdout + result.stderr)
         self.assertEqual(self.fixture.saved_results(), [], result.stdout + result.stderr)
         self.assertEqual(self.fixture.last_call()["outcome"], "interrupted")
         self.assert_removed()

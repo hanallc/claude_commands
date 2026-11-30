@@ -158,7 +158,7 @@ def require_new_document(document: ProductionDocument) -> None:
     require_guard_ready()
     if isinstance(document.merge_checkout, LegacyProduction):
         raise Refusal(f"{document.doc}: new productions require {MERGE_CHECKOUT_FIELD}")
-    main = session_staff.production_session_directory(document.doc, document.checkout)
+    main = session_staff.production_session_directory(document.doc)
     for path in (document.doc, document.log):
         try:
             require_untracked_ignored(main, path.relative_to(main).as_posix())
@@ -210,12 +210,16 @@ def _new_inventory(identities: frozenset[staff.StaffId]) -> dict[str, dict[str, 
     return entries
 
 
+def _rollout_inventory_path() -> Path:
+    return admission_folder() / "rollout-inventory.json"
+
+
 def capture_rollout_inventory(identities: Sequence[str]) -> Path:
     """Freeze the existing legacy documents and publish their receipts."""
     ids = frozenset(staff.native_id(identity) for identity in identities)
     if not ids:
         raise Refusal("name the existing legacy staff IDs")
-    path = admission_folder() / "rollout-inventory.json"
+    path = _rollout_inventory_path()
     try:
         saved = path.read_bytes()
     except FileNotFoundError:
@@ -419,6 +423,11 @@ def _admit(production: Production, machine: str, path: Path) -> AdmissionReceipt
     try:
         saved = path.read_bytes()
     except FileNotFoundError:
+        if isinstance(production.merge_checkout, LegacyProduction) and not _rollout_inventory_path().exists():
+            command = f"production_lifecycle.py capture-admission-inventory --staff-id {production.owner.id}"
+            raise Refusal(f"{production.doc}: this showrunner has no admission receipt. Record the existing legacy "
+                          + f"productions once, at the approval terminal: {command}, "
+                          + "with one --staff-id for each existing legacy production") from None
         before = production.doc.read_bytes()
         document = read_new_production(production.doc, production.name)
         require_new_document(document)

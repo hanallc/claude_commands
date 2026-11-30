@@ -29,6 +29,7 @@ import sys
 import tokenize
 from typing import NamedTuple, cast
 
+from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.showrunner_state import state_root
 
@@ -526,6 +527,7 @@ def read_record(key: str) -> LandingRecord | NoReview:
 def write_record(key: str, record: LandingRecord) -> None:
     path = record_path(key)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    state: dict[str, object]
     if isinstance(record, Clear):
         state = {"state": "clear", "reply": str(record.reply)}
     elif isinstance(record, Waiting):
@@ -538,7 +540,19 @@ def write_record(key: str, record: LandingRecord) -> None:
     write_text_atomic(path, json.dumps(state, ensure_ascii=False) + "\n", new_file_mode=0o600)
 
 
+def enabled() -> bool:
+    try:
+        return conf.read_or_repository("behavior_check").text("enabled") == "true"
+    except conf.Unusable as error:
+        raise BehaviorCheckError(str(error)) from error
+
+
 def require_review(change: GitRange, *, timeout: float | None = None) -> None:
+    if enabled():
+        _require_review(change, timeout=timeout)
+
+
+def _require_review(change: GitRange, *, timeout: float | None = None) -> None:
     tests = changed_tests(change, timeout=timeout)
     if tests is NoChangedTests.EMPTY:
         return
@@ -598,12 +612,16 @@ def main(arguments: list[str]) -> int:
             execute = cast(Callable[[str, GitRange, NoChangedTests, str, str, Path | NoQuestionDraft], int],
                            import_module("scripts.production.behavior_review").execute)
             return execute("status", change, NoChangedTests.EMPTY, args.key, "", NoQuestionDraft.OMITTED)
-        change = change.comparison_range()
         if args.action == "check":
-            require_review(change)
+            if enabled():
+                _require_review(change.comparison_range())
             return 0
+        change = change.comparison_range()
         result = changed_tests(change)
         if result is NoChangedTests.EMPTY:
+            return 0
+        if args.action == "run" and not enabled():
+            print("behavior_check: the check is off (config/behavior_check.conf enabled = false)")
             return 0
         key = result.key
         if args.action == "find":

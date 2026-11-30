@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import ClassVar, cast, override
 from unittest import mock
 
+from scripts.lib import conf
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import session_send
@@ -38,8 +39,9 @@ from scripts.whoami import account
 from scripts.whoami import usage_store
 from scripts.whoami.agent_notes import local_reset
 from scripts.whoami.note_file import read_note
-from scripts.accounts import accounts, moves, next_moves, role_map
-from scripts.production import showrunners
+from scripts.accounts import accounts, moves, next_moves, role_map, worker_names
+from scripts.production import codex_hard_stop, showrunners
+from scripts.production.codex_hard_stop_test_support import isolated_hard_stop
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member
 
 from scripts.message import send
@@ -74,6 +76,30 @@ class WorkerModeRequests(list[list[str]]):
         super().__init__()
         self.stops: list[list[str]] = []
         self.fyi: list[tuple[str, str]] = []
+        self.account_cleanups: list[tuple[Path, str]] = []
+
+    def finish_account_cleanups(self, result: int = 0) -> None:
+        for home, token in self.account_cleanups:
+            _ = quota_alert.run_weekly_zero_cleanup(home, token, lambda _workers: result)
+        self.account_cleanups.clear()
+
+
+    def record_command(self, arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        if "--no-block" in arguments:
+            script = arguments.index("--") + 2
+            if Path(arguments[script]).name == "send.py":
+                self.fyi.append((arguments[arguments.index("--to") + 1], arguments[arguments.index("--text") + 1]))
+            elif "--from" in arguments:
+                self.append(arguments[arguments.index("--from"):])
+            else:
+                self.stops.append([Path(arguments[script]).name, *arguments[script + 1:]])
+                environment = dict(argument.removeprefix("--setenv=").split("=", 1)
+                                   for argument in arguments[:script] if argument.startswith("--setenv="))
+                if token := environment.get(codex_hard_stop.CLEANUP_REQUEST_ENV):
+                    self.account_cleanups.append((Path(environment[codex_hard_stop.CLEANUP_HOME_ENV]), token))
+            return subprocess.CompletedProcess(arguments, 0, "", "")
+        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        return run(arguments, **options)
 
 
 @contextmanager
@@ -81,23 +107,10 @@ def worker_mode_broadcasts() -> Generator[WorkerModeRequests]:
     """Record notice and worker stop requests without starting transient units."""
     sent = WorkerModeRequests()
 
-    def record(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
-        if "--no-block" in arguments:
-            script = arguments.index("--") + 2
-            if Path(arguments[script]).name == "send.py":
-                sent.fyi.append((arguments[arguments.index("--to") + 1], arguments[arguments.index("--text") + 1]))
-            elif "--from" in arguments:
-                sent.append(arguments[arguments.index("--from"):])
-            else:
-                sent.stops.append([Path(arguments[script]).name, *arguments[script + 1:]])
-            return subprocess.CompletedProcess(arguments, 0, "", "")
-        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
-        return run(arguments, **options)
-
     class NoticeProcesses:
         @staticmethod
         def run(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
-            return record(arguments, **options)
+            return sent.record_command(arguments, **options)
 
         def __getattr__(self, name: str) -> object:
             return cast(object, getattr(subprocess, name))
@@ -118,7 +131,8 @@ def configured_recipients(config: quota_alert.Config, here: str | None = None) -
 
 
 def setUpModule() -> None:
-    """The times these tests expect are Pacific; the user's zone setting must not change them."""
+    """Isolate the process table, time zone, and role map."""
+    _ = unittest.enterModuleContext(isolated_hard_stop())
     unittest.enterModuleContext(mock.patch.dict(os.environ, {"USER_ZONE": "America/Los_Angeles"}))
     _ = unittest.enterModuleContext(mock.patch.object(role_map, "is_role_map_host", return_value=True))
     _ = unittest.enterModuleContext(mock.patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected ssh")))
@@ -142,9 +156,7 @@ def fixture_configuration(root: Path) -> dict[str, str]:
 def select_fixture_registry(test: unittest.TestCase, root: Path) -> Path:
     """Select the fixture registry for both Python and shell readers."""
     _ = cast(object, test.enterContext(mock.patch.dict(os.environ, fixture_configuration(root))))
-    registry = root / "models.conf"
-    _ = cast(object, test.enterContext(mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)})))
-    return registry
+    return conf.path("models")
 
 
 class QuotaReminderFixture(unittest.TestCase):
@@ -171,7 +183,7 @@ class QuotaReminderFixture(unittest.TestCase):
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = (self.root / "staff.json").write_text('{"schema":2,"rows":[]}\n')
         _ = self.enterContext(mock.patch.object(session_table, "live_sessions", return_value=session_table.ReadSessions({}, frozenset())))
-        registry = select_fixture_registry(self, self.root)
+        _ = select_fixture_registry(self, self.root)
         environment_context = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "HOME": str(self.root), "AGENT_NOTES_DIR": str(self.root),
             "XDG_STATE_HOME": str(self.root / "state"),
@@ -181,9 +193,8 @@ class QuotaReminderFixture(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(accounts, "_launch_worker_moves", return_value=None))
         _ = self.enterContext(mock.patch.object(note_file, "AGENTS_DIR", self.root))
         _ = self.enterContext(mock.patch.object(agent_notes, "READINGS_LOG", self.root / "readings.jsonl"))
-        config = self.root / "showrunners.conf"
-        for name, value in (("CONFIG", config), ("STATE", self.root / "state.json"), ("relay", self.relay),
-                            ("tell_user", self.tell_user), ("REGISTRY", registry)):
+        for name, value in (("STATE", self.root / "state.json"), ("relay", self.relay),
+                            ("tell_user", self.tell_user)):
             patcher = mock.patch.object(quota_alert, name, value)
             _ = patcher.start()
             self.addCleanup(patcher.stop)
@@ -204,22 +215,22 @@ class QuotaReminderFixture(unittest.TestCase):
 
     def prepare_files(self) -> None:
         """Write the immutable starting account and registry documents."""
-        (self.root / ".claude/config").mkdir(parents=True)
-        _ = (self.root / ".claude/config/accounts.json").write_text(
-            json.dumps({"workers": "codex1"}))
+        state = worker_names.migrated_accounts_state(self.root)
+        state.file.parent.mkdir(parents=True)
+        _ = state.file.write_text(json.dumps({"workers": "codex1"}))
         _ = (self.root / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "someone@example.com"}}))
         codex_home = self.root / ".codex"
         codex_home.mkdir()
         claims = base64.urlsafe_b64encode(json.dumps({"email": "someone@example.com"}).encode()).decode().rstrip("=")
         _ = (codex_home / "auth.json").write_text(json.dumps({"tokens": {"id_token": f"header.{claims}.signature"}}))
-        _ = (self.root / "showrunners.conf").write_text(("""# range: 0..
+        _ = (self.root / "config/showrunners.conf").write_text(("""# range: 0..
 threshold_percent=1
 # range: 0..
 stall_minutes=5
 faults_to=natedev
 always=natedev
 """))
-        _ = write_registry((self.root / "models.conf"), base_text=REGISTRY)
+        _ = write_registry(self.root / "config/models.conf", base_text=REGISTRY)
         (self.root / "catalog synced").touch()
 
     @staticmethod
@@ -386,7 +397,7 @@ class SeededQuotaReminderFixture(QuotaReminderFixture):
         root = Path(directory.name).resolve()
         cls.seed, cls.case = root / "seed", root / "case"
         cls.seed.mkdir()
-        _ = fixture_configuration(cls.seed)
+        _ = cast(object, cls.enterClassContext(mock.patch.dict(os.environ, fixture_configuration(cls.seed))))
         builder = cls()
         builder.root = cls.seed
         QuotaReminderFixture.prepare_files(builder)
@@ -444,7 +455,7 @@ class CodexZeroEpisodeFixture(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(note_file, "AGENTS_DIR", self.root))
         _ = self.enterContext(mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", self.root / "notifier"))
         _ = self.enterContext(mock.patch.object(session_table, "live_sessions", return_value=session_table.ReadSessions({}, frozenset())))
-        config = self.root / "showrunners.conf"
+        config = conf.path("showrunners")
         _ = config.write_text(("""# range: 0..
 threshold_percent=1
 # range: 0..
@@ -453,8 +464,6 @@ faults_to=director
 always=director
 """))
         _ = write_registry(registry, base_text=REGISTRY)
-        _ = self.enterContext(mock.patch.object(quota_alert, "CONFIG", config))
-        _ = self.enterContext(mock.patch.object(quota_alert, "REGISTRY", registry))
         _ = self.enterContext(mock.patch.object(quota_alert, "STATE", self.root / "alerts.json"))
         _ = self.enterContext(mock.patch.object(os, "uname", return_value=os.uname_result(
             ("Linux", "natedev", "fixture", "fixture", "x86_64"))))
@@ -483,6 +492,15 @@ always=director
         note = read_note(path)
         assert isinstance(note, note_file.Note)
         return note
+
+    def finish_workers_move(self, *, succeeded: bool) -> None:
+        request = next(entry for entry in reversed(moves.read_moves()) if entry["kind"] == "requested")
+        common = moves.MoveCommon(at=request["at"], tool=request["tool"], subject=request["subject"],
+                                  move_id=request["move_id"])
+        if succeeded:
+            moves.append_move(moves.ConfirmedMove(**common, kind="confirmed"))
+        else:
+            moves.append_move(moves.FailedMove(**common, kind="failed", reason="destination lost room"))
 
     def readings(self, now: datetime, *, selected: int = 1, left: int = 0,
                  balance: str | None = "6370", spare_left: int = 0,

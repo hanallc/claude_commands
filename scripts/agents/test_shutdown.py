@@ -98,7 +98,7 @@ class EnrolledProductionShutdownTests(StaffTestCase):
         peer = self.root / "peer"
         _ = self.git("clone", "-qb", "collision", str(origin), str(peer))
         other_doc = peer / "other-production.md"
-        _ = other_doc.write_text(f"- **Merge branch:** collision\n- **Showrunner checkout:** `{peer}`\n")
+        _ = other_doc.write_text("- **Merge branch:** collision\n")
         _ = fixture_member("showrunner", name="other", doc=staff.LiveDoc(remote.local_machine(), other_doc))
         for target, branch, kept, keep_origin in (
             (self.integration, "integration", True, True),
@@ -600,6 +600,7 @@ class ProducerCommandsTests(unittest.TestCase):
         return identity
 
     def test_stop_selects_the_producer_process_with_duplicate_or_unreported_panes(self) -> None:
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"USER_ZONE": "UTC"})))
         with self.subTest(selection="registry-references"):
             case = self.world()
             identity = case.entry["session_id"]
