@@ -1518,7 +1518,7 @@ def _watcher_command(paths: StatePaths, unit: str, action: Literal["watch", "wat
     environment = [
         f"{name}={value}"
         for name, value in sorted(os.environ.items())
-        if (name.startswith("MAC_TEST_") and name != "MAC_TEST_STATE_DIR") or name == "BUILD_TARGETS_CONFIG"
+        if (name.startswith("MAC_TEST_") and name != "MAC_TEST_STATE_DIR") or name == "CONF_DIR"
     ]
     return [
         "systemd-run",

@@ -12,6 +12,7 @@ from unittest import mock
 
 from scripts.lib import conf, conf_fixture
 from scripts.lint import memory_test_support
+from scripts.lib.registry_rows import registry_path
 from scripts.lint.memory_test_support import (
     ADMISSION_CONFIG_FIXTURE, ConfigFixtureRefused, commit_config_fixture, config_environment,
     copy_config_file_fixture, copy_config_fixture, write_config_fixture,
@@ -20,6 +21,15 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 class ConfigFixtureTests(unittest.TestCase):
+    def test_config_environment_clears_an_inherited_registry_pin(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            caller_registry = "/home/worker/.claude/config/models.conf"
+            with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": caller_registry}):
+                fixture_environment = {**os.environ, **config_environment(folder)}
+                self.assertFalse(fixture_environment.get("MODELS_CONFIG_FILE"))
+                self.assertEqual(registry_path(fixture_environment), folder / "models.conf")
+                self.assertEqual(os.environ["MODELS_CONFIG_FILE"], caller_registry)
     def test_copy_omits_an_unpinned_word(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
