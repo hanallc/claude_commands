@@ -2385,11 +2385,17 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(answer.get("send_failure"), "Delivery failed: The owner is offline.")
             self.assertFalse(answer["delivery_pending"])
             self.assertIs(answer["words_saved"], True)
+            # The replayed POST files the Bug after it sends the reply.
+            self.assertTrue(self.review_posts.wait_until_none_run())
         rows = {row["#"]: row for row in change_review.review_rows(case.fixture.review_list)}
         self.assertEqual(rows["C1"]["Verdict"], "not works: The proof failed.")
-        item, = the_list.records(keeper.id)
-        assert isinstance(item.report, the_list.ListReport)
-        self.assertEqual((item.report.kind, item.report.words), (the_list.ReportKind.CHANGE, 'The proof failed.'))
+        items = the_list.records(keeper.id)
+        reports = [item.report for item in items if isinstance(item.report, the_list.ListReport)]
+        self.assertEqual([(report.kind, report.words) for report in reports],
+                         [(the_list.ReportKind.CHANGE, 'The proof failed.')])
+        bug, = investigation.records(keeper.id)
+        self.assertIn('The owner is offline.', bug.question)
+        self.assertEqual(len(items), 2)
 
     def test_list_owner_control_and_sends_use_the_configured_producer(self) -> None:
         case = self.review_fixture()
