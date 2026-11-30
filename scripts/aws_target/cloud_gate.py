@@ -7,7 +7,7 @@ except FileNotFoundError:
 
 import argparse
 import ast
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, replace
@@ -24,7 +24,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from threading import Lock
+from threading import Lock, local
 import time
 from typing import BinaryIO, Literal, cast, final
 from uuid import uuid4
@@ -168,11 +168,24 @@ def gate_quota_capacity(directory: Path, snapshot: ledger.LedgerEvidence, now: f
     return GateQuotaCapacity(quotas, live, refused)
 
 
-def cooling_zones(rows: Sequence[dict[str, object]], now: float, cooldown: int) -> set[tuple[str, str, str]]:
+def cooling_zones(rows: Sequence[Mapping[str, object]], now: float, cooldown: int) -> set[tuple[str, str, str]]:
     """Return the region, type, and zone of each refusal in the cooldown window."""
     return {(str(row.get('region', '')), str(row.get('instance_type', '')), str(row.get('availability_zone', '')))
             for row in rows if row.get('result') == 'refused' and row.get('error_code') in run_cost.ZONE_REFUSALS
             and now - cooldown <= float(str(row['time'])) <= now}
+
+
+class _AvailabilitySpending(local):
+    def __init__(self) -> None:
+        self.readers: dict[Path, ledger.GateSpendingReader] = {}
+
+    def reader(self, directory: Path) -> ledger.GateSpendingReader:
+        if directory not in self.readers:
+            self.readers = {directory: ledger.GateSpendingReader(directory)}
+        return self.readers[directory]
+
+
+_availability_spending = _AvailabilitySpending()
 
 
 def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unavailable:
@@ -196,17 +209,17 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unav
         variants = run_cost.deployed_gate_variants({**deployment, 'regions': regions}, values.words('instance_types')).variants
         if not variants:
             return Unavailable('image or stack is absent for configured gate types')
-        book = ledger.CostLedger(directory)
-        snapshot = book.read_snapshot()
+        reader = _availability_spending.reader(directory)
+        snapshot = reader.read_snapshot()
         checked_at = time.time()
         now = int(checked_at)
         cooldown = values.whole('capacity_cooldown_seconds')
-        history = run_cost.read_placement_run_history(directory, checked_at, values, policy, policy.text('region'))
+        history = run_cost.read_placement_run_history(snapshot, checked_at, values, policy, policy.text('region'))
         eligible = run_cost.gate_variant_eligibility(variants, history.evidence, mode.value,
                                                     max_gate_minutes=values.whole('max_gate_minutes'))
         if not eligible.variants:
             return Unavailable('Every gate type and region has a median gate time above max_gate_minutes')
-        quotas = gate_quota_capacity(directory, snapshot, checked_at,
+        quotas = gate_quota_capacity(directory, snapshot.evidence, checked_at,
                                      max_age=policy.whole('price_max_age_seconds'), cooldown=cooldown)
         ready = [variant for variant in eligible.variants if (fit := quotas.fit(variant)).known
                  and not fit.full and not fit.recently_refused]
@@ -217,7 +230,7 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE) -> Available | Unav
             return Unavailable('All gate variants with Spot quota room are in a zone refusal cooldown')
         proposed = ledger.gate_booking(values, 'placement-preview', now, now + values.whole('lifetime_minutes') * 60)
         try:
-            reason = book.gate_booking_refusal(snapshot, policy_path, proposed)
+            reason = reader.gate_booking_refusal(snapshot, policy_path, proposed)
         except (OSError, ValueError, ArithmeticError) as error:
             return Unavailable(str(error) or 'The gate booking cost is unavailable')
         return Unavailable(reason) if reason else Available()
