@@ -1555,8 +1555,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         path = send.queue_path("session-recipient")
         queued = path.read_bytes()
         with (mock.patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("unavailable")),
-              redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(send.pending(address, emit=True), "")
+              redirect_stdout(io.StringIO()) as output,
+              self.assertRaisesRegex(staff.StaffUnreadable, "unavailable")):
+            _ = send.pending(address, emit=True)
         self.assertEqual(output.getvalue(), "")
         self.assertEqual(path.read_bytes(), queued)
         self.assertEqual(send.pending(address), "")
@@ -9826,7 +9827,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 self.fixture.world.commands.clear()
                 self.fixture.world.locations["w1:p1"]["agent_status"] = status
                 result = send.deliver_worker_text(self.row, staff.snapshot(), message, sender="detached-runs", timeout=60)
-                self.assertIsInstance(result, send.PaneTextDelivered)
+                assert isinstance(result, send.PaneTextDelivered)
                 self.assertEqual(result.outcome, "sent", result.detail)
                 prompts = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
                 self.assertEqual(prompts, [("agent", "prompt", "w1:p1", script_prompt(message),
@@ -9910,6 +9911,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                   mock.patch.object(world, "result", side_effect=read),
                   mock.patch.object(script_prompts, "record", side_effect=record)):
                 result = send.deliver_worker_text(self.row, staff.snapshot(), message, sender="detached-runs", timeout=60)
+                assert isinstance(result, send.Result)
                 retained = send.pending(f"staff:{self.fixture.parent.id}")
                 prompts = [command for command in world.commands if command[:2] == ("agent", "prompt")]
                 if submitted:
@@ -10014,6 +10016,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
         membership = staff.StaffSnapshot(tuple(item for item in staff.snapshot().rows if item.id != row.id))
         result = send.deliver_worker_text(row, membership, "Keep the absent observation message.",
                                           sender="fixture", timeout=send.delivery_timeout())
+        assert isinstance(result, send.Result)
         self.assertEqual(result.outcome, "queued", result.detail)
         retained = send.pending(f"staff:{self.fixture.parent.id}")
         self.assertEqual(retained.count("Worker impl: worker observation is unavailable"), 1)
@@ -10135,6 +10138,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
     def test_transcript_read_failure_routes_the_result_to_the_holder_without_pane_input(self) -> None:
         result = send.deliver_worker_text(self.row, staff.snapshot(), "Run result 42.", sender="detached-runs",
                                            timeout=send.delivery_timeout(), reason="transcript read failed")
+        assert isinstance(result, send.Result)
         self.assertEqual(result.outcome, "queued", result.detail)
         retained = send.pending(f"staff:{self.fixture.parent.id}")
         self.assertIn("Worker impl: transcript read failed", retained)
@@ -10149,7 +10153,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
         with mock.patch.object(send.WorkerResultReceipt, "received", side_effect=OSError("fixture read failure")):
             result = send.deliver_worker_text(self.row, staff.snapshot(), marker,
                 sender="detached-runs", timeout=send.delivery_timeout(), receipt=receipt)
-        self.assertIsInstance(result, send.WorkerResultUnconfirmed)
+        assert isinstance(result, send.WorkerResultUnconfirmed)
         self.assertEqual((result.outcome, result.detail),
                          ("retry", "worker transcript is unavailable: fixture read failure"))
         prompts = [command[:3] for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
@@ -10185,6 +10189,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                     result = send.deliver_worker_text(row, staff.snapshot(), marker,
                         sender="detached-runs", timeout=send.delivery_timeout(),
                         receipt=send.WorkerResultReceipt(marker))
+                    assert isinstance(result, send.BlockedWorkerResult)
                     self.assertEqual(result.outcome, "retry", result.detail)
                     self.assertEqual(result.detail, "worker is blocked")
                     self.assertEqual(self.fixture.world.commands, before)
@@ -10201,6 +10206,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                     receipt = send.WorkerResultReceipt("Detached run: fixture", worker_only=True)
                     result = send.deliver_worker_text(row, staff.snapshot(), "Detached run: fixture",
                         sender="detached-runs", timeout=send.delivery_timeout(), receipt=receipt)
+                assert isinstance(result, send.Result)
                 self.assertEqual(result.outcome, "retry", result.detail)
                 self.assertEqual(send.pending(f"staff:{self.fixture.parent.id}"), "")
                 fallback.assert_not_called()
@@ -10213,6 +10219,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
             with mock.patch.object(send, "_send") as fallback:
                 result = send.deliver_worker_text(row, staff.StaffSnapshot(()), "Detached run: fixture",
                     sender="detached-runs", timeout=send.delivery_timeout(), receipt=receipt)
+            assert isinstance(result, send.Result)
             self.assertEqual(result.outcome, "retry")
             self.assertIn("worker holder is unavailable", result.detail)
             fallback.assert_not_called()

@@ -3069,12 +3069,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
              transfer: PauseQueueTransfer | None = None) -> str:
     if isinstance(to, str) and to.startswith("codex:"):
         to = CodexQueueOwner(to.removeprefix("codex:"))
-    try:
-        membership = staff.local_snapshot() if isinstance(to, CodexQueueOwner) else staff.snapshot()
-    except staff.StaffUnreadable:
-        if transfer is not None or isinstance(to, str) and not to.startswith(("session:", "uds:", "staff:")):
-            raise
-        return ""
+    membership = staff.local_snapshot() if isinstance(to, CodexQueueOwner) else staff.snapshot()
     explicit_staff = isinstance(to, str) and to.startswith("staff:")
     session: sessions.SessionRecord | None = None
     if isinstance(to, CodexQueueOwner):

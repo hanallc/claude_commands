@@ -89,7 +89,7 @@ The hold saves normal messages, urgent messages, and worker results in one open 
 Queue drains and review releases transfer waiting reports to the same file.
 Both queue drains use the message's saved ID to prevent a second copy in the hold after an interrupted drain.
 A printed queue drain delivers at least once. A stop after output and before row removal can print a row twice. Only older senders queue continuations for this path.
-The native queue drain leaves its rows in place if it cannot read the staff record.
+If the native queue drain cannot read the staff record, it raises the read error and leaves its rows in place.
 The sender releases the pause lock before it sends a failed lookup notice.
 Resume omits socket replies with a delivery receipt and leaves unconfirmed replies for the socket drain to archive.
 The sender reports the file path with `KEPT`.
