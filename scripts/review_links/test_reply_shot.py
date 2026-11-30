@@ -41,6 +41,8 @@ class ReplyShotTests(unittest.TestCase):
         self.assertEqual(environment["TMPDIR"], str(folder))
         self.assertEqual(environment["CLAUDE_SESSION_FOLDER"], folder.name)
         arguments = cast(list[str], launch.args[0])
+        self.assertEqual(arguments[-2], "--resume")
+        self.assertNotIn("--session-id", arguments)
         self.assertEqual(os.readlink(sessions / ".id" / arguments[-1]), folder.name)
 
     def test_lit_rows_read_one_mean_per_row(self) -> None:

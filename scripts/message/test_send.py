@@ -959,6 +959,8 @@ send._bound_relay(message, 2, [], {}, attempt)
                         self.assertEqual(Path(environment["TMPDIR"]).parent, session_root)
                         self.assertEqual(Path(environment["TMPDIR"]).name, environment["CLAUDE_SESSION_FOLDER"])
                         command = cast(list[str], launch.call_args.args[0])
+                        identity = command[command.index("--session-id") + 1]
+                        self.assertEqual(os.readlink(session_root / ".id" / identity), environment["CLAUDE_SESSION_FOLDER"])
                         self.assertEqual(command[command.index("--model") + 1], f"claude-sonnet-{expected}")
 
 

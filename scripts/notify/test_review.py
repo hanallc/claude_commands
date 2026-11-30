@@ -2395,6 +2395,8 @@ class LocalReviewTests(unittest.TestCase):
             folder = Path(launch.environment["TMPDIR"])
             self.assertEqual(folder.parent, session_root)
             self.assertEqual(folder.name, launch.environment["CLAUDE_SESSION_FOLDER"])
+            identity = launch.argv[launch.argv.index("--session-id") + 1]
+            self.assertEqual(os.readlink(session_root / ".id" / identity), folder.name)
 
     def test_named_unit_account_replaces_the_callers_directory(self) -> None:
         runner = FakeReviewer(verdict(self.draft))

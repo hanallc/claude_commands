@@ -2267,6 +2267,8 @@ class StopResumeTests(unittest.TestCase):
         directory.assert_called_once_with(str(self.root))
         arguments = cast(list[str], execute.call_args.args[1])
         self.assertEqual(arguments[0], str(self.root / "bin" / "claude"))
+        self.assertEqual(arguments[arguments.index("--resume") + 1], self.entry["session_id"])
+        self.assertNotIn("--session-id", arguments)
         self.assertIn("resumed by name", arguments[-1])
         environment = cast(dict[str, str], execute.call_args.args[2])
         self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(cast(staff.SessionHome, pane_launch.config_home(self.entry)).path))

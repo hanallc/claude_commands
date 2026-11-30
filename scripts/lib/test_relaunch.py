@@ -290,6 +290,7 @@ class RelaunchTests(ShutdownTestCase):
         folder = session_root / Path.cwd().name
         self.assertEqual(environment["TMPDIR"], str(folder))
         self.assertEqual(environment["CLAUDE_SESSION_FOLDER"], folder.name)
+        self.assertEqual(os.readlink(session_root / ".id" / "conversation-id"), folder.name)
 
     def test_agent_launch_inside_a_staff_operation_removes_its_descriptor(self) -> None:
         from scripts.production import staff

@@ -31,6 +31,7 @@ from scripts.herdr import herdr_types
 from types import SimpleNamespace
 from typing import BinaryIO, Literal, NamedTuple, TextIO, cast, final, override
 from unittest import mock
+from uuid import UUID
 from unittest.mock import Mock, call, patch
 
 
@@ -3439,7 +3440,10 @@ class LaunchDestinationTests(StaffTestCase):
         self.assertIn(f"export HOME={self.root}", command)
         self.assertIn(f"{pane_launch.CLAUDE_FORK_NAME_ENV}=clone", command)
         started.assert_called_once_with("clone", "w1:p2", "claude", arguments, herdr.NoOpeningPrompt(), 5000,
-                                        publication=herdr.LaunchPublicationTiming.AFTER_FORK_CHECKS)
+            publication=herdr.LaunchPublicationTiming.AFTER_FORK_CHECKS,
+            claude_pane=herdr.ClaudePaneLaunch(prepared.directory, {**prepared.env, "PYTHONPATH": PANE_STARTUP,
+                pane_launch.CLAUDE_FORK_NAME_ENV: "clone"},
+                session_folder.FolderOwner.UNSTAFFED, "fork-terminal"))
 
     def test_failed_fork_closes_only_its_terminal_on_the_source_server(self) -> None:
         client = herdr.Herdr("private")
@@ -3679,6 +3683,7 @@ class LaunchDestinationTests(StaffTestCase):
         account = self.root / "folder-account"
         account.mkdir()
         session_root = Path(os.environ["SESSION_TEMP_ROOT"])
+        ready = {"agent": {"terminal_id": "terminal", "agent": "claude", "agent_status": "idle"}}
         for root_exists in (False, True):
             with self.subTest(root_exists=root_exists):
                 if root_exists:
@@ -3686,30 +3691,46 @@ class LaunchDestinationTests(StaffTestCase):
                 prepared = herdr.PreparedAgentEnvironment(self.root, {"CLAUDE_CONFIG_DIR": str(account)})
                 with (patch.object(herdr, "open_tab", return_value="unit-pane"),
                       patch.object(herdr.Herdr, "run_in_pane") as shell,
+                      patch.object(herdr.Herdr, "command_terminal", return_value="terminal"),
+                      patch.object(herdr.Herdr, "result", return_value=ready) as read,
+                      patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")),
+                      patch.object(herdr.Herdr, "run") as run,
                       patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
-                      patch.object(herdr.Herdr, "start_command") as command):
-                    command.return_value = subprocess.CompletedProcess([], 0, "", "")
+                      patch.object(herdr.Herdr, "start_command", return_value=subprocess.CompletedProcess([], 0, "", "")) as command):
                     _ = herdr.launch_prepared_agent("agents", herdr.NewTab("units", "boss"), prepared, "claude",
                         ["--resume", str(member.current_session)], herdr.NoOpeningPrompt(), 5000, agent="boss")
-                exports = [call.args[1] for call in shell.call_args_list if call.args[1][0] == "export"]
                 folder = session_root / "boss"
+                self.assertFalse(any(call.args[1][0] == "export" for call in shell.call_args_list))
                 if root_exists:
-                    self.assertEqual(exports, [["export", f"TMPDIR={folder}", "CLAUDE_SESSION_FOLDER=boss"]])
+                    command.assert_not_called()
+                    read.assert_called_once_with("agent", "get", "unit-pane")
+                    run.assert_called_once_with("agent", "rename", "terminal", "boss")
+                    shell.assert_called_with("unit-pane", ["env", f"TMPDIR={folder}", "CLAUDE_SESSION_FOLDER=boss",
+                                             "claude", "--resume", str(member.current_session)], terminal="terminal")
                     self.assertEqual(session_folder.read_record(folder),
                                      {"owner": str(member.id), "session_id": str(member.current_session)})
                 else:
-                    self.assertEqual(exports, [])
+                    command.assert_called_once()
 
         unowned = self.root / "independent"
         unowned.mkdir()
         with (patch.object(herdr, "open_tab", return_value="unit-pane"),
               patch.object(herdr.Herdr, "run_in_pane") as shell,
-              patch.object(herdr.Herdr, "start_command", return_value=subprocess.CompletedProcess([], 0, "", ""))):
+              patch.object(herdr.Herdr, "command_terminal", return_value="terminal"),
+              patch.object(herdr.Herdr, "result", return_value=ready),
+              patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")),
+              patch.object(herdr.Herdr, "run"),
+              patch.object(herdr.Herdr, "start_command") as command):
             _ = herdr.launch_prepared_agent("agents", herdr.NewTab("units", "independent"),
                 herdr.PreparedAgentEnvironment(unowned, {"CLAUDE_CONFIG_DIR": str(account)}), "claude",
                 [], herdr.NoOpeningPrompt(), 5000, agent="independent")
-        shell.assert_called_with("unit-pane", ["export", f"TMPDIR={session_root / 'independent'}",
-                                               "CLAUDE_SESSION_FOLDER=independent"], terminal="")
+        command.assert_not_called()
+        args = cast(list[str], shell.call_args.args[1])
+        folder = session_root / "independent"
+        self.assertEqual(UUID(args[-1]).version, 4)
+        shell.assert_called_with("unit-pane", ["env", f"TMPDIR={folder}", "CLAUDE_SESSION_FOLDER=independent",
+                                               "claude", "--session-id", args[-1]], terminal="terminal")
+        self.assertEqual(session_folder.folder_for(session_root, args[-1]), folder)
 
     def test_failed_claude_trust_write_prints_one_anomaly_and_does_not_start(self) -> None:
         account = self.root / "broken-account"
@@ -6391,8 +6412,12 @@ class HerdrTests(unittest.TestCase):
 
     def test_promptless_start_never_sends_input(self) -> None:
         _ = self.herdr.start_agent("worker", "pane-1", "claude", ["-n", "solo"], herdr.NoOpeningPrompt(), 90_000)
-        self.assertEqual(self.start_commands(), [["--session", "fixture", "agent", "start", "worker", "--kind",
-                                           "claude", "--pane", "pane-1", "--timeout", "90000", "--", "-n", "solo"]])
+        start, = self.start_commands()
+        identity = start[start.index("--session-id") + 1]
+        self.assertEqual(UUID(identity).version, 4)
+        self.assertEqual(start, ["--session", "fixture", "agent", "start", "worker", "--kind", "claude",
+                                 "--pane", "pane-1", "--timeout", "90000", "--",
+                                 "--session-id", identity, "-n", "solo"])
 
     def test_valid_name_starts_and_stops_its_exact_unit(self) -> None:
         self.configure(["--session", "a-b", "status", "server"], "status: stopped")
@@ -6921,9 +6946,11 @@ class HerdrTests(unittest.TestCase):
                     else:
                         _ = self.herdr.start_agent(label or "7pane-1", "7pane-1", "claude", ["--model", "opus"], herdr.OpeningPrompt("continue"), 10_000)
                     start, prompt = self.start_commands()[-2:]
+                    identity = start[start.index("--session-id") + 1]
+                    self.assertEqual(UUID(identity).version, 4)
                     self.assertEqual(start, [
                         "--session", "fixture", "agent", "start", expected, "--kind", "claude",
-                        "--pane", "7pane-1", "--timeout", "10000", "--", "--model", "opus",
+                        "--pane", "7pane-1", "--timeout", "10000", "--", "--session-id", identity, "--model", "opus",
                     ])
                     self.assertEqual(prompt, ["--session", "fixture", "agent", "prompt", "7pane-1", script_prompt("continue")])
 

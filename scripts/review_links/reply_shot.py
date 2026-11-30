@@ -102,10 +102,11 @@ def shot(markdown: Path, columns: int, png: Path) -> None:
             loaded = nix_env.ensure(cwd, env)
             if isinstance(loaded, nix_env.Refused):
                 raise RuntimeError(loaded.reason)
-            env = session_folder.prepare_launch(loaded.env, cwd, session_id=session)
+            launch = session_folder.claude_launch(["--bare", "--resume", session])
+            env = session_folder.prepare_launch(launch, loaded.env, cwd)
             rows = settings.whole("reply_shot_terminal_rows")
             term = subprocess.Popen(["xterm", "-geometry", f"{columns}x{rows}+0+0", *FONT, "-bg", "black", "-fg", "white",
-                                     "-e", claude, "--bare", "--resume", session], cwd=cwd, env=env)
+                                     "-e", claude, *launch.arguments], cwd=cwd, env=env)
             try:
                 time.sleep(settings.whole("reply_shot_render_seconds"))
                 _ = subprocess.run(["import", "-display", display, "-window", "root", "-silent", "-trim", str(png)], check=True)

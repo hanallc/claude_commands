@@ -4496,7 +4496,9 @@ def relay(message: Message, timeout: float) -> Result:
     # `claude setup-token` token, encrypted behind gpg-agent, stands in for it.
     try:
         token_made = mac_fallback_token.prepare_child(env)
-        relay_env = session_folder.prepare_launch(models_registry.agent_environment(env), Path.home())
+        launch = session_folder.claude_launch(command[1:])
+        command = [command[0], *launch.arguments]
+        relay_env = session_folder.prepare_launch(launch, models_registry.agent_environment(env), Path.home())
     except mac_fallback_token.TokenDecryptFailed:
         return Result("queued", f"gpg-agent is cold on {machine()}: run github-warmup there")
     except (OSError, ValueError, subprocess.SubprocessError) as error:

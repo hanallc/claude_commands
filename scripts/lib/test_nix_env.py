@@ -209,9 +209,9 @@ class EnsureTests(NixFixture):
         session_root = self.home / "session"
         session_root.mkdir()
         self.env["SESSION_TEMP_ROOT"] = str(session_root)
-        claude = self.bin / "claude"
+        claude = self.bin / "claude-code"
         self.script(claude, 'import json, os\nprint(json.dumps([os.environ["TMPDIR"], os.environ["CLAUDE_SESSION_FOLDER"]]))\n')
-        result = self.cli("exec", str(claude), "--session-id", "conversation")
+        result = self.cli("exec-claude", str(claude), "--session-id", "conversation")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), [str(session_root / self.work.name), self.work.name])
 

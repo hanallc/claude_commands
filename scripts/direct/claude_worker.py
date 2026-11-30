@@ -178,6 +178,7 @@ def prepare_launch(turn: ClaudeTurn) -> PreparedClaudeLaunch | NotDelivered:
 
 
 def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
+           member: session_folder.Member | session_folder.FolderOwner,
            launch: PreparedClaudeLaunch | ClaudeLaunchPreparation) -> str:
     prepared = _prepare_launch(turn, environment) if isinstance(launch, ClaudeLaunchPreparation) else launch
     environment.update(prepared.environment)
@@ -191,17 +192,15 @@ def _start(turn: ClaudeTurn, binary: str, environment: dict[str, str],
     settings.update({name: environment[name] for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR")
                      if name in environment})
     _ = settings.pop("CLAUDE_CODE_CHILD_SESSION", None)
-    member = None
-    if turn.staff_id:
-        record = staff.initial_snapshot()
-        worker = record.by_id(staff.StaffId(turn.staff_id))
-        if worker is not None:
-            member = session_folder.member_for(worker, record)
-    start_env = session_folder.prepare_launch(models_registry.agent_environment(loaded.env), turn.cwd, member=member)
+    conversation = session_folder.claude_launch([])
+    start_env = session_folder.prepare_launch(conversation, models_registry.agent_environment(loaded.env),
+                                              turn.cwd, member=member)
     for name in ("TMPDIR", session_folder.FOLDER_ENV):
         if name in start_env:
             settings[name] = start_env[name]
-    arguments = [binary, "--bg", "--name", turn.name, "--dangerously-skip-permissions", "--settings",
+        elif session_folder.FOLDER_ENV in loaded.env:
+            _ = settings.pop(name, None)
+    arguments = [binary, *conversation.arguments, "--bg", "--name", turn.name, "--dangerously-skip-permissions", "--settings",
                  json.dumps({"sandbox": {"enabled": False}, "env": models_registry.agent_environment(settings)})]
     if prepared.model:
         arguments += ["--model", prepared.model]
@@ -311,6 +310,8 @@ def open_worker(turn: ClaudeTurn, *,
         try:
             binary = _validate(turn, environment)
             allowed = worker_admission.admit(turn.name, turn.run, reference=turn.staff_id)
+            member = (session_folder.Member(str(allowed.slot.row.id), turn.name)
+                      if isinstance(allowed.slot, worker_admission.ExistingWorkerSlot) else session_folder.FolderOwner.UNSTAFFED)
             request = worker_admission.assignment_id(turn.prompt)
             register_seconds = conf.read("direct").whole("claude_worker_register_wait_secs")
 
@@ -320,7 +321,7 @@ def open_worker(turn: ClaudeTurn, *,
                     opening = turn.run / f"{allowed.lock_reference}.opening.md"
                     _ = opening.write_text(handoff.opening(turn.prompt.read_text()))
                     prepared = replace(turn, prompt=opening)
-                created = _start(prepared, binary, environment, launch)
+                created = _start(prepared, binary, environment, member, launch)
                 return _registered(created, register_seconds)
 
             def dispatch(worker: worker_admission.PublishedWorker) -> worker_admission.SwitchState:

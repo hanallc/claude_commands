@@ -524,8 +524,10 @@ def structured_call(runner: ProcessRunner, binary: Path, environment: dict[str, 
                "--json-schema", json.dumps(schema), "--output-format", "json",
                "--tools", "", "--no-session-persistence", "--setting-sources", "", prompt]
     try:
-        environment = session_folder.prepare_launch(environment, Path.cwd())
-        result = runner(command, timeout=max(0.001, deadline - time.monotonic()), env=environment)
+        launch = session_folder.claude_launch(command[1:])
+        environment = session_folder.prepare_launch(launch, environment, Path.cwd(), deadline=deadline)
+        result = runner([command[0], *launch.arguments],
+                        timeout=max(0.001, deadline - time.monotonic()), env=environment)
     except subprocess.TimeoutExpired:
         return StructuredCall(model, ModelTimeout())
     except (OSError, ValueError) as error:

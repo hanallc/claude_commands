@@ -23,7 +23,7 @@ from scripts.accounts.nix_env_fake import installed_program
 from scripts.lib.helper_tree_test_support import copy_helpers
 
 from scripts.direct import worker_state
-from scripts.lib import models_registry, nix_env
+from scripts.lib import models_registry, nix_env, session_folder
 from scripts.direct import claude_worker
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib.process_group import send_process_group
@@ -148,12 +148,13 @@ class ClaudeStartTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"SESSION_TEMP_ROOT": str(session_root)}))
         turn = claude_worker.ClaudeTurn("fixture", root, root, root / "prompt",
             root / "summary", root / "log", "", "", "", "", False, caller)
+        member = session_folder.Member("worker-id", "fixture")
         for loaded in (nix_env.Loaded({"CONF_DIR": str(root / "envrc-config")}, root / ".envrc"),
                        nix_env.Loaded({}, root / ".envrc"), nix_env.NoEnvrc({})):
             prepared = claude_worker.PreparedClaudeLaunch("", caller, loaded, ())
             with (self.subTest(loaded=loaded), patch.object(subprocess, "Popen") as start,
                   patch.object(claude_worker, "_banner_identity", return_value="abcdef12")):
-                _ = claude_worker._start(turn, "fixture-claude", dict(caller), prepared)  # pyright: ignore[reportPrivateUsage]
+                _ = claude_worker._start(turn, "fixture-claude", dict(caller), member, prepared)  # pyright: ignore[reportPrivateUsage]
                 call = start.call_args
                 assert call is not None
                 arguments = cast(list[str], call.args[0])
@@ -166,6 +167,8 @@ class ClaudeStartTests(unittest.TestCase):
                 self.assertEqual(folder.parent, session_root)
                 self.assertEqual(worker_environment["TMPDIR"], str(folder))
                 self.assertEqual(worker_environment["CLAUDE_SESSION_FOLDER"], folder.name)
+                identity = arguments[arguments.index("--session-id") + 1]
+                self.assertEqual(session_folder.read_record(folder), {"owner": member.id, "session_id": identity})
 
 
 class ClaudeTurnWaitTests(unittest.TestCase):

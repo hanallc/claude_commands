@@ -637,13 +637,12 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                     configuration.environment(herdr.agent_base_environment(
                         account_reader.named_account_environment(pending.home), herdr.NO_ENVIRONMENT_REMOVALS)))
             client.run_in_pane(pending.pane, ["eval", herdr.agent_alias_script(kind) + shell_setup], terminal=pending.terminal)
-            folder_member = (session_folder.Member(str(member.id), member.name)
-                             if isinstance(member, staff.StaffRow) else None)
-            with herdr.claude_pane_start(herdr.ClaudePaneStart(client.session, pending.pane, pending.terminal,
-                    request.folder, {}, folder_member, session_folder.claude_launch_id(arguments) if kind == "claude" else "")):
-                outcome = herdr.start_agent(client.session, pending.pane, kind,
-                    trust_arguments(kind, str(request.folder), arguments), herdr.NoOpeningPrompt(),
-                    int(conf.read("shutdown").number("start_seconds") * 1000), agent=request.name)
+            folder_member = (session_folder.Member(str(member.id), member.name) if isinstance(member, staff.StaffRow)
+                             else session_folder.FolderOwner.UNSTAFFED)
+            outcome = herdr.start_agent(client.session, pending.pane, kind,
+                trust_arguments(kind, str(request.folder), arguments), herdr.NoOpeningPrompt(),
+                int(conf.read("shutdown").number("start_seconds") * 1000), agent=request.name,
+                claude_pane=herdr.ClaudePaneLaunch(request.folder, {}, folder_member, pending.terminal))
             if isinstance(outcome, herdr.PromptNotSubmitted):
                 raise OSError(outcome.reason)
         entry = client.producer_admission_launch(pending.pane, kind)
@@ -1458,9 +1457,10 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
             _ = staff.resume(str(row.id))
         child_env = staff.child_environment(environment)
         if kind == "claude":
-            member = session_folder.member_for(row, record) if row is not None else None
-            child_env = session_folder.prepare_launch(child_env, Path(entry["cwd"]), member=member,
-                                                      session_id=entry["session_id"])
+            member = session_folder.member_for(row, record) if row is not None else session_folder.FolderOwner.UNSTAFFED
+            launch = session_folder.claude_launch(command[1:])
+            command = [program, *launch.arguments]
+            child_env = session_folder.prepare_launch(launch, child_env, Path(entry["cwd"]), member=member)
         os.execvpe(program, command, child_env)
     except OSError:
         if row is not None and row.home != selected_home and isinstance(row.home, staff.SessionHome):

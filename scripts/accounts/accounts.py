@@ -1741,8 +1741,8 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
     program = _launch_program("claude", environment)
     if sys.stdin.isatty() and "RELAUNCH_SUPERVISED" not in environment:
         _ = environment.pop(models_registry.OPERATION_ENVIRONMENT[1], None)
-        arguments = [str(SCRIPTS / "lib" / "relaunch.py"), "run", "--", program, *arguments]
-        return _exec_agent("claude", str(SCRIPTS / "lib" / "py"), arguments, environment)
+        return _exec_program("claude", str(SCRIPTS / "lib" / "py"),
+            [str(SCRIPTS / "lib" / "relaunch.py"), "run", "--", program, *arguments], environment)
     arguments = models_registry.claude_arguments(arguments, environment)
     return _exec_agent("claude", program, arguments, models_registry.agent_environment(environment))
 
@@ -1755,8 +1755,7 @@ def _exec_bare(tool: Literal["claude", "codex"], arguments: list[str]) -> int:
             environment[name] = os.environ[name]
         else:
             _ = environment.pop(name, None)
-    return _exec_agent(tool, _launch_program(tool, environment), arguments, models_registry.agent_environment(environment),
-                       bare=True)
+    return _exec_agent(tool, _launch_program(tool, environment), arguments, models_registry.agent_environment(environment))
 
 
 def _launch_program(tool: Literal["claude", "codex"], environment: dict[str, str]) -> str:
@@ -1766,18 +1765,17 @@ def _launch_program(tool: Literal["claude", "codex"], environment: dict[str, str
         raise AccountsError(f"accounts: could not start {tool}: {error}") from error
 
 
-def _exec_agent(tool: Literal["claude", "codex"], program: str, arguments: list[str], environment: dict[str, str],
-                *, bare: bool = False) -> int:
-    if tool == "claude" and Path(program).name == "claude" and session_folder.claude_starts_session(arguments):
-        session_id = session_folder.claude_launch_id(arguments)
-        folder = None
-        if bare and environment.get("HERDR_AGENT_PANE") == "1" and session_folder.FOLDER_ENV in environment:
-            try:
-                folder = session_folder.adopted(session_folder.configured_root(environment), environment)
-            except (OSError, ValueError):
-                pass
-        if folder is None:
-            environment = session_folder.prepare_launch(environment, Path.cwd(), session_id=session_id)
+def _exec_agent(tool: Literal["claude", "codex"], program: str, arguments: list[str],
+                environment: dict[str, str]) -> int:
+    if tool == "claude" and session_folder.claude_starts_session(arguments):
+        launch = session_folder.claude_launch(arguments)
+        arguments = launch.arguments
+        environment = session_folder.prepare_launch(launch, environment, Path.cwd())
+    return _exec_program(tool, program, arguments, environment)
+
+
+def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: list[str],
+                  environment: dict[str, str]) -> int:
     try:
         os.execvpe(program, [program, *arguments], environment)
     except OSError as error:

@@ -3,14 +3,16 @@
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import ExitStack, redirect_stderr
 from io import StringIO
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
+from uuid import UUID
 
-from scripts.lib import session_folder
+from scripts.lib import file_lock, session_folder
 from scripts.lib.session_folder import Member
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_records
 from scripts.production import staff
 
@@ -50,42 +52,76 @@ class SessionFolderTests(unittest.TestCase):
 
     def test_prepare_launch_selects_the_session_folder_or_keeps_the_environment(self) -> None:
         for case, expected in (("member", "verify"), ("saved", "previous"), ("cwd", "checkout"),
-                               ("adopted", "prepared"), ("no root", ""), ("write fails", ""),
-                               ("parallel start", "checkout-2")):
+                               ("same session", "prepared"), ("same member", "prepared"),
+                               ("child", "checkout-2"), ("no root", ""), ("write fails", ""),
+                               ("root locked", ""), ("parallel start", "checkout-2"),
+                               ("expired claim", "checkout")):
             with self.subTest(case=case):
                 root = self.root / case
                 cwd = self.root / "checkout"
                 environment = {session_folder.ROOT_ENV: str(root), "KEEP": "yes"}
                 if case != "no root":
                     root.mkdir(parents=True)
-                member = Member("m1", "verify") if case == "member" else None
-                identity = "next"
-                if case in ("saved", "adopted"):
+                member = Member("m1", "verify") if case in ("member", "same member") else session_folder.FolderOwner.UNSTAFFED
+                launch = session_folder.claude_launch(["--session-id", "next"])
+                if case in ("saved", "same session", "same member"):
                     existing = root / expected
                     existing.mkdir()
-                    session_folder.write_record(existing, session_folder.FolderRecord(owner="next", session_id="next"))
+                    record = (session_folder.FolderRecord(owner="m1", session_id="prior") if case == "same member"
+                              else session_folder.FolderRecord(owner="next", session_id="next"))
+                    session_folder.write_record(existing, record)
                     if case == "saved":
-                        session_folder.link(root, identity, existing)
+                        session_folder.link(root, launch.session_id, existing)
                     else:
                         environment.update(TMPDIR=str(existing), CLAUDE_SESSION_FOLDER=existing.name)
                 if case == "write fails":
                     (root / session_folder.LOCK).mkdir()
-                if case == "parallel start":
-                    identity = ""
-                    first = session_folder.prepare_launch(environment, cwd)
+                if case in ("child", "parallel start", "expired claim"):
+                    first_launch = session_folder.claude_launch([])
+                    first = session_folder.prepare_launch(first_launch, environment, cwd)
                     self.assertEqual(first["TMPDIR"], str(root / "checkout"))
+                    launch = session_folder.claude_launch([])
+                    if case == "child":
+                        self.live = frozenset({first_launch.session_id})
+                        environment = first
                 diagnostic = StringIO()
-                with redirect_stderr(diagnostic):
-                    prepared = session_folder.prepare_launch(environment, cwd, member=member, session_id=identity)
+                with ExitStack() as contexts:
+                    _ = contexts.enter_context(redirect_stderr(diagnostic))
+                    if case == "expired claim":
+                        config = root / "config"
+                        _ = write_config_fixture(config / "build_folders.conf", "session.claim_start_seconds=0\n")
+                        _ = cast(object, contexts.enter_context(patch.dict(os.environ, {"CONF_DIR": str(config)})))
+                    if case == "root locked":
+                        self.assertIs(contexts.enter_context(file_lock.exclusive(root / session_folder.LOCK)),
+                                      file_lock.LockResult.ACQUIRED)
+                    prepared = session_folder.prepare_launch(launch, environment, cwd, member=member,
+                                                             deadline=0.0 if case == "root locked" else float("inf"))
                 if expected:
                     self.assertEqual(prepared, {**environment, "TMPDIR": str(root / expected),
                                                 session_folder.FOLDER_ENV: expected})
-                    if identity and case != "adopted":
-                        self.assertEqual(session_folder.folder_for(root, identity), root / expected)
+                    self.assertEqual(session_folder.folder_for(root, launch.session_id), root / expected)
+                    self.assertEqual(session_folder.read_record(root / expected),
+                                     {"owner": member.id if isinstance(member, Member) else launch.session_id,
+                                      "session_id": launch.session_id})
                     self.assertEqual(diagnostic.getvalue(), "")
                 else:
                     self.assertEqual(prepared, environment)
                     self.assertEqual(len(diagnostic.getvalue().splitlines()), 1)
+                    if case == "root locked":
+                        self.assertIn("timed out waiting for the session root lock", diagnostic.getvalue())
+
+    def test_claude_launch_adds_an_id_only_for_a_new_conversation(self) -> None:
+        for options in (["--", "--resume"], ["--resume", "source", "--fork-session"]):
+            with self.subTest(options=options):
+                launch = session_folder.claude_launch(options)
+                self.assertEqual(UUID(launch.session_id).version, 4)
+                self.assertEqual(launch.arguments, ["--session-id", launch.session_id, *options])
+        for options in (["--resume", "existing"], ["--session-id=existing"], ["-r"], ["--continue"]):
+            with self.subTest(options=options):
+                launch = session_folder.claude_launch(options)
+                self.assertEqual(launch.arguments, options)
+                if options not in (["-r"], ["--continue"]):
+                    self.assertEqual(launch.session_id, "existing")
 
     def test_a_member_keeps_its_folder_across_conversations(self) -> None:
         self.root.mkdir()
@@ -105,7 +141,7 @@ class SessionFolderTests(unittest.TestCase):
         self.live = frozenset({"a"})
         self.assertEqual(session_folder.launch_folder(Member("m2", "verify"), "b"), self.root / "verify-2")
         self.live = frozenset({"a", "b"})
-        self.assertEqual(session_folder.launch_folder(Member("m3", "verify")), self.root / "verify-3")
+        self.assertEqual(session_folder.launch_folder(Member("m3", "verify"), "c"), self.root / "verify-3")
         self.live = frozenset()
         self.assertEqual(session_folder.launch_folder(Member("m4", "verify"), "d"), self.root / "verify")
         self.assertEqual(session_folder.read_record(self.root / "verify"), {"owner": "m4", "session_id": "d"})
@@ -158,7 +194,7 @@ class SessionFolderTests(unittest.TestCase):
 
     def test_the_hook_adopts_the_folder_a_launcher_made(self) -> None:
         self.root.mkdir()
-        made = session_folder.launch_folder(Member("m1", "builds"))
+        made = session_folder.launch_folder(Member("m1", "builds"), "prior-id")
         assert made is not None
         self.member = Member("other", "other")
         with patch.dict(os.environ, {"TMPDIR": str(made), session_folder.FOLDER_ENV: made.name}):

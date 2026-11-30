@@ -23,16 +23,20 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
 import sys
+import time
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict, cast
+from uuid import uuid4
 
-from scripts.lib import process_start
+from scripts.lib import conf
 
 if TYPE_CHECKING:
     from scripts.production import staff
@@ -63,12 +67,19 @@ class Member:
 class FolderRecord(TypedDict):
     owner: str
     session_id: str
-    launcher: NotRequired[LauncherLifetime]
 
 
-class LauncherLifetime(TypedDict):
-    pid: int
-    started: str
+class FolderOwner(Enum):
+    LOOK_UP_SESSION = "look up the session's staff member"
+    UNSTAFFED = "use the working folder"
+
+
+@dataclass(frozen=True)
+class ClaudeLaunch:
+    """The arguments and folder identity for one Claude launch."""
+
+    arguments: list[str]
+    session_id: str
 
 
 def configured_root(environment: Mapping[str, str] = os.environ) -> Path:
@@ -76,8 +87,6 @@ def configured_root(environment: Mapping[str, str] = os.environ) -> Path:
     from_environment = environment.get(ROOT_ENV) or os.environ.get(ROOT_ENV)
     if from_environment:
         return Path(from_environment)
-    from scripts.lib import conf
-
     return Path(conf.read_or_repository("build_folders").text("roots.session")).expanduser()
 
 
@@ -126,16 +135,7 @@ def member_of(session_id: str) -> Member | None:
 
 def held_by_another(record: FolderRecord | None, session_id: str) -> bool:
     """Whether a live session other than this one holds the folder; unknown counts as live."""
-    if record is None:
-        return False
-    if not record["session_id"]:
-        if "launcher" not in record:
-            return False
-        launcher = record["launcher"]
-        state = process_start.process_start(launcher["pid"])
-        return isinstance(state, process_start.Unreadable) or (
-            isinstance(state, process_start.Started) and state.start == launcher["started"])
-    if record["session_id"] == session_id:
+    if record is None or not record["session_id"] or record["session_id"] == session_id:
         return False
     from scripts.message import session_records
 
@@ -157,14 +157,7 @@ def read_record(folder: Path) -> FolderRecord | None:
     owner, session_id = fields.get("owner"), fields.get("session_id")
     if not isinstance(owner, str) or not isinstance(session_id, str):
         return None
-    result = FolderRecord(owner=owner, session_id=session_id)
-    launcher = fields.get("launcher")
-    if isinstance(launcher, dict):
-        lifetime = cast(dict[str, object], launcher)
-        pid, started = lifetime.get("pid"), lifetime.get("started")
-        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and isinstance(started, str):
-            result["launcher"] = LauncherLifetime(pid=pid, started=started)
-    return result
+    return FolderRecord(owner=owner, session_id=session_id)
 
 
 # A session folder and its record; None when the folder has no readable record (it still is a session folder).
@@ -185,9 +178,21 @@ def write_record(folder: Path, record: FolderRecord) -> None:
 
 
 @contextmanager
-def root_lock(root: Path) -> Generator[None]:
+def root_lock(root: Path, *, deadline: float = math.inf) -> Generator[None]:
+    """Acquire the root lock before the configured or caller deadline."""
+    seconds = conf.read_or_repository("build_folders").value(
+        "session.lock_wait_seconds", lambda value: float(conf.decimal(value)), default=2.0)
+    stop = min(deadline, time.monotonic() + seconds)
     with (root / LOCK).open("a", encoding="utf-8") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = stop - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out waiting for the session root lock") from None
+                time.sleep(min(0.025, remaining))
         yield
 
 
@@ -210,43 +215,54 @@ def link(root: Path, session_id: str, folder: Path) -> None:
     os.replace(temporary, index / session_id)
 
 
-def select_folder(root: Path, base: str, session_id: str) -> Path:
+def _claim_in_progress(folder: Path, record: FolderRecord | None, session_id: str) -> bool:
+    """A recent claim can precede the first registry entry for its session."""
+    if record is None or not record["session_id"] or record["session_id"] == session_id:
+        return False
+    seconds = conf.read_or_repository("build_folders").value(
+        "session.claim_start_seconds", lambda value: float(conf.decimal(value)), default=30.0)
+    try:
+        return time.time() - (folder / RECORD).stat().st_mtime < seconds
+    except FileNotFoundError:
+        return False
+
+
+def select_folder(root: Path, base: str, session_id: str, *, for_launch: bool = False) -> Path:
     """Return the first available folder name without changing any records."""
     number = 1
     while True:
         folder = root / (base if number == 1 else f"{base}-{number}")
         if not os.path.lexists(folder):
             return folder
-        if not folder.is_symlink() and folder.is_dir() and not held_by_another(read_record(folder), session_id):
-            return folder
+        if not folder.is_symlink() and folder.is_dir():
+            record = read_record(folder)
+            if not (for_launch and _claim_in_progress(folder, record, session_id)
+                    or held_by_another(record, session_id)):
+                return folder
         number += 1
 
 
-def claim(root: Path, owner: str, base: str, session_id: str, *,
-          launcher: LauncherLifetime | None = None) -> Path:
+def claim(root: Path, owner: str, base: str, session_id: str, *, for_launch: bool = False) -> Path:
     """Create or take over the selected folder. Hold the root lock."""
-    folder = select_folder(root, base, session_id)
+    folder = select_folder(root, base, session_id, for_launch=True) if for_launch else select_folder(root, base, session_id)
     if not os.path.lexists(folder):
         folder.mkdir(mode=0o700)
     elif folder.is_symlink() or not folder.is_dir():
         raise FileExistsError(f"{folder}: selected session folder changed")
     record = FolderRecord(owner=owner, session_id=session_id)
-    if launcher is not None:
-        record["launcher"] = launcher
     if read_record(folder) != record:
         write_record(folder, record)
     return folder
 
 
-def launch_folder(member: Member, session_id: str = "") -> Path | None:
+def launch_folder(member: Member, session_id: str) -> Path | None:
     """The member's folder for a launch, made when absent; None before the session root exists."""
     root = session_root()
     if root is None:
         return None
     with root_lock(root):
         folder = claim(root, member.id, folder_name(member, session_id), session_id)
-        if session_id:
-            link(root, session_id, folder)
+        link(root, session_id, folder)
     return folder
 
 
@@ -261,14 +277,23 @@ def adopted(root: Path, environment: Mapping[str, str] = os.environ) -> Path | N
     return folder
 
 
-def claude_launch_id(arguments: Sequence[str]) -> str:
-    """Read the target session ID from Claude options. A fork starts a new session."""
+def claude_launch(arguments: Sequence[str]) -> ClaudeLaunch:
+    """Keep resume options and give a new conversation its session ID."""
     from scripts.herdr.pane_launch import RESUME_FLAGS, parse_claude_flags
 
     options = arguments[:arguments.index("--")] if "--" in arguments else arguments
     parsed = parse_claude_flags(options)
     explicit = parsed.value(frozenset({"--session-id"}))
-    return explicit or ("" if "--fork-session" in options else parsed.value(RESUME_FLAGS))
+    if explicit:
+        return ClaudeLaunch(list(arguments), explicit)
+    fork = "--fork-session" in options
+    resume = parsed.value(RESUME_FLAGS)
+    if resume and not fork and SESSION_ID.fullmatch(resume):
+        return ClaudeLaunch(list(arguments), resume)
+    identity = str(uuid4())
+    if not fork and (RESUME_FLAGS.intersection(parsed.values) or {"--continue", "-c"}.intersection(options)):
+        return ClaudeLaunch(list(arguments), identity)
+    return ClaudeLaunch(["--session-id", identity, *arguments], identity)
 
 
 def claude_starts_session(arguments: Sequence[str]) -> bool:
@@ -281,39 +306,44 @@ def claude_starts_session(arguments: Sequence[str]) -> bool:
     return not any(option in ("--version", "--help") for option in options)
 
 
-def prepare_launch(environment: dict[str, str], cwd: Path, *, member: Member | None = None,
-                   session_id: str = "") -> dict[str, str]:
-    """Set the session folder in the environment that will start Claude."""
-    if not SESSION_ID.fullmatch(session_id):
-        session_id = ""
+def prepare_launch(launch: ClaudeLaunch, environment: dict[str, str], cwd: Path, *,
+                   member: Member | FolderOwner = FolderOwner.LOOK_UP_SESSION,
+                   deadline: float = math.inf) -> dict[str, str]:
+    """Set TMPDIR and CLAUDE_SESSION_FOLDER for this Claude launch."""
+    session_id = launch.session_id
     try:
+        if not SESSION_ID.fullmatch(session_id):
+            raise ValueError("invalid session ID")
         root = session_root(environment)
         if root is None:
-            print("session folder: the session root is unavailable", file=sys.stderr)
-            return environment
-        with root_lock(root):
+            raise OSError("the session root is unavailable")
+        owner = member_of(session_id) if member is FolderOwner.LOOK_UP_SESSION else member
+        with root_lock(root, deadline=deadline):
             folder = adopted(root, environment)
             if folder is not None:
                 record = read_record(folder)
-                if record is not None and (not record["session_id"] or not held_by_another(record, session_id)):
-                    return environment
-            owner = member or (member_of(session_id) if session_id else None)
-            folder = folder_for(root, session_id) if session_id and owner is None else None
-            if folder is None or held_by_another(read_record(folder), session_id):
-                launcher = None
-                if not session_id:
-                    pid = os.getpid()
-                    state = process_start.process_start(pid)
-                    if isinstance(state, process_start.Started):
-                        launcher = LauncherLifetime(pid=pid, started=state.start)
-                folder = claim(root, owner.id if owner is not None else session_id,
-                               folder_name(owner, session_id, str(cwd)), session_id, launcher=launcher)
-                if session_id:
-                    link(root, session_id, folder)
+                if record is not None and (record["session_id"] == session_id or
+                        isinstance(owner, Member) and record["owner"] == owner.id):
+                    if record["session_id"] != session_id:
+                        write_record(folder, FolderRecord(owner=record["owner"], session_id=session_id))
+                    if folder_for(root, session_id) != folder:
+                        link(root, session_id, folder)
+                    return environment.copy()
+            folder = folder_for(root, session_id) if not isinstance(owner, Member) else None
+            record = read_record(folder) if folder is not None else None
+            if folder is None or _claim_in_progress(folder, record, session_id) or held_by_another(record, session_id):
+                named_member = owner if isinstance(owner, Member) else None
+                folder = claim(root, named_member.id if named_member is not None else session_id,
+                               folder_name(named_member, session_id, str(cwd)), session_id, for_launch=True)
+                link(root, session_id, folder)
+            elif record is None or record["session_id"] != session_id:
+                write_record(folder, FolderRecord(owner=session_id, session_id=session_id))
         return {**environment, "TMPDIR": str(folder), FOLDER_ENV: folder.name}
     except (OSError, ValueError) as error:
         print(f"session folder: {error}", file=sys.stderr)
-        return environment
+        if FOLDER_ENV in environment:
+            return {key: value for key, value in environment.items() if key not in ("TMPDIR", FOLDER_ENV)}
+        return environment.copy()
 
 
 def session_folder(session_id: str, cwd: str = "") -> Path | None:

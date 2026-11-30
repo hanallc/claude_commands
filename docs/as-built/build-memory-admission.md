@@ -2094,18 +2094,25 @@ Before its checks, the scratch guard uses the session-start path helper to resto
 
 ### Claude session folders
 
-The managed launchers set `TMPDIR` to `/session/<folder>` on natedev and `~/session/<folder>` on the Mac.
+The launchers set `TMPDIR` to `/session/<folder>` on natedev and `~/session/<folder>` on the Mac.
 They set `CLAUDE_SESSION_FOLDER` to the folder name.
-Claude Code creates its `claude-<uid>` scratch tree inside that folder.
-The launcher keeps a valid folder already set for that launch.
-Otherwise it uses the staff member, a saved session mapping, or the working folder to select the name.
+Claude Code creates its `claude-<uid>` scratch tree in that folder.
+The launchers give new conversations a UUID with `--session-id`.
+Claude keeps its selection behavior for `--continue` and the resume picker.
+The launcher keeps an inherited folder if its record names the session ID or the admitted member.
+The launcher otherwise selects a folder from the staff member, the session index, or the working folder.
 
-Herdr sets both variables for member, standalone, side, clone, producer, showrunner and unit panes.
-Account moves, restarts and reboots use the same folder selection when they start Claude.
-The terminal aliases and account probes use the account launcher or the relaunch supervisor.
-Background workers, Nix launches, message review, message relays and reply shots set the folder before Claude starts.
+Herdr prefixes the Claude command in the pane with both environment variables.
+Herdr uses the same deadline for folder setup and startup.
+Background workers use the member from admission.
+The Nix launcher uses the requested agent kind to select the Claude launch path.
 
-A folder error produces a diagnostic and the launch continues.
+`session.lock_wait_seconds` in `build_folders.conf` sets the root lock wait.
+The default is two seconds.
+`session.claim_start_seconds` in `build_folders.conf` sets how long a folder record holds the folder before its session registers.
+The default is 30 seconds.
+A start that exceeds this window can lose its folder to another launch with the same folder name.
+A folder error prints one line and Claude starts without a session folder in its environment.
 The SessionStart hook reports starts without the session folder and exports a temporary folder for Bash tools.
 If the session root is unavailable, those tools use the former `/tmp/claude/session/<session id>` root.
 A run and `verify.sh --session-dir` use the run's own `tmp` folder.
