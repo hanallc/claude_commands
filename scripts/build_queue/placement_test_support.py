@@ -5,7 +5,6 @@ from collections.abc import Callable
 from dataclasses import replace
 from decimal import Decimal
 import json
-import os
 from pathlib import Path
 import subprocess
 import time
@@ -13,7 +12,7 @@ from typing import cast, override
 from unittest import mock
 
 from scripts.aws_target import gate_dispatch, hana_placement as hana, ledger as aws_ledger
-from scripts.aws_target.ledger_test_support import install_aws_fixture_settings
+from scripts.aws_target.ledger_test_support import account_fixture_path, install_aws_fixture_settings, install_cost_settings
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service
 from scripts.build_queue import execution_identity, mac_run, placement
@@ -114,7 +113,7 @@ def mac_linux_fixture(fixture: AdmissionFixture, *, enabled: str = "on", registe
         + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
     _ = (fixture.root / "mac_linux.conf").write_text(
         "ssh.hops=fixture-mac fixture-guest\nguest.user=fixture\ntest.jobs=8\n"
-        + "run.time_limit_seconds=7200\n")
+        + "run.time_limit_seconds=7200\n\n# whole: 1..\nssh.connect_attempts=3\n")
     backoff = fixture.root / ".local/state/build-targets/mac-linux/unreachable_until"
     backoff.parent.mkdir(parents=True, exist_ok=True)
     return backoff
@@ -177,9 +176,8 @@ def register_scaler(fixture: PlacementFixture) -> placement.PlacementCandidate:
 def scaler_gate_request(fixture: PlacementFixture) -> wire.PlacementRequest:
     request = mac_linux_and_natedev_request(fixture)
     install_aws_fixture_settings(fixture.root)
+    install_cost_settings(account_fixture_path(fixture.root))
     cloud = register_scaler(fixture)
-    _ = cast(object, fixture.enter_context(mock.patch.dict(os.environ,
-        {"AWS_TARGET_CONFIG": str(fixture.root / "aws_target.conf")})))
     book = aws_ledger.CostLedger(target_config.ssh_target_state_directory("aws"))
     book.record_inventory(aws_ledger.ResourceInventory(int(fixture.clock.now()), (), "fixture", builder_removed=True))
     local = request.local
@@ -366,7 +364,9 @@ def aws_gate_request(fixture: PlacementFixture, *, enabled: bool = True, daily_r
         "targets=natedev,claude-aws\nkind.claude-aws=scaler\nsettings.claude-aws=cloud_gate.conf\n"
         + f"enabled.claude-aws={'on' if enabled else 'off'}\n")
     _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=on\n")
-    _ = write_config_fixture(fixture.root / "aws_target.conf", "# range: 0..\ndaily_limit_usd=35\n")
+    account = account_fixture_path(fixture.root)
+    install_cost_settings(account)
+    _ = write_config_fixture(account, "# range: 0..\ndaily_limit_usd=35\n")
     book = aws_ledger.CostLedger(fixture.root / "queue-target-state" / "aws")
     now = int(fixture.clock.now())
     with book.transaction() as state:
