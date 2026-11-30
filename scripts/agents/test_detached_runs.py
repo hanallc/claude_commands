@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from scripts.direct import pass_record as pass_recorder
-from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.fixture_test_support import clean_up_fixture, set_up_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 
 import contextlib
@@ -25,12 +25,12 @@ import time
 import unittest
 from weakref import ref
 from collections.abc import Callable, Generator, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from importlib import import_module
 from pathlib import Path
-from threading import Barrier, Event, current_thread
+from threading import Barrier, Event, Thread, current_thread
 from types import SimpleNamespace
 from typing import IO, Literal, cast, final, override
 from unittest.mock import ANY, MagicMock, call, patch
@@ -3464,6 +3464,14 @@ class PaneRunDeliveryTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.fixture = set_up_fixture(self.addCleanup, pane_support.WorkerPaneTests())
+
+        def deferred_delivery_waiter(*, target: Callable[[], int], daemon: bool) -> Thread:
+            waiter = Thread(target=target, daemon=daemon)
+            # The thread reaps the child. Join it before removing the fixture directory.
+            self.addCleanup(LauncherHangGuard("deferred delivery cleanup").join, waiter)
+            return waiter
+
+        _ = self.enterContext(patch.object(detached_runs, "Thread", new=deferred_delivery_waiter))
         self.inputs = []
         self.notices = []
         self.defer_transcript = False
@@ -4340,6 +4348,49 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(self.inputs, inputs)
         alerts = [text for _, text in self.notices if f"Detached run {record['run_id']}. Result delivery is unconfirmed." in text]
         self.assertEqual(len(alerts), 1)
+
+    def test_fixture_waits_for_deferred_delivery_before_removing_its_directory(self) -> None:
+        case = set_up_fixture(self.addCleanup, PaneRunDeliveryTests("runTest"))
+        worker = case.fixture.worker()
+        record = case.record(worker, "late-delivery")
+        path = Path(record["log"]).with_suffix(".json")
+        record.update(status="finished", pid=DEAD_PID, exit_code=0, delivery=detached_runs.WORKER_READINESS_PENDING)
+        write_text_atomic(path, json.dumps(record))
+        lock = path.with_name(f".{path.stem}.retry.lock")
+        guard = LauncherHangGuard("late deferred delivery")
+        waiting = Future[Thread]()
+        release = Event()
+        opened_lock = Event()
+
+        def delayed_delivery() -> int:
+            waiting.set_result(current_thread())
+            guard.event(release)
+            try:
+                lock.touch()
+            except FileNotFoundError:
+                return 1
+            opened_lock.set()
+            return 0
+
+        with patch.object(subprocess, "Popen", return_value=SimpleNamespace(wait=delayed_delivery)) as spawn:
+            detached_runs.resume_pending_worker_results(case.run_dir, worker.id)
+        spawn.assert_called_once()
+        waiter = guard.result(waiting)
+        join = Thread.join
+
+        def join_after_release(thread: Thread, timeout: float | None = None) -> None:
+            if thread is waiter:
+                release.set()
+            join(thread, timeout)
+
+        try:
+            with patch.object(Thread, "join", new=join_after_release):
+                clean_up_fixture(case)
+        finally:
+            # Without the fixture join, the child opens the lock after removal.
+            release.set()
+            guard.join(waiter)
+        self.assertTrue(opened_lock.is_set(), "Cleanup removed the directory before deferred delivery opened its lock.")
 
     def test_hook_recovers_done_after_a_result_from_an_earlier_pass(self) -> None:
         for delivery in ("confirmed", "running marker", "quoted in another dispatch", "later ordinary reply"):
