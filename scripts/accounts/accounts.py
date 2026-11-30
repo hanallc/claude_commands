@@ -5039,6 +5039,8 @@ class StatusReading:
     first_next_moves: FirstNextMoveEntries | NextMovesUnavailable = field(default_factory=NextMovesUnavailable)
     claude_registry_unreadable: bool = False
     live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
+    # The notes that ask nate for a step by hand, such as a login. Other notes are faults.
+    hand_steps: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -6053,6 +6055,15 @@ class StatusProblem:
     affected_roles: tuple[str, ...] = ()
 
 
+HAND_STEP_KINDS: frozenset[ProblemKind] = frozenset(
+    ("signed out", "wrong login", "identity", "access", "note", "unnoted", "unreadable note"))
+
+
+def is_hand_step(problem: StatusProblem) -> bool:
+    """Tell whether only nate can repair the problem: a login, a sign-in, a home or an account note."""
+    return isinstance(problem.cause, ProblemCause) and problem.cause.kind in HAND_STEP_KINDS
+
+
 def render_status_problem(problem: StatusProblem) -> str:
     if isinstance(problem.cause, ProblemCause) and isinstance(problem.cause.location, McpServerCause):
         line = f"{problem.subject} {problem.wrong}"
@@ -6607,7 +6618,9 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     problems.extend(diagnostics)
     for problem in problems:
         _observe_status_problem(problem)
-    notes = [render_status_problem(problem) for problem in merge_status_problems(problems)]
+    merged = merge_status_problems(problems)
+    notes = [render_status_problem(problem) for problem in merged]
+    hand_steps = tuple(render_status_problem(problem) for problem in merged if is_hand_step(problem))
     notes.extend(counts.problems)
     notes.extend(counts.peer_count_notes)
     detail_lines: tuple[str, ...] = ()
@@ -6619,7 +6632,7 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
             *_move_status_lines(moves.account_moves(journal), zone, account_config=account_config), *_routing_status_lines(journal, zone))
     return StatusReading(rows, tuple(notes), detail_lines, zone, now, tuple(represented_stderr), session_inputs,
                          claude_registry_unreadable=counts.claude_registry_unreadable,
-                         live_claude_accounts=local_sessions.live_claude_accounts)
+                         live_claude_accounts=local_sessions.live_claude_accounts, hand_steps=hand_steps)
 
 
 @dataclass

@@ -1,0 +1,137 @@
+"""Tests for the Accounts fault watch, with a fixture List."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import override
+
+from scripts.accounts import account_faults
+from scripts.accounts.account_faults import ClosedBug, Fault, NoBug, OpenBug
+
+AT = datetime(2026, 11, 30, 14, 0, tzinfo=timezone.utc)
+HOLD = timedelta(minutes=10)
+WARNING = "* accounts: read warning; worker pane evidence incomplete at 13:58"
+
+
+@dataclass
+class FixtureList:
+    bugs: dict[str, OpenBug | ClosedBug] = field(default_factory=dict)
+    added: list[tuple[str, str, str, ClosedBug | NoBug]] = field(default_factory=list)
+    updated: list[tuple[int, str]] = field(default_factory=list)
+
+    def find(self, tag: str) -> OpenBug | ClosedBug | NoBug:
+        return self.bugs.get(tag, NoBug())
+
+    def add(self, title: str, evidence: str, tag: str, related: ClosedBug | NoBug) -> int:
+        number = 900 + len(self.added)
+        self.added.append((title, evidence, tag, related))
+        self.bugs[tag] = OpenBug(number)
+        return number
+
+    def update(self, bug: OpenBug, evidence: str) -> None:
+        self.updated.append((bug.number, evidence))
+
+
+class AccountFaultsTest(unittest.TestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.path: Path = Path()
+        self.bugs: FixtureList = FixtureList()
+
+    @override
+    def setUp(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="account-faults-")))
+        self.path = folder / "account_faults.json"
+        self.bugs = FixtureList()
+
+    def watch(self, notes: tuple[str, ...], minutes: float) -> list[str]:
+        found = account_faults.faults(notes, (), mac_off=False)
+        return account_faults.watch(found, AT + timedelta(minutes=minutes), timezone.utc, self.bugs,
+                                    hold=HOLD, path=self.path)
+
+    def test_the_key_keeps_the_words_and_drops_numbers_and_times(self) -> None:
+        self.assertEqual(account_faults.fault_key(WARNING),
+                         "accounts: read warning; worker pane evidence incomplete at #:#")
+        self.assertEqual(account_faults.fault_key(WARNING.replace("13:58", "14:06")), account_faults.fault_key(WARNING))
+
+    def test_hand_steps_are_not_faults_and_a_mac_turned_off_makes_none(self) -> None:
+        login = "claude3: not logged in; log in on it"
+        mac = "mac counts from 13:40, 20 min old"
+        found = account_faults.faults((WARNING, login, mac), (login,), mac_off=True)
+        self.assertEqual([fault.note for fault in found], [WARNING.removeprefix("* ")])
+        self.assertEqual(len(account_faults.faults((mac,), (), mac_off=False)), 1)
+
+    def test_a_fault_that_goes_away_before_the_hold_makes_no_bug(self) -> None:
+        self.assertEqual(self.watch((WARNING,), 0), [])
+        self.assertEqual(self.watch((WARNING,), 4), [])
+        self.assertEqual(self.watch((), 6), [])
+        self.assertEqual(self.watch((WARNING,), 12), [])
+        self.assertEqual((self.bugs.added, self.bugs.updated), ([], []))
+
+    def test_a_fault_that_stays_files_one_bug_and_a_repeat_rewrites_its_evidence(self) -> None:
+        for minutes in (0, 2, 4, 6, 8):
+            _ = self.watch((WARNING,), minutes)
+        self.assertEqual(self.bugs.added, [])
+        lines = self.watch((WARNING.replace("13:58", "14:09"),), 10)
+        tag = Fault(account_faults.fault_key(WARNING), "").tag
+        self.assertEqual(lines, [f"account faults: filed List 900 for {tag}"])
+        title, evidence, filed_tag, related = self.bugs.added[0]
+        self.assertTrue(title.startswith("Bug: Accounts fault: accounts: read warning"))
+        self.assertEqual(evidence, "6 reads, first 11-30 14:00, last 11-30 14:10: "
+                                   + "accounts: read warning; worker pane evidence incomplete at 14:09")
+        self.assertEqual((filed_tag, related), (tag, NoBug()))
+        self.assertEqual(self.watch((), 11), [])
+        self.assertEqual(self.watch((WARNING,), 30), [])
+        self.assertEqual(len(self.bugs.added), 1)
+        self.assertEqual(self.bugs.updated, [(900, "7 reads, first 11-30 14:00, last 11-30 14:30: "
+                                                     + WARNING.removeprefix("* "))])
+
+    def test_a_closed_bug_and_the_fault_again_make_a_new_related_bug_after_the_hold(self) -> None:
+        tag = Fault(account_faults.fault_key(WARNING), "").tag
+        for minutes in (0, 10):
+            _ = self.watch((WARNING,), minutes)
+        self.bugs.bugs[tag] = ClosedBug(900)
+        self.assertEqual(self.watch((WARNING,), 20), [])
+        self.assertEqual(self.watch((WARNING,), 25), [])
+        self.assertEqual(len(self.bugs.added), 1)
+        self.assertEqual(self.watch((WARNING,), 30), [f"account faults: filed List 901 for {tag}"])
+        self.assertEqual(self.bugs.added[1][3], ClosedBug(900))
+        self.assertTrue(self.bugs.added[1][1].startswith("3 reads, first 11-30 14:20, last 11-30 14:30: "))
+
+    def test_an_open_bug_from_an_earlier_file_takes_the_count(self) -> None:
+        tag = Fault(account_faults.fault_key(WARNING), "").tag
+        self.bugs.bugs[tag] = OpenBug(850)
+        _ = self.watch((WARNING,), 0)
+        self.assertEqual(self.watch((WARNING,), 10), [])
+        self.assertEqual(self.bugs.added, [])
+        self.assertEqual(self.bugs.updated[0][0], 850)
+
+    def test_an_unreadable_state_file_starts_a_new_hold(self) -> None:
+        _ = self.path.write_text("{not json", encoding="utf-8")
+        self.assertEqual(self.watch((WARNING,), 0), [])
+        tag = Fault(account_faults.fault_key(WARNING), "").tag
+        self.assertEqual(self.watch((WARNING,), 10), [f"account faults: filed List 900 for {tag}"])
+
+
+
+class HandStepTest(unittest.TestCase):
+    def test_only_login_sign_in_home_and_note_problems_are_hand_steps(self) -> None:
+        from scripts.accounts import accounts
+
+        def problem(kind: accounts.ProblemKind) -> accounts.StatusProblem:
+            return accounts.StatusProblem("claude3", "fixture", accounts.ProblemCause(kind, "fixture cause"),
+                                          accounts.NoUserStep())
+
+        hand = [kind for kind in ("signed out", "wrong login", "identity", "access", "note", "unnoted",
+                                  "unreadable note", "warning", "usage", "startup", "role", "check")
+                if accounts.is_hand_step(problem(kind))]
+        self.assertEqual(hand, ["signed out", "wrong login", "identity", "access", "note", "unnoted", "unreadable note"])
+        self.assertFalse(accounts.is_hand_step(accounts.StatusProblem("claude3", "fixture", accounts.NoSeparateCause(),
+                                                                      accounts.NoUserStep())))
+
+if __name__ == "__main__":
+    _ = unittest.main()

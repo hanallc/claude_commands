@@ -1421,6 +1421,9 @@ The mark is `waiting` after Ask question and `done` after Approve or Send feedba
 
 Hana console, Accounts (`/console/accounts.html`) shows the accounts board.
 The console lists it as **Accounts**, with the Lucide `users` icon.
+The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
+These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
+Other status notes are faults; `scripts/accounts/account_faults.py` files them as List bugs for brain.
 The **Moves** card precedes the Accounts table when a move is in progress or an earlier move exists.
 The card reads batch progress from `~/.local/state/accounts/move-progress/`.
 The page shows progress only while a move is in progress.

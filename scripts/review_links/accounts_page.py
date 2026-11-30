@@ -837,7 +837,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                         + (account_end if index == 0 else _cell("", "right") * 3 + _cell("")) + "</tr>")
             values.append({**account_values, "role": role.casefold() or None, "next": _next_sort_value(move)})
             labels_in_row_order.append(label)
-    problems = "".join(f"<li>{html.escape(note.removeprefix('* '))}</li>" for note in reading.notes)
+    steps = "".join(f"<li>{html.escape(note.removeprefix('* '))}</li>" for note in reading.hand_steps)
     targets_json = html.escape(json.dumps(targets), quote=True)
     first = reading.first_next_moves
     settings = ({group: [next_moves.format_next_move_percent(entry.at_percent), entry.measure.value]
@@ -856,7 +856,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                        descending=descending,
                        attributes=(f' data-detail-columns="{ACCOUNT_DETAIL_COLUMNS}"'
                                    f' data-move-percent="{percent}" data-move-targets="{targets_json}" data-next-settings="{settings_json}"'),
-                       after=f'<h2>Problems</h2><ul class="problems">{problems}</ul>' if problems else "")
+                       after=f'<h2>Steps for you</h2><ul class="hand-steps">{steps}</ul>' if steps else "")
 
 
 def _count_tooltip(cell_id: str, value: str, lines: Sequence[str],
@@ -1067,7 +1067,7 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
 
 def board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | None = None, *,
           role_arrivals: Sequence[run_out.RoleArrival] = ()) -> str:
-    """Render the account facts, roles, and problems from the same reading."""
+    """Render the account facts, roles, and hand steps from the same reading."""
     lines = accounts.status_board(reading, include_empty_total=True)["rows"]
     rows_by_account: dict[str, list[accounts.BoardRow]] = {}
     labels: dict[str, accounts.BoardSpan] = {}
@@ -1478,7 +1478,7 @@ def page() -> bytes:
         cleared = cleared_quotas(quota_state(review_link.review_root()))
         alerts = active_quotas(accounts.weekly_quotas(reading.rows), quota_alert_settings(), cleared)
     except (UnreadableQuotaState, InvalidQuotaThresholds) as error:
-        reading = replace(reading, notes=(*reading.notes, str(error)))
+        reading = replace(reading, notes=(*reading.notes, str(error)), hand_steps=(*reading.hand_steps, str(error)))
         alerts = {}
     history = moves.read_move_progress()
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=_retryable_members(history, reading))
@@ -1701,8 +1701,8 @@ border:1px solid var(--line);border-radius:11px;background:var(--hover);color:va
 .quota-panel p{color:var(--ink-2);margin:2px 0 10px;font-size:.76rem}
 .quota-panel button{border:0;border-radius:7px;padding:5px 14px;background:var(--filter-selected-bg);
 color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
-.problems{list-style:none;padding:0;margin:12px 0 0;font-size:.86rem}
-.problems li{padding:2px 0;color:var(--warning)}.problems li::before{content:"• "}
+.hand-steps{list-style:none;padding:0;margin:12px 0 0;font-size:.86rem}
+.hand-steps li{padding:2px 0;color:var(--warning)}.hand-steps li::before{content:"• "}
 </style>"""
 
 POPUP = '''<dialog class="color-picker" aria-labelledby="color-title" data-color-picker>
