@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import select
-from secrets import token_hex
 import shlex
 import shutil
 import signal
@@ -225,11 +224,7 @@ class StartedStep(TypedDict):
 
 
 class CopyOrderTests(unittest.TestCase):
-    case_root: ClassVar[Path]
-    case_seed: ClassVar[Path]
-    case_environment: ClassVar[dict[str, str]]
-    verify_seed: ClassVar[Path]
-    verify_environment: ClassVar[dict[str, str]]
+    repository_seed: ClassVar[ImmutableGitSeed]
     child_bytecode: ClassVar[Path]
     root: Path = Path()
     source: Path = Path()
@@ -248,29 +243,17 @@ class CopyOrderTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
-        seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="copy-order-"))).resolve()
-        cls.case_root = seed / "case"
-        cls.case_seed = seed / "case-seed"
-        cls.verify_seed = seed / "verify-seed"
-        cls.verify_environment = {}
+        seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="copy-order-seed-")))
         cls.child_bytecode = seed / "bytecode"
-        repository_seed = ImmutableGitSeed.create(seed / "git", "main", "Copy Tests", "copies@example.invalid",
+        cls.repository_seed = ImmutableGitSeed.create(seed / "git", "main", "Copy Tests", "copies@example.invalid",
             {"Cargo.toml": "[workspace]\n", "tracked.txt": "committed\n", "gate.py": GATE_COMMAND,
              ".gitignore": "target/\n"})
-        cls.case_root.mkdir(mode=0o700)
-        cls.case_environment = copies_environment(cls.case_root, repository="origin")
-        _ = shutil.copyfile(ADMISSION_CONFIG_FIXTURE, Path(cls.case_environment["CONF_DIR"]) / "build_admission.conf")
-        repository = cls.case_root / "repository"
-        repository_seed.copy_to(repository / "checkout", repository / "origin.git")
-        _ = cls.case_root.rename(cls.case_seed)
 
     @override
     def setUp(self) -> None:
-        self.root = self.case_root
-        self.root.mkdir(mode=0o700)
-        self.addCleanup(shutil.rmtree, self.root)
-        _ = subprocess.run(["cp", "-a", "--", f"{self.case_seed}/.", str(self.root)], check=True)
-        environment = {**self.case_environment, **build_fixture_sessions("")}
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="copy-order-"))).resolve()
+        environment = {**copies_environment(self.root, repository="origin"), **build_fixture_sessions("")}
+        _ = shutil.copyfile(ADMISSION_CONFIG_FIXTURE, Path(environment["CONF_DIR"]) / "build_admission.conf")
         # Reuse child imports in a private cache outside the checkout.
         environment.update(PYTHONPYCACHEPREFIX=str(self.child_bytecode), PYTHONDONTWRITEBYTECODE="")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
@@ -299,7 +282,7 @@ class CopyOrderTests(unittest.TestCase):
         self.build_sessions = build_fixture_sessions(member.current_session)
         os.environ.update(self.build_sessions)
         self.source = self.root / "repository" / "checkout"
-        _ = copies.git(self.source, "update-index", "--refresh")
+        self.repository_seed.copy_to(self.source, self.source.parent / "origin.git")
         self.copy_root = self.root / "build"
         self.processes = []
         self.requests = []
@@ -893,31 +876,11 @@ placement_once
     def verify_source(self) -> VerifyMacOffloadFixture:
         tools = VerifyMacOffloadFixture()
         tools.root = self.root / "verify"
-        origin = self.root / "remotes" / "verify.git"
-        cls = type(self)
-        verify_seed = self.verify_seed / tools.root.name
-        remotes_seed = self.verify_seed / origin.parent.name
-        if not self.verify_environment:
-            self.build_verify_source(tools, origin)
-            self.verify_seed.mkdir()
-            _ = tools.root.rename(verify_seed)
-            _ = origin.parent.rename(remotes_seed)
-            cls.verify_environment = tools.environment.copy()
-        _ = subprocess.run(["cp", "-a", "--", str(verify_seed), str(remotes_seed), str(self.root)], check=True)
-        # Refresh the copied index before tests save its bytes or edit tracked files.
-        _ = copies.git(tools.root, "update-index", "--refresh")
-        tools.fixture_paths()
-        tools.environment = self.verify_environment.copy()
-        tools.environment["TEST_ROOT_COMMIT"] = token_hex(20)
-        tools.environment.update(self.build_sessions)
-        return tools
-
-    def build_verify_source(self, tools: VerifyMacOffloadFixture, origin: Path) -> None:
-        """Prepare the Git source and installed commands at the paths used by each test."""
         tools.root.mkdir()
         tools.build_fixture()
         _ = shutil.copyfile(ADMISSION_CONFIG_FIXTURE, tools.root / "build_admission.conf")
         _ = shutil.copyfile(ADMISSION_CONFIG_FIXTURE, tools.home / ".claude/config/build_admission.conf")
+        tools.environment.update(self.build_sessions)
         tools.environment["PYTHONPYCACHEPREFIX"] = str(self.child_bytecode)
         real_git = shutil.which("git")
         assert real_git is not None
@@ -926,6 +889,7 @@ placement_once
         (tools.bin_directory / "git").symlink_to(real_git)
         _ = (tools.root / ".gitignore").write_text("/*\n!/Cargo.toml\n!/src/\n")
         _ = (tools.root / "src/main.rs").write_text("fn main() {}\n")
+        origin = self.root / "remotes" / "verify.git"
         for arguments in (("init", "-q", "--bare", str(origin)), ("init", "-q", "-b", "main"),
                 ("remote", "add", "origin", str(origin)), ("add", "Cargo.toml", "src"),
                 ("-c", "user.name=Test", "-c", "user.email=copies@example.invalid", "commit", "-qm", "fixture")):
@@ -947,6 +911,7 @@ placement_once
             + '    if \'name = "sample"\' not in Path("Cargo.toml").read_text():\n'
             + '        metadata["workspace_members"] = []; metadata["packages"] = []\n'
             + '    print(json.dumps(metadata))'))
+        return tools
 
     def verify_run_environment(self, tools: VerifyMacOffloadFixture) -> dict[str, str]:
         environment = {**tools.environment, **{key: os.environ[key] for key in (

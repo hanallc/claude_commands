@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from functools import cache
-import importlib.util
 from itertools import takewhile
 from pathlib import Path
 import os
@@ -43,33 +42,6 @@ class CopyTime(NamedTuple):
 
 
 COPY_TIMES: list[CopyTime] = []
-
-# The gate sets both PEP 552 flags so Python checks the source hash at import.
-CHECKED_HASH_HEADER = importlib.util.MAGIC_NUMBER + b"\x03\x00\x00\x00"
-
-
-def copy_checked_bytecode(source: Path, destination: Path) -> None:
-    """Copy current bytecode for a source that the fixture just copied."""
-    cache_name = Path(importlib.util.cache_from_source(source.name)).name
-    bytecode = source.parent / "__pycache__" / cache_name
-    if bytecode.parent.is_symlink() or bytecode.is_symlink():
-        return
-    try:
-        with bytecode.open("rb") as compiled:
-            header = compiled.read(16)
-    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
-        return
-    if not header.startswith(CHECKED_HASH_HEADER) or header[8:] != importlib.util.source_hash(destination.read_bytes()):
-        return
-
-    target = destination.parent / "__pycache__" / cache_name
-    if target.parent.is_symlink() or target.is_symlink() or target.exists():
-        return
-    try:
-        target.parent.mkdir(exist_ok=True)
-    except FileExistsError:
-        return
-    _ = shutil.copy2(bytecode, target)
 
 
 @cache
@@ -127,8 +99,6 @@ def copy_helpers(home: Path, *folders: str) -> Path:
             source = SOURCE / relative
             if not source.is_symlink():
                 _ = shutil.copy2(source, destination)
-                if source.suffix == ".py":
-                    copy_checked_bytecode(source, destination)
             elif (resolved := source.resolve()).is_dir():
                 target = Path(os.readlink(source))
                 if (target.is_absolute() or not resolved.is_relative_to(SOURCE)

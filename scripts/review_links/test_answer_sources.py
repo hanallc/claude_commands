@@ -25,7 +25,6 @@ from urllib.parse import urlencode
 from scripts.console_text import check as console_text
 from scripts.lib import atomic_file
 from scripts.lib.file_lock import exclusive
-from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
@@ -3564,15 +3563,11 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(the_list.confirmed_exchanges(key, destination, saved), set(saved))
 
     def test_random_reply_claims_and_review_receipts(self) -> None:
-        _ = self.enterContext(fsync_skipped())
         choices = random.Random(46712)
         hidden = visible = 0
         unknown_with_copy = unknown_without_copy = 0
         for number in range(1, 65):
-            # A case reads its own List rows and receipts.
-            case_state = self.state / f"case-{number}"
-            with (self.subTest(case=number),
-                  patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(case_state)})):
+            with self.subTest(case=number):
                 historical_tag = choices.choice(("", "historical"))
                 reply_tag = question_path.answer_log_id(historical_tag) if historical_tag and choices.choice((True, False)) else ""
                 log = (ReviewLog(START, "nate", "question: Which side?", historical_tag),
