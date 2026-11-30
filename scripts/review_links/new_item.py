@@ -28,7 +28,7 @@ from scripts.lib import atomic_file, conf, main_publish
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.message import send_result
-from scripts.production import investigation, producer_map, record_store, repeat_rule, staff, the_list, unrouted_alert
+from scripts.production import investigation, producer_map, record_store, repeat_rule, staff, the_list
 from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, review_items, review_page, review_submissions
 
 SOURCE = "nate via /new_item"
@@ -720,14 +720,15 @@ def _assignment_message(notice: review_submissions.ListAssignmentNotice, identit
 def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, identity: str, key: str) -> bool:
     message = _assignment_message(notice, identity)
     try:
-        outcome, error = unrouted_alert.message_outcome(
-            notice.recipient, "morty", message, "--recipient-kind", notice.role,
-            *change_page.review_send_options(key, notice.recipient, urgent=True))
+        outcome, error = change_page.console_words_outcome(
+            notice.recipient, "morty", message, key, notice.recipient, "--recipient-kind", notice.role)
     except (OSError, subprocess.SubprocessError, UnicodeError) as failure:
         error = str(failure)
     else:
-        if isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome in {
-                "sent", "kept", "queued", "skipped"}:
+        if isinstance(outcome, change_page.UnprovedDelivery):
+            error = outcome.reason
+        elif isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome in {
+                "sent", "queued", "skipped"}:
             return True
     print(f"new_item: {identity} notice to {notice.recipient}: {error}", file=sys.stderr)
     return False
@@ -741,7 +742,8 @@ def refuse_scheduled_draft_reuse(request_id: str) -> None:
     review_submissions.refuse_scheduled_draft_reuse(request_id, load_list_draft=_load_list_draft)
 
 
-def submit_scheduled(request: new_item_dialog.ScheduledSubmission) -> review_submissions.ListItemDestination:
+def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
+                     live_words_limit: int) -> review_submissions.ListItemDestination:
     """File a browser Schedule and recover its receipt and notices on Retry."""
     fields: list[object] = [request.page, request.recipient_id, request.words]
     if request.producer_route:
@@ -750,6 +752,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission) -> review_sub
 
     @contextmanager
     def prepare() -> Generator[tuple[review_submissions.ListDraftClaim, review_submissions.ListDraftWriter]]:
+        words = new_item_dialog.read_words(request.words, "Your words", live_words_limit)
         with investigation.recipient_locks(request.recipient_id):
             members = staff.snapshot()
             recipient = review_submissions.selected_recipient(request.recipient_id, members)
@@ -757,7 +760,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission) -> review_sub
                 raise record_store.SubmissionError("Pick a producer.")
             producer = recipient if request.producer_route else None
             owner = review_submissions.assigned_member(request.assignment, recipient, members)
-            filing = prepare_scheduled(owner, request.words, members, producer=producer)
+            filing = prepare_scheduled(owner, words, members, producer=producer)
             notices, warning = _assignment_notices(
                 filing.title, filing.producer, filing.keeper, owner, members,
                 producer_assigns=request.producer_route and isinstance(request.assignment, new_item_dialog.ProducerAssigns))

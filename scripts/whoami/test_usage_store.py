@@ -56,6 +56,36 @@ class UsageStoreTests(unittest.TestCase):
         self.assertEqual(recent.reports[1].problem, "identity unavailable")
         self.assertEqual(usage_store.timer_file().stat().st_mode & 0o777, 0o600)
 
+    def test_claude_credit_reading_survives_timer_reuse_and_a_failed_read(self) -> None:
+        credits = agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED,
+                                                  balance_usd=42.5, spent_usd=10.0, limit_usd=80.0,
+                                                  credits_can_pay=agent_accounts.ClaudeCreditsCanPay.NO)
+        report = Report("Claude", email="fixture@example.invalid", claude_credits=credits)
+        usage_store.save([report], READ)
+        usage_store.save_timer_usage("selection", [report], READ)
+        recent = usage_store.recent_timer_usage("selection", READ + timedelta(minutes=1))
+        assert isinstance(recent, usage_store.RecentTimerUsage)
+        self.assertEqual(recent.reports[0].claude_credits, credits)
+        self.assertIsNone(recent.reports[0].credit_balance)
+        usage_store.save([Report("Claude", email=report.email)], READ + timedelta(minutes=1))
+        stored, = usage_store.load().values()
+        assert "claude_credits" in stored
+        self.assertEqual(stored["claude_credits"]["at"], READ.isoformat())
+        self.assertEqual(usage_store.stored_claude_credit_usage(stored["claude_credits"]), credits)
+        self.assertNotIn("credits", stored)
+
+    def test_old_claude_credit_readings_have_unknown_payment_state(self) -> None:
+        login = "fixture@example.invalid"
+        file = usage_store.store_file()
+        file.parent.mkdir(parents=True, exist_ok=True)
+        _ = file.write_text(json.dumps({
+            login: {"claude_credits": {"provider_use": "enabled", "at": READ.isoformat(), "spent_usd": 3.25}},
+        }))
+        stored = usage_store.load()[login]
+        assert "claude_credits" in stored
+        self.assertEqual(usage_store.stored_claude_credit_usage(stored["claude_credits"]),
+                         agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED, spent_usd=3.25))
+
     def test_login_end_round_trips_through_the_store_and_timer_and_clears_when_unknown(self) -> None:
         end = agent_accounts.LoginEndKnown(RESETS.astimezone(timezone(timedelta(hours=2))))
         for tool in ("Claude", "Codex"):

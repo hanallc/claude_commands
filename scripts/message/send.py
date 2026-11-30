@@ -130,7 +130,6 @@ import os
 import re
 import selectors
 import shlex
-import shutil
 import signal
 import socket
 import subprocess
@@ -153,7 +152,7 @@ from scripts.herdr import herdr_types, message_proof as _message_proof
 from scripts.lib import process_group
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
 from scripts.production import session_staff, staff, unit_lookup, unit_names
-from scripts.lib import conf, process_start
+from scripts.lib import agent_program, conf, process_start
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_bytes_atomic
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
@@ -192,7 +191,6 @@ from scripts.notify.user_action import (FIX, REFUSED_BEFORE_SENDING, ActionRefus
                          parse_user_action, SessionLine, split_session, session_prefix, typed_texts)  # noqa: E402
 
 STATE = review_hold.message_state_directory()
-CLAUDE = Path.home() / ".local" / "bin" / "claude"
 SESSIONS = Path.home() / ".claude" / "sessions"
 USER_CHANNEL = Path(__file__).resolve().parent.parent / "notify" / "pushover.py"
 # On the remote host: its own interpreter shim and copy of this script.
@@ -2679,9 +2677,8 @@ def relay_socket(message: Message, timeout: float, *,
     if isinstance(mailbox, NoRelayReplyMailbox):
         return message, Result("failed", f"{result.detail}; {dead_socket_reason(message.to)}")
     registry = sessions.read_registry()
-    if review_session:
-        mailbox = ConversationRecipient(machine(), review_session)
-    elif isinstance(mailbox, StaffClaudeRecipient):
+    # A staff mailbox follows the member's current session; its review is keyed by the staff id, not the session.
+    if isinstance(mailbox, StaffClaudeRecipient):
         member = staff.snapshot().by_id(mailbox.staff_id)
         if member is None or isinstance(member.retirement, staff.RetiredProducer):
             return message, Result("failed", "the staff recipient is unavailable")
@@ -3847,9 +3844,11 @@ def _unaccepted_relay(forward: RelayForward, reason: str, *, queue_if_unsent: bo
 
 
 def claude_binary() -> str | None:
-    if os.access(CLAUDE, os.X_OK):
-        return str(CLAUDE)
-    return shutil.which("claude")
+    path = os.pathsep.join((str(Path.home() / ".local/bin"), os.environ.get("PATH", os.defpath)))
+    try:
+        return agent_program.resolve_program("claude", environment={**os.environ, "PATH": path})
+    except FileNotFoundError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -6138,6 +6137,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             posted_on=options.scope.host if isinstance(options.scope, NamedMachine) else machine())
     log_route: Route = NO_CLAUDE_ROUTE
     review_session = ""
+    # Resolved once, so a /clear during this send cannot move the review to other files and locks.
+    review_key: str | review_hold.ReviewKey = ""
     review_route: review_hold.OpenReview | review_hold.AlreadyKeptForReview | review_hold.ReleasedMessages
     review_route = review_hold.ReleasedMessages(())
     review_error = ""
@@ -6152,8 +6153,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             review_session = claude_worker_session
         if review_session:
             try:
+                review_key = review_hold.review_key(review_session)
                 review_route = review_access.enter_context(review_hold.route(
-                    review_session, review_message, urgent=options.urgent,
+                    review_key, review_message, urgent=options.urgent,
                     record_keys=record_released_acceptances, include_new=isinstance(claim_result, ClaimGranted)))
             except (OSError, ValueError) as error:
                 review_error = f"review hold for {destination}: {error}"
@@ -6197,11 +6199,11 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             new_message_result = Result("failed", f"review hold for {destination}: {error}")
         else:
             new_message_result = Result("kept", f"{options.to} is in a review; held in "
-                                        + f"{review_hold.held_file(review_session)}, delivered at its end")
+                                        + f"{review_hold.held_file(review_key)}, delivered at its end")
 
     def review_transport(batch: review_hold.ReleasedMessages, *, batch_only: bool) -> Message:
         """Write the held part to the held messages file; the body names the file."""
-        body = review_hold.file_release(review_session, batch, now().timestamp(), batch_only=batch_only)
+        body = review_hold.file_release(review_key, batch, now().timestamp(), batch_only=batch_only)
         if not batch_only and isinstance(batch.new_message, review_hold.ReviewMessage):
             body += "\n\n" + review_hold.numbered_entries((batch.new_message,))
         return replace(message, summary="Messages from the review", text=body, review_batch=True,
@@ -6247,10 +6249,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
             result = Result("queued", f"no live Claude or Codex session answers to {route.name} ({route.session_id}),"
                             + " so it is kept for it")
             assert isinstance(plan, SessionIdWithoutLiveRecipient)
-            queue_mailbox = conversation_recipient(plan.recipient) if transport_message.review_batch else plan.recipient
             enqueue(replace(transport_message, key=None if transport_message.review_batch and not transport_message.once_per_key
                             else transport_message.key), result.detail, started,
-                    recipient=attempt_recipient, order=order, membership=membership, mailbox=queue_mailbox)
+                    recipient=attempt_recipient, order=order, membership=membership, mailbox=plan.recipient)
         elif isinstance(route, PaneWorkerRecipient):
             worker_message = transport_message if batch_only else message
             review_text = agent_text(transport_message) if transport_message.review_batch and not batch_only else ""
@@ -6281,8 +6282,6 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
                 queue_recipient = attempt.recipient
                 if isinstance(queue_recipient, RelayProcessRecipient):
                     return Result("failed", f"{relayed_result.detail}; {dead_socket_reason(message.to)}")
-                if transport_message.review_batch:
-                    queue_recipient = conversation_recipient(queue_recipient)
                 queued_message = replace(delivery_message, to=stable_mailbox_key(queue_recipient),
                                          key=(None if transport_message.review_batch and not transport_message.once_per_key
                                               else delivery_message.key))
@@ -6304,11 +6303,10 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
                     "queued",
                     f"no live session answers to {plan.address}, so it is kept under that name",
                 )
-                queue_mailbox = conversation_recipient(plan.recipient) if transport_message.review_batch else plan.recipient
                 enqueue(replace(transport_message, key=None if transport_message.review_batch and not transport_message.once_per_key
                                 else transport_message.key), result.detail, started,
                         recipient=attempt_recipient, order=order,
-                        membership=membership, mailbox=queue_mailbox, generation=plan.generation)
+                        membership=membership, mailbox=plan.recipient, generation=plan.generation)
                 if isinstance(plan.generation, session_staff.ProvedProcessGeneration):
                     log_route = ClaudeRoute("queue", "unresolved", time.monotonic() - claude_started)
             else:
@@ -6447,7 +6445,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot, review_
         # Settle the urgent key before taking the pending batch.
         review_access.close()
         try:
-            with review_hold.pending_release(review_session, record_keys=record_released_acceptances) as pending:
+            with review_hold.pending_release(review_key, record_keys=record_released_acceptances) as pending:
                 if pending.held:
                     released = deliver(review_transport(pending, batch_only=True), batch_only=True)
                     confirm_review_delivery(pending, released)
