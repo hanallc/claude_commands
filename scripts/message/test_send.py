@@ -60,6 +60,7 @@ from scripts.message import repeat_guard
 from scripts.message.relay_identity import publish_relay_identity, relay_session_name
 from scripts.message.relay_test_support import write_relay_record
 from scripts.lib import conf, names, process_start, models_registry
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.production import fake_unit_host, session_staff, staff, stall_watch, unit_lookup
 from scripts.message import send_result
 from scripts.message.unit_labels import StaffRowAnomaly
@@ -150,6 +151,7 @@ REAL_CURRENT_CLAUDE_RECORD = unit_lookup.current_claude_record
 
 def write_send_config(path: Path, values: str) -> int:
     """Write the settings that the send fixture uses."""
+    write_session_retries_fixture(path.parent)
     for name in ("postmaster", "codex_daemon", "send_repeat_guard", "rca", "machines", "production", "notify",
                  "user_zone"):
         _ = write_config_fixture(path.parent / f"{name}.conf")

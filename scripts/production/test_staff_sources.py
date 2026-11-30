@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.production import staff, staff_sources, session_staff
 from scripts.production.production_doc import ProductionDocument
 from scripts.production.staff_test_support import DEFAULT_SHOWRUNNER_LOG, StaffTestCase, unit_membership
@@ -80,6 +81,7 @@ class StaffSourcesTests(StaffTestCase):
         world.add(rows[3], "w1:p4")
         config = self.root / "config"
         config.mkdir()
+        write_session_retries_fixture(config)
         write_text_atomic(config / "direct.conf", "# Worker settings.\n")
         before = self.staff_file.read_bytes()
         with (mock.patch.dict(os.environ, {"CONF_DIR": str(config), "ROSTER_RUN_ROOT": str(self.root / "runs")}),
