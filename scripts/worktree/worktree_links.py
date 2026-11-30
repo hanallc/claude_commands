@@ -84,10 +84,54 @@ class ProjectFolderRename:
             self.destination.symlink_to(self.link, target_is_directory=True)
 
 
+@dataclass(frozen=True)
+class SessionFileMove:
+    """Move one session's conversation entry into the project folder of its new launch folder."""
+
+    source: Path
+    destination: Path
+    created_folder: bool
+
+    def apply(self) -> None:
+        if os.path.lexists(self.destination):
+            raise FileExistsError(f"{self.destination}: a conversation entry is already there")
+        if self.created_folder:
+            self.destination.parent.mkdir()
+        os.rename(self.source, self.destination)
+
+    def restore(self) -> None:
+        if os.path.lexists(self.source):
+            raise FileExistsError(f"{self.source}: the conversation source is occupied during rollback")
+        os.rename(self.destination, self.source)
+        if self.created_folder:
+            self.destination.parent.rmdir()
+
+
+def session_file_moves(session: str, launch: Path) -> tuple[SessionFileMove, ...]:
+    """Find a session's conversation entries that sit outside the project folder of its launch folder."""
+    if not session:
+        return ()
+    target = project_folder(launch)
+    moves: list[SessionFileMove] = []
+    for projects in sorted({(folder / "projects").resolve() for folder in config_dirs()}):
+        destination = projects / target
+        created = not os.path.lexists(destination)
+        for transcript in sorted(projects.glob(f"*/{session}.jsonl")):
+            if transcript.parent == destination:
+                continue
+            for entry in (transcript, transcript.with_suffix("")):
+                if os.path.lexists(entry):
+                    moves.append(SessionFileMove(entry, destination / entry.name, created))
+                    created = False
+    return tuple(moves)
+
+
 @dataclass
 class TranscriptMoves:
     folders: tuple[ProjectFolderRename, ...]
-    applied: list[ProjectFolderRename] = field(default_factory=list, init=False)
+    session: str = ""
+    launch: Path = Path()
+    applied: list[ProjectFolderRename | SessionFileMove] = field(default_factory=list, init=False)
 
     def require_idle(self) -> None:
         if not self.folders:
@@ -113,6 +157,9 @@ class TranscriptMoves:
             for folder in self.folders:
                 folder.apply()
                 self.applied.append(folder)
+            for entry in session_file_moves(self.session, self.launch):
+                entry.apply()
+                self.applied.append(entry)
         except BaseException:
             self.restore()
             raise
@@ -156,11 +203,57 @@ def _require_idle_temp_folders(sources: tuple[Path, ...]) -> None:
             raise ValueError(f"{name}: pid {pid} {how}")
 
 
-def transcript_moves(old: Path, new: Path) -> TranscriptMoves:
-    """Check every Claude project destination before any rename."""
+@dataclass(frozen=True)
+class BackgroundJob:
+    """A Claude background task that still writes its output file."""
+
+    task: str
+    command: str
+
+
+@dataclass(frozen=True)
+class BackgroundJobsUnknown:
+    reason: str
+
+
+def session_background_jobs(session: str) -> tuple[BackgroundJob, ...] | BackgroundJobsUnknown:
+    """Name the session's running background tasks, which end when the session stops."""
+    from scripts.herdr import herdr
+    from scripts.lint import tmp_sweep
+
+    temp_name = f"claude-{os.getuid()}"
+    parents = (_LEGACY_TEMP_PARENT / temp_name, *session_folder.configured_root().glob(f"*/{temp_name}"))
+    folders = tuple(str(tasks) for parent in parents for tasks in parent.glob(f"*/{session}/tasks") if tasks.is_dir())
+    if not session or not folders:
+        return ()
+    uses = (tmp_sweep.lsof_paths(folders) if sys.platform == "darwin"
+            else tmp_sweep.process_paths(str(herdr.proc_root()), folders))
+    if isinstance(uses, tmp_sweep.ProcessUsesUnavailable):
+        return BackgroundJobsUnknown(f"cannot read the processes that use {folders[0]}")
+    holders: dict[str, int] = {}
+    for name, pid, how in sorted(uses.paths, key=lambda use: use[1]):
+        path = Path(name.removesuffix(tmp_sweep.DELETED_SUFFIX))
+        if how in (tmp_sweep.HOLDS_FILE, tmp_sweep.WRITES_FILE) and path.suffix == ".output":
+            _ = holders.setdefault(path.stem, pid)
+    return tuple(BackgroundJob(task, _process_command(pid)) for task, pid in sorted(holders.items()))
+
+
+def _process_command(pid: int) -> str:
+    from scripts.herdr import herdr
+
+    try:
+        arguments = (herdr.proc_root() / str(pid) / "cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return f"pid {pid}"
+    command = " ".join(argument.decode(errors="replace") for argument in arguments if argument)
+    return " ".join(command.split())[:160] or f"pid {pid}"
+
+
+def transcript_moves(old: Path, new: Path, *, session: str = "") -> TranscriptMoves:
+    """Check every Claude project destination before any rename; the session's own entry follows its new folder."""
     old_name, new_name = project_folder(old), project_folder(new)
     if old_name == new_name:
-        return TranscriptMoves(())
+        return TranscriptMoves((), session, new)
     roots = {(folder / "projects").resolve(): _ProjectKind.TRANSCRIPT for folder in config_dirs()}
     temp_name = f"claude-{os.getuid()}"
     legacy_temp = _LEGACY_TEMP_PARENT / temp_name
@@ -179,7 +272,7 @@ def transcript_moves(old: Path, new: Path) -> TranscriptMoves:
         if stat.S_ISDIR(entry.st_mode):
             folders.append(ProjectFolderRename(source, destination, kind, entry.st_dev, entry.st_ino,
                                                _project_link(source, destination, kind)))
-    return TranscriptMoves(tuple(folders))
+    return TranscriptMoves(tuple(folders), session, new)
 
 
 @dataclass(frozen=True)

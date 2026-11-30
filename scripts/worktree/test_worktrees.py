@@ -437,6 +437,77 @@ class SessionTempMoveTests(unittest.TestCase):
         self.assertFalse(self.second_session.parent.exists())
 
 
+    def test_background_jobs_name_each_task_output_a_process_holds(self) -> None:
+        tasks = self.first_session / "project" / "moved-session/tasks"
+        tasks.mkdir(parents=True)
+        running, finished = tasks / "brunning.output", tasks / "bfinished.output"
+        for path in (running, finished):
+            _ = path.write_text("")
+        pid = 102
+        process = self.proc / str(pid)
+        (process / "fd").mkdir(parents=True)
+        other_uid = os.geteuid() + 1
+        _ = (process / "status").write_text(f"State:\tS\nUid:\t{other_uid}\t{other_uid}\nThreads:\t1\n")
+        (process / "root").symlink_to(self.root)
+        (process / "cwd").symlink_to(self.root)
+        (process / "fd/1").symlink_to(running)
+        _ = (process / "cmdline").write_bytes(b"/bin/zsh\0-c\0gate.py --affected\0")
+
+        self.assertEqual(worktree_links.session_background_jobs("moved-session"),
+                         (worktree_links.BackgroundJob("brunning", "/bin/zsh -c gate.py --affected"),))
+        self.assertEqual(worktree_links.session_background_jobs("other-session"), ())
+
+    def test_session_conversation_moves_to_the_project_folder_of_the_new_checkout(self) -> None:
+        # List 921: hana's conversation stayed in a folder named for an earlier launch folder.
+        earlier = self.projects / worktree_links.project_folder(self.root / "earlier/docs")
+        other = earlier / "other-session.jsonl"
+        transcript = earlier / "moved-session.jsonl"
+        tool_results = earlier / "moved-session/tool-results/result.txt"
+        tool_results.parent.mkdir(parents=True)
+        for path in (other, transcript, tool_results):
+            _ = path.write_text(path.name)
+        destination = self.destination(self.projects)
+
+        worktree_links.transcript_moves(self.old, self.new, session="moved-session").apply()
+
+        self.assertEqual((destination / "moved-session.jsonl").read_text(), "moved-session.jsonl")
+        self.assertEqual((destination / "moved-session/tool-results/result.txt").read_text(), "result.txt")
+        self.assertEqual(sorted(path.name for path in earlier.iterdir()), ["other-session.jsonl"])
+
+    def test_failed_move_returns_the_session_conversation_and_removes_the_new_folder(self) -> None:
+        earlier = self.projects / worktree_links.project_folder(self.root / "earlier")
+        transcript = earlier / "moved-session.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = transcript.write_text("conversation")
+        session_folder = earlier / "moved-session"
+        session_folder.mkdir()
+        real_rename = os.rename
+
+        def fail_folder(source: Path, destination: Path) -> None:
+            if source == session_folder:
+                raise OSError(errno.EACCES, "fixture rename failure")
+            real_rename(source, destination)
+
+        with (patch.object(os, "rename", side_effect=fail_folder), self.assertRaises(OSError)):
+            worktree_links.transcript_moves(self.old, self.new, session="moved-session").apply()
+
+        self.assertEqual(transcript.read_text(), "conversation")
+        self.assertTrue(session_folder.is_dir())
+        self.assertFalse(os.path.lexists(self.destination(self.projects)))
+
+    def test_session_conversation_already_in_its_folder_stays(self) -> None:
+        destination = self.destination(self.projects)
+        transcript = destination / "moved-session.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = transcript.write_text("conversation")
+
+        with patch.object(os, "rename") as rename:
+            worktree_links.transcript_moves(self.old, self.new, session="moved-session").apply()
+
+        rename.assert_not_called()
+        self.assertEqual(transcript.read_text(), "conversation")
+
+
 class WorktreeLifecycleTests(unittest.TestCase):
     helper_tree: ClassVar[Path]
     fixture_base: ClassVar[Path]
