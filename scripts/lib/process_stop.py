@@ -504,10 +504,46 @@ def command_slice(pid: int, scope: ScopeUnit) -> RunSliceIdentity:
         os.close(directory)
 
 
+@contextmanager
+def run_file_lock(record: Path, lock_path: Path, *, blocking: bool = True, create: bool = True) -> Generator[bool]:
+    """Lock the current file for a run. Clean it up if the record is gone and creation was allowed."""
+    while True:
+        try:
+            lock = lock_path.open("a" if create else "r")
+        except FileNotFoundError:
+            if blocking and create:
+                raise
+            yield False
+            return
+        with lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            except BlockingIOError:
+                if blocking:
+                    raise
+                yield False
+                return
+            identity = os.fstat(lock.fileno())
+            # Pruning can unlink the file while an opener waits for flock.
+            try:
+                current = lock_path.stat()
+            except FileNotFoundError:
+                continue
+            if not os.path.samestat(identity, current):
+                continue
+            try:
+                yield True
+            finally:
+                if create and not record.exists():
+                    with suppress(FileNotFoundError):
+                        if os.path.samestat(identity, lock_path.lstat()):
+                            lock_path.unlink()
+            return
+
+
 def publish_run_slice(record: Path, scope: ScopeUnit) -> None:
     """Save the run slice before it execs the command."""
-    with record.with_suffix(".record.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with run_file_lock(record, record.with_suffix(".record.lock")):
         fields = cast(dict[str, object], json.loads(record.read_text()))
         if fields.get("run_id") != record.stem or fields.get("status") != "running" or fields.get("stop_reason"):
             raise ValueError("the run is no longer starting")

@@ -62,6 +62,7 @@ from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, unit_runs, verify_script_pin
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import OtherCommand, live_process_arguments, parse_command_program
+from scripts.lib.process_stop import run_file_lock
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.cancellation import CANCELLATION_SIGNALS, defer_cleanup_signals
 from scripts.message import send_budget
@@ -231,36 +232,9 @@ def _runs_dir(session_dir: str) -> Path:
 
 
 @contextlib.contextmanager
-def _run_file_lock(path: Path, lock_path: Path, *, blocking: bool = True) -> Generator[bool]:
-    """Hold a run lock and remove it if the record is gone."""
-    try:
-        lock = lock_path.open("a")
-    except FileNotFoundError:
-        if blocking:
-            raise
-        yield False
-        return
-    with lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            if blocking:
-                raise
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            if not path.exists():
-                with contextlib.suppress(FileNotFoundError):
-                    if os.path.samestat(os.fstat(lock.fileno()), lock_path.lstat()):
-                        lock_path.unlink()
-
-
-@contextlib.contextmanager
 def record_lock(path: Path) -> Generator[None]:
     """Serialize supervisor updates and drain stop reasons for one record."""
-    with _run_file_lock(path, path.with_suffix(".record.lock")):
+    with run_file_lock(path, path.with_suffix(".record.lock")):
         yield
 
 
@@ -445,7 +419,7 @@ def _signal_stopped_command(command: CommandGroup, number: int) -> None:
 
 def _scope_stop_lock(path: Path, *, blocking: bool) -> contextlib.AbstractContextManager[bool]:
     """Serialize scope stops and completion without holding the record lock."""
-    return _run_file_lock(path, path.with_suffix(".scope-stop.lock"), blocking=blocking)
+    return run_file_lock(path, path.with_suffix(".scope-stop.lock"), blocking=blocking)
 
 
 def _scope_stop_graces() -> tuple[float, float]:
@@ -1021,14 +995,8 @@ class OrphanReapResult:
         for path in self.pending_completions:
             # Pruning can remove the claim file after collection. Do not create it here.
             try:
-                claim = path.with_suffix(".completion.lock").open("r")
-            except FileNotFoundError:
-                continue
-            try:
-                with claim:
-                    try:
-                        fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
+                with run_file_lock(path, path.with_suffix(".completion.lock"), blocking=False, create=False) as claimed:
+                    if not claimed:
                         continue
                     current = _read_record(path)
                     completion_wait = CompletionPaneWait.ALLOW
@@ -1157,7 +1125,7 @@ class CompletionReplay(StrEnum):
 
 def _finish_record(path: Path, record: RunRecord) -> CompletionReplay:
     """Publish the finished run and claim its pending completion."""
-    with _run_file_lock(path, path.with_suffix(".completion.lock")):
+    with run_file_lock(path, path.with_suffix(".completion.lock")):
         current = _read_record(path)
         if current["status"] == "finished" and (
                 current.get("completion_pending") is True or _stop_canceled_before_receipt(current)):
@@ -1332,12 +1300,9 @@ def _stage_stop_result_notice(run: Path, instance: str, record: RunRecord) -> No
 
 
 def _clear_completion_pending(path: Path) -> None:
-    try:
-        lock = path.with_suffix(".record.lock").open("r")
-    except FileNotFoundError:
-        return
-    with lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with run_file_lock(path, path.with_suffix(".record.lock"), create=False) as claimed:
+        if not claimed:
+            return
         record = worker_lifecycle.read_json_object(path)
         if (_is_run_record(record) and path.name == f"{record['run_id']}.json"
                 and record.get("completion_pending") is True):
@@ -2798,7 +2763,7 @@ def result_text(record: RunRecord, result: CommandResult) -> str:
 
 
 def _delivery_lock(path: Path) -> contextlib.AbstractContextManager[bool]:
-    return _run_file_lock(path, _delivery_lock_path(path.parent, path.stem))
+    return run_file_lock(path, _delivery_lock_path(path.parent, path.stem))
 
 
 class _WorkerPassDeliveryBlocked(RuntimeError):
@@ -2889,7 +2854,7 @@ def _delivery_lock_path(runs: Path, run_id: str) -> Path:
 
 def _result_transport_claim(path: Path) -> contextlib.AbstractContextManager[bool]:
     """Claim transport without blocking the worker or the delivery lock."""
-    return _run_file_lock(path, path.with_name(f".{path.stem}.transport.lock"), blocking=False)
+    return run_file_lock(path, path.with_name(f".{path.stem}.transport.lock"), blocking=False)
 
 
 @contextlib.contextmanager
@@ -2902,7 +2867,7 @@ def guard_worker_park(run: Path, run_ids: tuple[str, ...]) -> Generator[bool]:
                 yield False
                 return
             path = runs / f"{run_id}.json"
-            if not locks.enter_context(_run_file_lock(path, _delivery_lock_path(runs, run_id), blocking=False)):
+            if not locks.enter_context(run_file_lock(path, _delivery_lock_path(runs, run_id), blocking=False)):
                 yield False
                 return
             if not locks.enter_context(_result_transport_claim(path)):
@@ -3319,7 +3284,7 @@ def _send_blocked_worker_notice(path: Path, delivery: send.BlockedWorkerResult) 
     """Send one pending notice without holding the worker or delivery lock."""
     from scripts.message import send
 
-    with _run_file_lock(path, path.with_name(f".{path.stem}.blocked-notice.lock"), blocking=False) as claimed:
+    with run_file_lock(path, path.with_name(f".{path.stem}.blocked-notice.lock"), blocking=False) as claimed:
         if not claimed:
             return
         record = _read_record(path)
@@ -3810,7 +3775,7 @@ def command_deliver(args: argparse.Namespace) -> int:
 def command_deliver_deferred(args: argparse.Namespace) -> int:
     """Continue delivery after the supervisor has ended."""
     path = Path(str(getattr(args, "record", "")))
-    with _run_file_lock(path, path.with_name(f".{path.stem}.retry.lock"), blocking=False) as claimed:
+    with run_file_lock(path, path.with_name(f".{path.stem}.retry.lock"), blocking=False) as claimed:
         if not claimed:
             return 0
         record = _read_record_if_present(path)

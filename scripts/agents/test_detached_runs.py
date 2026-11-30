@@ -879,17 +879,16 @@ class DetachedRunsTests(unittest.TestCase):
             with self.subTest(replaced=replaced):
                 path = self.finished_run("late-retry", pid=DEAD_PID)
                 lock = path.with_name(f".{path.stem}.retry.lock")
-                flock = fcntl.flock
 
-                def replace_locked_file(descriptor: int | IO[str], operation: int) -> None:
-                    flock(descriptor, operation)
-                    fd = descriptor if isinstance(descriptor, int) else descriptor.fileno()
-                    if replaced and lock.exists() and os.path.samestat(os.fstat(fd), lock.stat()):
+                def read_pruned_record(record: Path) -> None:
+                    self.assertEqual(record, path)
+                    self.assertFalse(record.exists())
+                    if replaced:
                         lock.unlink()
                         _ = lock.write_text("replacement", encoding="utf-8")
 
                 with (self.prune_before_run_lock(path, lock),
-                      patch.object(fcntl, "flock", side_effect=replace_locked_file)):
+                      patch.object(detached_runs, "_read_record_if_present", new=read_pruned_record)):
                     self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), 0)
                 if replaced:
                     self.assertEqual(lock.read_text(encoding="utf-8"), "replacement")
@@ -897,6 +896,52 @@ class DetachedRunsTests(unittest.TestCase):
                     self.assertEqual(self.run_files(path.stem), [])
         missing = self.session / "absent" / "late-retry.json"
         self.assertEqual(detached_runs.main(["deliver-deferred", str(missing)]), 0)
+
+    def test_deferred_delivery_reopens_a_lock_removed_during_cleanup(self) -> None:
+        for replace_after_unlink in (False, True):
+            with self.subTest(replace_after_unlink=replace_after_unlink):
+                path = self.finished_run("retry-during-cleanup", pid=DEAD_PID)
+                lock = path.with_name(f".{path.stem}.retry.lock")
+                unlink = Path.unlink
+                flock = fcntl.flock
+                cleanup_interrupted = False
+                replacement_unlinked = False
+                checked = False
+
+                def flock_after_unlink(descriptor: int | IO[str], operation: int) -> None:
+                    nonlocal replacement_unlinked
+                    if not replacement_unlinked:
+                        replacement_unlinked = True
+                        unlink(lock)
+                        if replace_after_unlink:
+                            lock.touch()
+                    flock(descriptor, operation)
+
+                def read_under_current_lock(record: Path) -> None:
+                    nonlocal checked
+                    checked = True
+                    self.assertEqual(record, path)
+                    self.assertFalse(record.exists())
+                    self.assertTrue(lock.exists(), "The opener used an unlinked lock.")
+                    with lock.open("r") as current, self.assertRaises(BlockingIOError):
+                        flock(current, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                def interrupt_cleanup(target: Path, missing_ok: bool = False) -> None:
+                    nonlocal cleanup_interrupted
+                    if target != lock or missing_ok or cleanup_interrupted:
+                        unlink(target, missing_ok=missing_ok)
+                        return
+                    cleanup_interrupted = True
+                    # Prune removes the checked file. A second opener creates its replacement.
+                    unlink(lock)
+                    with (patch.object(fcntl, "flock", new=flock_after_unlink),
+                          patch.object(detached_runs, "_read_record_if_present", new=read_under_current_lock)):
+                        self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), 0)
+
+                with self.prune_before_run_lock(path, lock), patch.object(Path, "unlink", new=interrupt_cleanup):
+                    self.assertEqual(detached_runs.main(["deliver-deferred", str(path)]), 0)
+                self.assertTrue(checked)
+                self.assertEqual(self.run_files(path.stem), [])
 
     def test_delivery_removes_a_transport_lock_opened_after_prune(self) -> None:
         path = self.finished_run("late-transport")
