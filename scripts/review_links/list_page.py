@@ -222,6 +222,8 @@ def list_chip(state: the_list.ItemState, *, parked: bool, open_question: bool,
         return ListChip.PRODUCER_ANSWERING
     if question_item and (state is the_list.ItemState.ANSWERED or unread_answer):
         return ListChip.ANSWERS
+    if unread_answer and not parked and state is not the_list.ItemState.CLOSED:
+        return ListChip.ANSWERS
     if open_question and parked and not (unread_answer or open_ask):
         return ListChip.PARKED
     if state is the_list.ItemState.SCHEDULED:
@@ -5240,7 +5242,8 @@ function bindFeedbackForm(form,view=tableView){
    let repairDelivered=false;
    const clearsUnread=action==='read' || usesWords && (!asksQuestion || item.dataset.questionItem===undefined);
    const unreadBefore=item.dataset.unread,wasVisible=!item.hidden;
-   const releasesLink=action==='read' || parks || scheduleWrite || action==='remove' || (action==='unpark' && heldSave);
+   const releasesLink=action==='read' || parks || scheduleWrite || rejectsRepair ||
+    action==='remove' || (action==='unpark' && heldSave);
    let restoreLink;
    const submission=view.preserveRecordRowTop(()=>{
     setCardSubmitting(form,true,recordDetails(item));
