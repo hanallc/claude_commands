@@ -1318,7 +1318,7 @@ try {
             assert.equal(confirmation.unavailable,'Kill is not available for this run yet');
             assert.deepEqual(confirmation.labels,['Run','Pid','Progress','Started by']);
             assert.deepEqual(confirmation.fields,
-              ['unit-board · check','2712994 and its child processes','6.5% done after 11 min','impl3, a worker of unit-board']);
+              ['unit-board · check','2712994 and its child processes','6.5% done after 11m','impl3, a worker of unit-board']);
             assert.equal(confirmation.unit,'unit-board');
             assert.equal(confirmation.unitWeight,'700');
             assert.equal(confirmation.preview,killOffer.message);
@@ -5160,9 +5160,10 @@ try {
             assert.equal(buildsTotal,31);
             assert.deepEqual(buildsParts.sort(),[10,21]);
             const wait=amounts(review['wait:fractional-wait']);
-            // The user, 11-30 (List 880): a waiting row's tooltip shows no memory terms.
-            const waitMemory=['Queue cap','− Builds','− Build reserved','= Free','Needs','Free','− Held elsewhere','+ Released','Short by'];
+            // The user, 11-30 (List 880): a waiting row's tooltip keeps Needs and shows no other memory terms.
+            const waitMemory=['Queue cap','− Builds','− Build reserved','= Free','Free','− Held elsewhere','+ Released','Short by'];
             assert.ok(waitMemory.every(label=>!(label in wait)),JSON.stringify(wait));
+            assert.match(wait.Needs,/^<?\d+\.\d GiB$/,JSON.stringify(wait));
             const cap=amounts(review.cap);
             assert.equal(cap.Builds,review.legend.builds);
             assert.equal(cap['+ Build reserved'],review.legend.reserved);
@@ -5312,8 +5313,8 @@ try {
             assert.equal(tip.text.split(localReason).length-1,1,tip.text);
             assert.ok(!tip.text.includes('Mac: no,'),tip.text);
             const memory=await evaluate(`Object.fromEntries(tooltipRows(proofTip('wait', 2),latest).map(row=>[row.label,row.value]))`);
-            // The user, 11-30 (List 880): a waiting row's tooltip shows no memory terms.
-            assert.ok(!('Needs' in memory) && !('Free' in memory) && !('Short by' in memory),`A waiting step shows no memory terms: ${tip.text}`);
+            // The user, 11-30 (List 880): a waiting row's tooltip keeps Needs and shows no other memory terms.
+            assert.ok(memory.Needs && !('Free' in memory) && !('Short by' in memory),`A waiting step shows only Needs: ${tip.text}`);
             assert.ok(tip.left>=0 && tip.right<=width,JSON.stringify(tip));
             if (comparisonImages) comparisons.push({localReason:true,theme,width,...tip});
           }
@@ -5412,13 +5413,13 @@ try {
           await capture(name,'#tip',comparisonImages || tipDesignComparison);
           console.log(JSON.stringify({tooltip:name,rows:rows.map(({label,value})=>[label,value]),dark:shape.dark}));
           const amounts=Object.fromEntries(rows.map(row=>[row.label,row.value]));
-          if(name==='waiting') assert.deepEqual([amounts['Place in line'],amounts.Needs,amounts.Free,amounts['Short by']],
-            ['1',undefined,undefined,undefined]);
+          if(name==='waiting') assert.deepEqual([amounts['Place in line'],/^<?\d+\.\d GiB$/.test(amounts.Needs),amounts.Free,amounts['Short by']],
+            ['1',true,undefined,undefined]);
           const tenths=memoryTenths;
           if(amounts.Free||amounts['= Free']) assert.equal(tenths(amounts['Short by']||'0'),
             Math.max(0,tenths(amounts.Needs)-tenths(amounts.Free||amounts['= Free'])));
-          if(name==='first-in-line') assert.ok(['Queue cap','− Builds','− Build reserved','= Free','Needs','Short by']
-            .every(label=>!(label in amounts)),name);
+          if(name==='first-in-line') assert.ok(['Queue cap','− Builds','− Build reserved','= Free','Short by']
+            .every(label=>!(label in amounts)) && /^<?\d+\.\d GiB$/.test(amounts.Needs),name);
           if(name==='running') assert.equal(tenths(amounts['= In queue cap']),tenths(amounts.Uses)+tenths(amounts['+ Build reserved']));
           if(name==='queue-cap') assert.equal(tenths(amounts['Queue cap']),
             tenths(amounts.Builds)+tenths(amounts['+ Build reserved'])+tenths(amounts['+ Free']));

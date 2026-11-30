@@ -2140,6 +2140,9 @@ function stepTooltip(key, data) {
     if (['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
     if (row.order_note) rows.push(field('Order', row.order_note));
     if (row.job_start) rows.push(field('Job start', row.job_start));
+    // The user, 11-30 (List 880): a waiting row keeps only Needs, a reminder to look for the memory detail.
+    if (row.kind !== 'cloud' && row.why !== 'target')
+      rows.push(...groupRows([field('Needs', data.waitReadings.get(row).need.text)]));
   } else {
     rows.push(...(placed ? placedFields : runningLocation), ...namedTargets, ...runningReasons);
     if (row.kind === 'cloud') {

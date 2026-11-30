@@ -221,8 +221,9 @@ def stop_fixture_evaluator(evaluator: subprocess.Popen[str]) -> None:
 
 
 # The user, 11-30 (List 880): a waiting row's tooltip shows no memory terms; the rest of the page shows them.
+# The user, 11-30 (List 880): a waiting row keeps Needs and drops these memory lines.
 WAIT_MEMORY_LABELS = ("Queue cap", "− Builds", "− Build reserved", "− Earlier waiters", "= Free", "= Head room",
-                      "Needs", "Free", "− Held elsewhere", "+ Released", "Short by")
+                      "Free", "− Held elsewhere", "+ Released", "Short by")
 
 
 class MemoryHoverTests(unittest.TestCase):
@@ -1931,7 +1932,7 @@ document.querySelector('#result').textContent = JSON.stringify([
             with self.subTest(cause=cause):
                 hover = cast(list[str], self.page_expression("tipText('wait:fixture-wait-0', data)", data))
                 self.assertIn(f"Place in line  {index+1}\nWaits for  {cause}", hover[1])
-                self.assertNotIn("Needs", hover[1])
+                self.assertEqual(hover[1].count("Needs  1.9 GiB"), 1)
                 self.assertNotIn("= Free", hover[1])
                 self.assertNotIn("Short by", hover[1])
                 self.assertNotIn("Build reserved is", hover[1])
@@ -1959,8 +1960,9 @@ document.querySelector('#result').textContent = JSON.stringify([
                                                                     {**data, "waiters": [{**waiter, "key": "first", "first_in_line": True}]})) for waiter in waiters]
         for first in firsts:
             self.assertFalse({str(row["label"]) for row in first} & set(WAIT_MEMORY_LABELS))
+            self.assertEqual([row["label"] for row in first if str(row["value"]).endswith(" GiB")], ["Needs"])
         behind = cast(list[dict[str, object]], self.page_expression("tooltipRows('wait:fixture-wait-1', data)", data))
-        self.assertEqual([row["label"] for row in behind if str(row["value"]).endswith(" GiB")], [])
+        self.assertEqual([row["label"] for row in behind if str(row["value"]).endswith(" GiB")], ["Needs"])
         self.assertEqual([row["value"] for row in tips[0] if row["kind"] != "caption"],
                          ["3.1 GiB", "2.1 GiB", "1.0 GiB"])
         run = {str(row["label"]): str(row["value"]) for row in tips[1]}
@@ -1987,7 +1989,7 @@ document.querySelector('#result').textContent = JSON.stringify([
                         "waiters": [{"name": "tiny", "need": 0.051, "free": 0.049,
                                      "first_in_line": True, **head_room}]}
                 hover = cast(list[str], self.page_expression("tipText('wait:fixture-wait-0', data)", tiny))
-                self.assertNotIn("Needs", hover[1])
+                self.assertIn("Needs  <0.1 GiB", hover[1])
                 self.assertNotIn("Free", hover[1])
                 self.assertNotIn("Short by", hover[1])
 
@@ -2040,10 +2042,9 @@ document.querySelector('#result').textContent = JSON.stringify([
                                     "build_covered_bytes": 7.949 * GIB, "build_target_bytes": 7.962 * GIB,
                                     "build_missing_bytes": 0.013 * GIB}},
              ["9.0 GiB", "1.0 GiB", "8.0 GiB"]),
-            ("head uses shown deductions", head_values, head(1.02, 0.154, 0.866, 0.87),
-             ["3.1 GiB", "1.0 GiB", "1.0 GiB", "0.2 GiB", "0.9 GiB", "0.9 GiB", "<0.1 GiB"]),
-            ("small head room", head_values, head(0.952, 0.948, 0.004, 0.005),
-             ["3.0 GiB", "1.0 GiB", "1.0 GiB", "0.9 GiB", "<0.1 GiB", "<0.1 GiB", "<0.1 GiB"]),
+            # The user, 11-30 (List 880): a waiting row shows only Needs; the head room sums left the tooltip.
+            ("head uses shown deductions", head_values, head(1.02, 0.154, 0.866, 0.87), ["0.9 GiB"]),
+            ("small head room", head_values, head(0.952, 0.948, 0.004, 0.005), ["<0.1 GiB"]),
             ("signed cancellation", outside_values, outside(0.149, 0.149, -0.696),
              [["<0.1 GiB", "0.2 GiB", "0.2 GiB", "0.1 GiB", "0.1 GiB", "0.1 GiB", "-0.7 GiB"],
               ["-0.7 GiB", "0.0 GiB", "-0.7 GiB"]]),
@@ -2064,8 +2065,7 @@ document.querySelector('#result').textContent = JSON.stringify([
              outside(0.146, 0.149, -0.729), ["0.2 GiB", "Of which compressed swap: 0.2 GiB."]),
             ("head and cap share Builds",
              "[amounts('cap'), " + head_values + "]", head(0.952, 0.948, 0.004, 0.005, 1.049, 1.051),
-             [["3.1 GiB", "1.0 GiB", "1.1 GiB", "1.0 GiB"],
-              ["3.1 GiB", "1.0 GiB", "1.1 GiB", "0.9 GiB", "<0.1 GiB", "<0.1 GiB", "<0.1 GiB"]]),
+             [["3.1 GiB", "1.0 GiB", "1.1 GiB", "1.0 GiB"], ["<0.1 GiB"]]),
             ("Kernel keeps its measured order beside Desktop",
              "[amounts('g-else').slice(0, 5), amounts('kernel')]",
              {"ram": {**RAM_FIXTURE, "desktop_bytes": 0.36 * GIB, "agents_bytes": 0,
@@ -2119,7 +2119,7 @@ document.querySelector('#result').textContent = JSON.stringify([
              {"cap": 1.16, "ram": {**one_gib_build, "build_covered_bytes": 0, "build_target_bytes": 0,
                                   "room_bytes": 0.14 * GIB},
               "waiters": [{"name": "first", "first_in_line": True, "need": 0.289, "free": 0.14}]},
-             [["1.2 GiB", "1.1 GiB", "0.0 GiB", "0.1 GiB"], ["0.3 GiB", "0.1 GiB", "0.2 GiB"]]),
+             [["1.2 GiB", "1.1 GiB", "0.0 GiB", "0.1 GiB"], ["0.3 GiB"]]),
             ("Swap totals share pool and member sums",
              "[amounts('g-swap')[0], amounts('swap-pool:builds_ci')[0], amounts('swap-pool:outside')[0], "
              + "amounts('swap:0')[0], ...[...shownReading(data).swapDisplay.members.values()].map(node => node.text)]",
@@ -2585,6 +2585,7 @@ document.querySelector('#result').textContent = JSON.stringify([
                     shortage = need - free_for_step
                     self.assertEqual(tip["Waits for"], "memory" if shortage > 0 else "its turn")
                     self.assertFalse(set(tip) & set(WAIT_MEMORY_LABELS))
+                    self.assertRegex(tip["Needs"], r"^<?\d+\.\d GiB$")
                 gpu_reason = "A GPU test waits: another GPU test holds the GPU test slot."
                 if sample % 3 != 2:
                     if need > free:
