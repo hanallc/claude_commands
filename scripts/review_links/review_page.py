@@ -313,16 +313,30 @@ class ReviewSnapshot:
 
     def linked_card(self, root: Path, key: str, *, view: ReviewBodyView = ReviewBodyView.CARD) -> bytes:
         """Serve an active or completed card."""
-        if key in self.records:
-            return self.body(key, view=view)
-        item = next((item for item in review_items.read(
-            root, members=self.members, kinds=TYPES, show=ReviewState.DONE)
-            if item.key == key), None)
-        if item is None:
-            raise LookupError('This item is not in the current snapshot.')
-        item = review_items.normalize_times(item, self.zone)
+        item = self.records.get(key)
         assets: dict[str, str] = {}
-        retain_asset(item, assets)
+        if item is None:
+            item = next((record for record in review_items.read(
+                root, members=self.members, kinds=TYPES, show=ReviewState.DONE)
+                if record.key == key), None)
+            if item is None:
+                raise LookupError('This item is not in the current snapshot.')
+            item = review_items.normalize_times(item, self.zone)
+            retain_asset(item, assets)
+        else:
+            if view is not ReviewBodyView.STUDIO_QUESTION:
+                return self.body(key, view=view)
+            path = review_items.source_path(item)
+            if self.source_stamps.get(path) == source_stamp(path):
+                return self.body(key, view=view)
+            # A Studio card can refresh before the background snapshot reads this change.
+            sources = ReviewSourceStamps()
+            try:
+                item = review_items.read_current(root, item, self.members, sources=sources)
+            except (FileNotFoundError, review_items.ReviewRecordMissing) as error:
+                raise LookupError('This item is no longer on the list.') from error
+            item = review_items.normalize_times(item, self.zone)
+            assets = retain_record_assets(item, change_page.DeliveryStatus(root), sources)
         body = self.render_body(item, assets, view=view)
         if view is ReviewBodyView.TABLE:
             return body
