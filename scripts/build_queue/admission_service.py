@@ -6069,14 +6069,18 @@ done
     def _retire_previous_verify_wait(self, request: wire.PlacementRequest) -> None:
         """End the earlier wait when the same Verify coordinator asks for its next step."""
         verify = request.identity.verify
-        if (not isinstance(verify, records.VerifyCall) or not isinstance(request.run, wire.RunIdentity)
-                or not isinstance(request.purpose, placement.NormalStep)):
+        if not isinstance(verify, records.VerifyCall) or not isinstance(request.purpose, placement.NormalStep):
             return
         place = self.places.get(_place_key(request.owner, request.since))
         if place is None or (previous := self.placement_requests.get(place.episode)) is None:
             return
+        # A copied Verify step can omit its run identity.
+        if isinstance(request.run, wire.NoRun):
+            matches_run = isinstance(previous.run, wire.RunIdentity)
+        else:
+            matches_run = previous.run == request.run or isinstance(previous.run, wire.NoRun)
         earlier = previous.identity.verify
-        if (previous.owner == request.owner and previous.run == request.run
+        if (previous.owner == request.owner and matches_run
                 and isinstance(previous.purpose, placement.NormalStep)
                 and isinstance(earlier, records.VerifyCall) and (earlier.verb, earlier.call) == (verify.verb, verify.call)
                 and self._placement_waiting(previous)):
