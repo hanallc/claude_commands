@@ -4418,7 +4418,8 @@ fi
                 staff_file = os.environ["STAFF_FILE"]
 
                 def receiver_ssh(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-                    if args[:4] == ["ssh", "-o", "BatchMode=yes", "natedev"] and "staff.py show" in args[-1]:
+                    owner = ["ssh", "-o", "BatchMode=yes", "-o", "Compression=yes", "natedev"]
+                    if args[:6] == owner and "staff.py show" in args[-1]:
                         with mock.patch.dict(os.environ, {"STAFF_FILE": staff_file}):
                             with redirect_stdout(io.StringIO()) as reply:
                                 status = staff.main(["show", "--snapshot", "--json"])
