@@ -16998,10 +16998,12 @@ class ReviewLinksConfigTests(unittest.TestCase):
             _ = (snapshot / "draft.txt").write_text("keep me")
             os.utime(snapshot, (10, 10))
             with patch.dict(os.environ, {"CONF_DIR": str(root)}):
-                _ = settings.write_text("# range: 0..\nsnapshot_retention_seconds=100\n")
+                _ = settings.write_text("# range: 0..\nsnapshot_retention_seconds=100\n"
+                                        + "# range: 0..60\npage_typing_quiet_seconds=2\n")
                 self.assertEqual(serve.sweep_snapshots(root, 50), 0)
                 self.assertTrue(snapshot.is_dir())
-                _ = settings.write_text("# range: 0..\nsnapshot_retention_seconds=1\n")
+                _ = settings.write_text("# range: 0..\nsnapshot_retention_seconds=1\n"
+                                        + "# range: 0..60\npage_typing_quiet_seconds=2\n")
                 self.assertEqual(serve.sweep_snapshots(root, 50), 1)
                 self.assertFalse(snapshot.exists())
 
