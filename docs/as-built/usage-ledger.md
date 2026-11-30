@@ -557,7 +557,7 @@ Dry runs and real runs also print `kept plain` counts by staff kind.
 The dry run estimates compression savings from bounded samples instead of compressing every candidate.
 `sample_files` and `sample_bytes` in `config/transcript_retention.conf` limit each root to 20 samples of at most 1 MiB each.
 Deletion sizes remain exact, and a real run measures compression savings exactly.
-The shared `modules/common/transcript-retention.nix` in the nixos repo schedules the command daily at 04:30 local time on both machines.
+No job runs the command on a schedule. nixos 03c7c81 removed `modules/common/transcript-retention.nix` on 2026-11-21. Run the command by hand.
 
 `scripts/lib/transcripts.py` owns the seekable binary reader for both forms.
 Decompression uses zstd and temporary disk storage rather than holding the transcript in memory.
