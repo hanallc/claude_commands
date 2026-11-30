@@ -96,6 +96,10 @@ natedev checks the credit policy again before each stop request.
 Each machine checks the login before it sends signals.
 Both systems check `CLAUDE_CONFIG_DIR` or the process's default `$HOME/.claude`.
 Linux pins the process with a pidfd.
+Linux reports an unreadable process as unverified only if it belongs to the current user.
+If Linux can determine the process home, it reports the process only when that home matches the account.
+If Linux cannot verify the home, it checks the executable and command line for Claude.
+If Linux cannot read the executable, it checks the command line alone.
 The Mac verifies the executable with `proc_pidpath` and rejects a full `KERN_PROCARGS2` buffer.
 For Node-based Claude, the Mac resolves the script path in the process arguments.
 That path must match a verified Claude Code script.

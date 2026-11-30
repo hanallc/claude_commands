@@ -799,6 +799,9 @@ The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
 At current weekly zero with credits off, the quota pass checks prepared group moves before it stops Claude.
 Linux uses the same pinned process stop as Codex and matches Claude by `CLAUDE_CONFIG_DIR` or its default directory.
+An unreadable process from the current user counts as unverified when its observed home matches the account.
+If Linux cannot verify the home, it checks the executable and command line for Claude.
+If Linux cannot read the executable, it checks the command line alone.
 The bare launcher and stop use the settings file for the same configuration layout.
 An explicit `CLAUDE_CONFIG_DIR` equal to `~/.claude` uses `~/.claude/.claude.json`.
 The implicit home uses `~/.claude.json`.

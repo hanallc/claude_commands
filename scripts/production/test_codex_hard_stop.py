@@ -25,6 +25,64 @@ from scripts.whoami import agent_accounts, usage_store
 
 
 class CodexHardStopTests(unittest.TestCase):
+    def test_claude_stop_ignores_an_unreadable_process_with_an_unrelated_command(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        home = root / ".claude2"
+        home.mkdir()
+        _ = write_process(root, 41, 1, b"/opt/claude", b"CLAUDE_CONFIG_DIR=" + os.fsencode(home))
+        unreadable = write_process(root, 42, 1, b"/usr/sbin/upsmon", b"")
+        read_bytes, readlink = Path.read_bytes, os.readlink
+
+        def read_environment(path: Path) -> bytes:
+            if path == unreadable:
+                raise PermissionError("fixture cannot read the environment")
+            return read_bytes(path)
+
+        def read_executable(path: Path) -> str:
+            if path == unreadable.with_name("exe"):
+                raise PermissionError("fixture cannot read the executable")
+            return readlink(path)
+
+        attempted: list[ProcessLifetime] = []
+        with (mock.patch.object(Path, "read_bytes", new=read_environment),
+              mock.patch.object(os, "readlink", side_effect=read_executable)):
+            report = codex_hard_stop.stop(home, root=root, kill=attempted.append, agent="claude")
+
+        self.assertEqual(attempted, [ProcessLifetime(41, "41")])
+        self.assertEqual(report.killed, (41,))
+        self.assertEqual(report.unverified, ())
+
+    def test_claude_stop_reports_an_unreadable_process_with_claude_evidence(self) -> None:
+        root = self.enterContext(isolated_hard_stop())
+        home, other = root / ".claude2", root / ".claude3"
+        home.mkdir()
+        other.mkdir()
+        target_home = b"CLAUDE_CONFIG_DIR=" + os.fsencode(home)
+        other_home = b"CLAUDE_CONFIG_DIR=" + os.fsencode(other)
+        native = str(root / ".local/share/claude/versions/2.1.99")
+        for pid, command, environment, executable in (
+            (41, b"/opt/claude", b"", ""),
+            (42, b"/opt/claude", other_home, ""),
+            (43, b"/bin/node\0/opt/@anthropic-ai/claude-code/cli.js", b"", ""),
+            (44, b"", b"", ""),
+            (45, b"/opt/claude", target_home, ""),
+            (46, b"", b"", native),
+            (47, os.fsencode(native), b"", ""),
+        ):
+            environ = write_process(root, pid, 1, command, environment, executable=executable or "/opt/claude")
+            if not executable:
+                environ.with_name("exe").unlink()
+            if not environment:
+                environ.unlink()
+            if not command:
+                environ.with_name("cmdline").unlink()
+
+        attempted: list[ProcessLifetime] = []
+        report = codex_hard_stop.stop(home, root=root, kill=attempted.append, agent="claude")
+        self.assertEqual(attempted, [])
+        self.assertEqual(report.killed, ())
+        self.assertCountEqual([failure.pid for failure in report.unverified], [41, 43, 45, 46, 47])
+
     def test_claude_stop_uses_the_config_folder_and_verified_executable(self) -> None:
         root = self.enterContext(isolated_hard_stop())
         home = root / ".claude"

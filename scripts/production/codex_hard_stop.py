@@ -200,12 +200,16 @@ class AccountProcess:
         return _runs_codex(Path(self.executable).name, self.arguments)
 
     def runs_claude(self) -> bool:
-        executable = Path(self.executable)
-        if is_claude_process((executable.name, *self.arguments[1:])):
-            return True
-        return (executable.parent.parts[-4:] == (".local", "share", "claude", "versions")
-                and executable.name.count(".") >= 2
-                and all(part.isascii() and part.isdecimal() for part in executable.name.split(".")))
+        return _runs_claude(self.executable, self.arguments)
+
+
+def _runs_claude(path: str, arguments: tuple[str, ...]) -> bool:
+    executable = Path(path)
+    if is_claude_process((executable.name, *arguments[1:])):
+        return True
+    return (executable.parent.parts[-4:] == (".local", "share", "claude", "versions")
+            and executable.name.count(".") >= 2
+            and all(part.isascii() and part.isdecimal() for part in executable.name.split(".")))
 
 
 def _runs_codex(name: str, arguments: tuple[str, ...]) -> bool:
@@ -278,6 +282,10 @@ def leader_session(home: Path, leader: ProcessLifetime) -> RecordedCodexSession 
     return RecordedCodexSession(sessions.pop())
 
 
+def _process_arguments(entry: Path) -> tuple[str, ...]:
+    return tuple(os.fsdecode(value) for value in (entry / "cmdline").read_bytes().split(b"\0") if value)
+
+
 def _process_identity(root: Path, pid: int, agent: AgentKind) -> AccountProcess | ProcessNotEligible:
     entry = root / str(pid)
     if entry.stat().st_uid != os.getuid():
@@ -287,7 +295,7 @@ def _process_identity(root: Path, pid: int, agent: AgentKind) -> AccountProcess 
         raise OSError(start.reason)
     if not isinstance(start, process_start.Started):
         return ProcessNotEligible.NO_LIVE_MATCH
-    arguments = tuple(os.fsdecode(value) for value in (entry / "cmdline").read_bytes().split(b"\0") if value)
+    arguments = _process_arguments(entry)
     executable = os.readlink(entry / "exe").removesuffix(" (deleted)")
     process = AccountProcess(ProcessLifetime(pid, start.start), executable, arguments)
     if agent == "codex" and (process.runs_claude() or is_claude_process(arguments)):
@@ -358,7 +366,7 @@ def _verify_process_home(root: Path, process: AccountProcess, home: AccountDirec
     return _verify_observed_home(root, process, home, observed)
 
 
-def _unverified_for_account(entry: Path, account: AccountDirectory) -> bool:
+def _unverified_for_account(entry: Path, account: AccountDirectory, agent: AgentKind) -> bool:
     """Check whether an unreadable process is relevant to the account scan."""
     try:
         owned = entry.stat().st_uid == os.getuid()
@@ -367,17 +375,23 @@ def _unverified_for_account(entry: Path, account: AccountDirectory) -> bool:
     if not owned:
         return False
     try:
-        observed = _observe_process_home(entry, "codex")
+        observed = _observe_process_home(entry, agent)
         return isinstance(observed, ObservedProcessHome) and _process_home(entry / "root", observed.directory) == account
     except OSError:
-        try:
-            name = Path(os.readlink(entry / "exe").removesuffix(" (deleted)")).name
-            arguments = (tuple(os.fsdecode(part) for part in (entry / "cmdline").read_bytes().split(b"\0") if part)
-                         if name in {"node", "nodejs"} else ())
-            return _runs_codex(name, arguments)
-        except OSError:
-            pass
+        pass
+    try:
+        arguments = _process_arguments(entry)
+    except OSError:
+        arguments = ()
+    if agent == "claude" and arguments and _runs_claude(arguments[0], arguments):
+        return True
+    try:
+        executable = os.readlink(entry / "exe").removesuffix(" (deleted)")
+    except OSError:
         return False
+    if agent == "codex":
+        return _runs_codex(Path(executable).name, arguments)
+    return _runs_claude(executable, arguments)
 
 
 def _stop_process(root: Path, pid: int, home: AccountDirectory | ClaudeAccountDirectories,
@@ -442,7 +456,7 @@ def _scan_account(account: AccountDirectory | ClaudeAccountDirectories, root: Pa
                   agent: AgentKind = "codex") -> AccountProcessScan:
     processes: list[AccountStopProcess] = []
     unverified: list[ProcessStopFailure] = []
-    codex_home = account.home if isinstance(account, ClaudeAccountDirectories) else account
+    account_home = account.home if isinstance(account, ClaudeAccountDirectories) else account
     for pid in _account_process_ids(root):
         entry = root / str(pid)
         try:
@@ -451,11 +465,8 @@ def _scan_account(account: AccountDirectory | ClaudeAccountDirectories, root: Pa
                 processes.append(process)
             elif process is ProcessNotEligible.CLAUDE_ACCOUNT_OVERRIDE:
                 unverified.append(ProcessStopFailure(pid, process.value))
-        except FileNotFoundError as error:
-            if entry.is_dir() and (agent == "claude" or _unverified_for_account(entry, codex_home)):
-                unverified.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
         except OSError as error:
-            if agent == "claude" or _unverified_for_account(entry, codex_home):
+            if _unverified_for_account(entry, account_home, agent):
                 unverified.append(ProcessStopFailure(pid, f"cannot read process: {error}"))
     return AccountProcessScan(tuple(processes), tuple(unverified))
 
