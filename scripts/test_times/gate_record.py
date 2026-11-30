@@ -40,8 +40,6 @@ class ModuleTimes(TypedDict):
     content_reads: NotRequired[list[str]]
     # The files and folders (a folder ends with "/") that the module and its children used; List 780 measures it.
     used_reads: NotRequired[list[str]]
-    # The functions ("path:qualname", "path:<body>" or "path:<file>") that ran; List 780 measures it.
-    used_functions: NotRequired[list[str]]
     wall_s: float
     cpu_s: float
     tests_s: float
@@ -64,7 +62,6 @@ class ModuleRun(TypedDict):
     folder_scans: NotRequired[list[str]]
     content_reads: NotRequired[list[str]]
     used_reads: NotRequired[list[str]]
-    used_functions: NotRequired[list[str]]
     suite: str
     module: str
     attempt: int
@@ -430,9 +427,6 @@ def read_module_times(path: Path) -> ModuleTimes | NoModuleTimes:
         used = fields.get("used_reads")
         if isinstance(used, list) and all(isinstance(path, str) for path in cast(list[object], used)):
             times["used_reads"] = sorted(cast(list[str], used))
-        functions = fields.get("used_functions")
-        if isinstance(functions, list) and all(isinstance(name, str) for name in cast(list[object], functions)):
-            times["used_functions"] = sorted(cast(list[str], functions))
         return times
     except (OSError, UnicodeError, ValueError, KeyError, OverflowError, RecursionError) as error:
         return NoModuleTimes(f"{path}: {str(error).replace(chr(10), ' ')}")
@@ -482,8 +476,6 @@ def module_runs(executions: Sequence[Execution], slow_test_s: float) -> list[Mod
                 module["content_reads"] = sorted(reads.content_reads.paths)
             if "used_reads" in times:
                 module["used_reads"] = times["used_reads"]
-            if "used_functions" in times:
-                module["used_functions"] = times["used_functions"]
             module.update(tests_run=times["tests_run"], failures=times["failures"],
                           errors=times["errors"], skipped=times["skipped"], tests_s=times["tests_s"],
                           tests=kept_tests(times, slow_test_s))

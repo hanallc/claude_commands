@@ -372,10 +372,6 @@ class LineCollector:
             self.save_report(self.active, completed=False, exec_launch_id=exec_launch_id)
 
     def line(self, code: CodeType, line: int) -> object:
-        # Python 3.13 reports line 0 for a module with no statements when another tool watches PY_START.
-        # Line 0 is not a source line.
-        if line < 1:
-            return sys.monitoring.DISABLE
         source = self.sources.get(code.co_filename)
         if source is None:
             source = self.source(code.co_filename)

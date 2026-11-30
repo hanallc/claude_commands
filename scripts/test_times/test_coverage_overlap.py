@@ -1381,20 +1381,5 @@ class Exec(unittest.TestCase):
         self.assertEqual(parent["covered_by"], [child["id"]])
 
 
-class LineZeroTests(unittest.TestCase):
-    def test_a_line_zero_event_is_not_a_covered_line(self) -> None:
-        from scripts.test_times import line_collector
-
-        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        empty = root / "scripts" / "__init__.py"
-        empty.parent.mkdir()
-        _ = empty.write_text("", encoding="utf-8")
-        collector = line_collector.LineCollector(repository=root)
-        collector.active = line_collector.ActiveTest("fixture.test")
-        code = compile("", str(empty), "exec")
-        self.assertIs(collector.line(code, 0), sys.monitoring.DISABLE)
-        self.assertEqual(collector.active.lines, set())
-
-
 if __name__ == "__main__":
     _ = unittest.main()
