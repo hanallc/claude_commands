@@ -6004,6 +6004,10 @@ done
                     permitted = placement.TemporaryExclusion("cloud slots full")
                 if isinstance(evidence, placement.FreshHostEvidence) and isinstance(permitted, placement.AllowedHost):
                     permitted = self.retained_claim_eligibility(request.episode, destination, evidence, permitted)
+                    if (isinstance(permitted, placement.EvidenceNeeded)
+                            and isinstance(self.last_usable_configuration, records.MemoryConfig)):
+                        # A cached reading can have no reader. Start one, or the step waits until the reading expires.
+                        _ = self._host_evidence_reader(evidence.key, self.last_usable_configuration.waiting_pass_seconds)
                 fence = self.mac_outages.get(destination.target)
                 if fence is not None:
                     after_outage = (evidence if isinstance(evidence, placement.FreshHostEvidence)

@@ -2937,6 +2937,29 @@ class LocalHoldPlacementTests(unittest.TestCase):
             self.assertEqual(server.retained_claim_eligibility(request.episode, destination, released, placement.AllowedHost()),
                              placement.AllowedHost())
 
+    def test_a_reading_older_than_a_retained_report_starts_a_reader(self) -> None:
+        # A cached reading can have no reader. Without one the step waits until the reading expires (List 737).
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            request, destination, evidence = self.kept_claim_evidence(fixture, process_identity.Gone())
+            claim, = evidence.cleanup_claims
+            cached = replace(evidence, cleanup_claims=(), claims=(), executions=())
+            key = self.open_assignment(fixture, request, "refused", destination)
+            fixture.clock.advance(1)
+            refused = placement.TerminalAttemptReport(placement.PrelaunchRefused("copy"),
+                placement.DispatchPathSettled(), fixture.clock.now())
+            server.assignments[key] = replace(server.assignments[key], state=placement.ClosedAssignment("copy"),
+                provider=claim.reference, terminal_report=refused)
+            configuration = server.last_usable_configuration
+            assert isinstance(configuration, records.MemoryConfig)
+            with mock.patch.object(server, "_request_host_evidence", return_value=cached), \
+                 mock.patch.object(server, "_target_retry", return_value=placement.RetryAt(0)), \
+                 mock.patch.object(server, "_host_evidence_reader") as reader:
+                candidates, _local, _providers = server._candidate_eligibility(request, {})  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual([candidate.eligibility for candidate in candidates],
+                             [placement.EvidenceNeeded("provider evidence predates the retained claim report")])
+            reader.assert_called_once_with(cached.key, configuration.waiting_pass_seconds)
+
     def test_a_busy_mac_is_a_busy_exclusion_and_a_free_mac_is_allowed(self) -> None:
         from scripts.build_queue import placement
         from scripts.build_queue.placement_test_support import placement_request
