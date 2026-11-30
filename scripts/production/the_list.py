@@ -4031,6 +4031,23 @@ def file_change_verdict_report(identity: str, report: ListReport, words: str) ->
         return row.destination
 
 
+def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, attempt: str) -> None:
+    """Return the linked item to Working once for the saved verdict."""
+    store = _store(keeper)
+    receipt = PageRequest('change-verdict:' + attempt, ReportVerdict.NOT_FIXED, '')
+    with store.locked():
+        item = load(keeper, identity)
+        if _previous_page_request(item, receipt) is not NoPageRequest.ABSENT:
+            sync_folder(store.folder())
+            return
+        _open(item)
+        if key not in item.reviews or item.state is ItemState.SCHEDULED:
+            raise ListError(f'{identity}: The change no longer belongs to an active item.')
+        moment = now()
+        changed = _start_working(item, moment, PAGE_SOURCE) if item.state is not ItemState.WORKING else item
+        _save(store, replace(changed, updated=moment, log=(*changed.log, ItemChange(moment, receipt, PAGE_SOURCE))))
+
+
 def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner: ItemOwner,
                 producer: staff.StaffId, unit: str, source: str,
                 reservation: Path | NextNumber | investigation.ListDestination |
@@ -5948,6 +5965,8 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     if "unpark_no_change" in fields and (not receipt or action != "unpark"):
         raise ListError("invalid Unpark receipt")
     if receipt:
+        if action == ReportVerdict.NOT_FIXED and request.startswith('change-verdict:list-') and not (words or form_words):
+            return PageRequest(request, ReportVerdict.NOT_FIXED, '')
         if action not in ("read", "remove", "park", "unpark", "question", "works"):
             raise ListError("invalid List request receipt")
         if action not in ("read", ReportVerdict.WORKS) and not words.strip():

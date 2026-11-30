@@ -3285,11 +3285,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             server.review_attempts.reserve_response(attempt, ReservedResponseSave(hold_id, delivery_id, target, attempt))
 
         try:
-            if attempt and fields['outcome'][0] == 'read' and words.strip():
-                saved = server.review_cache.save(body, server.delivery_status,
-                                                reserve_response_delivery=reserve_response_delivery)
-            else:
-                saved = server.review_cache.save(body, server.delivery_status)
+            with server.list_store_access() if 'studio_item' in fields else nullcontext():
+                if attempt and fields['outcome'][0] == 'read' and words.strip():
+                    saved = server.review_cache.save(body, server.delivery_status,
+                                                    reserve_response_delivery=reserve_response_delivery)
+                else:
+                    saved = server.review_cache.save(body, server.delivery_status)
         except review_items.ReviewRecordChanged as error:
             self.review_refusal(409, str(error), error, fields, attempt, hold_id)
             return

@@ -18,7 +18,7 @@ from collections.abc import Callable, Mapping
 from importlib import import_module
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
+from typing import Literal, NamedTuple, NotRequired, TypedDict, cast, override
 from urllib.parse import parse_qs, parse_qsl, urlencode
 from zoneinfo import ZoneInfo
 
@@ -209,6 +209,7 @@ class ReviewBodyInputs:
     zone: ZoneInfo
     names: staff_names.StaffNames
     view: ReviewBodyView = ReviewBodyView.TABLE
+    linked_change: change_page.LinkedChange | None = None
 
 
 @dataclass(frozen=True)
@@ -815,6 +816,10 @@ class ReviewSnapshotCache:
                 raise
             answer = action.answer
             version = current.version
+            if 'studio_item' in fields:
+                self.invalidate()
+                return ReviewSave(action.delivery, answer, version, ReviewRecordNotPublished(), ReviewType.CHANGE,
+                                  words_saved=action.words_saved, detail=ClosedReviewDetail())
             detail: ReviewActionDetail = ReviewDetailUnavailable()
             item: ReviewItem | ReviewRecordNotPublished = ReviewRecordNotPublished()
             retained = current.records.get(key)
@@ -1162,13 +1167,16 @@ def words_field(identity: str, name: str, rows: int, *, placeholder: str = 'Type
 def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, revision: str, *,
          owner: str = '', validator: str = '', assignment: str = '',
          receivers: Mapping[str, page_frame.SendReceiver] = NO_SEND_RECEIVERS,
-         names: staff_names.StaffNames | None = None, view: ReviewBodyView = ReviewBodyView.TABLE) -> str:
+         names: staff_names.StaffNames | None = None, view: ReviewBodyView = ReviewBodyView.TABLE,
+         linked: change_page.LinkedChange | None = None) -> str:
     inline = view is ReviewBodyView.STUDIO_INLINE
     studio_answer = view in (ReviewBodyView.STUDIO_QUESTION, ReviewBodyView.STUDIO_INLINE) and studio_question_open(item)
-    if ((review_items.on_list(item) and not studio_answer) or item.state == ReviewState.DONE
-            or (item.type == ReviewType.FOR_YOU and not item.actions)):
+    if linked is None and ((review_items.on_list(item) and not studio_answer) or item.state == ReviewState.DONE
+                           or (item.type == ReviewType.FOR_YOU and not item.actions)):
         return ''
     fields = {'row': item.key, 'token': change_browser.row_token(browser, item.key), 'revision': revision}
+    if linked is not None:
+        fields['studio_item'] = f'{linked.keeper}/{linked.item}'
     hidden = ''.join(f'<input type="hidden" name="{key}" value="{html.escape(value, quote=True)}">' for key, value in fields.items())
     closes: list[str] = []
     returns: list[str] = []
@@ -1177,14 +1185,17 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
               'approve': 'Approve', 'decline': 'Decline', 'done': 'Done'}
     acknowledge = (page_frame.send_button('Mark read', page_frame.SendWithoutName.SAVE_ONLY,
                                           'name="outcome" value="read"')
-                   if can_acknowledge_answer(item) else '')
+                   if (linked_change_unread(item) if linked is not None else can_acknowledge_answer(item)) else '')
     if item.type == ReviewType.RESPONSE:
         if not item.actions and not acknowledge:
             return ''
         labels.update(read='Got it', question=ASK_FOLLOW_UP_LABEL)
     elif validator:
         labels['question'] = 'Ask a question'
-    actions = (('answer', 'question') if inline else ('answer',)) if studio_answer else item.actions
+    actions = (linked_change_actions(item) if linked is not None else
+               (('answer', 'question') if inline else ('answer',)) if studio_answer else item.actions)
+    if linked is not None and not actions and not acknowledge:
+        return ''
     for index, action in enumerate(actions):
         if (action == 'read' and isinstance(item.exchange_handoff, review_items.FiledReviewExchange)
                 and not item.unread_answer):
@@ -1194,8 +1205,10 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
         if action in (page_frame.VerdictAction.WORKS, page_frame.VerdictAction.NOT_FIXED):
             with_words = (receivers.get('works-with-words', page_frame.SendWithoutName.UNAVAILABLE)
                           if action == page_frame.VerdictAction.WORKS else page_frame.SendWithoutName.UNAVAILABLE)
-            button = page_frame.verdict_button(page_frame.VerdictItemType.CHANGE, page_frame.VerdictAction(action),
-                                               primary=primary, receiver=receiver, with_words=with_words)
+            button = page_frame.verdict_button(
+                page_frame.VerdictItemType.CHANGE, page_frame.VerdictAction(action), primary=primary,
+                selected=linked is not None and linked_change_verdict(item) == action,
+                receiver=receiver, with_words=with_words)
         else:
             style = ' class="primary"' if primary else ''
             assign = ' data-send-assignee' if action == 'approve' and assignment else ''
@@ -1207,7 +1220,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
         if action == 'approve':
             closes.append(assignment)
     later = ''
-    if ((inline or not studio_answer) and item.state not in (ReviewState.DONE, ReviewState.VALIDATING)
+    if (linked is None and (inline or not studio_answer) and item.state not in (ReviewState.DONE, ReviewState.VALIDATING)
             and item.type not in (ReviewType.RESPONSE, ReviewType.FOR_YOU) and not waiting_change(item)):
         later = record_table.park_control('Later', field='later', action='outcome', value='later')
     words = ''
@@ -1223,7 +1236,16 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
             placeholder = ''
         words = (words_field(field, 'feedback', words_rows, placeholder=placeholder) if placeholder
                  else words_field(field, 'feedback', words_rows))
-    if inline:
+    if linked is not None:
+        heading = (names or staff_names.StaffNames(staff.StaffSnapshot(()))).role_label('showrunner', 'showrunner')
+        groups = '<div class="review-actions">'
+        if closes:
+            groups += '<div class="review-action-group"><span>Your verdict</span><div>' + ''.join(closes) + '</div></div>'
+        if returns:
+            groups += ('<div class="review-action-group"><span>Sends to ' + heading + '</span><div>'
+                       + ''.join(returns) + '</div></div>')
+        groups += '</div>'
+    elif inline:
         groups = '<div class="review-actions">'+''.join((*closes, *returns))+later+'</div>'
     elif item.type == ReviewType.RESPONSE:
         receiver = receivers.get('question')
@@ -1246,7 +1268,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
         groups = page_frame.review_action_groups(''.join(closes), ''.join(returns), later, returning_heading_html=heading)
     later_receiver = change_browser.receiver_field(receivers.get('later', page_frame.SendWithoutName.UNAVAILABLE))
     later_route = f' data-studio-later-receiver="{html.escape(later_receiver, quote=True)}"' if inline else ''
-    routes = review_toast_routes(item, names.members, receivers) if names is not None else ''
+    routes = review_toast_routes(item, names.members, receivers, linked=linked) if names is not None else ''
     return (f'<form method="post" data-review-form data-review-type="{item.type}" data-review-state="{item.state}"'
             +later_route+routes+'>'
             +hidden+words+groups+acknowledge
@@ -1267,7 +1289,10 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str) -> str:
             words = 'Answer filed on the List'
         elif index in item.body_answer_events and words != 'Answered the question':
             words = 'Answered'
-        actor = inputs.names.html(entry.who, owner if response is not None and entry.who == item.owner else entry.who)
+        actor_label = owner if response is not None and entry.who == item.owner else entry.who
+        if inputs.linked_change is not None:
+            actor_label = review_items.name(staff.StaffId(entry.who), inputs.members)
+        actor = inputs.names.html(entry.who, actor_label)
         rows.append(f'<li data-log-index="{index}"><time datetime="{time}">'
                     +entry.time.astimezone(inputs.zone).strftime('%b %d %H:%M')+'</time><span>'
                     +html.escape(words)+' <small>— '+actor+'</small></span></li>')
@@ -1386,9 +1411,12 @@ def review_action_recipients(item: ReviewItem, members: staff.StaffSnapshot) -> 
 
 
 def review_toast_routes(item: ReviewItem, members: staff.StaffSnapshot,
-                        receivers: Mapping[str, page_frame.SendReceiver]) -> str:
+                        receivers: Mapping[str, page_frame.SendReceiver], *,
+                        linked: change_page.LinkedChange | None = None) -> str:
     """Keep stable recipients for a retry of an unsaved choice."""
     recipients = review_action_recipients(item, members)
+    if linked is not None:
+        recipients['not works'] = linked.fault_recipients
     labels: dict[str, str | None] = {}
     for action, route in recipients.items():
         if action == 'later':
@@ -1408,12 +1436,106 @@ def studio_question_receivers(target: review_actions.StudioQuestionTarget,
     return dict.fromkeys(('answer', 'question', 'later'), receiver)
 
 
+@dataclass(frozen=True)
+class LinkedChangeRecords(review_items.ExactReviewRecord):
+    keys: frozenset[str] = frozenset()
+
+    @override
+    def includes(self, path: Path, key: str = '') -> bool:
+        return self.path == path and (not key or key in self.keys)
+
+
+def read_linked_changes(root: Path, keys: set[str], members: staff.StaffSnapshot, *, zone: ZoneInfo) -> dict[str, ReviewItem]:
+    selected: dict[Path, set[str]] = {}
+    for key in keys:
+        if match := re.fullmatch(r'([^/\\]+)/C[1-9][0-9]*', key):
+            selected.setdefault(change_review.list_file(match[1]), set()).add(key)
+    found: dict[str, ReviewItem] = {}
+    sources = ReviewSourceStamps()
+    for path, wanted in selected.items():
+        selection = LinkedChangeRecords(path, '', staff.StaffId(''), keys=frozenset(wanted))
+        for item in review_items.change_items(root, members, zone=zone, sources=sources, selection=selection):
+            found[item.key] = review_items.normalize_times(item, zone)
+    return found
+
+
+def linked_change_verdict(item: ReviewItem) -> str:
+    source = item.source
+    assert isinstance(source, review_items.ChangeSource)
+    verdict = change_review.linked_verdict(source.row)
+    if change_review.lands(verdict):
+        return 'works'
+    return 'not works' if re.match(r'^not works(?:\s|:|$)', verdict, re.IGNORECASE) else ''
+
+
+def linked_change_unread(item: ReviewItem) -> bool:
+    source = item.source
+    return (isinstance(source, review_items.ChangeSource)
+            and isinstance(source.slots.question, change_page.AnsweredQuestion)
+            and not isinstance(source.slots.question, change_page.CompletedFeedback)
+            and (item.unread_answer or item.state is ReviewState.DONE and replace(item, state=ReviewState.OPEN).unread_answer))
+
+
+def linked_change_actions(item: ReviewItem) -> tuple[str, ...]:
+    source = item.source
+    assert isinstance(source, review_items.ChangeSource)
+    if not isinstance(source.assignment.production, Path) or source.row.get('Verdict') == change_review.WITHDRAWN:
+        return ()
+    if item.state is ReviewState.DONE:
+        return ('works', 'not works', 'feedback')
+    if item.state is ReviewState.WAITING or isinstance(source.slots.question, change_page.OpenQuestion):
+        return ('feedback',)
+    if item.state is ReviewState.VALIDATING:
+        return ('feedback', *item.actions)
+    return item.actions
+
+
+def linked_change_receivers(item: ReviewItem, members: staff.StaffSnapshot,
+                            target: change_page.LinkedChange) -> dict[str, page_frame.SendReceiver]:
+    source = item.source
+    assert isinstance(source, review_items.ChangeSource)
+    return {**review_receivers(item, members),
+            'feedback': change_browser.receiver_names(members, source.assignment.owner.showrunner_recipients),
+            'not works': change_browser.receiver_names(members, target.fault_recipients)}
+
+
+def linked_change_revision(item: ReviewItem, target: change_page.LinkedChange, assets: Mapping[str, str],
+                           members: staff.StaffSnapshot) -> str:
+    revision = record_revision(item, assets, members)
+    return hashlib.sha256(repr((revision, target)).encode()).hexdigest()[:16]
+
+
+def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, inputs: ReviewBodyInputs) -> str:
+    question = source.slots.question
+    if (not isinstance(question, (change_page.OpenQuestion, change_page.AnsweredQuestion))
+            or isinstance(question, (change_page.OpenFeedback, change_page.CompletedFeedback))):
+        return ''
+
+    def time(stamp: question_path.AnswerTime) -> str:
+        if not isinstance(stamp, datetime):
+            return ''
+        return f'<time datetime="{stamp.isoformat()}">{stamp.astimezone(inputs.zone):%b %d %H:%M %Z}</time>'
+
+    asked = next((entry.time for entry in reversed(item.log)
+                  if entry.feedback_request_id == question.question_id and entry.words.lower().startswith('question:')),
+                 source.handed_at)
+    body = '<h3>Question from nate</h3>' + time(asked if asked is not None else question_path.NO_ANSWER_TIME)
+    body += change_browser.answer_html(question.text)
+    if isinstance(question, change_page.AnsweredQuestion):
+        answerer = source.answered_by or item.owner
+        marker = ' <span class="question-unread">Unread</span>' if linked_change_unread(item) else ''
+        body += (f'<h3>Answer from {inputs.names.html(answerer, review_items.name(answerer, inputs.members))}{marker}</h3>'
+                 + time(source.answered_at) + change_browser.answer_html(question.answer))
+    return '<section class="page-question" data-change-exchange>' + body + '</section>'
+
+
 def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
             question_route: change_browser.QuestionRoute | change_browser.QuestionRouteReading =
                 change_browser.QuestionRouteReading.RESOLVE) -> str:
     destination = list_destination(item)
     names = inputs.names
     source = item.source
+    linked = inputs.linked_change
     if isinstance(source, review_items.ForYouSource):
         return for_you_details(item, source.row, inputs)
     owner = owner_name(item, inputs.members)
@@ -1467,7 +1589,9 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
         filed_answer = (isinstance(item.exchange_handoff, review_items.FiledReviewExchange)
                         and isinstance(question, change_page.AnsweredQuestion)
                         and item.exchange_handoff.filed_slot_id == question.question_id)
-        if validator:
+        if linked is not None:
+            exchange = linked_change_exchange(item, source, inputs)
+        elif validator:
             duration = (' · Validating for <time data-validating-age datetime="'
                         +source.handed_at.isoformat()+'"></time>') if source.handed_at is not None else ''
             shown_validator = names.html(item.owner, validator)
@@ -1506,13 +1630,15 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
         question_route = change_browser.shown_question_route(source.record, inputs.members)
     studio_target = (review_actions.studio_question_target(item) if studio_card and studio_question
                      else NoStudioQuestion.ABSENT)
-    revision = record_revision(item, inputs.assets, inputs.members, question_route=question_route, studio_target=studio_target)
-    receivers = (studio_question_receivers(studio_target, inputs.members)
+    revision = (linked_change_revision(item, linked, inputs.assets, inputs.members) if linked is not None else
+                record_revision(item, inputs.assets, inputs.members, question_route=question_route, studio_target=studio_target))
+    receivers = (linked_change_receivers(item, inputs.members, linked) if linked is not None else
+                 studio_question_receivers(studio_target, inputs.members)
                  if isinstance(studio_target, review_actions.StudioQuestionTarget)
                  else review_receivers(item, inputs.members, question_route=question_route))
     actions = '' if studio_question and not studio_card else form(
         item, inputs.browser, inputs.words_rows, revision, owner=owner, validator=validator,
-        receivers=receivers, names=names, view=inputs.view,
+        receivers=receivers, names=names, view=inputs.view, linked=linked,
         assignment=assign_menu(item, names) if 'approve' in item.actions else '')
     if not studio_card:
         body += inputs.assets.get('question-delivery:'+item.key, '')
@@ -1525,6 +1651,12 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
               +' · Source: '+names.html(item.source_unit, review_items.name(item.source_unit, inputs.members))+'</p>')
     fallback = '<section data-title-fallback hidden><h3>Item</h3><p>'+html.escape(item.title)+'</p></section>'
     log_id = html.escape('review-log-'+item.key.replace('/', '-'), quote=True)
+    if linked is not None:
+        meta = (f'<div class="review-box-meta"><span>{html.escape(item.id)}</span><span>Change</span>'
+                + names.html(item.owner, owner) + f'<span class="list-state">{item.state}</span></div>')
+        log = record_table.log_panel(log_id, log_html(item, inputs, owner))
+        return ('<div class="studio-change-card">' + meta + '<div data-review-body>' + body + '</div>'
+                + log + footer + exchange + actions + '</div>')
     if isinstance(filed, review_items.FiledReviewExchange):
         label = 'Open question' if studio_question else 'Open answer'
         body += f'<p><a href="{report_url(filed.destination)}">{label} on List item {filed.destination.number}</a></p>'
@@ -1596,7 +1728,7 @@ def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: 
 def review_fields(body: str) -> dict[str, list[str]]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {'row', 'token', 'outcome', 'feedback'}
-    optional = {'later', 'revision', 'assignee', 'receiver', 'request', 'retry_recipients',
+    optional = {'later', 'revision', 'assignee', 'receiver', 'request', 'retry_recipients', 'studio_item',
                 'failure_attempt', 'feedback_retry'}
     if (not required <= fields.keys() <= required | optional
             or any(len(values) != 1 for values in fields.values())):
@@ -1662,6 +1794,71 @@ def submit_response(item: ReviewItem, outcome: str, words: str, status: change_p
     return ReviewActionSave(delivery, 'follow-up sent', words_saved=True)
 
 
+def submit_change(root: Path, item: ReviewItem, browser: change_page.ReviewBrowser, outcome: str, words: str,
+                  status: change_page.DeliveryStatus, check: Callable[[], ReviewItem], *,
+                  linked: change_page.LinkedChange | None = None) -> ReviewActionSave:
+    source = item.source
+    assert isinstance(source, review_items.ChangeSource)
+    filing = (change_page.linked_change_actions(linked) if linked is not None else
+              change_page.file_change_actions(review_actions.file_change_work))
+    with change_review.checked_review_write(source.path, root, check) as current, filing:
+        action = change_page.VALIDATION_QUESTION if current.state == ReviewState.VALIDATING else outcome
+        delivery = change_browser.submit_review_change(current, browser, action, words, status)
+    if linked is None and isinstance(delivery, change_page.MessageDelivery) and outcome not in change_page.CHANGE_HANDOFFS:
+        with review_items.after_store_write(item.key):
+            change_review.record_review_log(delivery.page.review_list, delivery.row,
+                                            outcome+(': '+words if words else ''), delivery.page.production)
+    answer = {'validate': 'asked the showrunner to check', 'question': 'question saved',
+              'feedback': 'feedback sent'}.get(outcome, outcome)
+    return ReviewActionSave(delivery, answer, words_saved=bool(words.strip()))
+
+
+def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields: dict[str, list[str]],
+                         status: change_page.DeliveryStatus) -> ReviewActionSave:
+    key, address, outcome, words = (fields[name][0] for name in ('row', 'studio_item', 'outcome', 'feedback'))
+    members = staff.snapshot()
+    retained = read_linked_changes(root, {key}, members, zone=user_zone()).get(key)
+    if retained is None:
+        raise review_items.ReviewRecordMissing('This change is unavailable.')
+    target = review_actions.read_linked_change_target(address, retained)
+    revision = fields.get('revision', [''])[0]
+
+    def validate() -> ReviewItem:
+        current_members = staff.snapshot()
+        item = review_items.read_current(root, retained, current_members, include_filed=True)
+        current_target = review_actions.read_linked_change_target(address, item)
+        assets: dict[str, str] = {}
+        retain_asset(item, assets)
+        if revision != linked_change_revision(item, current_target, assets, current_members):
+            raise review_items.ReviewRecordChanged('This change changed. Open it again before saving.')
+        if outcome == 'read' and linked_change_unread(item):
+            return item
+        if outcome not in linked_change_actions(item):
+            raise question_record.AnswerRefused('Choose an action on this change.')
+        if outcome == 'not works':
+            review_actions.require_linked_fault_target(current_target)
+        if 'receiver' in fields:
+            receivers = linked_change_receivers(item, current_members, current_target)
+            receiver = change_browser.action_receiver(receivers, outcome, words)
+            if fields['receiver'][0] != change_browser.receiver_field(receiver):
+                raise review_items.ReviewRecordChanged('The recipient changed. Open the change again.')
+        return item
+
+    if outcome == 'feedback':
+        retry = review_actions.retry_action_feedback(status, key, outcome, words, revision, '')
+        if not isinstance(retry, review_actions.NoActionFeedbackReceipt):
+            return ReviewActionSave(*retry, words_saved=True)
+    if 'feedback_retry' in fields:
+        raise question_record.AnswerRefused('No saved Review words were found.')
+    item = validate()
+    if outcome == 'read':
+        return acknowledge_answer(root, item, validate)
+    if outcome == 'feedback':
+        delivery, answer = review_actions.linked_change_feedback(item, words, status, revision=revision, check=validate)
+        return ReviewActionSave(delivery, answer, words_saved=True)
+    return submit_change(root, item, browser, outcome, words, status, validate, linked=target)
+
+
 def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list[str]],
                     status: change_page.DeliveryStatus, *,
                     reserve_response_delivery: ReserveResponseDelivery = ResponseDeliveryReservation.NOT_TRACKED
@@ -1669,6 +1866,8 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
     key, token, outcome, words = (fields[field][0] for field in ('row', 'token', 'outcome', 'feedback'))
     if not secrets.compare_digest(token, change_browser.row_token(snapshot.browser, key)):
         raise question_record.AnswerRefused('row or page token does not match this page')
+    if 'studio_item' in fields:
+        return submit_linked_change(root, snapshot.browser, fields, status)
     revision = fields.get('revision', [''])[0]
     until = fields.get('later', [''])[0]
     retry = review_actions.retry_action_feedback(status, key, outcome, words, revision, until)
@@ -1793,12 +1992,12 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                 question = change_browser.WaitingQuestion(key, review_items.name(item.owner, members), source.record,
                     update_registration.question_source(route.production), item.owner, review_items.name(source.record.asker, members))
 
-                def validate_question() -> None:
+                def validate_selected_question() -> None:
                     current = review_items.read_current(root, retained, members)
                     _ = validate_revision(current, members, question_route=route)
 
                 delivery, answer = change_browser.submit_question(
-                    question, action, words, status, save=change_browser.ExactQuestionSave(validate_question), route=route)
+                    question, action, words, status, save=change_browser.ExactQuestionSave(validate_selected_question), route=route)
             if outcome == 'question':
                 if studio_target is NoStudioQuestion.ABSENT:
                     with review_items.after_store_write(item.key):
@@ -1836,18 +2035,7 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
         raise question_record.AnswerRefused('choose an action on this card')
     source = item.source
     if isinstance(source, review_items.ChangeSource):
-        with (change_review.checked_review_write(source.path, root, validate) as current,
-              change_page.file_change_actions(review_actions.file_change_work)):
-            action = change_page.VALIDATION_QUESTION if current.state == ReviewState.VALIDATING else outcome
-            delivery = change_browser.submit_review_change(current, snapshot.browser, action, words, status)
-        if isinstance(delivery, change_page.MessageDelivery) and outcome not in ('validate', 'feedback', 'question'):
-            label = outcome
-            with review_items.after_store_write(item.key):
-                change_review.record_review_log(delivery.page.review_list, delivery.row,
-                                                label+(': '+words if words else ''), delivery.page.production)
-        answer = {'validate':'asked the showrunner to check', 'question':'question saved',
-                  'feedback':'feedback sent'}.get(outcome, outcome)
-        return ReviewActionSave(delivery, answer, words_saved=bool(words.strip()))
+        return submit_change(root, item, snapshot.browser, outcome, words, status, validate)
     if isinstance(source, review_items.InvestigationSource):
         delivery, answer = review_actions.investigation_action(item, outcome, words, status, verify_revision=validate, feedback_revision=revision)
     else:
@@ -1876,7 +2064,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
     fields = review_fields(body)
     key = fields['row'][0]
 
-    if snapshot is not None or 'receiver' in fields:
+    if snapshot is not None or 'receiver' in fields or 'studio_item' in fields:
         saved = submit_snapshot(root, snapshot if snapshot is not None else build_snapshot(root), fields, status)
         return ReviewActionResult(saved.delivery, saved.answer)
     browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(root)))
@@ -2299,8 +2487,9 @@ function installReviewBody(row,body){
 
 REVIEW_FORM_SCRIPT = REVIEW_SAVE_REPORTS_SCRIPT + r'''
 const reviewDrafts=window.frameElement?.linkedReviewDrafts ?? new Map();
-const reviewFormScope=form=>form.closest('[data-studio-question-card]') ?? recordDetails(recordFromDetail(form));
-const reviewFormKey=form=>form.closest('[data-studio-question-card]')?.dataset.studioQuestionCard ?? recordFromDetail(form).dataset.key;
+const reviewFormScope=form=>form.closest('[data-studio-question-card],[data-studio-change]') ?? recordDetails(recordFromDetail(form));
+const reviewFormKey=form=>form.elements.studio_item?.value ? form.elements.row.value :
+ form.closest('[data-studio-question-card]')?.dataset.studioQuestionCard ?? recordFromDetail(form).dataset.key;
 const reviewFormEdits=new WeakMap();
 let presentReviewDraftCopy=update=>update(),reviewDraftsChanged=()=>{};
 let presentReviewSaveOutcome=()=>{};

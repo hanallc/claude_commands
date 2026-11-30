@@ -2149,6 +2149,8 @@ class _ListItemsAPI(Protocol):
 
     def link_change_item(self, keeper: staff.StaffId, identity: str, key: str, *, source: str) -> object: ...
 
+    def apply_linked_change_fault(self, keeper: staff.StaffId, identity: str, key: str, attempt: str) -> None: ...
+
     def remap_change_item_keys(self, names: change_routing.ListRowRemap,
                                primary: Mapping[str, set[str]], locks: ExitStack | None) -> dict[Path, bytes]: ...
 
@@ -2618,6 +2620,52 @@ def row_merge(cells: dict[str, str]) -> RecordedMerge | MergeNotRecorded:
     return RecordedMerge(text) if text else MergeNotRecorded()
 
 
+LIST_VERDICT_MARK = 'list-verdict:'
+
+
+def linked_verdict(row: Mapping[str, str], *, attempt: str = '') -> str:
+    """Read the verdict of a linked change, including an open fault."""
+    for event in reversed(review_events.decode(row.get('Review log', ''))):
+        if event.feedback_request_id.startswith(LIST_VERDICT_MARK):
+            if attempt:
+                return event.words if event.feedback_request_id == LIST_VERDICT_MARK + attempt else ''
+            if row.get('Verdict'):
+                break
+            return event.words
+    return '' if attempt else row.get('Verdict', '')
+
+
+def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
+                          day: date, attempt: str) -> VerdictRecorded:
+    """Keep the source fields when a linked change moves between tables."""
+    for section in (SECTION, REVIEWED):
+        if not any(line.strip() == section for line in lines):
+            continue
+        columns, first, end = _table(path, lines, section)
+        index = next((index for index in range(first, end) if lines[index].startswith(f'| {row} |')), None)
+        if index is not None:
+            cells = dict(zip(columns, _cells(lines.pop(index))))
+            break
+    else:
+        raise ChangeReviewError(f'{row} is no longer on the review list')
+    event = review_events.ReviewLog(datetime.now(user_zone()), 'nate', verdict, LIST_VERDICT_MARK + attempt)
+    append_row_review_log(cells, event)
+    target = REVIEWED if lands(verdict) else SECTION
+    if target == REVIEWED:
+        if not any(line.strip() == REVIEWED for line in lines):
+            _insert(lines, len(lines), list(("\n" + BODY[BODY.index(REVIEWED):]).splitlines(keepends=True)))
+        cells.update(Verdict=_cell(verdict), Date=day.isoformat())
+    else:
+        _ = cells.pop('Verdict', None)
+        _ = cells.pop('Date', None)
+    for column, value in cells.items():
+        if value:
+            _add_column(path, lines, target, column)
+    columns, first, _ = _table(path, lines, target)
+    _insert(lines, first, [_row(path, columns, {**dict.fromkeys(columns, ''), **cells})])
+    return VerdictRecorded(row_merge(cells))
+
+
 def _move_to_reviewed(path: Path, lines: list[str], cells: dict[str, str], verdict: str, day: date) -> None:
     """Write a closed row with its merge, history and recorded production."""
     member = None
@@ -3048,6 +3096,17 @@ NO_SAVED_WAIT_LOG_DESTINATION = NoSavedWaitLogDestination()
 
 
 @dataclass(frozen=True)
+class LinkedVerdictTarget:
+    keeper: staff.StaffId
+    item: str
+    attempt: str
+
+    def apply_fault(self, path: Path, row: str) -> None:
+        key = path.stem.removeprefix(PREFIX) + '/' + row
+        _list_items_api().apply_linked_change_fault(self.keeper, self.item, key, self.attempt)
+
+
+@dataclass(frozen=True)
 class PendingVerdictCleanup:
     """Remove the saved row's scratch folders after the response."""
 
@@ -3059,6 +3118,7 @@ class PendingVerdictCleanup:
     superseded_wait: str = ''
     wait_log: WaitSupersessionDestination | NoSavedWaitLogDestination = NO_SAVED_WAIT_LOG_DESTINATION
     require_git_commit: bool = True
+    list_target: LinkedVerdictTarget | None = None
 
     @classmethod
     def for_row(cls, root: Path, path: Path, row: str) -> PendingVerdictCleanup:
@@ -3097,6 +3157,10 @@ class PendingVerdictCleanup:
                                    and event.words.endswith(' before the answer arrived.')), '')
                     cleanup = replace(cleanup, superseded_wait=reason)
                     break
+        if 'list_target' in fields:
+            target = cast(dict[str, str], fields['list_target'])
+            cleanup = replace(cleanup, list_target=LinkedVerdictTarget(
+                staff.StaffId(target['keeper']), target['item'], target['attempt']))
         return cleanup
 
     def commit_failed(self, reason: str) -> None:
@@ -3122,6 +3186,9 @@ class PendingVerdictCleanup:
             fields['require_git_commit'] = False
         if isinstance(self.wait_log, WaitSupersessionDestination):
             fields['wait_log'] = self.wait_log.fields()
+        if self.list_target is not None:
+            fields['list_target'] = {'keeper': self.list_target.keeper, 'item': self.list_target.item,
+                                     'attempt': self.list_target.attempt}
         write_text_atomic(self.intent, json.dumps(fields)+'\n', new_file_mode=0o600)
 
     def finish(self, closeout: Callable[[PendingVerdictCleanup], None]) -> list[str]:
@@ -3231,7 +3298,14 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
                 except VerdictDurabilityUnconfirmed:
                     cleanup.sync()
 
-        if isinstance(cleanup, NoVerdictCleanup):
+        if isinstance(cleanup, PendingVerdictCleanup) and cleanup.list_target is not None:
+            day = today()
+            attempt = cleanup.list_target.attempt
+            result = _edit(path, production, day,
+                           lambda lines: _write_linked_verdict(path, lines, local_row, verdict, day, attempt),
+                           lambda _: f'verdict {local_row}', publish=publish,
+                           report_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append)
+        elif isinstance(cleanup, NoVerdictCleanup):
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append)
         else:
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,

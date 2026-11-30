@@ -4314,6 +4314,152 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
         self.assertEqual(value.get("value"), [])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_linked_changes_use_review_actions(self) -> None:
+        item = self.add("Keep the New item window usable", the_list.ItemState.DELIVERED, owner=OTHER.id,
+                        evidence="Check the window from each console page.")
+        identity = item.id
+        root = self.root / "reviews"
+        doc = self.root / "sdlc.md"
+        listing = change_review.list_file("sdlc")
+        listing.parent.mkdir(parents=True, exist_ok=True)
+        _ = doc.write_text(f'# Production\n- **Showrunner checkout:** `{self.root}`\n- **Change review:** `{listing}`\n')
+        showrunner = replace(OWNER, doc=staff.LiveDoc(local_machine(), doc))
+        _ = (self.root / 'staff.json').write_text(json.dumps({'schema': 1, 'rows': [
+            member.to_json() for member in (MORTY, DWIGHT, showrunner, OTHER)]}))
+        titles = ('Keep the List filters and scroll position', 'Show eligible recipients',
+                  'Explain why a recipient is selected', 'Capture the open page', 'Open New item above a dialog')
+        _ = listing.write_text(change_review.BODY.replace(
+            '| # | Change | Merged | How to check |\n| --- | --- | --- | --- |',
+            '| # | Change | Merged | How to check | Item |\n| --- | --- | --- | --- | --- |')
+            .replace('\n## Reviewed', ''.join(f'| C{i} | {title} | {NOW.date()} | Open the console and check the window. | {identity} |\n'
+                                               for i, title in enumerate(titles, 1)) + '\n## Reviewed'))
+        for number in range(1, 6):
+            _ = the_list.link_change_item(MORTY.id, identity, f'sdlc/C{number}')
+        deliveries: list[change_page.MessageDelivery] = []
+
+        def deliver(message: change_page.MessageDelivery | change_page.NoMessageDelivery,
+                    status: change_page.DeliveryStatus) -> change_page.DeliveryOutcome:
+            if isinstance(message, change_page.MessageDelivery):
+                deliveries.append(message)
+                status.record(message)
+            return change_page.DeliveryConfirmed()
+
+        def check_browser(steps: str) -> None:
+            self.studio_review_check(r"""
+ const change=number=>document.querySelector('[data-studio-change="sdlc/C'+number+'"]');
+ const button=(number,action)=>change(number).querySelector('form button[value="'+action+'"]');
+ const thumb=(number,action)=>change(number).querySelector('[data-change-verdict="'+action+'"]');
+ const heading=()=>document.querySelector('.list-changes>h3').textContent;
+ const state=()=>row(1).dataset.state;
+ const ready=(condition,label)=>Promise.race([until(condition),new Promise((_,reject)=>
+  setTimeout(()=>reject(new Error('Timed out: '+label)),8000))]);
+ const press=(number,action,text)=>{
+  const control=button(number,action);
+  if(!control) throw new Error('No '+action+' button for C'+number);
+  control.form.elements.feedback.value=text;
+  control.form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  control.click();
+ };
+ const turn=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+""" + steps)
+
+        with (patch.object(change_page, 'feature_review_id', return_value=''),
+              patch.object(change_review, '_commit'),
+              patch.object(change_review, 'end_row_scratch', return_value=[]),
+              patch.object(change_page, 'deliver_with_outcome', side_effect=deliver),
+              patch.object(change_page, 'deliver', side_effect=deliver),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            browser = self.chrome()
+            _ = browser.command('Emulation.setEmulatedMedia', {'features': [
+                {'name': 'prefers-color-scheme', 'value': 'dark'},
+                {'name': 'prefers-reduced-motion', 'value': 'reduce'}]}, browser.session)
+            check_browser(r"""
+ row(1).querySelector('.list-toggle').click();
+ await ready(()=>change(5)?.getClientRects().length,'the Changes section');
+ check(heading()==='Changes · 0 of 5 closed','No change starts closed.');
+ check([...change(4).querySelectorAll('[aria-pressed]')].every(button=>button.getAttribute('aria-pressed')==='false'),
+       'A change without a verdict has two unselected thumbs.');
+ thumb(1,'works').click();
+ await ready(()=>heading()==='Changes · 1 of 5 closed','the Works verdict');
+ check(thumb(1,'works').getAttribute('aria-pressed')==='true' && !change(1).querySelector('details').open,
+       'The thumbs-up sets Works and keeps the change collapsed.');
+ check(state()==='Delivered','Works keeps the item in its current state.');
+ change(2).querySelector('summary').click();
+ check(change(2).textContent.includes('Your verdict') && !button(2,'later'),'The card has Your verdict and no Later.');
+ press(2,'not works','The recipient picker still closes.');
+ await ready(()=>state()==='Working' && thumb(2,'not works').getAttribute('aria-pressed')==='true',
+             'Does not work and Working');
+ check(heading()==='Changes · 1 of 5 closed','Does not work keeps the change open.');
+ change(2).querySelector('summary').click();
+ change(3).querySelector('summary').click();
+ press(3,'validate','Please check the recipient hint.');
+ await ready(()=>change(3).querySelector('.change-check-pending'),'the pending check icon');
+ change(3).querySelector('summary').click();
+ change(5).querySelector('summary').click();
+ press(5,'feedback','Make the window label clearer.');
+ await ready(()=>change(5).textContent.includes('Make the window label clearer.'),'the saved feedback');
+ check(state()==='Working' && heading()==='Changes · 1 of 5 closed' && !!button(5,'question'),
+       'Feedback keeps the change and item states.');
+ press(5,'question','Does New item also work from the Images page?');
+ await ready(()=>change(5).querySelector('[data-change-exchange]'),'the saved question');
+""")
+            status = change_page.DeliveryStatus(root)
+            request = status.slots(change_page.ReviewPage(listing, doc, ('C5',), ''), 'C5').question
+            assert isinstance(request, change_page.OpenQuestion)
+            self.assertTrue(change_page.answer_item('sdlc/C5', 'Yes. The Images page keeps New item above the dialog.',
+                                                    request.question_id, status))
+            check_browser(r"""
+ turn();
+ await ready(()=>change(5).querySelector('.question-unread'),'the unread answer');
+ const exchange=change(5).querySelector('[data-change-exchange]');
+ const log=change(5).querySelector('.list-log-panel');
+ check(exchange.textContent.includes('Question from nate') && exchange.textContent.includes('Answer from sdlc'),
+       'The change shows the question and its answer.');
+ check(log.querySelector('.list-log-scroll').getBoundingClientRect().bottom<=exchange.getBoundingClientRect().top,
+       'The change log and the question do not overlap.');
+ check(exchange.nextElementSibling.matches('[data-review-form]'),'The exchange is above Your words.');
+ check(change(5).querySelector('summary [data-new-answer]') && row(1).querySelector('.list-row [data-new-answer]'),
+       'The change row and the item row show New answer.');
+ const answers=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="answers"]');
+ answers().click();await paint();
+ check(!row(1).hidden && answers().dataset.filterCount==='1','Answers includes the item.');
+ if(!change(5).querySelector('details').open) change(5).querySelector('summary').click();
+""")
+            if proof := os.environ.get('CHANGES753_PROOF'):
+                frame = browser.command('Runtime.evaluate', {'expression': '''(() => {
+ const item=document.querySelector('[data-list-item]');
+ const box=item.getBoundingClientRect();
+ return {x:0,y:Math.max(0,box.top+scrollY),width:1440,height:Math.ceil(box.height),scale:1};
+})()''', 'returnByValue': True}, browser.session)
+                clip = cast(dict[str, object], frame['result'])['value']
+                screenshot = cast(dict[str, str], browser.command('Page.captureScreenshot',
+                    {'format': 'png', 'clip': clip, 'captureBeyondViewport': True}, browser.session))
+                _ = Path(proof).write_bytes(base64.b64decode(screenshot['data']))
+            validation = status.slots(change_page.ReviewPage(listing, doc, ('C3',), ''), 'C3').validation
+            assert isinstance(validation, change_page.ValidationRequested)
+            checked = change_review.save_verdict(listing, 'C3', 'not works: The hint needs more detail.', doc,
+                                                validation_id=validation.attempt)
+            self.assertIsInstance(checked, change_review.VerdictSaved)
+            check_browser(r"""
+ turn();
+ await ready(()=>!change(3).querySelector('.change-check-pending'),'the showrunner result');
+ button(5,'read').click();
+ await ready(()=>row(1).hidden && !change(5).querySelector('.question-unread'),'Mark read');
+ document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();await paint();
+ if(!recordIsOpen(row(1))) row(1).querySelector('.list-toggle').click();
+ await ready(()=>change(1).getClientRects().length,'the open item');
+ thumb(1,'not works').click();
+ await ready(()=>heading()==='Changes · 0 of 5 closed','changing a Works verdict');
+ check(thumb(1,'not works').getAttribute('aria-pressed')==='true','A second verdict changes the selected thumb.');
+""")
+        fault, = [delivery for delivery in deliveries if 'The recipient picker still closes.' in delivery.message]
+        self.assertEqual(fault.recipients, (OTHER.id, MORTY.id))
+        self.assertEqual(the_list.load(MORTY.id, identity).state, the_list.ItemState.WORKING)
+        self.assertEqual({row['#'] for row in change_review.review_snapshot(listing).pending},
+                         {f'C{number}' for number in range(1, 6)})
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_review_window_clears_frozen_controls(self) -> None:
         review = investigation.file(OWNER.id, "Check the result", "Read the review.", waiting_why="Work continues.")
         key = review_items.investigation_record_key(review)

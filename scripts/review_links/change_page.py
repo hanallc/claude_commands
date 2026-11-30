@@ -368,6 +368,30 @@ def file_change_actions(filing: ChangeWorkFiling) -> Generator[None]:
 
 
 @dataclass(frozen=True)
+class LinkedChange:
+    keeper: staff.StaffId
+    item: str
+    owner: staff.StaffId
+    producer: staff.StaffId
+
+    @property
+    def fault_recipients(self) -> tuple[staff.StaffId, ...]:
+        return tuple(dict.fromkeys((self.owner, self.producer))) if self.owner else ()
+
+
+_linked_change: ContextVar[LinkedChange | None] = ContextVar('linked_change', default=None)
+
+
+@contextmanager
+def linked_change_actions(target: LinkedChange) -> Generator[None]:
+    token = _linked_change.set(target)
+    try:
+        yield
+    finally:
+        _linked_change.reset(token)
+
+
+@dataclass(frozen=True)
 class UserQuestionPage(ReviewPage):
     """A filed user question and its saved answer share one delivery record."""
 
@@ -1792,17 +1816,20 @@ class DeliveryStatus:
                     del self.request_attempts[attempt]
 
     def begin(self, page: ReviewPage, row: str, kind: Literal["verdict", "validation"], feedback: str = "", *,
-              recipients: tuple[staff.StaffId, ...] = (), waiting_why: str = "", user_verdict: bool = False) -> str:
+              recipients: tuple[staff.StaffId, ...] = (), waiting_why: str = "", user_verdict: bool = False,
+              linked_verdict: bool = False) -> str:
         with self.locked():
             slots = self.slots(page, row)
             if user_verdict:
                 require_user_turn(slots)
-            return self.begin_locked(page, row, slots, kind, feedback, recipients=recipients, waiting_why=waiting_why)
+            return self.begin_locked(page, row, slots, kind, feedback, recipients=recipients, waiting_why=waiting_why,
+                                     linked_verdict=linked_verdict)
 
     def begin_locked(self, page: ReviewPage, row: str, slots: DeliverySlots, kind: Literal["verdict", "validation"],
-                     feedback: str = "", *, recipients: tuple[staff.StaffId, ...] = (), waiting_why: str = "") -> str:
+                     feedback: str = "", *, recipients: tuple[staff.StaffId, ...] = (), waiting_why: str = "",
+                     linked_verdict: bool = False) -> str:
         reason = delivery_state.require_waiting_why(waiting_why or feedback) if kind == "validation" else ""
-        attempt = secrets.token_hex()
+        attempt = ('list-' if linked_verdict else '') + secrets.token_hex()
         intent = DeliveryIntent(attempt, kind, feedback if kind == "validation" else "", recipients)
         slots = slots.updated(kind, intent)
         self.write_slots(page, row, replace(slots, waiting_why=reason) if reason else slots, new_handoff=kind == "validation")
@@ -2644,9 +2671,10 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
     message_page = replace(page, production=assignment.production)
     recipients = owner.showrunner_recipients
     filing = _change_work_filing.get()
+    linked = _linked_change.get()
 
     def file_work(current: dict[str, str]) -> investigation.ListDestination | investigation.NoListDestination:
-        if outcome not in ("validate", "feedback", "not works"):
+        if linked is not None or outcome not in ("validate", "feedback", "not works"):
             return investigation.NoListDestination.ABSENT
         return filing(page, current, assignment, outcome, feedback)
 
@@ -2658,7 +2686,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
     if outcome in CHANGE_HANDOFFS:
         with change_review.checked_review_write(page.review_list, status.root, lambda: None):
             current = answer_row(page, row_id)
-            if change_on_list(current):
+            if linked is None and change_on_list(current):
                 raise ChangeHandoffRefused("Open the report on the List.")
             if current.get("Verdict"):
                 raise ChangeHandoffRefused("this row already has a saved answer")
@@ -2694,7 +2722,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             else:
                 request_feedback = outcome == "feedback"
                 question_id = (feedback_request_id(token, current, fields["feedback"][0], slots)
-                               if request_feedback else secrets.token_hex(4))
+                               if request_feedback else ('list-' if linked is not None else '') + secrets.token_hex(4))
                 if request_feedback:
                     change_review.record_review_log(page.review_list, row_id, "feedback: " + feedback,
                                                     message_page.production, feedback_request_id=question_id)
@@ -2718,12 +2746,13 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
                 raise
         return MessageDelivery(message_page, row_id, recipients, message, attempt, recipients)
 
-    if row.get("Verdict"):
+    if linked is None and row.get("Verdict"):
         if row["Verdict"] != verdict:
             raise question_record.AnswerRefused("this row already has a different saved answer")
         return NoMessageDelivery()
     doc = assignment.production if defer_verdict_cleanup else row_production(page, row)
-    recipients = verdict_recipients(owner, verdict)
+    recipients = (linked.fault_recipients if linked is not None and outcome == 'not works'
+                  else verdict_recipients(owner, verdict))
     attempt = ''
     with status.locked():
         slots = status.slots(page, row_id)
@@ -2741,22 +2770,27 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
         attempt = status.begin(page, row_id, "verdict", recipients=recipients, user_verdict=True)
     try:
         if recipients and defer_verdict_cleanup:
-            attempt = status.begin(page, row_id, "verdict", recipients=recipients, user_verdict=True)
-        review = closeout_before_save(page, doc, row_id, verdict, status)
+            attempt = status.begin(page, row_id, "verdict", recipients=recipients, user_verdict=True,
+                                   linked_verdict=linked is not None)
+        review = ('' if linked is not None and outcome == 'not works'
+                  else closeout_before_save(page, doc, row_id, verdict, status))
         production_name = unit_lookup.doc_owner(page.production, staff.snapshot()).name
         production = change_review.production_doc(production_name)
         with change_review.checked_review_write(page.review_list, status.root, lambda: None):
             current = answer_row(page, row_id)
-            recorded = current.get('Verdict')
+            recorded = change_review.linked_verdict(current) if linked is not None else current.get('Verdict')
             if recorded == verdict:
                 cancel_preparation()
                 return NoMessageDelivery()
-            if recorded:
+            if recorded and (linked is None or recorded.startswith(change_review.WITHDRAWN)):
                 raise AnswerRefused("this row already has a different saved answer")
-            if change_on_list(current):
+            if linked is None and change_on_list(current):
                 raise ChangeHandoffRefused("Open the report on the List.")
+            list_target = (change_review.LinkedVerdictTarget(linked.keeper, linked.item, attempt or secrets.token_hex())
+                           if linked is not None else None)
             cleanup = replace(change_review.PendingVerdictCleanup.for_row(status.root, page.review_list, row_id),
-                              verdict=verdict, feature_review=review, require_git_commit=defer_verdict_cleanup or bool(review))
+                              verdict=verdict, feature_review=review, require_git_commit=defer_verdict_cleanup or bool(review),
+                              list_target=list_target)
             destination = file_work(current)
             try:
                 cleanup.save()
@@ -2767,6 +2801,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             if isinstance(result, change_review.VerdictRefused) or isinstance(result.cleanup, change_review.NoVerdictCleanup):
                 cleanup.intent.unlink(missing_ok=True)
             if not isinstance(result, change_review.VerdictRefused):
+                apply_saved_change_fault(cleanup)
                 try:
                     mark_moved(destination)
                 except (OSError, ValueError, RuntimeError) as error:
@@ -2812,6 +2847,14 @@ def clear_saved_verdict_wait(status: DeliveryStatus,
         updated = replace(slots, validation=NoDelivery(), question=NoQuestion())
         if updated != slots:
             status.write_slots(page, cleanup.row, updated)
+
+
+def apply_saved_change_fault(cleanup: change_review.PendingVerdictCleanup) -> None:
+    if cleanup.list_target is not None and not change_review.lands(cleanup.verdict):
+        try:
+            cleanup.list_target.apply_fault(cleanup.path, cleanup.row)
+        except (OSError, ValueError) as error:
+            raise change_review.VerdictDurabilityUnconfirmed(cleanup, str(error)) from error
 
 
 def finish_saved_verdict(cleanup: change_review.PendingVerdictCleanup, status: DeliveryStatus) -> list[str]:
@@ -3483,12 +3526,19 @@ def recover_verdict_cleanups(status: DeliveryStatus, intents: tuple[Path, ...],
                         unreadable.add(listing)
                         print(f"review-links recovery {listing}: {error}", file=sys.stderr)
                         continue
-                    saved = any(row['#'] == cleanup.row and row['Verdict'] == cleanup.verdict for row in snapshot.reviewed)
+                    target = cleanup.list_target
+                    if target is None:
+                        saved = any(row['#'] == cleanup.row and row['Verdict'] == cleanup.verdict for row in snapshot.reviewed)
+                    else:
+                        saved = any(row['#'] == cleanup.row and
+                                    change_review.linked_verdict(row, attempt=target.attempt) == cleanup.verdict
+                                    for row in (*snapshot.pending, *snapshot.reviewed))
                     if not saved:
                         intent.unlink(missing_ok=True)
                         continue
                     try:
                         cleanup.confirm_durability()
+                        apply_saved_change_fault(cleanup)
                     except change_review.VerdictDurabilityUnconfirmed as error:
                         unready.add(path)
                         print(f"review-links recovery {intent.name}: {error}", file=sys.stderr)
@@ -3552,11 +3602,20 @@ def recover_pending(status: DeliveryStatus, *,
                     intents = decoded.intents()
                     if not intents or any(intent.attempt in status.request_attempts for intent in intents):
                         continue
-                    if isinstance(decoded.verdict, DeliveryIntent) and not row.get("Verdict"):
+                    verdict = row.get('Verdict', '')
+                    if isinstance(intent := decoded.verdict, DeliveryIntent) and intent.attempt.startswith('list-'):
+                        verdict = change_review.linked_verdict(answer_row(ReviewPage(listing, listing, (row['#'],), ''),
+                                                                        row['#']), attempt=intent.attempt)
+                        if not verdict:
+                            page = ReviewPage(listing, listing, (row['#'],), '')
+                            status.clear_locked(page, row['#'], decoded, 'verdict')
+                            decoded = decoded.updated('verdict', NoDelivery())
+                    elif isinstance(decoded.verdict, DeliveryIntent) and not verdict:
                         row_id = row["#"]
                         current = change_review.review_snapshot(listing)
                         row = next((record for record in current.reviewed if record["#"] == row_id), row)
-                        if not row.get("Verdict"):
+                        verdict = row.get('Verdict', '')
+                        if not verdict:
                             record_page = ReviewPage(listing, listing, (row_id,), "")
                             status.clear_locked(record_page, row_id, decoded, "verdict")
                             decoded = decoded.updated("verdict", NoDelivery())
@@ -3579,7 +3638,7 @@ def recover_pending(status: DeliveryStatus, *,
                     recipients = intent.recipients
                     if not recipients and (intent.kind == "validation" or validation_question):
                         raise ValueError("the saved validator is unavailable")
-                    recipients = recipients or (verdict_recipients(owner, row["Verdict"])
+                    recipients = recipients or (verdict_recipients(owner, verdict)
                                                 if intent.kind == "verdict" else owner.showrunner_recipients)
                     question = decoded.question
                     if intent.kind == "question" and isinstance(question, OpenQuestion):
@@ -3589,8 +3648,8 @@ def recover_pending(status: DeliveryStatus, *,
                     elif intent.kind == "validation":
                         message = validation_message(page, row, intent.attempt, intent.feedback)
                     else:
-                        message = review_message(page, row, row["Verdict"], f"Merged: {row.get('Merged', '')}",
-                                                 f"User feedback: {row['Verdict']}")
+                        message = review_message(page, row, verdict, f"Merged: {row.get('Merged', '')}",
+                                                 f"User feedback: {verdict}")
                     alerts = recipients if validation_question else owner.showrunner_recipients
                     deliver(MessageDelivery(page, row["#"], recipients, message, intent.attempt, alerts), status)
             except (OSError, ValueError, KeyError, TypeError, StopIteration) as error:
@@ -3833,6 +3892,8 @@ def _save_and_file_change_reply(status: DeliveryStatus, page: ReviewPage, row: s
             change_review.record_review_log(page.review_list, row, 'Answer: ' + words.strip(),
                                             row_production(page, answer_row(page, row)), author,
                                             feedback_request_id=answer_log_id(question_id), event_time=answered_at)
+        if question_id.startswith('list-'):
+            return changed
         members = staff.snapshot()
         current = _change_answer_item(status, page, row, members)
         if current is not None:
