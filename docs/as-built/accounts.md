@@ -205,6 +205,12 @@ It refuses an unknown conflicting file rather than deleting private data.
 `CodexWorkersAccount` carries a Codex label and resolved home.
 `PreparedAccount` carries the launch environment and variables to remove.
 `AccountRefused` carries the reason a launch cannot proceed.
+Launch preparation and preview refuse current weekly zero with credit use off.
+The Claude exec paths, native staff restart, and producer admission apply the same check to the launch home.
+The refusal shows the reset in the user zone, and login renewal reports the probe refusal.
+Claude move checks use the saved Claude balance only when credit use is on.
+Fresh zero with an unknown reset blocks a move when credits cannot pay.
+An expired weekly or 5-hour reading at zero no longer blocks a move on that evidence.
 Directory checks distinguish logged-out, wrong-account, absent, unreadable, and broken-link states.
 An unreadable identity is never an absent identity.
 
@@ -505,6 +511,7 @@ Without a known reset, it resolves 7 days after the refusal.
 Queued moves use group-local positions and stable internal identities.
 Only the head of each group can run.
 An unavailable target remains queued and blocks later entries.
+The watcher checks for current weekly or 5-hour zero again before it records the destination.
 An automatic target for a group that launches Fable also needs room in the saved Fable window.
 If a required weekly reset has passed, the watcher claims a usage read for the checked target account.
 Fable groups check both the all-model weekly reset and the Fable weekly reset.
@@ -776,6 +783,10 @@ The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
 At current weekly zero with credits off, the quota pass checks prepared group moves before it stops Claude.
 Linux uses the same pinned process stop as Codex and matches Claude by `CLAUDE_CONFIG_DIR` or its default directory.
+The bare launcher and stop use the settings file for the same configuration layout.
+An explicit `CLAUDE_CONFIG_DIR` equal to `~/.claude` uses `~/.claude/.claude.json`.
+The implicit home uses `~/.claude.json`.
+Both check for the presence of override variables before they enforce the weekly limit.
 The stop saves process lifetimes before it sends signals and checks that each signaled process exits.
 The setting `all` keeps the existing behavior.
 The default `all` enables every Claude account.
