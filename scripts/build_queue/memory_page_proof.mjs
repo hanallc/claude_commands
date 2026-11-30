@@ -1654,7 +1654,8 @@ try {
             waiting.place = 2;
             waiting.move = {row_id:'shot-admin-console', movable:true, kept_before:1};
             reading.held_places = [{kind:'held', key:'proof-kept', unit:'admin-console',
-              position:1, failed_step:'test affected', kept_until:keptUntil, targets:['natedev','hana-aws']}];
+              position:1, failed_step:'test affected', verify:'', step:'test affected', kept_until:keptUntil,
+              targets:['natedev','hana-aws']}];
             reading.move_line = {revision:reading.move_revision, members:[waiting.move], kept_runs:['proof-kept']};
           }
           reading.queued_priority_units = [];
@@ -2264,7 +2265,7 @@ try {
           queuePostCount = 0;
           queueFixture = {...structuredClone(readings.spacing), move_revision:'fixture-long',
             held_places:[{kind:'held', key:'drag-held', unit:'held',
-              position:held, kept_until:'12:00 UTC', targets:['natedev']}],
+              position:held, verify:'', step:'', kept_until:'12:00 UTC', targets:['natedev']}],
             waiters:Array.from({length:27}, (_, index) => {
               const unit = `drag-${index + 1}`;
               return {...template, key:unit, unit, detail:unit, name:'test affected', title:{unit, step:'test affected'},

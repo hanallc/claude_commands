@@ -1202,16 +1202,22 @@ class HeldPlaceRow(TypedDict):
     kept_until: str
     ended: admission_records.HeldPlaceEnd
     match_rule: str
+    # The Verify and Step cells of the kept run, in the form of a run row.
+    verify: str
+    step: str
 
 
-def held_place_row(place: admission_records.HeldPlace, zone: tzinfo) -> HeldPlaceRow:
+def held_place_row(place: admission_records.HeldPlace, zone: tzinfo, names: StepNames) -> HeldPlaceRow:
     """Show the kept place and its times in the user's zone."""
     unit = public_queue_text(place.unit)
     match_rule = ("same repository and test family" if admission_records.place_kind(place.job) == "test"
                   else "same repository and job")
+    verify = place.job.removeprefix("verify-") if place.job.startswith("verify-") else ""
+    step = build_row_step(place.failed_step, "", "", "", names)
     return {"kind": "held", "key": place.failed_run, "unit": StaffUnitName(unit) if unit else "", "since": place.since,
             "position": place.position, "targets": place.machines, "failed_run": place.failed_run,
             "failed_step": public_queue_text(place.failed_step), "ended": place.ended, "match_rule": match_rule,
+            "verify": verify, "step": step if isinstance(step, QueueRowName) else "",
             "failed_at": targets.clock(datetime.fromtimestamp(place.failed_at, UTC), zone),
             "kept_until": targets.clock(datetime.fromtimestamp(place.ends_at, UTC), zone)}
 
@@ -4357,7 +4363,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                  "swap_in_window_bytes": captured.returning_swap, "window_seconds": host.swap_in_window_seconds},
         "build_reserve": build_reserve_basis(captured, explanation.policy.build_reserve_share_percent),
         "walk": work_rows, "waiters": waiting_rows, "swap_by": swap.rows, "psi": pressure_values,
-        "held_places": [held_place_row(place, zone) for place in held_places],
+        "held_places": [held_place_row(place, zone, names) for place in held_places],
         "priority_text": head_facts.priority_text(explanation.priority),
         "queued_priority_units": queued_priority_units,
         "bump_notices": bump_notices(admission, zone, bump_progress),
