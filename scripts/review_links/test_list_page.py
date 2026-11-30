@@ -11,6 +11,7 @@ import shlex
 import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -5704,12 +5705,14 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 }})""") is True
                         if opened:
                             break
-                    self.assertTrue(opened, evaluate(f"""(() => {{
+                        lost = evaluate(f"""(() => {{
  const target={link},box=target?.getBoundingClientRect();
  const hit=box && document.elementFromPoint(box.left+box.width/2,box.top+box.height/2);
  return JSON.stringify({{ready:document.readyState,open:{dialog}.open,frames:{dialog}.querySelectorAll('iframe').length,
   hit:hit?.outerHTML.slice(0,160),undo:document.querySelector('[data-send-undo]:not([hidden])')?.textContent}});
-}})()"""))
+}})()""")
+                        print(f"Review link click lost: {lost}", file=sys.stderr)
+                    self.assertTrue(opened, "The Review link did not open the card after three clicks.")
                     self.studio_review_check(r"""
  const form=()=>dialog.querySelector('iframe')?.contentDocument?.querySelector('[data-review-form]');
  // A slow host can add the frame after the click returns.
