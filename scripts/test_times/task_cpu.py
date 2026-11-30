@@ -1,4 +1,4 @@
-"""Measure task CPU at kernel exit events and group it by the last command."""
+"""Measure task CPU at kernel exec and exit events and group each exec stage by its own command."""
 from __future__ import annotations
 
 import ast
@@ -228,6 +228,11 @@ def command_name(arguments: Sequence[str]) -> str:
     return program
 
 
+def schedstat_cpu_s(pid: int) -> float:
+    """Return the CPU seconds that a task has run, exec stages included."""
+    return int(Path(f"/proc/{pid}/schedstat").read_text().split()[0]) / 1e9
+
+
 def task_ids(pid: int) -> tuple[int, int]:
     """Return a task's thread group id and its parent process id."""
     lines = Path(f"/proc/{pid}/status").read_bytes().splitlines()
@@ -300,6 +305,9 @@ def measure(command: Sequence[str], *, cwd: Path, environment: dict[str, str],
     left_out_cpu_s = 0.0
     totals: dict[str, float] = {}
     starts: dict[str, int] = {}
+    # Task CPU when the current exec stage began, and the processes whose current stage began with an exec.
+    stage_starts: dict[int, float] = {}
+    exec_stages: set[int] = set()
     root_status = 0
     root_or_trace_ended = threading.Event()
     trace_ended_at = math.inf
@@ -330,6 +338,7 @@ def measure(command: Sequence[str], *, cwd: Path, environment: dict[str, str],
                 if os.WIFEXITED(status) or os.WIFSIGNALED(status):
                     name = commands.pop(pid, "[no command line]")
                     left_out.discard(pid)
+                    exec_stages.discard(pid)
                     if pid in leaders:
                         leaders.remove(pid)
                         if command_rows:
@@ -356,7 +365,20 @@ def measure(command: Sequence[str], *, cwd: Path, environment: dict[str, str],
                         commands[pid] = command_name(arguments) if arguments else inherited or "[no command line]"
                 if event == 4:
                     arguments = command_arguments(pid) if command_rows or leave_out is not None else []
-                    if leave_out is not None and leave_out(arguments):
+                    leaves = leave_out is not None and leave_out(arguments)
+                    if command_rows or leave_out is not None:
+                        # The stage that this exec ends keeps its CPU under its own command.
+                        cpu_s = schedstat_cpu_s(pid)
+                        stage_cpu_s = cpu_s - stage_starts.get(pid, 0.0)
+                        stage_starts[pid] = cpu_s
+                        if leaves or pid in left_out:
+                            left_out_cpu_s += stage_cpu_s
+                        else:
+                            name = commands[pid]
+                            totals[name] = totals.get(name, 0.0) + stage_cpu_s
+                            if command_rows and pid in exec_stages and pid in leaders:
+                                starts[name] = starts.get(name, 0) + 1
+                    if leaves:
                         left_out.add(pid)
                         left_out_processes += 1
                         if pid in leaders:
@@ -364,11 +386,12 @@ def measure(command: Sequence[str], *, cwd: Path, environment: dict[str, str],
                             processes -= 1
                     else:
                         execs += 1
+                        exec_stages.add(pid)
                         if command_rows and arguments:
                             commands[pid] = command_name(arguments)
                 elif event == 6:
                     name = commands[pid]
-                    cpu_s = int(Path(f"/proc/{pid}/schedstat").read_text().split()[0]) / 1e9
+                    cpu_s = schedstat_cpu_s(pid) - stage_starts.pop(pid, 0.0)
                     if pid in left_out:
                         left_out_cpu_s += cpu_s
                     else:

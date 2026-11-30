@@ -61,6 +61,16 @@ class CloudDeclined:
 
 
 @dataclass(frozen=True)
+class CloudRunIncomplete:
+    reason: str = 'The AWS gate ended without a verdict'
+
+
+@dataclass(frozen=True)
+class CloudCompleted:
+    run: gate.GateRun
+
+
+@dataclass(frozen=True)
 class UnassignedCloudGate:
     """The cloud gate obtains a slot through legacy admission."""
 
@@ -68,11 +78,12 @@ class UnassignedCloudGate:
 UNASSIGNED_CLOUD_GATE = UnassignedCloudGate()
 
 
-@dataclass(frozen=True)
+@dataclass
 class AssignedCloudGate:
     """The queue has granted this gate a cloud slot."""
     binding: gate_dispatch.GateDispatchBinding
     holder: placement.ClaimHolderIdentity
+    outcome: CloudRunIncomplete | CloudDeclined | CloudCompleted = CloudRunIncomplete()
 
     @property
     def journal(self) -> gate_dispatch.GateDispatchJournal:
@@ -87,13 +98,6 @@ class CloudAttempt:
     interruptions: int = 0
     gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     dispatch: AssignedCloudGate | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE
-
-
-@dataclass(frozen=True)
-class CloudCompleted:
-    run: gate.GateRun
-
-
 
 
 @dataclass(frozen=True)
@@ -1916,6 +1920,10 @@ def run(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: fl
                             selected=selected, service=service, attempt=attempt)
     except (OSError, ValueError, KeyError, TypeError, AwsUnavailable, subprocess.SubprocessError,
             GateRefused, affected_modules.GraphError) as error:
+        if isinstance(dispatch, AssignedCloudGate) and isinstance(dispatch.outcome, CloudCompleted):
+            detail = ' '.join(str(error).split())
+            print(f'Warning: AWS gate result handling failed. {detail}', file=sys.stderr, flush=True)
+            return dispatch.outcome
         outcome = CloudDeclined(str(error))
     if isinstance(outcome, CloudDeclined):
         if attempt.interruptions:
@@ -2059,7 +2067,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                 attempt.identifier = folder.name
                 attempt.gate_job = _saved_gate_job(previous)
                 with cloud_attempt_slot(repo, folder / 'reservation.cgroup', attempt, command_job) as reservation:
-                    outcome = _complete_outcome(repo, folder, request, row)
+                    outcome = _complete_outcome(repo, folder, request, row, dispatch=dispatch)
                     reservation.status = int(isinstance(outcome, CloudCompleted) and not outcome.run.passed)
                     return outcome
         if not deployment_path.exists():
@@ -2150,7 +2158,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                         dispatch.journal.register(dispatch.binding.claim, dispatch.holder, folder)
                     submit = partial(run_gate_controller, unit=gate_unit(folder), folder=folder,
                                      stop_timeout=stop_timeout, service=service, dispatch=dispatch)
-                    outcome = run_service(repo, folder, request, command, submit, book)
+                    outcome = run_service(repo, folder, request, command, submit, book, dispatch=dispatch)
                     result = read(result_path) if result_path.exists() else {}
                     failure = retryable_cloud_failure(result)
                 if isinstance(outcome, CloudCompleted):
@@ -2258,7 +2266,8 @@ NO_SCALER_RESULT = 'The scaler service has no final result'
 
 
 def run_service(repo: Path, folder: Path, request: dict[str, object], command: Sequence[str],
-                service: Callable[[Sequence[str]], int], book: ledger.CostLedger) -> CloudDeclined | CloudCompleted:
+                service: Callable[[Sequence[str]], int], book: ledger.CostLedger, *,
+                dispatch: AssignedCloudGate | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE) -> CloudDeclined | CloudCompleted:
     launch = folder / 'launch.json'
     result = folder / 'outcome.json'
     archive = folder / gate_source.SOURCE_ARCHIVE
@@ -2299,23 +2308,29 @@ def run_service(repo: Path, folder: Path, request: dict[str, object], command: S
         row = outcome_result(folder, outcome)
     except (OSError, ValueError, KeyError, TypeError) as error:
         return CloudDeclined(str(error))
-    return _complete_outcome(repo, folder, request, row)
+    return _complete_outcome(repo, folder, request, row, dispatch=dispatch)
 
 
 def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
-                      row: dict[str, object]) -> CloudDeclined | CloudCompleted:
+                      row: dict[str, object], *,
+                      dispatch: AssignedCloudGate | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE) -> CloudDeclined | CloudCompleted:
     try:
         validate_result(row, request)
         head = ledger.text(request, 'head')
         selection = gate_box.completion_selection(ledger.text(request, 'mode'), split=request.get('split') is True)
+        completed = CloudCompleted(gate_box.decode_run(row['gate']))
     except (OSError, ValueError, KeyError, TypeError) as error:
         return CloudDeclined(str(error))
     if gate.checked_git(repo, 'rev-parse', 'HEAD') != head:
         return CloudDeclined('The checkout changed during the cloud attempt')
+    if isinstance(dispatch, AssignedCloudGate):
+        if request.get('placement_claim') != dispatch.binding.claim.claim_id:
+            return CloudDeclined('The verdict names a different AWS claim')
+        dispatch.outcome = completed
     record = {**ledger.mapping(row['record']), 'selection': selection}
     import_record(folder, {**row, 'record': record})
     print((folder / 'gate.log').read_text(), end='', flush=True)
-    return CloudCompleted(gate_box.decode_run(row['gate']))
+    return completed
 
 
 def main() -> int:
@@ -2404,11 +2419,7 @@ def begin_assigned_gate(assignment: placement.PlacementAssignment) -> AssignedCl
         raise gate.AwsGateTookNoRun(f'The AWS prelaunch record is unavailable. {error}') from error
 
 
-def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: float,
-                   assignment: placement.PlacementAssignment, selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
-                   gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED) -> gate.GateRun:
-    """Use the assignment once and report its verdict or its lack of a verdict."""
-    dispatch = begin_assigned_gate(assignment)
+def authorize_assigned_gate(assignment: placement.PlacementAssignment, dispatch: AssignedCloudGate) -> None:
     claim = dispatch.binding.claim
     try:
         authorization = admission_client.consume_permission(
@@ -2425,8 +2436,50 @@ def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: 
     if (authorization.assignment, authorization.claim) != (assignment, claim):
         raise gate.AwsGateTookNoRun('The AWS launch permission differs from the request')
 
-    outcome = run(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
-                  selected=selected, gate_job=gate_job, dispatch=dispatch)
+
+def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: float,
+                   assignment: placement.PlacementAssignment, selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
+                   gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED) -> gate.GateRun:
+    """Use the assignment once and report its verdict or its lack of a verdict."""
+    dispatch = begin_assigned_gate(assignment)
+    settlement = None
+    with gate.unwind_aws_gate_on_interrupt(), ExitStack() as settlement_signals:
+        report = True
+        try:
+            try:
+                authorize_assigned_gate(assignment, dispatch)
+            except (gate.AwsGateTookNoRun, gate.AwsGateLaunchPending):
+                report = False
+                raise
+            outcome = run(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
+                          selected=selected, gate_job=gate_job, dispatch=dispatch)
+            # Enter the mask inside the try so a signal during entry still reports.
+            settlement_signals.enter_context(cancellation.defer_cleanup_signals())
+            if not isinstance(dispatch.outcome, CloudCompleted):
+                dispatch.outcome = outcome
+        finally:
+            if report:
+                settlement = report_assigned_gate(assignment, dispatch)
+    assert settlement is not None
+    outcome = dispatch.outcome
+    if isinstance(settlement, placement.DispatchPathPending):
+        if isinstance(outcome, CloudCompleted):
+            reason = ' '.join(settlement.reason.split())
+            print(f'AWS gate settlement remains open. {reason}', file=sys.stderr, flush=True)
+            return outcome.run
+        raise gate.AwsGateLaunchPending(f'{settlement.reason}. {outcome.reason}')
+    if isinstance(outcome, CloudCompleted):
+        return outcome.run
+    if settlement == 'no launch':
+        raise gate.AwsGateTookNoRun(f'AWS gate took no run. {outcome.reason}')
+    raise gate.AwsGateLaunchPending(f'The AWS gate result is unknown. {outcome.reason}')
+
+
+@cancellation.defer_cleanup_signals()
+def report_assigned_gate(assignment: placement.PlacementAssignment, dispatch: AssignedCloudGate
+                         ) -> gate_dispatch.GateDispatchSettlement | placement.DispatchPathPending:
+    claim = dispatch.binding.claim
+    outcome = dispatch.outcome
     settled = dispatch.journal.settle(claim, dispatch.holder)
     path = settled if isinstance(settled, placement.DispatchPathPending) else placement.DispatchPathSettled()
     evidence = (execution_identity.ExecutionNotStarted() if settled == 'no launch'
@@ -2435,7 +2488,7 @@ def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: 
         disposition = placement.AttemptCompleted(int(not outcome.run.passed))
     elif settled == 'no launch':
         disposition = placement.PrelaunchRefused(f'AWS gate took no run. {outcome.reason}')
-    elif isinstance(path, placement.DispatchPathPending):
+    elif isinstance(settled, placement.DispatchPathPending):
         disposition = placement.AttemptDeclined(outcome.reason)
     else:
         disposition = placement.AttemptCancelled(outcome.reason)
@@ -2444,17 +2497,7 @@ def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: 
             admission_client.request_id(), assignment, claim, evidence, disposition, path))
     except (OSError, wire.AdmissionUnavailable) as error:
         print(f'Cannot report the AWS gate result to the queue. {error}', file=sys.stderr, flush=True)
-    if isinstance(path, placement.DispatchPathPending):
-        if isinstance(outcome, CloudCompleted):
-            reason = ' '.join(path.reason.split())
-            print(f'AWS gate settlement remains open. {reason}', file=sys.stderr, flush=True)
-            return outcome.run
-        raise gate.AwsGateLaunchPending(f'{path.reason}. {outcome.reason}')
-    if isinstance(outcome, CloudCompleted):
-        return outcome.run
-    if settled == 'no launch':
-        raise gate.AwsGateTookNoRun(f'AWS gate took no run. {outcome.reason}')
-    raise gate.AwsGateLaunchPending(f'The AWS gate result is unknown. {outcome.reason}')
+    return settled
 
 
 if __name__ == '__main__':

@@ -1427,6 +1427,17 @@ process.stdout.write($("leftover-rows").innerHTML);
         unavailable_tips, _table = self.render_assignment_table(payload)
         self.assertIn("mac-linux: backoff until 15:30 EST", "\n".join(unavailable_tips["waiters"][0]))
 
+    def test_gate_wait_row_gives_one_reason_for_each_refused_target(self) -> None:
+        aws = placement.TemporaryExclusion("daily_limit")
+        for guest, because in ((placement.TemporaryExclusion("busy"), "mac-linux: busy; hana-aws: daily_limit"),
+                               (placement.AllowedHost(), "hana-aws: daily_limit")):
+            with self.subTest(guest=guest):
+                candidates = tuple(replace(candidate, eligibility=aws) if candidate.destination.target == "hana-aws"
+                                   else candidate for candidate in gate_candidates(guest))
+                row, = self.placement_wait_page("/fixture/claude_commands", candidates)["waiters"]
+                self.assertEqual(row.get("because"), because)
+                self.assertEqual(row.get("targets"), ["natedev", "mac-linux", "hana-aws"])
+
     def test_native_mac_gate_row_keeps_named_targets_and_guest_exclusion(self) -> None:
         base = captured_reading()
         now = base.explanation.now
