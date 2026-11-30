@@ -3235,7 +3235,10 @@ def _send_failed_push_alert(path: Path, record: RunRecord, *, check_receipt: boo
 
 def _report_push_alert_failure(path: Path, error: Exception | SystemExit) -> None:
     detail = " ".join(str(error).splitlines())
-    if isinstance(error, worker_admission.RunOwnerUnavailable):
+    staff_absent = isinstance(error, staff.StaffAbsent)
+    if staff_absent:
+        cause = "staff record missing"
+    elif isinstance(error, worker_admission.RunOwnerUnavailable):
         cause = "director missing"
     elif isinstance(error, staff.StaffUnreadable):
         cause = "staff snapshot unreadable"
@@ -3249,6 +3252,9 @@ def _report_push_alert_failure(path: Path, error: Exception | SystemExit) -> Non
         if cause in reported:
             return
         record["push_alert_reported_causes"] = [*reported, cause]
+        if staff_absent:
+            _ = record.pop("push_alert_delivery", None)
+            record["push_alert_attempted"] = True
         write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
     print(f"anomaly: {record['run_id']}: could not alert the director: {detail}", file=sys.stderr, flush=True)
 
