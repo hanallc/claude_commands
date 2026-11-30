@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import unittest
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 from shlex import split
 from typing import cast, override
 from unittest.mock import patch
@@ -10,8 +13,9 @@ from urllib.parse import urlencode
 from uuid import uuid4
 
 from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib import file_lock
 from scripts.agents.remote import local_machine
-from scripts.production import change_review, change_routing, investigation, staff, the_list, update_registration
+from scripts.production import change_review, change_routing, investigation, record_store, staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_member
 from scripts.production import test_waiting_why as fixtures
 from scripts.review_links import change_browser, change_page, new_item_dialog, reply_tokens, review_actions, review_items, review_page, review_submissions
@@ -63,6 +67,33 @@ class WaitingActionTests(unittest.TestCase):
                 self.assertEqual(saved.state, closed.state)
                 self.assertEqual(saved.state_entered, closed.state_entered)
                 self.assertEqual(saved.closed, closed.closed)
+
+    def test_does_not_work_locks_images_before_the_list(self) -> None:
+        fixture = self.fixture.fixture
+        owner = fixture.unit.id
+        keeper = the_list.report_route(owner, staff.snapshot()).keeper
+        row = change_review.pending(fixture.review_list)[0]
+        key = f"page-owner/{row['#']}"
+        item = the_list.add(keeper, 'Existing change', owner=owner, source='test', changes={})
+        _ = the_list.link(keeper, item.id, (key,), source='test')
+        assignment = change_routing.ChangeAssignment(
+            change_routing.StaffRoutedChange(owner, fixture.showrunner_id, 'page-owner'), fixture.production)
+        image_lock = change_routing.review_root() / '.change-image-references.lock'
+        probes: list[file_lock.LockAvailability] = []
+
+        @contextmanager
+        def list_lock(path: Path) -> Generator[file_lock.LockResult]:
+            if path.name == '.list-allocation.lock':
+                probes.append(file_lock.probe_existing_exclusive(image_lock))
+            with file_lock.exclusive(path) as result:
+                yield result
+
+        with patch.object(record_store, 'exclusive', side_effect=list_lock):
+            destination = review_actions.file_change_work(fixture.page, row, assignment, 'not works', 'Check the margin.')
+
+        self.assertEqual(destination, investigation.ListDestination(keeper, item.number))
+        self.assertEqual(change_review.pending(fixture.review_list)[0][change_review.ITEM], item.id)
+        self.assertEqual(probes, [file_lock.LockAvailability.HELD])
 
     def test_does_not_work_logs_the_words_when_the_item_has_another_report(self) -> None:
         fixture = self.fixture.fixture

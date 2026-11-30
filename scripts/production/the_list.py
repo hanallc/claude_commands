@@ -20,7 +20,7 @@ import subprocess
 import sys
 import threading
 from bisect import bisect_right
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
@@ -137,6 +137,7 @@ class ReportRetry(Enum):
 
 
 _CHANGE_VERDICT_NOTE = "Does not work for "
+_CHANGE_VERDICT_MULTILINE_NOTE = "Does not work (multiline) for "
 _CHANGE_VERDICT_SOURCE = "nate via Review"
 
 
@@ -2257,10 +2258,18 @@ def _legacy_log_field(field: str, text: str) -> object:
 
 
 def _read_legacy_note(note: str, source: str, number: int, read_schedule: Callable[[object], Schedule]) -> LogContent:
-    if source == _CHANGE_VERDICT_SOURCE and note.startswith(_CHANGE_VERDICT_NOTE):
-        key, separator, words = note.removeprefix(_CHANGE_VERDICT_NOTE).partition(": ")
-        if separator:
-            return ChangeVerdict(key, words)
+    if source == _CHANGE_VERDICT_SOURCE:
+        if note.startswith(_CHANGE_VERDICT_NOTE):
+            key, separator, words = note.removeprefix(_CHANGE_VERDICT_NOTE).partition(": ")
+            if separator:
+                return ChangeVerdict(key, words)
+        elif note.startswith(_CHANGE_VERDICT_MULTILINE_NOTE):
+            key, separator, encoded = note.removeprefix(_CHANGE_VERDICT_MULTILINE_NOTE).partition(": ")
+            if separator:
+                with suppress(ValueError):
+                    words = cast(object, json.loads(encoded))
+                    if isinstance(words, str):
+                        return ChangeVerdict(key, words)
     action, _, fields = note.partition(" ")
     try:
         if source == PAGE_SOURCE and note.startswith((_LEGACY_FEEDBACK, _LEGACY_RECEIPT)):
@@ -2323,7 +2332,10 @@ def _request_fields(request: PageRequest) -> dict[str, str]:
 
 def _log_content(content: LogContent) -> dict[str, object]:
     if isinstance(content, ChangeVerdict):
-        return {"action": "Does not work", "evidence_key": content.evidence_key, "words": content.words}
+        if "\n" in content.words or "\r" in content.words:
+            words = json.dumps(content.words, ensure_ascii=False)
+            return {"note": f"{_CHANGE_VERDICT_MULTILINE_NOTE}{content.evidence_key}: {words}"}
+        return {"note": f"{_CHANGE_VERDICT_NOTE}{content.evidence_key}: {content.words}"}
     if isinstance(content, str):
         return {"note": content}
     if isinstance(content, LegacyFieldChange):
@@ -4098,9 +4110,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                              investigation.PendingListMove | NewReportItem | _ChangeVerdictFiling = NextNumber.AVAILABLE,
                 state: ItemState = ItemState.NEW,
                 retry: ReportRetry = ReportRetry.KEEP,
-                before_write: Callable[[investigation.ListDestination], None] | None = None,
-                on_review_key_move: Callable[[], None] | None = None) -> investigation.ListDestination:
-    """File a report once, or add its evidence to an existing linked List item."""
+                before_write: Callable[[investigation.ListDestination], None] | None = None) -> investigation.ListDestination:
+    """File a report without moving an existing review link."""
     with record_store.list_destination_lock(), ExitStack() as locks:
         verdict = reservation if isinstance(reservation, _ChangeVerdictFiling) else None
         if verdict is not None:
@@ -4183,7 +4194,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             item = previous
         else:
             chosen = store.next_number() if isinstance(reserved, NextNumber) else reserved.number
-            reviews = () if report.evidence_key.startswith('investigation/') else (report.evidence_key,)
+            linked = any(report.evidence_key in row.item.reviews for row in rows)
+            reviews = () if linked or report.evidence_key.startswith('investigation/') else (report.evidence_key,)
             item = replace(_new_item(chosen, title, owner, keeper, source,
                                      {"producer": producer, "unit": unit, "state": state}, reviews=reviews),
                            report=report)
@@ -4198,16 +4210,10 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             destination = _save_review_reservation(reservation, destination)
         if before_write is not None:
             before_write(destination)
-        keys = ()
-        if (verdict is not None or not matching) and report.evidence_key in item.reviews:
-            keys = (report.evidence_key,)
-        with _assign_review_keys(store, item.id, keys, rows) as moved:
-            if item != previous:
-                _save(store, item)
-            if matching or item == previous:
-                sync_folder(store.folder())
-        if moved and on_review_key_move is not None:
-            on_review_key_move()
+        if item != previous:
+            _save(store, item)
+        if matching or item == previous:
+            sync_folder(store.folder())
         return destination
 
 
@@ -5371,16 +5377,35 @@ def _assigned_review_keys(keys: Iterable[str], identity: str, assigned: Mapping[
     return tuple(dict.fromkeys(key for key in keys if assigned.get(key, identity) == identity))
 
 
+def _scan_change_links(keys: Collection[str]) -> tuple[ScannedListRow, ...]:
+    """Skip damaged items unless their headers name a key in this write."""
+    def skip_unreadable(keeper: staff.StaffId, identity: str) -> bool:
+        try:
+            with _store(keeper).path(identity).open(encoding="utf-8", errors="replace", newline="") as stream:
+                header = issues.read_numbered_header(stream)
+        except (OSError, ValueError):
+            return True
+        fields = issues.encoded_numbered_header_values(header, frozenset({"reviews"}))
+        for value in fields.get("reviews", []):
+            with suppress(ValueError):
+                reviews = _review_keys(cast(object, json.loads(issues.decode_numbered_field(value))))
+                if any(review in keys for review in reviews):
+                    return False
+        return True
+
+    return scan_list_records(skip_unreadable=skip_unreadable)
+
+
 @contextmanager
 def _assign_review_keys(store: record_store.NumberedRecords, identity: str, keys: tuple[str, ...],
-                        rows: tuple[ScannedListRow, ...] | None = None) -> Generator[bool]:
+                        rows: tuple[ScannedListRow, ...] | None = None) -> Generator[None]:
     """Move change review keys while the caller holds the destination and item locks."""
     assigned = dict.fromkeys(key for key in keys if change_page.change_review.split_row_key(key) is not None)
     if not assigned:
-        yield False
+        yield
         return
     if rows is None:
-        rows = scan_list_records()
+        rows = _scan_change_links(assigned.keys())
     displaced = [row for row in rows if assigned.keys() & row.item.reviews
                  and not _same_list_item(row.keeper, row.item.id, store.owner, identity)]
     target_folder = store.folder().resolve()
@@ -5397,7 +5422,7 @@ def _assign_review_keys(store: record_store.NumberedRecords, identity: str, keys
             updated = _replace_list_fields(before, issues.located_numbered_note(before),
                                            {"reviews": json.dumps(remaining, ensure_ascii=False)})
             write_bytes_atomic(path, updated.encode())
-        yield bool(displaced)
+        yield
 
 
 def _replace_list_fields(text: str, note: issues.LocatedNumberedNote, values: dict[str, str]) -> str:
@@ -5420,23 +5445,12 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
     if locks is not None:
         _ = locks.enter_context(record_store.list_destination_lock())
 
-    required_keys = original_keys.keys() | original_keys.values()
-
-    def skip_unreadable(keeper: staff.StaffId, identity: str) -> bool:
-        try:
-            with _store(keeper).path(identity).open(encoding="utf-8", errors="replace", newline="") as stream:
-                header = issues.read_numbered_header(stream)
-        except (OSError, ValueError):
-            return True
-        fields = issues.encoded_numbered_header_values(header, frozenset({"reviews"}))
-        for value in fields.get("reviews", []):
-            with suppress(ValueError):
-                keys = _review_keys(cast(object, json.loads(issues.decode_numbered_field(value))))
-                if required_keys.intersection(keys):
-                    return False
-        return True
-
-    records = scan_list_records(skip_unreadable=skip_unreadable)
+    # Check every old key, including a dropped duplicate that has no retained holder.
+    required_keys = original_keys.keys() | {
+        f"{path.stem.removeprefix(change_page.change_review.PREFIX)}/{row}"
+        for path, rows in names.rows.items() for row in rows
+    }
+    records = _scan_change_links(required_keys)
     linked: dict[str, list[ScannedListRow]] = {original: [] for original in original_keys.values()}
     for row in records:
         for key in linked.keys() & row.item.reviews:

@@ -2414,12 +2414,28 @@ def linked_answer_read_lock(root: Path) -> Generator[None]:
 
 
 @contextmanager
+def item_link_write(path: Path) -> Generator[None]:
+    """Keep the List destination stable until the Review row saves its Item."""
+    # Acquire the Review directory, image, and List destination locks in this order.
+    with _list_lock(path), _image_reference_lock(), record_store.list_destination_lock():
+        yield
+
+
+@contextmanager
 def _image_reference_lock() -> Generator[None]:
     """Protect image checks, row writes, and image cleanup across all lists."""
-    root = change_routing.review_root()
-    root.mkdir(parents=True, exist_ok=True)
-    with file_lock.exclusive(root / ".change-image-references.lock"):
+    lock = change_routing.review_root().resolve() / ".change-image-references.lock"
+    held = _held_review_locks.get()
+    if lock in held:
         yield
+        return
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(lock):
+        token = _held_review_locks.set(held | {lock})
+        try:
+            yield
+        finally:
+            _held_review_locks.reset(token)
 
 
 def describe(row: dict[str, str], *, record: staff.StaffSnapshot | None = None) -> str:
