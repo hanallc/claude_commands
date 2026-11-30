@@ -233,7 +233,7 @@ class CiPointsTests(unittest.TestCase):
         self.state = self.root / "state"
         self.stub_state = self.root / "stub-state"
         self.bin = self.root / "bin"
-        self.doc = self.root / "tool-based-ui-production.md"
+        self.doc = self.checkout / "tool-based-ui-production.md"
         self.log = self.checkout / "production.log"
         self.env = dict(self.fixture_environment)
         _ = self.git("update-index", "--refresh")
@@ -251,7 +251,7 @@ class CiPointsTests(unittest.TestCase):
         self.stub_state.mkdir()
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        self.doc = self.root / "tool-based-ui-production.md"
+        self.doc = self.checkout / "tool-based-ui-production.md"
         self.log = self.checkout / "production.log"
         for name in ("gh", "claude",
                      "systemd-run", "ssh", "nix", "cargo-berth"):
@@ -283,6 +283,8 @@ class CiPointsTests(unittest.TestCase):
                     "NOTIFIER_SESSIONS_DIR": str(self.state / "sessions")}
         _ = self.git("init", "--bare", str(self.origin), cwd=self.root)
         _ = self.git("init", "-b", "main")
+        with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+            _ = stream.write(f"\n/{self.doc.name}\n")
         _ = self.git("config", "user.name", "CI Points Test")
         _ = self.git("config", "user.email", "ci-points@example.invalid")
         _ = self.git("remote", "add", "origin", str(self.origin))
@@ -333,7 +335,7 @@ class CiPointsTests(unittest.TestCase):
         self.write(self.doc, "\n".join((
             "# Production — example", "", "> **Status: PRODUCTION — running.** Example production.",
             "", "## Production Context", "", "- **Merge branch:** `production`",
-            f"- **Showrunner checkout:** `{self.checkout}`", "- **Showrunner session:** test-showrunner",
+            "- **Showrunner session:** test-showrunner",
             "- **Log:** `production.log`", "- **User zone:** America/Los_Angeles",
             "- **Updates:** every 15 minutes", "- **Push:** git", "",
             "## Production rules", "", "- CI runs on the production branch.", "",
@@ -1329,9 +1331,7 @@ PY
         integration = self.root / "integration"
         _ = self.git("worktree", "add", str(integration), "production")
         document = self.checkout / "docs/plans/cargo-liner-production-live.md"
-        self.write(document, self.doc.read_text(encoding="utf-8").replace(
-            f"- **Showrunner checkout:** `{self.checkout}`",
-            f"- **Showrunner checkout:** `{integration}`\n- **Merge checkout:** `{self.checkout}`"))
+        self.write(document, self.doc.read_text(encoding="utf-8") + f"- **Merge checkout:** `{self.checkout}`\n")
         with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
             _ = fixture_member("showrunner", name="cargo-liner", doc=staff.LiveDoc(local_machine(), document))
         cargo_state = self.state / "cargo-liner"

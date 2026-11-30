@@ -82,7 +82,6 @@ def model_worktree_environment(root: Path, configuration: Path) -> dict[str, str
 def model_worktree_variables(root: Path, configuration: Path) -> dict[str, str]:
     """Name the private roots and records that model_worktree_environment wrote."""
     return {"HOME": str(root), "TMPDIR": str(root), "CONF_DIR": str(configuration),
-            "COPIES_CONFIG": str(configuration / "copies.conf"),
             "WORKTREES_STATE_DIR": str(root / "worktree-records"), "GIT_TEMPLATE_DIR": str(root / "git-templates")}
 
 

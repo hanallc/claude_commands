@@ -650,7 +650,9 @@ class StaffRoutingTests(unittest.TestCase):
                 _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
                 listing = root / "change-review - natedev.md"
                 _ = listing.write_text("## To review\n\n| # | Change | Production |\n| --- | --- | --- |\n| C1 | Known | natedev |\n")
-                docs = {name: root / f"{name}-production.md" for name in ("natedev", "builds")}
+                checkout = root / "checkout"
+                _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
+                docs = {name: checkout / f"{name}-production.md" for name in ("natedev", "builds")}
                 producer_rows(root, docs, {listing: "natedev"})
                 written = change_review.append_rows(listing, pictured_changes([change_review.Visible("Unknown AWS change", "Read", "Proof")]),
                                                date(2026, 11, 2), "e41fa2a4", docs["builds"], record=staff.snapshot())

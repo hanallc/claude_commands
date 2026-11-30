@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext, redirect_stderr, redirect_stdout
@@ -27,7 +26,7 @@ from typing import TextIO, cast, override
 from scripts.build_queue import execution_identity
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER
 from scripts.aws_target import cloud_gate, gate_dispatch, hana_placement as hana, ledger as aws_ledger
-from scripts.aws_target.ledger_test_support import account_fixture_path, install_aws_fixture_settings, install_cost_settings
+from scripts.aws_target.ledger_test_support import account_fixture_path
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service, placement
 from scripts.build_queue import admission_client as client, mac_run, queue_snapshot
@@ -40,7 +39,6 @@ from scripts.build_queue.admission_test_support import (
 )
 from scripts.buildlog import store
 from scripts.build_targets import mac_linux, target_config
-from scripts.build_targets.gate_targets import scaler_candidate
 from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
 from scripts.lint import memory_test_support
@@ -54,7 +52,7 @@ from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
 from scripts.build_queue.placement_test_support import (
-    adopt_assignment, ALLOWED_HOST, assignment_for, authorize_mac, confirm_scaler_absent,
+    adopt_assignment, ALLOWED_HOST, assignment_for, authorize_mac, aws_gate_request, confirm_scaler_absent,
     consume_guest_permission, consume_permission, coordinator_holder, dispatch_probe_pending, FIXTURE_GUEST_ROUTE,
     FIXTURE_MAC_SCOPE, guest_gate, hana_policy_request, HANA_REPOSITORY, local_candidate, local_cargo_request,
     mac_claim_request, mac_linux_and_natedev_request, mac_linux_candidate, mac_linux_fixture, mac_outage_report,
@@ -419,37 +417,6 @@ class CargoFolderTests(unittest.TestCase):
                     self.assertEqual(wire.parse_request(wire.encode_request(decoded)), decoded)
 
 
-def aws_gate_request(fixture: PlacementFixture, *, enabled: bool = True, daily_room: bool = True
-                     ) -> wire.PlacementRequest:
-    """Prepare an AWS request and read the scaler's local evidence."""
-    install_aws_fixture_settings(fixture.root)
-    _ = write_config_fixture(fixture.root / "build_targets.conf",
-        "targets=natedev,claude-aws\nkind.claude-aws=scaler\nsettings.claude-aws=cloud_gate.conf\n"
-        + f"enabled.claude-aws={'on' if enabled else 'off'}\n")
-    _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=on\n")
-    account = account_fixture_path(fixture.root)
-    install_cost_settings(account)
-    _ = write_config_fixture(account, "# range: 0..\ndaily_limit_usd=35\n")
-    book = aws_ledger.CostLedger(fixture.root / "queue-target-state" / "aws")
-    now = int(fixture.clock.now())
-    with book.transaction() as state:
-        state.inventories.append(aws_ledger.ResourceInventory(now - 60, (), "fixture", builder_removed=True))
-        if not daily_room:
-            state.gate_reservations.append(aws_ledger.GateReservation(
-                "full-day", now, now + 60, Decimal(0), Decimal(35)))
-    request = placement_request(fixture)
-    local = request.local
-    assert isinstance(local, wire.LocalAdmissionContext)
-    sidecar = fixture.root / f"progress-{request.episode}"
-    registry = conf.read("build_targets")
-    scaler, = target_config.read_registered_targets(selected="claude-aws",
-        purpose=target_config.RegistryRead.PLACEMENT, configuration=registry)
-    assert isinstance(scaler, target_config.ScalerTarget)
-    candidate = scaler_candidate(registry, scaler)
-    return replace(request, local=replace(local, sidecar=str(sidecar)), route=PinnedTarget("claude-aws"),
-        constraints=replace(request.constraints, candidates=(replace(candidate, eligibility=ALLOWED_HOST),),
-                            repository=str(fixture.root), command=("scripts/production/gate.py", "--tests-only"),
-                            command_kind="final"))
 class ManualSpendingReader(service.InProcessScalerReader):
     """Hold each AWS spending check until the test gives its answer."""
 
@@ -470,8 +437,7 @@ class AwsGatePlacementTests(unittest.TestCase):
     def test_an_aws_grant_needs_a_spending_answer_for_the_current_grants(self) -> None:
         """The pass never waits for the check, and a new grant makes the earlier answer unusable."""
         with PlacementFixture() as fixture:
-            with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state"),
-                                              "AWS_TARGET_CONFIG": str(fixture.root / "aws_target.conf")}):
+            with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
                 fixture.configure(cloud_gate_slots=2)
                 reader = ManualSpendingReader()
                 fixture.server.scaler_reader = reader
@@ -513,8 +479,7 @@ class AwsGatePlacementTests(unittest.TestCase):
         for pending in ("reading", "spending"):
             for answer in ("aws", "limit"):
                 with self.subTest(pending=pending, answer=answer), PlacementFixture() as fixture, mock.patch.dict(
-                        os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state"),
-                                     "AWS_TARGET_CONFIG": str(fixture.root / "aws_target.conf")}):
+                        os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
                     fixture.configure(cloud_gate_slots=2)
                     reader = ManualSpendingReader()
                     fixture.server.scaler_reader = reader
@@ -553,9 +518,7 @@ class AwsGatePlacementTests(unittest.TestCase):
 
         for daily_room in (True, False):
             with self.subTest(daily_room=daily_room), PlacementFixture() as fixture:
-                with mock.patch.dict(os.environ, {
-                        "BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state"),
-                        "AWS_TARGET_CONFIG": str(fixture.root / "aws_target.conf")}):
+                with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
                     _ = aws_gate_request(fixture, daily_room=daily_room)
                     now = int(fixture.clock.now())
                     expected = aws_gate_spending((), now)
@@ -632,8 +595,7 @@ class AwsGatePlacementTests(unittest.TestCase):
 
     def test_consumed_aws_gate_shows_its_module_counter_in_the_queue_view(self) -> None:
         with PlacementFixture() as fixture:
-            with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state"),
-                                              "AWS_TARGET_CONFIG": str(fixture.root / "aws_target.conf")}):
+            with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
                 request, assignment, binding = self.assigned_gate(fixture)
                 owner = request.owner
                 holder = placement.ClaimHolderIdentity(owner.host, owner.pid, owner.start_time)
@@ -5297,7 +5259,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             before = provider.read_bytes()
             local = fixture.request()
             granted = only_admitted(fixture.server.handle_request(local))
-            entered, finish = threading.Event(), threading.Event()
+            entered, finish, probed = threading.Event(), threading.Event(), threading.Event()
             read_started: list[float] = []
             evidence_key = fixture.server.host_evidence_key(request, assignment.destination)
 
@@ -5306,7 +5268,11 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 def _probe(self, key: placement.HostEvidenceKey, subscription: object) -> bool:
                     if key == evidence_key and entered.is_set():
                         return False
-                    return super()._probe(key, subscription)
+                    try:
+                        return super()._probe(key, subscription)
+                    finally:
+                        if key == evidence_key and entered.is_set():
+                            probed.set()
 
             def blocked_probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
                 read_started.append(fixture.clock.now())
@@ -5344,6 +5310,8 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                     finish.set()
                     reader = fixture.server.host_readers.get(evidence_key)
                     if reader is not None:
+                        # A closed worker publishes no later reading, so the blocked probe ends first.
+                        LauncherHangGuard("Remote evidence probe end").event(probed)
                         reader.close()
                         LauncherHangGuard("Remote evidence probe cleanup").join(reader.thread)
             assert reader is not None

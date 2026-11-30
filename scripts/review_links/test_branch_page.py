@@ -293,7 +293,7 @@ class BranchPageTests(unittest.TestCase):
                     unit_table = pointer.read_text(encoding="utf-8").split("## Units", 1)[1]
                     _ = live_doc.write_text(
                         f"- **Repository:** `{fixture.repository}`\n- **Merge branch:** `TEST-production`\n"
-                        + f"- **Merge checkout:** `{fixture.repository}`\n- **Showrunner checkout:** `{integration}`\n"
+                        + f"- **Merge checkout:** `{fixture.repository}`\n"
                         + f"- **Log:** `production.log`\n\n## Units{unit_table}", encoding="utf-8")
                     _ = pointer.write_text(f"Moved to staff {fixture.publisher}.\n", encoding="utf-8")
                     _ = fixture.command("commit", "-am", "Point to the live production")

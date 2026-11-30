@@ -46,8 +46,9 @@ from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_group import send_process_group
 
 from scripts.production import showrunners, staff, session_staff
-from scripts.production import stall_watch_config, unit_lookup
+from scripts.production import unit_lookup
 from scripts.production.session_pane import HerdrFailure, agent_status, read_place
+from scripts.production.stall_watch_config import watch_config as watch_config
 from scripts.whoami import account, usage_store
 
 from scripts.hooks import context_usage  # noqa: E402
@@ -58,14 +59,13 @@ from scripts.message import sessions  # noqa: E402
 from scripts.herdr import herdr, worker_panes  # noqa: E402
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+    from collections.abc import Callable, Generator, Iterable, Iterator
 
 STATE_DIR = Path(os.environ.get("STALL_WATCH_STATE_DIR") or Path.home() / ".local/state/stall-watch")
 PROJECTS_DIR = Path(os.environ.get("STALL_WATCH_PROJECTS_DIR") or Path.home() / ".claude/projects")
 SESSIONS = Path(os.environ.get("STALL_WATCH_SESSIONS") or Path(__file__).resolve().parent.parent / "message/sessions.py")
 SEND = Path(os.environ.get("STALL_WATCH_SEND") or session_send.SEND_SCRIPT)
 PS = os.environ.get("STALL_WATCH_PS") or "ps"
-WATCH_DEFAULTS = stall_watch_config.WATCH_DEFAULTS
 WAITING_KINDS = ("done", "blocked", "gate", "decision")
 COMPACTION_WAKE_KIND = "blocked"
 HOLDING_KIND = "holding"
@@ -652,17 +652,6 @@ def watched_staff_unit(production_name: str, unit: str, row: staff.StaffRow) -> 
 
 def prompt_alert_seconds() -> float:
     return tunables.read("production").number("prompt_alert_seconds")
-
-
-def watch_config(*, status_defaults: bool = False, packaged_only: bool = False) -> Mapping[str, str]:
-    """Read the current watch settings and recover missing status patterns when requested."""
-    if packaged_only or os.environ.get("STALL_WATCH_CONFIG"):
-        return stall_watch_config.watch_config(status_defaults=status_defaults, packaged_only=packaged_only,
-                                               defaults=WATCH_DEFAULTS)
-    fields = tunables.read("stall_watch").values()
-    if status_defaults:
-        return {**stall_watch_config.watch_config(packaged_only=True, defaults=WATCH_DEFAULTS), **fields}
-    return fields
 
 
 def name_spans(text: str, name: str) -> list[tuple[int, int]]:

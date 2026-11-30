@@ -104,6 +104,8 @@ ARM_RECORD_PREFIX = 'mac-linux-armed'
 # The guest prints this line, with the attempt, before it starts the argv of a command request.
 RUN_START = 'mac-linux run start'
 GUEST_PROGRESS = 'mac-linux progress '
+# natedev prints each guest module record with this prefix when it arrives, so a long guest run shows its progress.
+GUEST_LOG_PREFIX = 'mac-linux: '
 # The guest prints this line, with the attempt, to stderr when it has taken the run lock.
 RUN_LOCKED = 'mac-linux run locked'
 # The guest prints this line, with the attempt, when it refuses a command word; it starts nothing after it.
@@ -665,9 +667,16 @@ def retry_guest_connect[Output: (bytes, str)](
     raise GuestConnectionFailed(f'{diagnostic} after {attempts} connect {suffix}')
 
 
-def run_guest_ssh(command: tuple[str, ...], timeout: float) -> subprocess.CompletedProcess[str]:
+# A runner takes one guest SSH command, its time limit and its environment.
+type GuestSshRunner = Callable[[Sequence[str], float, Mapping[str, str]], subprocess.CompletedProcess[str]]
+
+
+def run_guest_ssh(command: tuple[str, ...], timeout: float, *,
+                  runner: GuestSshRunner | None = None) -> subprocess.CompletedProcess[str]:
     environment = guest_ssh_environment()
     environment['LC_ALL'] = 'C'
+    if runner is not None:
+        return runner(command, timeout, environment)
     return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace',
                           timeout=timeout, check=False, env=environment)
 
@@ -705,7 +714,8 @@ def guest_probe() -> Generator[None]:
             offload.record_reachable(TARGET, probe_started_ns=started_ns)
 
 
-def read_guest_main(settings: GuestSettings, *, wait_limit_seconds: float = math.inf) -> GuestMain | EmptyGuestMain:
+def read_guest_main(settings: GuestSettings, *, wait_limit_seconds: float = math.inf,
+                    runner: GuestSshRunner | None = None) -> GuestMain | EmptyGuestMain:
     shell = guest_shell(settings) + '''
 if ! command -v bwrap >/dev/null 2>&1; then
     printf 'bwrap is absent from the guest PATH.\\n' >&2
@@ -717,7 +727,8 @@ fi'''
     command = settings.command(shell)
     deadline = monotonic() + min(settings.unreachable_wait_seconds, wait_limit_seconds)
     with guest_probe():
-        reply = retry_guest_connect(lambda remaining: run_guest_ssh(command, min(GUEST_REF_TIMEOUT_SECONDS, remaining)),
+        reply = retry_guest_connect(lambda remaining: run_guest_ssh(command, min(GUEST_REF_TIMEOUT_SECONDS, remaining),
+                                                                   runner=runner),
                                     deadline, attempt_limit=settings.connect_attempt_limit)
         if reply.returncode:
             failure = GuestConnectionFailed if ssh_could_not_connect(reply) else GuestUnavailable
@@ -2191,17 +2202,22 @@ def communicate_guest_bundle(stream: subprocess.Popen[bytes], bootstrap: bytes, 
             elif not reply_line.startswith(progress_prefix):
                 stdout.extend(reply_line)
                 stdout.append(10)
-            elif sidecar:
-                with suppress(OSError, ValueError, RecursionError):
+            else:
+                with suppress(ValueError, RecursionError):
                     record = cast(object, json.loads(reply_line[len(progress_prefix):]))
                     if isinstance(record, str):
-                        progress.observe(record)
-                        counter = progress.counter()
-                        if isinstance(counter, progress_profile.ProgressCounter) and counter != last_counter:
-                            progress_profile.publish_counter(Path(sidecar), counter)
-                            last_counter = counter
-                    elif isinstance(record, dict):
-                        publish_guest_use(Path(sidecar), cast(dict[str, object], record).get('use'))
+                        with suppress(OSError):
+                            print(GUEST_LOG_PREFIX + ' '.join(record.splitlines()), flush=True)
+                    if sidecar:
+                        with suppress(OSError, ValueError, RecursionError):
+                            if isinstance(record, str):
+                                progress.observe(record)
+                                counter = progress.counter()
+                                if isinstance(counter, progress_profile.ProgressCounter) and counter != last_counter:
+                                    progress_profile.publish_counter(Path(sidecar), counter)
+                                    last_counter = counter
+                            elif isinstance(record, dict):
+                                publish_guest_use(Path(sidecar), cast(dict[str, object], record).get('use'))
             reply_line.clear()
         reply_line.extend(tail)
 

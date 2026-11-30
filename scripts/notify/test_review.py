@@ -430,6 +430,16 @@ class LocalReviewTests(unittest.TestCase):
         self.assertEqual(review.review_question(key, draft.body, runner=approved, console_kind="reply"),
                          review.QuestionAccepted(draft.body))
 
+    def test_console_question_sends_the_labeled_command_path_rule(self) -> None:
+        body = "Update the Mac?\n\nOn the Mac, open a terminal. Run this command: `git -C ~/nixos pull && rebuild`."
+        draft = review.Draft("demo", "0", "", NoActionRequired(), body, False)
+        runner = FakeReviewer(verdict(draft))
+        self.assertEqual(review.review_question(review.QuestionKey("demo", "Update the Mac?"), body,
+                                               runner=runner, console_kind="question"), review.QuestionAccepted(body))
+        command = runner.calls[-1].argv
+        prompt = command[command.index("--system-prompt") + 1]
+        self.assertIn("Put each file or folder path that Nate must type inside the command. Omit paths from prose.", prompt)
+
     def test_console_question_reuses_the_verdict_until_the_rules_change(self) -> None:
         key = review.QuestionKey("demo", "Retry the download?")
         draft = review.Draft("demo", "0", "", NoActionRequired(), "Retry the download?", False)
