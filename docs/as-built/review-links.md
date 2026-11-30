@@ -1455,6 +1455,9 @@ When the record has no usable email, the title says **No email in the login reco
 **Fable left** follows **left** and shows the cached weekly Fable percent for Claude accounts.
 It is empty for Codex accounts. It shows a dash for a Claude account when the cache has no current Fable window.
 The role swatch column is between **role** and **next**.
+At desktop widths, the Accounts card can extend to the right of the main column.
+The **empty at**, **role**, and **credits** cells can wrap to keep **enabled** visible.
+On a phone, the table scrolls inside the card.
 After **next**, **weekly reset** shows the weekly reset time.
 A running account uses green. This includes a Claude account with an unassigned session.
 Claude accounts with weekly quota left use green. Codex accounts use green when current quota or enabled credits permit work.
@@ -1475,7 +1478,8 @@ Claude accounts show a dash in **resets**.
 Select a named header or press Enter to sort.
 The dot and swatch headers have no sort control.
 The arrow sits before a right-aligned label and after a left-aligned label.
-The arrow uses the column gap without adding to the table width.
+On desktop, **enabled** reserves space for its arrow inside the column.
+The other arrows use the column gap without adding to the table width.
 The column gap and arrow scale with the root font size.
 The viewer's sort choice stays through refreshes.
 The Models card below the accounts table uses the same sort controls.

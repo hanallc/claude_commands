@@ -1558,9 +1558,12 @@ th.right .sort-arrow{left:auto;right:calc(100% + var(--sort-arrow-gap))}
 th[aria-sort=ascending] .sort-arrow,th[aria-sort=descending] .sort-arrow{visibility:visible}
 @media(min-width:1124px){
  .card[data-sort-table=accounts]{width:max-content;max-width:calc(100% + (100vw - 1124px) / 2)}
- .accounts-table{--column-gap:.85rem}
- .accounts-table td:nth-last-child(2){white-space:normal}
+ .accounts-table{--column-gap:clamp(.625rem,2vw - .875rem,.85rem)}
+ /* Let the empty time, role and credits cells wrap at desktop widths. */
+ .accounts-table td:is(:nth-child(7),:nth-child(8),:nth-last-child(2)){white-space:normal}
  .accounts-table .sort-arrow{--sort-arrow-gap:1px;width:auto;font-size:.75rem}
+ .accounts-table th:last-child .sort-label{display:inline-flex;align-items:center;gap:.25em}
+ .accounts-table th:last-child .sort-arrow{position:static;transform:none}
 }
 .left{text-align:left}.right{text-align:right}
 tbody tr td{border-top:1px solid var(--line)}

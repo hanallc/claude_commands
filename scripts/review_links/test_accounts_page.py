@@ -1607,15 +1607,22 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
  };
  try{
   enabled.click();
-  for(const width of [1196,1440,1920]){
-   await resize(width);
-   const bounds=scroll.getBoundingClientRect();
-   check(scroll.scrollWidth===scroll.clientWidth,width+': the Accounts table fits');
-   check(switches.length===5 && switches.every(button=>button.getBoundingClientRect().right<=bounds.right),
-    width+': each account switch is visible');
-   check(enabled.querySelector('.sort-arrow').getBoundingClientRect().right<=bounds.right,
-    width+': the enabled sort arrow is visible');
+  for(const font of ['', '"DejaVu Sans", sans-serif']){
+   table.style.fontFamily=font;
+   for(const width of [1196,1440,1920]){
+    await resize(width);
+    const label=(font || 'console font stack')+' at '+width;
+    const bounds=scroll.getBoundingClientRect();
+    const arrow=enabled.querySelector('.sort-arrow');
+    check(scroll.scrollWidth===scroll.clientWidth,label+': the Accounts table fits');
+    check(document.documentElement.scrollWidth<=innerWidth,label+': the page fits');
+    check(switches.length===5 && switches.every(button=>button.getBoundingClientRect().right<=bounds.right),
+     label+': each account switch is visible');
+    check(getComputedStyle(arrow).visibility==='visible' && arrow.getBoundingClientRect().right<=bounds.right-4,
+     label+': the enabled sort arrow is visible with room to its right');
+   }
   }
+  table.style.fontFamily='';
   await resize(390);
   check(scroll.scrollWidth>scroll.clientWidth && getComputedStyle(scroll).overflowX==='auto',
    'the Accounts table scrolls inside its card on a phone');
