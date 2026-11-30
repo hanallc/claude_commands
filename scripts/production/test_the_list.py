@@ -3158,7 +3158,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 saved = the_list.load(MORTY.id, first.id)
                 self.assertEqual((saved.state, saved.reviews), (state, (key,)))
                 self.assertEqual(saved.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
-                self.assertEqual(the_list.load(MORTY.id, second.id).reviews, ())
+                self.assertEqual(the_list.load(MORTY.id, second.id).reviews, (key,))
 
     def test_unlink_removes_the_primary_change_item_link(self) -> None:
         item = self.add()

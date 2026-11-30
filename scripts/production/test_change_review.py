@@ -3291,7 +3291,7 @@ class ActionTest(unittest.TestCase):
                              "--row", "C81", "--verdict", f"not works: {words}")
 
         self.assertEqual((code, error), (0, ""))
-        self.assertEqual(the_list.load(KEEPER_ID, old), replace(closed, reviews=()))
+        self.assertEqual(the_list.load(KEEPER_ID, old), closed)
         self.assertEqual(the_list.load(KEEPER_ID, current.id).report,
                          the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
         reviewed = change_review.review_snapshot(self.path).reviewed[0]

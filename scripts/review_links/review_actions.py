@@ -277,17 +277,10 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
             route = the_list.report_route(staff.StaffId(owner), members)
             retry = (the_list.ReportRetry.UPDATE if outcome in ('not works', 'validate')
                      else the_list.ReportRetry.KEEP)
-            key_moved = False
-
-            def mark_key_moved() -> None:
-                nonlocal key_moved
-                key_moved = True
-
             destination = the_list.file_report(route.keeper, report, title, owner=owner, producer=route.producer,
-                                               unit=route.unit, source='nate via Review', retry=retry,
-                                               on_review_key_move=mark_key_moved)
+                                               unit=route.unit, source='nate via Review', retry=retry)
             item_id = f'L{destination.number}'
-            if ((key_moved or identity) and item_id != identity and isinstance(assignment.production, Path)
+            if (identity and item_id != identity and isinstance(assignment.production, Path)
                     and key in the_list.load(destination.keeper, item_id).reviews):
                 change_review.save_item_link(page.review_list, row['#'], item_id, assignment.production)
             return destination

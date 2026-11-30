@@ -36,8 +36,9 @@ If List filing fails, the user can submit the verdict again.
 The source key identifies one List report across retries.
 A change review row stores its primary List item number in its Item cell.
 The change review writer saves the row key in that item's `reviews` field.
-A change review row key belongs to at most one List item.
-When a writer assigns that key, the same List write removes it from all other items.
+A List link assigns a change review row key to one item.
+The same List write removes that key from other items.
+Report filing keeps existing review links on their items.
 When a Review action files on the new holder, it updates the saved `Item` cell.
 A join records that it moved the List links for an old key.
 Publication can then reuse a link added after the join.
@@ -55,7 +56,7 @@ The add request ID follows the row through a join.
 The `unlink` command can remove the review key from the item in the `Item` cell.
 The backfill reports proposed item links without writing files.
 If the verdict save fails, the next attempt updates the report with the new verdict words.
-A failed validation shows the validator's words under **Validation result** in the List details.
+A failed validation shows the validator's words under **Validation result** on the item with the Validation report.
 
 `investigation.py file` files an Investigation on the List.
 The command prints the native ID for the answer command.

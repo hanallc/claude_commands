@@ -976,7 +976,7 @@ def review_summary(item: the_list.ListItem, reviews: Mapping[str, review_items.R
         text = footer_counts.plural(len(ready), kind) + " for you"
     elif waiting:
         text = footer_counts.plural(len(waiting), "review") + " waiting on others"
-    elif not has_all_linked_reviews(item, reviews):
+    elif any(identity not in reviews for identity in keys):
         text = REVIEW_UNAVAILABLE
     else:
         text = "Reviews done — decide: close, keep or park"
@@ -1419,8 +1419,23 @@ type ImmediateReviewRecords = ReviewRecords | Literal[LinkedReviewRead.FROM_DISK
 type ReviewDisplay = ReviewRecords | Literal[LinkedReviewRead.AFTER_RENDER]
 
 
-def has_all_linked_reviews(item: the_list.ListItem, reviews: ReviewRecords) -> bool:
-    return all(identity in reviews for identity in linked_review_keys(item))
+def _validation_report(item: the_list.ListItem) -> the_list.ListReport | None:
+    report = item.report
+    if isinstance(report, the_list.ListReport) and report.kind is the_list.ReportKind.VALIDATION:
+        return report
+    return None
+
+
+def _review_detail_keys(item: the_list.ListItem) -> tuple[str, ...]:
+    keys = linked_review_keys(item)
+    report = _validation_report(item)
+    if report is not None and report.evidence_key not in keys:
+        return (*keys, report.evidence_key)
+    return keys
+
+
+def _has_all_review_details(item: the_list.ListItem, reviews: ReviewRecords) -> bool:
+    return all(key in reviews for key in _review_detail_keys(item))
 
 
 def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot) -> list[review_items.ReviewItem]:
@@ -1431,29 +1446,35 @@ def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot) -> list[rev
 def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateReviewRecords,
                    items: Iterable[the_list.ListItem], *, defer_missing: bool = False) -> ReviewRecords:
     if (records is LinkedReviewRead.FROM_DISK
-            or (not defer_missing and any(not has_all_linked_reviews(item, records) for item in items))):
+            or (not defer_missing and any(not _has_all_review_details(item, records) for item in items))):
         return {review.key: review for review in read_linked_reviews(root, members=members)}
     return records
 
 
+def _validation_result(item: the_list.ListItem, reviews: ReviewRecords) -> str:
+    report = _validation_report(item)
+    if report is not None and (review := reviews.get(report.evidence_key)) is not None:
+        if problem := review_items.validation_problem(review, item.number, report.validation_log):
+            return review_page.section('Validation result', problem)
+    return ''
+
+
 def review_links(item: the_list.ListItem, reviews: ReviewDisplay, today: datetime) -> str:
     links = ''
-    keys = linked_review_keys(item)
-    if keys and reviews is not LinkedReviewRead.AFTER_RENDER:
-        cards = (review_card(identity, reviews) for identity in keys)
-        links = '<p>' + review_summary(item, reviews, today) + '</p><p>' + ' · '.join(cards) + '</p>'
-        if isinstance(item.report, the_list.ListReport) and (review := reviews.get(item.report.evidence_key)):
-            if words := review_items.list_reply(review):
-                links += review_page.answer_section(words)
-            if item.report.kind is the_list.ReportKind.VALIDATION and (
-                    problem := review_items.validation_problem(review, item.number, item.report.validation_log)):
-                links += review_page.section('Validation result', problem)
+    if reviews is not LinkedReviewRead.AFTER_RENDER:
+        if keys := linked_review_keys(item):
+            cards = (review_card(identity, reviews) for identity in keys)
+            links = '<p>' + review_summary(item, reviews, today) + '</p><p>' + ' · '.join(cards) + '</p>'
+            if isinstance(item.report, the_list.ListReport) and (review := reviews.get(item.report.evidence_key)):
+                if words := review_items.list_reply(review):
+                    links += review_page.answer_section(words)
+        links += _validation_result(item, reviews)
     return '<div data-list-review-links>' + links + '</div>'
 
 
 def render_review_updates(root: Path, members: staff.StaffSnapshot, review_records: ImmediateReviewRecords) -> str:
-    """Render only the linked Review fields for items on the List."""
-    entries = [entry for entry in records() if linked_review_keys(entry.item)]
+    """Render Review links and validation results for items on the List."""
+    entries = [entry for entry in records() if _review_detail_keys(entry.item)]
     if not entries:
         return ""
     reviews = linked_reviews(root, members, review_records, (entry.item for entry in entries))
@@ -1683,9 +1704,10 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     parking_label = field_html("parked_until", item.parked_until, today, names) if parked else ""
     if parking_label:
         state += '<small data-parked-note>Parked until ' + parking_label + '</small>'
+    if reviews is LinkedReviewRead.AFTER_RENDER and _review_detail_keys(item):
+        attrs += f' data-list-review-version="{review_version(item)}"'
     if keys:
         if reviews is LinkedReviewRead.AFTER_RENDER:
-            attrs += f' data-list-review-version="{review_version(item)}"'
             state += f'<small data-list-review-summary="{REVIEW_UNAVAILABLE}">Checking linked reviews…</small>'
         else:
             state += '<small data-list-review-summary>' + review_summary(item, reviews, today) + '</small>'
@@ -1955,24 +1977,26 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     if report or include_detail:
         saved["next_step_html"] = progress.next_step_html()
         saved["next_step_sort"] = progress.next_step.casefold()
-    if read_closed_detail and saved.get("detail_closed"):
+    closed_detail = read_closed_detail and saved.get("detail_closed", False)
+    reviews: ReviewRecords = {}
+    if (has_detail and _review_detail_keys(item)) or (closed_detail and _validation_report(item) is not None):
+        try:
+            reviews = linked_reviews(reading.root, members, review_records, (item,))
+        except (OSError, ValueError, change_review.ChangeReviewError) as error:
+            print(f"review-links List links: {error}", file=sys.stderr)
+            if review_records is not LinkedReviewRead.FROM_DISK:
+                reviews = review_records
+    if closed_detail:
         entry = ListRecord(owner, item)
         can_read = the_list.question_can_mark_read(item, unread_answers)
-        sections = ''
+        sections = _validation_result(item, reviews)
         if can_read:
-            sections = panel_questions(item, local_today, unread_answers) + waiting_feedback_form(
+            sections += panel_questions(item, local_today, unread_answers) + waiting_feedback_form(
                 entry, form_secret(reading.root), "", members, unread=True, mark=TopPriorityMark.HIDDEN)
         saved["detail_html"] = detail_panel(entry, sections, local_today, names,
                                             unread_answers if can_read else frozenset(), progress)
     if has_detail:
-        reviews: ReviewRecords = {}
         if linked_review_keys(item):
-            try:
-                reviews = linked_reviews(reading.root, members, review_records, (item,))
-            except (OSError, ValueError, change_review.ChangeReviewError) as error:
-                print(f"review-links List links: {error}", file=sys.stderr)
-                if review_records is not LinkedReviewRead.FROM_DISK:
-                    reviews = review_records
             saved["review_summary_html"] = review_summary(item, reviews, today)
         secret = form_secret(reading.root)
         body = details(ListRecord(owner, item), local_today, secret, reviews, names,
@@ -3031,7 +3055,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     if status == "standalone":
         status = change_page.DeliveryStatus(root)
     reviews: ReviewDisplay = {}
-    if any(linked_review_keys(entry.item) for entry in items):
+    if any(_review_detail_keys(entry.item) for entry in items):
         reviews = (review_records if review_records is LinkedReviewRead.AFTER_RENDER
                    else linked_reviews(root, members, review_records, (entry.item for entry in items),
                                        defer_missing=include_counts and defer_counts))
@@ -3107,10 +3131,10 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         linked = not visible and selection.reveals(entry, open_question)
         shown += visible
         row_reviews = reviews
-        if linked_review_keys(entry.item) and (
+        if _review_detail_keys(entry.item) and (
             reviews is LinkedReviewRead.AFTER_RENDER
             or (include_counts and defer_counts and review_records is not LinkedReviewRead.FROM_DISK
-                and not has_all_linked_reviews(entry.item, reviews))
+                and not _has_all_review_details(entry.item, reviews))
         ):
             row_reviews = LinkedReviewRead.AFTER_RENDER
             deferred_links = True

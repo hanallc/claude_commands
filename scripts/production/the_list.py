@@ -4090,9 +4090,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                              investigation.PendingListMove | NewReportItem | _ChangeVerdictFiling = NextNumber.AVAILABLE,
                 state: ItemState = ItemState.NEW,
                 retry: ReportRetry = ReportRetry.KEEP,
-                before_write: Callable[[investigation.ListDestination], None] | None = None,
-                on_review_key_move: Callable[[], None] | None = None) -> investigation.ListDestination:
-    """File a report once, or add its evidence to an existing linked List item."""
+                before_write: Callable[[investigation.ListDestination], None] | None = None) -> investigation.ListDestination:
+    """File a report without moving an existing review link."""
     with record_store.list_destination_lock(), ExitStack() as locks:
         verdict = reservation if isinstance(reservation, _ChangeVerdictFiling) else None
         if verdict is not None:
@@ -4175,7 +4174,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             item = previous
         else:
             chosen = store.next_number() if isinstance(reserved, NextNumber) else reserved.number
-            reviews = () if report.evidence_key.startswith('investigation/') else (report.evidence_key,)
+            linked = any(report.evidence_key in row.item.reviews for row in rows)
+            reviews = () if linked or report.evidence_key.startswith('investigation/') else (report.evidence_key,)
             item = replace(_new_item(chosen, title, owner, keeper, source,
                                      {"producer": producer, "unit": unit, "state": state}, reviews=reviews),
                            report=report)
@@ -4190,16 +4190,10 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             destination = _save_review_reservation(reservation, destination)
         if before_write is not None:
             before_write(destination)
-        keys = ()
-        if (verdict is not None or not matching) and report.evidence_key in item.reviews:
-            keys = (report.evidence_key,)
-        with _assign_review_keys(store, item.id, keys, rows) as moved:
-            if item != previous:
-                _save(store, item)
-            if matching or item == previous:
-                sync_folder(store.folder())
-        if moved and on_review_key_move is not None:
-            on_review_key_move()
+        if item != previous:
+            _save(store, item)
+        if matching or item == previous:
+            sync_folder(store.folder())
         return destination
 
 
@@ -5384,11 +5378,11 @@ def _scan_change_links(keys: Collection[str]) -> tuple[ScannedListRow, ...]:
 
 @contextmanager
 def _assign_review_keys(store: record_store.NumberedRecords, identity: str, keys: tuple[str, ...],
-                        rows: tuple[ScannedListRow, ...] | None = None) -> Generator[bool]:
+                        rows: tuple[ScannedListRow, ...] | None = None) -> Generator[None]:
     """Move change review keys while the caller holds the destination and item locks."""
     assigned = dict.fromkeys(key for key in keys if change_page.change_review.split_row_key(key) is not None)
     if not assigned:
-        yield False
+        yield
         return
     if rows is None:
         rows = _scan_change_links(assigned.keys())
@@ -5408,7 +5402,7 @@ def _assign_review_keys(store: record_store.NumberedRecords, identity: str, keys
             updated = _replace_list_fields(before, issues.located_numbered_note(before),
                                            {"reviews": json.dumps(remaining, ensure_ascii=False)})
             write_bytes_atomic(path, updated.encode())
-        yield bool(displaced)
+        yield
 
 
 def _replace_list_fields(text: str, note: issues.LocatedNumberedNote, values: dict[str, str]) -> str:
