@@ -59,7 +59,7 @@ QUEUE_MOVE_PATH = "/console/builds/queue-move"
 QUOTA_AMOUNTS_PATH = "/console/aws/quota-amounts"
 # A send to one of these pages, or to a change browser, can wait for Undo. The largest is a New item with its images.
 HELD_SEND_PATHS = frozenset((review_page.PAGE_PATH, list_page.PAGE_PATH, studio_page.PAGE_PATH,
-                            images.PAGE_PATH, review_page.NEW_ITEM_PATH))
+                            images.PAGE_PATH, review_page.NEW_ITEM_PATH, console_tune.PAGE_PATH))
 SCREENSHOT_RELOAD = "Reload the page to send the screenshot."
 STALE_NEW_ITEM_TOKEN = "The New item token expired. Try Send again."
 ATTACHMENT_MEDIA = {f"image.{extension}": media for media, extension in new_item_dialog.IMAGE_FORMATS.items()}
@@ -3688,10 +3688,22 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(200, {"token": server.new_item_token})
 
     def tune_post(self, query: str) -> None:
-        """Apply one setting from the shared Go button."""
+        """Apply one setting from the shared Go button, or a Builds page limit Save after its Undo time."""
         if not self.same_origin(required=True):
             self.json_response(403, {"reason": "Open the Go button on this console."})
             return
+        if self.headers.get(send_hold.REPLAY_HEADER) == "1":
+            server = cast(ReviewLinksServer, self.server)
+            with server.send_holds.replay_handler(self.headers.get(send_hold.REPLAY_PROOF_HEADER, "")) as accepted:
+                if accepted:
+                    self.tune_send(query)
+                else:
+                    self.json_response(409, {"reason": "The hold is no longer active."})
+            return
+        self.tune_send(query)
+
+    def tune_send(self, query: str) -> None:
+        """Save one setting from a checked request."""
         try:
             if query or self.headers.get_content_type() != "application/x-www-form-urlencoded":
                 raise ValueError("Use the Go button on the console page.")
@@ -4689,7 +4701,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.send_holds: send_hold.Holds = send_hold.Holds(
             self.store_folder / send_hold.HOLD_FOLDER, send_hold.replay_to(self.bound_address, self.server_port),
             record_replay=self.review_attempts.record_hold_replay,
-            tracked_paths=frozenset((images.PAGE_PATH, kill_action.PATH)))
+            tracked_paths=frozenset((images.PAGE_PATH, kill_action.PATH, console_tune.PAGE_PATH)))
         self._image_request_lock: threading.Lock = threading.Lock()
         self._image_request_receipts: deque[tuple[str, int]] = deque(maxlen=256)
         self._image_requests_started: deque[str] = deque(maxlen=256)

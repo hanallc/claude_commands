@@ -7381,6 +7381,13 @@ class BuildsPageProofTests(unittest.TestCase):
         self.assertEqual(verdict.get("rows"), 2)
         self.assertTrue((directory / "i390-page-after-dark.png").is_file())
 
+    def test_build_limits_edit_saves_after_the_undo_time_in_chrome(self) -> None:
+        """List 603 edits and List 281 Undo: Undo keeps the limit; a held Save leaves after the Undo time."""
+        directory, verdict = self.run_page_proof(gate=True, mode="--limits-edit")
+        self.assertEqual(verdict.get("proof"), "Build limits")
+        for shot in ("limits-edit-dark.png", "limits-edit-nolimit-dark.png", "limits-mac-linux-dark.png"):
+            self.assertTrue((directory / shot).is_file(), shot)
+
 
 def machine_icons(row: str) -> list[tuple[str, str]]:
     """Return the state and name of each machine in the Machine cell of one rendered table row.

@@ -551,6 +551,11 @@ try {
   // List 281: with a hold time, the fixture holds the Kill as the console server does.
   let killHoldSeconds = 0;
   let killUndone = false;
+  // List 281: with a hold time, the fixture holds a Build limits Save as the console server does.
+  let limitHoldSeconds = 0;
+  let limitUndone = false;
+  let limitHeldReply;
+  let limitHoldReads = 0;
   let submittedItem;
   let queueFixture = null;
   let queuePost;
@@ -584,7 +589,11 @@ try {
         for await (const chunk of req) chunks.push(chunk);
         limitPosts.push(Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString())));
         const change = limitPosts.at(-1);
-        if (limitPosts.length === 1) {
+        if (limitHoldSeconds && req.headers['x-undo-hold'] === '1') {
+          limitHeldReply = {state:'saved', live_value:change.value, live_read_at:2};
+          res.writeHead(202, {'X-Send-Hold':'held'})
+            .end(JSON.stringify({hold:req.headers['x-undo-request'], seconds:limitHoldSeconds}));
+        } else if (limitPosts.length === 1) {
           res.statusCode = 400;
           res.end(JSON.stringify({reason:'The setting could not be saved.'}));
         } else if (change.remove) {
@@ -664,6 +673,18 @@ try {
       queueFixture.read_at += 1;
       confirmedQueueLine = line();
       return json(200, {line:confirmedQueueLine, answered_at:queueFixture.read_at - 0.5});
+    }
+    if (limitHoldSeconds && req.url.startsWith('/send-hold/')) {
+      res.setHeader('Content-Type','application/json');
+      if (req.method === 'POST' && req.url.endsWith('/undo')) {
+        limitUndone = true;
+        res.end(JSON.stringify({outcome:'undone'}));
+        return;
+      }
+      // The held Save leaves after the Undo time; the page reads its answer here.
+      limitHoldReads += 1;
+      res.end(JSON.stringify(limitHeldReply));
+      return;
     }
     if (killHoldSeconds && req.url.startsWith('/send-hold/')) {
       res.setHeader('Content-Type','application/json');
@@ -1067,6 +1088,51 @@ try {
             renderBuildLimits(reading);
             return document.querySelector('button[data-setting="daily_limit_usd"]').textContent;
           })()`), '$0.0025');
+          // List 281: a held Save waits for Undo. Undo keeps the limit; after the Undo time the Save leaves.
+          const money = await evaluate(`document.querySelector('button[data-setting="daily_limit_usd"]').dataset.name`);
+          for (const [seconds, undo] of [[30, true], [1, false]]) {
+            limitHoldSeconds = seconds;
+            await evaluate(`document.querySelector('#limit-editor .cancel').click()`);
+            await ready('daily_limit_usd');
+            await evaluate(`(() => {
+              const input = document.querySelector('#limit-editor input[type=number]');
+              input.value = '0.004';
+              input.dispatchEvent(new Event('input', {bubbles:true}));
+            })()`);
+            assert.equal(await save('Waits for Undo'), '0.004');
+            assert.equal(await evaluate(`document.querySelector('[data-send-undo] span').textContent`),
+              `${money}: $0.004.`);
+            assert.equal(await evaluate(`document.querySelector('#limit-editor .effect').hidden`), true);
+            assert.deepEqual(limitPosts.at(-1), {page:'builds', key:'daily_limit_usd', value:'0.004', token:'limit-token'});
+            if (undo) {
+              await evaluate(`new Promise((resolve, reject) => {
+                const output = document.querySelector('#limit-editor output');
+                const observer = new MutationObserver(() => {
+                  if (output.textContent === 'Undone') { observer.disconnect(); resolve(true); }
+                });
+                observer.observe(output, {childList:true});
+                document.querySelector('[data-send-undo] button').click();
+                setTimeout(() => {observer.disconnect(); reject(Error(output.textContent));}, 2000);
+              })`);
+              assert.equal(limitUndone, true);
+              assert.equal(limitHoldReads, 0, 'An undone Save reads no result.');
+              assert.equal(await evaluate(`document.querySelector('#limit-editor .effect').hidden`), false);
+              assert.equal(await evaluate(`document.querySelector('button[data-setting="daily_limit_usd"]').textContent`), '$0.0025');
+            } else {
+              await evaluate(`new Promise((resolve, reject) => {
+                const output = document.querySelector('#limit-editor output');
+                if (output.textContent === 'Saved') return resolve(true);
+                const observer = new MutationObserver(() => {
+                  if (output.textContent === 'Saved') { observer.disconnect(); resolve(true); }
+                });
+                observer.observe(output, {childList:true});
+                setTimeout(() => {observer.disconnect(); reject(Error(output.textContent));}, 10000);
+              })`);
+              assert.equal(limitHoldReads, 1);
+              assert.equal(await evaluate(`document.querySelector('button[data-setting="daily_limit_usd"]').textContent`), '$0.004');
+            }
+          }
+          limitHoldSeconds = 0;
           await evaluate(`document.querySelector('#limit-editor .cancel').click()`);
           await ready('max_runs.natedev.hana');
           await evaluate(`document.querySelector('#limit-editor input[type=checkbox]').click()`);

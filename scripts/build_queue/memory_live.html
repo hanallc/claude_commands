@@ -144,6 +144,8 @@ button.limit-edit:hover, .limit-edit[aria-expanded="true"] { border-color: var(-
 #limit-editor .nolimit { display: flex; gap: 8px; align-items: center; margin-top: 10px; color: var(--ink-2); }
 #limit-editor .effect, #limit-editor output { color: var(--ink-3); font-size: .8rem; }
 #limit-editor .effect { margin-inline-end: auto; }
+/* A hidden effect line keeps its space, so Cancel and Save stay in place. */
+#limit-editor .effect[hidden] { display: inline; visibility: hidden; }
 #limit-editor .buttons { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: flex-end; margin-top: 12px; }
 #limit-editor .buttons button { padding: 6px 14px; border: 1px solid var(--line); border-radius: 8px; background: transparent;
   color: var(--ink); font: inherit; cursor: pointer; }
@@ -3146,11 +3148,22 @@ async function openLimitEditor(button) {
     event.preventDefault();
     if (save.disabled) return;
     const change = noLimit?.checked ? {remove:"1"} : {value:input.value};
+    const undoText = `${name}: ${change.remove ? "no limit" : unit === "USD" ? "$" + change.value : change.value}.`;
+    const body = new URLSearchParams({...fields, ...change, token:bounds.token});
+    const effect = form.querySelector(".effect");
+    // While the Save waits for Undo, the note says so in place of "Applies at once."
+    const held = () => {
+      effect.hidden = true;
+      if (limitEditor?.form === form) say("Waits for Undo");
+    };
     sending = true;
     refresh();
     try {
-      const response = await fetch(limitTunePath, {method:"POST",
-        body:new URLSearchParams({...fields, ...change, token:bounds.token})});
+      // The held send shows an Undo toast; the change goes to the server after the Undo time.
+      const response = window.heldFetch
+        ? await window.heldFetch(limitTunePath, {method:"POST", body, undoText}, undefined, held)
+        : await fetch(limitTunePath, {method:"POST", body});
+      effect.hidden = false;
       const result = await response.json();
       const saved = response.ok && result.state === "saved";
       if (Number.isFinite(result.live_read_at) &&
@@ -3164,9 +3177,12 @@ async function openLimitEditor(button) {
         return;
       }
       say(result.reason);
-    } catch {
-      if (limitEditor?.form === form) say("Not available");
+    } catch (error) {
+      if (limitEditor?.form === form) {
+        say(window.SendUndone && error instanceof window.SendUndone ? "Undone" : "Not available");
+      }
     }
+    effect.hidden = false;
     sending = false;
     refresh();
   });

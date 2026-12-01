@@ -16889,6 +16889,35 @@ addEventListener('DOMContentLoaded', async () => {
                              (200, "", {"result": result}))
             self.assertEqual(stop.call_count, 2)
 
+    def test_build_limit_save_waits_for_undo_and_undo_keeps_the_limit(self) -> None:
+        """List 281: a Build limits Save waits for the Undo time. Undo stops it; undo_seconds 0 saves at once."""
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        key = "max_runs.natedev.hana"
+        form = urlencode({"page": "builds", "key": key, "value": "3", "token": self.server.new_item_token}).encode()
+        marked = {send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded"}
+        saved = console_tune.TuneOutcome(console_tune.Saved(), conf.UsableLiveValue("3"), 12.5)
+        answer = {"live_value": "3", "live_read_at": 12.5, "state": "saved"}
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(send_hold, "RELEASE_GRACE_SECONDS", 0.0),
+              patch.object(console_tune, "save", return_value=saved) as save):
+            status, hold, fields = self.held_http("POST", console_tune.PAGE_PATH, form, headers=marked)
+            self.assertEqual((status, hold, fields["seconds"]), (202, "held", 1), fields)
+            self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{fields['hold']}/undo")[:1], (200,))
+            time.sleep(1.5)
+            save.assert_not_called()
+            status, hold, fields = self.held_http("POST", console_tune.PAGE_PATH, form, headers=marked)
+            self.assertEqual((status, hold), (202, "held"))
+            self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}"), (200, "", answer))
+            save.assert_called_once_with("builds", key, "3")
+            # A replay without a valid proof is refused.
+            replay = {"Content-Type": "application/x-www-form-urlencoded", send_hold.REPLAY_HEADER: "1",
+                      send_hold.REPLAY_PROOF_HEADER: f"{fields['hold']}.wrong"}
+            self.assertEqual(self.held_http("POST", console_tune.PAGE_PATH, form, headers=replay)[:1], (409,))
+            save.assert_called_once()
+            _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+            self.assertEqual(self.held_http("POST", console_tune.PAGE_PATH, form, headers=marked), (200, "", answer))
+            self.assertEqual(save.call_count, 2)
+
     def publish_kill_rows(self, *references: str, outside: tuple[str, ...] = ()) -> None:
         folder = self.root / "builds"
         folder.mkdir(exist_ok=True)
