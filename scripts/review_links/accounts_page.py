@@ -1274,11 +1274,12 @@ def _move_cause(move: moves.MoveProgress) -> str:
     return f"by hand · {html.escape(source)}"
 
 
-def _move_result(moved: int, total: int, failed: int, already: int) -> str:
+def _move_result(moved: int, total: int, failed: int, already: int, stopped: int = 0) -> str:
     counts = f"{moved} of {total} moved"
     if moved == total:
         return f'<span class="success bold">{counts}</span>'
     return (f'<span class="bold">{counts}</span>'
+            + (f' · <span class="next-muted">{stopped} stopped</span>' if stopped else "")
             + (f' · <span class="error">{failed} failed</span>' if failed else "")
             + (f' · <span class="next-muted">{already} already on target</span>' if already else ""))
 
@@ -1363,6 +1364,8 @@ def _move_members(move: moves.MoveProgress) -> str:
         elif isinstance(state, moves.MemberMoveFailed):
             word = f'<span class="error">{"did not start" if state.stopped else "did not move"}</span>'
             elapsed = _move_duration(state.elapsed)
+        elif isinstance(state, moves.MemberMoving) and not state.stopped:
+            word = '<span class="mv-starting">stops</span>'
         elif isinstance(state, moves.MemberMoving):
             label = state.target if isinstance(state.target, str) else move.target
             word = (f'<span class="mv-starting">starts on {html.escape(label)}</span>' if isinstance(label, str)
@@ -1396,7 +1399,9 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
     moved = [row.state for row in move.members if isinstance(row.state, moves.MemberMoved)]
     already = [row.state for row in move.members if isinstance(row.state, moves.MemberAlreadyOnTarget)]
     failed = [(row.member, row.state) for row in move.members if isinstance(row.state, moves.MemberMoveFailed)]
-    moving = [row for row in move.members if isinstance(row.state, moves.MemberMoving)]
+    moving = [(row, row.state) for row in move.members if isinstance(row.state, moves.MemberMoving)]
+    stopping = [(row, state) for row, state in moving if not state.stopped]
+    starting = [(row, state) for row, state in moving if state.stopped]
     queued = [row.member.name for row in move.members if isinstance(row.state, moves.MoveQueued)]
     ended = [state.ended for state in (*moved, *already)] + [state.ended for _, state in failed]
     total = len(move.members)
@@ -1414,22 +1419,26 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
             + f'<span class="next-muted"> · {cause} · started {_move_time(move.started, zone)}</span></p>')
     lines = [head]
     if any(row.kind is not moves.MoveMemberKind.REQUEST for row in move.members):
-        segments = (("done", len(moved)), ("now", len(moving)), ("failed", len(failed)))
+        segments = (("done", len(moved)), ("stopped", len(starting)), ("now", len(stopping)), ("failed", len(failed)))
         bar = "".join(f'<span class="mv-{state}" style="width:{count / total:.3%}"></span>'
                       for state, count in segments if count)
-        lines.extend((f'<div class="mv-bar" role="img" aria-label="{len(moved)} of {total} moved">{bar}</div>',
-                      f'<p class="mv-line">{_move_result(len(moved), total, len(failed), len(already))}'
+        label = f"{len(moved)} of {total} moved" + (f", {len(starting)} stopped" if starting else "")
+        lines.extend((f'<div class="mv-bar" role="img" aria-label="{label}">{bar}</div>',
+                      f'<p class="mv-line">{_move_result(len(moved), total, len(failed), len(already), len(starting))}'
                       + f'<span class="next-muted"> · {timing}</span></p>'))
     else:
         lines.append(f'<p class="mv-line"><span class="next-muted">{timing}</span></p>')
-    if moving:
-        names = html.escape(_joined([row.member.name for row in moving]))
-        verb = "starts" if len(moving) == 1 else "start"
-        targets = {row.state.target if isinstance(row.state.target, str) else move.target
-                   for row in moving if isinstance(row.state, moves.MemberMoving)}
+    if stopping:
+        verb = "stops" if len(stopping) == 1 else "stop"
+        names = html.escape(_joined([row.member.name for row, _ in stopping]))
+        lines.append(f'<p class="mv-line"><span class="next-muted">Now:</span> {names} {verb}.</p>')
+    if starting:
+        verb = "starts" if len(starting) == 1 else "start"
+        targets = {state.target if isinstance(state.target, str) else move.target for _, state in starting}
         destination = next(iter(targets)) if len(targets) == 1 else moves.MoveDestinationUnselected()
         motion = f"{verb} on {html.escape(destination)}" if isinstance(destination, str) else (
-            "is moving" if len(moving) == 1 else "are moving")
+            "is moving" if len(starting) == 1 else "are moving")
+        names = html.escape(_joined([row.member.name for row, _ in starting]))
         lines.append(f'<p class="mv-line"><span class="next-muted">Now:</span> {names} {motion}.</p>')
     if queued:
         waiting = f" {len(queued) - 1} more units wait." if len(queued) > 1 else ""
@@ -1489,7 +1498,8 @@ def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzin
     """
     if shown_after_end == "configured":
         shown_after_end = timedelta(minutes=conf.read("review_links").whole(MOVES_SHOWN_AFTER_END_KEY))
-    current = [f'<div class="mv-current">{_move_current(move, now, zone, wait_seconds, retryable)}</div>'
+    current = [f'<div class="mv-current"{" data-move-active" if move.active else ""}>'
+               + f'{_move_current(move, now, zone, wait_seconds, retryable)}</div>'
                for move in history
                if move.active or (shown_after_end > timedelta() and now - _move_ended_at(move) < shown_after_end)]
     if not current:
@@ -1498,6 +1508,7 @@ def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzin
 
 
 MOVES_SHOWN_AFTER_END_KEY = "accounts_moves_shown_after_end_minutes"
+MOVE_REFRESH_KEY = "accounts_move_refresh_seconds"
 
 
 def page_actions() -> tuple[str, ...]:
@@ -1645,11 +1656,13 @@ def page() -> bytes:
             + models_board(reading) + tokens_board(reading))
     settings = conf.read("review_links")
     refresh_seconds = settings.number("page_refresh_seconds")
+    move_refresh_seconds = settings.number(MOVE_REFRESH_KEY)
     request_timeout = settings.whole("page_request_timeout_seconds")
     retry_failure = html.escape(move_failure_text(moves.MoveFailureKind.OTHER), quote=True)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Accounts</title>'
             + f'{STYLE}</head><body><main data-refresh-seconds="{refresh_seconds}"'
+            + f' data-move-refresh-seconds="{move_refresh_seconds}"'
             + f' data-request-timeout-seconds="{request_timeout}" data-retry-failure="{retry_failure}">'
             + page_frame.title("Accounts", "accounts", SCRIPT_VERSION)
             + f'<div data-accounts>{body}</div></main>' + POPUP + MOVE_DIALOG + QUOTA_PANEL
@@ -1691,6 +1704,7 @@ h2{margin:16px 0 4px}
 .mv-head{margin-bottom:8px}
 .mv-bar{display:flex;height:10px;margin:0 0 8px;border-radius:5px;overflow:hidden;background:var(--line)}
 .mv-done{background:var(--room)}
+.mv-stopped{background:color-mix(in srgb,var(--room) 70%,var(--line))}
 .mv-now{background:color-mix(in srgb,var(--room) 45%,var(--line))}
 .mv-failed{background:var(--error)}
 .mv-current+.mv-current,.mv-units{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
@@ -2211,7 +2225,9 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const restoreFocus = countCell(document.activeElement) ? restoreFocusAfterRefresh() : keepStepFocus() || keepMoveFocus();
   keepOpenSteps(fresh);
   keepMoveDetails(fresh);
+  const moving = movePeriod();
   view.replaceWith(fresh);view = fresh;
+  if (movePeriod() !== moving) updates.restart();
   refreshMovesHistory(page);
   applySorts();
   scrollTo({top, behavior: 'instant'});
@@ -2223,7 +2239,12 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   showCountTooltip(countCell(document.activeElement));
   return pageRefreshFacts(page);
 }
-const updates=createPageRefresh(refresh, () => document.querySelector('main').dataset.refreshSeconds, hold);
+// A running move asks the server more often, so each stop and start shows at once.
+function movePeriod(){
+ const main=document.querySelector('main');
+ return view.querySelector('[data-move-active]') ? main.dataset.moveRefreshSeconds : main.dataset.refreshSeconds;
+}
+const updates=createPageRefresh(refresh, movePeriod, hold);
 function position(){
  if(!selected) return;
  const box=selected.getBoundingClientRect(), size=popup.getBoundingClientRect();

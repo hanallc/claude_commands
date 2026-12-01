@@ -1520,7 +1520,11 @@ A page refresh replaces the Moves history and the faults body apart from the vie
 The card and the dialog read batch progress from `~/.local/state/accounts/move-progress/`.
 A progress record stores the initiator, cause, target, start time, and member order.
 Each member result keeps the requested account. An unknown account shows as moving in the Now line.
-The Now line shows which members move now.
+A move stops all its members before it starts any of them.
+The writer marks each member **stopped** when its stop ends, and **moved** when it is live on the target (List 1078).
+The bar shows moved, stopped and stopping members; the count line adds "N stopped" while members wait to start.
+One Now line names the members that stop; a second names the stopped members that start on the target.
+While a move runs, the page reads every `accounts_move_refresh_seconds`, 2 at the start, in `config/review_links.conf`.
 The Next line names the next unit and gives the number of other units that wait.
 It estimates the time left after the first result.
 **All N <group>** (for example **All 5 producers**) shows the state of each member.
@@ -1555,11 +1559,12 @@ The browser accepts a retry only when the HTTP response succeeds and its state i
 A malformed retry or any other response uses the third message.
 A second retry starts another hand move.
 A hand move to the account the member already uses reports "already on" and stops no process.
-The server keeps the last good page, its completion time, its render times, and its usage store revision under one lock.
+The server keeps the last good page, its completion time, its render times, and its data revision under one lock.
 The first request waits for a render in a child process (`accounts_page.py`).
-The server records the usage store file metadata before it starts each render.
+The server records the data revision before it starts each render.
+The revision is the usage store file metadata plus the name, change time and size of each move progress record.
 File absence is a revision.
-A request returns the kept page at once if its revision matches the store and its age is at most `page_refresh_seconds`.
+A request returns the kept page at once if its revision matches the data and its age is at most `page_refresh_seconds`.
 It starts a background render if no render is in progress.
 A request for an older page can share an active render if its revision still matches the store when the render ends.
 A request for a changed store uses the first render that starts after it reads the store revision.

@@ -2921,7 +2921,13 @@ def _publish_move_progress(record: moves.TrackedMove, *, ended: bool = False) ->
         print(f"shutdown: could not write move progress ({type(error).__name__})", file=sys.stderr)
 
 
-def _write_move_progress(batch: MoveBatch, session: str, result: MoveResult | moves.MemberMoving, *,
+@dataclass(frozen=True)
+class MemberStopConfirmed:
+    """The member's old session stopped; its start on the target follows."""
+
+
+def _write_move_progress(batch: MoveBatch, session: str,
+                         result: MoveResult | moves.MemberMoving | MemberStopConfirmed, *,
                          confirmed_stopped: bool = False) -> None:
     writer = batch.progress
     if (not isinstance(writer, MoveBatchProgress)
@@ -2932,7 +2938,11 @@ def _write_move_progress(batch: MoveBatch, session: str, result: MoveResult | mo
     row = next((row for row in progress.members if row.member.reference == reference), None)
     if row is None or not isinstance(row.state, (moves.MoveQueued, moves.MemberMoving)):
         return
-    if isinstance(result, moves.MemberMoving):
+    if isinstance(result, MemberStopConfirmed):
+        if not isinstance(row.state, moves.MemberMoving):
+            return
+        state: moves.MoveMemberState = replace(row.state, stopped=True)
+    elif isinstance(result, moves.MemberMoving):
         state = result
     else:
         ended = datetime.now(timezone.utc)
@@ -3681,6 +3691,13 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             failures[session] = failure
         stops = {session: pool.submit(_stop_move, attempt)
                  for session, attempt in attempts.items() if session not in failures}
+        # Count each stop on the Moves card when it ends; no start begins before the last stop.
+        stopping = {future: session for session, future in stops.items()}
+        for future in as_completed(stopping):
+            session = stopping[future]
+            if (future.exception() is None and isinstance(future.result(), (Stopped, NotRunning))
+                    and not isinstance(attempts[session].request, MoveRequestNotRecorded)):
+                _write_move_progress(batch, session, MemberStopConfirmed())
         stopped: list[StopResult] = []
         for session in selected:
             if session in failures:

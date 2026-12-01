@@ -57,7 +57,7 @@ from xml.etree import ElementTree
 
 
 from scripts.aws_target import aws_page, machines_page, quota_amounts
-from scripts.accounts import login_sittings
+from scripts.accounts import login_sittings, moves
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
@@ -490,6 +490,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                                            return_value=(temporary / "vault",)))
         _ = self.enterContext(patch.object(reply_tokens, "platform", "linux"))
         _ = self.enterContext(patch.object(usage_store, "store_file", return_value=temporary / "usage.json"))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=temporary / "moves.jsonl"))
         staff_file = temporary / "staff.json"
         _ = staff_file.write_text('{"schema":2,"rows":[]}', encoding="utf-8")
         # The class owns its configuration folder, so a subclass in another module writes no live configuration.
@@ -16498,7 +16499,6 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((status, json.loads(content)), (400, {"reason": "The group has no next move."}))
 
     def test_accounts_post_launches_the_standard_hand_move_for_a_failed_member(self) -> None:
-        from scripts.accounts import moves
         from scripts.agents import member_account, pane_record, stop_resume
         from scripts.agents.stop_results import ClaudeStartState
         from scripts.herdr import herdr
@@ -17202,6 +17202,24 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(b"old page", .5, 100))):
             self.assertEqual(cache.get(), b"old page")
         with (patch.object(time, "monotonic", return_value=101 + refresh),
+              patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(b"new page", .5, 200)) as render):
+            reply = cache.get()
+            with cache.condition:
+                self.assertTrue(cache.condition.wait_for(lambda: not cache.rendering, TEST_HANG_GUARD_SECS))
+            self.assertEqual(reply, b"new page")
+            render.assert_called_once_with()
+
+    def test_accounts_request_renders_again_at_once_when_a_move_record_changes(self) -> None:
+        cache = serve.AccountsPageCache()
+        folder = moves.store_file().parent / "move-progress"
+        folder.mkdir(parents=True)
+        record = folder / f"{'e' * 32}.json"
+        _ = record.write_text("{}", encoding="utf-8")
+        with (patch.object(time, "monotonic", return_value=100),
+              patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(b"old page", .5, 100))):
+            self.assertEqual(cache.get(), b"old page")
+        _ = record.write_text('{"members": []}', encoding="utf-8")
+        with (patch.object(time, "monotonic", return_value=101),
               patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(b"new page", .5, 200)) as render):
             reply = cache.get()
             with cache.condition:

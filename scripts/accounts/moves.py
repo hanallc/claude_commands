@@ -223,6 +223,7 @@ MoveDestination = str | MoveDestinationUnselected
 class MemberMoving:
     started: datetime
     target: MoveDestination = field(default_factory=MoveDestinationUnselected)
+    stopped: bool = False
 
 
 @dataclass(frozen=True)
@@ -319,10 +320,26 @@ class TrackedMove:
     ended: datetime | MoveNotEnded = field(default_factory=MoveNotEnded)
 
 
+def _progress_folder() -> Path:
+    return store_file().parent / "move-progress"
+
+
 def _progress_path(batch_id: str) -> Path:
     if not re.fullmatch(r"[a-f0-9]{32}", batch_id):
         raise ValueError("invalid move batch id")
-    return store_file().parent / "move-progress" / f"{batch_id}.json"
+    return _progress_folder() / f"{batch_id}.json"
+
+
+def progress_revision() -> tuple[tuple[str, int, int], ...]:
+    """Name, change time and size of each move progress record; a write changes the result."""
+    revision: list[tuple[str, int, int]] = []
+    for path in _progress_folder().glob("*.json"):
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        revision.append((path.name, info.st_mtime_ns, info.st_size))
+    return tuple(sorted(revision))
 
 
 def move_destination(target: object) -> MoveDestination:
@@ -403,7 +420,8 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
     if state == "queued":
         return MoveMemberProgress(member, MoveQueued(), kind)
     if state == "moving":
-        return MoveMemberProgress(member, MemberMoving(_progress_time(fields.get("started")), destination), kind)
+        return MoveMemberProgress(member, MemberMoving(_progress_time(fields.get("started")), destination,
+                                                       fields.get("stopped") is True), kind)
     elapsed = fields.get("elapsed")
     if not isinstance(elapsed, (int, float)) or isinstance(elapsed, bool) or not 0 <= elapsed < timedelta.max.total_seconds():
         raise ValueError("invalid move duration")
@@ -427,7 +445,8 @@ def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
         return fields | {"state": "queued"}
     fields["target"] = state.target if isinstance(state.target, str) else None
     if isinstance(state, MemberMoving):
-        return fields | {"state": "moving", "started": state.started.isoformat()}
+        return fields | {"state": "moving", "started": state.started.isoformat()} | (
+            {"stopped": True} if state.stopped else {})
     fields |= {"ended": state.ended.isoformat(), "elapsed": state.elapsed.total_seconds()}
     if isinstance(state, MemberMoved):
         return fields | {"state": "moved", "recovered_holder": state.recovered_holder}
@@ -498,7 +517,7 @@ class ActiveMoveNotCleared(ValueError):
 
 def clear_moves(batch_id: str | None) -> int:
     """Remove one ended move, or all ended moves when batch_id is None; give the count removed."""
-    directory = store_file().parent / "move-progress"
+    directory = _progress_folder()
     paths = [_progress_path(batch_id)] if batch_id is not None else sorted(directory.glob("*.json"))
     removed = 0
     for path in paths:
@@ -553,7 +572,7 @@ def visible_move_progress(record: TrackedMove) -> MoveProgress:
 
 
 def read_move_progress() -> tuple[MoveProgress, ...]:
-    directory = store_file().parent / "move-progress"
+    directory = _progress_folder()
     records: list[MoveProgress] = []
     for path in directory.glob("*.json"):
         try:
