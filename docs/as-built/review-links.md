@@ -1857,6 +1857,7 @@ A second click reverses that order.
 By default, the List starts with All selected in the Owner, Producer, Tag, Type, and Show rows.
 The rows go in this order: Tag, Owner, Type, Show.
 The Type row has All, then one chip for each type with its icon: Bug, Enhancement, Investigation, Proposal, Question and Task.
+The last chip, No type, has no icon and counts the items with no type.
 A type and a Show chip together show only the items that match both.
 Each Type chip counts the items that match the other filters.
 The address stores the type as `type`, and the server applies it before the first paint.
@@ -1921,7 +1922,10 @@ Saved links with the retired Show values still open: `questions` and `answers` s
 `scheduled` selects New.
 `done` selects Closed.
 All includes every item, including parked and Closed items.
-The Closed rows load after the first paint (`?closed-rows=1`), so they do not slow the first paint.
+The page reads the Closed rows (`?closed-rows=1`) only when one can show (item 713).
+That is the Closed chip, a search, a link to a closed item, or no open row for the filters.
+Under All, the rows load when the reader comes near the end of the open rows.
+So a load under another chip or at the top of All draws only the open rows.
 Until they load, the chip counts and the total count them from their filter values in `data-closed-rows`.
 A refresh keeps the Closed rows it read while `data-closed-version` stays the same; else it reads them again.
 The State cell shows the parking end time or delivery condition under the saved state.
@@ -2735,8 +2739,15 @@ The band has 20 px of space above it and 20 px below it.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
 Each row shows the item type as one icon before the title (item 941).
-`the_list.item_type` reads the type: the report kind, a question, or else a Task.
+`the_list.item_type` reads the type: the stored `item_type`, else the report kind, else a question.
+An item with none of these has no type and shows no icon. There is no default type.
 A failed change is a Bug and a validation is a Task.
+Each new item gets a type. `the_list.py add` requires `--item-type`, and a producer changes it with `update --item-type`.
+A Studio filing takes the type of its kind or of its title word, such as `Enhancement:`.
+A change review item is a Task, a scheduled item is a Task, and an account fault is a Bug.
+A change of type only keeps the unread mark of the item, as a tag change does.
+morty runs `the_list.py type-move` to give each item with no type the type that its title starts with.
+It writes nothing without `--write`, and it lists each item and the count that keeps no type.
 `page_frame.ITEM_TYPE_STYLES` holds the icon and color of each type for the rows and the New item dialog.
 Each state has its own pill color: New gray, Working blue, Needs me amber, Blocked red, Paused violet,
 Delivered green and Closed dim gray.

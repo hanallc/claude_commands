@@ -119,7 +119,9 @@ Write no time in `--source`.
 Name your top priority item with `the_list.py top-priority --id L<n>`.
 Nate can change the top priority item on the Studio page.
 
-Add your own item with `the_list.py add --owner <showrunner staff ID> --title <text> --source <source> --done-when <result>`.
+Add your own item with `the_list.py add --item-type <type> --owner <showrunner staff ID> --title <text> --source <source> --done-when <result>`.
+The type is one of Bug, Enhancement, Investigation, Proposal, Question or Task.
+Give your item with no type its type with `the_list.py update --id L<n> --item-type <type> --source <source>`.
 `park`, `unpark`, `close`, and `reopen` use morty's folder.
 Park, unpark, close, or reopen your own item only on nate's word. Quote his words in `--source`.
 Use Delivered only when the whole item is done and nate can check it. Use Working while more work follows.

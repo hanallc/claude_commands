@@ -1899,12 +1899,16 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
     def add(self, title: str, state: the_list.ItemState = the_list.ItemState.WORKING, *,
             owner: the_list.ItemOwner = OWNER.id, number: int | the_list.NextNumber = the_list.NextNumber.AVAILABLE,
             next_check: the_list.NextCheck = the_list.NoTimestamp.UNSET,
-            evidence: str = "Read https://example.invalid/proof?x=1&y=2.") -> the_list.ListItem:
-        return the_list.add(MORTY.id, title, owner=owner, number=number, source="nate", changes={
+            evidence: str = "Read https://example.invalid/proof?x=1&y=2.",
+            item_type: the_list.ItemType | the_list.NoItemType = the_list.ItemType.TASK) -> the_list.ListItem:
+        changes: the_list.ItemChanges = {
             "state": state, "next_check": next_check, "next_step": "Read the result and check the page.",
             "latest_status": "The page reads the saved records.", "done_when": "The checks pass.",
             "evidence": evidence,
-            "eta": the_list.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2))})
+            "eta": the_list.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2))}
+        if isinstance(item_type, the_list.ItemType):
+            changes["item_type"] = item_type
+        return the_list.add(MORTY.id, title, owner=owner, number=number, source="nate", changes=changes)
 
     def fixture_items(self) -> list[the_list.ListItem]:
         paused = self.add("Shared documentation structure", the_list.ItemState.PAUSED, number=41)
