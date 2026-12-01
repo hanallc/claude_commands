@@ -369,7 +369,7 @@ That place keeps the run's own need in the natedev room.
 It is not a head hold: rows behind it start in the room that is left (List 705).
 The AWS gate reports no start, so its hold ends only when the run ends or `remote_start_hold_seconds` passes.
 The view leaves that place out of Waiting, so the run shows one time, in Running.
-The Machine cell shows the cloud icon with a 🐧 badge.
+The Machine cell shows the cloud icon with a small Tux badge.
 One run has one box, so the box memory is the memory of the run (List 864).
 The AWS gate writes the newest box `memory_used_bytes` from each pushed log into the run's remote use record.
 The feed puts that value in `used` and its time in `read_at`.
@@ -414,7 +414,6 @@ The sweep also reads old six-character shell suffixes until 2026-12-03.
 `SystemTemporaryParent` uses the short system parent for socket and index folders.
 `UnitRunParent` reads the current root from `unit_runs.run_roots()`.
 The gate checks the checkout’s `test-runs` parent before admission.
-The native Mac gate uses `/private/tmp` until it has a fixed build folder.
 
 Shell callers use these forms:
 
@@ -2769,6 +2768,7 @@ For running rows, the table shows `Stage`, `Done`, `Dur`, `Verify`, `Step`, `Pid
 The waiting table uses `#` and `Waiting`, and omits `Tokens`.
 The headers and values for `Done`, `Dur`, `Pid`, `vCPU`, and `Tokens` align to the right.
 The waiting rows also align the `#` and `Waiting` headers and values to the right.
+The waiting `vCPU` cell spans the `Tokens` slot, and the page shifts its value under the running `vCPU` column.
 The table has no `Unit` or `Slot` column.
 The Disks page reads its own drive and session data.
 On 2026-11-23, Nate asked again for the Unit column to go because the row start shows the unit.
@@ -2780,7 +2780,7 @@ On 2026-11-23, Nate approved the machine icons proposal of bob (List item 260): 
 - `natedev` uses a drawing of the full Tux figure.
 - `mac` uses the Apple silhouette.
 - `mac-linux` uses Tux with a small Apple badge.
-- `aws` uses the cloud with a small Tux badge.
+- `aws` and `claude-aws` use the cloud with a small Tux badge.
 - `hana-aws` uses the cloud with a 🌸 badge.
 - `hana-gpu` uses the cloud with a ⚡ badge.
 
