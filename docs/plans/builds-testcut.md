@@ -1042,18 +1042,35 @@ No repo change. The design and the ranking went to builds at 15:51 EST Dec 1. Th
 - Python test fixtures that route product git calls through a test-support runner (`merge_checkpoint_test_support.run`) hide the product call site. Classify set-up and product calls by the fixture, not by the innermost caller.
 - The largest git pool is `rev-parse` in the code under test (merge checkpoint and style tools). Fewer calls need a change to that code, not to a fixture.
 
-### Phase 36 — List 643: the remaining levers ranked by AWS CPU  · status: todo
+### Phase 36 — List 643: the remaining levers ranked by AWS CPU  · status: done
+
+#### As-built
+No repo change. The ranking went to builds at 16:25 EST Dec 1 (source: builds, 15:49 EST: "rank the remaining levers by AWS CPU, the largest first, and send me the top 3").
+
+**Split of 49 modules (phase 35 hook data against the AWS median of the 5 newest full runs, 1,298 AWS s):** children about 250 natedev s (22%: git 172, Python tools 71, other about 9); the test process and its forks about 870 natedev s (78%). The phase 29 split (58% children) came from `module_cost` tables with the tick error of phase 34.
+
+**Top 3 (estimated AWS saving):**
+1. D3, the test process inside tests: one profile on one AWS box, then cuts of its hot spots. Pool about 5,000 to 5,800 AWS s. Estimate 150 to 400 AWS s (a cut of 3 to 7%; the profile-led levers of phases 8 to 11 and 24 gave 6 to 40 AWS s each).
+2. `rev-parse` in the merge checkpoint and style code: one call for several refs in one function, with no cache. Pool about 78 AWS s. Estimate 10 to 20 AWS s.
+3. `finished_worktrees.py` starts in `worktree/test_worktrees.py`: about 23 starts at 200 to 350 ms. Estimate 5 to 9 AWS s.
+
+**Gotchas:**
+- The AWS box sends back only the gate record and one log (boot, gate, timeline). A profile on the box needs a measure branch that writes a short summary of each module into that log.
+- The newest full runs have a median of 7,777 AWS s over 980 modules; one run (gate-11fedfb3) has 4,686 s; the median of 5 is robust to it.
+
+### Phase 37 — List 643: the D3 measure branch, a profile of the test process on one AWS box  · status: todo
 
 #### Work Order
 
-**Goal:** a ranked list of the remaining List 643 levers by estimated AWS CPU saving, from existing records. No code.
+**Goal:** a profile of the test process of the top 20 modules by AWS CPU, from one AWS run of a measure branch that never merges.
 
-**Source:** builds, 15:49 EST Dec 1: "rank the remaining levers by AWS CPU, the largest first, and send me the top 3 with their estimated AWS CPU s. Count rev-parse in the merge checkpoint and style code (43 s) among them."
+**Source:** builds, 15:56 EST Dec 1: "D3 is next. Design the measure branch now (a top-30 own-time summary per module in the box log, never merged) and send it to me before any submit. The submit waits for bob's order on D3."
 
 **Spec:**
-1. Use existing records only: the AWS full runs, the `module_cost` tables, and the phase 29, 34 and 35 data. A new measure runs on one AWS box, and only after builds says go (15:49 EST Dec 1).
-2. For each lever: the CPU pool it acts on, the part it can cut, and the basis of each number.
-3. Count `rev-parse` in the merge checkpoint and style code among the levers.
-4. Send builds the top 3 with their estimated AWS CPU s.
+1. Branch `testcut-d3-profile` from origin/main, in a worktree from `worktrees.py make`. It never merges.
+2. `scripts/test_times/module_run.py` `run_module`: when `GATE_MODULE_TEMP_DIR` is set, the test load and run go under `cProfile.Profile(time.process_time)`. A `finally` block writes the top 30 functions by own CPU to `<GATE_MODULE_TEMP_DIR>/profile-top.txt`.
+3. `scripts/production/gate.py` `finish_gate_job`: before the folder clean-up, print `profile-top.txt` with the module name, each line prefixed `profile| `. On the box, gate stdout is `gate.log`, which the controller copies into the local run log.
+4. One submit only after builds' go and bob's order: `gate.py --tests-only`, the 20 modules of the design, c7a.8xlarge in eu-north-1, `--outside-daily-limit "nate standing override: claude_commands test speed"`.
+5. After the result: delete the remote branch, and put the worktree on the removal list.
 
-**Files:** none in the repo for this phase.
+**Files:** `scripts/test_times/module_run.py`, `scripts/production/gate.py` (measure branch only).
