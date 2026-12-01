@@ -1301,6 +1301,8 @@ def move_failure_text(kind: moves.MoveFailureKind, member_name: str = "") -> str
             return f"{member_name} has no saved session."
         case moves.MoveFailureKind.ROW_HELD:
             return "Another task held its row. Try again when it ends."
+        case moves.MoveFailureKind.MOVE_ENDED:
+            return "The move ended before it reached this row. Try again."
         case moves.MoveFailureKind.OTHER:
             return "The retry did not start. Try again."
 

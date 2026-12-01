@@ -274,6 +274,7 @@ A layout scan retains a pane without a notice when a new Claude process in its f
 If the arguments stay unreadable after that period, the next scan reports unknown evidence once per scan run.
 
 The notes timer delegates account moves to this detached batch before any stop.
+The refusal part and the quota part both do this, so a part time limit never ends a move.
 A move stops each session at once, even during a build step, a queued run, a verify call, or a Bash tool shell.
 The resumed session must do its interrupted work again.
 A later group account selection applies to the next stop attempt.
