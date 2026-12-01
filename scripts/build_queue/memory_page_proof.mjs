@@ -111,8 +111,9 @@ const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || qu
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 // nate, 11-30 (List 919): the Moved column is removed from both tables.
-const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens'];
-const queuedHeaders = ['#','Done','Waiting','Verify','Step','Pid','Machine','vCPU'];
+// nate, 12-01 (List 1076): the Pid column is removed; the Kill tip names the pid.
+const runningHeaders = ['Stage','Done','Dur','Verify','Step','Machine','vCPU','Tokens'];
+const queuedHeaders = ['#','Done','Waiting','Verify','Step','Machine','vCPU'];
 
 function waitForMoveHandle(evaluate, rowId) {
   return evaluate(`new Promise((resolve, reject) => {
@@ -213,8 +214,8 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
       const alignment = await evaluate(`(() => {
         const table = document.querySelector('.walk-table table');
         const groups = [
-          ['thead tr', 'tr[data-tip^="row:"]', ['done','duration','pid','vcpus','tokens']],
-          ['tr.queue-head', 'tr.wait', ['place','done','duration','pid','vcpus']],
+          ['thead tr', 'tr[data-tip^="row:"]', ['done','duration','vcpus','tokens']],
+          ['tr.queue-head', 'tr.wait', ['place','done','duration','vcpus']],
         ];
         const leftBefore = [];
         const mismatches = [];
@@ -1046,12 +1047,12 @@ try {
             const verify = walk.querySelector('tr[data-tip="row:shot-verify"]');
             const gate = walk.querySelector('tr[data-tip="row:shot-gate"]');
             const button = verify.querySelector('.kill-run');
-            const gatePid = gate.querySelector('td.pid');
-            const unavailable = gatePid.title;
+            const gateKill = gate.querySelector('td.kill');
+            const unavailable = gateKill.title;
             // Copy the native tooltip text into the screenshot. Chrome captures only the page.
-            showKillLabel(gatePid, unavailable);
-            const gateLabel = gatePid.querySelector('.kill-state');
-            gatePid.style.position = 'relative';
+            showKillLabel(gateKill, unavailable);
+            const gateLabel = gateKill.querySelector('.kill-state');
+            gateKill.style.position = 'relative';
             gateLabel.style.cssText = 'position:absolute;right:12px;bottom:3px';
             fitLabels();
             await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -1452,14 +1453,10 @@ try {
             })()`);
             await call('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
             await evaluate('scrollTo(0, 0)');
-            // The modal blocks pointer input. Force the hover style for the comparison image.
-            await call('DOM.enable');
-            await call('CSS.enable');
-            const {root} = await call('DOM.getDocument');
+            // The modal blocks pointer input. Show the Kill tip for the comparison image.
             const hoverTarget = 'tr[data-tip="row:kill-fixture"] .kill-run';
-            const {nodeId} = await call('DOM.querySelector', {nodeId:root.nodeId, selector:hoverTarget});
-            await call('CSS.forcePseudoState',{nodeId,forcedPseudoClasses:['hover']});
             const shown = await evaluate(`(() => {
+              showKillTip(document.querySelector(${JSON.stringify(hoverTarget)}));
               const queue = document.querySelectorAll('.walk-table .kill-run');
               const outside = document.querySelectorAll('#outside-queue .kill-run');
               const dialog = document.querySelector('#kill-dialog');
@@ -1467,12 +1464,12 @@ try {
               return {queue:queue.length,outside:outside.length,open:dialog.open,
                 belowTable:box.top >= document.querySelector('#outside-queue table').getBoundingClientRect().bottom,
                 fits:box.top >= 0 && box.bottom <= innerHeight,
-                label:getComputedStyle(document.querySelector(${JSON.stringify(hoverTarget)}),'::after').content,
+                label:[...document.querySelectorAll('#kill-tip dt, #kill-tip dd span')].map(part => part.textContent),
                 dark:matchMedia('(prefers-color-scheme: dark)').matches,
                 pressure:document.querySelector('#pill-t').textContent,height:document.documentElement.scrollHeight};
             })()`);
             assert.deepEqual(shown,{queue:servedReading.walk.length,outside:outsideRows.length,open:true,
-              belowTable:true,fits:true,label:'"Kill this run"',dark:true,pressure:'no memory pressure',height});
+              belowTable:true,fits:true,label:['Kill this run','PID',String(killOffer.pid)],dark:true,pressure:'no memory pressure',height});
             const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,
               clip:{x:0,y:0,width,height,scale:1}});
             const path = comparison ? resolve(comparison) : join(folder,'kill-both-tables-dark.png');
@@ -1496,7 +1493,7 @@ try {
             const unit = dialog.querySelector('#kill-name strong [data-color-text="role.unit-director"]');
             return {
               icons:document.querySelectorAll('.walk-table .kill-run').length, icon:control.innerHTML,
-              unavailable:document.querySelector('tr[data-tip="row:research-fixture"] .pid').title,
+              unavailable:document.querySelector('tr[data-tip="row:research-fixture"] .kill').title,
               labels:[...dialog.querySelectorAll('dt')].map(label => label.textContent),
               fields:[...dialog.querySelectorAll('dd')].map(field => field.textContent),
               unit:unit?.textContent, unitWeight:unit ? getComputedStyle(unit).fontWeight : '',
@@ -1848,9 +1845,9 @@ try {
               rows:[...document.querySelectorAll('#walk .wrow[data-run]')].map(row => row.dataset.run),
               taken:document.querySelector('#tv-taken').textContent,
               totals:Object.fromEntries(tooltipRows('taken', latest).map(({label,value}) => [label,value])),
-              serviceRow:!!document.querySelector('#walk td.pid') && Array.from(
-                document.querySelectorAll('#walk td.pid')).some(cell => cell.textContent === ${JSON.stringify(String(service?.pid))}),
-              cargo:document.querySelector('tr[data-tip="row:ci-cargo-proof"] td.pid')?.textContent,
+              serviceRow:!!document.querySelector('#walk td.kill') && Array.from(
+                document.querySelectorAll('#walk td.kill')).some(cell => cell.dataset.pid === ${JSON.stringify(String(service?.pid))}),
+              cargo:document.querySelector('tr[data-tip="row:ci-cargo-proof"] td.kill')?.dataset.pid,
               legend:!!document.querySelector('.legend [data-tip="ci"]')};
           })()`);
           assert.ok(proof.barWidth > 0);
@@ -2114,7 +2111,7 @@ try {
                 const {width, height} = icon.getBoundingClientRect();
                 return [width, height];
               });
-              return {headers:[...walk.querySelectorAll('thead th:not(.row-action)')].map(cell => cell.textContent),
+              return {headers:[...walk.querySelectorAll('thead th:not(.row-action, .kill)')].map(cell => cell.textContent),
                 tight:walk.classList.contains('tight'),
                 keptDeadline:keptDeadline?.textContent,
                 keptStep:table('held:proof-kept')?.querySelector('.step')?.textContent,
@@ -2217,14 +2214,14 @@ try {
                     const row = document.querySelector('tr[data-tip="row:shot-guest"]');
                     const machine = row.querySelector('td.machine');
                     return [machine.querySelector('.machine-icon.run')?.dataset.machine, machine.textContent.trim(),
-                      row.querySelector('td.pid').textContent, row.querySelector('td.vcpus').textContent];
+                      row.querySelector('td.kill').dataset.pid ?? null, row.querySelector('td.vcpus').textContent];
                   });
                   renderWalk(data);
                   return cells;
                 })()`);
                 assert.deepEqual(guestCells, [
-                  ['mac-linux','starting','—','—'],
-                  ['mac-linux','not confirmed','—','—'],
+                  ['mac-linux','starting',null,'—'],
+                  ['mac-linux','not confirmed',null,'—'],
                   ['mac-linux','',String(guest.pid),String(guest.vcpus)],
                 ]);
               }
@@ -3530,10 +3527,10 @@ try {
               const owner = row.querySelector('.owner');
               const card = document.querySelector('#walk').closest('.card');
               const metrics = {
-                headings:[...table.querySelectorAll('thead th:not(.row-action)')].map(e=>e.textContent),
+                headings:[...table.querySelectorAll('thead th:not(.row-action, .kill)')].map(e=>e.textContent),
                 slotCells:table.querySelectorAll('.slot').length,
                 answer:text('#answer'),
-                queueHeaders:[...table.querySelectorAll('tbody tr.queue-head th:not(.row-action)')].map(e=>e.textContent),
+                queueHeaders:[...table.querySelectorAll('tbody tr.queue-head th:not(.row-action, .kill)')].map(e=>e.textContent),
                 queueHeaderHeight:table.querySelector('tr.queue-head')?.getBoundingClientRect().height,
                 queueSpacerHeight:document.querySelector('.walk-chart .queue-head')?.getBoundingClientRect().height,
                 stages:[...table.querySelectorAll('tbody tr[data-tip^="row:"] .place')].map(e=>e.textContent),
@@ -3743,13 +3740,14 @@ try {
                 }),
                 pool:[...document.querySelectorAll('#walk-tokens dt')].map(label=>[label.textContent,label.nextElementSibling.textContent]),
                 poolAlignment:[...document.querySelectorAll('#walk-tokens dd')].map(value=>getComputedStyle(value).textAlign),
-                lastColumns:rows.map(row=>[...row.children].slice(-3).map(cell=>cell.className)),
+                lastColumns:rows.map(row=>[...row.children].slice(-4).map(cell=>cell.className)),
                 clip:box ? {x:Math.floor(box.left)-4,y:Math.floor(box.top+scrollY)-4,
                   width:Math.ceil(box.width)+8,height:Math.ceil(bottom-box.top)+8,scale:1} : undefined};
             })()`);
             assert.deepEqual(tokenColumn.tokens,['6','—']);
             // List 919: no Moved cell sits between Tokens and the row action.
-            assert.deepEqual(tokenColumn.lastColumns, [['vcpus','tokens','row-action'],['vcpus','tokens','row-action']]);
+            assert.deepEqual(tokenColumn.lastColumns,
+              [['vcpus','tokens','row-action','kill'],['vcpus','tokens','row-action','kill']]);
             assert.deepEqual(tokenColumn.pool,[['Total','31'],['Available','4']]);
             assert.deepEqual(tokenColumn.poolAlignment,['right','right']);
             if(comparisonImages&&theme==='dark'&&width===1400) {
@@ -3843,7 +3841,7 @@ try {
               ['cloud_empty','testing','',readings.cloud_empty]]) {
               await show(reading);
               const detailProof=await evaluate(`(() => {
-                const row=[...document.querySelectorAll('.walk-table tbody tr')].find(row=>row.textContent.includes('700001'));
+                const row=[...document.querySelectorAll('.walk-table tbody tr')].find(row=>row.querySelector('td.kill')?.dataset.pid==='700001');
                 const chart=document.querySelector('.wrow[data-tip="'+row.dataset.tip+'"]');
                 const amounts=chart.querySelector('.amounts');
                 const fields=Object.fromEntries(tooltipRows(row.dataset.tip,latest).map(({label,value})=>[label,value]));
@@ -3894,14 +3892,14 @@ try {
             const cloudProof=await evaluate(`(() => {
               const table=document.querySelector('.walk-table');
               const rows=[...table.querySelectorAll('tbody tr')];
-              const running=rows.find(row=>row.textContent.includes('700001'));
-              const waiting=rows.find(row=>row.textContent.includes('700002'));
+              const running=rows.find(row=>row.querySelector('td.kill')?.dataset.pid==='700001');
+              const waiting=rows.find(row=>row.querySelector('td.kill')?.dataset.pid==='700002');
               const details=row=>row?document.querySelector('.wrow[data-tip="'+row.dataset.tip+'"]'):null;
               const runningDetails=details(running),waitingDetails=details(waiting);
               const cloudText=(running?.textContent || '')+' '+(runningDetails?.textContent || '');
               const stale=[...(runningDetails?.querySelectorAll('*') || [])].find(element=>
                 element.childElementCount===0 && element.textContent.includes('no update for'));
-              return {headings:[...table.querySelectorAll('thead th:not(.row-action)')].map(e=>e.textContent),
+              return {headings:[...table.querySelectorAll('thead th:not(.row-action, .kill)')].map(e=>e.textContent),
                 running:cloudText,waiting:(waiting?.textContent || '')+' '+(waitingDetails?.textContent || ''),
                 stage:running?.querySelector('.place')?.textContent,
                 moduleCount:tooltipRows(running.dataset.tip,latest).find(row=>row.label==='Testing')?.value,
@@ -4606,7 +4604,7 @@ try {
                   const dialog = document.querySelector('#review-new-item');
                   const positions = () => {
                     scroll.scrollLeft = 0;
-                    const columns = [...scroll.querySelectorAll('th[scope="col"]:not(.row-action)')].map(cell => {
+                    const columns = [...scroll.querySelectorAll('th[scope="col"]:not(.row-action, .kill)')].map(cell => {
                       const {left, width} = cell.getBoundingClientRect();
                       return {left, width, padding: getComputedStyle(cell).paddingRight};
                     });
@@ -4802,11 +4800,11 @@ try {
             const state=await evaluate(`(() => {
               const index=latest.walk.findIndex(row=>row.kind==='mac-build');
               const chart=document.querySelector('.wrow[data-run="'+proofRun(index)+'"]');
-              const headers=[...document.querySelectorAll('.walk-table thead th:not(.row-action)')].map(cell=>cell.textContent);
-              const waiting=[...document.querySelectorAll('.walk-table tr.queue-head th:not(.row-action)')].map(cell=>cell.textContent);
+              const headers=[...document.querySelectorAll('.walk-table thead th:not(.row-action, .kill)')].map(cell=>cell.textContent);
+              const waiting=[...document.querySelectorAll('.walk-table tr.queue-head th:not(.row-action, .kill)')].map(cell=>cell.textContent);
               const spacings=[...document.querySelectorAll('.walk-table thead th,.walk-table tr.queue-head th')]
                 .filter(cell=>getComputedStyle(cell).display!=='none' && cell.nextElementSibling &&
-                  !cell.nextElementSibling.matches('.action-spacer,.row-action'))
+                  !cell.nextElementSibling.matches('.action-spacer,.row-action,.kill'))
                 .map(cell=>parseFloat(getComputedStyle(cell).paddingRight));
               const queued=document.querySelector('.wrow.wait[data-tip="' + proofTip('wait', 0) + '"]');
               return {index,name:chart.querySelector('.name').textContent,small:chart.querySelector('.owner').textContent,
@@ -5282,7 +5280,7 @@ try {
                 const mac=document.querySelector('.wrow[data-run="' + proofRun(1) + '"]');
                 const macBar=mac.querySelector('.seg-remote,.seg-used');
                 const awsBar=document.querySelector('.wrow[data-run="' + proofRun(2) + '"] .seg-remote');
-                return {headers:[...table.querySelectorAll('thead th:not(.row-action)')].map(cell=>cell.textContent),
+                return {headers:[...table.querySelectorAll('thead th:not(.row-action, .kill)')].map(cell=>cell.textContent),
                   done:table.querySelector('tr[data-tip="' + proofTip('row', 1) + '"] .done')?.textContent,
                   underBar:!!mac.querySelector('.progress-amount'),
                   remoteColor:getComputedStyle(macBar).backgroundColor,
@@ -5759,7 +5757,7 @@ try {
         assert.equal(gateTip[gateTip.indexOf('Uses')+1],'6.2 GiB');
         await capture('gate-tooltip-dark-desktop','#tip');
         const rowAskWidth = rowAskComparison ? 1440 : 1400;
-        const dataColumns = () => evaluate(`[...document.querySelectorAll('.walk-table th[scope="col"]:not(.row-action)')].map(cell => {
+        const dataColumns = () => evaluate(`[...document.querySelectorAll('.walk-table th[scope="col"]:not(.row-action, .kill)')].map(cell => {
           const box = cell.getBoundingClientRect();
           return {text:cell.textContent,left:box.left,width:box.width};
         })`);
@@ -5783,12 +5781,14 @@ try {
         const actions = await evaluate(`[...document.querySelectorAll('.row-add')].map(button => {
           const cell = button.closest('td');
           const box = button.getBoundingClientRect();
-          return {last:cell === cell.parentElement.lastElementChild, column:cell.className,
+          return {last:cell.nextElementSibling === cell.parentElement.lastElementChild,
+            next:cell.nextElementSibling?.className, column:cell.className,
             left:box.left, right:box.right, width:box.width};
         })`);
         assert.ok(actions.length > 1);
         for (const action of actions) {
           assert.equal(action.last, true);
+          assert.equal(action.next, 'kill');
           assert.equal(action.column, 'row-action');
           assert.equal(action.left, actions[0].left);
           assert.equal(action.width, 22);

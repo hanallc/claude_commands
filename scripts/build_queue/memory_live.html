@@ -424,8 +424,10 @@ body:has(.queue-lift) #tip { visibility: hidden; }
     - var(--machine-icon-gap) + max(var(--column-gap), var(--machine-badge-outset)));
 }
 .walk-table td.machine > * + * { margin-left: var(--machine-icon-gap); }
-.walk-table :is(.duration, .done, .pid, .vcpus, .tokens) { font-variant-numeric: tabular-nums; }
-.walk-table :is(.duration, .done, .pid, .vcpus, .tokens, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
+.walk-table :is(.duration, .done, .vcpus, .tokens) { font-variant-numeric: tabular-nums; }
+.walk-table :is(.duration, .done, .vcpus, .tokens, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
+.walk-table .kill { padding-inline: 6px 0; text-align: right; }
+.walk-table .kill .kill-run { margin-left: 0; }
 /* Keep the shared cell in the table grid. Show only its vCPU part. */
 .walk-table .vcpus[colspan="2"] { position: relative; right: var(--tokens-width, 0px);
   clip-path: inset(0 0 0 var(--tokens-width, 0px)); }
@@ -435,11 +437,18 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .kill-run svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 2;
   stroke-linecap: round; stroke-linejoin: round; }
 .kill-run:hover, .kill-run:focus-visible { color: #e5675c; background: var(--track); }
-.kill-run[aria-expanded="false"]:is(:hover, :focus-visible)::after {
-  content: attr(aria-label); position: absolute; z-index: 1; bottom: calc(100% + 2px); right: 0;
-  padding: 2px 6px; border-radius: 4px; background: var(--ink); color: var(--bg);
-  font: 12px/1.4 system-ui, sans-serif; white-space: nowrap; pointer-events: none;
-}
+#kill-tip { position: fixed; z-index: 20; display: grid; grid-template-columns: auto auto; align-items: center;
+  margin: 0; row-gap: 2px; padding: 10px 12px; border-radius: 8px; background: var(--ink); color: var(--bg);
+  font-size: 0.85rem; line-height: 1.45; }
+#kill-tip[hidden] { display: none; }
+#kill-tip .title { grid-column: 1 / -1; font-weight: 700; padding-bottom: 4px; }
+#kill-tip dd { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; margin: 0;
+  padding-left: 24px; font-variant-numeric: tabular-nums; }
+#kill-tip button { display: inline-flex; padding: 3px; border: 0; border-radius: 4px; background: transparent;
+  color: inherit; opacity: 0.75; cursor: pointer; }
+#kill-tip button:is(:hover, :focus-visible) { opacity: 1; background: color-mix(in srgb, currentColor 16%, transparent); }
+#kill-tip svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
 .kill-run[aria-expanded="true"] { color: white; background: #8f2a21; }
 .kill-state, #kill-results { color: var(--ink-2); font-size: .82rem; }
 .kill-state { display: block; white-space: nowrap; }
@@ -2164,6 +2173,8 @@ function stepTooltip(key, data) {
   if (row.priority_entries?.length) rows.push(...priorityFields(row.priority_entries, row.priority_lines));
   if (waiting) {
     if (row.place) rows.push(field('Place in line', row.place));
+    // List 1076: the Waiting table has no Pid column, so the row tooltip names the PID.
+    if (recorded(row.pid)) rows.push(field('PID', String(row.pid)));
     rows.push(field('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn'), ...routeFields(row));
     if (['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
     if (row.order_note) rows.push(field('Order', row.order_note));
@@ -3614,6 +3625,71 @@ $("walk").addEventListener("keydown", event => {
 
 const KILL_PATH = "/console/build-kill";
 const KILL_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86zM15 9l-6 6m0-6 6 6"/></svg>';
+const COPY_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>';
+const COPIED_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+// List 1076: the Kill hover names the action and the run's PID, with a button that copies the PID.
+// The tip takes the pointer, so it stays open while the pointer moves from Kill to the copy button.
+const killTip = Object.assign(document.createElement("dl"), {id: "kill-tip", hidden: true});
+killTip.setAttribute("role", "tooltip");
+let killTipHide = 0;
+function killTipPid(control) {
+  const cell = control.closest("td");
+  return cell?.dataset.pid || String(killInfo?.offers[cell?.dataset.killRef]?.pid ?? "");
+}
+function showKillTip(control) {
+  clearTimeout(killTipHide);
+  if (control.getAttribute("aria-expanded") === "true") return hideKillTip();
+  const pid = killTipPid(control);
+  killTip.innerHTML = `<dt class="title">Kill this run</dt>` + (pid ? `<dt>PID</dt><dd><span>${esc(pid)}</span>` +
+    `<button type="button" class="copy-pid" aria-label="Copy PID" title="Copy PID">${COPY_ICON}</button></dd>` : "");
+  if (!killTip.isConnected) document.body.append(killTip);
+  killTip.hidden = false;
+  const anchor = control.getBoundingClientRect(), box = killTip.getBoundingClientRect();
+  const above = anchor.top - box.height - 6;
+  killTip.style.left = `${Math.max(8, anchor.right - box.width)}px`;
+  killTip.style.top = `${above >= 8 ? above : anchor.bottom + 6}px`;
+}
+function hideKillTip() {
+  clearTimeout(killTipHide);
+  killTip.hidden = true;
+}
+function hideKillTipSoon() {
+  clearTimeout(killTipHide);
+  killTipHide = setTimeout(hideKillTip, 250);
+}
+const killTipParts = ".kill-run, #kill-tip";
+document.addEventListener("pointerover", event => {
+  const control = event.target.closest?.(".kill-run");
+  if (control) showKillTip(control);
+  else if (event.target.closest?.("#kill-tip")) clearTimeout(killTipHide);
+});
+document.addEventListener("pointerout", event => {
+  if (event.target.closest?.(killTipParts) && !event.relatedTarget?.closest?.(killTipParts)) hideKillTipSoon();
+});
+document.addEventListener("focusin", event => {
+  const control = event.target.closest?.(".kill-run");
+  if (control) showKillTip(control);
+  else if (event.target.closest?.("#kill-tip")) clearTimeout(killTipHide);
+  else hideKillTip();
+});
+document.addEventListener("click", event => {
+  if (event.target.closest?.(".kill-run")) hideKillTip();
+}, true);
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") hideKillTip();
+});
+killTip.addEventListener("click", async event => {
+  const button = event.target.closest(".copy-pid");
+  if (!button) return;
+  try {
+    await navigator.clipboard.writeText(button.previousElementSibling.textContent);
+  } catch {
+    return;
+  }
+  button.innerHTML = COPIED_ICON;
+  button.setAttribute("aria-label", "PID copied");
+  button.title = "PID copied";
+});
 let killInfo = null;
 let killRequest = 0;
 let nextKillRead = 0;
@@ -3864,8 +3940,8 @@ function renderWalk(d) {
       <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>`;
   };
   const columns = (place, duration, running = false) => `<th scope="col" class="place">${place}</th><th scope="col" class="done">Done</th><th scope="col" class="duration">${duration}</th>` +
-    `<th scope="col" class="verify">Verify</th><th scope="col" class="step">Step</th><th scope="col" class="pid">Pid</th><th scope="col" class="machine">${STEP_TABLE_HEADERS.machine}</th><th scope="col" class="vcpus"${running ? "" : ' colspan="2"'}>vCPU</th>` +
-    (running ? '<th scope="col" class="tokens">Tokens</th>' : "") + '<th scope="col" class="row-action"></th>';
+    `<th scope="col" class="verify">Verify</th><th scope="col" class="step">Step</th><th scope="col" class="machine">${STEP_TABLE_HEADERS.machine}</th><th scope="col" class="vcpus"${running ? "" : ' colspan="2"'}>vCPU</th>` +
+    (running ? '<th scope="col" class="tokens">Tokens</th>' : "") + '<th scope="col" class="row-action"></th><th scope="col" class="kill"></th>';
   // A step that runs shows the bright icon of its machine; the row tooltip names the other targets.
   // A step that waits shows a dim icon for each machine that can take it.
   const targetCell = (machine, named, state) => {
@@ -3881,10 +3957,11 @@ function renderWalk(d) {
     const kill = (killRef ? ` data-kill-ref="${esc(killRef)}"` : "") +
       (!waiting && typeof pid === "number" ? ' title="Kill is not available for this run yet"' : "");
     tableRows.push(`<tr class="${className}"${hint}><td class="place">${esc(place)}</td><td class="done">${esc(done)}</td>` +
-      `<td class="duration">${esc(duration || "—")}</td><td class="verify">${esc(labels.verify)}</td><th scope="row" class="step"><span class="cell-text">${stepText(labels.step, waiting)}</span></th><td class="pid"${kill}>${kept ? "" : typeof pid === "number" ? pid : "—"}</td>` +
+      `<td class="duration">${esc(duration || "—")}</td><td class="verify">${esc(labels.verify)}</td><th scope="row" class="step"><span class="cell-text">${stepText(labels.step, waiting)}</span></th>` +
       target + `<td class="vcpus"${waiting ? ' colspan="2"' : ""}>${typeof vcpus === "number" ? vcpus : waiting ? "" : "—"}</td>` +
       (waiting ? "" : `<td class="tokens">${Number.isInteger(tokens) ? tokens : "—"}</td>`) +
-      `<td class="row-action">${actionName ? rowAdd(actionName) : ""}</td></tr>`);
+      `<td class="row-action">${actionName ? rowAdd(actionName) : ""}</td>` +
+      `<td class="kill"${kill}${!kept && typeof pid === "number" ? ` data-pid="${pid}"` : ""}></td></tr>`);
   };
   const ordered = d.walk.filter(row => row.kind === "cloud" || macRow(row) || placedRow(row) || row.queued && !row.ci);
   const runningCount = ordered.filter(row => row.kind !== "mac-unavailable").length;
@@ -3898,7 +3975,7 @@ function renderWalk(d) {
       (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`)) + `</div>`;
   });
   // The table row only holds the place of the chart room row beside it; its value shows in the chart.
-  const columnClasses = ["place", "done", "duration", "verify", "step", "pid", "machine", "vcpus", "tokens", "row-action"];
+  const columnClasses = ["place", "done", "duration", "verify", "step", "machine", "vcpus", "tokens", "row-action", "kill"];
   tableRows.push(`<tr class="room" data-tip="room">${columnClasses.map(column => `<td class="${column}"></td>`).join("")}</tr>`);
   rows.push(`<div class="wrow room">${rowLabel({name: "Free"})}` + rowMemory("room") + `</div>`);
   const notices = $("bump-notices");
@@ -4037,6 +4114,8 @@ document.addEventListener('click', event => {
     : tableRow.closest('table').tHead.rows[0];
   const cells = Array.from(tableRow.cells).flatMap((cell, i) => {
     if (cell.matches('.step, .row-action')) return [];
+    // List 1076: the PID has no column; the Kill cell keeps it for the evidence.
+    if (cell.matches('.kill')) return cell.dataset.pid ? [{label: 'Pid', value: cell.dataset.pid}] : [];
     const machines = Array.from(cell.querySelectorAll('.machine-icon'), icon => icon.getAttribute('aria-label'));
     const text = Array.from(cell.childNodes).filter(node => !node.matches?.('.machine-icon'))
       .map(node => node.textContent).join('').trim();
