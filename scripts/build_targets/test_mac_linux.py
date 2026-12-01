@@ -25,7 +25,7 @@ import tempfile
 from threading import Event, Lock, Thread, Timer
 import time
 from types import CodeType
-from typing import ClassVar, cast, override
+from typing import ClassVar, cast, final, override
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -458,6 +458,10 @@ class WholeMachine:
 class MacLinuxGuestGateParent:
     path: Path
     account_home: Path
+
+
+def install_type_checker(requirement):
+    return 'fixture uv installs nothing'
 
 
 def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_limit_s, time_limit, suite_location):
@@ -5827,6 +5831,14 @@ with (patch.object(conf, 'read', read_config),
         self.assertIn('Guest cleanup: ended', reason)
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
+    def test_guest_installs_the_natedev_type_checker_version(self) -> None:
+        environment = {key: value for key, value in os.environ.items() if key != 'GATE_BASEDPYRIGHT'}
+        with (patch.dict(os.environ, environment, clear=True),
+              patch.object(gate, 'type_checker_requirement', return_value='basedpyright==9.9.9')):
+            reason = self.unconfirmed(self.route(type_dirs=('scripts',)))
+        self.assertIn('The guest cannot install basedpyright==9.9.9: fixture uv installs nothing', reason)
+        self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
     def test_missing_type_tool_on_guest_and_natedev_ends_the_gate_red(self) -> None:
         fixture = GatePlacementFixture(self)
         self.placed = guest = replace(fixture.guest, attempt=f'{48:032x}')
@@ -5965,6 +5977,37 @@ with (patch.object(conf, 'read', read_config),
         self.assertTrue(result.passed)
         self.assertEqual([job.module for job in result.jobs], ['test_added.py', 'test_first.py', 'test_second.py'])
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
+
+
+@final
+class GuestTypeCheckerTest(unittest.TestCase):
+    launcher: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        uv = folder / 'uv'
+        _ = uv.write_text('#!/bin/sh\n', encoding='utf-8')
+        uv.chmod(0o755)
+        environment = {key: value for key, value in os.environ.items() if key != 'GATE_BASEDPYRIGHT'}
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {**environment, 'GATE_UV': str(uv)}, clear=True)))
+        self.launcher = folder / 'basedpyright'
+
+    def test_the_installed_launcher_runs_the_type_check(self) -> None:
+        with patch.object(gate, 'install_type_checker', return_value=self.launcher) as install:
+            mac_linux.install_guest_type_checker('basedpyright==1.39.10')
+        install.assert_called_once_with('basedpyright==1.39.10')
+        self.assertEqual(os.environ['GATE_BASEDPYRIGHT'], str(self.launcher))
+
+    def test_a_failed_install_or_no_version_refuses_the_run(self) -> None:
+        with patch.object(gate, 'install_type_checker', return_value='uv exited 2') as install:
+            with self.assertRaisesRegex(mac_linux.GuestUnavailable,
+                                        r'^The guest cannot install basedpyright==1\.39\.10: uv exited 2$'):
+                mac_linux.install_guest_type_checker('basedpyright==1.39.10')
+            with self.assertRaisesRegex(mac_linux.GuestUnavailable, '^The gate request names no basedpyright version'):
+                mac_linux.install_guest_type_checker('')
+        install.assert_called_once_with('basedpyright==1.39.10')
+        self.assertNotIn('GATE_BASEDPYRIGHT', os.environ)
 
 
 if __name__ == '__main__':

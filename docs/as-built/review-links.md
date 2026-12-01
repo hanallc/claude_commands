@@ -863,6 +863,13 @@ Proposals show `<owner>/P<n>` and efficiencies show `<owner>/E<n>`, where the ow
 The table columns are Id, Type, Owner, Item, State and Age.
 One row can open its card in place.
 `record_table.py` supplies the table styles, filters, sorting and open-row controls for Review and The List.
+It also supplies the empty filter row for Review, The List, Disks and AWS.
+When a filter has no matches, the row names the selected filters and search text.
+**Clear search** clears the text, keeps the other filters and focuses the search box.
+**Show all items** resets the filters and focuses the first filter control.
+The row shows only when a reset would show a result.
+Review and The List keep their usual empty text when a reset would show no results.
+Disks keeps the rows that group smaller folders or sessions.
 When a Review action removes a card, the shared table keeps a copy of the row and its open details in place.
 The copy fades and collapses while the rows below slide up.
 `card_fade_out_ms` in `config/review_links.conf` sets the duration. Its initial value is 450 ms.
@@ -1857,7 +1864,7 @@ A second click reverses that order.
 By default, the List starts with All selected in the Owner, Producer, Tag, Type, and Show rows.
 The rows go in this order: Tag, Owner, Type, Show.
 The Type row has All, then one chip for each type with its icon: Bug, Enhancement, Investigation, Proposal, Question and Task.
-The last chip, No type, has no icon and counts the items with no type.
+The last chip, No type, has no icon and counts the items with no type. It shows only while an item has no type (item 753); a saved No type place then reads as All.
 A type and a Show chip together show only the items that match both.
 Each Type chip counts the items that match the other filters.
 The address stores the type as `type`, and the server applies it before the first paint.
@@ -2747,8 +2754,18 @@ Each new item gets a type. `the_list.py add` requires `--item-type`, and a produ
 A Studio filing takes the type of its kind or of its title word, such as `Enhancement:`.
 A change review item is a Task, a scheduled item is a Task, and an account fault is a Bug.
 A change of type only keeps the unread mark of the item, as a tag change does.
-morty runs `the_list.py type-move` to give each item with no type the type that its title starts with.
-It writes nothing without `--write`, and it lists each item and the count that keeps no type.
+morty runs `the_list.py type-move` to give each item with no type its most likely type (item 753).
+It writes nothing without `--write`, and it lists each item under its type.
+`the_list.likely_type` reads the title with rule words, and type-move and the List 753 backfill both use it:
+1. A type word before a colon, such as `Bug:`, decides. `Unstable test:` is a Bug, `Goal:` an Enhancement, `Job:` a Task.
+2. A question, or a title that starts with "Should", is a Question. "Why" or "Find out" starts an Investigation.
+3. A plan, a design or a mockup is a Proposal.
+4. A true directive is a Task: "nate checks ...", or a verb such as Remove or Measure first, with no outcome verb.
+5. A repair word, such as "no longer", "fails" or "fix", gives a Bug.
+6. With no sign in the title, the backfill reads the commit subject lead: `fix` is a Bug, `feat` an Enhancement.
+7. All else is a new or better thing: an Enhancement. No item keeps no type.
+The status words of an old item do not count: they describe the work, such as a repair round, not the item.
+The backfill gives each new change item its likely type; a change row that a unit files later is still a Task.
 `page_frame.ITEM_TYPE_STYLES` holds the icon and color of each type for the rows and the New item dialog.
 Each state has its own pill color: New gray, Working blue, Needs me amber, Blocked red, Paused violet,
 Delivered green and Closed dim gray.

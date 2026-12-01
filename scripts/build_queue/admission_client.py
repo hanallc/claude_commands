@@ -1644,6 +1644,12 @@ def move_queue(request: wire.QueueMoveRequest | wire.QueueUndoRequest, timeout: 
     raise CheckerFailure("invalid queue move answer")
 
 
+def end_kept_place(kept_id: str, actor: str, words: str) -> wire.Ok | wire.Refused:
+    """End one kept place; the service records the actor and the words (List 1010)."""
+    return cast(wire.Ok | wire.Refused, _call(wire.KeptPlaceEndRequest(uuid.uuid4().hex, kept_id, actor, words),
+                                              lambda waiting: None))
+
+
 def priority_set(unit: str, why: str | wire.WordsNotGiven, actor: str) -> wire.Ok | wire.Refused:
     return _mutation(wire.PrioritySetRequest(uuid.uuid4().hex, unit, why, actor))
 
