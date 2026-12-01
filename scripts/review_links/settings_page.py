@@ -302,7 +302,17 @@ def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
     form = (f'<form method="post" action="{PAGE_PATH}" class="card" id="undo-time">'
             + f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
             + control + page_frame.action_failure("settings-error") + '</form>')
-    return _document(_theme_form(theme(root), token) + form,
+    closed_buttons = ''.join(f'<button type="submit" name="studio-closed" value="{value}" '
+                             + f'aria-pressed="{str(value == "off").lower()}">{label}</button>'
+                             for value, label in (("off", "Off"), ("on", "On")))
+    closed_control = record_table.labelled_chip_row(
+        "Show closed items in The Studio", closed_buttons, filter_key="studio-closed",
+        label_html='<strong>Show closed items in The Studio</strong><span id="studio-closed-help">'
+        + 'When off, the Studio hides closed items.</span>')
+    closed_form = ('<form method="post" action="' + PAGE_PATH + '" class="card" id="studio-closed">'
+                   + closed_control.replace('role="group"', 'role="group" aria-describedby="studio-closed-help"', 1)
+                   + '</form>')
+    return _document(_theme_form(theme(root), token) + form + closed_form,
                      page_frame.HELD_SEND_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + THEME_SCRIPT + SCRIPT)
 
 
@@ -324,10 +334,10 @@ main{max-width:1124px}
 .card .record-filter-row>span{font-size:15px}
 .card .record-filter-row strong{display:block;color:var(--ink);font-size:16px;margin-bottom:4px}
 .card .record-filter-row>div{padding:4px;border:1px solid var(--line);border-radius:9px;background:var(--bg);gap:3px}
-:is([data-filter-row=undo-time],[data-filter-row=theme]) button{justify-content:center;min-width:56px;border:0;border-radius:5px;
+:is([data-filter-row=undo-time],[data-filter-row=theme],[data-filter-row=studio-closed]) button{justify-content:center;min-width:56px;border:0;border-radius:5px;
 background:none}
 [data-filter-row=theme] button{padding:0 12px}
-:is([data-filter-row=undo-time],[data-filter-row=theme]) button[aria-pressed=true]{background:var(--filter-selected-bg)}
+:is([data-filter-row=undo-time],[data-filter-row=theme],[data-filter-row=studio-closed]) button[aria-pressed=true]{background:var(--filter-selected-bg)}
 @media(max-width:650px){.card .record-filter-row{grid-template-columns:minmax(0,1fr)}
 .card .record-filter-row>div{width:fit-content}}
 '''
