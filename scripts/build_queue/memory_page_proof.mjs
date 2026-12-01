@@ -83,6 +83,7 @@ const buildToolsProof = previousPage === '--build-tools';
 const ciServicesProof = previousPage === '--ci-services';
 const outsideQueueProof = previousPage === '--outside-queue';
 const queueDragProof = previousPage === '--queue-drag';
+const queueConflictProof = previousPage === '--queue-conflict';
 const newItemProof = previousPage === '--new-item-focus';
 const swapFocusProof = previousPage === '--swap-focus';
 const parentSpaceProof = previousPage === '--parent-space';
@@ -98,8 +99,9 @@ const killCellProof = previousPage === '--kill-cell' ? comparison.split(',') : u
 const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
 const killProof = killShot || killVerifyShot || killControlProof || killBothShot || killCellProof || killStripProof;
-const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueRowsProof || guestTipProof
-  || guestMemoryProof || runningTipProof || standingProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
+const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
+  || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof
+  || standingProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens','Moved'];
@@ -2197,6 +2199,11 @@ try {
           }
           await call('Emulation.setDeviceMetricsOverride', {width:gateMode ? 1400 : 1600,height:1200,deviceScaleFactor:1,mobile:false});
         }
+        if (queueConflictProof) {
+          await checkLongQueueDrag(navigate, evaluate, call);
+          console.log(JSON.stringify({pass:true,proof:'Queue conflict'}));
+          break browserProof;
+        }
         await checkQueueDrag(navigate, evaluate, call);
         await checkLongQueueDrag(navigate, evaluate, call);
         if (queueDragProof) {
@@ -2488,22 +2495,23 @@ try {
         const mouse = (type, position) => call('Input.dispatchMouseEvent', {
           type, ...position, button:'left', buttons:type === 'mouseReleased' ? 0 : 1, clickCount:1,
         });
-        const start = async (held, align = 'center', id = moving) => {
+        const start = async (held, align = 'center', id = moving, place = '26') => {
           unnamedPlace = -1;
           queuePost = null;
           queuePostCount = 0;
           queueFixture = {...structuredClone(readings.spacing), move_revision:'fixture-long',
             held_places:[{kind:'held', key:'drag-held', unit:'held',
               position:held, verify:'', step:'', kept_until:'12:00 UTC', targets:['natedev']}],
-            waiters:Array.from({length:27}, (_, index) => {
+            waiters:Array.from({length:queueConflictProof ? 25 : 27}, (_, index) => {
               const unit = `drag-${index + 1}`;
+              const machine = queueConflictProof && index === 9 ? 'mac' : 'natedev';
               return {...template, key:unit, unit, detail:unit, name:'test affected', title:{unit, step:'test affected'},
-                machine:'natedev', move:{row_id:unit, kept_before:Number(index + 1 >= held)}};
+                machine, move:{row_id:unit, movable:machine === 'natedev', kept_before:Number(index + 1 >= held)}};
             })};
           servedReading = queueFixture;
           await navigate('memory_live.html');
           await waitForMoveHandle(evaluate, id);
-          assert.equal(await movingPlace(id), '26');
+          assert.equal(await movingPlace(id), place);
           await evaluate(`document.querySelector('.queue-grip[data-move-id="${id}"]')
             .scrollIntoView({block:'${align}'}); true`);
           await mouse('mousePressed', await grip(id));
@@ -2517,6 +2525,37 @@ try {
           const message = await evaluate(`queueSends.then(() => document.querySelector('#queue-status').textContent)`);
           return {destination:queuePost?.destination ?? null, message};
         };
+
+        if (queueConflictProof) {
+          const id = 'drag-11';
+          await start(5, 'center', id, '12');
+          const target = await point(placeCell('drag-7'));
+          await mouse('mouseMoved', target);
+          assert.equal(await movingPlace(id), '8');
+          // The moved row leaves the queue during the drag; only that refuses a move (List 944).
+          await evaluate('window.render = window.renderReading; true');
+          queueFixture.move_revision += 'left';
+          queueFixture.read_at += 1;
+          setQueueWaiters(queueFixture.waiters.filter(row => row.key !== id));
+          assert.deepEqual(await release(target), {
+            destination:{kind:'QueueDrop', neighbor:'drag-7', side:'before'},
+            message:'That step left the queue.',
+          });
+          assert.ok(await evaluate(`(() => {
+            const {top, bottom, height} = document.querySelector('#queue-feedback').getBoundingClientRect();
+            return height > 0 && top >= 0 && bottom <= innerHeight;
+          })()`), 'The refusal reason must be visible at the drop position.');
+          assert.ok(await evaluate(`new Promise(resolve => {
+            const started = performance.now();
+            const check = () => {
+              if (!document.querySelector(${JSON.stringify(placeCell(id))})) resolve(true);
+              else if (performance.now() - started > 5000) resolve(false);
+              else setTimeout(check, 50);
+            };
+            check();
+          })`), 'The row that left must leave the page after the refusal.');
+          return;
+        }
 
         const edgeRow = 'drag-26';
         await start(27, 'end', edgeRow);
