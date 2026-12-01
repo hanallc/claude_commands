@@ -941,11 +941,21 @@ def config_lines(filename: str, text: str, existing: str = "", overrides: str = 
                  settings: SettingsReader, decimal: NumberReader, explicit: bool = False) -> list[str]:
     """Shift inherited numbers and keep explicit fixture settings."""
     defaults = "" if explicit else TEST_CONFIG_DEFAULTS.get(filename, "")
+    return list(_config_lines(text, defaults, existing, overrides, settings, decimal, explicit))
+
+
+# Each setUp merges the same layers again, so a repeated merge returns the kept lines.
+# The key holds only strings, a flag and the two module-level readers, so no caller can change a cached input.
+@lru_cache(maxsize=256)
+def _config_lines(text: str, defaults: str, existing: str, overrides: str, settings: SettingsReader,
+                  decimal: NumberReader, explicit: bool) -> tuple[str, ...]:
     if explicit:
         lines = text.splitlines()
     else:
         fixture_keys = frozenset(settings("\n".join((defaults, existing, overrides))))
         lines = list(_fixture_template_lines(text, fixture_keys, settings, decimal))
+    # One key for each line, kept in step with the lines, so each search is one list scan.
+    line_keys = [_line_key(line) for line in lines]
     for layer, keep_shifts in ((defaults, False), (existing, True), (overrides, False)):
         previous = before_limit = ""
         for raw in layer.splitlines():
@@ -958,16 +968,24 @@ def config_lines(filename: str, text: str, existing: str = "", overrides: str = 
             key = key.strip()
             if mark and not conf_reads.shifted_original(mark, re.split(r"\s+#", value, maxsplit=1)[0].strip()):
                 mark = ""
-            for index, line in enumerate(lines):
-                if line.partition("=")[0].strip() == key:
-                    start = index
-                    if index and lines[index - 1].strip().startswith(LIMIT_PREFIXES):
-                        start -= 1
-                        limit = limit or lines[start]
-                        if start and lines[start - 1].startswith(conf_reads.SHIFT_MARK):
-                            start -= 1
-                    lines[start:index + 1] = [part for part in (mark, limit, f"{key}={value}") if part]
-                    break
-            else:
-                lines.extend(part for part in (mark, limit, raw) if part)
-    return lines
+            try:
+                index = line_keys.index(key)
+            except ValueError:
+                added = [part for part in (mark, limit, raw) if part]
+                lines.extend(added)
+                line_keys.extend(map(_line_key, added))
+                continue
+            start = index
+            if index and lines[index - 1].strip().startswith(LIMIT_PREFIXES):
+                start -= 1
+                limit = limit or lines[start]
+                if start and lines[start - 1].startswith(conf_reads.SHIFT_MARK):
+                    start -= 1
+            replaced = [part for part in (mark, limit, f"{key}={value}") if part]
+            lines[start:index + 1] = replaced
+            line_keys[start:index + 1] = map(_line_key, replaced)
+    return tuple(lines)
+
+
+def _line_key(line: str) -> str:
+    return line.partition("=")[0].strip()
