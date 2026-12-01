@@ -39,7 +39,7 @@ class ListPageFirefoxTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_list_owner_button_is_the_only_title_action_at_320_pixels(self) -> None:
         owner = replace(MORTY, name="cargo-liner")
-        markup = page_frame.with_owner(list_page.render(self.root / "reviews", include_counts=False),
+        markup = page_frame.with_owner(self.render_card_fixture(self.root / "reviews", include_counts=False),
                                        "list", owner, staff.StaffSnapshot((owner,)), new_item_dialog.render)
         setup = LAYOUT_PROOF_FONT + f"<script>Date.now=()=>{int(NOW.timestamp() * 1000)};</script>"
         probe = """<script>
@@ -68,7 +68,7 @@ class ListPageFirefoxTests(ListPageFixture):
         # The probe types "typed words", so every title matches it as a search.
         for number in range(30):
             _ = self.add(f"Check typed words {number}")
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         self.assertEqual(markup.count(f'data-script-version="{list_page.SCRIPT_VERSION}"'), 1)
         newer = "(url,options)=>options?.cache==='no-store' ? Promise.resolve({ok:true,text:async()=>NEWER_PAGE}) : undefined"
         newer = newer.replace("NEWER_PAGE", json.dumps(markup.replace(list_page.SCRIPT_VERSION, "newer-script"))
@@ -113,10 +113,10 @@ class ListPageFirefoxTests(ListPageFixture):
                 saves=True, end=EXPIRE_SAVE), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required to check the frozen Studio filters.")
-    def test_browser_studio_freezes_only_the_picture_tabs(self) -> None:
+    def test_browser_studio_freezes_the_picture_tabs_the_filter_box_and_the_count(self) -> None:
         for number in range(1, 25):
             _ = self.add(f"Check Studio item {number}", number=number)
-        markup = list_page.render(self.root / "reviews", include_counts=False)
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False)
         page = page_frame.with_owner(markup, "studio", MORTY, staff.StaffSnapshot((MORTY,)), new_item_dialog.render)
         probe = b'''<script>
 (async()=>{
@@ -134,28 +134,29 @@ class ListPageFirefoxTests(ListPageFixture):
   const heading=find('.list-table thead'), row=find('[data-number="20"] .list-row');
   const tabs=[...top.querySelectorAll('.studio-tabs button')];
   const band=find('.list-top-bands'),filters=find('[data-record-filters]');
-  const search=find('#list-search');
-  const scrolling=['#filter-owner-all','#list-search','#filter-show-all'].map(find);
-  check(tabs.length>0 && filters.nextElementSibling===band &&
+  const search=find('#list-search'),count=find('[data-list-count]');
+  const scrolling=['#filter-owner-all','#filter-show-all'].map(find);
+  check(tabs.length>0 && filters.nextElementSibling===band && top.contains(search) && top.contains(count) &&
    scrolling.every(control=>!top.contains(control)),
-   'The picture tabs are the only filters in the frozen top.');
+   'The frozen top holds the picture tabs, the filter box and the count. The other filters scroll.');
   for(const width of [1440,390]){
    frameElement.style.width=width+'px';
    scrollTo({top:0,behavior:'instant'});
    await paint();
    check(hit(search),width+' px: Search accepts pointer input.');
    const first=box(row).top,headerStart=box(heading).top;
-   const searchStart=box(search).top;
+   const searchStart=box(search).top,searchBesideTabs=searchStart-box(tabs[0]).top;
    for(const scroll of [700,980]){
     scrollTo({top:scroll,behavior:'instant'});
     await paint();
     check(innerWidth===width && scrollY===scroll && Math.abs(box(row).top-first+scroll)<1,
      width+' px: the table rows scroll under the frame.');
-    check(Math.abs(box(heading).top-headerStart+scroll)<1 && Math.abs(box(search).top-searchStart+scroll)<1 &&
-     scrolling.every(control=>box(control).bottom<0),
+    check(Math.abs(box(heading).top-headerStart+scroll)<1 && scrolling.every(control=>box(control).bottom<0),
      width+' px: the other filters and the table header scroll with the rows.');
-    check(width===1440 ? tabs.every(hit) : tabs.every(tab=>box(tab).bottom<0) && hit(title),
-     width+' px: the desktop keeps the picture tabs in view. The phone keeps only the title.');
+    check(width===1440 ? tabs.every(hit) && hit(search) && Math.abs(box(search).top-box(tabs[0]).top-searchBesideTabs)<1 &&
+     box(count).top>=box(search).bottom && box(count).bottom<=box(top).bottom :
+     tabs.every(tab=>box(tab).bottom<0) && Math.abs(box(search).top-searchStart+scroll)<1 && hit(title),
+     width+' px: the desktop keeps the picture tabs, the filter box and the count in view. The phone keeps only the title.');
    }
    row.scrollIntoView({block:'start',behavior:'instant'});
    await paint();
@@ -177,7 +178,7 @@ class ListPageFirefoxTests(ListPageFixture):
             member.to_json() for member in members.rows]}))
         for number in range(1, 9):
             _ = self.add(f"Check Studio item {number}")
-        markup = list_page.render(self.root / "reviews", include_counts=False)
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False)
         page = page_frame.with_owner(markup, "studio", MORTY, members, new_item_dialog.render)
         probe = b'''<script>
 (async()=>{
@@ -196,8 +197,8 @@ class ListPageFirefoxTests(ListPageFixture):
   const search=document.querySelector('#list-search');
   const first=document.querySelector('.list-table .list-row');
   const last=document.querySelector('[data-number="8"] .list-row');
-  check(innerWidth===800 && innerHeight===320 && tabs.length===5 && !filters.contains(search),
-   'The five Producer tabs stay in the frozen top. Search stays in the page.');
+  check(innerWidth===800 && innerHeight===320 && tabs.length===5 && filters.contains(search),
+   'The five Producer tabs and Search stay in the frozen top.');
   check(filters.scrollHeight>filters.clientHeight,'The picture tabs have their own scroll area.');
   first.scrollIntoView({block:'start',behavior:'instant'});await paint();
   check(box(first).top>=box(filters.closest('.page-top')).bottom-1 && hit(first.querySelector('.list-toggle')),
@@ -205,8 +206,8 @@ class ListPageFirefoxTests(ListPageFixture):
   last.scrollIntoView({block:'start',behavior:'instant'});await paint();
   const pageScroll=scrollY;
   search.focus();await paint();
-  check(document.activeElement===search && hit(search) && scrollY<pageScroll,
-   'Focus scrolls the page to Search.');
+  check(document.activeElement===search && hit(search) && scrollY===pageScroll,
+   'Search takes focus in the frozen top and the rows keep their place.');
   for(const selector of ['#filter-owner-all','#filter-show-all']){
    const control=document.querySelector(selector);
    control.scrollIntoView({block:'start',behavior:'instant'});
@@ -568,7 +569,7 @@ class ListPageFirefoxTests(ListPageFixture):
                                                    for question in waiting.questions))
         with (patch.object(list_page, "records", return_value=[list_page.ListRecord(MORTY.id, waiting)]),
               patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
-            markup = list_page.render(root, include_counts=False, status=status).decode()
+            markup = self.render_card_fixture(root, include_counts=False, status=status).decode()
         probe = r'''<script>
 (async()=>{
  const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
@@ -606,7 +607,7 @@ class ListPageFirefoxTests(ListPageFixture):
                    for number in range(1, 321)]
         with (patch.object(list_page, "records", return_value=entries),
               patch.object(the_list, "question_visibility", return_value=the_list.WaitingForAnswer())):
-            markup = list_page.render(root, include_counts=False).decode()
+            markup = self.render_card_fixture(root, include_counts=False).decode()
         self.assertEqual(markup.count('data-waiting-for-answer="true"'), 320)
         self.assertEqual(markup.count('name="token"'), 320)
         _ = staff.set_producer_top_item(waiting.producer, staff.TopItem(waiting.number))
@@ -636,7 +637,7 @@ class ListPageFirefoxTests(ListPageFixture):
         _ = the_list.link(MORTY.id, item.id, (change.key,), source="morty")
         with (patch.object(list_page, "read_linked_reviews", return_value=[change]),
               patch.object(list_page, "counts_strip", return_value="")):
-            markup = list_page.render(self.root / "reviews")
+            markup = self.render_card_fixture(self.root / "reviews")
         page = page_frame.with_owner(markup, "list", MORTY, staff.StaffSnapshot((MORTY,)), new_item_dialog.render)
         probe = r'''
 (async()=>{
@@ -712,7 +713,7 @@ class ListPageFirefoxTests(ListPageFixture):
         with (patch.object(staff, "snapshot", return_value=members),
               patch.object(change_review, "lists_directory", return_value=self.root)):
             snapshot = review_page.build_snapshot(root)
-            page = list_page.render(root, include_counts=False, review_records=snapshot.records)
+            page = self.render_card_fixture(root, include_counts=False, review_records=snapshot.records)
             card = snapshot.body(key, view=review_page.ReviewBodyView.CARD)
         probe = br'''<script>
 (async()=>{
@@ -1016,7 +1017,9 @@ async function inspect(){
  search.value='linked reviews';search.dispatchEvent(new win.Event('input',{bubbles:true}));
  await changed(doc.body,()=>link('sdlc/C1') && link('sdlc/C2'),'the List loads the linked cards');
  const waitingRow=doc.querySelector('[data-number="113"]');
- const waitingLink=waitingRow.querySelector('[data-label="State"] a[data-list-review-card]');
+ const waitingSummaryLink=()=>waitingRow.querySelector('[data-label="State"] a[data-list-review-card]');
+ await changed(doc.body,waitingSummaryLink,'the List loads the linked Waiting summary');
+ const waitingLink=waitingSummaryLink();
  const heading=()=>doc.getElementById(dialog.getAttribute('aria-labelledby')).textContent;
  check(!win.recordIsOpen(waitingRow),'The waiting item starts closed.');
  waitingLink.scrollIntoView({block:'center',behavior:'instant'});
@@ -1115,6 +1118,8 @@ async function inspect(){
   close.click();
   const extra=doc.querySelector('[data-number="112"]');
   extra.querySelector('.list-toggle').click();
+  await changed(doc.body,()=>link('sdlc/C3',extra) && link('sdlc/C4',extra) && link('sdlc/C5',extra),
+   'the short List row loads its linked cards');
   const tall=await readCard(link('sdlc/C3',extra));
   await animationFrames(tall.defaultView);
   const box=tall.querySelector('.review-box'),scroll=tall.querySelector('.review-box-scroll');
@@ -1532,7 +1537,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             elif entry.item.id == "L30":
                 records[index] = list_page.ListRecord(entry.keeper, replace(entry.item, unread_since=NOW))
         with patch.object(list_page, "records", return_value=records), patch.object(list_page, "counts_strip", return_value=""):
-            listing = list_page.render(self.root / "reviews")
+            listing = self.render_card_fixture(self.root / "reviews")
         listing = listing.replace(b'data-page-facts ', b'data-page-facts data-read-error="Test read failed" ', 1)
         listing = listing.replace(b'</body>', b'''<script>
 addEventListener('message',event=>{
@@ -1897,7 +1902,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                                 ("beta", 1, False), ("shared", 2, True), (smile, 1, True)],
                 }.get(server_query)
                 case = json.dumps((address, first_rows, loaded_rows, all_count, first_tags))
-                markup = list_page.render(self.root / "reviews", include_counts=False, query=server_query).decode()
+                markup = self.render_card_fixture(self.root / "reviews", include_counts=False, query=server_query).decode()
                 page = markup.replace(script, before.replace("CASE", case) + script, 1)
                 page = page.replace("</body>", after + "</body>", 1)
                 self.assertEqual(self.firefox_probe(page.encode()), [[]])
@@ -1918,7 +1923,7 @@ const firstPaint=visible();
 </script>'''
 
         def check_query(query: str, after: str) -> None:
-            markup = list_page.render(self.root / "reviews", include_counts=False, query=query).decode()
+            markup = self.render_card_fixture(self.root / "reviews", include_counts=False, query=query).decode()
             script = "<script>" + list_page.SCRIPT
             start = before.replace('ADDRESS', json.dumps(f"?{query}"))
             page = markup.replace(script, start + script, 1).replace("</body>", after + "</body>", 1)
@@ -2012,7 +2017,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         for number in range(1, 9):
             _ = self.add(f"List item {number}", number=number)
         with patch.object(list_page, "counts_strip", return_value=""):
-            page = list_page.render(self.root / "reviews")
+            page = self.render_card_fixture(self.root / "reviews")
         self.assertEqual(save_notice_failures(page, 'remove'), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
@@ -2021,7 +2026,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         _ = self.add("Keep the next item in place", number=2)
         _ = the_list.update(MORTY.id, item.id, {"latest_status": "An update is ready."}, source="morty")
         _ = write_config_fixture(self.root / "config/review_links.conf", "undo_seconds=30\n")
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
   const {realFetch,posts,until,undo}=fixtureUndo();
@@ -2070,7 +2075,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         item = self.add("Keep the parking time", number=1)
         _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=2), source="nate")
         _ = write_config_fixture(self.root / "config/review_links.conf", "undo_seconds=30\n")
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,posts,until,undo}=fixtureUndo(),failures=[];
@@ -2096,7 +2101,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         item = self.add("Keep the parking time", number=1)
         _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=2), source="nate")
         _ = write_config_fixture(self.root / "config/review_links.conf", "undo_seconds=30\n")
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,posts,until,undo}=fixtureUndo(),failures=[];
@@ -2134,13 +2139,13 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
             list_page.deliver(list_page.submit(root, urlencode(self.fields(
                 target, "question", words="Which check passed?"))))
         with patch.object(list_page, "counts_strip", return_value=""):
-            before = list_page.render(root).decode()
+            before = self.render_card_fixture(root).decode()
             with (
                 patch.object(staff, "caller_identity", return_value=MORTY.current_session),
                 redirect_stdout(io.StringIO()),
             ):
                 self.assertEqual(the_list.main(["answer", target.id, "--question", "Q1", "--text", "The gate passed."]), 0)
-            answered = list_page.render(root).decode()
+            answered = self.render_card_fixture(root).decode()
         setup = r"""<script>
 if(!history.state?.recordTable && !location.hash) history.replaceState(null,'','#show=working');
 const snapshot=SNAPSHOT;
@@ -2236,10 +2241,10 @@ window.fetch=async(_url,options)=>{
             fields = self.fields(item, "question", words="Which check passed?")
             list_page.deliver(list_page.submit(root, urlencode(fields)))
             self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "The gate passed."]), 0)
-        markup = list_page.render(root, include_counts=False).decode()
+        markup = self.render_card_fixture(root, include_counts=False).decode()
         markup = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', markup, count=1)
         _ = the_list.update(MORTY.id, item.id, {"latest_status": "A newer update from morty."}, source="morty")
-        refreshed = list_page.render(root, include_counts=False).decode()
+        refreshed = self.render_card_fixture(root, include_counts=False).decode()
         setup = r"""<script>
 history.replaceState(null,'','#show=answers');
 const snapshot=SNAPSHOT,reads=[];
@@ -2309,17 +2314,32 @@ window.fetch=async(_url,options)=>{
 <iframe></iframe><img hidden src="/complete"><script>
 const frame=document.querySelector('iframe'), errors=[];
 const check=(ok,message)=>{if(!ok) errors.push(message);};
-// A new fixture value makes each open a full page load, even when only the address fragment changes.
-const open=(show,key='',fresh='')=>new Promise(resolve=>{
- frame.onload=resolve;
- frame.src='LIST_PATH?fixture='+show+fresh+'#'+new URLSearchParams({show,...(key ? {item:key} : {})});
-});
+// Use a new fixture value to load a new page when only the fragment changes.
+const open=async(show,key='',fresh='')=>{
+ await new Promise(resolve=>{
+  frame.onload=resolve;
+  frame.src='LIST_PATH?fixture='+show+fresh+'#'+new URLSearchParams({show,...(key ? {item:key} : {})});
+ });
+ if(key) await waitForDetail(row());
+};
 const row=()=>frame.contentDocument.querySelector('[data-number="1"]');
 const recordDetails=item=>frame.contentWindow.recordDetails(item);
 const recordIsOpen=item=>frame.contentWindow.recordIsOpen(item);
+async function waitForDetail(item){
+ const end=performance.now()+5000;
+ while(!recordIsOpen(item) || !recordDetails(item)?.querySelector('[data-feedback-form]')){
+  if(performance.now()>end) throw new Error('The item did not load its feedback form.');
+  await new Promise(resolve=>setTimeout(resolve,25));
+ }
+}
+async function openDetail(item){
+ if(!recordIsOpen(item)) item.querySelector('.list-toggle').click();
+ await waitForDetail(item);
+}
 const hasDot=()=>Boolean(row().querySelector('.list-dot'));
 const act=async (action,words='')=>{
  const win=frame.contentWindow, current=row();
+ await openDetail(current);
  const form=recordDetails(current).querySelector('form'), input=form.elements.words;
  const fetch=win.fetch.bind(win);
  let post, observer;
@@ -2331,7 +2351,6 @@ const act=async (action,words='')=>{
   ? (post=fetch(url,options))
   : Promise.resolve(new win.Response('',{status:503}));
  try{
-  if(!recordIsOpen(current)) current.querySelector('.list-toggle').click();
   input.value=words;input.dispatchEvent(new win.Event('input'));
   form.querySelector('[value="'+action+'"]').click();
   if(!post || !(await post).ok) throw new Error('The List POST must succeed.');
@@ -2365,6 +2384,7 @@ const change=async path=>{
    'the waiting question shows the asked time in the user zone');
   await change('/answer');
   await open('answers','','1');
+  await openDetail(row());
   const unreadQuestion=recordDetails(row()).querySelector('.list-panel [data-question="Q1"]');
   check(!row().hidden && hasDot() && unreadQuestion?.textContent.includes('Which check passed?') &&
    unreadQuestion.textContent.includes('The gate passed.') && !row().querySelector('[data-open-question-note]'),
@@ -2384,6 +2404,7 @@ const change=async path=>{
    'the log shows both parts of the read question with their authors');
   await change('/update');
   await open('working','','1');
+  await openDetail(row());
   await change('/newer');
   check(await act('question','Which check is next?')==='',
    'the saved question shows no status message for a newer unread update');
@@ -2400,8 +2421,6 @@ const change=async path=>{
   const {loggedAt}=await change('/second-answer');
   await open('answers');
   const original=row(), doc=frame.contentDocument,win=frame.contentWindow;
-  const panelQuestion=recordDetails(original).querySelector('[data-question="Q2"]');
-  const askedAt=Date.parse(panelQuestion.querySelector('time').dateTime);
   let posts=0;
   const fetchList=win.fetch.bind(win);
   win.fetch=(url,options)=>{
@@ -2414,9 +2433,11 @@ const change=async path=>{
    check(!current.hidden && hasDot() && detail.querySelector('[data-question="Q2"] .question-unread') &&
     recordIsOpen(current) && button?.getClientRects().length && !button.disabled &&
     currentDoc.getElementById('filter-show-answers').dataset.filterCount==='1' &&
-    currentDoc.querySelector('[data-list-count]').textContent==='1 of 2 items shown · 0 need you · 2 unread',message);
+    currentDoc.querySelector('[data-list-count]').textContent==='1 of 2 items shown · 0 need you',message);
   };
-  original.querySelector('.list-toggle').click();
+  await openDetail(original);
+  const panelQuestion=recordDetails(original).querySelector('[data-question="Q2"]');
+  const askedAt=Date.parse(panelQuestion.querySelector('time').dateTime);
   const answer=panelQuestion.querySelector('p:last-child');
   answer.scrollIntoView({block:'center',behavior:'instant'});
   await new Promise(resolve=>{
@@ -2437,7 +2458,7 @@ const change=async path=>{
   check(await act('read')==='','Mark read saves without action status.');
   check(row().hidden && !hasDot() &&
    frame.contentDocument.getElementById('filter-show-answers').dataset.filterCount==='0' &&
-   frame.contentDocument.querySelector('[data-list-count]').textContent==='0 of 2 items shown · 0 need you · 1 unread',
+   frame.contentDocument.querySelector('[data-list-count]').textContent==='0 of 2 items shown · 0 need you',
    'Mark read removes the item from Answers and updates the counts.');
   await open('working',key);
   check(recordDetails(row()).querySelector('[data-log-index="Q2-answered"]').textContent.includes('The next check passed.'),
@@ -2532,6 +2553,7 @@ const settle=async (done,message)=>{
   const doc=frame.contentDocument,win=frame.contentWindow;
   const row=doc.querySelector('[data-number="1"]');
   await settle(()=>!row.hidden && win.recordIsOpen(row),'The item shows open in Needs me.');
+  await settle(()=>win.recordDetails(row)?.querySelector('.list-item-fields'),'The item detail loads.');
   const box=win.recordDetails(row).querySelector('[data-ask]');
   const button=box?.querySelector('[data-go-form] button');
   const note=button && doc.getElementById(button.getAttribute('aria-describedby'));
@@ -2642,7 +2664,7 @@ const frame=document.querySelector('iframe'),errors=[];
 const navigate=action=>new Promise(resolve=>{frame.onload=resolve;action();});
 const current=number=>frame.contentDocument.querySelector('[data-number="'+number+'"]');
 const detail=number=>frame.contentWindow.recordDetails(current(number));
-const retries=number=>[...detail(number).querySelectorAll('[data-words-retry]')];
+const retries=number=>[...(detail(number)?.querySelectorAll('[data-words-retry]') ?? [])];
 const retryText=row=>row.querySelector('[data-words-retry-text]').textContent;
 const retryWhat=row=>row.querySelector('[data-words-retry-what]');
 async function until(condition,message){
@@ -2668,6 +2690,7 @@ async function openItem(number){
 }
 async function pressWithWords(number,words,count,press){
  openIfClosed(number);
+ await until(()=>detail(number)?.querySelector('textarea[name=words]'),'Load the words field.');
  draft(number,words);
  press(detail(number));
  await until(()=>[...frame.contentDocument.querySelectorAll('[role=status]')]
@@ -2835,7 +2858,7 @@ const park=preset=>card=>{
         if self._chrome is not None:
             self._chrome.close()
         _ = self.fixture_items()
-        self.browser(list_page.render(self.root / "reviews").decode())
+        self.browser(self.render_card_fixture(self.root / "reviews").decode())
 
 
 if __name__ == '__main__':

@@ -24,7 +24,6 @@ import socket
 import stat
 import subprocess
 import sys
-import tomllib
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections import Counter, OrderedDict
 from contextvars import Context, ContextVar
@@ -898,28 +897,15 @@ def read_json_object(path: Path | io.StringIO) -> dict[str, object]:
     return cast(dict[str, object], decoded)
 
 
-def trust_settings_file() -> Path:
-    return REPOSITORY_ROOT / "config" / "accounts.toml"
-
-
-def _accounts_settings_section(document: dict[str, object], name: str) -> dict[str, object]:
-    section = document.get(name)
-    if not isinstance(section, dict):
-        print(f"accounts: anomaly: {trust_settings_file()}: expected [{name}] section", file=sys.stderr)
-        return {}
-    return cast(dict[str, object], section)
-
-
-def _trusted_folders(document: dict[str, object]) -> tuple[str, ...]:
+def _trusted_folders(folders: str) -> tuple[str, ...]:
     """Resolve the configured project paths for this machine."""
-    folders = _accounts_settings_section(document, "trust").get("folders", [])
-    if not isinstance(folders, list):
-        print("accounts: anomaly: trust.folders must be a list", file=sys.stderr)
+    if not folders:
         return ()
     result: list[str] = []
-    for folder in cast(list[object], folders):
-        if isinstance(folder, str) and Path(folder).expanduser().is_absolute():
-            result.append(str(Path(folder).expanduser().absolute()))
+    for folder in folders.split(":"):
+        path = Path(folder).expanduser()
+        if path.is_absolute():
+            result.append(str(path))
         else:
             print("accounts: anomaly: trust folder is not an absolute path", file=sys.stderr)
     return tuple(dict.fromkeys(result))
@@ -973,12 +959,11 @@ class TrustConfiguration:
 
 def trust_configuration() -> TrustConfiguration:
     """Read and validate all trust settings before any home mutation or lock."""
-    path = trust_settings_file()
     try:
-        document = cast(dict[str, object], tomllib.loads(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError) as error:
-        raise AccountsError(f"accounts: {path}: {error}") from error
-    return TrustConfiguration(_trusted_folders(document))
+        folders = conf.read("accounts").value("trust.folders", str, allow_blank=True)
+    except conf.Unusable as error:
+        raise AccountsError(f"accounts: {error}") from error
+    return TrustConfiguration(_trusted_folders(folders))
 
 
 def _change_trust_file(home: Path, path: Path,
@@ -5039,6 +5024,8 @@ class StatusReading:
     first_next_moves: FirstNextMoveEntries | NextMovesUnavailable = field(default_factory=NextMovesUnavailable)
     claude_registry_unreadable: bool = False
     live_claude_accounts: frozenset[tuple[str, str]] = frozenset()
+    # The notes that ask nate for a step by hand, such as a login. Other notes are faults.
+    hand_steps: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -6053,6 +6040,15 @@ class StatusProblem:
     affected_roles: tuple[str, ...] = ()
 
 
+HAND_STEP_KINDS: frozenset[ProblemKind] = frozenset(
+    ("signed out", "wrong login", "identity", "access", "note", "unnoted", "unreadable note"))
+
+
+def is_hand_step(problem: StatusProblem) -> bool:
+    """Tell whether only nate can repair the problem: a login, a sign-in, a home or an account note."""
+    return isinstance(problem.cause, ProblemCause) and problem.cause.kind in HAND_STEP_KINDS
+
+
 def render_status_problem(problem: StatusProblem) -> str:
     if isinstance(problem.cause, ProblemCause) and isinstance(problem.cause.location, McpServerCause):
         line = f"{problem.subject} {problem.wrong}"
@@ -6607,7 +6603,9 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     problems.extend(diagnostics)
     for problem in problems:
         _observe_status_problem(problem)
-    notes = [render_status_problem(problem) for problem in merge_status_problems(problems)]
+    merged = merge_status_problems(problems)
+    notes = [render_status_problem(problem) for problem in merged]
+    hand_steps = tuple(render_status_problem(problem) for problem in merged if is_hand_step(problem))
     notes.extend(counts.problems)
     notes.extend(counts.peer_count_notes)
     detail_lines: tuple[str, ...] = ()
@@ -6619,7 +6617,7 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
             *_move_status_lines(moves.account_moves(journal), zone, account_config=account_config), *_routing_status_lines(journal, zone))
     return StatusReading(rows, tuple(notes), detail_lines, zone, now, tuple(represented_stderr), session_inputs,
                          claude_registry_unreadable=counts.claude_registry_unreadable,
-                         live_claude_accounts=local_sessions.live_claude_accounts)
+                         live_claude_accounts=local_sessions.live_claude_accounts, hand_steps=hand_steps)
 
 
 @dataclass

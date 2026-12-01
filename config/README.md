@@ -84,10 +84,18 @@ Recovery prefers a value that also passes the current setting's limit.
 With no usable value, it raises `conf.Unusable`.
 `ConfigRead.origin(key, convert)` distinguishes a usable live value, a recovered value and an unavailable value without a warning.
 
-`/tune` makes an approved value live on both machines.
-It commits the value on main and pulls main on the Mac.
+`/tune` and `/zone` make an approved value live on both machines at once.
+They do not push. The row waits for main: the next merge push adds it under
+the main push lock that the merge holds, and pulls main on the Mac. When no
+merge runs, the notes timer adds it. Main never moves under a running merge
+because of a Save.
 
 ## accounts.conf
+
+`trust.folders` lists the folders to trust in Claude homes.
+`accounts.py` reads the list before a trust or setup operation.
+Separate paths with a colon. Use absolute paths or paths that start with `~`.
+Leave the value empty for no folders.
 
 `login_sitting_first` sets the first sitting and its time zone offset.
 `login_sitting_interval_days` sets the number of days between sittings.
@@ -95,6 +103,27 @@ Each sitting selects the account with the earliest unreported login end.
 `login_safety_margin_days` sets the number of days before a login end that requires a safety reminder.
 Only the safety reminder can name more than one account.
 `login_card.error_days` and `login_card.warning_days` set the Logins card color limits.
+
+## session_retries.conf
+
+`registry_reads` counts the initial read and all retries.
+`registry_delay_seconds` sets the delay between reads.
+`scripts/message/session_records.py` reads both keys for each registry operation.
+
+## agent_notes.conf
+
+`job.interval_seconds` records the job interval. The systemd timer sets the schedule.
+`job.timeout_seconds` limits each job pass.
+The `parts.<part>.interval_seconds` and `parts.<part>.timeout_seconds` keys set each part's interval and time limit.
+The `mac_usage` keys set the Mac usage intervals.
+The `vault` and `watchdog` keys control the work inside those parts.
+The job reads the current settings on each pass.
+
+## herdr_upkeep.conf
+
+`job.interval_seconds` sets the minimum time after a successful run before the next run.
+`job.timeout_seconds` limits one upkeep run.
+`scripts/maintenance/herdr_upkeep.py` reads both keys on each pass.
 
 ## waits.conf
 
@@ -134,7 +163,9 @@ A registry write adds the first row of a section below that comment.
 `config/models.conf` is the shared registry on both machines; there is no
 local override file. `/default_models` and `/showrunner:effort` write the edit live at once,
 then publish a `config(models): …` commit containing only this path to origin.
-A publication that fails keeps the edit live; the notes timer publishes it later.
+While a merge runs, the edit does not publish: the merge push adds it to main.
+A publication that fails keeps the edit live; the notes timer publishes it later
+when no merge runs.
 The publisher fetches and fast-forwards, and replays all pending
 local row changes on a newer remote tip if a push races another writer (three
 tries). Repeating an interrupted edit finishes its publication, even when the
@@ -166,7 +197,7 @@ The per-call message uses `context_usage.conf`.
 Use `<tool>.<family>.<field>` for family settings and `<tool>.<setting>` for shared settings.
 Copy a block and change `<tool>` to add a CLI tool. Add a `.role` row only when its code reads one.
 `[assignments]` in `models.conf` selects the active family.
-`/default_models` publishes CLI rows through the `/tune` publisher.
+`/default_models` puts CLI rows on the `/tune` waiting list; the next merge push or the notes timer adds them to main.
 Each CLI Codex task can have a `.codex.service_tier` row. Select `inherit` to remove it.
 
 ## codex_daemon.conf

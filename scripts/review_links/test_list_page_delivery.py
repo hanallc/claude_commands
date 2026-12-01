@@ -23,6 +23,7 @@ from xml.etree import ElementTree
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import conf, file_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.user_zone import shown_time, user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result, sessions
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
@@ -30,18 +31,18 @@ from scripts.production import (change_routing, delivery_state, investigation, l
                                 session_pane, staff, the_list, unrouted_alert)
 from scripts.review_links import go_ledger, list_page, serve, staff_names
 from scripts.review_links import answer_sources, change_page, question_record
-from scripts.review_links import review_actions, review_items, send_hold
+from scripts.review_links import review_actions, review_events, review_items, review_page, send_hold
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
-                                                         without_scripts, load_tests as load_tests)
+                                                         without_scripts, AWAIT_STUDIO_FORM, load_tests as load_tests)
 
 
 class ListPageDeliveryTests(ListPageFixture):
     def test_delivery_park_omits_the_overdue_check(self) -> None:
         item = self.add("Publish the reviewed change", number=123, next_check=NOW - timedelta(hours=1))
         _ = the_list.park(MORTY.id, item.id, the_list.ParkUntilDelivered.DELIVERED, source="nate")
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         row = markup.split('data-number="123"', 1)[1].split("</tbody>", 1)[0]
         self.assertIn("Parked until delivered", row)
         self.assertNotIn("<small data-list-check>", row)
@@ -64,9 +65,9 @@ class ListPageDeliveryTests(ListPageFixture):
         first = self.add("First item", number=1)
         _ = self.add("Second item", number=2)
         root = self.root / "reviews"
-        initial = list_page.render(root, include_counts=False).decode()
+        initial = self.render_card_fixture(root, include_counts=False).decode()
         _ = staff.set_producer_top_item(MORTY.id, staff.TopItem(first.number))
-        fresh = list_page.render(root, include_counts=False).decode()
+        fresh = self.render_card_fixture(root, include_counts=False).decode()
         saved = list_page.action_state(MORTY.id, first, status=change_page.DeliveryStatus(root),
                                        top_priority=list_page.TopPriority.SHOWN, include_top_band=True)
         band = saved.get("top_band_html", "")
@@ -106,6 +107,55 @@ class ListPageDeliveryTests(ListPageFixture):
 '''.replace('MORTY', json.dumps(MORTY.id)).replace('BAND', json.dumps(band).replace('</', '<\\/'))
         steps = steps.replace('FRESH_PAGE', json.dumps(fresh).replace('</', '<\\/'))
         self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_change_repeated_feedback_sends_once_per_fresh_card(self) -> None:
+        with self.studio_linked_changes_fixture() as (item, page, status, deliveries):
+            key = 'sdlc/C1'
+            words = 'Make the window label clearer.'
+            browser = list_page.change_card_browser(status.root)
+            assert browser is not None
+
+            for _ in range(3):
+                change = review_page.read_linked_changes(status.root, {key}, staff.snapshot(), zone=user_zone())[key]
+                target = review_actions.read_linked_change_target(f'{MORTY.id}/{item.id}', change)
+                card = review_page.linked_change_fields(change, target, browser)
+                fields = {name: [value] for name, value in {**card, 'outcome': 'feedback', 'feedback': words}.items()}
+                result = review_page.submit_linked_change(status.root, browser, fields, status)
+                self.assertEqual(result.answer, 'feedback sent')
+                delivery = result.delivery
+                assert isinstance(delivery, (change_page.MessageDelivery, change_page.NoMessageDelivery))
+                _ = change_page.deliver_with_outcome(delivery, status)
+
+                retry = review_page.submit_linked_change(status.root, browser, fields, status)
+                self.assertEqual(retry.answer, 'feedback sent')
+                self.assertIsInstance(retry.delivery, change_page.NoMessageDelivery)
+
+            self.assertEqual(len(deliveries), 3)
+            self.assertEqual(len({delivery.attempt for delivery in deliveries}), 3)
+            self.assertTrue(all(delivery.recipients == (OWNER.id,) and words in delivery.message
+                                for delivery in deliveries))
+            row = change_page.answer_row(replace(page, rows=('C1',)), 'C1')
+            self.assertEqual([event.words for event in review_events.decode(row['Review log'])],
+                             ['feedback: ' + words] * 3)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_change_thumb_sends_your_words(self) -> None:
+        delivered = threading.Event()
+        with self.studio_linked_changes_fixture(delivery_finished=delivered) as (_, _page, _status, deliveries):
+            self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ await openChange(1);
+ const words=button(1,'not works').form.elements.feedback;
+ words.value='The window closes too soon.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ thumb(1,'not works').click();
+ await ready(()=>thumb(1,'not works').getAttribute('aria-pressed')==='true','Does not work');
+""")
+            self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
+            fault, = deliveries
+            self.assertIn('The window closes too soon.', fault.message)
+            self.assertEqual(fault.recipients, (OTHER.id, MORTY.id))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_mark_read_receipt_clears_the_unknown_save_line(self) -> None:
@@ -156,10 +206,11 @@ class ListPageDeliveryTests(ListPageFixture):
               patch.object(change_page, "send_to_staff", return_value="sent")):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
- row(2).querySelector('.list-toggle').click();
- const link=recordDetails(row(2)).querySelector('[data-list-linked-card]');
+ const detail=await openRow(row(2));
+ const link=detail.querySelector('[data-list-linked-card]');
  link.click();
  const form=()=>dialog.querySelector('[data-list-linked-overlay] [data-question-read]');
+ await until(form);
  const status=()=>form().querySelector('[data-send-status]');
  const original=form(),words='I will use that width.';
  const realFetch=window.fetch.bind(window);
@@ -184,6 +235,7 @@ class ListPageDeliveryTests(ListPageFixture):
  original.querySelector('[value="read"]').click();
  await reportReady;await paint();
  close();link.click();
+ await until(form);
  const reopened=form();
  check(dialog.open && reopened!==original && !original.isConnected,'Open a new dialog for the same item.');
  check(status().textContent===reviewSaveUnknown && reopened.elements.words.value===words,
@@ -198,11 +250,11 @@ class ListPageDeliveryTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_older_mark_read_receipt_keeps_a_newer_pending_or_refused_request(self) -> None:
         self.check_overlapping_mark_reads(r"""
- const first=linked();
+ const first=await linked();
  unknown(await send(first,'First words.'));
  await checkReports(1);
  close();
- const second=linked(),reply=await send(second,'Second words.');
+ const second=await linked(),reply=await send(second,'Second words.');
  check(second.dataset.sending && status(second).hidden,'The newer request is pending.');
  missing(reports[0].reply);
  await paint();
@@ -213,12 +265,12 @@ class ListPageDeliveryTests(ListPageFixture):
   'The newer refusal stays visible.');
  check(second.elements.words.value==='Second words.','The newer refusal keeps its words.');
  close();
- const third=linked();
+ const third=await linked();
  check(status(third).hidden && third.elements.words.value==='Second words.','A second close keeps the words and retires the old report.');
  unknown(await send(third,'Third words.'));
  await checkReports(2);
  close();
- const fourth=linked(),refuse=await send(fourth,'Fourth words.');
+ const fourth=await linked(),refuse=await send(fourth,'Fourth words.');
  refuse(Response.json({reason:'The fourth save was refused.'},{status:409}));
  await paint();
  reports[1].reply(Response.json({outcome:'saved',words_saved:true}));
@@ -230,11 +282,11 @@ class ListPageDeliveryTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_older_mark_read_receipt_keeps_newer_undo_and_edited_words(self) -> None:
         self.check_overlapping_mark_reads(r"""
- const first=linked();
+ const first=await linked();
  unknown(await send(first,'First words.'));
  await checkReports(1);
  close();
- const reopened=linked();
+ const reopened=await linked();
  edit(reopened,'Edited without sending.');
  reports[0].reply(Response.json({outcome:'saved',words_saved:true}));
  await paint();
@@ -243,7 +295,7 @@ class ListPageDeliveryTests(ListPageFixture):
  unknown(await send(reopened,'Another attempt.'));
  await checkReports(2);
  close();
- const newer=linked(),reply=await send(newer,'Undo these words.');
+ const newer=await linked(),reply=await send(newer,'Undo these words.');
  reply(Response.json({hold_state:reviewHeldUndone},{status:404}));
  await paint();
  const undone=status(newer).textContent;
@@ -349,8 +401,8 @@ class ListPageDeliveryTests(ListPageFixture):
               self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
- row(2).querySelector('.list-toggle').click();
- recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
+ const detail=await openRow(row(2));
+ detail.querySelector('[data-list-linked-card]').click();
  const overlay=dialog.querySelector('[data-list-linked-overlay] [data-list-item]');
  const form=()=>recordDetails(overlay).querySelector('[data-studio-question-card] [data-review-form]');
  await until(form);
@@ -415,8 +467,11 @@ class ListPageDeliveryTests(ListPageFixture):
                     send.reset_mock()
                     self.open_studio_review_fixture(origin)
                     self.studio_review_check(r"""
- const summary=()=>row(ITEM_NUMBER)?.querySelector('[data-list-review-summary]');
+ const item=row(ITEM_NUMBER);
+ await openRow(item);
+ const summary=()=>item.querySelector('[data-list-review-summary]');
  await until(()=>summary()?.textContent==='1 review for you' && summary().querySelector('a[data-list-review-card]'));
+ await paint();
 """.replace("ITEM_NUMBER", str(number)))
                     link = f"{row}.querySelector('[data-list-review-summary] a[data-list-review-card]')"
                     opened = False
@@ -446,6 +501,8 @@ class ListPageDeliveryTests(ListPageFixture):
  // A slow host can add the frame after the click returns.
  for(let wait=0;!form()&&wait<400;wait++) await new Promise(resolve=>setTimeout(resolve,25));
  const frame=dialog.querySelector('iframe');
+ if(!frame) throw new Error('The click did not open a Review iframe.');
+ if(!form()) await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
  check(dialog.open && form()?.querySelector('button[value="read"]'),'The card opens with Mark read.');
  const win=frame.contentWindow,request=win.fetch.bind(win),held=Promise.withResolvers();
  window.reviewCloseHold=held.promise;
@@ -520,14 +577,14 @@ class ListPageDeliveryTests(ListPageFixture):
         parking = the_list.ParkUntilDelivered.DELIVERED
         _ = the_list.park(MORTY.id, item.id, parking, source="morty")
         with patch.object(review_items, "read", return_value=[review]):
-            before = list_page.render(root, include_counts=False, status=status).decode()
+            before = self.render_card_fixture(root, include_counts=False, status=status).decode()
             pending = list_page.saved_action_state(MORTY.id, item.id, status=status).get("waiting_details_html", "")
             self.assertIn("Parked until delivered", pending)
             self.assertIn('value="unpark"', pending)
             self.assertNotIn(' hidden>Unpark', pending)
             self.assertIn('data-list-review-card="" aria-haspopup="dialog">C1</a>', pending)
             _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
-            after = list_page.render(root, include_counts=False, status=status).decode()
+            after = self.render_card_fixture(root, include_counts=False, status=status).decode()
             self.assertRegex(after, r'data-filter-value="needs-me"[^>]*data-filter-count="1"')
         setup = "<script>window.fetch=()=>Promise.reject(new Error('Fixture does not send requests'));</script>"
         self.browser_actions(before, setup, r"""<script>
@@ -576,7 +633,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=2)):
                     repaired = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.REPAIRED,
                                                 "next_step": instructions}, source="dwight")
-                page = list_page.render(root, include_counts=False, query="show=needs-me").decode()
+                page = self.render_card_fixture(root, include_counts=False, query="show=needs-me").decode()
                 self.assertIn(f'<strong>{native.title}</strong>', page)
                 self.assertIn('<h3>How to try</h3>', page[:page.index('</main>')])
                 self.assertIn(instructions, page[:page.index('</main>')])
@@ -624,11 +681,23 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 delivered = the_list.load(MORTY.id, item.id)
                 self.assertEqual((delivered.state, delivered.state_entered),
                                  (the_list.ItemState.DELIVERED, NOW + timedelta(minutes=4)))
-                self.assertEqual(delivered.next_step, "")
+                self.assertEqual(delivered.next_step, the_list.NOTHING_OPEN)
+                live = shown_time(NOW + timedelta(minutes=3), labeled=True)
+                pressed = shown_time(NOW + timedelta(minutes=4), labeled=True)
+                self.assertEqual(delivered.latest_status, f"Done.\nHow: {instructions}\nWhen: Live since {live}.\n"
+                                 + f"Proof: nate pressed Works on {pressed}.")
+                self.assertEqual(delivered.log[-1].what, the_list.FieldChange("Updated", {
+                    "state": the_list.ItemState.DELIVERED, "latest_status": delivered.latest_status,
+                    "next_step": the_list.NOTHING_OPEN}))
                 panel = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
-                self.assertEqual(panel.get("next_step_html"), "")
-                self.assertNotIn('<h3>Next step</h3>', panel.get("detail_html", ""))
-                done_page = list_page.render(root, include_counts=False, query="show=needs-me").decode()
+                self.assertEqual(panel.get("next_step_html"), "<p>Nothing is open.</p>")
+                detail = panel.get("detail_html", "")
+                self.assertIn('<div class="list-panel"><div><section class="list-done" data-list-done>'
+                              + '<p class="list-done-mark"><span>✓ Done</span></p>'
+                              + f'<p><span>How</span><span>{instructions}</span></p>', detail)
+                self.assertIn(f'<p><span>Proof</span><span>nate pressed Works on {pressed}.</span></p>', detail)
+                self.assertNotIn('class="list-field-latest_status"', detail)
+                done_page = self.render_card_fixture(root, include_counts=False, query="show=needs-me").decode()
                 row = re.search(r'<tbody data-list-item [^>]+data-number="'+str(destination.number)+r'"[^>]*>', done_page)
                 self.assertIsNotNone(row)
                 assert row is not None
@@ -742,7 +811,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             self.assertEqual(send.call_count, 1)
         saved = the_list.load(MORTY.id, item.id)
         self.assertEqual(the_list.feedback_requests(saved)[fields["request"]].state, "sent")
-        body = list_page.render(root, include_counts=False).decode()
+        body = self.render_card_fixture(root, include_counts=False).decode()
         self.assertIn("Feedback sent to dwight", without_role_colors(body))
 
     def test_studio_notice_retry_reports_saved_failure_when_the_sender_is_pending(self) -> None:
@@ -791,19 +860,19 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 closed = the_list.load(MORTY.id, item.id)
                 self.assertEqual(closed.state, the_list.ItemState.CLOSED)
                 reason = words if words.strip() else ""
-                self.assertEqual(closed.closing_words, reason or "Removed by nate on the Studio.")
+                self.assertEqual(closed.closing_words, reason or "Closed by nate on the Studio.")
                 self.assertEqual(sum(isinstance(entry.what, the_list.FieldChange) and entry.what.action == "Closed"
                                      for entry in closed.log), 1)
                 send.assert_not_called()
                 list_page.deliver(delivery)
-                expected = f"Studio: nate removed item {item.number}." + (f"\n\n{reason}" if reason else "")
+                expected = f"Studio: nate closed item {item.number}." + (f"\n\n{reason}" if reason else "")
                 self.assertEqual((send.call_args.args[0], send.call_args.args[2]), (MORTY.id, expected))
                 saved = the_list.load(MORTY.id, item.id)
                 if reason:
                     log = list_page.item_log(list_page.ListRecord(MORTY.id, saved), NOW, staff_names.read(), frozenset())
                     escaped = "Keep &lt;this&gt; &amp; that."
                     self.assertIn(f"<dt>Closing words</dt><dd><p>{escaped}</p>", log.markup)
-                    self.assertIn(f"<p>Studio: nate removed item {item.number}.</p><p> {escaped}</p>", log.markup)
+                    self.assertIn(f"<p>Studio: nate closed item {item.number}.</p><p> {escaped}</p>", log.markup)
                     self.assertNotIn("<this>", log.markup)
                 list_page.deliver(list_page.submit(root, urlencode(fields)))
                 send.assert_called_once()
@@ -969,7 +1038,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         list_page.deliver(second)
                         send.assert_called_once()
                     self.assertEqual(list_page.saved_action_state(MORTY.id, item.id, status=status)["waiting_for_answer"], "false")
-                    markup = without_scripts(list_page.render(root, include_counts=False, status=status).decode())
+                    markup = without_scripts(self.render_card_fixture(root, include_counts=False, status=status).decode())
                     self.assertRegex(markup, r'<tbody data-list-item[^>]*data-waiting-for-answer="false"[^>]*">')
                     sections: dict[str, str] = {
                         match.group(1): match.group(2)
@@ -1004,7 +1073,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 assert isinstance(sending.owner, delivery_state.QuestionSendOwner)
                 change_page.publish_question_attempt(path, replace(sending, owner=replace(sending.owner, job_id="damaged")))
             self.assertEqual(list_page.saved_action_state(MORTY.id, item.id, status=reopened)["waiting_for_answer"], "false")
-            body = without_scripts(list_page.render(root, include_counts=False, status=reopened).decode())
+            body = without_scripts(self.render_card_fixture(root, include_counts=False, status=reopened).decode())
             self.assertIn("Which check finished?", body)
             self.assertNotIn("Question not delivered.", body)
             self.assertNotIn('value="resend-Q1"', body)
@@ -1124,7 +1193,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         words = "Which check passed?"
         def form(identity: str, *, full_page: bool = False) -> tuple[dict[str, str], str]:
             current = the_list.load(MORTY.id, identity)
-            markup = (list_page.render(root, include_counts=False, status=status).decode() if full_page else
+            markup = (self.render_card_fixture(root, include_counts=False, status=status).decode() if full_page else
                       list_page.action_state(MORTY.id, current, status=status, include_detail=True).get("detail_html", ""))
             feedback = markup.split('<form method="post" data-feedback-form onsubmit="return false">', 1)[1].split('</form>', 1)[0]
             fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', feedback))
@@ -1151,7 +1220,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             submission = list_page.submit(root, urlencode(new_form), status)
         saved = the_list.load(MORTY.id, item.id).questions[0]
         self.assertEqual(saved.recipient, question_record.KeeperForUnavailableProducer(MORTY.id, DWIGHT.id))
-        markup = without_scripts(list_page.render(root, include_counts=False, status=status).decode())
+        markup = without_scripts(self.render_card_fixture(root, include_counts=False, status=status).decode())
         self.assertIn(words, markup)
         note_match = re.search(r'<p data-waiting-note(?: hidden)?>(.*?)</p>', markup)
         assert note_match is not None
@@ -1216,7 +1285,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             restarted = change_page.DeliveryStatus(root)
             change_page.recover_review_messages(restarted)
             list_page.deliver(list_page.submit(root, urlencode(fields), restarted))
-        markup = without_scripts(list_page.render(root, include_counts=False).decode())
+        markup = without_scripts(self.render_card_fixture(root, include_counts=False).decode())
         self.assertIn('data-waiting-for-answer="true"', markup)
         self.assertNotIn('value="resend-Q1"', markup)
         self.assertEqual(len(transport.calls), 1)
@@ -1300,7 +1369,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     waiting_html = saved.get("waiting_details_html", "")
                     self.assertIn(note, without_role_colors(waiting_html))
                     self.assertRegex(waiting_html, r'data-color-text="role.producer"[^>]*>morty</span> will answer.')
-                body = without_scripts(list_page.render(root, include_counts=False, status=status).decode())
+                body = without_scripts(self.render_card_fixture(root, include_counts=False, status=status).decode())
                 self.assertIn(f'data-key="{MORTY.id}/{item.id}"', body)
                 self.assertNotIn('value="resend-Q1"', body)
 
@@ -1317,7 +1386,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_clears_only_the_sent_draft_after_a_panel_refresh(self) -> None:
         _ = self.add("Check the item after a refresh", number=1)
-        markup = list_page.render(self.root / "reviews", include_counts=False).decode()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         markup = markup.replace("function applyListSnapshot(fresh){",
             "window.applyListSnapshot=applyListSnapshot;\nfunction applyListSnapshot(fresh){", 1)
         for action, readonly, edit_after in (
@@ -1383,11 +1452,13 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.open_studio_review_fixture(origin, "?show=answers")
                 self.assertIs(self.studio_evaluate(f'!{row}.hidden'), True)
                 self.studio_click(f'{row}.querySelector(".list-toggle")')
+                self.studio_wait(form)
                 self.studio_click(f'{form}.querySelector(\'[value="read"]\')')
                 self.studio_wait(f'{row}.dataset.unreadAnswer==="false" && {row}.hidden')
                 link = urlencode({"show": "needs-me", "item": f"{MORTY.id}/{item.id}", "reveal": "1"})
                 self.open_studio_review_fixture(origin, "?" + link)
                 self.assertIs(self.studio_evaluate(f'!{row}.hidden && recordIsOpen({row})'), True)
+                self.studio_wait(form)
                 self.assertIs(self.studio_evaluate(f'!{form}.querySelector(\'[value="works"]\').disabled'), True)
                 _ = self.studio_evaluate(f"""{form}.elements.words.value='Two choices are still missing.';
  {form}.elements.words.dispatchEvent(new Event('input'));""")
@@ -1433,6 +1504,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
               self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin, "?show=all")
             self.studio_click(f'{row}.querySelector(".list-toggle")')
+            # An opened row reads its details from the server, so the test waits for the loaded form.
+            self.studio_wait(f'recordDetails({row}).querySelector(\'[value="not works"]\')')
             result = self.studio_evaluate(f'''(async()=>{{
  const item=()=>{row};
  const button=recordDetails(item()).querySelector('[value="not works"]');
@@ -1667,7 +1740,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         feedback_url = "https://example.test/feedback"
         item = self.file_repaired_report("Fix the menu", f"Try {repair_url}.")
         root = self.root / "reviews"
-        body = list_page.render(root, include_counts=False).decode()
+        body = self.render_card_fixture(root, include_counts=False).decode()
         row = body.split('<tr class="list-row">', 1)[1].split("</tr>", 1)[0]
         self.assertIn(f"Try {repair_url}.", row)
         self.assertNotIn("<a ", row)
@@ -1863,7 +1936,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 (async()=>{
  const row=document.querySelector('[data-number="ITEM_NUMBER"]');
  row.querySelector('.list-toggle').click();
- const form=recordDetails(row).querySelector('[data-feedback-form]');
+ const form=await STUDIO_FORM(row);
  const button=form.querySelector('[value="not works"]'),words=form.elements.words;
  const actualFetch=window.fetch,postedHolds=[];
  let result;
@@ -1896,11 +1969,14 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
   throw new Error('Both lost responses must refer to the same hold.');
  button.click();
  await settled();
+ const stored=()=>Object.keys(sessionStorage).some(key=>key.includes('/list-not-fixed-v1/'));
+ // A pending read during a slow release shows the saved repair, and the page ends the delivery in the background.
+ const deadline=performance.now()+WAIT_SECONDS*1000;
+ while((!result || stored()) && performance.now()<deadline) await new Promise(resolve=>setTimeout(resolve,50));
  const current=document.querySelector('[data-number="ITEM_NUMBER"]');
- const stored=Object.keys(sessionStorage).some(key=>key.includes('/list-not-fixed-v1/'));
- return {posts:postedHolds.length,receipt:result?.not_fixed_receipt?.state,state:current.dataset.state,stored};
+ return {posts:postedHolds.length,receipt:result?.not_fixed_receipt?.state,state:current.dataset.state,stored:stored()};
 })()
-""".replace("ITEM_NUMBER", str(item.number)).replace("UNDO_SECONDS", str(undo_seconds))
+""".replace("STUDIO_FORM", AWAIT_STUDIO_FORM).replace("ITEM_NUMBER", str(item.number)).replace("UNDO_SECONDS", str(undo_seconds))
         script = script.replace("WAIT_SECONDS", str(wait_seconds))
         with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -1914,8 +1990,9 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             chrome = self.chrome()
             try:
                 chrome.navigate(f"http://127.0.0.1:{server.server_port}{list_page.PAGE_PATH}")
+                # The script has three waits of up to wait_seconds; each one fails with its own words first.
                 reply = chrome.command("Runtime.evaluate", {"expression": script, "awaitPromise": True,
-                                       "returnByValue": True}, chrome.session)
+                                       "returnByValue": True}, chrome.session, timeout=3 * wait_seconds + 5)
                 self.assertNotIn("exceptionDetails", reply)
                 self.assertEqual(cast(dict[str, object], reply["result"])["value"],
                                  {"posts": 2, "receipt": "delivered", "state": "Working", "stored": False})
@@ -2005,7 +2082,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
     def test_list_not_fixed_keeps_the_draft_until_delivery_is_confirmed(self) -> None:
         repaired = self.file_repaired_report("Fix the menu")
         root = self.root / "reviews"
-        before = list_page.render(root, include_counts=False).decode()
+        before = self.render_card_fixture(root, include_counts=False).decode()
         words = "The last choice is missing."
         _ = list_page.submit(root, urlencode(self.fields(repaired, "not works", words=words)))
         saved = list_page.saved_action_state(MORTY.id, "L1", include_detail=True)
@@ -2151,7 +2228,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             with (self.subTest(state=feedback.state, action=feedback.action, alerted_to=feedback.alerted_to),
                   patch.object(the_list, "feedback_notice_time", return_value=NOW),
                   patch.object(the_list, "feedback_requests", return_value={feedback.request: feedback})):
-                body = list_page.render(self.root / "reviews").decode()
+                body = self.render_card_fixture(self.root / "reviews").decode()
                 cell = body.split('<td data-label="Update">', 1)[1].split('</td>', 1)[0]
                 notice = ElementTree.fromstring('<root>' + cell + '</root>').find('small')
                 if text is None:
@@ -2428,7 +2505,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             for action, extra, words in (
                     ("park", {"until": "2026-12-03"}, "Studio: nate parked item 106 until 2026-12-03."),
                     ("tell", {"words": "Explain this simply.\nKeep these words."}, "Explain this simply.\nKeep these words."),
-                    ("remove", {}, "Studio: nate removed item 106.")):
+                    ("remove", {}, "Studio: nate closed item 106.")):
                 with self.subTest(action=action):
                     fields = self.fields(item, action, **extra)
                     delivery = list_page.submit(root, urlencode(fields))
@@ -2441,7 +2518,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         self.assertEqual(item.log[-1].what, the_list.MarkedRead())
                     self.assertEqual(item.log[-2 if action == "tell" else -1].what, feedback)
                     self.assertEqual(the_list.feedback_notice_time(item), NOW)
-                    body = list_page.render(root).decode()
+                    body = self.render_card_fixture(root).decode()
                     if action == "remove":
                         self.assertNotIn(f'data-key="{MORTY.id}/{item.id}"', body)
                     else:
@@ -2458,7 +2535,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     self.assertEqual(send.call_args.args[2], expected)
                     item = the_list.load(MORTY.id, item.id)
                     if action != "remove":
-                        body = list_page.render(root).decode()
+                        body = self.render_card_fixture(root).decode()
                         update = body.split('<td data-label="Update">', 1)[1].split('</td>', 1)[0]
                         self.assertNotIn('<small>', update)
                         log = body.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]

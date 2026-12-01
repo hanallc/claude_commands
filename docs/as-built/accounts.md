@@ -46,9 +46,10 @@ The agent-notes job runs these parts in separate processes:
 9. Vault commits.
 
 `scripts/maintenance/agent_notes_job.py` owns that job.
-`config/agent_notes.toml` supplies its schedules and process limits.
+`config/agent_notes.conf` supplies its schedules and process limits.
 An invalid schedule block fails its part. The other due parts still run.
-Herdr producer recovery, layout saves, and detection rules belong to herdr-upkeep, with `config/herdr_upkeep.toml`.
+Herdr upkeep handles producer recovery, layout saves and detection rules.
+It reads its interval and process limit from `config/herdr_upkeep.conf`.
 Neither job collects recovery snapshots or a desktop session note.
 
 ## Producer folder sizes
@@ -101,7 +102,8 @@ The expiry template needs a current approval and uses the approved text without 
 
 The `Part.LOGINS` timer part calls `login_sittings.run` in its own child process.
 It runs in parallel with the other independent parts.
-`parts.logins` in `config/agent_notes.toml` sets a 120-second interval and a 45-second process limit.
+In `config/agent_notes.conf`, `parts.logins.interval_seconds` sets a 120-second interval.
+`parts.logins.timeout_seconds` sets a 45-second process limit.
 The argument-free `agent_notes.main` path does not call this reminder.
 The Mac usage refresher does not call this reminder.
 The module sends only on `login_sitting_machine`.
@@ -341,7 +343,9 @@ The timer records its rule's account and threshold apart from its initiator.
 Each batch file has one writer. The parent can record a launch failure only after a confirmed refusal.
 The child adopts the same file and keeps the roster and earlier results.
 Each write replaces the file atomically. A failed write logs one line and the move continues.
-The writer prunes after it saves the end mark. It keeps unended batches and the three newest end marks.
+No age or count limit removes an ended batch. It stays until nate clears it on the Accounts page.
+`moves.clear_moves()` removes one ended batch, or every ended batch. It refuses a running batch with `ActiveMoveNotCleared`.
+An interrupted batch has no live writer, so it is ended and can be cleared.
 If an unended batch loses its writer, unfinished members show as interrupted.
 The Accounts page starts a standard hand move of one failed member to its recorded destination.
 The retry uses the same queue and wait limit as a hand move from a terminal.
@@ -649,7 +653,7 @@ A refresh that clears the flag reports `notes refreshed; workers-back notice sen
 The flag survives state reloads and suppresses repeated ON notices during the same episode.
 `agent-notes.timer` starts `agent-notes.service` 30 seconds after the preceding service finishes, with one-second timer accuracy.
 `scripts/maintenance/agent_notes_job.py` runs its quota part after the notes part.
-`config/agent_notes.toml` sets the quota and notes intervals to 120 seconds.
+`config/agent_notes.conf` sets the quota and notes intervals to 120 seconds.
 Normal recovery takes about two to three minutes plus reading, restoration, and broadcast time.
 This interval is not a fixed reset-to-notice deadline; stale readings, failed moves, or interrupted jobs can delay OFF.
 Pane workers move under their dispatch lock with fresh pane evidence.
@@ -910,7 +914,7 @@ The Roles table has one row per role.
 It shows the selected account for each role.
 Each role has a color swatch and a line of its busy sessions over the last 24 hours.
 `scripts/accounts/role_activity.py` keeps those samples: the time and the busy count of each role.
-`role_activity.sample_now()` records one sample from the stored-usage status read, and the file keeps 24 hours.
+`role_activity.sample()` records one sample from the notes job's stored-usage status read, and the file keeps 24 hours.
 A gap longer than `role_activity.SAMPLE_GAP` (10 minutes) breaks the line. The notes job samples about every 2 minutes.
 The count columns are busy, idle and total. Each shows the total for the role across all accounts.
 A warning icon after the total names the paused and exited sessions of the role.
@@ -953,7 +957,7 @@ Configured accounts and role groups have a color swatch on the console Accounts 
 The swatch opens a color chooser with Try, Save, and Cancel.
 Try changes every label and swatch of that key locally without a request.
 Cancel or Escape restores the saved color.
-Save publishes the color through this checkout's `scripts/lib/tune.py` and refreshes the board.
+Save makes the color live through this checkout's `scripts/lib/tune.py` and refreshes the board; the row waits for main.
 Save records the value and its order in the settings journal before it writes the live value.
 Natedev issues the orders from a persistent counter. The published commit carries them in `config/settings-orders.json`.
 Each pull holds the journal lock from the ancestry check through restore.
@@ -1223,3 +1227,20 @@ It prints the account and estimated expiry in the user's zone.
 The relay child holds `CLAUDE_CODE_OAUTH_TOKEN` in its environment.
 Any process that runs as the same user can read the variable.
 The relay has used this design since 2026-10-01.
+
+## Account faults
+
+`StatusReading.hand_steps` holds the notes whose cause kind is in `accounts.HAND_STEP_KINDS`: a login, a sign-in, a home or an account note.
+Every other note is a fault. The Accounts page shows only the hand steps.
+The notes job uses its one stored-usage status read for the Roles samples and for `account_faults.run()`.
+Only natedev runs the fault watch, because the List lives there.
+`account_faults.fault_key()` keeps the words of a note and replaces each number with `#`.
+`~/.local/state/accounts/account_faults.json` holds the time of the last pass (`checked`).
+It also holds each fault key with its first time, last time, read count, filed flag and bug number.
+A fault that goes away before `fault_bug.after_minutes` (`config/accounts.conf`, 10) leaves the file and makes no bug.
+A fault that stays makes one List bug: owner and producer brain, kept by morty, tag `fault:<10 hex of the key hash>`.
+Its evidence line is `<count> reads, first <time>, last <time>: <note>`. Each later read of the fault rewrites that line.
+A closed bug and the same fault again start a new hold. The new bug is related to the closed one.
+A note that names the Mac makes no fault while `mac_idle.mac_off_on_purpose()` is true.
+`account_faults.active()` gives the faults whose last time equals `checked`, for the Accounts page Active faults dialog.
+The page reads only this file and the List titles. It does not read the Mac setting.

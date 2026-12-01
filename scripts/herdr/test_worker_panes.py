@@ -36,6 +36,7 @@ from scripts.agents.stop_results import SourceReleased
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_session, fixture_worker
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import models_registry, process_start, unit_runs
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.message import sessions
 from scripts.whoami import quota_state
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -141,6 +142,7 @@ class PaneWorld(herdr.Herdr):
         """Install shared accounts, configuration, and process facts."""
         config = test.root / "conf"
         config.mkdir()
+        write_session_retries_fixture(config)
         write_text_atomic(config / "direct.conf", "# range: 0.1..0.9\nworker_split_ratio=0.667\n"
                           + "# whole: 1..\nunit_compact_above_tokens=43000\n"
                           + "# range: 1..1800\nworker_compact_seconds=300\n"

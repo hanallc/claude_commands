@@ -46,6 +46,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.git_test_support import fixture_git_environment as shared_fixture_git_environment
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.unit_runs_test_support import bind_private_run_roots
 from scripts.lint.memory_test_support import write_config_fixture
@@ -517,6 +518,7 @@ review_links_directory=RENAME_FIXTURE/review-links
 def shutdown_fixture_configuration(root: Path) -> dict[str, str]:
     """Supply fixed settings to the shared repository fixtures."""
     root.mkdir(parents=True, exist_ok=True)
+    write_session_retries_fixture(root)
     for stem, content in SHUTDOWN_FIXTURE_SETTINGS.items():
         destination = root / f"{stem}.conf"
         if not destination.exists():
@@ -2246,7 +2248,7 @@ class RetireUnitTests(ShutdownRepositoryFixture):
             return subprocess.CompletedProcess(argv, code, output.getvalue(), errors.getvalue())
 
         def request(argv: list[str], *, input: str, timeout: float, **_options: object) -> subprocess.CompletedProcess[str]:
-            self.assertEqual(argv[:4], ["ssh", "-o", "BatchMode=yes", "natedev"])
+            self.assertEqual(argv[:6], ["ssh", "-o", "BatchMode=yes", "-o", "Compression=yes", "natedev"])
             self.assertEqual(timeout, 10.0 if short_timeout else 20.0)
             reply = authority_reply(argv, input)
             self.assertEqual(reply.returncode, 0, reply.stderr)
@@ -4418,7 +4420,8 @@ fi
                 staff_file = os.environ["STAFF_FILE"]
 
                 def receiver_ssh(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-                    if args[:4] == ["ssh", "-o", "BatchMode=yes", "natedev"] and "staff.py show" in args[-1]:
+                    owner = ["ssh", "-o", "BatchMode=yes", "-o", "Compression=yes", "natedev"]
+                    if args[:6] == owner and "staff.py show" in args[-1]:
                         with mock.patch.dict(os.environ, {"STAFF_FILE": staff_file}):
                             with redirect_stdout(io.StringIO()) as reply:
                                 status = staff.main(["show", "--snapshot", "--json"])
@@ -5398,7 +5401,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
             self.assertIn("| C20 | Kept change |", content)
             recovered = list(folder.glob(source.name + ".backup-*"))
             if action == "join":
-                self.assertIn("| C21 | Joined change |", content)
+                self.assertIn("| C1 | Joined change |", content)
                 self.assertEqual([path.read_text() for path in recovered], [before])
             else:
                 self.assertEqual(recovered, [])
@@ -5406,7 +5409,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
             self.assertEqual(change_review.list_path(self.doc, record=record), target)
             rows = change_review.append_rows(target, pictured_changes([change_review.Visible("Next", "Read", "See")]),
                                              change_review.today(), "", self.doc, record=record)
-            self.assertEqual([change_review.row_id(row) for row in rows], ["C22" if action == "join" else "C21"])
+            self.assertEqual([change_review.row_id(row) for row in rows], ["C21"])
 
     def test_taken_staff_name_refuses_before_sources_change(self) -> None:
         _ = fixture_member("showrunner", name=NEW)

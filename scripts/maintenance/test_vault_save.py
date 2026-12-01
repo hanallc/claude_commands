@@ -18,32 +18,28 @@ from uuid import uuid4
 
 from scripts.lib import land_main
 from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.maintenance import vault_commit, vault_save
 from scripts.maintenance.settings import Part
 
 
 def job_config_fixture() -> str:
     parts = "".join(
-        f"[parts.{part.value}]\ninterval_seconds = 120\ntimeout_seconds = 60\n"
+        f"parts.{part.value}.interval_seconds=120\nparts.{part.value}.timeout_seconds=60\n"
         for part in Part if part not in (Part.LOGINS, Part.VAULT_SAVE)
     )
-    return """[job]
-interval_seconds = 120
-timeout_seconds = 120
-[parts.logins]
-interval_seconds = 120
-timeout_seconds = 45
-[parts.vault_save]
-interval_seconds = 180
-timeout_seconds = 30
-[vault]
-git_seconds = 8
-named_paths = 4
-[watchdog]
-dispatch_seconds = 5
-recovery_seconds = 20
-pass_dispatch_seconds = 10
-result_seconds = 25
+    return """job.interval_seconds=120
+job.timeout_seconds=120
+parts.logins.interval_seconds=120
+parts.logins.timeout_seconds=45
+parts.vault_save.interval_seconds=180
+parts.vault_save.timeout_seconds=30
+vault.git_seconds=8
+vault.named_paths=4
+watchdog.dispatch_seconds=5
+watchdog.recovery_seconds=20
+watchdog.pass_dispatch_seconds=10
+watchdog.result_seconds=25
 """ + parts
 
 
@@ -60,12 +56,10 @@ class VaultSaveTests(unittest.TestCase):
         self.origin = root / "origin"
         self.vault.mkdir(parents=True)
         self.origin.mkdir()
-        config = root / "agent_notes.toml"
-        _ = config.write_text(job_config_fixture())
+        _ = write_config_fixture(root / "agent_notes.conf", job_config_fixture())
         _ = (root / "main_push_lock.conf").write_text("# whole: 1..\nrecord_days=1\n")
         self.enterContext(patch.dict(os.environ, {
             **fixture_git_environment(root),
-            "AGENT_NOTES_JOB_CONFIG": str(config),
             "CONF_DIR": str(root),
         }, clear=True))
         _ = self.git("init", "-q", "-b", "main")
@@ -185,16 +179,69 @@ class VaultSaveTests(unittest.TestCase):
         self.mark_first_save_published()
         names = {"new/nested/note [x].MD", "new/nested/note\rline.txt", "new/nested/note\nline.txt",
                  "issues/question-one.md",
-                 "change-review/list.md.backup-20261103T014920761519", "new/nested/Cargo.lock"}
+                 "change-review/list.md.backup-20261103T014920761519", "new/nested/Cargo.lock",
+                 "new/page.CSS", "new/table.tsv", "new/fix.patch"}
         for name in names:
             self.write(name, "Save this text.\n")
         (self.vault / "remove.md").unlink()
-        self.write("new/nested/note.md.backup-latest", "Outside the text rule.\n")
+        for outside in ("new/nested/note.md.backup-latest", "new/shot.png", "new/cache.pyc", "new/uv.lock",
+                        "new/log.gz", "new/note.bak"):
+            self.write(outside, "Outside the text rule.\n")
         code, output, errors = self.command()
         self.assertEqual(code, 0, errors)
-        self.assertIn("Saved 7 paths", output)
+        self.assertIn("Saved 10 paths", output)
         changed = self.git_output("diff", "--name-only", "-z", "HEAD^", "HEAD").split(b"\0")[:-1]
         self.assertEqual(set(map(os.fsdecode, changed)), names | {"remove.md"})
+
+    def test_vault_save_names_at_most_one_batch_of_paths_in_each_git_call(self) -> None:
+        self.mark_first_save_published()
+        names = {f"notes/note {index}.md" for index in range(4)} | {"remove.md"}
+        for name in names - {"remove.md"}:
+            self.write(name, "Save this note.\n")
+        (self.vault / "remove.md").unlink()
+        base = self.git("rev-parse", "HEAD")
+        sizes: list[int] = []
+        with_paths = vault_save.with_paths
+
+        def record(vault: Path, paths: list[str], *args: str, env: dict[str, str] | None = None) -> None:
+            sizes.append(len(paths))
+            with_paths(vault, paths, *args, env=env)
+
+        with patch.object(vault_save, "PATH_BATCH", 2), patch.object(vault_save, "with_paths", side_effect=record):
+            code, output, errors = self.command()
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(sizes, [2, 2, 2, 2, 1])
+        head = self.git("rev-parse", "HEAD")
+        self.assertIn(f"Saved 5 paths in 3 commits ending at {head}.", output)
+        self.assertEqual(self.git("log", "--format=%s", f"{base}..HEAD").splitlines(), [vault_save.SUBJECT] * 3)
+        changed = self.git_output("diff", "--name-only", "-z", base, "HEAD").split(b"\0")[:-1]
+        self.assertEqual(set(map(os.fsdecode, changed)), names)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_first_save_stages_each_batch_and_checks_every_blob(self) -> None:
+        names = {f"notes/note {index}.md" for index in range(4)}
+        for name in names:
+            self.write(name, "Save this note.\n")
+        (self.vault / "remove.md").unlink()
+        adds: list[int] = []
+        with_paths = vault_save.with_paths
+
+        def record(vault: Path, paths: list[str], *args: str, env: dict[str, str] | None = None) -> None:
+            if args[0] == "add":
+                adds.append(len(paths))
+            with_paths(vault, paths, *args, env=env)
+
+        with patch.object(vault_save, "PATH_BATCH", 2), patch.object(vault_save, "with_paths", side_effect=record):
+            digest = self.scan()
+            self.assertEqual(adds, [2, 2, 1])
+            code, _, errors = self.command("first-save", "commit", digest)
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(adds, [2, 2, 1, 2, 2, 1])
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.git("rev-parse", "main", repo=self.origin))
+        self.assertEqual(self.git("diff", "--name-only", "HEAD"), "")
+        self.assertEqual(self.git("ls-tree", "HEAD", "remove.md"), "")
+        for name in names:
+            self.assertEqual(self.git("show", f"HEAD:{name}"), "Save this note.")
 
     def test_vault_save_passes_fsync_on_the_commit_command(self) -> None:
         self.mark_first_save_published()

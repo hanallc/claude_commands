@@ -875,7 +875,8 @@ def natedev_counts(path: Path, tree: str) -> dict[str, ModuleCounts]:
     """Read the last measured attempt per module in a recorded full run."""
     counts: dict[str, ModuleCounts] = {}
     found = False
-    for row in store.locked_rows(path):
+    # The natedev month file holds many GB: read it one line at a time, and decode only rows of this tree.
+    for row in store.streamed_rows(path, lambda line: tree.encode() in line):
         if (row.get('kind'), row.get('host'), row.get('tree'), row.get('selection'),
                 row.get('dirty'), row.get('aborted')) != ('gate_run', 'natedev', tree, 'full', False, False):
             continue
