@@ -91,6 +91,15 @@ def without_scripts(markup: str) -> str:
     return re.sub(r'<script\b[^>]*>.*?</script>', '', markup, flags=re.DOTALL)
 
 
+FIXTURE_ETA = "Nov 16 15:00 EST"
+
+
+def linked_rows(section: ElementTree.Element) -> list[tuple[str, ...]]:
+    """Read each linked item row as its item, on main, ETA and state cells."""
+    return [tuple(''.join(cell.itertext()) for cell in list(row)[:4])
+            for row in section.findall('ul/li') if row.get('data-link-head') is None]
+
+
 AWAIT_STUDIO_FORM = r"""(row=>new Promise((resolve,reject)=>{
  const observer=new MutationObserver(ready);
  const timer=setTimeout(()=>{observer.disconnect();reject(new Error('The item form did not load.'));},6000);
@@ -1000,7 +1009,7 @@ window.fetch=async (path,options={})=>{
  filter('406');
  await until(()=>!row(406).hidden);
  row(406).querySelector('.list-toggle').click();
- await until(()=>recordDetails(row(406)).querySelector('form'));
+ await until(()=>recordDetails(row(406)).querySelector('[data-feedback-form]'));
  row(406).querySelector('.list-toggle').click();
  filter('512');
  await until(()=>row(406).hidden && !row(512).hidden);
@@ -1008,7 +1017,7 @@ window.fetch=async (path,options={})=>{
  check(match?.closest('[data-list-item]')===row(406) && row(406).hidden && match.hidden,
   'The text selector picks the hidden detail of item 406.');
  const checkRemove=detail=>{
-  const button=detail.querySelector('button');
+  const button=detail.querySelector('[data-feedback-form] button');
   check(button.value==='remove','The first detail button is Remove.');
   let clicks=0,submits=0,cancelled=false;
   button.addEventListener('click',()=>clicks++);
@@ -1022,7 +1031,7 @@ window.fetch=async (path,options={})=>{
  };
  checkRemove(match);
  row(512).querySelector('.list-toggle').click();
- await until(()=>recordDetails(row(512)).querySelector('form'));
+ await until(()=>recordDetails(row(512)).querySelector('[data-feedback-form]'));
  row(512).querySelector('.list-toggle').click();
  const collapsed=row(512).querySelector('[data-detail]');
  check(!row(512).hidden && collapsed.hidden,'The matching item is visible with its detail closed.');
@@ -1142,7 +1151,7 @@ if(example.filterOn){
             # The save has no visible edit, so only the save holds the reload.
             short = markup.replace('data-request-timeout-seconds="15"', 'data-request-timeout-seconds="5"', 1)
             self.assertNotEqual(short, markup)
-            save = (f"const form=recordDetails({row}).querySelector('form');"
+            save = (f"const form=recordDetails({row}).querySelector('[data-feedback-form]');"
                     + "form.requestSubmit(form.querySelector('[value=\"read\"]'));")
             self.assertEqual(newer_script_reload_results(
                 short, newer=newer, place=place, placed=opened, start=CONTROL_SAVE_TIMEOUT+save,
@@ -1424,8 +1433,9 @@ if(example.filterOn){
         parsed = ElementTree.fromstring('<section>' + section.replace(' data-list-linked-card ', ' data-list-linked-card="" ')
                                         + '</section>')
         self.assertEqual(parsed.findtext('h3'), 'Linked items · 1 of 3 closed')
-        self.assertEqual([(row.findtext('a') or row.text, row.findtext('span')) for row in parsed.findall('ul/li')], [
-            ('#406 not found', None), ('#512 Close this check', 'Closed'), ('#713 Check the notice', 'Working'),
+        self.assertEqual(linked_rows(parsed), [
+            ('#406 not found', 'not yet', '—', ''), ('#512 Close this check', '—', '—', 'Closed'),
+            ('#713 Check the notice', 'not yet', FIXTURE_ETA, 'Working'),
         ])
 
     def test_studio_lists_linked_items_with_states_and_missing_records(self) -> None:
@@ -1450,21 +1460,25 @@ if(example.filterOn){
         parsed = ElementTree.fromstring('<section>' + section.replace(' data-list-linked-card ', ' data-list-linked-card="" ')
                                         + '</section>')
         self.assertEqual(parsed.findtext('h3'), 'Linked items · 1 of 6 closed')
-        rows = parsed.findall('ul/li')
-        self.assertEqual([(row.findtext('a') or row.text, row.findtext('span')) for row in rows], [
-            ('#210 Close this check', 'Closed'), ('#406 not found', None), ('#413 Check <this> & that', 'Working'),
-            ('#414 Check the dependency', 'Blocked'), ('#464 Ask for a decision', 'Waiting for nate'),
-            ('#467 Publish the result', 'Delivered'),
+        self.assertEqual(linked_rows(parsed), [
+            ('#210 Close this check', '—', '—', 'Closed'), ('#406 not found', 'not yet', '—', ''),
+            ('#413 Check <this> & that', 'not yet', FIXTURE_ETA, 'Working'),
+            ('#414 Check the dependency', 'not yet', FIXTURE_ETA, 'Blocked'),
+            ('#464 Ask for a decision', 'not yet', FIXTURE_ETA, 'Waiting for nate'),
+            ('#467 Publish the result', 'on main', '—', 'Delivered'),
         ])
-        anchors = parsed.findall('ul/li/a')
+        head = parsed.find('ul/li[@data-link-head]')
+        assert head is not None
+        self.assertEqual([''.join(cell.itertext()) for cell in head], ['Item', 'On main', 'ETA', 'State', 'Order', ''])
+        anchors = parsed.findall('ul/li/span/a')
         self.assertTrue(all(anchor.attrib.get('aria-haspopup') == 'dialog' for anchor in anchors))
         numbers = (210, 406, 413, 414, 464, 467)
-        self.assertEqual([(button.attrib['aria-label'], button.text) for button in parsed.findall('ul/li/button')],
+        self.assertEqual([(button.attrib['aria-label'], button.text) for button in parsed.findall('ul/li/span/button')],
                          [(f'Unlink #{number}', 'Unlink') for number in numbers])
         self.assertEqual([anchor.attrib['href'] for anchor in anchors], [
             list_page.item_link(MORTY.id, number) + ('&reveal=1' if number == 210 else '') for number in numbers
         ])
-        for number, badge in zip((210, 413, 414, 464, 467), parsed.findall('ul/li/span'), strict=True):
+        for number, badge in zip((210, 413, 414, 464, 467), parsed.findall('ul/li/span/span[@class]'), strict=True):
             row = markup.split(f'data-number="{number}"', 1)[1].split('</tr>', 1)[0]
             self.assertIn(ElementTree.tostring(badge, encoding='unicode'), row)
 
@@ -1511,7 +1525,7 @@ if(example.filterOn){
  const opened=()=>dialog.querySelector('[data-list-item]');
  const clickLink=(keeper,number)=>{
   const link=[...recordDetails(target(4)).querySelectorAll('[data-list-linked-card]')]
-   .find(link=>link.textContent.startsWith('#'+number+' '));
+   .find(link=>link.textContent==='#'+number);
   link.href='#item='+encodeURIComponent(keeper+'/L'+number);
   link.click();
  };
@@ -1662,7 +1676,7 @@ if(example.filterOn){
  check(states()==='Working,Working,Waiting for nate','The section shows the states from the first page.');
  check(heading()==='Linked items · 0 of 3 closed','The heading counts all links and no Closed items.');
  const [longTitle,shortTitle]=links().querySelectorAll('a');
- check(longTitle.offsetHeight>shortTitle.offsetHeight,'The long title wraps.');
+ check(longTitle.closest('.link-item').offsetHeight>shortTitle.closest('.link-item').offsetHeight,'The long title wraps.');
  const titleStyle=getComputedStyle(longTitle);
  const topStyle=getComputedStyle(document.querySelector('[data-top-band] .list-top-link'));
  check(longTitle!==document.activeElement && titleStyle.color===getComputedStyle(links().querySelector('.list-state')).color &&
@@ -1745,6 +1759,47 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
             pressed.update(type="keyDown", text="\r")
         _ = browser.command("Input.dispatchKeyEvent", pressed, browser.session)
         _ = browser.command("Input.dispatchKeyEvent", {**fields, "type": "keyUp"}, browser.session)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_description_edits_scrolls_and_keeps_a_narrow_log(self) -> None:
+        long_words = "\n".join(f"Line {number} of the ask." for number in range(1, 21))
+        item = self.add("Describe the ask", number=1)
+        item = the_list.update(MORTY.id, item.id, {"description": long_words}, source="morty")
+        with self.studio_title_browser() as browser:
+            _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
+            _ = self.title_eval(browser, "titleWait(()=>recordDetails(titleRow(1)).querySelector('[data-edit-description]'))")
+            self.assertEqual(self.title_eval(browser, """
+(() => {
+ const detail=recordDetails(titleRow(1)),box=detail.querySelector('[data-description-text]');
+ const log=detail.querySelector('.list-panel').lastElementChild.getBoundingClientRect().width;
+ return [box.scrollHeight>box.clientHeight,getComputedStyle(box).overflowY,Math.round(log)];
+})()
+"""), [True, "auto", 340])
+            section = "recordDetails(titleRow(1)).querySelector('[data-description]')"
+            _ = self.title_eval(browser, f"{section}.querySelector('[data-edit-description]').click()")
+            self.assertEqual(self.title_eval(browser, f"""
+(() => {{
+ const form=recordDetails(titleRow(1)).querySelector('[data-description-editor]');
+ return [form.hidden,document.activeElement===form.elements.description,form.elements.description.value];
+}})()
+"""), [False, True, long_words])
+            self.title_key(browser, "Escape")
+            self.assertIs(self.title_eval(browser, f"""
+ recordIsOpen(titleRow(1)) && {section}.querySelector('[data-description-editor]').hidden &&
+ document.activeElement==={section}.querySelector('[data-edit-description]')
+"""), True)
+            _ = self.title_eval(browser, f"""
+ {section}.querySelector('[data-edit-description]').click();
+ {section}.querySelector('textarea').select();
+""")
+            _ = browser.command("Input.insertText", {"text": "A short ask."}, browser.session)
+            _ = self.title_eval(browser, f"{section}.querySelector('[data-description-editor] button[type=submit]').click()")
+            _ = self.title_eval(browser, f"""
+ titleWait(()=>{section}?.dataset.description==='A short ask.' &&
+  {section}.querySelector('[data-description-editor]').hidden &&
+  {section}.querySelector('[data-description-text]').textContent.trim()==='A short ask.')
+""")
+        self.assertEqual(the_list.load(MORTY.id, item.id).description, "A short ask.")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_title_pencil_and_escape(self) -> None:
@@ -1990,7 +2045,7 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
 
         self.check_list_browser_actions(r'''
  const links=()=>recordDetails(row()).querySelector('[data-linked-items]');
- const lines=()=>[...links().querySelectorAll('li:not([hidden])')];
+ const lines=()=>[...links().querySelectorAll('li:not([hidden],[data-link-head])')];
  const heading=()=>links().querySelector('h3').textContent;
  const center=element=>{const rect=element.getBoundingClientRect();return rect.top+rect.height/2;};
  check(heading()==='Linked items · 1 of 3 closed','The heading counts all three links.');
@@ -2012,6 +2067,87 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  check(heading()==='Linked items · 1 of 3 closed','Undo restores the line and the heading.');
 ''', open_number=source.number)
         self.assertEqual(the_list.load(MORTY.id, source.id).related_to, before)
+
+    def add_after(self, item: the_list.ListItem, *numbers: int, related: tuple[int, ...] = ()) -> None:
+        """Make an item come After the named items, as the Order choice saves it."""
+        _ = the_list.update(MORTY.id, item.id, {
+            "related_to": related, "state": the_list.ItemState.BLOCKED,
+            "blocked_by": tuple(the_list.ItemDependency(number, the_list.AFTER_CONDITION) for number in numbers),
+        }, source="morty")
+
+    def test_studio_shows_the_sequence_the_order_and_the_items_each_item_waits_for(self) -> None:
+        _ = self.add("Ship the store", the_list.ItemState.DELIVERED, number=1)
+        _ = self.add("Write the reader", number=2)
+        middle = self.add("Show the sequence", number=3)
+        last = self.add("Check the phone layout", number=4)
+        _ = self.add("Keep a note", number=5)
+        self.add_after(middle, 1, 2, related=(5,))
+        self.add_after(last, 3)
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+
+        def panel(number: int) -> str:
+            return markup.split(f'data-number="{number}"', 1)[1].split('</tbody>', 1)[0]
+
+        def section(shown: str, name: str) -> ElementTree.Element:
+            body = shown.split(f'<section class="{name}"', 1)[1].split('</section>', 1)[0]
+            return ElementTree.fromstring(re.sub(r' (data-[a-z-]+)(?=[ >])', r' \1=""', f'<section{body}</section>'))
+
+        def text(element: ElementTree.Element, path: str) -> str:
+            found = element.find(path)
+            return '' if found is None else ''.join(found.itertext())
+
+        middle_panel = panel(3)
+        self.assertIn('<small data-list-waits>Waits for item 2</small>', middle_panel.split('</tr>', 1)[0])
+        sequence = section(middle_panel, 'item-sequence')
+        self.assertEqual(text(sequence, 'h3'), 'Sequence · step 2 of 3')
+        self.assertEqual(text(sequence, 'p'), list_page.SEQUENCE_NOTE)
+        steps = sequence.findall('ol/li')
+        self.assertEqual([[text(item, 'span/a') for item in step.findall('ol/li')] for step in steps],
+                         [['#1', '#2'], ['#3'], ['#4']])
+        self.assertEqual([step.get('class') for step in steps],
+                         ['sequence-step parallel', 'sequence-step', 'sequence-step'])
+        self.assertEqual(text(steps[0], 'span'), 'In parallel')
+        items = {text(item, 'span/a'): item for step in steps for item in step.findall('ol/li')}
+        self.assertEqual(items['#1'].get('class'), 'sequence-item done')
+        self.assertEqual((items['#3'].get('class'), items['#3'].get('aria-current')), ('sequence-item here', 'true'))
+        self.assertEqual(text(items['#3'], 'span/span'), 'this item')
+        self.assertEqual([text(items[name], 'span/small') for name in ('#1', '#2', '#3', '#4')],
+                         ['', '', 'Waits for item 2', 'Waits for item 3'])
+        links = section(middle_panel, 'item-links')
+        rows = [(text(line, 'span'), line.get('data-link-after'),
+                 [(option.get('value'), option.get('selected')) for option in line.findall('span/select/option')])
+                for line in links.findall('ul/li') if line.get('data-link-head') is None]
+        self.assertEqual(rows, [
+            ('#1 Ship the store', 'true', [('related', None), ('after', 'selected')]),
+            ('#2 Write the reader', 'true', [('related', None), ('after', 'selected')]),
+            ('#5 Keep a note', None, [('related', 'selected'), ('after', None)]),
+        ])
+        self.assertNotIn('data-sequence', panel(5))
+        self.assertIn('Sequence <span>· step 3 of 3</span>', panel(4))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_order_choice_makes_a_linked_item_wait_and_start(self) -> None:
+        _ = self.add("Write the reader", number=2)
+        source = self.add("Show the sequence", number=3, evidence="")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (2,)}, source="morty")
+
+        self.check_list_browser_actions(r'''
+ const detail=()=>recordDetails(row());
+ const order=()=>detail().querySelector('[data-link-order="2"]');
+ const state=()=>row().querySelector('.list-state')?.textContent;
+ const choose=value=>{order().value=value;order().dispatchEvent(new Event('change',{bubbles:true}));};
+ check(!detail().querySelector('[data-sequence]') && order().value==='related','A Related link shows no Sequence.');
+ choose('after');
+ await wait(()=>detail().querySelector('[data-sequence]') && state()==='Blocked' && !order().disabled);
+ check(detail().querySelector('[data-sequence] h3').textContent==='Sequence · step 2 of 2' &&
+       order().value==='after' && order().closest('li').dataset.linkAfter==='true','After shows the Sequence.');
+ check(row().querySelector('[data-list-waits]')?.textContent==='Waits for item 2','The row names the item it waits for.');
+ choose('related');
+ await wait(()=>!detail().querySelector('[data-sequence]') && state()==='Working' && !order().disabled);
+ check(order().value==='related' && !row().querySelector('[data-list-waits]'),'Related starts the item again.');
+''', open_number=source.number)
+        saved = the_list.load(MORTY.id, source.id)
+        self.assertEqual((saved.state, saved.related_to, saved.blocked_by), (the_list.ItemState.WORKING, (2,), ()))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_snapshot_removes_the_last_link_after_an_action(self) -> None:
@@ -2079,15 +2215,15 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  await until(()=>recordDetails(opened())?.querySelector('.list-log'));
  const middleDetail=recordDetails(opened()),link=middleDetail.querySelector('[data-linked-items] a');
  check(closedReads.join()==='L2' && middleDetail.textContent.includes('The middle log is complete.') &&
-  !middleDetail.querySelector('form'),'Opening the middle item reads only its read-only detail.');
- check(link?.textContent==='#1 Check the last result' &&
-  link.nextElementSibling?.textContent==='Closed','The middle item shows the Closed target and its title.');
+  !middleDetail.querySelector('[data-feedback-form]'),'Opening the middle item reads only its read-only detail.');
+ check(link?.textContent==='#1' && link.parentElement?.textContent==='#1 Check the last result' &&
+  link.closest('li')?.querySelector('.list-state')?.textContent==='Closed','The middle item shows the Closed target and its title.');
  const linkStyle=getComputedStyle(link),sourceLinkStyle=getComputedStyle(recordDetails(source).querySelector('[data-list-linked-card]'));
  check(link!==document.activeElement && linkStyle.color===sourceLinkStyle.color && linkStyle.textDecorationLine==='underline',
   'The unfocused overlay link keeps the link color and underline.');
  link.click();await until(()=>recordDetails(opened())?.querySelector('.list-log'));
  check(opened().dataset.number==='1' && recordDetails(opened()).textContent.includes('The leaf log is complete.') &&
-  !recordDetails(opened()).querySelector('form') && closedReads.join()==='L2,L1','The target replaces the overlay item.');
+  !recordDetails(opened()).querySelector('[data-feedback-form]') && closedReads.join()==='L2,L1','The target replaces the overlay item.');
  check(recordIsOpen(source) && leaf.hidden && middle.hidden,'The Studio keeps the original row open.');
 """)
 
@@ -2239,7 +2375,7 @@ window.fetch=()=>new Promise(resolve=>{
   row(2).querySelector('.list-toggle').click();
   recordDetails(row(2)).querySelector('[data-list-linked-card]').click();
   const overlay=document.querySelector('[data-list-linked-overlay] [data-list-item]');
-  const words=recordDetails(overlay).querySelector('textarea');
+  const words=recordDetails(overlay).querySelector('[data-feedback-form] textarea');
   words.value='Keep these words.';words.dispatchEvent(new Event('input'));
   check(overlay.dataset.listReviewVersion===row(1).dataset.listReviewVersion,'The overlay starts with the same revision.');
   sendCounts();
@@ -2248,7 +2384,7 @@ window.fetch=()=>new Promise(resolve=>{
    check(item.querySelector('[data-list-review-summary]').textContent==='1 change for you','The summary updates.');
    check(recordDetails(item).querySelector('[data-list-review-links] a')?.textContent==='sdlc/C1','The Review link updates.');
   }
-  check(recordDetails(overlay).querySelector('textarea')===words && words.value==='Keep these words.',
+  check(recordDetails(overlay).querySelector('[data-feedback-form] textarea')===words && words.value==='Keep these words.',
    'The overlay keeps the draft.');
  }catch(error){failures.push(String(error));}
  const result=document.createElement('p');result.id='probe-results';
@@ -6727,8 +6863,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.studio_review_check(r"""
  document.querySelector('[data-list]').dataset.undoSeconds='0';
  const item=row(1);
- item.querySelector('.list-toggle').click();await paint();
- const menu=recordDetails(item).querySelector('[data-work-item-menu]');
+ const menu=(await openRow(item)).querySelector('[data-work-item-menu]');
  const toggle=menu.querySelector('[data-work-item-toggle]'),choices=menu.querySelector('[role=menu]');
  check(choices.hidden && toggle.textContent==='Make it a work item ▾','The menu starts closed.');
  toggle.click();await paint();
@@ -9374,7 +9509,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     href = html.escape(review_page.card_url(found[0]), quote=True)
                     self.assertIn(f'href="{href}" data-list-review-card="" aria-haspopup="dialog">{expected}</a>', state)
                 detail = row.split('<div class="list-panel"><div>', 1)[1]
-                self.assertLess(detail.index(expected), detail.index('<form'))
+                self.assertLess(detail.index(expected), detail.index('<form method="post" data-feedback-form'))
                 positions: list[int] = []
                 for identity in identities:
                     matching = [review for review in reviews if review.key == identity]
@@ -9975,7 +10110,7 @@ document.body.append(result);
   const detail=recordDetails(item(number));
   check(detail.querySelector('.question-unread')?.textContent==='Unread','The answer is unread.');
   check(item(number).querySelector('[data-new-answer]')?.textContent==='New answer','The row marks the new answer.');
-  submit('read',detail.querySelector('form'));
+  submit('read',detail.querySelector('[data-feedback-form]'));
   finishPost(receipts[number-1]);
   await flush();
   check(item(number).hidden && count('answers')===String(2-number) && count('parked')===String(number),
@@ -10039,7 +10174,7 @@ document.body.append(result);
   const row=item(number);
   check(!row.hidden && row.querySelector('[data-new-answer]'),'Answers shows the first answer.');
   if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
-  const form=recordDetails(row).querySelector('form');
+  const form=recordDetails(row).querySelector('[data-feedback-form]');
   if(number===1) submit('park-until-delivered',form);
   else {form.elements.until.value=choices[number-1];submit('park',form);}
   check(requests.at(-1).get('until')===choices[number-1],'The form posts the selected park.');
@@ -10112,7 +10247,7 @@ window.fetch=async (url,options)=>{
  const row=document.querySelector('[data-list-item]');
  if(open) row.querySelector('.list-toggle').click();
  const detail=recordDetails(row);
- const words=detail.querySelector('textarea');
+ const words=detail.querySelector('[data-feedback-form] textarea');
  if(open){words.value='Keep these words.';words.dispatchEvent(new Event('input'));}
  sendCounts();
  if(!footer.firstChild) await new Promise(resolve=>{
@@ -10125,7 +10260,7 @@ window.fetch=async (url,options)=>{
   failures.push('The counts appear without replacing the List rows.');
  if(open && (document.querySelector('[data-list-review-summary]')?.textContent!=='1 change for you' ||
   detail.querySelector('[data-list-review-links] a')?.textContent!=='sdlc/C1' ||
-  detail.querySelector('textarea')!==words || words.value!=='Keep these words.'))
+  detail.querySelector('[data-feedback-form] textarea')!==words || words.value!=='Keep these words.'))
   failures.push('The response fills the linked summary and details and keeps the draft.');
  const result=document.createElement('p');
  result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
@@ -10779,7 +10914,7 @@ window.fetch=(url,options)=>{
  check(!item(1).hidden && !item(2).hidden && count('needs-me')==='2','Both waiting rows start in Needs me.');
  if(!recordIsOpen(item(1))) item(1).querySelector('.list-toggle').click();
  const address=location.href,top=scrollY,otherTop=item(2).getBoundingClientRect().top;
- submit('read',recordDetails(item(1)).querySelector('form'));
+ submit('read',recordDetails(item(1)).querySelector('[data-feedback-form]'));
  finishPost(READ_RESPONSE);
  await flush();
  await finishRowMotion();
@@ -11087,7 +11222,7 @@ window.fetch=async(_path,options={})=>{
   const field=document.getElementById('list-search');
   field.addEventListener('filterchange',done,{once:true});field.value=query;field.dispatchEvent(new Event('input'));
  });
- const submit=(number,action)=>{const form=recordDetails(row(number)).querySelector('form');form.requestSubmit(form.querySelector('[value="'+action+'"]'));return form;};
+ const submit=(number,action)=>{const form=recordDetails(row(number)).querySelector('[data-feedback-form]');form.requestSubmit(form.querySelector('[value="'+action+'"]'));return form;};
  try{
   for(const [query,expected] of [['105','105'],['L105','105'],['#105','105'],['BUILDS','105'],
     ['Straße','106'],['WORKING','105,106'],['Waiting','58'],['Parked','41'],['Closed',''],
@@ -11128,7 +11263,7 @@ window.fetch=async(_path,options={})=>{
   check(!document.querySelector('[data-record-inline-view]') && !parked.querySelector('[data-send-status]').textContent,
    'Park closes the dialog without repeating the saved state.');
   await choose('all','58');row('58').querySelector('.list-toggle').click();
-  const form=recordDetails(row('58')).querySelector('form');
+  const form=recordDetails(row('58')).querySelector('[data-feedback-form]');
   check(row('58').dataset.unread==='false' && !form.querySelector('[value="read"]'),'the unread sync case starts read');
   form.elements.words.value='Keep this result.';form.elements.words.dispatchEvent(new Event('input'));
   submit('58','tell');finishPost({item_state:'Waiting for nate',parked:'false',unread:'true'});await flush();await flush();
@@ -11422,10 +11557,10 @@ window.fetch=async(_path,options={})=>{
  window.show=value=>document.getElementById('filter-show-'+value).click();
  window.openItem=number=>{
   row(number).querySelector('.list-toggle').click();
-  return recordDetails(row(number)).querySelector('form');
+  return recordDetails(row(number)).querySelector('[data-feedback-form]');
  };
  window.showParkScope=number=>{
-  const form=recordIsOpen(row(number)) ? recordDetails(row(number)).querySelector('form') : openItem(number);
+  const form=recordIsOpen(row(number)) ? recordDetails(row(number)).querySelector('[data-feedback-form]') : openItem(number);
   const picker=form.querySelector('[data-later-menu]');
   if(picker.hidden) form.querySelector('[data-later-toggle]').click();
   const words=picker.querySelector('[data-schedule-words]');
@@ -11520,7 +11655,7 @@ window.fetch=async(_path,options={})=>{
  dialog.querySelector('[data-cancel]').click();
  await closed;
  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- const form=recordDetails(row(1)).querySelector('form');
+ const form=recordDetails(row(1)).querySelector('[data-feedback-form]');
  const picker=form.querySelector('[data-later-menu]');
  const pickerBox=picker.getBoundingClientRect();
  check(pickerBox.left>=0 && pickerBox.right<=innerWidth && pickerBox.top>=0 && pickerBox.bottom<=innerHeight,
@@ -11581,7 +11716,7 @@ window.fetch=async(_path,options={})=>{
                             _ = browser.command("Input.dispatchKeyEvent", {**key, "type": "keyUp"}, session)
                         evaluate(r"""
 (() => {
- const form=recordDetails(row(1)).querySelector('form');
+ const form=recordDetails(row(1)).querySelector('[data-feedback-form]');
  const instruction=form.querySelector('[data-schedule-words]');
  const expected=""" + json.dumps(expected) + r""";
  check(keySubmissions===0,'Enter in the schedule fields does not submit.');
@@ -11799,7 +11934,7 @@ window.fetch=async(_path,options={})=>{
   [1,'remove','following',{refresh:true}],
  ]){
   if(options.refresh) await refreshSchedules();
-  const form=recordIsOpen(row(number)) ? recordDetails(row(number)).querySelector('form') : openItem(number);
+  const form=recordIsOpen(row(number)) ? recordDetails(row(number)).querySelector('[data-feedback-form]') : openItem(number);
   if(options.date || options.instruction || options.repeat || (action==='park' && options.advanceRun)){
    form.querySelector('[data-later-toggle]').click();
    const select=form.querySelector('[data-repeat]');
@@ -11830,7 +11965,7 @@ window.fetch=async(_path,options={})=>{
   try{await waitForSave(form,form.querySelector('[value='+action+']'),scope,options);}
   catch(error){throw new Error('Item '+number+', '+action+', '+scope+': '+error.message);}
   if(options.reason){
-   const current=recordIsOpen(row(number)) ? recordDetails(row(number)).querySelector('form') : openItem(number);
+   const current=recordIsOpen(row(number)) ? recordDetails(row(number)).querySelector('[data-feedback-form]') : openItem(number);
    const expected=options.advanceRun ? options.reason : options.laterWords ?? '';
    check(current.elements.words.value===expected,'Remove clears only its confirmed reason.');
   }
@@ -11870,7 +12005,7 @@ window.fetch=async(_path,options={})=>{
                 evaluate(r"""
 (async () => {
  await refreshSchedules();
- const form=recordDetails(row(15)).querySelector('form');
+ const form=recordDetails(row(15)).querySelector('[data-feedback-form]');
  form.querySelector('[data-later-toggle]').click();
  check(form.elements.until.value==='2026-11-28T16:00' &&
   form.querySelector('[data-schedule-words]').value==='Use this draft.',
@@ -11885,7 +12020,7 @@ window.fetch=async(_path,options={})=>{
 (async () => {
  await refreshSchedules();
  for(const number of [15,14]){
-  const form=recordIsOpen(row(number)) ? recordDetails(row(number)).querySelector('form') : openItem(number);
+  const form=recordIsOpen(row(number)) ? recordDetails(row(number)).querySelector('[data-feedback-form]') : openItem(number);
   form.querySelector('[data-later-toggle]').click();
   check(form.elements.until.value==='2026-11-30T16:00' &&
    form.querySelector('[data-schedule-words]').value==='Use the current schedule.',
@@ -12006,7 +12141,7 @@ window.fetch=async(_path,options={})=>{
     def test_browser_park_reuses_the_pending_words_request_after_reopening(self) -> None:
         self.browser_action_sequence(r"""
  show('all');
- const current=()=>recordDetails(row).querySelector('form');
+ const current=()=>recordDetails(row).querySelector('[data-feedback-form]');
  form.elements.words.value='Keep this result.';
  form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
  submit('park-until-delivered');
@@ -12445,9 +12580,9 @@ window.fetch=async(_path,options={})=>{
   show(item===row ? 'parked' : 'all');
   if(item===other) other.querySelector('.list-toggle').click();
   const pick=selector=>recordDetails(item).querySelector(selector);
-  const box=rectangle(pick('textarea'));
+  const box=rectangle(pick('[data-feedback-form] textarea'));
   const remove=rectangle(pick('[value=remove]')),park=rectangle(pick('[data-later-toggle]'));
-  check(pick('textarea').rows===4 && remove.bottom<box.top,'four lines below the controls');
+  check(pick('[data-feedback-form] textarea').rows===4 && remove.bottom<box.top,'four lines below the controls');
   check(near(remove.left,box.left) && near(park.right,box.right) && near(remove.top,park.top),'one aligned control row');
   check(pick('[value=unpark]').hidden===(item===other),'Unpark only shows on the parked item');
   check(pick('[data-parked-detail]').hidden===(item===other),'parking line only shows on the parked item');
@@ -12591,12 +12726,12 @@ window.fetch=async(_path,options={})=>{
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
   await flush();
  };
- const input=recordDetails(current()).querySelector('textarea');
+ const input=recordDetails(current()).querySelector('[data-feedback-form] textarea');
  input.value='Keep the words for this item.';
  input.dispatchEvent(new Event('input'));
  if(fixture.waiting) await refresh(fixture.waiting);
  const prior=current(),beforeOrder=numbers(),otherRow=other();
- const draft=recordDetails(otherRow).querySelector('textarea');
+ const draft=recordDetails(otherRow).querySelector('[data-feedback-form] textarea');
  const editOther=()=>{
   otherRow.querySelector('.list-toggle').click();
   draft.value='Keep the words for the other item.';
@@ -12613,13 +12748,13 @@ window.fetch=async(_path,options={})=>{
   methods.push(args[1]?.method || 'GET');return Reflect.apply(fetch,receiver,args);
  }});
  refreshMarkup=fixture.saved;
- submit(parks ? 'park-until-delivered' : 'unpark',recordDetails(prior).querySelector('form'));
+ submit(parks ? 'park-until-delivered' : 'unpark',recordDetails(prior).querySelector('[data-feedback-form]'));
  if(parks) editOther();
  else recordDetails(prior).querySelector('.list-log-scroll').focus();
  finishPost(fixture.response);
  await flush();
  check(methods.join()==='POST,GET','The save makes one List GET while the item waits.');
- const refreshed=current(),freshDraft=recordDetails(other()).querySelector('textarea');
+ const refreshed=current(),freshDraft=recordDetails(other()).querySelector('[data-feedback-form] textarea');
  // The open row keeps its node; a closed row takes the fresh one.
  check((parks ? refreshed!==prior && other()===otherRow : refreshed===prior) && beforeOrder===(parks ? '3,2' : '2,3') &&
   numbers()===(parks ? '2,3' : '3,2'),'The refresh moves the waiting row to its new group.');
@@ -12636,11 +12771,11 @@ window.fetch=async(_path,options={})=>{
   recordDetails(refreshed).querySelector('[data-waiting-questions]').textContent.includes('Which check passed?'),
   'The open row shows the waiting question.');
  await refresh(fixture.answered);
- check(recordDetails(current()).querySelector('textarea').value==='Keep the words for this item.',
+ check(recordDetails(current()).querySelector('[data-feedback-form] textarea').value==='Keep the words for this item.',
   'The item draft returns after the producer answers.');
  if(!parks){
   other().querySelector('.list-toggle').click();
-  check(recordDetails(other()).querySelector('textarea').value==='Keep the words for the other item.',
+  check(recordDetails(other()).querySelector('[data-feedback-form] textarea').value==='Keep the words for the other item.',
    'The other draft returns when its item reopens.');
  }
 """.replace("FIXTURE", fixture), reduced_motion=True, add_item=False, markup=before, open_number=3)
@@ -12716,7 +12851,7 @@ window.fetch=async(_path,options={})=>{
  submit('unpark');
  const finishFirst=finishPost;
  second.querySelector('.list-toggle').click();
- submit('unpark',recordDetails(second).querySelector('form'));
+ submit('unpark',recordDetails(second).querySelector('[data-feedback-form]'));
  const result={item_state:'Working',parked:'false',parked_until:'',unpark_outcome:'cleared'};
  const status=document.querySelector('[data-hidden-action-status]');
  finishFirst(result);await flush();
@@ -12881,7 +13016,7 @@ window.fetch=async(_path,options={})=>{
  check(!rowSummary(12) && scrollY<beforeRemove,'The refresh removes the row above it.');
  await refreshList(FRESH_PAGE);
  checkTop('The open row keeps its position after the two rows change height.');
- const refreshedWords=detail().querySelector('textarea');
+ const refreshedWords=detail().querySelector('[data-feedback-form] textarea');
  check(rowSummary(14).getBoundingClientRect().height>heightAbove,'The row above grows.');
  check(detail().getBoundingClientRect().height!==heightOfDetail && detail().textContent.includes('The fresh List result.'),
   'The open detail displays the new content and changes height.');
@@ -12942,7 +13077,7 @@ window.fetch=async(_path,options={})=>{
                 for key, value in (("EDGE", edge), ("AFTER_PAGE", after), ("REMOVED_ROWS", removed)):
                     steps = steps.replace(key, json.dumps(value).replace("</", "<\\/"))
                 self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=before,
-                                             open_number=opened, window_size=(1280, 1150))
+                                             open_number=opened, window_size=(1280, 1300))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_list_refresh_preserves_the_open_row_when_the_page_fits(self) -> None:
@@ -13149,7 +13284,7 @@ window.fetch=async(_path,options={})=>{
             "AFTER_PAGE", json.dumps(after).replace("</", r"<\/"))
         for case, checks in enumerate(cases):
             with self.subTest(case=case):
-                height = 900 if scroll_start == "bottom" else 800
+                height = 1050 if scroll_start == "bottom" else 800
                 self.browser_action_sequence(steps + checks, add_item=False, markup=before, window_size=(1280, height))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -13392,7 +13527,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
   'The List refresh shows the item that morty reopened.');
  for(const [date,original] of [['2026-12-03',first],['2026-12-04',second]]){
   reopened.querySelector('.list-toggle').click();
-  const retryForm=recordDetails(reopened).querySelector('form');
+  const retryForm=recordDetails(reopened).querySelector('[data-feedback-form]');
   check(document.querySelector('[data-record-inline-view]') && retryForm!==form,'The retry uses the open dialog after the refresh.');
   retryForm.elements.until.value=date;
   const retry=submit('park',retryForm);
@@ -13461,7 +13596,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
  const second=document.querySelector('[data-number="2"]');
  for(const item of [row,second]){
   if(!recordIsOpen(item)) item.querySelector('.list-toggle').click();
-  submit('remove',recordDetails(item).querySelector('form'));
+  submit('remove',recordDetails(item).querySelector('[data-feedback-form]'));
   losePost();await flush();
   item.querySelector('.list-row').click();
  }
@@ -14250,6 +14385,43 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertEqual(len(transport.calls), 1)
         self.assertEqual(len(transport.receipts), 1)
 
+    def test_description_section_shows_the_ask_and_saves_an_edit(self) -> None:
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        item = self.add("Describe the ask", number=920)
+        before = "Show the ask <in detail>.\nIt can be long."
+        item = the_list.update(MORTY.id, item.id, {"description": before}, source="morty")
+
+        def section(entry: the_list.ListItem) -> str:
+            detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, entry), status=status,
+                                                  review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+            found = re.search(r'<section class="list-field-description".*?</section>', detail, re.S)
+            assert found is not None
+            self.assertLess(detail.index(found[0]), detail.index('class="list-field-state"'))
+            return found[0]
+
+        shown = section(item)
+        self.assertIn(f'data-description="{html.escape(before, quote=True)}"', shown)
+        self.assertIn("Show the ask &lt;in detail&gt;.", shown)
+        editor = re.search(r'data-request="([0-9a-f]{32})" data-token="([^"]+)"', shown)
+        assert editor is not None
+
+        def save(words: list[str]) -> tuple[object, list_page.SavedActionState | None]:
+            fields = {"keeper": MORTY.id, "id": item.id, "request": editor[1] + "." + "c" * 32, "token": editor[2],
+                      "action": "edit-description", "words": json.dumps(words), "until": ""}
+            return list_page.save_action(root, urlencode(fields), status, include_detail=True)
+
+        with self.assertRaisesRegex(the_list.ListError, "The description changed"):
+            _ = save(["Older words", "New words"])
+        _, state = save([before, "One ask.\n\nTwo parts."])
+        assert state is not None
+        self.assertEqual(state.get("description"), "One ask.\n\nTwo parts.")
+        self.assertIn("Two parts.", state.get("description_html", ""))
+        self.assertNotIn("detail_html", state)
+        self.assertEqual(the_list.load(MORTY.id, item.id).description, "One ask.\n\nTwo parts.")
+        closed = the_list.close(MORTY.id, item.id, "The check passed.", source="morty")
+        self.assertNotIn("data-edit-description", section(closed))
+
     def test_a_title_edit_preserves_ready_sent_and_queued_questions(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
@@ -14774,7 +14946,7 @@ document.body.append(result);
  const reopened=document.querySelector('[data-number="1"]');
  check(!reopened.hidden && reopened.dataset.state==='New','Refresh shows the reopened item.');
  reopened.querySelector('.list-toggle').click();
- check(recordDetails(reopened).querySelector('form').elements.words.value==='','Readback clears the saved draft.');
+ check(recordDetails(reopened).querySelector('[data-feedback-form]').elements.words.value==='','Readback clears the saved draft.');
 '''.replace('EXPECTED_REQUEST', json.dumps(second["request"]))
    .replace('SAVED_STATE', json.dumps(state).replace('</', '<\\/'))
    .replace('REOPENED_PAGE', json.dumps(reopened).replace('</', '<\\/')),
@@ -15122,7 +15294,7 @@ document.body.append(result);
   frameElement.style.width='1280px';frameElement.style.height='820px';
   const row=document.querySelector('[data-list-item][data-number="1"]');
   row.querySelector('.list-toggle').click();
-  const form=recordDetails(row).querySelector('form');
+  const form=recordDetails(row).querySelector('[data-feedback-form]');
   const order=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(item=>item.dataset.key).join(',');
   const state=()=>JSON.stringify([row.dataset.state,row.dataset.parked,row.dataset.unread,JSON.parse(row.dataset.sortValues)]);
   const before=order(),original=state();
@@ -16967,12 +17139,12 @@ window.fetch=async(_url,options)=>{
  await flush();
  check(countReads===1 && lastPageQuery.has('delivery') && links().textContent.includes('1 change for you'),
   'The saved Ask keeps the same links when the page defers them.');
- const shownForm=detail.querySelector('form');
+ const shownForm=detail.querySelector('[data-feedback-form]');
  await refresh(SAVED_PAGE);
- check(!lastPageQuery.has('delivery') && detail.querySelector('form')===shownForm,
+ check(!lastPageQuery.has('delivery') && detail.querySelector('[data-feedback-form]')===shownForm,
   'Identical inline links keep the same form after delivery ends.');
  await refresh(CHANGED_PAGE);
- check(links().textContent.includes('Reviews done') && detail.querySelector('form')===shownForm,
+ check(links().textContent.includes('Reviews done') && detail.querySelector('[data-feedback-form]')===shownForm,
   'The refresh applies the Review status and keeps the form.');
 '''
         for key, value in (("SAVED_PAGE", saved), ("DEFERRED_PAGE", deferred),
@@ -17358,7 +17530,7 @@ const hasDot=()=>Boolean(row().querySelector('.list-dot'));
 const act=async (action,words='')=>{
  const win=frame.contentWindow, current=row();
  await openDetail(current);
- const form=recordDetails(current).querySelector('form'), input=form.elements.words;
+ const form=recordDetails(current).querySelector('[data-feedback-form]'), input=form.elements.words;
  const fetch=win.fetch.bind(win);
  let post, observer;
  const settled=new Promise(resolve=>{
@@ -18012,7 +18184,7 @@ window.fetch=async(path,options={})=>{
    }
    observer.observe(row,{childList:true,subtree:true});ready();
   });
-  form=recordDetails(row)?.querySelector('form');
+  form=recordDetails(row)?.querySelector('[data-feedback-form]');
 ''' + steps + '''
  }catch(error){failures.push(String(error));}
  const result=parent.document.createElement('p');result.id='probe-results';
@@ -19465,7 +19637,7 @@ window.fetch=async(_path,options={})=>{
 (async()=>{
  const row=document.querySelector('[data-list-item]');
  row.querySelector('.list-toggle').click();
- const form=recordDetails(row).querySelector('form');
+ const form=recordDetails(row).querySelector('[data-feedback-form]');
  const before=row.dataset.unread==='true' && row.querySelector('.list-dot') && form.querySelector('[value="read"]') && !row.hidden;
  form.elements.words.value='Keep this result.';form.elements.words.dispatchEvent(new Event('input'));
  form.requestSubmit(form.querySelector('[value="ACTION"]'));
@@ -20121,7 +20293,7 @@ try{
  await search('console');
  const selected=visible().find(row=>row.dataset.number==='106');selected.querySelector('.list-toggle').click();
  check(recordIsOpen(selected),'a row opens');
- const words=recordDetails(selected).querySelector('textarea'),tell=recordDetails(selected).querySelector('[value="tell"]');
+ const words=recordDetails(selected).querySelector('[data-feedback-form] textarea'),tell=recordDetails(selected).querySelector('[value="tell"]');
  check(tell.textContent==='Tell morty','the button names its recipient');
  check(words.placeholder==='Your words for morty about this item' && words.getAttribute('aria-label')===words.placeholder,'the words box has its accessible name');
  check(!selected.querySelector('label[for="'+words.id+'"]'),'the words box has no repeated visible label');
@@ -20142,15 +20314,15 @@ try{
  const refreshed=rows().find(row=>row.dataset.number==='106');
  check(reads.length===3,'Each shared status event requests a fresh page.');
  check(document.querySelector('#list-search').value==='console','refresh keeps the query');
- check(document.activeElement===recordDetails(refreshed).querySelector('textarea'),'refresh keeps focus');
+ check(document.activeElement===recordDetails(refreshed).querySelector('[data-feedback-form] textarea'),'refresh keeps focus');
  check(document.activeElement.selectionStart===1 && document.activeElement.selectionEnd===3,'refresh keeps the selection');
  check(recordIsOpen(refreshed),'Refresh keeps the open row.');
- check(recordDetails(refreshed).querySelector('textarea').value==='Keep my draft','refresh keeps feedback words');
+ check(recordDetails(refreshed).querySelector('[data-feedback-form] textarea').value==='Keep my draft','refresh keeps feedback words');
  check(!recordDetails(refreshed).querySelector('[value="tell"]').disabled,'a restored draft enables Tell morty');
  check(scrollY===100,'refresh keeps scroll');
  check(refreshed===selected && rows().every(row=>row===selected || !before.includes(row)),
   'Refresh applies the snapshot and keeps the open row node.');
- const refusedForm=recordDetails(refreshed).querySelector('form');
+ const refusedForm=recordDetails(refreshed).querySelector('[data-feedback-form]');
  holdPost=true;
  const refused=submitted(refusedForm,refusedForm.querySelector('[value="tell"]'));
  // A refresh during a save checks the script version and keeps the current rows.
@@ -20169,22 +20341,22 @@ try{
  const tellRow=rows().find(row=>row.dataset.number==='105');tellRow.querySelector('.list-toggle').click();
  check(visible().length===2 && !recordIsOpen(refreshed) &&
   recordIsOpen(tellRow),'Opening the second List row closes the first row.');
- check(recordDetails(refreshed).querySelector('textarea').value==='Keep my draft','Closing the first row keeps its draft.');
+ check(recordDetails(refreshed).querySelector('[data-feedback-form] textarea').value==='Keep my draft','Closing the first row keeps its draft.');
  check(tellRow.dataset.unread==='true' && recordDetails(tellRow).querySelector('[value="read"]'),'Tell starts with a fresh unread row');
- let retryForm=recordDetails(tellRow).querySelector('form');
+ let retryForm=recordDetails(tellRow).querySelector('[data-feedback-form]');
  retryForm.elements.words.value='Deliver this feedback once';retryForm.elements.words.dispatchEvent(new Event('input'));
  const retryId=retryForm.elements.request.value,retryToken=retryForm.elements.token.value,startPosts=posts.length;
  await submitted(retryForm,retryForm.querySelector('[value="tell"]'));
  const beforeRetryRefresh=document.querySelector('[data-list]');
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await until(()=>!beforeRetryRefresh.isConnected,'the refreshed List after the lost response');
- retryForm=recordDetails(rows().find(row=>row.dataset.number==='105')).querySelector('form');
+ retryForm=recordDetails(rows().find(row=>row.dataset.number==='105')).querySelector('[data-feedback-form]');
  check(retryForm.elements.request.value===retryId && retryForm.elements.token.value===retryToken,'refresh keeps the failed request identity');
  await submitted(retryForm,retryForm.querySelector('[value="tell"]'));
  check(posts.length===startPosts+3,'the lost response has one transport retry and one manual retry');
  check(posts.slice(startPosts).every(post=>post.get('request')===retryId && post.get('token')===retryToken),
        'each attempt uses the original signature');
- retryForm=recordDetails(rows().find(row=>row.dataset.number==='105')).querySelector('form');
+ retryForm=recordDetails(rows().find(row=>row.dataset.number==='105')).querySelector('[data-feedback-form]');
  check(retryForm.elements.request.value!==retryId,'success clears the saved retry identity');
  check(retryForm.elements.words.value==='' && retryForm.querySelector('[value="tell"]').disabled,'a successful send clears the box and disables Tell morty');
  realFeedback=false;failRefresh=true;
@@ -20193,7 +20365,7 @@ try{
  for(const action of ['read','park','tell','remove']){
   const row=rows().find(row=>row.dataset.number==='106');
   if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
-  const form=recordDetails(row).querySelector('form');
+  const form=recordDetails(row).querySelector('[data-feedback-form]');
   form.elements.until.value='2026-12-03';form.elements.words.value='Explain this simply';
   requestIds.push(form.elements.request.value);
   holdPost=action==='tell';

@@ -58,8 +58,8 @@ from scripts.build_queue.admission_records import (
 from scripts.production.staff import CopyOwner, RoleCopyOwner, StaffCopyOwner, copy_owner
 from scripts.lib.build_steps import (
     GATE_SCRIPTS,
-    OtherCommand, StepJob, VerifyCommand, build_call_arguments, command_job, command_program,
-    parse_command_program, read_step_names, verify_command,
+    TYPE_CHECK_BRANCH, OtherCommand, StepJob, VerifyCommand, build_call_arguments, command_job, command_program,
+    parse_command_program, read_step_names, type_check_command, verify_command,
 )
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.process_failure import failure_detail
@@ -3449,6 +3449,8 @@ class CopyArguments(argparse.Namespace):
     pid: int = 0
     verify_pid: int = 0
     scratch: bool = False
+    branch: str = TYPE_CHECK_BRANCH
+    production: str = ""
 
 
 def removal_allowance_seconds() -> float:
@@ -3527,7 +3529,40 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
                          help="copy a built relative path into a scratch folder")
     _ = run.add_argument("command", nargs=argparse.REMAINDER)
     _ = commands.add_parser("list", help="list standing trees and their busy state")
+    types = commands.add_parser("basedpyright", help="type check origin/<branch> through the queue")
+    _ = types.add_argument("--repo", required=True)
+    _ = types.add_argument("--branch", default=CopyArguments.branch)
+    _ = types.add_argument("--production", required=True, help="the production staff id or name that gets a red")
+    _ = types.add_argument("--owner", default="", help="select a fixed owner or staff member ID (default: nightly)")
     return parser.parse_args(argv, namespace=CopyArguments())
+
+
+def run_type_check(args: CopyArguments) -> int:
+    """Fetch origin/<branch> and type check it through the queue. A run with no result tells the owner."""
+    from scripts.production import nightly_run
+    from scripts.production.gate_modules import GateRefused
+
+    def tell(reason: str) -> None:
+        nightly_run.tell_not_run(args.branch, args.production, reason)
+
+    source = Path(args.repo or "").expanduser().resolve()
+    try:
+        _ = nightly_run.git(source, "check-ref-format", f"refs/heads/{args.branch}")
+        _ = nightly_run.git(source, "fetch", "origin", f"+refs/heads/{args.branch}:refs/remotes/origin/{args.branch}")
+        commit = nightly_run.git(source, "rev-parse", f"refs/remotes/origin/{args.branch}")
+        args.owner = args.owner or fallback_owner("nightly")
+        command = list(type_check_command(args.branch, args.production))
+        status = run_copy(args, command, CommittedSource(commit), NO_MERGE)
+    except GateRefused as error:
+        tell(nightly_run.not_run_reason(error))
+        raise CopyError(str(error)) from error
+    except (Exception, KeyboardInterrupt) as error:
+        tell(nightly_run.not_run_reason(error) if isinstance(error, Exception) else "interrupted by SIGINT")
+        raise
+    # The gate reports its own pass, red or failure. Another exit, such as a placement exit, gives no result.
+    if status not in (0, 1):
+        tell(f"The type check ended with exit {status}")
+    return status
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3596,6 +3631,8 @@ def main(argv: list[str] | None = None) -> int:
             return run_copy(args, command, policy, merge)
         if args.action == "gate-step":
             return run_gate_step(args, command_tail(args.command))
+        if args.action == "basedpyright":
+            return run_type_check(args)
         if args.action == "list":
             list_trees()
         else:

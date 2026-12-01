@@ -2803,7 +2803,8 @@ class AdmissionServer:
                  trace_policy: memory_trace.MemoryTracePolicy | memory_trace.TracesOff = memory_trace.TRACES_DISABLED,
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
                  scaler_reader: ScalerReader | None = None,
-                 caller_role: Callable[[int], named_machines.CallerRole] | None = None) -> None:
+                 caller_role: Callable[[int], named_machines.CallerRole] | None = None,
+                 mac_queue_caller: Callable[[int], bool] | None = None) -> None:
         from scripts.mac_test import offload
 
         state_dir = state_dir.resolve()
@@ -2820,6 +2821,9 @@ class AdmissionServer:
         # List 845: a request that names machines needs a showrunner session on the peer's process chain.
         self.caller_role: Callable[[int], named_machines.CallerRole] = (caller_role if caller_role is not None
             else lambda pid: named_machines.local_caller_role(pid, proc.path))
+        # A Mac queue route passes List 845 only from the nightly service with this tree's mac_queue_run.py on the chain.
+        self.mac_queue_caller: Callable[[int], bool] = (mac_queue_caller if mac_queue_caller is not None
+            else lambda pid: named_machines.nightly_mac_queue_run(pid, proc=proc.path))
         self.socket_path: Path = socket_path if socket_path is not None else wire.admission_socket_path()
         self.waiters: dict[str, WaitingAdmission] = {}
         self.verify_run_slots: dict[str, VerifyRunSlot] = {}
@@ -3999,6 +4003,13 @@ class AdmissionServer:
                 del self.places[key]
         self.persist()
 
+    def _killed_peak(self, run: wire.RunIdentity | wire.NoRun) -> int:
+        """Read the peak of the run's step that a memory stop killed, from the slot the run holds (List 888)."""
+        if not isinstance(run, wire.RunIdentity):
+            return 0
+        return max((held.ended_peak for held in map(gate.between_steps, self.slots.values())
+                    if held.run.pid == run.pid and held.run.start_time == run.start_time), default=0)
+
     def _row(self, request: wire.AdmitRequest | wire.LaunchRequest, place: WaiterPlace | records.NoWaiter) -> records.Waiter:
         profile, identity = request.profile, request.identity
         since = request.since if isinstance(place, records.NoWaiter) else place.since
@@ -4018,6 +4029,9 @@ class AdmissionServer:
         }
         if isinstance(place, WaiterPlace) and place.episode == request.episode and place.move_id:
             row["move_id"] = place.move_id
+        if isinstance(request, wire.AdmitRequest) and request.memory_kill_retry:
+            row["memory_kill_retry"] = True
+            row["need"] = max(row["need"], self._killed_peak(request.run))
         if identity.what:
             row["what"] = identity.what
         if isinstance(identity.verify, records.VerifyCall):
@@ -5231,7 +5245,8 @@ class AdmissionServer:
         cloud = isinstance(request.place, wire.CloudPlace)
         queue_waiter = records.stored_waiter(waiting.row)
         _ = queue_waiter.pop("move_id", None)
-        record = ReservationRecord(request.episode, str(stem), request.owner, 0 if cloud else profile.peak.bytes,
+        # The row need is the profile need, raised to the killed peak for a retry after a memory stop.
+        record = ReservationRecord(request.episode, str(stem), request.owner, 0 if cloud else waiting.row["need"],
             profile.repo, profile.step, profile.worktree, store.utc_iso(now), request.sidecar,
             request.test_width, request.call, stem.name, queue_waiter,
             profile.repository.key if isinstance(profile.repository, records.RepositoryIdentity) else "",
@@ -6573,7 +6588,8 @@ done
             return wire.LaunchRequest(request.episode, owner, request.since, identity, request.profile)
         return wire.AdmitRequest(request.episode, owner, local.argv, local.cwd, request.since, local.sidecar,
             identity, local.call, local.test_width, request.profile, local.fresh_test, local.token_back_at, request.run,
-            session=request.constraints.session, trace_sampling=local.trace_sampling)
+            session=request.constraints.session, trace_sampling=local.trace_sampling,
+            memory_kill_retry=local.memory_kill_retry)
 
     def _placement_row(self, request: wire.PlacementRequest) -> records.Waiter:
         admission = self._placement_admission(request)
@@ -8470,6 +8486,9 @@ done
         if isinstance(connection, NoConnection) or not (machines := named_machines.requested_machines(request)):
             return ""
         pid, _, _ = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if (isinstance(request, wire.PlacementRequest) and isinstance(request.route, target_config.MacQueueRoute)
+                and self.mac_queue_caller(pid)):
+            return ""
         role = self.caller_role(pid)
         return named_machines.refusal(machines, role) if isinstance(role, named_machines.NotShowrunner) else ""
 

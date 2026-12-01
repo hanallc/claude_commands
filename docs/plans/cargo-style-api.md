@@ -29,7 +29,7 @@ The inventory also found twelve paths that read or parse the same content again 
 | Production question (inventory) | Today | In `cargo style` |
 | --- | --- | --- |
 | Should this unit resume, repair, select work or wait? | `next_phase`, style_plan.py:3979 | `next` |
-| How many approved findings can this unit build? (COUNT) | `count_refill`, style_plan.py:3751 | `next` (inside the capacity loop); `next --count` for the count alone |
+| How many approved findings can this unit build? (COUNT) | `count_refill`, style_plan.py:3751 | `next` (inside the capacity loop). No `--count` form: `count_refill` has had no caller since 2026-11-21 (phase 405 removed `refill`). |
 | What did main touch since the synced tip? | `main_changes`, style_plan.py:201 | `next` (reply field `changed`) |
 | Does the next ticket need sync or a preceding merge? | `ticket_sync_wait`, style_plan.py:262 | `next` (outcome `SyncWait` or `MergeWait`) |
 | Which files are unavailable? | `busy_files`, style_plan.py:412 | input to `next` (see "The request") |
@@ -46,7 +46,7 @@ Five subcommands. nate approved the names (see "For nate"). Field and type names
 A machine call and a person use the same subcommand. Flags name the question. One JSON file carries production state that only `~/.claude` holds.
 
 ```
-cargo style next --repo <path> --ledger <style ledger> --unit <unit> --state <state.json> [--count]
+cargo style next --repo <path> --ledger <style ledger> --unit <unit> --state <state.json>
 ```
 
 1. `--ledger`: `cargo style` opens the Python ledger read-only for tickets, findings, approvals, judgments and sync. The Python publication adapter stays the only writer of the ledger until S8.
@@ -175,7 +175,7 @@ The phases keep their order. Three changes:
 1. S3 also builds the fact cache by blob id and the `next` request and reply types. The fact cache is a prerequisite of native declaration outcomes.
    1. Cold (review point 4): 4,637 blobs at 0.004 s is about 18.5 s in series, above the 10 s target. S3 parses on all cores (eight threads give about 2.3 s) and builds facts only for the paths an answer needs. S3 reports the count of needed blobs and the cold time. If cold is still above 10 s, the target comes back for review.
    2. Stop point (review point 5): when the first native selection has a time, S3 compares it with its share of the 3 s target. If it is above that share, the design comes back for review then, not at S7.
-2. S5 replaces `next_phase`, `count_refill` and `candidate_tickets` with one `next` call from the Python adapter. `queue`, `coverage`, `sites` and `finding` arrive in the phase that builds their answer: `sites` and `coverage` in S4, `finding` in S3.
+2. S5 replaces `next_phase` and `candidate_tickets` with one `next` call from the Python adapter. `queue`, `coverage`, `sites` and `finding` arrive in the phase that builds their answer: `sites` and `coverage` in S4, `finding` in S3.
 3. S6 adds the summary rows and the stored `next` answer to `selection.sqlite`.
 
 ## Python commands that still need raw facts (review point 6)

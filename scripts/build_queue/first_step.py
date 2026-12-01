@@ -474,10 +474,19 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
         local=queue_place.local_context(local))
 
 
-def assignment_matches_source(assignment: placement.PlacementAssignment, source: Path) -> bool:
-    """Check the current checkout against the assignment source key."""
+def source_mismatch(assignment: placement.PlacementAssignment, source: Path) -> str | None:
+    """Check the current checkout against the assignment source key.
+
+    A mismatch gives both keys and the read result, so the refusal saves them; a match gives None.
+    """
     key = treekey.tree_key(str(source))
-    return key is not None and assignment.source_key == execution_identity.SourceKeyKnown(key)
+    if key is not None and assignment.source_key == execution_identity.SourceKeyKnown(key):
+        return None
+    placed = assignment.source_key
+    placed_text = (f'placement key {placed.key}' if isinstance(placed, execution_identity.SourceKeyKnown)
+                   else f'placement key unavailable ({placed.reason})')
+    read_text = f'checkout key {key}' if key is not None else 'checkout key read failed'
+    return f'{placed_text}, {read_text}'
 
 
 def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, targets: tuple[str, ...]
@@ -499,8 +508,8 @@ def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, ta
         raise FirstStepRefused('the placement owner has a different gate job')
     if targets and assignment.destination.target not in targets:
         raise FirstStepRefused('the placement target is outside the caller target list')
-    if not assignment_matches_source(assignment, source):
-        raise FirstStepRefused('the requested source does not match the placement source')
+    if (mismatch := source_mismatch(assignment, source)) is not None:
+        raise FirstStepRefused(f'the requested source does not match the placement source: {mismatch}')
     status = client.placement_status(assignment.episode, assignment.attempt).status
     if (not isinstance(status, KnownPlacementStatus) or status.assignment != assignment
             or not isinstance(status.state, placement.CurrentAssignment)):

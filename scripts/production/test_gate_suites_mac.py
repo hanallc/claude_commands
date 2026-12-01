@@ -181,8 +181,8 @@ class MacGateSuitesTests(GateSuitesFixture):
         self.cloud_route.assert_called_once_with(
             self.checkout, mode=SuiteMode.TARGETED, full=False,
             module_time_limit_s=gate.DEFAULT_MODULE_TIME_LIMIT_S, selected=TreeSelection(paths, tree),
-            gate_job=gate_job, assignment=self.aws_assignment().assignment, daily_limit=COUNTED_IN_DAILY_LIMIT,
-            pin=NO_PIN)
+            gate_job=gate_job, type_dirs=(), assignment=self.aws_assignment().assignment,
+            daily_limit=COUNTED_IN_DAILY_LIMIT, pin=NO_PIN)
         self.assertFalse((self.state / "mac-call.json").exists())
 
     def start_fixture_mac(self) -> AbstractContextManager[mac_gate_process.MacGateProcess]:
@@ -1115,7 +1115,7 @@ class MacGateSuitesTests(GateSuitesFixture):
         self.cloud_route.assert_called_once_with(
             self.checkout, mode=SuiteMode.TARGETED, full=True,
             module_time_limit_s=gate.DEFAULT_MODULE_TIME_LIMIT_S, selected=gate.ALL_MODULES,
-            gate_job=GATE_JOB_NOT_RECORDED, assignment=aws.assignment,
+            gate_job=GATE_JOB_NOT_RECORDED, type_dirs=(), assignment=aws.assignment,
             daily_limit=COUNTED_IN_DAILY_LIMIT, pin=NO_PIN)
         self.assertEqual(self.module_events(), [])
 

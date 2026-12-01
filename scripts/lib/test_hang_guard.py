@@ -43,13 +43,15 @@ class ProcessRow:
     process: ProcessStat
     age_seconds: float
     cpu_seconds: float
+    wait_channel: str
+    signals: str
     write_calls: str
     command: str
 
     def line(self) -> str:
         process = self.process
         return (f"{process.pid} {process.parent} {process.group} {process.state} {self.age_seconds:.0f} "
-                f"{self.cpu_seconds:.2f} {self.write_calls} {self.command[:300]}")
+                f"{self.cpu_seconds:.2f} {self.wait_channel} {self.signals} {self.write_calls} {self.command[:300]}")
 
 
 def _read_process_stat(entry: Path) -> ProcessStat:
@@ -89,16 +91,34 @@ def _open_process(entry: Path, owner: ProcessStat) -> Generator[Path]:
         os.close(descriptor)
 
 
+def _signal_masks(entry: Path) -> str:
+    """Name the pending, blocked, ignored and caught signal masks, so a lost signal shows in the tree."""
+    try:
+        status = (entry / "status").read_text(encoding="ascii")
+    except OSError:
+        return "-"
+    masks = {line.split(":")[0]: line.split()[1].lstrip("0") or "0" for line in status.splitlines()
+             if line.startswith(("SigPnd:", "ShdPnd:", "SigBlk:", "SigIgn:", "SigCgt:"))}
+    names = (("pnd", "SigPnd"), ("shd", "ShdPnd"), ("blk", "SigBlk"), ("ign", "SigIgn"), ("cgt", "SigCgt"))
+    return ",".join(f"{short}={masks.get(field, '-')}" for short, field in names)
+
+
 def _process_row(proc: Path, owner: ProcessStat, uptime: float, ticks: int) -> ProcessRow:
     with _open_process(proc / str(owner.pid), owner) as entry:
         command = (entry / "cmdline").read_bytes()
+        try:
+            wait_channel = (entry / "wchan").read_text(encoding="ascii").strip() or "-"
+        except OSError:
+            wait_channel = "-"
+        signals = _signal_masks(entry)
         try:
             io = (entry / "io").read_text(encoding="ascii")
             writes = next((line.split()[1] for line in io.splitlines() if line.startswith("syscw:")), "-")
         except OSError:
             writes = "-"
     text = command.replace(b"\0", b" ").decode(errors="replace").strip()
-    return ProcessRow(owner, uptime - owner.started_ticks / ticks, owner.cpu_ticks / ticks, writes, text or owner.name)
+    return ProcessRow(owner, uptime - owner.started_ticks / ticks, owner.cpu_ticks / ticks, wait_channel, signals,
+                      writes, text or owner.name)
 
 
 def _tree_depths(processes: dict[int, ProcessStat], root: int) -> dict[int, int]:
@@ -125,7 +145,7 @@ def _process_tree(name: str) -> str:
     processes = _process_stats(proc)
     root = os.getpid()
     tree = _tree_depths(processes, root)
-    lines = [f"{name}: process tree at the hang (pid parent pgid state age_s cpu_s syscw command)"]
+    lines = [f"{name}: process tree at the hang (pid parent pgid state age_s cpu_s wchan signals syscw command)"]
     verified: set[int] = set()
     for pid, depth in tree.items():
         owner = processes[pid]

@@ -117,6 +117,11 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 #quota-help, #hours details { margin-top: 10px; font-size: 0.86rem; }
 #quota-help summary, #hours summary { font-weight: 600; cursor: pointer; }
 #quota-help li + li { margin-top: 4px; }
+#accounts td { vertical-align: top; white-space: normal; }
+#accounts td:first-child { white-space: nowrap; }
+/* nate, List 951: a limit that is not in AWS yet says so until the List 950 deploy. */
+#accounts .later { margin-left: 6px; padding: 1px 6px; border: 1px solid var(--warning); border-radius: 4px;
+  color: var(--warning); font-size: 0.78rem; white-space: nowrap; }
 #quota-help a, #quota-requests a { color: var(--ink); overflow-wrap: anywhere; }
 #quota-help p, .quota-requests p { margin: 0; color: var(--ink-2); }
 #quota-help p + p { margin-top: 4px; }
@@ -193,6 +198,21 @@ __PAGE_TITLE__
 <section class="card" id="refused"></section>
 <section class="card" id="launched"></section>
 <section class="card" id="hours"></section>
+<section class="card" id="accounts">
+  <h2>Accounts</h2>
+  <p class="note">AWS refuses each action that an account does not list here.</p>
+  <table>
+    <thead><tr><th>Account</th><th>Used by</th><th>Can do</th></tr></thead>
+    <tbody>
+      <tr><td><code>build-scaler</code></td><td>The gate and the hourly jobs on natedev and the Mac</td><td>Start and stop gate boxes. Read prices, quotas and box state. Read and write gate files. Only the listed types in the listed regions. <span class="later">not in AWS yet</span></td></tr>
+      <tr><td><code>build-cost-reader</code> <span class="later">not in AWS yet</span></td><td>The hourly bill refresh</td><td>Read the AWS bill, at most 24 times a day. Nothing else.</td></tr>
+      <tr><td><code>build-admin</code></td><td>nate, by hand, with his passphrase</td><td>Make, change and remove the AWS setup. Ask AWS for a quota change.</td></tr>
+      <tr><td><code>aws-build-plan</code></td><td>The preview of a setup change</td><td>Show what a setup change will do. It changes nothing.</td></tr>
+      <tr><td><code>GateRole</code></td><td>Each gate box</td><td>Nothing. The box gets one signed link for each file that it reads or writes.</td></tr>
+      <tr><td><code>GateExpiryRole</code></td><td>The AWS timer for the box time limit</td><td>Find gate boxes and stop each box that is past its time limit.</td></tr>
+    </tbody>
+  </table>
+</section>
 </main>
 <script id="aws-prices-data" type="application/json">__AWS_PRICES_DATA__</script>
 <script id="aws-gate-time-data" type="application/json">__AWS_GATE_TIME_DATA__</script>

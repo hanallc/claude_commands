@@ -3570,6 +3570,20 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         with self.assertRaises(ValueError):
             cloud_gate.validate_result({**self.result(), 'gate': gate_box.encode_run(run)}, self.request)
 
+    def test_result_carries_a_type_check_only_when_the_request_names_type_dirs(self) -> None:
+        test = gate.GateJobResult('fixture', 'test_ok.py', 0, 1, 'OK')
+        check = gate.GateJobResult('types', 'basedpyright', 0, 1, '', kind=gate.GateJobKind.TYPE_CHECK)
+        typed = {**self.request, 'type_dirs': ['scripts']}
+        for jobs, request, accepted in (((test, check), typed, True), ((test,), typed, True),
+                                        ((test, check), self.request, False), ((test, check, check), typed, False)):
+            with self.subTest(jobs=len(jobs), type_dirs='type_dirs' in request):
+                run = gate.GateRun(jobs, 1, 1)
+                if accepted:
+                    cloud_gate.validate_run_modules(run, request)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'The result has a different module list'):
+                        cloud_gate.validate_run_modules(run, request)
+
     def test_missing_final_log_allows_local_fallback(self) -> None:
         self.fake.has_log = False
         self.assertEqual(self.execute()['status'], 'fallback')
@@ -6045,6 +6059,22 @@ print('200', end='')
                          'import unittest')
         self.assertEqual(gate.checked_git(self.repo, 'rev-parse', 'HEAD'), head)
         self.assertEqual((self.repo / '.git/index').read_bytes(), index)
+
+    def test_request_names_type_dirs_only_when_the_gate_asks_for_a_type_check(self) -> None:
+        with mock.patch.object(gate, 'type_checker_requirement', return_value='basedpyright==1.39.10'):
+            plain = cloud_gate.prepare_request(self.repo, self.root / 'plain', gate.SuiteMode.GATE, 1800)
+            typed = cloud_gate.prepare_request(self.repo, self.root / 'typed', gate.SuiteMode.GATE, 1800,
+                                               type_dirs=('scripts',))
+        with mock.patch.object(gate, 'type_checker_requirement', return_value=None):
+            unread = cloud_gate.prepare_request(self.repo, self.root / 'unread', gate.SuiteMode.GATE, 1800,
+                                                type_dirs=('scripts',))
+
+        self.assertNotIn('type_dirs', plain)
+        self.assertEqual(typed['type_dirs'], ['scripts'])
+        self.assertEqual(typed['type_checker'], 'basedpyright==1.39.10')
+        self.assertEqual(typed.keys() - {'type_dirs', 'type_checker'}, plain.keys())
+        # Without natedev's type checker version, the box gets no type check and natedev runs it.
+        self.assertEqual(unread.keys(), plain.keys())
 
     def test_working_tree_reads_a_same_size_edit_at_the_index_mtime(self) -> None:
         _ = gate.checked_git(self.repo, 'config', 'core.trustctime', 'false')

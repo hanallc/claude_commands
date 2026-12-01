@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from dataclasses import replace
 from pathlib import Path
 from typing import cast, final, override
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from unittest import mock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
 from scripts.aws_target.gate_pin import NO_PIN, GatePin
@@ -168,6 +168,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
         received: list[tuple[str, str]] = []
 
         with (mock.patch.dict(os.environ, self.environment),
+              mock.patch.object(gate, "gate_output_path", return_value="the gate output"),
               isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment)):
             parent = fixture_member("showrunner", name="fixture-production")
             owner = fixture_member("unit", name="fixture-unit", parent=parent.id)
@@ -183,8 +184,9 @@ class MergeGateSuitesTests(GateSuitesFixture):
                         self.assertIsInstance(route, send.QueuedStaffRecipient)
                         if not isinstance(route, send.QueuedStaffRecipient):
                             self.fail("The private owner must resolve through its staff row")
-                        received.append((route.address, send.body_text(arguments)))
-                    self.assertEqual(received[position:position + 1], [(f"session:{owner.current_session}", report)])
+                        received.append((route.address, cast(str, call.kwargs["input"])))
+                    self.assertEqual(received[position:position + 1], [(f"session:{owner.current_session}",
+                                     "time limit: limit 10 s; elapsed 11 s\nFull report: the gate output")])
         self.assertEqual(len(received), 2)
 
     def test_time_limit_notice_uses_caller_when_copy_has_no_owner(self) -> None:
@@ -204,6 +206,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
               mock.patch.object(scratch, "copy_lock", return_value=contextlib.nullcontext()),
               mock.patch.object(gate, "gate_recovery", return_value=contextlib.nullcontext()),
               mock.patch.object(gate, "run_gate_suites", return_value=run),
+              mock.patch.object(gate, "gate_output_path", return_value="the gate output"),
               mock.patch.object(subprocess, "run", return_value=
                                 subprocess.CompletedProcess([], 0, "SENT: fixture caller", "")) as delivery,
               contextlib.redirect_stdout(io.StringIO())):
@@ -212,7 +215,8 @@ class MergeGateSuitesTests(GateSuitesFixture):
         request.assert_called_once_with("")
         delivery.assert_called_once()
         self.assertEqual(delivery.call_args.args, (session_send.send_argv(
-            "--to", f"session:{caller}", "--from", "gate", "--key", f"gate-time-limit:{self.checkout}", "--text", report),))
+            "--to", f"session:{caller}", "--from", "gate", "--key", f"gate-time-limit:{self.checkout}"),))
+        self.assertEqual(delivery.call_args.kwargs["input"], "time limit: limit 10 s; elapsed 11 s\nFull report: the gate output")
 
     def test_cpu_token_wait_returns_to_the_runner_at_its_deadline(self) -> None:
         reader, writer = os.pipe()
@@ -262,10 +266,42 @@ class MergeGateSuitesTests(GateSuitesFixture):
         run = gate.GateRun((failed,), 3, 0, time_limit_report=report)
         self.assertFalse(run.passed)
         from scripts.message import session_send
-        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "SENT: fixture", "")) as tell:
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "SENT: fixture", "")) as tell, \
+                mock.patch.object(gate, "gate_output_path", return_value="/fixture/gate.log"):
             gate.tell_time_limit("fixture", self.checkout, run)
         self.assertEqual(tell.call_args.args, (session_send.send_argv(
-            "--to", "fixture", "--from", "gate", "--key", f"gate-time-limit:{self.checkout}", "--text", report),))
+            "--to", "fixture", "--from", "gate", "--key", f"gate-time-limit:{self.checkout}"),))
+        self.assertEqual(tell.call_args.kwargs["input"], "\n".join((
+            "time limit: limit 2 s; elapsed 3.000 s", "Failed: 1 modules: message/test_red.py",
+            "Full report: /fixture/gate.log")))
+
+    def test_time_limit_notice_with_600_modules_names_ten_of_each_and_fits_one_message(self) -> None:
+        report = "time limit: limit 3081 s; elapsed 3081.314 s; running modules: hooks/test_busy0.py\n" + "x" * 200_000
+        stopped = [gate.GateJobResult("hooks", f"test_busy{index}.py", -15, 3081, "partial", killed_for=report)
+                   for index in range(11)]
+        waiting = [gate.GateJobResult("message", f"test_wait{index:03}.py", 124, 0,
+                                      "did not start before the time limit", killed_for=report) for index in range(600)]
+        failed = [gate.GateJobResult("copies", "test_red.py", 1, 4, "Traceback: fixture failure")]
+        run = gate.GateRun((*stopped, *waiting, *failed), 3081, 0, time_limit_report=report)
+
+        notice = gate.time_limit_notice(run, "/fixture/gate.log")
+
+        lines = notice.split("\n")
+        self.assertEqual(lines[0], "time limit: limit 3081 s; elapsed 3081.314 s")
+        self.assertEqual(lines[1], "Stopped at the limit: 11 modules: "
+                         + ", ".join(f"hooks/test_busy{index}.py" for index in range(10)) + " and 1 more")
+        self.assertEqual(lines[2], "Did not start: 600 modules: "
+                         + ", ".join(f"message/test_wait{index:03}.py" for index in range(10)) + " and 590 more")
+        self.assertEqual(lines[3], "Failed: 1 modules: copies/test_red.py")
+        self.assertEqual(lines[4], "Full report: /fixture/gate.log")
+        self.assertLess(len(notice), 4096)
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "SENT: fixture", "")) as tell, \
+                mock.patch.object(gate, "gate_output_path", return_value="/fixture/gate.log"), \
+                contextlib.redirect_stdout(io.StringIO()) as printed:
+            gate.tell_time_limit("fixture", self.checkout, run)
+        self.assertEqual(tell.call_args.kwargs["input"], notice)
+        self.assertTrue(all(len(argument) < 4096 for argument in cast(list[str], tell.call_args.args[0])))
+        self.assertIn("Gate time limit notice: SENT: fixture", printed.getvalue())
 
     @gate_suites("hooks", "message")
     def test_targeted_selection_precedes_the_assigned_aws_route(self) -> None:
@@ -307,9 +343,11 @@ class MergeGateSuitesTests(GateSuitesFixture):
 
                 def route(repo: Path, *, mode: gate.SuiteMode, full: bool,
                           module_time_limit_s: float, selected: gate.AllModules | gate.TreeSelection,
-                          gate_job: StepJob | GateJobNotRecorded,
+                          gate_job: StepJob | GateJobNotRecorded, type_dirs: Sequence[str],
                           assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope,
                           pin: GatePin) -> gate.GateRun | str:
+                    # Only a type check run asks the AWS box for the type check.
+                    self.assertEqual(type_dirs, ())
                     self.assertEqual(assignment, aws.assignment)
                     self.assertEqual(daily_limit, COUNTED_IN_DAILY_LIMIT)
                     self.assertEqual(pin, NO_PIN)

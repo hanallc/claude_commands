@@ -833,6 +833,8 @@ class LedgerTests(CostFixture):
         self.assertEqual(self.estimate(self.start + 3600).monthly.usd, Decimal("0.625"))
 
     def test_daily_spend_preserves_provisional_bill_state(self) -> None:
+        # One read settles each fixture bill, so the spend days show it as the bill.
+        self.replace('cost_explorer_unchanged_reads', '1')
         self.inventory(self.start - 86400)
         self.observe(self.start - 86400, 'stopped')
         reading = ledger.ChargeRead('2026-01-14', self.start, self.start - 86400, self.start,
@@ -1294,7 +1296,72 @@ class LedgerTests(CostFixture):
         self.assertEqual(ledger.gate_rate((reading,), 'm7a.8xlarge', Decimal('.8'), self.start, '2026-01-15', 'eu-north-1'),
                          ledger.BoxRate(Decimal('.8'), 'spot_max_usd_per_hour'))
 
+    def test_an_early_bill_read_shows_as_an_estimate_until_equal_reads_settle_it(self) -> None:
+        self.costs({'cost_explorer_unchanged_reads': '2', 'cost_explorer_lookback_days': '7',
+                    'cost_explorer_watch_days': '7', 'observation_max_age_seconds': '259200',
+                    'cost_explorer_interval_seconds': '3600'})
+        start = self.start
+        end = start + 86400
+        self.running(end - 4 * 3600)
+        self.observe(end, 'stopped')
+        bill = ledger.ChargeRead('2026-01-15', end, start, end, Decimal(2), Decimal(0), Decimal(0),
+                                 (ledger.UsageTypeCost('storage', Decimal(2)),))
+        settings = config.read_settings(self.settings)
+        # The first read comes early and is low; the next two equal reads settle the bill.
+        for offset, amount, source in ((1, '1.23', 'estimated from configured prices'),
+                                        (2, '3.56', 'estimated from configured prices'),
+                                        (3, '3.56', 'AWS bill')):
+            at = end + offset * 3600
+            with self.subTest(at=at), mock.patch.object(ledger, 'send_settled_changes', return_value=True):
+                _ = self.book.refresh_charges(self.settings, at, lambda _start, _end: (
+                    replace(bill, at=at, actual_usd=Decimal(amount)),))
+                day = next(row for row in self.book.spend_days(settings, at) if row.day == bill.day)
+                self.assertEqual(day.source, source)
+                if source == 'AWS bill':
+                    self.assertEqual(day.usd, Decimal(amount))
+                else:
+                    self.assertNotEqual(day.usd, Decimal(amount))
+
+    def closed_box_rate(self, prices: Sequence[ledger.RegionalSpotPrice]) -> tuple[ledger.BoxRate, ledger.BoxRate]:
+        """Price one closed box and one open box of a type and region that no bill names."""
+        now = self.start + 3600
+        ledger.write_spot_prices(self.state, prices)
+        document = ledger.mapping(cast(object, json.loads(self.book.path.read_text())))
+        document['gate_reservations'] = [
+            {'attempt': attempt, 'at': self.start, 'expires': now + 600, 'usd_per_hour': '.8', 'allowance_usd': '0',
+             'instance_type': 'c7a.8xlarge', 'region': 'eu-south-2', 'state': state}
+            for attempt, state in (('closed', {'kind': 'terminated', 'at': self.start + 600, 'instance_id': 'i-closed'}),
+                                   ('open', {'kind': 'running', 'instance_id': 'i-open'}))]
+        _ = self.book.path.write_text(json.dumps(document))
+        closed, open_box = self.book.priced_snapshot(now).gate_reservations
+        return closed.rate, open_box.rate
+
+    def test_a_closed_box_with_no_bill_rate_costs_its_saved_spot_price(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        prices = tuple(ledger.RegionalSpotPrice(region, zone, kind, Decimal(usd), self.start)
+                       for region, zone, kind, usd in (('eu-south-2', 'eu-south-2a', 'c7a.8xlarge', '.35'),
+                                                       ('eu-south-2', 'eu-south-2b', 'c7a.8xlarge', '.33'),
+                                                       ('eu-north-1', 'eu-north-1a', 'c7a.8xlarge', '.30')))
+        closed, open_box = self.closed_box_rate(prices)
+        # The lowest zone price of the box type and region, never the bid ceiling.
+        self.assertEqual(closed, ledger.BoxRate(Decimal('.33'), ledger.SAVED_SPOT_PRICE))
+        # An open box keeps the ceiling as its reserve.
+        self.assertEqual(open_box, ledger.BoxRate(Decimal('.8'), 'spot_max_usd_per_hour'))
+
+    def test_a_closed_box_with_no_saved_spot_price_keeps_the_bid_ceiling(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        other = ledger.RegionalSpotPrice('eu-north-1', 'eu-north-1a', 'c7a.8xlarge', Decimal('.30'), self.start)
+        for prices in ((), (other,)):
+            with self.subTest(prices=len(prices)):
+                closed, open_box = self.closed_box_rate(prices)
+                self.assertEqual(closed, ledger.BoxRate(Decimal('.8'), 'spot_max_usd_per_hour'))
+                self.assertEqual(open_box, ledger.BoxRate(Decimal('.8'), 'spot_max_usd_per_hour'))
+
     def test_gate_cap_uses_bills_and_reprices_existing_boxes(self) -> None:
+        # One read settles each fixture bill, so the spend days show it as the bill.
+        self.replace('cost_explorer_unchanged_reads', '1')
         _ = (self.root / 'cloud_gate.conf').write_text('regions=us-east-2\n')
         now = self.start + 120
         self.inventory(self.start - 86400)

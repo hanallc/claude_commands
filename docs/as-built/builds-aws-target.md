@@ -1127,6 +1127,9 @@ The minimum charge applies once per lifetime.
 The older builder and paired trials use the same daily rate rule.
 Reservations without a region use the highest configured regional rate.
 A region without a usable bill rate uses the configured rate ceiling.
+A closed gate in such a region uses the lowest zone price for its type and region in `spot-prices.json`.
+That rate has the source `saved Spot price`. A closed gate with no saved price keeps the ceiling.
+An open gate keeps the ceiling, so the reserve stays the same.
 Completed gates also use bill rates for non-compute costs.
 Public IPv4 and gp3 root storage use regional rates over the gate's actual box hours.
 The root charge uses `root_gib` and the number of hours in the bill's month.
@@ -1161,6 +1164,8 @@ Within the lookback, the last `cost_explorer_unchanged_reads` reads after the UT
 Reads less than `cost_explorer_interval_seconds` apart count once.
 A different amount starts a new count. The AWS service logs the day and both amounts when the day becomes unsettled.
 Outside the lookback, the latest valid amount qualifies.
+The spend days and the AWS page show a bill day as the bill only after this rule settles it.
+Until then the day shows the ledger estimate, labeled “estimate”. An early read never shows as the bill.
 The adjustment preserves query fees and any open gate allowances or reservations already in the total.
 
 Each scheduled Cost Explorer read requests the last `cost_explorer_watch_days=45` completed UTC days.
