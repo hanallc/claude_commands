@@ -80,7 +80,7 @@ class FakeMac:
         self.login: str | None = None
         self.others: dict[str, str] = {"claude1": "one@example.invalid"}
         self.files: new_account.FilesReport = new_account.FilesReport(
-            missing_settings=[["permissions.allow", "fixture"]], nightly=False, color=False, note=False, command=False)
+            missing_settings=[["permissions.allow", "fixture"]], color=False, note=False, command=False)
         self.kinds: list[new_account.Kind] = []
 
     def report(self, kind: new_account.Kind, account: new_account.NewAccount) -> new_account.Report:
@@ -134,11 +134,8 @@ class NewAccountTests(unittest.TestCase):
         _ = self.enterContext(patch.object(subprocess, "run", side_effect=AssertionError("no real process")))
         _ = self.enterContext(patch.object(subprocess, "Popen", side_effect=AssertionError("no real process")))
         self.write_settings([])
-        nightly = self.home / ".claude/scripts/nightly_review/settings.json"
-        nightly.parent.mkdir(parents=True)
-        _ = nightly.write_text(json.dumps({"permissions": {"deny": ["Edit(~/.claude/**)"]}}))
         self.colors = self.home / ".claude/config/statusline.conf"
-        self.colors.parent.mkdir()
+        self.colors.parent.mkdir(parents=True, exist_ok=True)
         _ = self.colors.write_bytes(FIXTURE_STATUSLINE)
         self.mac = FakeMac()
 
@@ -189,7 +186,6 @@ class NewAccountTests(unittest.TestCase):
         _ = write()
         here = new_account.local_report("files", new_account.parse_account("claude", message.split("(")[1].split(")")[0]))
         self.mac.files.update(missing_settings=cast(new_account.FilesReport, here)["missing_settings"],
-                              nightly=cast(new_account.FilesReport, here)["nightly"],
                               color=cast(new_account.FilesReport, here)["color"])
         return "committed and pushed"
 
@@ -267,7 +263,7 @@ class NewAccountTests(unittest.TestCase):
         self.assertEqual(json.loads(stdout), {
             "missing_settings": [[where, entry] for where, entry in new_account.settings_entries(
                 new_account.parse_account("claude", "claude4"))],
-            "nightly": False, "color": True, "note": False, "command": False})
+            "color": True, "note": False, "command": False})
 
     def test_claude_wizard_runs_ten_steps_on_both_machines(self) -> None:
         self.log_in("claude1", "one@example.invalid")
@@ -283,10 +279,10 @@ class NewAccountTests(unittest.TestCase):
         self.assertIn("Mac ~/.claude4 logged in as four@example.invalid; no other login changed", out)
         self.assertIn("+ sandbox.filesystem.allowWrite   ~/.claude4", out)
         self.assertTrue(out.endswith("claude4 is ready. Hana console, Accounts shows its row."))
-        self.assertEqual(self.published, ["new-account(claude4): settings.json lines",
-                                          "new-account(claude4): nightly review rule and footer color"])
+        # The fixture already colors claude4, so the Config step only checks.
+        self.assertEqual(self.published, ["new-account(claude4): settings.json lines"])
         self.assertEqual(new_account.missing_settings(new_account.parse_account("claude", "claude4")), [])
-        self.assertIn("✓   8  Config        nightly review deny rule, footer color orange; committed and pushed", out)
+        self.assertIn("✓   8  Config        footer color orange; committed and pushed", out)
         self.assertIn("login: four@example.invalid\n", (self.notes / "claude4.md").read_text(encoding="utf-8"))
         self.assertEqual(self.ran[1:], [["rebuild"], ["zsh", "-ic", "macrebuild"]])
         self.assertEqual([message for message, _ in self.nixos_commits], ["feat(shell): add the claude4 account command"])

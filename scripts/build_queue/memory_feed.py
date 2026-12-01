@@ -555,20 +555,7 @@ class ScalerRun(TypedDict):
     target: str
 
 
-class LastMove(TypedDict):
-    kind: Literal["bump"]
-    who: str
-    who_id: NotRequired[staff.StaffId]
-    from_place: int
-    to_place: int
-    at: str
-
-
-class MoveFields(TypedDict):
-    last_move: NotRequired[LastMove]
-
-
-class RowQueueNotes(CallNotes, MoveFields):
+class RowQueueNotes(CallNotes):
     caller: NotRequired[str]
     owner_text: NotRequired[str]
     name_parts: NotRequired[list[staff_names.NamePart]]
@@ -900,6 +887,7 @@ class QueueRowTitle(TypedDict):
 class NamedQueueRow(TypedDict):
     name: QueueRowName | ProcessName
     title: QueueRowTitle
+    tooltip_unit: UnitCell
 
 
 def queue_row_labels(step: QueueRowName, name: QueueRowName, *, unit: UnitCell = "",
@@ -908,14 +896,14 @@ def queue_row_labels(step: QueueRowName, name: QueueRowName, *, unit: UnitCell =
     name = QueueRowName.owner_only(name, step, caller, ci_label)
     step = QueueRowName.owner_only(step, name)
     if ci_label:
-        return {"name": name, "title": {"unit": "", "step": CIJobTitle(ci_label)}}
+        return {"name": name, "title": {"unit": "", "step": CIJobTitle(ci_label)}, "tooltip_unit": ""}
     if isinstance(unit, StaffUnitName) and step != unit:
-        return {"name": name, "title": {"unit": unit, "step": step}}
-    return {"name": name, "title": {"unit": "", "step": name}}
+        return {"name": name, "title": {"unit": unit, "step": step}, "tooltip_unit": unit}
+    return {"name": name, "title": {"unit": "", "step": name}, "tooltip_unit": unit}
 
 
 def process_row_labels(name: ProcessName) -> NamedQueueRow:
-    return {"name": name, "title": {"unit": "", "step": name}}
+    return {"name": name, "title": {"unit": "", "step": name}, "tooltip_unit": ""}
 
 
 @overload
@@ -956,7 +944,16 @@ def ended_step_name(facts: admission_records.EndedStepFacts, names: StepNames, c
         facts.project if isinstance(facts.project, str) else "", facts.folder if isinstance(facts.folder, str) else "", names)
 
 
+class MachineRun(TypedDict):
+    """One AWS machine of a run: when it started and ended (0 for the current machine or an unknown end)."""
+    started_at: float
+    ended_at: float
+    ended_text: str
+    aws_ended: bool
+
+
 class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
+    machine_runs: NotRequired[list[MachineRun]]
     kill_ref: NotRequired[str]
     read_at: NotRequired[float]
     machine: NotRequired[str]
@@ -1123,6 +1120,19 @@ class FeedStaff:
             member = self.worktree_owner(machine, folder)
         return self.labels_by_id.get(member.id) if member is not None else None
 
+    def placement_tooltip_owner(self, step: admission_records.RunningStep) -> TooltipOwnerOverride | None:
+        """Match the caller's raw unit name to the placement."""
+        member = self.members.by_current_session(step.session_id) if step.session_id else None
+        if member is None or step.unit in ("", "—"):
+            return None
+        unit = self.members.parent_of(member) if member.kind == "worker" else member
+        if unit is None or unit.kind != "unit" or unit.name != step.unit:
+            return None
+        labels = self.labels_by_id.get(member.id)
+        if labels is None or labels.showrunner in ("", "—"):
+            return None
+        return {"unit": unit.name, "showrunner": labels.showrunner}
+
     def fixed_owner_labels(self, staff_id: staff.StaffId) -> unit_labels.UnitLabels | None:
         return self.labels_by_id.get(staff_id)
 
@@ -1219,6 +1229,12 @@ def held_place_row(place: admission_records.HeldPlace, zone: tzinfo, names: Step
     return row
 
 
+class TooltipOwnerOverride(TypedDict):
+    unit: str
+    showrunner: str
+    step_is_unit: NotRequired[Literal[True]]
+
+
 class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     kind: Literal["mac-build"]
     row_owner: QueueRowName
@@ -1227,6 +1243,7 @@ class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     gate_label: str
     showrunner: str
     unit: str
+    tooltip_owner_override: NotRequired[TooltipOwnerOverride]
     pid: int
     machine: Literal["mac"]
     started_at: float
@@ -1819,7 +1836,7 @@ def mac_verify_sources(call_ids: set[str]) -> dict[str, MacBuildSource]:
 def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading,
                  identity: unit_labels.UnitLabels, *, names: StepNames,
                  placed_step: admission_records.RunningStep | None = None, source_folder: str = "",
-                 verify_source_missing: bool = False) -> MacBuildRow:
+                 verify_source_missing: bool = False, tooltip_owner: TooltipOwnerOverride | None = None) -> MacBuildRow:
     """Keep Mac memory and its stage separate from natedev admission values."""
     label = ci_step_label(build.ci_runner, build.ci_job) if build.origin is queue_view.MacBuildOrigin.CI else ""
     gate = queue_view.gate_label_text(build)
@@ -1877,6 +1894,14 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
                           "unit": "tests" if build.counter.phase.startswith("test:") else "units"}
                          if isinstance(build.counter, progress.ProgressCounter) else
                          {"kind": "NoProgress", "reason": build.counter.reason})}
+    if tooltip_owner is not None and not ci:
+        title = row["title"]
+        step = title["step"] if title["unit"] else row_step or title["step"]
+        title_labels = unit_labels.make_labels(step, unit_labels.NoShowrunner(),
+                                               unit_labels.DirectsUnit(tooltip_owner["unit"]))
+        if title_labels.session == title_labels.unit:
+            tooltip_owner = {**tooltip_owner, "step_is_unit": True}
+        row["tooltip_owner_override"] = tooltip_owner
     if placement_notes is not None:
         row["runs_on"] = placement_notes["runs_on"]
         row["targets"] = placement_notes["targets"]
@@ -1895,6 +1920,15 @@ def cloud_stage(row: wire.CloudRow) -> str:
     if isinstance(row.progress, cloud_progress.CloudProgress):
         return row.progress.stage or ("testing" if row.progress.state == "running" else row.progress.state)
     return "testing" if isinstance(row.counter, progress.ProgressCounter) else ""
+
+
+def machine_runs(spot: remote_use.SpotRetry, zone: tzinfo) -> list[MachineRun]:
+    """List each AWS machine of a run, oldest first: the machines AWS ended, then the current one."""
+    lost: list[MachineRun] = [{"started_at": machine.started_at, "ended_at": machine.ended_at,
+                               "ended_text": targets.clock(datetime.fromtimestamp(machine.ended_at, UTC), zone)
+                               if machine.ended_at > 0 else "", "aws_ended": machine.aws_ended}
+                              for machine in spot.lost]
+    return [*lost, {"started_at": spot.started_at, "ended_at": 0, "ended_text": "", "aws_ended": False}]
 
 
 def cloud_row_progress(counter: progress.ProgressCounter | progress.NoCounter) -> RowProgress | NoProgress:
@@ -3699,18 +3733,6 @@ def move_progress(directory: Path) -> person_actions.BumpProgress:
         return person_actions.BumpProgress()
 
 
-def move_fields(move: person_actions.AppliedBump | None, members: FeedStaff, zone: tzinfo) -> MoveFields:
-    if move is None:
-        return {}
-    actor = members.members.by_member_reference(move.who) if move.who else None
-    who = actor.name if actor is not None else ("user" if move.who == "user" else "name not recorded")
-    last_move: LastMove = {"kind": "bump", "who": who, "from_place": move.from_place,
-                           "to_place": move.to_place, "at": datetime.fromtimestamp(move.at, zone).strftime("%H:%M %Z")}
-    if actor is not None:
-        last_move["who_id"] = actor.id
-    return {"last_move": last_move}
-
-
 def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
             report_version: str = "", holders: TokenHolders | TokenHoldersUnknown = NO_TOKEN_DUMP_YET,
             *, program_memory: program_memory_feed.ProgramMemoryFeed | None = None,
@@ -3749,9 +3771,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     members = FeedStaff(staff_display.members)
     zone = user_zone()
     bump_progress = move_progress(admission)
-    moves = bump_progress.moves
-    moves_by_key = {move.step_key: move for move in moves.values()}
-    moves_by_waiter = {(move.owner.pid, move.owner.start_time, move.since): move for move in moves.values()}
     routes = target_availability.MacRoutes(snapshots, labels, zone)
     ci_readings = gate.ci_readings(entry.step.measured for entry in explanation.running)
     ci_units = ci_runner_units(ci_readings)
@@ -3864,12 +3883,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             display_name = title_step
             parts = (staff_names.text_parts(staff_names.StaffReference(owner.unit))
                      if isinstance(owner.unit, StaffUnitName) and owner.unit == display_name else [])
-            move = None
         else:
             step, reservation = running
-            saved_waiter = reservation.get("queue_waiter")
-            move = (moves_by_waiter.get((reservation["pid"], reservation["start_time"], saved_waiter["since"]))
-                    if saved_waiter is not None else None)
             ci_label = recorded_ci_label(step, ci_runners)
             job = NotGateStep() if ci_label else local_job(step)
             reservation_caller = reservation.get("queue_waiter", {}).get("session_name", reservation.get("session_name", ""))
@@ -3888,7 +3903,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         row_labels = queue_row_labels(title_step, display_name, unit=owner.unit, ci_label=ci_label, caller=owner.caller)
         step_host = admission_records.execution_host(step, machine) if step is not None else machine
         step_home = run_homes.get(step_host, "")
-        walk.append({**row_labels, **move_fields(move, members, zone),
+        walk.append({**row_labels,
                      "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
                      **owner.fields(ci_label=ci_label), "between_steps": step is None,
                      "state": "", "pid": pid, "detail": detail, "used": use,
@@ -3983,12 +3998,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["run_folder"] = folder
             if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.region, str):
                 remote_row["aws_region"] = step.remote_use.region
+            if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(step.remote_use.spot, remote_use.SpotRetry):
+                remote_row["machine_runs"] = machine_runs(step.remote_use.spot, zone)
             if placed := gate_placement_notes(step):
                 remote_row["runs_on"] = placed["runs_on"]
                 remote_row["targets"] = placed["targets"]
                 remote_row["because"] = placed.get("because", "")
-            if step.mac_placement:
-                remote_row = {**remote_row, **move_fields(moves.get(step.mac_placement.partition("/")[0]), members, zone)}
             if guest:
                 remote_row["guest_run"] = {"target": MAC_LINUX_TARGET, "attempt": guest.attempt}
                 sample = guest.memory
@@ -4129,15 +4144,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         shown_waiter = replace(waiter, step=job_step(job, waiter.step), unit=identity.unit)
         named = local_step_name(shown_waiter, owner, names, labels, ci_label, job)
         member = None
-        move = None
         if place <= len(parsed.ordered):
             _, ordered_waiter = parsed.ordered[place - 1]
             if (ordered_waiter["pid"], ordered_waiter["since"]) == (waiter.pid, waiter.since):
                 row_id = ordered_waiter.get("move_id", "")
                 member = move_members.get(row_id)
-                move = moves_by_key.get(row_id)
-                if move is None:
-                    move = moves_by_waiter.get((ordered_waiter["pid"], ordered_waiter["start_time"], waiter.since))
         if member is not None:
             matched_move_ids.add(member.row_id)
         waiting_position += 1
@@ -4148,7 +4159,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         notes: TargetNotes = (gate_placement_notes(waiter) or {"runs_on": target_text, "targets": list(targets),
             "mac_text": ""}) if targets else (ci_target_notes(machine) if ci_label else step_target_notes(waiter, routes))
         waiters[place] = {**queue_row_labels(named.title, named.name, unit=owner.unit, ci_label=ci_label, caller=owner.caller),
-                        **move_fields(move, members, zone),
                         "name_parts": named.parts if staff_names.parts_text(named.parts) == named.name else staff_names.text_parts(named.name),
                         **owner.fields(ci_label=ci_label),
                         "pid": (waiter.run.pid if isinstance(waiter.run, LiveBuildRun) else waiter.pid), "detail": "" if ci_label else identity.unit,
@@ -4205,9 +4215,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     mac_units.get(build.pid) or current or unit_labels.UnitLabels(""))
             mac_row: MacBuildRow = mac_work_row(build, mac_reading, identity, names=names, placed_step=placed,
                                    source_folder=source.folder if source is not None else "",
-                                   verify_source_missing=verify_source_missing)
-            if placed is not None:
-                mac_row = {**mac_row, **move_fields(moves.get(placed.mac_placement.partition("/")[0]), members, zone)}
+                                   verify_source_missing=verify_source_missing,
+                                   tooltip_owner=members.placement_tooltip_owner(placed) if placed is not None else None)
             work_rows.append(mac_row)
     work_rows.sort(key=lambda row: row["started_at"])
     model = queue_view.QueueModel(parsed, labels, names=names)

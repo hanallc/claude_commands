@@ -21,6 +21,7 @@ Needs me shows those instructions with **Works** and **Not fixed**.
 **Works** sets Delivered and writes the fixed Done status.
 How is the repair instruction. When is the time the item became Repaired. Proof is the time nate pressed Works.
 **Not fixed** sets Working and sends the user's words to the owner and producer.
+A producer records Not fixed said outside the Studio with `the_list.py not-fixed`. The latest status quotes the user's words.
 
 Review files a Change when the user sends feedback or returns the change to a team.
 **Ask showrunner to check** files a Validation with the showrunner as owner.
@@ -104,6 +105,10 @@ The command retains the native record and adds `moved to List item <n>` to its l
 A repeat run uses the saved List number for an interrupted move.
 The command checks the current state while it holds the source lock.
 Native replies appear with the List report and stay out of Review counts and `/next`.
+
+Studio shows readable List rows when a record fails to load.
+The page names the unavailable source and offers **Retry**.
+A refresh clears a failed action notice when the saved row changes or leaves the List.
 
 ## Go requests
 
