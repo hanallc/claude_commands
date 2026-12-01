@@ -6376,7 +6376,7 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const item=row(1),toggle=item.querySelector('.list-toggle');
- toggle.click();await paint();
+ toggle.click();await until(()=>recordDetails(item)?.querySelector('[data-question-read]'));
  const form=recordDetails(item).querySelector('[data-question-read]');
  const words=form.elements.words,status=form.querySelector('[data-send-status]');
  const realFetch=window.fetch.bind(window);
@@ -6716,6 +6716,35 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
  answers.click();await paint();
  check(!row(1).hidden && row(1).dataset.parked==='true','Answers includes the parked question.');
  check(row(1).querySelector('[data-new-answer]'),'The parked question shows the new answer.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_make_it_a_work_item_menu_sets_the_kind(self) -> None:
+        self.file_answered_studio_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ document.querySelector('[data-list]').dataset.undoSeconds='0';
+ const item=row(1);
+ item.querySelector('.list-toggle').click();await paint();
+ const menu=recordDetails(item).querySelector('[data-work-item-menu]');
+ const toggle=menu.querySelector('[data-work-item-toggle]'),choices=menu.querySelector('[role=menu]');
+ check(choices.hidden && toggle.textContent==='Make it a work item ▾','The menu starts closed.');
+ toggle.click();await paint();
+ check(!choices.hidden && toggle.getAttribute('aria-expanded')==='true','The button opens the menu.');
+ check([...choices.querySelectorAll('[role=menuitem] b')].map(kind=>kind.textContent).join()===
+  'Bug,Enhancement,Investigation,Proposal,Efficiency','The menu lists the five kinds.');
+ check(choices.querySelector('p').textContent==='Item 1 keeps its number and your words.','The menu names the item.');
+ toggle.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await paint();
+ check(choices.hidden && toggle.getAttribute('aria-expanded')==='false' && !recordDetails(item).hidden,
+  'Escape closes the menu and keeps the card open.');
+ toggle.click();await paint();
+ menu.closest('form').elements.words.click();await paint();
+ check(choices.hidden,'A click outside closes the menu.');
+ toggle.click();await paint();
+ choices.querySelector('[value="work-item-investigation"]').click();
+ await until(()=>item.dataset.state==='Working');
+ check(!recordDetails(item).querySelector('[data-work-item-menu]'),'A work item has no menu.');
 """)
 
     def file_answered_studio_question(self) -> None:
@@ -10372,6 +10401,39 @@ window.fetch=(url,options)=>{
         form = list_page.signed_form_fields(list_page.ListRecord(MORTY.id, item), secret)
         fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form))
         return {**fields, "action": action, "words": "", "until": "", **changes}
+
+    def test_make_it_a_work_item_keeps_the_number_and_words_and_sets_the_kind(self) -> None:
+        root = self.root / "reviews"
+        answered = list_exchange.Exchange(
+            list_exchange.Source.SCOPED_REPLY, "submission/question/chart", "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Why is the chart empty?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("The chart skips compile jobs.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(answered.source_key) as source:
+            _ = the_list.file_exchanges(source, (answered,), "Question: why is the chart empty",
+                                        linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=staff.snapshot())
+        question = next(entry.item for entry in the_list.display_list_records(include_closed=False)
+                        if entry.item.title == "Question: why is the chart empty")
+        self.assertEqual(question.state, the_list.ItemState.ANSWERED)
+        markup = self.render_card_fixture(root, include_counts=False).decode()
+        self.assertIn(f"Item {question.number} keeps its number and your words.", markup)
+        self.assertEqual(re.findall(r'role="menuitem" name="action" value="([a-z-]+)"', markup),
+                         ["work-item-bug", "work-item-enhancement", "work-item-investigation",
+                          "work-item-proposal", "work-item-efficiency"])
+        _, state = list_page.save_action(root, urlencode(self.fields(question, "work-item-investigation")),
+                                         include_detail=True)
+        assert state is not None
+        work = the_list.load(MORTY.id, question.id)
+        self.assertEqual((work.number, work.title, work.state, work.tags, work.question_kind, work.unread_since),
+                         (question.number, "why is the chart empty", the_list.ItemState.WORKING,
+                          (the_list.Tag("investigation"),), the_list.NoQuestionItem.ORDINARY, the_list.NoTimestamp.UNSET))
+        self.assertEqual(work.filed_exchanges, question.filed_exchanges)
+        self.assertEqual(state["item_state"], "Working")
+        self.assertNotIn('<div class="work-item-menu"', self.render_card_fixture(root, include_counts=False).decode())
+        with self.assertRaisesRegex(the_list.ListError, "Only a question item can become a work item."):
+            _ = list_page.save_action(root, urlencode(self.fields(work, "work-item-bug")))
+        self.assertEqual(the_list.work_item_title("Question: a slow page", the_list.WorkItemKind.BUG), "Bug: a slow page")
+        self.assertEqual(the_list.work_item_title("a slow page", the_list.WorkItemKind.ENHANCEMENT),
+                         "Enhancement: a slow page")
 
     def test_report_verdicts_use_a_signed_repair_and_send_to_both_recipients(self) -> None:
         root = self.root / "reviews"
