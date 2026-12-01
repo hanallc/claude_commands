@@ -8,6 +8,7 @@ import io
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -1042,27 +1043,41 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 self.assertEqual(local.call_args.args[1], ('scripts',))
 
     def test_box_installs_the_requested_type_checker_with_uv(self) -> None:
+        start = subprocess.run
         for returncode, expected in ((0, ('scripts',)), (1, ())):
             with (self.subTest(returncode=returncode), TemporaryDirectory() as directory,
                   mock.patch.dict(os.environ, {'GATE_UV': 'fixture-uv'}),
-                  mock.patch.object(gate, 'gate_state_dir', return_value=Path(directory)),
-                  mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
-                      [], returncode, '', 'fixture uv failure')) as run, redirect_stdout(io.StringIO()) as output):
-                folder = Path(directory) / 'type-checker'
-                self.assertEqual(gate.box_type_dirs(['scripts'], 'basedpyright==1.39.10'), expected)
-                calls = [cast(tuple[list[str]], call.args)[0] for call in run.call_args_list]
+                  mock.patch.object(gate, 'gate_state_dir', return_value=Path(directory))):
+                # The fixture node prints its arguments, so the launcher shows what it starts.
+                node = Path(directory) / 'node'
+                _ = node.write_text('#!/bin/sh\necho "$@"\n')
+                node.chmod(0o755)
+                with (mock.patch.object(shutil, 'which', side_effect={'node': str(node), 'sh': '/bin/sh'}.get),
+                      mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
+                          [], returncode, '', 'fixture uv failure')) as run, redirect_stdout(io.StringIO()) as output):
+                    self.assertEqual(gate.box_type_dirs(['scripts'], 'basedpyright==1.39.10'), expected)
+                packages = Path(directory) / 'type-checker' / 'packages'
+                self.assertEqual([cast(tuple[list[str]], call.args)[0] for call in run.call_args_list],
+                                 [['fixture-uv', 'pip', 'install', '--no-deps', '--target', str(packages),
+                                   'basedpyright==1.39.10']])
                 installed = os.environ.get('GATE_BASEDPYRIGHT')
-            if returncode:
-                self.assertEqual(calls, [['fixture-uv', 'venv', '--clear', str(folder)]])
-                self.assertIsNone(installed)
-                self.assertIn('Type checker not installed: stderr: fixture uv failure. natedev runs the type check.',
-                              output.getvalue())
-            else:
-                self.assertEqual(calls, [['fixture-uv', 'venv', '--clear', str(folder)],
-                                         ['fixture-uv', 'pip', 'install', '--python', str(folder / 'bin' / 'python'),
-                                          'basedpyright==1.39.10']])
-                self.assertEqual(installed, str(folder / 'bin' / 'basedpyright'))
+                if returncode:
+                    self.assertIsNone(installed)
+                    self.assertIn('Type checker not installed: stderr: fixture uv failure. natedev runs the type check.',
+                                  output.getvalue())
+                    continue
+                self.assertEqual(installed, str(Path(directory) / 'type-checker' / 'basedpyright'))
                 self.assertIn('Type checker installed: basedpyright==1.39.10 in ', output.getvalue())
+                shown = start([str(installed), '--version'], capture_output=True, text=True, check=True).stdout
+                self.assertEqual(shown, f'{packages / "basedpyright" / "index.js"} --version\n')
+
+    def test_box_without_node_leaves_the_type_check_to_natedev(self) -> None:
+        with (mock.patch.object(shutil, 'which', return_value=None), mock.patch.object(subprocess, 'run') as run,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(gate.box_type_dirs(['scripts'], 'basedpyright==1.39.10'), ())
+        run.assert_not_called()
+        self.assertIn('Type checker not installed: node or sh is not on PATH. natedev runs the type check.',
+                      output.getvalue())
 
     def test_box_installs_nothing_without_type_dirs_or_a_type_checker(self) -> None:
         with mock.patch.object(gate, 'install_type_checker') as install:

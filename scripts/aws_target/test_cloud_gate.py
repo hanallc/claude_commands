@@ -3536,6 +3536,20 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         with self.assertRaises(ValueError):
             cloud_gate.validate_result({**self.result(), 'gate': gate_box.encode_run(run)}, self.request)
 
+    def test_result_carries_a_type_check_only_when_the_request_names_type_dirs(self) -> None:
+        test = gate.GateJobResult('fixture', 'test_ok.py', 0, 1, 'OK')
+        check = gate.GateJobResult('types', 'basedpyright', 0, 1, '', kind=gate.GateJobKind.TYPE_CHECK)
+        typed = {**self.request, 'type_dirs': ['scripts']}
+        for jobs, request, accepted in (((test, check), typed, True), ((test,), typed, True),
+                                        ((test, check), self.request, False), ((test, check, check), typed, False)):
+            with self.subTest(jobs=len(jobs), type_dirs='type_dirs' in request):
+                run = gate.GateRun(jobs, 1, 1)
+                if accepted:
+                    cloud_gate.validate_run_modules(run, request)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'The result has a different module list'):
+                        cloud_gate.validate_run_modules(run, request)
+
     def test_missing_final_log_allows_local_fallback(self) -> None:
         self.fake.has_log = False
         self.assertEqual(self.execute()['status'], 'fallback')

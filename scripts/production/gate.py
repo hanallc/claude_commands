@@ -1225,20 +1225,34 @@ def type_checker_requirement() -> str | None:
 
 
 def install_type_checker(requirement: str) -> Path | str:
-    """Install the requirement with uv on this AWS box and return its basedpyright; a failure is its reason."""
+    """Install the requirement with uv on this AWS box and return its launcher; a failure is its reason.
+
+    The wheel's own node cannot start on the NixOS box, so uv installs no dependency and the launcher
+    runs basedpyright with the box node.
+    """
+    node, shell = shutil.which("node"), shutil.which("sh")
+    if not node or not shell:
+        return "node or sh is not on PATH"
     folder = gate_state_dir() / "type-checker"
-    uv = os.environ.get("GATE_UV", "uv")
+    packages = folder / "packages"
+    launcher = folder / "basedpyright"
     started = time.monotonic()
-    for argv in ([uv, "venv", "--clear", str(folder)],
-                 [uv, "pip", "install", "--python", str(folder / "bin" / "python"), requirement]):
-        try:
-            built = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            return str(error)
+    try:
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+        built = subprocess.run([os.environ.get("GATE_UV", "uv"), "pip", "install", "--no-deps", "--target",
+                                str(packages), requirement],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
         if built.returncode:
             return failure_detail(built)
+        # Real store paths, so the launcher needs no profile link inside the job sandbox.
+        script = shlex.join([os.path.realpath(node), str(packages / "basedpyright" / "index.js")])
+        _ = launcher.write_text(f'#!{os.path.realpath(shell)}\nexec {script} "$@"\n')
+        launcher.chmod(0o755)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return str(error)
     print(f"Type checker installed: {requirement} in {time.monotonic() - started:.1f} s", flush=True)
-    return folder / "bin" / "basedpyright"
+    return launcher
 
 
 def box_type_dirs(requested: Sequence[str], checker: str) -> tuple[str, ...]:
@@ -3319,7 +3333,7 @@ def type_check_summaries(output: str) -> list[str]:
             if re.fullmatch(r"\d+ errors?, \d+ warnings?, \d+ notes?", line)]
 
 
-def nightly_check_values(result: GateRun, *, tests_ran: bool = True) -> dict[str, str]:
+def nightly_check_values(result: GateRun, *, tests_due: bool = True) -> dict[str, str]:
     types = [job for job in result.jobs if job.kind is GateJobKind.TYPE_CHECK]
     failed_types = [job for job in types if job.returncode]
     summaries = type_check_summaries("\n".join(job.output for job in failed_types))
@@ -3332,7 +3346,7 @@ def nightly_check_values(result: GateRun, *, tests_ran: bool = True) -> dict[str
     return {
         "types": ("did not run" if not types else "passed" if not failed_types
                   else "failed with " + summaries[-1] if summaries else "failed"),
-        "tests": ("did not run" if not tests_ran else "did not finish" if unfinished
+        "tests": ("not part of this check" if not tests_due else "did not finish" if unfinished
                   else "failed in " + ", ".join(failed[:limit])
                   + (f" and {len(failed) - limit} more" if len(failed) > limit else "")
                   if failed else "passed"),
@@ -3340,14 +3354,14 @@ def nightly_check_values(result: GateRun, *, tests_ran: bool = True) -> dict[str
     }
 
 
-def push_nightly_result(args: GateArguments, result: GateRun | Exception, *, tests_ran: bool = True) -> None:
+def push_nightly_result(args: GateArguments, result: GateRun | Exception, *, tests_due: bool = True) -> None:
     if isinstance(result, Exception):
         reason = nightly_run.not_run_reason(result)
-        nightly_run.send_push("nightly.not_run", lambda: nightly_run.not_run_values(reason))
+        nightly_run.send_push(args.merge_branch, "nightly.not_run", lambda: nightly_run.not_run_values(reason))
         return
-    nightly_run.send_push("nightly.result", lambda: {
+    nightly_run.send_push(args.merge_branch, "nightly.result", lambda: {
         "branch": args.merge_branch, "time": datetime.now(user_zone()).strftime("%H:%M %Z"),
-        **nightly_check_values(result, tests_ran=tests_ran)})
+        **nightly_check_values(result, tests_due=tests_due)})
 
 
 @dataclass(frozen=True)
@@ -4123,7 +4137,7 @@ def report_nightly_red(args: GateArguments, repo: Path, commit: str, tree: str, 
     type_failures, failed = nightly_failures(run)
     at = datetime.now(UTC).isoformat()
     identity = hashlib.sha256(f"{args.merge_branch}\n{tree}\n{at}".encode()).hexdigest()[:24]
-    values = nightly_check_values(run, tests_ran=not types_only)
+    values = nightly_check_values(run, tests_due=not types_only)
     failures = tuple(line for job in run.jobs if job.returncode
                      for line in (f"{job.suite}/{job.module}", *job.output.splitlines()))
     result = NightlyRedResult(identity, args.merge_branch, tree, at, failures, values["types"], values["tests"])
@@ -4169,7 +4183,7 @@ def type_check(args: GateArguments, repo: Path, target: Callable[[], GateTarget]
                                             kind=GateJobKind.RUNNER_FAILURE),), 0, 0)
         result_sent = True
         if run.passed:
-            push_nightly_result(args, run, tests_ran=False)
+            push_nightly_result(args, run, tests_due=False)
             return 0
         report_nightly_red(args, repo, commit, tree, run, owner, types_only=True)
         return 1

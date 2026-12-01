@@ -771,6 +771,8 @@ The timer keeps the `github-warmup` action line when GitHub credentials are cold
 Silence keeps only the newest push on that key and delivers it when silence ends.
 The gate reads `nightly_result_push` and `nightly_result_modules` from `config/gate.conf` at use.
 `nightly_result_push=off` disables all nightly result pushes. The default is `on`.
+Only a run of `main` sends these pushes, for `--nightly` and for the daily type check.
+A run of another branch is a test run: the gate prints that it sent no push, and the production owner still gets each notice.
 `nightly_result_modules=8` limits the failed test modules named before `and N more`.
 A push failure does not change the gate result, marker or showrunner notice.
 The timer script handles notifications for failures before `gate.py` starts.
@@ -808,10 +810,13 @@ The copy owner is the configured `owner.nightly`.
 The job name is the test nightly job.
 The Mac Linux guest runs the type check itself when it has `basedpyright` and `uv`.
 On AWS, only a types-only request names `type_dirs` and `type_checker`, which is natedev's `basedpyright --version` as a pip requirement.
-The box installs that version with `uv` into `type-checker` under the gate state folder, logs the install seconds, and runs the check.
+The box installs that version with `uv pip install --no-deps` into `type-checker` under the gate state folder and logs the install seconds.
+The wheel's own `node` cannot start on the NixOS box, so a launcher in that folder runs basedpyright with the box `node`.
+A box with no `node` or `sh` installs nothing.
+The AWS result check accepts one type check job only when the request names `type_dirs`.
 Other AWS gate runs check types on natedev, as before.
 When a target returns no type check (no tools, a failed install, or an unread natedev version), natedev runs it after the target's result.
-A green run sends `nightly.result`, with the tests shown as `did not run`.
+A green run sends `nightly.result`, with the tests shown as `not part of this check`.
 A red run uses the nightly red path: each author unit gets its type diagnostics, and the production owner gets the notice.
 The notice says that the run checks types only. A types-only red does not write or remove the full-required marker.
 A run with no result sends `nightly.not_run` and tells the production owner.

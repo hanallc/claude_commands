@@ -1664,8 +1664,11 @@ def decode_requested_run(row: dict[str, object], request: dict[str, object]) -> 
 
 
 def validate_run_modules(run: gate.GateRun, request: dict[str, object]) -> None:
-    modules = ['scripts/' + job.suite + '/' + job.module for job in run.jobs]
-    if (any(job.kind is not gate.GateJobKind.TEST_MODULE for job in run.jobs)
+    """Accept each requested module once, and one type check only when the request names type_dirs."""
+    tests = [job for job in run.jobs if job.kind is gate.GateJobKind.TEST_MODULE]
+    checks = [job for job in run.jobs if job.kind is gate.GateJobKind.TYPE_CHECK]
+    modules = ['scripts/' + job.suite + '/' + job.module for job in tests]
+    if (len(tests) + len(checks) != len(run.jobs) or len(checks) > (1 if request.get('type_dirs') else 0)
             or len(modules) != len(set(modules)) or set(modules) != set(cast(list[str], request['modules']))):
         raise ValueError('The result has a different module list')
 

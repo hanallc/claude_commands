@@ -9,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from scripts.lib import conf
-from scripts.lib.build_steps import read_step_names
+from scripts.lib.build_steps import TYPE_CHECK_BRANCH, read_step_names
 from scripts.production import nightly_schedule, showrunners
 from scripts.production.gate_modules import GateRefused
 
@@ -25,8 +25,14 @@ def git(repo: Path, *arguments: str) -> str:
     return result.stdout.strip()
 
 
-def send_push(text_id: str, values: Callable[[], dict[str, str]]) -> None:
-    """Send one nightly push unless gate.conf turns result pushes off. Print the outcome or the failure."""
+def send_push(branch: str, text_id: str, values: Callable[[], dict[str, str]]) -> None:
+    """Send one nightly push unless gate.conf turns result pushes off. Print the outcome or the failure.
+
+    Only a run of the nightly branch pushes; a run of another branch is a test run, and only its owner hears.
+    """
+    if branch != TYPE_CHECK_BRANCH:
+        print(f"Nightly result push: not sent, because {branch} is not {TYPE_CHECK_BRANCH}", flush=True)
+        return
     try:
         from scripts.lib.process_failure import failure_detail
         from scripts.message import send_budget
@@ -62,7 +68,7 @@ def not_run_values(reason: str) -> dict[str, str]:
 
 def tell_not_run(branch: str, production: str, reason: str) -> None:
     """Send the not-run push, and tell the production owner that the check gave no result."""
-    send_push("nightly.not_run", lambda: not_run_values(reason))
+    send_push(branch, "nightly.not_run", lambda: not_run_values(reason))
     try:
         owner = showrunners.owner_for(production)
         job = read_step_names().shown("test-nightly")

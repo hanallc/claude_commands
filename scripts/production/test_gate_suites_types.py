@@ -412,7 +412,7 @@ class MergeGateTypesTests(GateSuitesFixture):
         self.assertIn("basedpyright: OK", result.stdout)
         push = cast(mock.MagicMock, gate.push_nightly_result)
         push.assert_called_once()
-        self.assertEqual(push.call_args.kwargs, {"tests_ran": False})
+        self.assertEqual(push.call_args.kwargs, {"tests_due": False})
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
 
     def test_types_only_red_tells_the_owner_and_keeps_the_full_required_marker(self) -> None:
@@ -978,14 +978,14 @@ class NightlyPushTests(unittest.TestCase):
         args = gate.GateArguments(repo=str(self.root), merge_branch="main", production="sdlc", types_only=True)
         return gate.type_check(args, self.root, target)
 
-    def test_types_only_green_push_says_the_tests_did_not_run(self) -> None:
+    def test_types_only_green_push_says_the_tests_are_not_part_of_the_check(self) -> None:
         types = gate.GateJobResult("types", "basedpyright", 0, 0, "", kind=gate.GateJobKind.TYPE_CHECK)
         with self.execution(gate.GateRun((types,), 0, 0)) as sent, redirect_stdout(io.StringIO()):
             self.assertEqual(self.type_check(), 0)
         command = cast(list[str], sent.call_args.args[0])
         values = dict(command[i + 1].split("=", 1) for i, word in enumerate(command) if word == "--value")
         self.assertEqual(command[command.index("--text-id") + 1], "nightly.result")
-        self.assertEqual((values["outcome"], values["types"], values["tests"]), ("passed", "passed", "did not run"))
+        self.assertEqual((values["outcome"], values["types"], values["tests"]), ("passed", "passed", "not part of this check"))
 
     def test_types_only_failed_start_sends_the_not_run_push_and_tells_the_owner(self) -> None:
         failures: tuple[BaseException, ...] = (RuntimeError("fixture placement\nfailed."), KeyboardInterrupt())
@@ -1000,6 +1000,23 @@ class NightlyPushTests(unittest.TestCase):
                 self.assert_not_run_push(cast(list[str], sent.call_args.args[0]), reason)
                 notice.assert_called_once_with("sdlc", "merge-gate-nightly-not-run:main",
                                                f"The test nightly job gave no result on main. {reason}.")
+
+    def test_types_only_run_of_another_branch_sends_no_push_and_tells_the_owner(self) -> None:
+        args = gate.GateArguments(repo=str(self.root), merge_branch="testcut-p17", production="sdlc", types_only=True)
+        types = gate.GateJobResult("types", "basedpyright", 0, 0, "", kind=gate.GateJobKind.TYPE_CHECK)
+        for run in (gate.GateRun((types,), 0, 0), RuntimeError("fixture failure")):
+            with (self.subTest(run=type(run).__name__), self.execution(run) as sent,
+                  mock.patch.object(showrunners, "tell", return_value="told sdlc") as notice,
+                  redirect_stdout(io.StringIO()) as output):
+                if isinstance(run, Exception):
+                    with self.assertRaises(RuntimeError):
+                        _ = gate.type_check(args, self.root, lambda: "natedev")
+                    notice.assert_called_once_with("sdlc", "merge-gate-nightly-not-run:testcut-p17",
+                                                   "The test nightly job gave no result on testcut-p17. fixture failure.")
+                else:
+                    self.assertEqual(gate.type_check(args, self.root, lambda: "natedev"), 0)
+            self.assertEqual([call for call in sent.call_args_list if "--text-id" in cast(list[str], call.args[0])], [])
+            self.assertIn("Nightly result push: not sent, because testcut-p17 is not main", output.getvalue())
 
     def test_types_only_refused_placement_tells_the_owner(self) -> None:
         failure = gate.GateAssignmentRefused("The placement owner's command does not match this gate job")
