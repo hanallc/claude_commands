@@ -390,7 +390,8 @@ Direct tests on a guest numbered copy use `<copy>/target/test-runs`.
 A gate without a modeled checkout uses `$TMPDIR/gate-test-runs`. Direct tests use `$TMPDIR/test-runs`.
 Both routes reuse the temporary root when `DEVTOOLS_TEST_RUN_FOLDER` matches a `TMPDIR` run directly under either parent.
 A test run keeps its run folder in the process as well as in `DEVTOOLS_TEST_RUN_FOLDER`, because a test can clear the environment.
-When `CONF_DIR` names a fixture, `build_root()` refuses a configured root that holds the run folder: that root is the live build root (List 431).
+When `CONF_DIR` names a fixture, `build_root()` refuses a root that holds the run folder and keeps the repository value of `roots.build`.
+That root is the live build root (List 431). A private fixture root that holds a run folder stays usable.
 The refusal is `LiveBuildRootInTest`. Give the fixture a private build root.
 The AWS gate box runs its suites under `roots.gate` (`/dev/shm`), because its root disk makes the suites wait (bob, List 542 choice c).
 The gate keeps the folders and recovery records of earlier runs.

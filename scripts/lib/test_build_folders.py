@@ -2832,22 +2832,32 @@ assert not loaded, loaded
                                                "prefixes.verify-hold=private.{owner}."))
         self.assertEqual(folders.FOLDER_PREFIXES["verify-hold"], "private.{owner}.")
 
-    def test_fixture_build_root_that_holds_the_test_run_folder_is_refused(self) -> None:
-        live = self.root / "live" / "build"
+    def test_fixture_build_root_that_keeps_the_live_value_is_refused(self) -> None:
+        template = self.root / "template"
+        _ = write_config_fixture(template / "build_folders.conf")
+        live = Path(conf.read(template / "build_folders.conf").text("roots.build")).expanduser()
         run = live / folders.TEST_RUNS_NAME / "r1"
+        outside = Path(os.sep) / "outside-test-run"
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(template)}):
+            with folders.mark_test_run_folder(run), self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"):
+                _ = folders.build_root()
+            with (mock.patch.object(folders, "_test_run_folder", None),
+                  mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)}),
+                  self.assertRaises(folders.LiveBuildRootInTest)):
+                _ = folders.build_root()
+            with folders.mark_test_run_folder(outside):
+                self.assertEqual(folders.build_root(), live)
+
+    def test_private_fixture_build_root_that_holds_the_test_run_folder_is_used(self) -> None:
+        private = self.root / "private" / "build"
+        run = private / folders.TEST_RUNS_NAME / "r1"
         run.mkdir(parents=True)
-        config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
-        write_private_build_roots(config, live.parent, host_name())
-        with folders.mark_test_run_folder(run), self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"):
-            _ = folders.build_root()
+        write_private_build_roots(Path(os.environ["CONF_DIR"]) / "build_folders.conf", private.parent, host_name())
+        with folders.mark_test_run_folder(run):
+            self.assertEqual(folders.build_root(), private)
         with (mock.patch.object(folders, "_test_run_folder", None),
-              mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)}),
-              self.assertRaises(folders.LiveBuildRootInTest)):
-            _ = folders.build_root()
-        with folders.mark_test_run_folder(self.root / "elsewhere"):
-            self.assertEqual(folders.build_root(), live)
-        with folders.mark_test_run_folder(live):
-            self.assertEqual(folders.build_root(), live)
+              mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)})):
+            self.assertEqual(folders.build_root(), private)
 
     def test_build_root_without_a_fixture_configuration_is_not_checked(self) -> None:
         live = self.root / "live" / "build"

@@ -22,6 +22,7 @@ import signal
 import stat
 import subprocess
 from enum import Enum, auto
+from functools import cache
 from importlib import import_module
 from pathlib import Path
 import sys
@@ -542,6 +543,14 @@ class LiveBuildRootInTest(AssertionError):
     """A test fixture configuration gives the live build root."""
 
 
+@cache
+def _template_build_root() -> str:
+    """Return the build root that the repository configuration gives this host."""
+    from scripts.lib import conf
+
+    return conf.read(conf.repository_root() / "config" / "build_folders.conf").text("roots.build")
+
+
 @contextmanager
 def mark_test_run_folder(folder: Path) -> Generator[None]:
     """Name the private folder of the test run in this process."""
@@ -554,8 +563,8 @@ def mark_test_run_folder(folder: Path) -> Generator[None]:
         _test_run_folder = previous
 
 
-def _refuse_live_root_in_test(root: Path) -> None:
-    """Refuse a fixture build root that holds the test run folder: that root is the live build root."""
+def _refuse_live_root_in_test(root: Path, configured: str) -> None:
+    """Refuse a fixture build root that keeps the template value and holds the test run folder: it is the live root."""
     if "CONF_DIR" not in os.environ:
         return
     run = _test_run_folder
@@ -564,9 +573,10 @@ def _refuse_live_root_in_test(root: Path) -> None:
     if run is None:
         return
     resolved = root.resolve()
-    if run != resolved and run.is_relative_to(resolved):
-        raise LiveBuildRootInTest(f"{root}: the fixture build root holds the test run folder {run}. "
-                                  + "Give the fixture a private build root.")
+    if run == resolved or not run.is_relative_to(resolved) or configured != _template_build_root():
+        return
+    raise LiveBuildRootInTest(f"{root}: the fixture keeps the live build root, which holds the test run folder {run}. "
+                              + "Give the fixture a private build root.")
 
 
 @contextmanager
@@ -586,8 +596,9 @@ def build_root(*, settings: ConfigRead | UseConfiguredValue = UseConfiguredValue
         if isinstance(root, Path):
             return root
         settings = _settings()
-    root = Path(settings.text("roots.build")).expanduser()
-    _refuse_live_root_in_test(root)
+    configured = settings.text("roots.build")
+    root = Path(configured).expanduser()
+    _refuse_live_root_in_test(root, configured)
     return root
 
 
