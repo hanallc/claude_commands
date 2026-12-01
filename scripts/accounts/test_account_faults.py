@@ -14,6 +14,10 @@ from scripts.accounts.account_faults import ClosedBug, Fault, NoBug, OpenBug
 
 AT = datetime(2026, 11, 30, 14, 0, tzinfo=timezone.utc)
 HOLD = timedelta(minutes=10)
+CLEAN_READS = 3
+LOGIN_FAULT = "* claude3: usage unavailable; login token expired; a probe session at 00:50 failed; log in on it by hand"
+LOGIN_STEP = ("* claude3: usage unavailable; login token expired; a probe session at 01:50 failed; "
+              + "run claude3 in a terminal, then /login as claude3")
 WARNING = "* accounts: read warning; worker pane evidence incomplete at 13:58"
 
 
@@ -22,6 +26,8 @@ class FixtureList:
     bugs: dict[int, OpenBug | ClosedBug] = field(default_factory=dict)
     added: list[tuple[str, str, ClosedBug | NoBug]] = field(default_factory=list)
     updated: list[tuple[int, str]] = field(default_factory=list)
+    ended: list[tuple[int, str]] = field(default_factory=list)
+    closed: list[tuple[int, str]] = field(default_factory=list)
 
     def find(self, number: int) -> OpenBug | ClosedBug | NoBug:
         return self.bugs.get(number, NoBug())
@@ -34,6 +40,13 @@ class FixtureList:
 
     def update(self, bug: OpenBug, evidence: str) -> None:
         self.updated.append((bug.number, evidence))
+
+    def end(self, bug: OpenBug, evidence: str) -> None:
+        self.ended.append((bug.number, evidence))
+
+    def close(self, bug: OpenBug, words: str) -> None:
+        self.closed.append((bug.number, words))
+        self.bugs[bug.number] = ClosedBug(bug.number)
 
 
 class AccountFaultsTest(unittest.TestCase):
@@ -48,15 +61,54 @@ class AccountFaultsTest(unittest.TestCase):
         self.path = folder / "account_faults.json"
         self.bugs = FixtureList()
 
-    def watch(self, notes: tuple[str, ...], minutes: float) -> list[str]:
-        found = account_faults.faults(notes, (), mac_off=False)
+    def watch(self, notes: tuple[str, ...], minutes: float, hand_steps: tuple[str, ...] = ()) -> list[str]:
+        found = account_faults.faults(notes, hand_steps, mac_off=False)
         return account_faults.watch(found, AT + timedelta(minutes=minutes), timezone.utc, self.bugs,
-                                    hold=HOLD, path=self.path)
+                                    hold=HOLD, close_after=CLEAN_READS, hand_steps=hand_steps, path=self.path)
 
-    def test_the_key_keeps_the_words_and_drops_numbers_and_times(self) -> None:
+    def test_the_key_keeps_the_words_and_account_names_and_drops_numbers_and_times(self) -> None:
         self.assertEqual(account_faults.fault_key(WARNING),
                          "accounts: read warning; worker pane evidence incomplete at #:#")
         self.assertEqual(account_faults.fault_key(WARNING.replace("13:58", "14:06")), account_faults.fault_key(WARNING))
+        self.assertNotEqual(account_faults.fault_key(LOGIN_FAULT), account_faults.fault_key(LOGIN_FAULT.replace("claude3", "claude5")))
+
+    def test_an_ended_fault_writes_its_end_once_and_its_bug_stays_open(self) -> None:
+        for minutes in (0, 10):
+            _ = self.watch((WARNING,), minutes)
+        for minutes in (13, 16, 19, 22, 25):
+            self.assertEqual(self.watch((), minutes), [])
+        self.assertEqual(self.bugs.ended, [(900, "Ended 11-30 14:13. 2 reads, first 11-30 14:00, last 11-30 14:10: "
+                                                  + WARNING.removeprefix("* "))])
+        self.assertEqual((self.bugs.closed, self.bugs.bugs[900]), ([], OpenBug(900)))
+        self.assertEqual(self.watch((WARNING,), 28), [])
+        self.assertEqual(self.bugs.updated[-1], (900, "3 reads, first 11-30 14:00, last 11-30 14:28: "
+                                                      + WARNING.removeprefix("* ")))
+        _ = self.watch((), 31)
+        self.assertEqual([number for number, _ in self.bugs.ended], [900, 900])
+
+    def test_a_fault_that_became_a_hand_step_closes_its_bug_after_three_clean_reads(self) -> None:
+        for minutes in (0, 10):
+            _ = self.watch((LOGIN_FAULT,), minutes)
+        for minutes in (13, 16):
+            _ = self.watch((LOGIN_STEP,), minutes, (LOGIN_STEP,))
+        self.assertEqual((self.bugs.ended, self.bugs.closed), ([], []))
+        for minutes in (19, 22):
+            _ = self.watch((), minutes)
+        self.assertEqual(len(self.bugs.ended), 1)
+        self.assertTrue(self.bugs.ended[0][1].startswith("Ended 11-30 14:19. "))
+        self.assertEqual(self.bugs.closed, [])
+        _ = self.watch((), 25)
+        self.assertEqual(self.bugs.closed, [(900, "Ended 11-30 14:19: nate did the step, and 3 reads since then are clean.")])
+        _ = self.watch((), 28)
+        self.assertEqual(len(self.bugs.closed), 1)
+
+    def test_an_old_state_file_without_end_fields_still_reads(self) -> None:
+        _ = self.path.write_text('{"checked": "2026-11-30T14:00:00+00:00", "faults": {"k": {"first": '
+                                 + '"2026-11-30T13:00:00+00:00", "last": "2026-11-30T14:00:00+00:00", "count": 5, '
+                                 + '"note": "k", "filed": true, "bug": 966}}}', encoding="utf-8")
+        self.bugs.bugs[966] = OpenBug(966)
+        _ = self.watch((), 3)
+        self.assertEqual([number for number, _ in self.bugs.ended], [966])
 
     def test_hand_steps_are_not_faults_and_a_mac_turned_off_makes_none(self) -> None:
         login = "claude3: not logged in; log in on it"
