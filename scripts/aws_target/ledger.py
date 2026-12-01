@@ -2164,16 +2164,23 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
     if bills:
         first = min(first, date.fromisoformat(min(bills)))
     latest = max(bills.values(), key=lambda row: row.day, default=None)
+    # An unsettled bill gives no rates to its own day; that day takes the newest settled bill.
+    settled = max((row for row in bills.values() if row.day not in estimate_days),
+                  key=lambda row: row.day, default=None)
     utc_settings = replace(settings, accounting_zone=zone)
     if memory is not None and latest is not None:
         older, explorer = memory.builder_usage(state, utc_settings, readings, now)
         base_costs: tuple[ChargedInterval, ...] = ()
+        estimate_older = older
     else:
         base = _charges(replace(state, gate_reservations=[], hana_compute=[], hana_storage=[]),
                         utc_settings, now, require_fresh=False)
-        older = tuple(row for row in base.intervals if row.kind == 'instance')
-        if latest is not None:
-            older = older_compute_intervals(older, readings, settings, now)
+        base_older = tuple(row for row in base.intervals if row.kind == 'instance')
+        older = base_older if latest is None else older_compute_intervals(base_older, readings, settings, now)
+        # An unsettled bill gives no builder rate to its own day.
+        settled_reads = tuple(r for r in readings if not (r.account_bill and r.day in estimate_days))
+        estimate_older = (older if not estimate_days else base_older if settled is None
+                          else older_compute_intervals(base_older, settled_reads, settings, now))
         explorer = tuple(row for row in base.intervals if row.kind == 'explorer')
         base_costs = tuple(row for row in base.intervals if row.kind not in ('explorer', 'instance'))
     compute_days: dict[int, list[tuple[GateReservation, ChargedInterval]]] = {}
@@ -2189,6 +2196,9 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
             compute_days.setdefault(charge.start // 86400, []).append((row, charge))
     for charge in older:
         older_days.setdefault(charge.start // 86400, []).append(charge)
+    estimate_older_days: dict[int, list[ChargedInterval]] = {}
+    for charge in estimate_older:
+        estimate_older_days.setdefault(charge.start // 86400, []).append(charge)
     hana_readings = () if reserve else readings
     # Older storage is already in the newest bill's account-wide storage estimate.
     hana_storage = [r for r in state.hana_storage if latest is None or reserve or r.at >= latest.period_end]
@@ -2223,7 +2233,7 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
         for charge in explorer:
             include(charge)
         query_usd = period_cost(explorer, start, end)
-        bill = bills.get(key) if key not in estimate_days else None
+        bill, newest = (bills.get(key), latest) if key not in estimate_days else (None, settled)
         day_index = start // 86400
         reservations = gate_days.get(day_index, ())
         runs = sum(isinstance(row.state, (GateRunning, GateTerminated)) for row in reservations)
@@ -2242,21 +2252,21 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
             include(ChargedInterval(start, end, bill.actual_usd, 'AWS bill', 'reconciliation'))
             source = 'AWS bill'
         else:
-            source = 'estimated from the newest bill' if latest is not None else 'estimated from configured prices'
-            if latest is not None:
+            source = 'estimated from the newest bill' if newest is not None else 'estimated from configured prices'
+            if newest is not None:
                 idle = False
-                if key > latest.day and key not in saved_days and not any(row.at < end for row in open_gates):
+                if key > newest.day and key not in saved_days and not any(row.at < end for row in open_gates):
                     if exposures is None:
                         exposures = tuple(state.run_exposures(settings.observation_max_age_seconds))
-                    idle = _uses_idle_bill_carry(key, start, end, latest, saved_days, exposures)
-                for group in _carried_bill_groups(latest, idle=idle):
+                    idle = _uses_idle_bill_carry(key, start, end, newest, saved_days, exposures)
+                for group in _carried_bill_groups(newest, idle=idle):
                     groups[group.group] += group.usd
                 include(ChargedInterval(start, end, sum(groups.values(), Decimal(0)), 'newest bill non-compute', 'fixed'))
             else:
                 groups['storage'] += period_cost(base_costs, start, end)
                 for charge in base_costs:
                     include(charge)
-            builder = older_days.get(day_index, ())
+            builder = (older_days if key not in estimate_days else estimate_older_days).get(day_index, ())
             groups[spend_group('SpotUsage:' + settings.instance_type)] += period_cost(builder, start, end)
             for charge in builder:
                 include(charge)
@@ -2271,7 +2281,7 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
         for reservation in reservations:
             if isinstance(reservation.state, GateAbsent):
                 continue
-            if ((bill is None and latest is None) or
+            if ((bill is None and newest is None) or
                     (reserve and gate_is_open(reservation))):
                 allowance = gate_allowance(reservation)
                 groups['other'] += allowance.usd
