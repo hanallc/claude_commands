@@ -14,6 +14,8 @@ from scripts.aws_target.hana_claim_release import (
     HanaClaimReleaseRefused as HanaClaimReleaseRefused,
 )
 from scripts.aws_target.hana_generation import HanaHostGeneration as HanaHostGeneration
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
+from scripts.aws_target.gate_pin import NO_PIN, GatePin
 
 if TYPE_CHECKING:
     from scripts.aws_target import hana_box as box
@@ -156,7 +158,8 @@ class _PlacementAdapter(Protocol):
         ...
 
     def run_gpu_assignment(self, assignment: placement.PlacementAssignment, repo: Path, package: str,
-                           command: tuple[str, ...], result_file: Path) -> int:
+                           command: tuple[str, ...], result_file: Path, *, pin: GatePin,
+                           daily_limit: DailyLimitScope) -> int:
         ...
 
 
@@ -234,8 +237,9 @@ def gpu_step(transport: HanaGpuNextestTransport, repository: str, package: str, 
 
 
 def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, package: str,
-                       command: tuple[str, ...], result_file: Path) -> int:
-    return _adapter().run_gpu_assignment(assignment, repo, package, command, result_file)
+                       command: tuple[str, ...], result_file: Path, *, pin: GatePin = NO_PIN,
+                       daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> int:
+    return _adapter().run_gpu_assignment(assignment, repo, package, command, result_file, pin=pin, daily_limit=daily_limit)
 
 
 def __getattr__(name: str) -> object:

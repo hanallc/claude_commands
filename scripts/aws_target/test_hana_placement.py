@@ -21,6 +21,8 @@ from unittest import mock
 from scripts.build_queue import execution_identity
 from scripts.aws_target import hana_box as box, hana_placement as hana, hana_placement_adapter as adapter, hana_spend, ledger, remote
 from scripts.aws_target.control_test_support import TestClock
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
+from scripts.aws_target.gate_pin import NO_PIN, GatePin, Pinned, gate_pin
 from scripts.aws_target.controller_lock import HanaCommandAccess, hana_command_lock
 from scripts.aws_target.ledger_test_support import CostFixture, git_only, install_hana_spending_settings, text_setting
 from scripts.aws_target.test_hana_box import FakeProvider, IDENTITY, record_lifecycle_image
@@ -720,8 +722,9 @@ class HanaGpuPlacementTests(CostFixture):
         self.assertEqual(self.candidate().eligibility, placement.FixedExclusion(adapter.GPU_SETUP_REQUIRED))
 
     def run_fake_gpu(self, code: int | str, *, confirm_cleanup: bool = True, refuse_start: bool = False,
-                     report_unavailable: bool = False, refuse_release: bool = False
-                     ) -> tuple[int, str, str, wire.ExecutionReport]:
+                     report_unavailable: bool = False, refuse_release: bool = False, pin: GatePin = NO_PIN,
+                     daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+                     requests: list[object] | None = None) -> tuple[int, str, str, wire.ExecutionReport]:
         from contextlib import redirect_stdout
         from scripts.aws_target import gpu_size_trial
         from scripts.build_queue import admission_client
@@ -747,6 +750,8 @@ class HanaGpuPlacementTests(CostFixture):
                 launch: gpu_size_trial.AssignedHanaGpuLaunch) -> gpu_size_trial.HanaGpuNextestResult:
             self.assertEqual((repo, commit, request.arguments, launch.trial),
                              (self.root, 'captured', self.command[3:], claim_id))
+            if requests is not None:
+                requests.append(request)
             if refuse_start:
                 def refuse(_folder: Path, _directory: Path, _settings: Path,
                            _execute: Callable[[Sequence[str]], int], *, assigned: bool) -> int:
@@ -792,7 +797,8 @@ class HanaGpuPlacementTests(CostFixture):
                 mock.patch.object(admission_client, 'report_execution', new=report),
                 mock.patch.object(Path, 'unlink', new=unlink),
                 redirect_stdout(stdout), redirect_stderr(stderr)):
-            status = adapter.run_gpu_assignment(self.assignment, self.root, self.package, self.command, result)
+            status = adapter.run_gpu_assignment(self.assignment, self.root, self.package, self.command, result,
+                                                pin=pin, daily_limit=daily_limit)
         self.assertIn('outcome=', result.read_text())
         self.assertEqual(adapter.gpu_claim_pending('hana-gpu', claim_id), refuse_release or not confirm_cleanup)
         self.assertEqual(len(reports), 1)
@@ -812,6 +818,20 @@ class HanaGpuPlacementTests(CostFixture):
                     receipt = gpu_size_trial.cleanup_receipt(folder)
                     receipt.unlink()
                     receipt.parent.rmdir()
+
+    def test_a_pinned_box_type_region_and_daily_limit_words_reach_the_gpu_request(self) -> None:
+        from scripts.aws_target import gpu_size_trial
+
+        requests: list[object] = []
+        words = OutsideDailyLimit('nate allows this Hana GPU run')
+        status, _, _, _ = self.run_fake_gpu(0, pin=gate_pin('g6.2xlarge', 'eu-west-3'), daily_limit=words,
+                                            requests=requests)
+        self.assertEqual(status, 0)
+        self.assertEqual(requests, [gpu_size_trial.HanaGpuNextestRequest(
+            self.command[3:], ('g6.2xlarge',), Pinned('eu-west-3'), words)])
+        self.assertEqual(adapter.pinned_gpu_types(('g4dn.2xlarge', 'g6.2xlarge'), NO_PIN), ('g4dn.2xlarge', 'g6.2xlarge'))
+        with self.assertRaisesRegex(ValueError, r'--box-type g5\.xlarge is not a granted Hana GPU type \(g4dn\.2xlarge, g6\.2xlarge\)'):
+            _ = adapter.pinned_gpu_types(('g4dn.2xlarge', 'g6.2xlarge'), gate_pin('g5.xlarge', ''))
 
     def test_reports_infrastructure_refusal_after_cleanup(self) -> None:
         status, stdout, stderr, report = self.run_fake_gpu('Spot capacity unavailable')

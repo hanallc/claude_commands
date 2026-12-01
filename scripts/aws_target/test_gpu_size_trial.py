@@ -26,6 +26,8 @@ from uuid import UUID
 
 from scripts.aws_target import cloud_gate, gpu_size_trial as trial, ledger
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, largest_gate_vcpus
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
+from scripts.aws_target.gate_pin import UNPINNED, Pinned, PinValue
 from scripts.aws_target.ledger_test_support import (
     CostFixture, install_aws_fixture_settings, override_fixture_settings,
 )
@@ -1405,9 +1407,10 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertEqual(self.fake.events, ['cp'])
         self.assertIn('large-payload', self.fake.objects)
 
-    def nextest_cli(self, types: tuple[str, ...], arguments: tuple[str, ...]) -> tuple[int, str, str]:
+    def nextest_cli(self, types: tuple[str, ...], arguments: tuple[str, ...], region: PinValue = UNPINNED,
+                    daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> tuple[int, str, str]:
         self.fake.manifest['tree'] = 'b' * 40
-        self.fake.manifest['hana_nextest'] = {'arguments': arguments, 'instance_types': types}
+        self.fake.manifest['hana_nextest'] = trial.HanaGpuNextestRequest(arguments, types, region, daily_limit).fields()
         self.fake.manifest['sha256'] = {name: checksum for name, checksum in
             trial.mapping(self.fake.manifest['sha256']).items() if name not in
             ('hana-tests.tar.zst', 'gpu_trial_wrapper.py', 'inventory.json')}
@@ -1660,7 +1663,8 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         def select(offers: dict[str, Decimal], excluded_regions: Sequence[str] = ()
                    ) -> trial.SelectedHanaGpuOffer | trial.NoEligibleHanaGpuOffer:
             return self.worker.select_nextest_offer(self.deployment, offers, lifetime_minutes=90, root_gib=100,
-                extra_allowance=Decimal('.05'), excluded_regions=excluded_regions)
+                extra_allowance=Decimal('.05'), excluded_regions=excluded_regions,
+                request=trial.HanaGpuNextestRequest(('--test', 'shader_variants'), (size,)))
 
         selected = select(prices)
         self.assertIsInstance(selected, trial.SelectedHanaGpuOffer)
@@ -1687,6 +1691,36 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertIsInstance(launched.state, ledger.GateTerminated)
         self.assertEqual(self.fake.events.count('put-object'), 3)
         self.assertNotIn('describe-spot-instance-requests', self.fake.events)
+
+    def test_hana_region_pin_and_daily_limit_words_reach_the_booking(self) -> None:
+        size = 'g6.2xlarge'
+        first, second, _third = conf.read('cloud_gate').words('spot_candidate_regions')
+        self.fake.quotas = {first: 8, second: 8}
+        self.fake.live_prices = {(first, size): Decimal('.2'), (second, size): Decimal('.4')}
+        words = OutsideDailyLimit('nate allows this Hana GPU run')
+        request = trial.HanaGpuNextestRequest(('--test', 'shader_variants'), (size,), Pinned(second), words)
+        self.assertEqual(trial.nextest_request({'hana_nextest': request.fields()}), request)
+
+        code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(second), words)
+
+        self.assertEqual(code, 0, errors)
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertEqual((booking.region, booking.daily_limit), (second, words))
+
+    def test_hana_region_pin_takes_no_other_region(self) -> None:
+        size = 'g6.2xlarge'
+        first, second, _third = conf.read('cloud_gate').words('spot_candidate_regions')
+        self.fake.quotas = {first: 8, second: 8}
+        self.fake.live_prices = {(first, size): Decimal('.2'), (second, size): Decimal('.4')}
+        self.fake.launch_errors[second, size] = (
+            'An error occurred (MaxSpotInstanceCountExceeded) when calling the RunInstances operation: fixture')
+        for region, text in ((second, 'MaxSpotInstanceCountExceeded'),
+                             ('xx-none-1', '--region xx-none-1 is not a gate deployment region')):
+            with self.subTest(region=region):
+                code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), Pinned(region))
+                self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT, errors)
+                self.assertIn(text, errors)
+                self.assertEqual({row.region for row in self.book.read_snapshot().gate_reservations} - {second}, set())
 
     def test_hana_budget_includes_the_backstop_before_launch(self) -> None:
         size = 'g6.2xlarge'

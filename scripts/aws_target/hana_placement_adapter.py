@@ -6,6 +6,8 @@ import re
 from typing import TYPE_CHECKING
 
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
+from scripts.aws_target.gate_pin import NO_PIN, GatePin
 
 from scripts.aws_target.hana_placement import (
     ExecutionTransport, HanaControlTransport, HanaHostGeneration,
@@ -636,8 +638,20 @@ def gpu_command_generation(command: tuple[str, ...]) -> str:
     return hashlib.sha256(json.dumps(command).encode()).hexdigest()
 
 
+def pinned_gpu_types(sizes: tuple[str, ...], pin: GatePin) -> tuple[str, ...]:
+    """Keep the pinned box type alone; a pin outside the granted Hana GPU types is refused."""
+    from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, Pinned
+
+    if not isinstance(pin.box_type, Pinned):
+        return sizes
+    if pin.box_type.value not in sizes:
+        raise ValueError(f'{BOX_TYPE_FLAG} {pin.box_type.value} is not a granted Hana GPU type ({", ".join(sizes)})')
+    return (pin.box_type.value,)
+
+
 def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, package: str,
-                       command: tuple[str, ...], result_file: Path) -> int:
+                       command: tuple[str, ...], result_file: Path, *, pin: GatePin = NO_PIN,
+                       daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> int:
     """Run the exact queued step and publish its caller-facing result."""
     from datetime import UTC, datetime
     import json
@@ -709,7 +723,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
     claimed = False
     source_changed = False
     try:
-        sizes = check_step()
+        sizes = pinned_gpu_types(check_step(), pin)
         if treekey.tree_key(str(repo)) != assignment.source_key.key:
             source_changed = True
             raise ValueError('The caller source changed before capture')
@@ -734,7 +748,8 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             permission = admission_client.consume_permission(consume)
         if not isinstance(permission, wire.FirstAuthorization):
             raise ValueError('The queue did not authorize the Hana GPU step')
-        result = gpu_size_trial.run_nextest(repo, commit, gpu_size_trial.HanaGpuNextestRequest(command[3:], sizes),
+        result = gpu_size_trial.run_nextest(repo, commit, gpu_size_trial.HanaGpuNextestRequest(command[3:], sizes,
+                                                                                               pin.region, daily_limit),
             launch=gpu_size_trial.AssignedHanaGpuLaunch(claim_id, before_service))
     except (OSError, ValueError, KeyError, wire.AdmissionUnavailable, subprocess.SubprocessError, copies.CopyError,
             GateRefused) as error:

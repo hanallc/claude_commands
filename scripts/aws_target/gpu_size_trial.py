@@ -33,6 +33,9 @@ from scripts.aws_target import cloud_gate, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
 from scripts.aws_target.config import SpendingSettings, gate_deployment, read_settings
+from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
+                                           daily_limit_scope)
+from scripts.aws_target.gate_pin import REGION_FLAG, REGION_PIN, UNPINNED, PinValue, Pinned, saved_pin
 from scripts.build_targets import target_config
 from scripts.lib import conf, process_stop
 from scripts.production import gate
@@ -95,11 +98,23 @@ GPU_SIZE_COMPARISON = GpuSizeComparison()
 class HanaGpuNextestRequest:
     arguments: tuple[str, ...]
     instance_types: tuple[str, ...]
+    region: PinValue = UNPINNED
+    daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT
 
     def __post_init__(self) -> None:
         if not self.arguments or not self.instance_types or len(set(self.instance_types)) != len(self.instance_types):
             raise ValueError('Supply nextest arguments and a list of distinct Hana GPU types')
         _ = nextest_name_filters(self.arguments)
+
+    def fields(self) -> dict[str, object]:
+        """Give the saved fields of the request; an unpinned region and a counted run have no field."""
+        return {'arguments': list(self.arguments), 'instance_types': list(self.instance_types),
+                **({REGION_PIN: self.region.value} if isinstance(self.region, Pinned) else {}),
+                **({OUTSIDE_DAILY_LIMIT: self.daily_limit.words} if isinstance(self.daily_limit, OutsideDailyLimit) else {})}
+
+    def regions(self, candidates: Sequence[str]) -> tuple[str, ...]:
+        """Give the regions to search: the pinned region alone, else the candidate regions."""
+        return (self.region.value,) if isinstance(self.region, Pinned) else tuple(candidates)
 
 
 def nextest_name_filters(arguments: Sequence[str]) -> list[tuple[str, bool]]:
@@ -231,7 +246,9 @@ def nextest_request(document: dict[str, object]) -> GpuSizeComparison | HanaGpuN
     if 'hana_nextest' not in document:
         return GPU_SIZE_COMPARISON
     request = mapping(document['hana_nextest'])
-    return HanaGpuNextestRequest(string_list(request['arguments']), string_list(request['instance_types']))
+    return HanaGpuNextestRequest(string_list(request['arguments']), string_list(request['instance_types']),
+                                 saved_pin(request).region,
+                                 daily_limit_scope(str(request.get(OUTSIDE_DAILY_LIMIT, ''))))
 
 
 def check_nextest_pass(stdout: str, stderr: str, arguments: Sequence[str]) -> None:
@@ -633,7 +650,7 @@ def prepare_locked(repo: Path, commit: str, folder: Path,
                        'box_extra_usd': str(limits.box_extra_usd),
                        'spot_max_usd_per_hour': {key: str(value) for key, value in limits.spot_max_usd_per_hour.items()}}}
         if isinstance(mode, HanaGpuNextestRequest):
-            request['hana_nextest'] = asdict(mode)
+            request['hana_nextest'] = mode.fields()
         write_json(folder / 'request.json', request)
         hold = gate.BuildHoldWait()
         hold.wait_until_free()
@@ -982,7 +999,7 @@ def prepare_worker_locked(folder: Path) -> None:
         'sha256': {name: digest(folder / name) for name in inputs},
         'locks': {name: digest(source / name) for name in ('Cargo.lock', 'flake.lock')}}
     if isinstance(mode, HanaGpuNextestRequest):
-        manifest['hana_nextest'] = asdict(mode)
+        manifest['hana_nextest'] = mode.fields()
     else:
         manifest['vulkan_tools'] = tools['vulkan_tools']
     write_json(folder / 'manifest.json', manifest)
@@ -1582,7 +1599,7 @@ class GpuTrialWorker:
             raise ValueError('An earlier AWS gate booking remains open. Complete cleanup for that run, then retry.')
 
     def select_nextest_offer(self, deployment: dict[str, object], prices: dict[str, Decimal], *,
-                             lifetime_minutes: int, root_gib: int, extra_allowance: Decimal,
+                             lifetime_minutes: int, root_gib: int, extra_allowance: Decimal, request: HanaGpuNextestRequest,
                              excluded_regions: Sequence[str] = ()) -> SelectedHanaGpuOffer | NoEligibleHanaGpuOffer:
         if not prices:
             return NoEligibleHanaGpuOffer()
@@ -1595,7 +1612,9 @@ class GpuTrialWorker:
         booked_seconds = lifetime_minutes * 60 + HANA_EXPIRY_MARGIN_SECONDS
         booked_hours = Decimal(booked_seconds) / 3600
         smallest = min(largest_gate_vcpus((size,)) for size in prices)
-        for region in gate_settings.words('spot_candidate_regions'):
+        if isinstance(request.region, Pinned) and request.region.value not in regions:
+            raise ValueError(f'{REGION_FLAG} {request.region.value} is not a gate deployment region ({", ".join(regions)})')
+        for region in request.regions(gate_settings.words('spot_candidate_regions')):
             if region not in regions or region in excluded_regions:
                 continue
             regional = regions[region]
@@ -1837,7 +1856,7 @@ class GpuTrialWorker:
                 if not prices:
                     raise ValueError('The gate deployment record allows none of the requested Hana GPU types. Update the gate setup.')
                 candidate = self.select_nextest_offer(deployment, prices, lifetime_minutes=limits.lifetime_minutes,
-                                                      root_gib=root_gib, extra_allowance=limits.box_extra_usd)
+                                                      root_gib=root_gib, extra_allowance=limits.box_extra_usd, request=mode)
                 if isinstance(candidate, NoEligibleHanaGpuOffer):
                     raise ValueError(candidate.reason)
                 region = candidate.region
@@ -1868,7 +1887,7 @@ class GpuTrialWorker:
                 prices = {size: conf.decimal(str(cap)) for size, cap in mapping(online['prices']).items() if size in allowed_types}
                 candidate = self.select_nextest_offer(deployment, prices, excluded_regions=refused,
                     lifetime_minutes=int(str(online['lifetime_minutes'])), root_gib=int(str(online['root_gib'])),
-                    extra_allowance=conf.decimal(str(online['box_extra_usd'])))
+                    extra_allowance=conf.decimal(str(online['box_extra_usd'])), request=mode)
                 if isinstance(candidate, NoEligibleHanaGpuOffer):
                     raise
                 online.update(region=candidate.region, types=[candidate.instance_type], selected_zone=candidate.zone,
@@ -1968,7 +1987,8 @@ class GpuTrialWorker:
             reservation = ledger.GateReservation(attempt, now, reservation_expires, maximum,
                 extra_allowance,
                 instance_type=size, region=region, mode='gpu-size-trial', root_gib=root_gib,
-                trial=ledger.GateTrialBudget(str(online['trial']), conf.decimal(str(online['limit_usd']))))
+                trial=ledger.GateTrialBudget(str(online['trial']), conf.decimal(str(online['limit_usd']))),
+                daily_limit=mode.daily_limit if isinstance(mode, HanaGpuNextestRequest) else COUNTED_IN_DAILY_LIMIT)
             self.gates.charges()
             decision = self.gates.book.reserve_gate(self.gates.settings_path, reservation)
             if not isinstance(decision, ledger.GateReserved):

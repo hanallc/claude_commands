@@ -2157,6 +2157,10 @@ Run the pilot from the Hana checkout.
 
 The queue offers one Linux slot for the package and test pairs in `hana_gpu_selections`.
 `verify.sh test --target hana-gpu` omits the implicit workspace dev features.
+`--box-type <type>` keeps one type of `hana_gpu_instance_types`; a type outside the granted list is refused before launch.
+`--region <region>` searches only that region; a region outside `gate-deployment.json` is refused before launch.
+`--outside-daily-limit "<nate's words>"` books the GPU box outside `daily_limit_usd`; `monthly_limit_usd` and `gpu_size_trial_limit_usd` still count it.
+Other targets refuse the three flags.
 The executor captures the caller tree and passes the commit to the one-step GPU nextest worker.
 The worker uses the selected nextest profile and returns the exit status and both output streams.
 Cancellation in `verify.sh` stops the assigned GPU service and starts its cleanup.

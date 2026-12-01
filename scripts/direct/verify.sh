@@ -79,6 +79,8 @@
 # --local "<reason>" runs on natedev for a test that cannot pass on macOS.
 # --target <name> selects one configured target, including natedev.
 # The command waits for that target without a fallback.
+# With --target hana-gpu, --box-type <type> and --region <region> pin the GPU box,
+# and --outside-daily-limit "<nate's words>" puts the run outside daily_limit_usd.
 #
 # A manual run without a worker session always runs the tests.
 # UNIT_RUN_DIR, UNIT_SESSION_DIR or --session-dir enables saved results.
@@ -259,6 +261,7 @@ parse_routing_arguments() {
     MAC_FETCH=""
     MAC_FETCH_GIVEN=0
     PINNED_TARGET=""
+    GPU_RUN_FLAGS=()
     ARGS=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -268,6 +271,14 @@ parse_routing_arguments() {
                     exit 2
                 fi
                 PINNED_TARGET=$2
+                shift 2
+                ;;
+            --box-type|--region|--outside-daily-limit)
+                if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
+                    printf 'verify.sh: %s needs a value.\n' "$1" >&2
+                    exit 2
+                fi
+                GPU_RUN_FLAGS+=("$1" "$2")
                 shift 2
                 ;;
             --no-cache)
@@ -369,6 +380,10 @@ parse_routing_arguments() {
             printf 'verify.sh: --fetch %s: git does not ignore it; name a folder the tests write, such as one under target/.\n' "$MAC_FETCH" >&2
             exit 2
         fi
+    fi
+    if [[ ${#GPU_RUN_FLAGS[@]} -gt 0 && "$PINNED_TARGET" != hana-gpu ]]; then
+        echo 'verify.sh: --box-type, --region and --outside-daily-limit need --target hana-gpu.' >&2
+        exit 2
     fi
     if [[ -n "$PINNED_TARGET" ]]; then
         if [[ "$LOCAL_ONLY" == 1 || "$MAC_ONLY" == 1 ]]; then
@@ -2976,7 +2991,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         runner="${LIVE_BUILD_TARGETS_SCRIPT:-$BUILD_TARGETS_SCRIPT}"
         runner_args=(run-hana-gpu --assignment-file "$PLACEMENT_ASSIGNMENT_FILE"
             --repo-root "$runner_root" --package "$PKG"
-            --result-file "$MAC_RESULT_FILE" -- "${PLACEMENT_COMMAND[@]}")
+            --result-file "$MAC_RESULT_FILE" ${GPU_RUN_FLAGS[@]+"${GPU_RUN_FLAGS[@]}"} -- "${PLACEMENT_COMMAND[@]}")
     fi
     MAC_RUNNER_PRIOR_JOB=${!:-}
     MAC_RUNNER_LAUNCHING=1
