@@ -997,19 +997,27 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         self.assertFalse(kill_action.detached_watcher(other.pid, processes))
         self.assertFalse(kill_action.detached_watcher(shell.pid, {}))
 
-    def gate_run(self) -> ManagedProcess[bytes]:
-        """Start a copies.py fixture whose gate.py child waits for TERM; copies.py then ends with 143."""
-        folder = self.root / "gate-run"
+    def gate_run(self, child: str = "gate.py") -> ManagedProcess[bytes]:
+        """Start a copies.py fixture whose child waits for TERM; copies.py then ends with 143.
+
+        The gate.py child is the test run (row c). The verify.sh child holds a sleep step, as a Verify call does (row d).
+        """
+        folder = self.root / "copies-run"
         folder.mkdir()
-        gate_script = folder / "gate.py"
-        _ = gate_script.write_text("import signal\nsignal.pause()\n")
+        child_script = folder / child
+        if child == "gate.py":
+            _ = child_script.write_text("import signal\nsignal.pause()\n")
+            child_command = [sys.executable, str(child_script)]
+        else:
+            _ = child_script.write_text("trap 'kill $step; wait $step; exit 143' TERM\nsleep 300 & step=$!\nwait $step\n")
+            child_command = ["bash", str(child_script)]
         copies_script = folder / "copies.py"
         _ = copies_script.write_text("\n".join((
             "import subprocess, sys",
-            "child = subprocess.Popen([sys.executable, sys.argv[1]])",
+            "child = subprocess.Popen(sys.argv[1:])",
             "sys.exit(143 if child.wait() else 0)", "")))
-        # The guardian owns the fixture's session, so its close also ends a gate.py child that outlives copies.py.
-        copies = self.enterContext(launch([sys.executable, str(copies_script), str(gate_script)]))
+        # The guardian owns the fixture's session, so its close also ends a child that outlives copies.py.
+        copies = self.enterContext(launch([sys.executable, str(copies_script), *child_command]))
 
         def end_fixture() -> None:
             copies.send_group_signal(signal.SIGKILL)
@@ -1019,11 +1027,12 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         deadline = time.monotonic() + TEST_HANG_GUARD_SECS
         while True:
             processes = memory_admit.process_table(kill_action.PROC)
-            if any(process.parent == copies.pid and kill_action.program(pid, processes) == "gate.py"
-                   for pid, process in processes.items()):
+            started = [pid for pid, process in processes.items()
+                       if process.parent == copies.pid and kill_action.program(pid, processes) == child]
+            if started and (child == "gate.py" or any(process.parent == started[0] for process in processes.values())):
                 return copies
             if time.monotonic() > deadline:
-                raise AssertionError("the gate.py fixture did not start")
+                raise AssertionError(f"the {child} fixture did not start")
             time.sleep(0.01)
 
     def gate_target(self, copies: ManagedProcess[bytes]) -> kill_action.GateKillTarget:
@@ -1062,6 +1071,75 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                          (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
         self.assertIn('"test all"', saved.message)
         deliver.assert_called_once()
+
+    def verify_holder(self, copies: ManagedProcess[bytes]) -> kill_action.KillCandidate:
+        """The sleep step below the verify.sh child holds the queue place, as cargo does."""
+        processes = memory_admit.process_table(kill_action.PROC)
+        (verify,) = (pid for pid, process in processes.items() if process.parent == copies.pid)
+        (holder,) = (pid for pid, process in processes.items() if process.parent == verify)
+        return kill_action.KillCandidate(holder, processes[holder].start, holder, processes[holder].start,
+                                         "session", "nextest", "1")
+
+    def test_a_verify_call_under_copies_stops_through_its_copies_run(self) -> None:
+        copies = self.gate_run("verify.sh")
+        run = self.verify_holder(copies)
+        caller = staff.StaffRow(staff.StaffId("stable-id"), "unit", "report", staff.StaffRoot(),
+                                current_session=staff.StaffId("session"))
+        members = staff.StaffSnapshot((caller,))
+        processes = memory_admit.process_table(kill_action.PROC)
+        target = kill_action.copies_verify_target(run, members, processes)
+        assert isinstance(target, kill_action.GateKillTarget)
+        self.assertEqual((target.candidate.row_pid, target.candidate.step, target.route.program),
+                         (copies.pid, "verify.sh", "verify.sh"))
+        self.assertIsInstance(kill_action.copies_verify_target(run, staff.StaffSnapshot(()), processes),
+                              kill_action.NoStopRoute)
+        # The test run route never takes a Verify call, and the Verify route never takes a test run.
+        self.assertIsInstance(kill_action.gate_child_route(target.candidate, processes), kill_action.NoStopRoute)
+        reference = target.candidate.reference
+        actions = kill_action.KillActions(self.root)
+        with (patch.object(kill_action, "live_targets", return_value={reference: target}) as queued,
+              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+            offers, _ = actions.options(15)
+            self.assertEqual((offers[reference]["step"], offers[reference]["pid"]), ("verify.sh", copies.pid))
+            result = actions.stop(reference, offers[reference]["handle"], "")
+            assert not isinstance(result, kill_action.NoStopRoute)
+            self.assertEqual(result["stop"], kill_action.StopState.STOPPING)
+            # stop() checks the Verify route again from the queued rows.
+            self.assertEqual(queued.call_count, 2)
+            # verify.sh stops its step on TERM; copies.py then ends with 143.
+            self.assertEqual(copies.wait(TEST_HANG_GUARD_SECS), 143)
+            actions._recover((reference,))  # pyright: ignore[reportPrivateUsage]
+        saved = actions._read(reference)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(saved.result["stop"], kill_action.StopState.STOPPED)
+        self.assertIn('"verify.sh"', saved.message)
+        deliver.assert_called_once()
+
+    def test_a_verify_call_outside_copies_has_no_copies_route(self) -> None:
+        run = kill_action.KillCandidate(43, "103", 43, "103", "session", "nextest", "1")
+        table = {40: memory_admit.ProcessIdentity(1, "100"), 41: memory_admit.ProcessIdentity(40, "101"),
+                 42: memory_admit.ProcessIdentity(41, "102"), 43: memory_admit.ProcessIdentity(42, "103")}
+        programs = {40: "zsh", 41: "verify.sh", 42: "bash", 43: "cargo"}
+        members = staff.StaffSnapshot((staff.StaffRow(staff.StaffId("unit"), "unit", "report", staff.StaffRoot(),
+                                                      current_session=staff.StaffId("session")),))
+
+        def program(pid: int, _table: object) -> str:
+            return programs.get(pid, "")
+
+        with (patch.object(kill_action, "live", return_value=True),
+              patch.object(kill_action, "program", side_effect=program)):
+            self.assertIsInstance(kill_action.copies_verify_target(run, members, table), kill_action.NoStopRoute)
+            programs[40] = "copies.py"
+            with patch.object(kill_action, "detached_watcher", return_value=False):
+                target = kill_action.copies_verify_target(run, members, table)
+            self.assertEqual(target, kill_action.GateKillTarget(
+                kill_action.GateRunCandidate(40, "100", "session", "verify.sh"),
+                kill_action.GateChild(41, "101", "verify.sh"), staff.StaffId("unit"), "report, a unit director",
+                "report", "unit director"))
+            # A reused parent PID that started after the verify.sh process is not its copies.py run.
+            table[40] = memory_admit.ProcessIdentity(1, "105")
+            self.assertIsInstance(kill_action.copies_verify_target(run, members, table), kill_action.NoStopRoute)
+        with patch.object(kill_action, "live", return_value=False):
+            self.assertIsInstance(kill_action.copies_verify_target(run, members, table), kill_action.NoStopRoute)
 
     def test_gate_run_kill_waits_while_the_copies_run_lives_and_resends_no_term(self) -> None:
         copies = self.gate_run()
@@ -1436,6 +1514,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
 
         (reference,) = kill_action.live_targets()
         offered_call = kill_action.live_targets()[reference]
+        assert isinstance(offered_call, kill_action.KillTarget)
         initial, _ = actions.options(15)
         step_shell = table.pop(run.holder_pid).parent
         _ = table.pop(step_shell)

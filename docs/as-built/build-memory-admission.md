@@ -2417,6 +2417,11 @@ The server sends one TERM to the checked `gate.py` child through its pidfd.
 The row shows **Stopping** until the `copies.py` run ends, then **Stopped**, and the server sends the notice.
 A `copies.py` run that ends before TERM shows **Run already ended**.
 The Kill notice names the job, such as "test all", and never the gate program.
+A detached run's `copies.py` keeps the PID of its gate shell, so the supervisor watcher is also its child; the check does not count that watcher.
+A Verify call that `copies.py` runs has no detached record of its own, so it stops through its `copies.py` run (List 1010).
+The nearest `verify.sh` above the step holder must be the one checked child of a live `copies.py` run.
+The server sends one TERM to that `verify.sh`, which stops its step; the row shows **Stopped** when `copies.py` ends.
+At confirmation the server checks this route again from the queued rows.
 The confirmation shows the row, process tree, progress, and recorded caller.
 The server identifies the caller from the reservation's session ID and the current staff record.
 

@@ -3853,9 +3853,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if processes is None:
                 processes = gate.process_table(PROC)
             target = kill_action.resolved_target(run, members.members, processes)
+            if isinstance(target, kill_action.NoStopRoute):
+                # A Verify call that copies.py runs stops through that run (List 1010 row d).
+                target = kill_action.copies_verify_target(run, members.members, processes)
         except (OSError, ValueError):
             return ""
-        return target.candidate.reference if isinstance(target, kill_action.KillTarget) else ""
+        return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference
 
     def gate_kill_reference(step: admission_records.RunningStep) -> str:
         """A test run row gets Kill when its copies.py run has a checked gate.py child (List 1010)."""

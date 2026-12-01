@@ -182,10 +182,14 @@ class KillTarget(Generic[_QueuedKill]):
 
 @dataclass(frozen=True)
 class GateChild:
-    """TERM goes to the checked gate.py child. gate.py settles its claim, and copies.py removes its copy and ends."""
+    """TERM goes to the checked child of copies.py: gate.py settles its claim, or verify.sh stops its step.
+
+    copies.py then removes its copy and ends.
+    """
 
     pid: int
     start: str
+    program: str = "gate.py"
 
 
 @dataclass(frozen=True)
@@ -719,9 +723,9 @@ def detached_watcher(pid: int, processes: dict[int, memory_admit.ProcessIdentity
     return isinstance(arguments, list) and arguments[1:3] == ["-c", detached_runs.COMMAND_GATE]
 
 
-def gate_child_route(run: GateRunCandidate,
-                     processes: dict[int, memory_admit.ProcessIdentity]) -> GateChild | NoStopRoute:
-    """Require the live copies.py run with exactly one child, and that child is gate.py."""
+def gate_child_route(run: GateRunCandidate, processes: dict[int, memory_admit.ProcessIdentity],
+                     child: str = "gate.py") -> GateChild | NoStopRoute:
+    """Require the live copies.py run with exactly one child, and that child runs the child program."""
     if not process_stop.supported() or not live(run.row_pid, run.row_start):
         return NoStopRoute()
     if program(run.row_pid, processes) != "copies.py":
@@ -729,20 +733,41 @@ def gate_child_route(run: GateRunCandidate,
     children = [pid for pid, process in processes.items()
                 if process.parent == run.row_pid and int(process.start) >= int(run.row_start)
                 and not detached_watcher(pid, processes)]
-    if len(children) != 1 or program(children[0], processes) != "gate.py":
+    if len(children) != 1 or program(children[0], processes) != child:
         return NoStopRoute()
-    return GateChild(children[0], processes[children[0]].start)
+    return GateChild(children[0], processes[children[0]].start, child)
 
 
 def gate_target(run: GateRunCandidate, members: staff.StaffSnapshot,
-                processes: dict[int, memory_admit.ProcessIdentity]) -> GateKillTarget | NoStopRoute:
+                processes: dict[int, memory_admit.ProcessIdentity], child: str = "gate.py") -> GateKillTarget | NoStopRoute:
     caller = members.by_current_session(run.session)
     if caller is None or sum(row.current_session == run.session for row in members.rows) != 1:
         return NoStopRoute()
-    route = gate_child_route(run, processes)
+    route = gate_child_route(run, processes, child)
     if isinstance(route, NoStopRoute):
         return route
     return GateKillTarget(run, route, *notice_recipient(members, caller))
+
+
+def copies_verify_target(run: KillCandidate, members: staff.StaffSnapshot,
+                         processes: dict[int, memory_admit.ProcessIdentity]) -> GateKillTarget | NoStopRoute:
+    """A Verify call that copies.py runs stops through that copies.py run (List 1010 row d).
+
+    The nearest verify.sh above the step holder must be the one checked child of a live copies.py run.
+    """
+    if not live(run.holder_pid, run.holder_start):
+        return NoStopRoute()
+    pid = run.holder_pid
+    while (process := processes.get(pid)) is not None:
+        parent = processes.get(process.parent)
+        if parent is None or int(parent.start) > int(process.start):
+            return NoStopRoute()
+        if program(pid, processes) == "verify.sh":
+            copies = GateRunCandidate(process.parent, parent.start, run.session, "verify.sh")
+            target = gate_target(copies, members, processes, "verify.sh")
+            return target if isinstance(target, GateKillTarget) and target.route.pid == pid else NoStopRoute()
+        pid = process.parent
+    return NoStopRoute()
 
 
 def live_gate_targets() -> dict[str, GateKillTarget]:
@@ -775,7 +800,7 @@ def gate_targets(steps: Iterable[admission_records.RunningStep], machine: str,
     return result
 
 
-def live_targets() -> dict[str, KillTarget]:
+def live_targets() -> dict[str, KillTarget | GateKillTarget]:
     machine = store.host_name()
     if machine != "natedev":
         return {}
@@ -789,12 +814,14 @@ def live_targets() -> dict[str, KillTarget]:
     members = staff.snapshot()
     counts = Counter(run.reference for run in candidates)
     processes = memory_admit.process_table(PROC)
-    result: dict[str, KillTarget] = {}
+    result: dict[str, KillTarget | GateKillTarget] = {}
     for run in candidates:
         if counts[run.reference] != 1:
             continue
         target = resolved_target(run, members, processes)
-        if isinstance(target, KillTarget):
+        if isinstance(target, NoStopRoute):
+            target = copies_verify_target(run, members, processes)
+        if not isinstance(target, NoStopRoute):
             result[target.candidate.reference] = target
     return result
 
@@ -1167,7 +1194,7 @@ class KillActions:
         return action
 
     def _advance_gate_run(self, action: SavedKillAction, route: GateChild) -> SavedKillAction:
-        """Send TERM once to the gate.py child; the stop is done only when the copies.py run ends."""
+        """Send TERM once to the checked child of copies.py; the stop is done only when the copies.py run ends."""
         run = action.run
         if not isinstance(run, GateRunCandidate):
             return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED,
@@ -1181,12 +1208,12 @@ class KillActions:
                 with process_stop.pin_process(process_stop.ProcessLifetime(route.pid, route.start)) as descriptor:
                     signal.pidfd_send_signal(descriptor, signal.SIGTERM)
             except ProcessLookupError:
-                # The gate already ended. copies.py removes its copy and ends after it.
+                # The child already ended. copies.py removes its copy and ends after it.
                 pass
             except OSError as error:
                 print(f"review-links build kill {run.reference}: {error}", file=sys.stderr)
                 return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED,
-                                             "reason": "The server could not signal the test run."})
+                                             "reason": "The server could not signal the run."})
             action = replace(action, stage=GateStopSent())
             self._save(action)
         return action
@@ -1375,7 +1402,8 @@ class KillActions:
                 if current is None or self.handle(current, kill_number) != handle:
                     return NoStopRoute()
             if isinstance(target, GateKillTarget):
-                current_gate = live_gate_targets().get(reference)
+                # A Verify call under copies.py comes from the queued rows; a test run comes from the test run rows.
+                current_gate = (live_gate_targets() if target.route.program == "gate.py" else live_targets()).get(reference)
                 if current_gate is None or self.handle(current_gate, kill_number) != handle:
                     return NoStopRoute()
             route = target.route

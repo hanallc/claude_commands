@@ -4974,6 +4974,23 @@ const refresh = createPageRefresh(tick);
         self.assertEqual((running_call["verb"], waiting_call["total"]), ("final", 2))
         self.assertNotIn("verify", direct)
 
+    def test_a_verify_call_under_copies_gets_kill_through_its_copies_run(self) -> None:
+        # List 1010 row d: a Verify call that copies.py runs has no detached record of its own.
+        run = kill_action.GateRunCandidate(4242, "77", "session", "verify.sh")
+        target = kill_action.GateKillTarget(run, kill_action.GateChild(4243, "78", "verify.sh"), staff.StaffId("unit"),
+                                            "report, a unit director", "report", "unit director")
+        routes: tuple[tuple[kill_action.GateKillTarget | kill_action.NoStopRoute, str | None], ...] = (
+            (target, run.reference), (kill_action.NoStopRoute(), None))
+        for route, expected in routes:
+            with (self.subTest(expected=expected),
+                  mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+                  mock.patch.object(kill_action, "resolved_target", return_value=kill_action.NoStopRoute()),
+                  mock.patch.object(kill_action, "copies_verify_target", return_value=route) as copies):
+                page = self.verify_call_page()
+            running, = [row for row in page["walk"] if "verify" in row]
+            self.assertEqual(running.get("kill_ref"), expected)
+            copies.assert_called_once()
+
     def test_the_page_shortens_calls_without_changing_the_record(self) -> None:
         cases = (
             ("verify test " + " ".join(f"--filter check_{index}" for index in range(14)),
