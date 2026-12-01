@@ -1003,6 +1003,24 @@ done
                     notify.assert_called_once()
                     push.assert_not_called()
 
+    def test_a_disk_excluded_step_names_disk_only_when_no_other_step_waits_for_the_mac(self) -> None:
+        self.process(125, 1, "458", ("bash", "/repo/scripts/direct/verify.sh", "test", "other"))
+        step_record.write(step_record.StepRecord(
+            "disk-call", 125, "458", Path(self.call.repo), "test", step_record.NamedPackage("other"),
+            step_record.AnyTarget(("mac", "natedev"), ("mac",)), step_record.StepState.WAITING_HOLD,
+            "1970-01-01T00:16:40Z", mac_disk_exclusions=("mac",)))
+        with mock.patch.object(mac_idle, "notify_showrunner", return_value=True):
+            mac_idle.watch_once(self.paths, 1600)
+        saved = mac_idle.read_record(self.paths.state / "alert.json")
+        self.assertEqual((saved["waiting"], saved["cause"]), (2, "free"))
+        self.assertIn("Mac disk exclusion", cast(str, saved["detail"]))
+        step_record.record_path(self.call.call_id).unlink()
+        (self.paths.state / "alert.json").unlink()
+        with mock.patch.object(mac_idle, "notify_showrunner", return_value=True):
+            mac_idle.watch_once(self.paths, 1601)
+        saved = mac_idle.read_record(self.paths.state / "alert.json")
+        self.assertEqual((saved["waiting"], saved["cause"]), (1, "disk"))
+
     def test_disk_evidence_does_not_make_natedev_only_steps_wait_for_the_mac(self) -> None:
         for kind, reason in (("lint", "step writes the tree"), ("test", "local files"),
                              ("build", "creates a Linux install"), ("final", "full gate runs on natedev")):
