@@ -4488,6 +4488,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(self.command("update", "--id", item.id, "--state", "Working", "--eta", "Nov 20",
                                       "--source", "nate"), (0, "", ""))
         refused(the_list.WORKING_FIELDS, "--eta", "No time yet")
+        # A Working item can wait for nate, for example on a mockup.
+        self.assertEqual(self.command("update", "--id", item.id, "--eta", "Waiting for nate", "--source", "nate"),
+                         (0, "", ""))
+        self.assertIs(the_list.load(MORTY.id, item.id).eta, the_list.EtaStatus.WAITING_FOR_NATE)
         refused(the_list.NEEDS_ME_SENTENCE, "--state", "Needs me")
         refused(the_list.BLOCKED_NUMBERS, "--state", "Blocked")
         self.assertEqual(the_list.load(MORTY.id, item.id).state, the_list.ItemState.WORKING)
@@ -4500,6 +4504,26 @@ the_list.fire_scheduled(timedelta(minutes=2))
         # The sentence leaves with the Needs me state, so the next move needs a new one.
         self.assertEqual(the_list.load(MORTY.id, item.id).needs_me_sentence, "")
         refused(the_list.NEEDS_ME_SENTENCE, "--state", "Needs me")
+
+    def test_a_working_report_item_follows_the_item_model(self) -> None:
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, "sdlc/C1", "Check the change.")
+        destination = the_list.file_report(MORTY.id, report, "Check the change", owner=RUNNER.id, producer=MORTY.id,
+                                           unit="", source="nate")
+        identity = f"L{destination.number}"
+        sentence = "Choose a mockup."
+
+        def update(*options: str) -> tuple[int, str, str]:
+            return self.command("update", "--id", identity, *options, "--source", "nate")
+
+        self.assertEqual(update("--state", "Delivered", "--next-step", "Try it."),
+                         (1, "", f"the_list: {the_list.REPORT_DELIVERED_FROM_WORKING}\n"))
+        self.assertEqual(update("--state", "Working", "--eta", "Waiting for nate"), (0, "", ""))
+        self.assertEqual(update("--state", "Needs me", "--needs-me-sentence", sentence), (0, "", ""))
+        self.assertEqual(update("--state", "Delivered", "--next-step", "Try it."),
+                         (1, "", f"the_list: {the_list.REPORT_DELIVERED_FROM_WORKING}\n"))
+        self.assertEqual(update("--state", "Working"), (0, "", ""))
+        self.assertEqual(update("--state", "Paused"), (0, "", ""))
+        self.assertIs(the_list.load(destination.keeper, identity).state, the_list.ItemState.PAUSED)
 
     def test_load_reads_legacy_repaired_as_delivered_and_done_as_closed_at_its_update(self) -> None:
         item = self.add()
