@@ -74,7 +74,7 @@ STATE_CHIPS = {
     the_list.ItemState.NEW: list_page.ListChip.NEW,
     the_list.ItemState.WORKING: list_page.ListChip.WORKING,
     the_list.ItemState.ANSWERED: list_page.ListChip.NEEDS_ME,
-    the_list.ItemState.SCHEDULED: list_page.ListChip.WORKING,
+    the_list.ItemState.SCHEDULED: list_page.ListChip.NEW,
     the_list.ItemState.BLOCKED: list_page.ListChip.BLOCKED,
     the_list.ItemState.NEEDS_ME: list_page.ListChip.NEEDS_ME,
     the_list.ItemState.DELIVERED: list_page.ListChip.DELIVERED,
@@ -9815,7 +9815,7 @@ document.body.append(result);
         markup = self.render_card_fixture(root, status=status, include_counts=False).decode()
         controls = markup.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
         # A park at or after the answer reads the answer and puts item 21 in Parked.
-        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["19", "1", "5", "2", "1", "1", "2", "7"])
+        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["19", "3", "3", "2", "1", "1", "2", "7"])
         probe = '''<script>
 const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
 const chips=[...document.querySelectorAll('[data-filter-row="show"] button')];
@@ -9823,7 +9823,7 @@ const chip=name=>chips.find(button=>button.dataset.filterValue===name);
 const total=document.querySelector('[data-list-count]');
 const entries=[
  ['all',[1,2,3,4,5,7,9,10,11,12,13,15,17,18,19,20,21,22,23],[1,3,4,9,11,13,15,18,19,20,21,22]],
- ['new',[1],[1]],['working',[2,18,19,22,23],[18,19,22]],['needs-me',[4,20],[4,20]],['blocked',[3],[3]],['paused',[7],[]],
+ ['new',[1,22,23],[1,22]],['working',[2,18,19],[18,19]],['needs-me',[4,20],[4,20]],['blocked',[3],[3]],['paused',[7],[]],
  ['delivered',[5,17],[]],['parked',[9,10,11,12,13,15,21],[9,11,13,15,21]],
 ];
 const count=button=>Number(button.dataset.filterCount);
@@ -11363,10 +11363,10 @@ window.fetch=async(_path,options={})=>{
  };
  show('needs-me');
  check(row(1).hidden && row(2).hidden && row(3).hidden && !row(4).hidden,'Needs me hides scheduled items.');
- show('working');
- check(!row(1).hidden && !row(2).hidden && !row(3).hidden && row(4).hidden,'Working lists the scheduled items.');
- check(document.getElementById('filter-show-working').dataset.filterCount===
-  String(document.querySelectorAll('[data-list-item]:not([hidden])').length),'The Working chip counts its rows.');
+ show('new');
+ check(!row(1).hidden && !row(2).hidden && !row(3).hidden && row(4).hidden,'New lists the scheduled items before their start.');
+ check(document.getElementById('filter-show-new').dataset.filterCount===
+  String(document.querySelectorAll('[data-list-item]:not([hidden])').length),'The New chip counts its rows.');
  check(row(2).compareDocumentPosition(row(1)) & Node.DOCUMENT_POSITION_FOLLOWING,'The earliest start is first.');
  check(row(2).querySelector('.list-state').textContent==='Scheduled','The row has a Scheduled state mark.');
  check(row(2).querySelector('[data-scheduled-note]').textContent==='Starts Nov 27 16:00 EST','The one-time row shows its start.');

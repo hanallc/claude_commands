@@ -1839,7 +1839,8 @@ The editor shows a save error only for the latest edit.
 
 Each open item shows under one Show chip, which follows its state (item 941).
 New, Working, Needs me, Blocked, Paused, and Delivered each hold the items in that state.
-Working also holds Scheduled items, because they wait for their start.
+New also holds Scheduled items, because no one works on them before their start time.
+The scheduler sets Working at the start time.
 Needs me also holds Answered items, because they wait for Nate to read the answer.
 An unread answer, an open Go request, or an unread change answer puts the item under Needs me, in any open state.
 A question item with an open follow-up shows under Working, because the producer has the next move.
@@ -1851,7 +1852,8 @@ It shows under the chip for its state, then under Needs me, and Mark read return
 The log order decides which came first.
 A question that Nate asks does not change the chip.
 Saved links with the retired Show values still open: `questions` and `answers` select Needs me.
-`producer-answering`, `waiting-answer`, `morty-answering`, and `scheduled` select Working.
+`producer-answering`, `waiting-answer`, and `morty-answering` select Working.
+`scheduled` selects New.
 `done` and `closed` select All.
 All includes every open item, including parked items.
 The State cell shows the parking end time or delivery condition under the saved state.

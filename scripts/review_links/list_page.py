@@ -148,7 +148,8 @@ CHIP_BY_STATE = {
     the_list.ItemState.NEW: ListChip.NEW,
     the_list.ItemState.WORKING: ListChip.WORKING,
     the_list.ItemState.ANSWERED: ListChip.NEEDS_ME,
-    the_list.ItemState.SCHEDULED: ListChip.WORKING,
+    # The scheduler sets Working at the start time; until then no one works on the item.
+    the_list.ItemState.SCHEDULED: ListChip.NEW,
     the_list.ItemState.BLOCKED: ListChip.BLOCKED,
     the_list.ItemState.NEEDS_ME: ListChip.NEEDS_ME,
     the_list.ItemState.DELIVERED: ListChip.DELIVERED,
@@ -158,7 +159,7 @@ CHIP_BY_STATE = {
 # Old links can name a Show chip that the model removed.
 RETIRED_SHOWS = {"questions": ListChip.NEEDS_ME, "answers": ListChip.NEEDS_ME,
                  "producer-answering": ListChip.WORKING, "waiting-answer": ListChip.WORKING,
-                 "morty-answering": ListChip.WORKING, "scheduled": ListChip.WORKING,
+                 "morty-answering": ListChip.WORKING, "scheduled": ListChip.NEW,
                  "done": ListChip.ALL, "closed": ListChip.ALL}
 
 FILTER_FIELDS = {"type": "itemType", "show": "chip", "owner": "owner", "producer": "producer"}
