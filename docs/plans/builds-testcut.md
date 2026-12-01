@@ -450,37 +450,24 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 - A partial rerun reads fewer files than the first attempt. A reader of the reads record joins the reads of all attempts, as `full_run_reads` does.
 - A subtest failure records under its parent test, so the parent test reruns.
 
-### Phase 16 — Round 15: test_list_page runs as three modules  · status: todo
+### Phase 16 — Round 15: test_list_page runs as three modules  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** `review_links/test_list_page.py` (328-343 s AWS wall, 188-202 CPU s, the last module of each AWS gate) runs as three modules of about equal wall, so the box ends sooner. Each test and each assertion stays.
-
-**Spec:**
-1. `review_links/list_page_test_support.py` holds `ListPageFixture` (class setup, browsers, all helpers), the module constants and the test order (`load_tests`).
-2. `test_list_page_firefox.py` holds every test that starts the shared Firefox (72 tests, about 164 s natedev wall). `test_list_page_delivery.py` holds the send, delivery, receipt and Not fixed tests (about 159 s). `test_list_page.py` keeps the rest (about 139 s).
-3. The move is mechanical: each test body stays byte for byte. Only the import blocks, the class headers and the Chrome patch target of `test_replacing_chrome_leaves_its_leader_unreaped_until_cleanup` change.
-4. `config/mac_gate_modules.txt` needs no lines. nate, 20:36 EST: "we don't run these tests on the mac - we run these tests in linux on the mac". `GATE_MACHINES` in `build_queue/placement.py` is natedev, mac-linux and AWS.
+`review_links/test_list_page.py` runs as three modules, so the last module of each AWS gate ends sooner. The 500 tests and 3154 checks stay, and each test body is the same.
+- `list_page_test_support.py` holds `ListPageFixture` (class setup, browsers, all helpers), the module constants and the test order (`load_tests`).
+- A test that patches Chrome patches it in `ListPageFixture.__module__`.
+- `lib/test_live_state_tests.py` `KEPT_PLACES` and `docs/as-built/staff-accessors.md` name the split modules.
+- The AWS pair (c7a.8xlarge) shows 14 s less gate time. The gate keeps all 32 places full, so the module wall sum / 32 is the floor.
 
 **Files:**
-- `scripts/review_links/test_list_page.py`
-- `scripts/review_links/test_list_page_delivery.py`
-- `scripts/review_links/test_list_page_firefox.py`
-- `scripts/review_links/list_page_test_support.py`
-- `docs/as-built/staff-accessors.md`
+- `scripts/review_links/list_page_test_support.py` — the shared fixture, constants and test order
+- `scripts/review_links/test_list_page_firefox.py` — 72 tests that start the shared Firefox
+- `scripts/review_links/test_list_page_delivery.py` — 68 send, delivery, receipt and Not fixed tests
+- `scripts/review_links/test_list_page.py` — the other 360 tests
 
-**Workers:** none.
-
-**State:** none.
-
-**Constraints from prior phases:**
-- builds 14:30 EST: "A with 3 parts". Measure both the module CPU and the whole run's tests-to-end time on the box in the AWS pair.
-- builds 14:41 EST: merge main first; the split goes into the merge line behind each of the 9 open branches that edit test_list_page.py and are in a merge line then. testcut ports the hunks of each branch that merges after the split.
-- builds 20:46 EST (bob): go on with the split now, with no change to `config/mac_gate_modules.txt`. No gate reads that list since f7be12f8fe (Nov 23).
-- List 929 M2 (AWS full-run pair, Nov 30 19:08–19:18 EST, both c7a.8xlarge us-west-2): base 5f6a22c1ca gate 336.6 s, box 407.5 s; tip 9b2ab35988 gate 322.4 s, box 400.0 s. The gain is 14 s of gate time, not the -95 s estimate. The gate runs at most 32 modules at once, and all 32 places stay full: the module wall sum / 32 (315 s) is the floor. The split parts take 120.9 s, 158.2 s and 118.9 s.
-- The M2 tip was red on two inventory tests that the split breaks: `lib/test_live_state_tests.py` (KEPT_PLACES names the old places of 30 moved tests) and `production/test_staff_accessors.py` (`docs/as-built/staff-accessors.md` lacks the `list_page_test_support.py` import). The fix is one more commit on testcut-p16.
-
-**Acceptance gate:** the same test count and assertion count before and after. `basedpyright` 0/0/0 on the four files. Each module passes through the queue. The Round flow `--affected` run on the tip is green. An AWS pair run by builds shows the module CPU and the box tests-to-end time.
+**Gotchas:**
+- A branch that edits the old `test_list_page.py` rejoins by a split of main's file with the current placements kept.
 
 ### Phase 17 — List 899: a daily basedpyright run through the queue, and no nightly test run of main  · status: todo
 
@@ -496,7 +483,14 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 5. The first run assigns the open errors.
 6. Order: the tip with the verb keeps `gate.py --nightly` working. nate runs the hand step after that tip is on main. A second small tip then removes `gate.py --nightly` and `nightly_result_modules`. So no 03:00 run calls a removed flag.
 
-**Files:** `scripts/copies/copies.py`, `scripts/production/gate.py`, `scripts/aws_target/gate_box.py`, their tests, `docs/as-built/merge-gate-and-test-speed.md`.
+**Files:**
+- `scripts/copies/copies.py`
+- `scripts/copies/test_copies.py`
+- `scripts/production/gate.py`
+- `scripts/production/test_gate.py`
+- `scripts/aws_target/gate_box.py`
+- `scripts/aws_target/test_gate_box.py`
+- `docs/as-built/merge-gate-and-test-speed.md`
 
 **Workers:** none.
 
@@ -505,6 +499,7 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 **Constraints from prior phases:**
 - nate 15:33 EST via builds: List 899. nate 16:14 EST: no placement rule of its own; normal configured queue behavior.
 - Each new or changed config key goes to builds for nate's go before it is written.
+- Phase 20: basedpyright on main's scripts is 0/0 with `reportImportCycles` on (865a6eb8b8). A red on the first daily run is a new regression.
 
 **Acceptance gate:** a fixture run of the verb places through the queue and reports type errors per unit. A red and a failed start each send a message. `basedpyright` 0/0/0 on the changed files. The Round flow `--affected` run on the tip is green.
 
@@ -528,7 +523,13 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 
 **Measure (Nov 30, from AWS run records):** 71 of 707 runs tested a tree that had a pass before they started. They used 5.2 box h (about 2.4 USD). 54 were merge line subset runs, 14 were affected runs, 3 were full runs. The module-set rule decides how many of the 71 a pass covers.
 
-**Files:** `scripts/production/gate.py`, `scripts/aws_target/cloud_gate.py`, the Builds page source, their tests, `docs/as-built/merge-gate-and-test-speed.md`.
+**Files:**
+- `scripts/production/gate.py`
+- `scripts/production/test_gate.py`
+- `scripts/aws_target/cloud_gate.py`
+- `scripts/aws_target/test_cloud_gate.py`
+- `scripts/build_queue/queue_view.py` — the Builds page rows
+- `docs/as-built/merge-gate-and-test-speed.md`
 
 **Workers:** none.
 
@@ -540,58 +541,57 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 
 **Acceptance gate:** fixture tests prove each match rule and each refusal. A reused run starts no box and shows the reuse on the Builds page. `basedpyright` 0/0/0 on the changed files. The Round flow `--affected` run on the tip is green.
 
-### Phase 19 — List 943: remove the old route that ran test files on macOS itself  · status: todo
+### Phase 19 — List 943: remove the old route that ran test files on macOS itself  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** the old macOS route (`scripts/mac_test/mac_gate.py`, `config/mac_gate_modules.txt` and the parts that only serve them) is gone. Each test run still runs on natedev, Linux on the Mac, or AWS.
+The old macOS test route is gone. Each test run runs on natedev, Linux on the Mac, or AWS.
+- Removed files: `scripts/mac_test/mac_gate.py`, `scripts/mac_test/test_mac_gate.py`, `scripts/production/mac_gate_process.py`, `scripts/production/mac_route_test_support.py`, `config/mac_gate_modules.txt`.
+- Removed code: `NativeMacGateParent` and the Mac gate re-exports in `gate.py`; `MacGateRoute`, `MacGateCancellation`, `MacGateExclusions` and `MacGateExcludeFileMissing` in `gate_routes.py`; `copies.reconcile_remote_mirrors` with its helpers; the `cleanup-ended` callback in `mac_queue_run.py`.
+- Removed config: the key `roots.gate.nates-macbook-pro-2023` in `config/build_folders.conf`.
+- Removed tests: 54 (the 46 of `test_mac_gate.py`, 7 Mac child tests in `test_gate_suites_mac.py`, 1 in `test_remote_copies.py`). Tests that also cover natedev, mac-linux, AWS or `mac_queue_run.py` stay without their Mac part.
 
-**Spec:**
-1. Step 1 (now, read only): send builds the list of each part that goes (code files and functions, the test file list, the tests, the test count change), and the proof that each test run still has its route. Producer bob; ETA Dec 2 18:00 EST.
-2. Step 2: nate approved the complete removal (bob tab, 20:57:06 EST Nov 30: "Do you want the complete old route removed, with its tests?" "2yes"). One tip carries the removal and the Phase 16 split (builds 20:58 EST).
-3. Limits from builds 20:58 EST: only tests whose subject is removed code go. A test that also covers natedev, mac-linux, AWS or `mac_queue_run.py` stays, or keeps that part. The Mac route for Rust work stays: `mac_queue_run.py`, Mac claims, `config/mac_gate.conf`.
+**Files:**
+- `scripts/production/gate.py` — no Mac gate parent
+- `scripts/production/gate_routes.py` — no Mac gate route
+- `scripts/copies/copies.py` — no remote mirror reconcile
+- `scripts/mac_test/mac_queue_run.py` — the Mac route for Rust work
 
-**Constraints from prior phases:**
-- builds 20:46 EST Nov 30. nate ordered the route off on Nov 21; no test run uses it since Nov 23.
-- The Phase 16 split needs no lines in `config/mac_gate_modules.txt` (builds 20:46 EST); this phase removes the file.
+**Gotchas:**
+- The Mac route for Rust work stays: `mac_queue_run.py`, Mac claims, `config/mac_gate.conf`.
 
-**Removed in the tip:**
-- Files: `scripts/mac_test/mac_gate.py`, `scripts/mac_test/test_mac_gate.py`, `scripts/production/mac_gate_process.py`, `scripts/production/mac_route_test_support.py`, `config/mac_gate_modules.txt`.
-- Code: `NativeMacGateParent` and the Mac gate re-exports in `gate.py`; `MacGateRoute`, `MacGateCancellation`, `MacGateExclusions` and `MacGateExcludeFileMissing` in `gate_routes.py`; `copies.reconcile_remote_mirrors` with its helpers; the `cleanup-ended` callback in `mac_queue_run.py`.
-- Config: the key `roots.gate.nates-macbook-pro-2023` in `config/build_folders.conf`. Only `mac_gate.py` read it.
-- Tests: the 46 tests of `test_mac_gate.py`; in `test_gate_suites_mac.py` the 7 tests of the Mac child process; `test_mac_gate_reconciles_only_selected_mirrors_without_removal_markers` in `test_remote_copies.py`.
-- Test count: 54 fewer (46 + 7 + 1).
-- Kept with the Mac part removed: 5 renamed tests in `test_gate_suites_mac.py`, `test_sigterm_waits_for_linux_to_record_its_cpu_slot` without the Mac child, 3 tests in `test_mac_queue_run.py` on `mac_run.sh` or a custom callback, and the legacy roots test in `test_gate.py`.
+### Phase 20 — Main's type check is clean: the single errors and the import cycle set  · status: done
 
-**Research so far:** 21 files on main name `mac_gate` (list in the session scratch `l943/files.txt`).
+#### As-built
 
-### Phase 20 — Main's type check is clean: the single errors and the import cycle set  · status: todo
+basedpyright 1.39.10 on main's scripts reports 0 errors and 0 warnings, with `reportImportCycles` on and no check made weaker.
+- The single errors are fixed: the Herdr fake, `vault.project_rule_roots`, the `Pressure` assert, the `merge_lock` imports and an unused keyword parameter.
+- Four moves of used code to modules below the cycle remove the cyclic set:
+  - The producer clone admission is `producer_creation.admit_clone`. `staff.admit_producer_clone` keeps the staff write. The staff CLI verb runs through `producer_creation.cli_admit_clone`, so the remote protocol is the same as the move and live verbs.
+  - The Claude flag parser is in `lib/claude_flags.py`.
+  - `codex_thread_host` is in `lib/agent_program.py`.
+  - The hold reads are in `hold_registry.py`. The `holds.py` command stays.
+- `lib/session_folder.py` ships in the Hana guest and imports `lib/claude_flags.py`. The guest marks that import as not shipped, because the guest does not run `claude_launch`.
 
-#### Work Order
+**Files:**
+- `scripts/agents/producer_creation.py` — the producer clone admission and its CLI verb
+- `scripts/lib/claude_flags.py` — the Claude flag parser
+- `scripts/lib/agent_program.py` — `codex_thread_host`
+- `scripts/production/hold_registry.py` — the hold reads
 
-**Goal:** basedpyright 1.39.10 on main's scripts reports 0 errors and 0 warnings, with `reportImportCycles` on and no check made weaker.
+**Gotchas:**
+- basedpyright counts an import inside a function and an import under `TYPE_CHECKING` as cycle edges.
+- The whole check needs more node heap than the 2 GB probe cap gives on natedev. Prove it on the Mac.
 
-**Spec:**
-1. Fix the single-change errors and warnings (done in `testcut-types` 7edd0acec): the Herdr fake, `vault.project_rule_roots`, the `Pressure` assert, the `merge_lock` imports and the unused keyword parameter.
-2. basedpyright counts every import edge: an import inside a function and an import under `TYPE_CHECKING` each count. On main, 180 modules form one cyclic set. After the first move below, only three more edges keep a cycle.
-3. Remove each edge by a move of the used code to a module below the cycle, one move per commit. Each test and assert stays.
-   - The producer clone admission moves from `staff.py` to `producer_creation.admit_clone`. `staff.admit_producer_clone` keeps the staff write. The staff CLI verb runs through `producer_creation.cli_admit_clone`, as the move and live verbs do, so the remote protocol is the same (d455a37198).
-   - The Claude flag parser moves from `herdr/pane_launch.py` to `lib/claude_flags.py` (06990bee98).
-   - `codex_thread_host` moves from `staff_sources.py` to `lib/agent_program.py` (dd8016c503).
-   - The hold reads move from `holds.py` to `hold_registry.py`; the `holds.py` command stays (dd2e365111).
-4. Prove 0 errors with the whole check on the Mac (natedev runs out of node heap under the 2 GB probe cap), then run `--affected`.
+### Phase 21 — The Firefox test helper waits for a complete Marionette port write  · status: done
 
-**Constraints:** builds 01:17 EST Dec 1: one tip, after the L899 green log and the List 943 rejoin; keep `reportImportCycles` on; weaken no check. nate's rule of 11-19: no type check on merges.
+#### As-built
 
-### Phase 21 — The Firefox test helper waits for a complete Marionette port write  · status: todo
+`marionette_port(root, process, deadline)` in `browser_test_support.py` waits until `MarionetteActivePort` holds the port text, and returns the port. `Firefox` and `MarionetteFirefox` both use it. The deadline and the exit check stay, and each raises with the Firefox log. A test in `test_browser_test_support` starts with the empty file.
 
-#### Work Order
+**Files:**
+- `scripts/review_links/browser_test_support.py` — `marionette_port`
+- `scripts/review_links/test_browser_test_support.py` — the empty-file start test
 
-**Goal:** a Firefox test start under load reads the Marionette port, never an empty port file.
-
-**Spec:**
-1. Firefox opens `MarionetteActivePort` with `O_CREAT|O_TRUNC` and then writes the port in one separate write call. The helpers waited only for the file to exist, so a read between the two calls got `''` (bugU batch, 378 s under load).
-2. `marionette_port` in `browser_test_support.py` waits until the file holds the port text. `Firefox` and `MarionetteFirefox` both use it. The deadline and the exit check stay.
-3. `test_browser_test_support` starts with the empty file. The old wait fails it with the bugU `ValueError`.
-
-**Constraints:** builds 03:30 EST Dec 1: before the List 943 rejoin; no longer limit; no skip.
+**Gotchas:**
+- Firefox opens `MarionetteActivePort` with `O_CREAT|O_TRUNC` and writes the port in a separate write call. A wait for the file alone reads `''`.
