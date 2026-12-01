@@ -57,7 +57,7 @@ from scripts.build_queue.placement_test_support import PlacementFixture, assignm
 from scripts.buildlog import aws_report, index, store
 from scripts.build_targets import target_config
 from scripts.production import affected_modules
-from scripts.production import change_review, gate
+from scripts.production import change_review, gate, nightly_run
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GatePlacementIncomplete, GateTookNoRun
 from scripts.direct.wait_for_test_state import wait_until
@@ -5260,7 +5260,9 @@ print('200', end='')
                         nightly_red = isolated.enter_context(mock.patch.object(gate, 'nightly_red_lock',
                             side_effect=AssertionError('AWS dispatch status must not create a nightly red result')))
                         local = isolated.enter_context(mock.patch.object(gate, 'run_suites'))
-                        notice = isolated.enter_context(mock.patch.object(gate, 'push_nightly_result'))
+                        notice = isolated.enter_context(mock.patch.object(nightly_run, 'tell_not_run'))
+                        reasons = isolated.enter_context(mock.patch.object(nightly_run, 'not_run_reason',
+                                                                           wraps=nightly_run.not_run_reason))
                         reader, writer = os.pipe()
                         os.environ[copies.PREPARED_GATE_FD] = str(reader)
                         try:
@@ -5276,10 +5278,11 @@ print('200', end='')
                     nightly_red.assert_not_called()
                     if command is nightly:
                         notice.assert_called_once()
-                        outcome = cast(object, notice.call_args.args[1])
+                        outcome = cast(object, reasons.call_args.args[0])
                         self.assertIsInstance(outcome, GatePlacementIncomplete)
                         assert isinstance(outcome, GatePlacementIncomplete)
                         self.assertEqual(outcome.status, status)
+                        self.assertEqual(notice.call_args.args[2], nightly_run.not_run_reason(outcome))
                     else:
                         notice.assert_not_called()
                     self.assertEqual(gate.checked_git(repo, 'rev-parse', 'HEAD'), base)
