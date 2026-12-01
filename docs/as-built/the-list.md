@@ -101,6 +101,11 @@ A parked item with an unread change answer appears under **Needs me**.
 The command prints the native ID for the answer command.
 An interrupted command with the same words resumes the filing until it prints the ID.
 
+Run `the_list.py model-move` from the Morty session to see what the item model move (item 941) changes.
+It is a dry run and writes no record. It counts the state renames and lists each open item that needs a check:
+a Needs me item without a sentence, a Working item without an owner or a dated ETA, a Blocked item without
+item numbers, an Efficiency item without the tag `efficiency`, and each tag that goes away.
+
 Run `the_list.py move-review-waits` from the Morty session to move open Waiting and Validating Review records.
 The command retains the native record and adds `moved to List item <n>` to its log.
 A repeat run uses the saved List number for an interrupted move.

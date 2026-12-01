@@ -4255,6 +4255,33 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with self.assertRaisesRegex(the_list.ListError, "Needs me sentence must have one nonempty line"):
             _ = the_list.update(MORTY.id, item.id, {"needs_me_sentence": "Two\nlines"}, source="morty")
 
+    def test_model_move_dry_run_lists_each_change_and_writes_nothing(self) -> None:
+        waiting = self.add("Choose tags")
+        path = the_list.folder(MORTY.id) / f"{waiting.id}.md"
+        _ = path.write_text(path.read_text().replace(f'state: {json.dumps(waiting.state.value)}\n',
+                                                     'state: "Waiting for nate"\n', 1))
+        _ = self.add("Build it", changes={"state": the_list.ItemState.WORKING})
+        _ = self.add("Ship it", changes={"state": the_list.ItemState.WORKING, "eta": START + timedelta(days=1)})
+        _ = self.add("Wait", changes={"state": the_list.ItemState.BLOCKED})
+        tagged = self.add("Tagged")
+        _ = the_list.add_tag(MORTY.id, tagged.id, the_list.Tag("speed"), source="nate")
+        before = {entry.name: entry.read_bytes() for entry in the_list.folder(MORTY.id).iterdir()}
+        self.assertEqual(self.command("model-move"), (0, "\n".join((
+            "Item model move: dry run. No record changes.",
+            "State renames:",
+            "  Waiting for nate -> Needs me: 1",
+            "Needs me without a sentence (item 912 gives them): 1",
+            "  L1 (morty) Choose tags",
+            "Working without an owner or a dated ETA (its producer moves it to New, Blocked or Paused): 1",
+            "  L2 (morty) Build it",
+            "Blocked without item numbers: 1",
+            "  L4 (morty) Wait",
+            "Efficiency without the tag efficiency: 0",
+            "Tags that go away: 1",
+            "  L5 (morty) Tagged [speed]",
+        )) + "\n", ""))
+        self.assertEqual({entry.name: entry.read_bytes() for entry in the_list.folder(MORTY.id).iterdir()}, before)
+
     def test_state_commands_follow_the_item_model(self) -> None:
         item = self.add()
         sentence = "Choose the tag names."

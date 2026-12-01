@@ -7577,6 +7577,54 @@ def order(item: ListItem) -> tuple[bool, bool, float, int]:
             item.next_check.timestamp() if isinstance(item.next_check, datetime) else float("inf"), item.number)
 
 
+EFFICIENCY_TAG = Tag("efficiency")
+_MOVE_NO_SENTENCE = "Needs me without a sentence (item 912 gives them)"
+_MOVE_NO_PERSON = "Working without an owner or a dated ETA (its producer moves it to New, Blocked or Paused)"
+_MOVE_NO_NUMBERS = "Blocked without item numbers"
+_MOVE_EFFICIENCY = "Efficiency without the tag efficiency"
+_MOVE_FREE_TAGS = "Tags that go away"
+
+
+def model_move_plan(keeper: staff.StaffId, members: staff.StaffSnapshot) -> str:
+    """Say what the item model move (item 941) changes on each record. Write nothing."""
+    store = _store(keeper)
+    renames: dict[str, int] = {}
+    checks: dict[str, list[str]] = {heading: [] for heading in (
+        _MOVE_NO_SENTENCE, _MOVE_NO_PERSON, _MOVE_NO_NUMBERS, _MOVE_EFFICIENCY, _MOVE_FREE_TAGS)}
+    identities = sorted((path.stem for path in store.folder().iterdir()
+                         if path.suffix == ".md" and store.valid_id(path.stem)), key=lambda stem: int(stem[1:]))
+    for identity in identities:
+        fields, _ = store.read(identity)
+        item = load(keeper, identity)
+        stored = fields.get("state", "")
+        if stored in _LEGACY_STATES:
+            rename = f"{stored} -> {item.state.value}"
+            renames[rename] = renames.get(rename, 0) + 1
+        if item.state is ItemState.CLOSED:
+            continue
+        producer = members.by_id(item.producer)
+        line = f"{item.id} ({producer.name if producer is not None else item.producer}) {item.title}"
+        free = [tag.text for tag in item.tags if tag != EFFICIENCY_TAG]
+        for heading, applies in (
+                (_MOVE_NO_SENTENCE, item.state is ItemState.NEEDS_ME and not item.needs_me_sentence),
+                (_MOVE_NO_PERSON, item.state is ItemState.WORKING and (item.owner is UnassignedOwner.NOT_RECORDED
+                                                                       or isinstance(item.eta, EtaStatus))),
+                (_MOVE_NO_NUMBERS, item.state is ItemState.BLOCKED and not item.blocked_by),
+                (_MOVE_EFFICIENCY, isinstance(item.report, ListReport) and item.report.kind is ReportKind.EFFICIENCY
+                 and EFFICIENCY_TAG not in item.tags),
+                (_MOVE_FREE_TAGS, bool(free))):
+            if applies:
+                checks[heading].append(line + (f" [{', '.join(free)}]" if heading == _MOVE_FREE_TAGS else ""))
+    lines = ["Item model move: dry run. No record changes.", "State renames:"]
+    lines.extend(f"  {rename}: {count}" for rename, count in renames.items())
+    if not renames:
+        lines.append("  none")
+    for heading, entries in checks.items():
+        lines.append(f"{heading}: {len(entries)}")
+        lines.extend("  " + entry for entry in entries)
+    return "\n".join(lines) + "\n"
+
+
 def table(keeper: staff.StaffId, *, include_closed: bool = False, include_parked: bool = False) -> str:
     return _format_table(records(keeper, include_closed=include_closed), staff.snapshot(), include_parked=include_parked)
 
@@ -7927,6 +7975,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
             _ = go.add_argument("--result", required=True, help="the result or refusal on one line")
     _ = commands.add_parser("move-review-bugs", help="move open Review bugs to the List")
     _ = commands.add_parser("move-review-waits", help="move Waiting and Validating Review records to the List")
+    _ = commands.add_parser("model-move", help="dry run: say what the item model move changes; write nothing")
     withdrawal = commands.add_parser("withdraw-ask", help="withdraw an open List ask")
     _ = withdrawal.add_argument("id", help="the List item ID, such as L1")
     _ = withdrawal.add_argument("--ask", required=True, help="the ask ID, such as A1")
@@ -8098,6 +8147,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         # Only morty updates every field of every item, in each keeper's folder.
         assigned_to = AllItems.INCLUDED if caller.id == morty else caller.id
+        if name == "model-move":
+            if caller.id != morty:
+                raise ListError(f"only morty can run {name}")
+            print(model_move_plan(keeper, record), end="")
+            return 0
         if name in ("move-review-bugs", "move-review-waits"):
             if caller.id != morty:
                 raise ListError(f"only morty can run {name}")
