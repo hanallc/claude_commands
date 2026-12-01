@@ -6,6 +6,7 @@ import fcntl
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -203,6 +204,14 @@ class TheListTests(unittest.TestCase):
             changes: the_list.ItemChanges | None = None) -> the_list.ListItem:
         return the_list.add(MORTY.id, title, owner=RUNNER.id, source="nate", number=number,
                             changes=changes if changes is not None else {})
+
+    def old_record(self, title: str = "Deliver the page") -> the_list.ListItem:
+        """Item 753: only a record from before the type field has no type."""
+        item = self.add(title)
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        stored = path.read_text()
+        _ = path.write_text(re.sub(r"^item_type: .*\n", "", stored, count=1, flags=re.MULTILINE))
+        return the_list.load(MORTY.id, item.id)
 
     def test_reached_main_reads_the_state_and_the_states_before_a_close(self) -> None:
         cases = {the_list.ItemState.WORKING: False, the_list.ItemState.BLOCKED: False,
@@ -4369,7 +4378,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIn('unread_since: ""\n', path.read_text())
 
     def test_item_type_reads_the_stored_type_the_report_kind_or_a_question(self) -> None:
-        item = self.add()
+        item = self.old_record()
         self.assertIs(the_list.item_type(item), the_list.NoItemType.ABSENT)
         stored = replace(item, item_type=the_list.ItemType.ENHANCEMENT,
                          report=the_list.ListReport(the_list.ReportKind.BUG, "key", "words"))
@@ -4404,8 +4413,30 @@ the_list.fire_scheduled(timedelta(minutes=2))
         changed = the_list.update(MORTY.id, item.id, {"item_type": the_list.ItemType.PROPOSAL}, source="morty")
         loaded = the_list.load(MORTY.id, item.id)
         self.assertEqual((loaded, loaded.item_type), (changed, the_list.ItemType.PROPOSAL))
-        untyped = self.add("No type yet")
-        self.assertNotIn("item_type", (the_list.folder(MORTY.id) / f"{untyped.id}.md").read_text())
+        old = self.old_record("No type yet")
+        self.assertIs(old.item_type, the_list.NoItemType.ABSENT)
+        self.assertNotIn("\nitem_type:", (the_list.folder(MORTY.id) / f"{old.id}.md").read_text())
+
+    def test_every_new_item_gets_a_type(self) -> None:
+        picked: the_list.ItemChanges = {"item_type": the_list.ItemType.TASK}
+        none: the_list.ItemChanges = {}
+        cases = (("Bug: the page is slow", none, the_list.ItemType.BUG),
+                 ("Why is the gate slow", none, the_list.ItemType.INVESTIGATION),
+                 ("A wider box", none, the_list.ItemType.ENHANCEMENT),
+                 ("Bug: picked by its producer", picked, the_list.ItemType.TASK))
+        for title, changes, expected in cases:
+            with self.subTest(title=title):
+                item = self.add(title, changes=changes)
+                path = the_list.folder(MORTY.id) / f"{item.id}.md"
+                self.assertIs(item.item_type, expected)
+                self.assertIn(f'item_type: "{expected.value}"\n', path.read_text())
+                self.assertIs(the_list.load(MORTY.id, item.id).item_type, expected)
+        for kind, expected in the_list.TYPE_BY_REPORT.items():
+            with self.subTest(report=kind):
+                report = the_list.ListReport(kind, f"sdlc/{kind.value}", "Check the change.")
+                destination = the_list.file_report(MORTY.id, report, "Check the change", owner=RUNNER.id,
+                                                   producer=MORTY.id, unit="", source="nate")
+                self.assertIs(the_list.item_type(the_list.load(destination.keeper, f"L{destination.number}")), expected)
 
     def test_cli_add_needs_a_type_and_update_sets_one(self) -> None:
         before = the_list.records(MORTY.id)
@@ -4443,10 +4474,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertIs(the_list.likely_type(title, subjects), expected)
 
     def test_type_move_sets_the_likely_type_only_with_write(self) -> None:
-        bug = self.add("Bug: the page is slow")
-        enhancement = self.add("A wider box")
+        bug = self.old_record("Bug: the page is slow")
+        enhancement = self.old_record("A wider box")
         typed = self.add("Bug: picked by its producer", changes={"item_type": the_list.ItemType.TASK})
-        proposal = self.add("Plan the year")
+        proposal = self.old_record("Plan the year")
         before = {entry.name: entry.read_bytes() for entry in the_list.folder(MORTY.id).iterdir()}
         expected = (
             "{heading}",

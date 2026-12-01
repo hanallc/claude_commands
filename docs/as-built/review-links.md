@@ -2771,9 +2771,10 @@ A render failure gives a 503 page with **The Studio page is not available.** and
 
 Each row shows the item type as one icon before the title (item 941).
 `the_list.item_type` reads the type: the stored `item_type`, else the report kind, else a question.
-An item with none of these has no type and shows no icon. There is no default type.
+Only a record from before the type field can have none of these. It shows no icon until type-move gives it a type.
 A failed change is a Bug and a validation is a Task.
 Each new item gets a type. `the_list.py add` requires `--item-type`, and a producer changes it with `update --item-type`.
+`the_list.add` gives a call with no type and no report or question the type word of its title, else `likely_type`.
 A Studio filing takes the type of its kind or of its title word, such as `Enhancement:`.
 A change review item is a Task, a scheduled item is a Task, and an account fault is a Bug.
 A change of type only keeps the unread mark of the item, as a tag change does.

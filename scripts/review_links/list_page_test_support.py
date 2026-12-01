@@ -1910,7 +1910,13 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             "eta": the_list.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2))}
         if isinstance(item_type, the_list.ItemType):
             changes["item_type"] = item_type
-        return the_list.add(MORTY.id, title, owner=owner, number=number, source="nate", changes=changes)
+        item = the_list.add(MORTY.id, title, owner=owner, number=number, source="nate", changes=changes)
+        if isinstance(item_type, the_list.ItemType):
+            return item
+        # Item 753: only a record from before the type field has no type.
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        _ = path.write_text(re.sub(r"^item_type: .*\n", "", path.read_text(), count=1, flags=re.MULTILINE))
+        return the_list.load(MORTY.id, item.id)
 
     def fixture_items(self) -> list[the_list.ListItem]:
         paused = self.add("Shared documentation structure", the_list.ItemState.PAUSED, number=41)
