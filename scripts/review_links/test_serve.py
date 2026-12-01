@@ -14197,6 +14197,13 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertNotEqual(second.body, first.body)
             read.assert_called_once()
 
+    def test_studio_review_version_stays_after_a_rebuild_with_no_change(self) -> None:
+        case = self.review_fixture(changes=1)
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        version = cache.get().version
+        self.assertEqual(cache.linked_version(), version)
+        self.assertEqual(review_page.build_snapshot(case.root).version, version)
+
     def test_studio_checks_the_full_snapshot_after_one_card_is_published(self) -> None:
         case = self.review_fixture(changes=2)
         cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)

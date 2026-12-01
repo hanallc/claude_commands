@@ -1794,7 +1794,8 @@ If a refresh removes an open item, its row closes.
 The live console keeps the rendered page and its gzip copy for each query (`studio_cache.py`).
 A read gets the kept page while each of these stays the same:
 - every file and folder that the render opened or listed, by its file stamp before the read;
-- the staff snapshot, the user zone and the Review records object.
+- the staff snapshot, the user zone and the version of the published Review records.
+  A Review rebuild with no change keeps its version, so the kept page stays current.
 A Python audit hook records the file stamps on the render thread.
 Otherwise the read renders again, so a read after a write shows the write.
 Two reads of one query share one render.
