@@ -6,17 +6,20 @@
   },
   "aws_target": {
     "accounting_zone": 8,
-    "daily_limit_usd": 39
+    "daily_limit_usd": 48
   },
   "build_admission": {
-    "head_stall_alert_minutes": 9
+    "cloud_gate_slots": 49,
+    "head_stall_alert_minutes": 9,
+    "max_runs.natedev.claude_commands": 52,
+    "max_runs.natedev.hana": 51
   },
   "build_targets": {
     "enabled.mac-linux": 22,
     "notices.mac": 32
   },
   "cloud_gate": {
-    "enabled": 35,
+    "enabled": 53,
     "hana_gpu_route_enabled": 3,
     "instance_types": 36,
     "max_gate_minutes": 37
