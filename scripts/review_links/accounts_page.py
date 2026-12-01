@@ -730,6 +730,25 @@ def _claude_empty_forecast(row: accounts.StatusRow, weekly: run_out.RunOut, titl
     return ClaudeEmptyForecast(weekly, " ".join(filter(None, (title, continuation))))
 
 
+def _shown_weekly_left(row: accounts.StatusRow, current: run_out.Reading | run_out.WeeklyReadingUnavailable,
+                       reset: datetime | NoResetKnown, points_per_hour: float | None,
+                       readings: Sequence[run_out.Reading], now: datetime) -> float | None:
+    """Give the weekly percent left to show, estimated between whole readings when a rate is known."""
+    if not isinstance(row.weekly_left_percent, (int, float)):
+        return None
+    if points_per_hour is None or not run_out.is_current_weekly_reading(current, now, reset):
+        return float(row.weekly_left_percent)
+    return run_out.estimated_weekly_left(readings, current, points_per_hour, now)
+
+
+def _left_spans(spans: list[accounts.BoardSpan], weekly_left: float | None) -> list[accounts.BoardSpan]:
+    """Show the weekly percent left with one decimal place."""
+    if weekly_left is None:
+        return spans
+    first: accounts.BoardSpan = {**spans[0], "text": f"{weekly_left:.1f}%"}
+    return [first, *spans[1:]]
+
+
 def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, list[accounts.BoardRow]],
                     labels: dict[str, accounts.BoardSpan], alerts: Mapping[str, QuotaAlert],
                     colors: Mapping[str, str],
@@ -752,11 +771,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     for label, lines in rows_by_account.items():
         row, cells = facts[label], lines[0]["cells"]
         dot = "Current reading" if cells["dot"][0]["tone"] == "success" else "Reading unavailable or stale"
-        left_spans = cells["left"]
-        left_tone = left_spans[0]["tone"]
-        left = _spans(left_spans)
-        if alert := alerts.get(label):
-            left = _quota_button(label, alert) + left
+        left_tone = cells["left"][0]["tone"]
         fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
         fable_text = "" if row.tool == "codex" else DASH
         if fable is not None:
@@ -792,6 +807,12 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             empty, empty_title = claude_empty.empty, claude_empty.title
         empty_text = _empty_cell(empty, reading.zone, now, tone=left_tone, title=empty_title)
         rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
+        weekly_left = _shown_weekly_left(row, current, reset, rate if rate_unit == "%" else None,
+                                         rate_inputs.history.weekly.get(label, []), now)
+        left_spans = _left_spans(cells["left"], weekly_left)
+        left = _spans(left_spans)
+        if alert := alerts.get(label):
+            left = _quota_button(label, alert) + left
         rate_title = _usage_rate_title(forecast, reading.zone)
         credit_sort = row.credits
         credit_use = row.use_credits
@@ -813,7 +834,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             credits = _spans(cells["credits"])
         account_values: SortValues = {
             "account": label.casefold(),
-            "left": row.weekly_left_percent if isinstance(row.weekly_left_percent, (int, float)) else None,
+            "left": weekly_left,
             "Fable left": fable, "used / hour": rate,
             "empty at": empty.at.timestamp() if isinstance(empty, run_out.RunOutAt) else None,
             "resets": reset.timestamp() if isinstance(reset, datetime) else None, "reset count": reset_count,

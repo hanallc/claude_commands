@@ -1215,7 +1215,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
                     _ = write_config_fixture(conf.path("review_links"),
                         f"accounts_quota_warning_percent={warning}\naccounts_quota_urgent_percent={urgent}\n")
                     content = accounts_page.page().decode()
-                    self.assertIn(">4%</span>", content)
+                    self.assertIn(">4.0%</span>", content)
                     self.assertEqual(content.count(f"<li>{html.escape(error)}</li>"), 1)
                     self.assertNotIn('data-quota-account="claude1"', content)
 
@@ -1317,7 +1317,7 @@ window.fetch=(url,options)=>options?.method==='POST'
         self.assertIn('data-role-sort="role" tabindex="0" aria-sort="ascending"', roles_table)
         self.assertIn('style="color:#af875f" data-color-text="account.claude1">claude1</span>', account_table)
         self.assertIn('data-color-key="account.claude1"', account_table)
-        self.assertIn('<td class="right"><span class="success">60%</span></td>', account_table)
+        self.assertIn('<td class="right"><span class="success">60.0%</span></td>', account_table)
         self.assertIn('data-color-text="role.unit-director">units</span>', roles_table)
         self.assertIn('data-color-key="role.unit-director"', roles_table)
         self.assertIn('title="Not the selected account for a role"', account_table)
@@ -2454,7 +2454,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 with patch.object(run_out, "weekly_run_out", return_value=run_out.RunOutAt(at)):
                     markup = accounts_page.board(reading)
                 line = markup.split('data-account-row="codex1"', 1)[1].split("</tr>", 1)[0]
-                self.assertIn(f'<span class="{tone}">{left}%</span>', line)
+                self.assertIn(f'<span class="{tone}">{left:.1f}%</span>', line)
                 self.assertIn(f'<td class="right"><time datetime="{at.isoformat()}" class="{tone}" '
                               + f'title="At this rate, quota lasts until the weekly reset.">{expected}</time></td>', line)
                 self.assertIn(f">{expected}</span></span></td>", line)
@@ -2525,6 +2525,22 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertIn("600.0 credits</td>", codex2)
         self.assertIn(f'<time datetime="{(AT + timedelta(hours=2)).isoformat()}" class="error">17:00</time>', codex2)
         self.assertEqual(rendered_sort_orders(markup, "accounts")["empty at"], [1, 0])
+
+    def test_weekly_left_shows_one_decimal_estimated_from_the_last_change(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        row = replace(status_row("claude1"), weekly_left_percent=60)
+        records = ({"account": "claude1", "at": (AT - timedelta(minutes=age)).isoformat(), "remaining": remaining}
+                   for age, remaining in ((60, 62), (50, 62), (40, 61), (30, 61), (20, 60), (10, 60)))
+        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with patch.object(accounts, "read_status", return_value=reading):
+            markup = accounts_page.page().decode()
+
+        claude1 = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+        # Two points in the last hour; the value last changed 20 minutes ago, so 0.7 points are gone.
+        self.assertIn("2.0%</td>", claude1)
+        self.assertIn('<span class="success">59.3%</span>', claude1)
+        self.assertEqual(rendered_sort_orders(markup, "accounts")["left"], [0])
 
     def test_credit_rate_uses_the_store_time_and_shows_a_forecast_past_reset(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
@@ -3747,7 +3763,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         markup = accounts_page.board(reading)
         self.assertIn('data-move-account="claude1" data-move-group="units"', markup)
         self.assertEqual(markup.count("data-move-group="), 1)
-        targets = json.dumps([["claude1", "60%", "#af875f", "success"], ["claude2", "12%", "#b294bb", "warning"]])
+        targets = json.dumps([["claude1", "60.0%", "#af875f", "success"], ["claude2", "12.4%", "#b294bb", "warning"]])
         self.assertIn('data-move-percent="1"', markup)
         self.assertIn(f'data-move-targets="{html.escape(targets, quote=True)}"', markup)
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"

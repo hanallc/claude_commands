@@ -1589,7 +1589,11 @@ The Accounts table has two swatch columns without a heading.
 The account swatch column is between **account** and **left**.
 Hover over an account name to see the email from its login record.
 When the record has no usable email, the title says **No email in the login record**.
-**Fable left** follows **left** and shows the cached weekly Fable percent for Claude accounts.
+**left** shows the weekly percent left with one decimal place (List 605).
+The readings are whole numbers. Between two readings, the cell subtracts the **used / hour** rate for the time since the value last changed.
+It subtracts at most 0.9, so it never shows the next whole reading early, and the next reading corrects it by less than one point.
+With no rate or no current reading, the cell shows the whole reading, such as `60.0%`. The **left** sort uses the shown value.
+**Fable left** follows **left** and shows the cached weekly Fable percent for Claude accounts, as a whole number.
 It is empty for Codex accounts. It shows a dash for a Claude account when the cache has no current Fable window.
 The role swatch column is between **role** and **next**.
 At desktop widths, the Accounts card can extend to the right of the main column.
