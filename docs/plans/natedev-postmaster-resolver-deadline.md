@@ -204,7 +204,7 @@ As built (commits 30f8b4f25b and 85f64814a7, branch `postmaster-nowatch`, on mai
 - An `ActionTemplate` can omit an empty action line; the review.py approval preview omits it too.
 - Tests: `scripts/notify/test_push_texts.py`, `test_pushover.py`, `test_review.py`, `scripts/production/test_gate_suites_types.py`.
 
-### Phase 16 — The AWS refused read push names one short command  · status: tip f14726e381 (tip B with linus and main merged, image carrier) sent to linus (gate green)
+### Phase 16 — The AWS refused read push names one short command  · status: done (on main 3ecd5da3a3)
 
 Item 221, List item 359: nate approved the aws.snapshot_failed text in brain's review (about 11:10 PST Nov 24). It goes live only after the `aws-deploy` command exists on natedev (builds, aws unit).
 
@@ -229,7 +229,7 @@ As built (commit 9b0213d940, stacked on `postmaster-nowatch`, on main as 80ccf64
 - A paid-credit push held by silence builds the /tune account list again from live config at release. A failed read uses the saved list and logs one warning.
 - Tests: `scripts/notify/test_push_texts.py`, `test_pushover.py`, `scripts/production/test_stall_watch.py`, the `scripts/whoami/test_quota_*` modules.
 
-### Phase 18 — The needs_go push names the List item to press Go on  · status: in merge run (tip 4b4f03c294, batch bugM, main about 16:45 EST)
+### Phase 18 — The needs_go push names the List item to press Go on  · status: done (on main 3ecd5da3a3)
 
 Item 325 and item 221: nate approved the session.needs_go before/after pair on the Images page (image b09de2d3d949, 11:23 PST Nov 24).
 
@@ -265,7 +265,7 @@ As built (commits 6e6600788d and 508f4d2237, branch `postmaster-norcapush`, on m
 - A kept restart_failed push renders again at silence release, or drops with one log line when it lacks the session.
 - Tests: `scripts/agents/test_stop_resume.py`, `test_shutdown_cli.py`, `test_pause_exit.py`, `test_shutdown_status.py`, `scripts/notify/test_push_texts.py`, `test_pushover.py`.
 
-### Phase 21 — Every Builds page run shows its unit and its showrunner  · status: tip 9cceb5d3f6 sent to linus
+### Phase 21 — Every Builds page run shows its unit and its showrunner  · status: done (on main 3ecd5da3a3)
 
 List item 373: nate, Nov 24 13:10 PST: "handler doesn't show a showrunner in its tooltip - that should be impossible - it's an invariant". Sent by builds.
 
