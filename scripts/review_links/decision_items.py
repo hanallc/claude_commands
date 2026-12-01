@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""File each efficiency ledger line or proposal as a List item with its tag.
+"""File each efficiency ledger line or proposal as a List item.
 
 Usage: decision_items.py move <efficiency|proposal>           print what moves; write nothing
        decision_items.py move <efficiency|proposal> --write   file, tag and close the List items
@@ -7,8 +7,9 @@ Usage: decision_items.py move <efficiency|proposal>           print what moves; 
 The ledger line or the proposal issue stays the record and its outcome. The List item holds it as a
 report and links back to it, so the Review page shows no card for it. The item has the standard item
 buttons. While the record is open, a close of the item records a decline, and a new owner records an
-approval. A closed record becomes a closed item. Each run also tags List items that an earlier move
-filed, and closes the open List item of each record closed without an approval.
+approval. A closed record becomes a closed item. The report kind gives the type; an efficiency is a
+Proposal with the tag efficiency, and a proposal gets no tag (item 941). Each run also tags List items
+that an earlier move filed, and closes the open List item of each record closed without an approval.
 """
 from __future__ import annotations
 try:
@@ -67,16 +68,16 @@ def approved(item: review_items.ReviewItem) -> bool:
 class Decision:
     review_type: review_items.ReviewType
     report: the_list.ReportKind
-    tag: the_list.Tag
+    tags: tuple[the_list.Tag, ...]
     plural: str
     source: str
     words: Callable[[review_items.ReviewItem], str]
 
 
 DECISIONS = {
-    "efficiency": Decision(review_items.ReviewType.EFFICIENCY, the_list.ReportKind.EFFICIENCY, the_list.Tag("efficiency"),
+    "efficiency": Decision(review_items.ReviewType.EFFICIENCY, the_list.ReportKind.EFFICIENCY, (the_list.Tag("efficiency"),),
                            "efficiencies", "efficiency ledger", lambda item: item.title),
-    "proposal": Decision(review_items.ReviewType.PROPOSAL, the_list.ReportKind.PROPOSAL, the_list.Tag("proposal"),
+    "proposal": Decision(review_items.ReviewType.PROPOSAL, the_list.ReportKind.PROPOSAL, (),
                          "proposals", "moved from Review", review_actions.migrate_report_words),
 }
 
@@ -89,7 +90,7 @@ class MovePlan:
 
 
 def file_item(decision: Decision, item: review_items.ReviewItem, members: staff.StaffSnapshot) -> investigation.ListDestination:
-    """File one record as a tagged List item, then mark its Review card as moved."""
+    """File one record as a List item with its tags, then mark its Review card as moved."""
     route = the_list.report_route(item.owner, members)
     expected = the_list.moved_report_candidate(route.keeper, item.key)
     filed: list[investigation.ListDestination] = []
@@ -113,15 +114,16 @@ def file_item(decision: Decision, item: review_items.ReviewItem, members: staff.
     if destination.number != expected.number:
         raise the_list.ListError(f"{item.id} moved to {identity}, not L{expected.number}. Run the move again.")
     saved = the_list.load(destination.keeper, identity)
-    if decision.tag not in saved.tags:
-        saved = the_list.add_tag(destination.keeper, identity, decision.tag, source=decision.source)
+    for tag in decision.tags:
+        if tag not in saved.tags:
+            saved = the_list.add_tag(destination.keeper, identity, tag, source=decision.source)
     if item.state is review_items.ReviewState.DONE and saved.state is not the_list.ItemState.CLOSED:
         _ = the_list.close(destination.keeper, identity, closing_words(item), source=decision.source)
     return destination
 
 
 def plan(decision: Decision, members: staff.StaffSnapshot) -> MovePlan:
-    """Find each record to file, each filed List item without the tag, and each to close."""
+    """Find each record to file, each filed List item without its tags, and each to close."""
     moving = MovePlan([], [], [])
     items = review_items.read(review_link.review_root(), members=members, kinds=(decision.review_type,))
     for item in items:
@@ -130,7 +132,7 @@ def plan(decision: Decision, members: staff.StaffSnapshot) -> MovePlan:
             moving.file.append(item)
             continue
         saved = the_list.load(destination.keeper, f"L{destination.number}")
-        if decision.tag not in saved.tags:
+        if any(tag not in saved.tags for tag in decision.tags):
             moving.tag.append(destination)
         if (item.state is review_items.ReviewState.DONE and saved.state is not the_list.ItemState.CLOSED
                 and not approved(item)):
@@ -166,14 +168,14 @@ def apply(decision: Decision, moving: MovePlan, members: staff.StaffSnapshot) ->
             print(f"{item.id}: not moved to the List: {error}", file=sys.stderr)
         else:
             print(f"{item.id}: List item {destination.number}")
-    for destination in moving.tag:
+    for destination, tag in ((destination, tag) for destination in moving.tag for tag in decision.tags):
         try:
-            _ = the_list.add_tag(destination.keeper, f"L{destination.number}", decision.tag, source=decision.source)
+            _ = the_list.add_tag(destination.keeper, f"L{destination.number}", tag, source=decision.source)
         except (OSError, ValueError, the_list.ListError) as error:
             failed += 1
             print(f"List item {destination.number}: no tag: {error}", file=sys.stderr)
         else:
-            print(f"List item {destination.number}: tag {decision.tag.text}")
+            print(f"List item {destination.number}: tag {tag.text}")
     for destination, words in moving.close:
         try:
             _ = the_list.close(destination.keeper, f"L{destination.number}", words, source=decision.source)
@@ -191,7 +193,8 @@ def move(kind: str, *, write: bool) -> int:
     moving = plan(decision, members)
     closed = sum(item.state is review_items.ReviewState.DONE for item in moving.file)
     print(f"{len(moving.file)} {decision.plural} move: {len(moving.file) - closed} open, {closed} closed.")
-    print(f"{len(moving.tag)} List items of {decision.plural} get the tag {decision.tag.text}.")
+    for tag in decision.tags:
+        print(f"{len(moving.tag)} List items of {decision.plural} get the tag {tag.text}.")
     print(f"{len(moving.close)} List items of closed {decision.plural} close.")
     return apply(decision, moving, members) if write else 0
 

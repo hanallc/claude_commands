@@ -2559,7 +2559,7 @@ function installCardTransport(view){
         done = the_list.load(keeper.id, 'L1')
         self.assertEqual((done.state, done.closing_words), (the_list.ItemState.CLOSED, 'Not now.'))
 
-    def test_proposals_become_tagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
+    def test_proposals_become_untagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
         keeper = fixture_member("producer", name="morty")
         folder = self.fixture.temporary / 'moved-proposals'
         folder.mkdir()
@@ -2576,15 +2576,13 @@ function installCardTransport(view){
         with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(decision_items.move('proposal', write=True), 0)
         lines = output.getvalue().splitlines()
-        self.assertEqual(lines[:3], ['4 proposals move: 3 open, 1 closed.', '0 List items of proposals get the tag proposal.',
-                                     '0 List items of closed proposals close.'])
+        self.assertEqual(lines[:2], ['4 proposals move: 3 open, 1 closed.', '0 List items of closed proposals close.'])
         opened, declined, later, logs = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
-        proposal = the_list.Tag('proposal')
         self.assertEqual([(row.title, row.state, row.tags) for row in (opened, declined, later, logs)],
-                         [('Fewer checks', the_list.ItemState.NEW, (proposal,)),
-                          ('Old idea', the_list.ItemState.CLOSED, (proposal,)),
-                          ('Some later idea', the_list.ItemState.NEW, (proposal,)),
-                          ('Tidy logs', the_list.ItemState.NEW, (proposal,))])
+                         [('Fewer checks', the_list.ItemState.NEW, ()),
+                          ('Old idea', the_list.ItemState.CLOSED, ()),
+                          ('Some later idea', the_list.ItemState.NEW, ()),
+                          ('Tidy logs', the_list.ItemState.NEW, ())])
         self.assertEqual(declined.closing_words, 'You declined the proposal.')
         self.assertEqual([(row.report.kind, row.report.evidence_key) for row in (opened, declined, later, logs)
                           if isinstance(row.report, the_list.ListReport)],
@@ -2615,8 +2613,8 @@ function installCardTransport(view){
         with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(decision_items.move('proposal', write=True), 0)
         self.assertEqual(output.getvalue().splitlines(),
-                         ['0 proposals move: 0 open, 0 closed.', '0 List items of proposals get the tag proposal.',
-                          '1 List items of closed proposals close.', 'List item 3: closed'])
+                         ['0 proposals move: 0 open, 0 closed.', '1 List items of closed proposals close.',
+                          'List item 3: closed'])
         self.assertEqual(the_list.load(keeper.id, 'L3').closing_words, 'The proposal is closed.')
         self.assertIs(the_list.load(keeper.id, 'L1').state, the_list.ItemState.NEW)
 

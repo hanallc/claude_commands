@@ -1428,10 +1428,10 @@ That file is keyed by the `E<n>` id and holds only the log and the mark, never a
 
 `scripts/review_links/decision_items.py move efficiency` and `move proposal` count what moves and write nothing.
 `move <kind> --write` files each ledger line or proposal that has no List item as a List item.
-The item gets the tag `efficiency` or `proposal`.
+An efficiency item gets the tag `efficiency`; a proposal item gets no tag (item 941).
 The item holds an Efficiency or Proposal report with the Review key, so the Review page shows no card for it.
 An open record becomes a New item with no ETA; a closed record becomes a Closed item that names its outcome.
-Each run also tags each List item that an earlier move filed without the tag.
+Each run also adds the `efficiency` tag to each efficiency item that an earlier move filed without it.
 Each run also closes the open List item of each record closed without an approval.
 A rerun files only the records that still have no item.
 The item has the standard item buttons and no Approve or Decline.
