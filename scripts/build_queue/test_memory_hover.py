@@ -714,12 +714,14 @@ class MemoryHoverTests(unittest.TestCase):
             + "return [$('walk').innerHTML, ...data.walk.map(row => tooltipHtml('row:'+row.key, data))];})()", data, walk=True))
         root = ElementTree.fromstring(f"<root>{rendered[0]}</root>")
         for selector, labels in (
-            (".//thead/tr/th", ["Stage", "Done", "Dur", "Verify", "Step", "Pid", "Machine", "vCPU", "CPU", "Tokens"]),
-            (".//tr[@class='queue-head']/th", ["#", "Done", "Waiting", "Verify", "Step", "Pid", "Machine"]),
+            (".//thead/tr/th", ["Stage", "Done", "Dur", "Verify", "Step", "Machine", "vCPU", "CPU", "Tokens"]),
+            (".//tr[@class='queue-head']/th", ["#", "Done", "Waiting", "Verify", "Step", "Machine"]),
         ):
             headers = root.findall(selector)
-            self.assertEqual([cell.text for cell in headers[:-1]], labels)
-            self.assertEqual((headers[-1].get("class"), headers[-1].text), ("row-action", None))
+            self.assertEqual([cell.text for cell in headers[:-2]], labels)
+            self.assertEqual([(cell.get("class"), cell.text) for cell in headers[-2:]], [("row-action", None), ("kill", None)])
+        # List 1076: the PID has no column.
+        self.assertEqual(root.findall(".//*[@class='pid']"), [])
         self.assertEqual(root.findall(".//*[@class='unit']") + root.findall(".//*[@class='slot']"), [])
         for key, verify, step in (("row:fixture-run-0", "test", "nextest hana"), ("row:fixture-run-2", "", "gate"),
                                   ("wait:fixture-wait-0", "", "test affected")):
@@ -893,7 +895,7 @@ class MemoryHoverTests(unittest.TestCase):
         rendered = str(self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True))
         table = ElementTree.fromstring(f"<root>{rendered}</root>").find(".//table")
         assert table is not None
-        self.assertTrue(all(row[-1].get("class") == "row-action" for row in table.findall(".//tr")))
+        self.assertTrue(all([cell.get("class") for cell in row[-2:]] == ["row-action", "kill"] for row in table.findall(".//tr")))
         self.assertEqual(table.findall(".//*[@class='moved']"), [])
         self.assertNotIn("Moved", [cell.text for cell in table.iter("th")])
         self.assertNotIn("move-mark", rendered)
@@ -1208,8 +1210,8 @@ class MemoryHoverTests(unittest.TestCase):
                          ["New item for Running <gate>", "New item for Mac nextest",
                           "New item for hana CI", "New item for Queued gate"])
         rows = root.findall(".//tr")
-        self.assertEqual([row[-1].find("button") for row in rows if row[-1].find("button") is not None], buttons)
-        self.assertTrue(all(row[-1].get("class") == "row-action" for row in rows))
+        self.assertEqual([row[-2].find("button") for row in rows if row[-2].find("button") is not None], buttons)
+        self.assertTrue(all([cell.get("class") for cell in row[-2:]] == ["row-action", "kill"] for row in rows))
         for button in buttons:
             icon = button.find("{http://www.w3.org/2000/svg}svg")
             assert icon is not None
@@ -1817,27 +1819,28 @@ document.querySelector('#result').textContent = JSON.stringify({
                 root = ElementTree.fromstring(f"<root>{rendered}</root>")
                 table = root.find(".//table")
                 assert table is not None
-                headers = [cell for cell in table.findall("./thead/tr/th") if cell.get("class") != "row-action"]
+                headers = [cell for cell in table.findall("./thead/tr/th") if cell.get("class") not in ("row-action", "kill")]
                 self.assertEqual([cell.text for cell in headers],
-                                 ["Stage", "Done", "Dur", "Verify", "Step", "Pid", "Machine", "vCPU", "CPU", "Tokens"])
+                                 ["Stage", "Done", "Dur", "Verify", "Step", "Machine", "vCPU", "CPU", "Tokens"])
                 self.assertEqual(table.findall(".//*[@class='stage']"), [])
                 for index, expected in enumerate(("building", "testing", "—", "testing", "—", "testing", "—", "building")):
                     row = table.find(f"./tbody/tr[@data-tip='row:fixture-run-{index}']")
                     assert row is not None
                     self.assertEqual(row[0].get("class"), "place")
                     self.assertEqual(row[0].text, expected)
-                    self.assertEqual([cell.get("class") for cell in row[-3:]],
-                                     ["cpu", "tokens", "row-action"])
+                    self.assertEqual([cell.get("class") for cell in row[-4:]],
+                                     ["cpu", "tokens", "row-action", "kill"])
                     self.assertIsNone(row.find("td[@class='moved']"))
                 queue_headers = table.findall("./tbody/tr[@class='queue-head']")
                 spacers = root.findall("./div[@class='walk-chart']/div[@class='walk-chart-head queue-head']")
                 self.assertEqual(len(queue_headers), int(waiting))
                 self.assertEqual(len(spacers), 1)
                 if waiting:
-                    columns = [cell for cell in queue_headers[0] if cell.tag == "th" and cell.get("class") != "row-action"]
+                    columns = [cell for cell in queue_headers[0]
+                               if cell.tag == "th" and cell.get("class") not in ("row-action", "kill")]
                     self.assertEqual([cell.text for cell in columns],
-                                     ["#", "Done", "Waiting", "Verify", "Step", "Pid", "Machine"])
-                    self.assertEqual(queue_headers[0][-1].get("class"), "row-action")
+                                     ["#", "Done", "Waiting", "Verify", "Step", "Machine"])
+                    self.assertEqual([cell.get("class") for cell in queue_headers[0][-2:]], ["row-action", "kill"])
                     self.assertTrue(all(cell.get("scope") == "col" for cell in queue_headers[0]))
                     for index, expected in enumerate(("1", "cloud", "2")):
                         row = table.find(f"./tbody/tr[@data-tip='wait:fixture-wait-{index}']")
@@ -1847,7 +1850,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                 for row in table.findall("./tbody/tr"):
                     if "wait" in row.get("class", "").split() or row.get("class") == "queue-head":
                         self.assertEqual(len(row), len(queue_headers[0]))
-                    self.assertEqual(sum(int(cell.get("colspan", "1")) for cell in row), len(headers) + 1)
+                    self.assertEqual(sum(int(cell.get("colspan", "1")) for cell in row), len(headers) + 2)
 
     def test_kept_place_rows_are_dim_and_other_rows_are_not(self) -> None:
         chrome = shutil.which("google-chrome")
@@ -2259,8 +2262,9 @@ document.querySelector('#result').textContent = JSON.stringify(
         root = ElementTree.fromstring(f"<root>{result[0]}</root>")
         row = root.find(".//tr[@data-tip='row:fixture-run-0']")
         assert row is not None
-        for column in ("place", "duration", "pid", "vcpus"):
+        for column in ("place", "duration", "vcpus"):
             self.assertEqual(row.findtext(f"td[@class='{column}']"), "—")
+        self.assertIsNone(row.find("td[@class='pid']"))
         self.assertEqual(step_text(row, "th[@class='step']"), "")
         # List 913: only the Mac reading status says unavailable, once, in the tooltip; the row cells do not.
         self.assertNotIn("unavailable", result[0])
@@ -3543,14 +3547,28 @@ document.querySelector('#result').textContent = JSON.stringify(results);
                         [["Dec 28 to Dec 31", "$0.10", 3], ["Dec 21 to Dec 27", "$0.20", 1]]],
         })
 
-    def test_the_running_pid_has_a_tip_when_no_stop_is_available(self) -> None:
+    def test_the_running_kill_cell_has_a_tip_when_no_stop_is_available(self) -> None:
+        # List 1076: the Kill cell at the row end holds the PID; the PID has no column of its own.
         data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "waiters": [],
                 "walk": [{"name": "test affected", "queued": True, "pid": 17}]}
         html = cast(str, self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True))
-        cells = ElementTree.fromstring(f"<root>{html}</root>").findall(".//td[@class='pid']")
-        cell = next(cell for cell in cells if cell.text == "17")
+        root = ElementTree.fromstring(f"<root>{html}</root>")
+        cell = next(cell for cell in root.findall(".//td[@class='kill']") if cell.get("data-pid") == "17")
         self.assertEqual(cell.attrib.get("title"), "Kill is not available for this run yet")
         self.assertIsNone(cell.find("button"))
+        self.assertIsNone(cell.text)
+        self.assertEqual(root.findall(".//td[@class='pid']"), [])
+        self.assertNotIn(">17<", html)
+
+    def test_a_waiting_row_names_its_pid_in_the_tooltip(self) -> None:
+        # List 1076: the Waiting table has no Pid column, so the row tooltip names the PID.
+        data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "walk": [],
+                "waiters": [{"name": "report", "since": 100, "need": 1, "pid": 4242},
+                            {"name": "cloud", "since": 100, "need": 1, "kind": "cloud"}]}
+        tips = cast(list[list[dict[str, object]]], self.page_expression(
+            "['wait:fixture-wait-0', 'wait:fixture-wait-1'].map(key => tooltipRows(key, data))", data))
+        self.assertEqual([row["value"] for row in tips[0] if row["label"] == "PID"], ["4242"])
+        self.assertEqual([row for row in tips[1] if row["label"] == "PID"], [])
 
     def page_expression(self, expression: str, data: object, *, walk: bool = False, swap: bool = False,
                         limits: bool = False, queue_move: bool = False, history: bool = False) -> object:
