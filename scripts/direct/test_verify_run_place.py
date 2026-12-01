@@ -127,8 +127,7 @@ fi
         return process
 
     def stop(self, process: ManagedProcess[str]) -> None:
-        if process.poll() is None:
-            send_process_group(process.pid, signal.SIGKILL)
+        process.send_group_signal(signal.SIGKILL)
         _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
 
     def probe(self, process: ManagedProcess[str]) -> RunProbe:

@@ -1504,7 +1504,7 @@ select.select([], [], [], 0.9)
                         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                     finally:
                         if process.poll() is None:
-                            send_process_group(process.pid, signal.SIGKILL)
+                            process.send_group_signal(signal.SIGKILL)
                             _ = process.communicate()
                 self.assertEqual(process.returncode, -signum, output + errors)
                 events = [event[0] for event in self.events(root)]
@@ -1577,7 +1577,7 @@ select.select([], [], [], 0.9)
                             self.assertFalse(select.select([app_end], [], [], 0)[0])
                     finally:
                         if process.poll() is None:
-                            send_process_group(process.pid, signal.SIGKILL)
+                            process.send_group_signal(signal.SIGKILL)
                             _ = process.wait()
 
     def test_callers_have_no_plain_ssh_build_path(self) -> None:
