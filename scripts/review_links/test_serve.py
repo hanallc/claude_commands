@@ -11914,7 +11914,7 @@ addEventListener('DOMContentLoaded', async () => {
         with self.assertRaisesRegex(the_list.ListError, "Only the asker can close this question"):
             _ = the_list.close(keeper.id, item.id, "Cancel the work.", source="fixture")
         with self.assertRaisesRegex(the_list.ListError, "You cannot set a question's state directly"):
-            _ = the_list.update(keeper.id, item.id, {"state": the_list.ItemState.DONE}, source="fixture")
+            _ = the_list.update(keeper.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="fixture")
         prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item), list_page.form_secret(self.root))
         body = urlencode({"keeper": keeper.id, "id": item.id, "request": prefix, "token": token,
                           "action": "remove", "words": "", "until": ""})
@@ -14724,7 +14724,7 @@ addEventListener('DOMContentLoaded', async () => {
         report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native), native.question)
         target = the_list.file_report(keeper.id, report, native.title, owner=owner.id, producer=keeper.id,
                                      unit="", source="nate", state=the_list.ItemState.WORKING)
-        item = the_list.update(keeper.id, f"L{target.number}", {"state": the_list.ItemState.REPAIRED,
+        item = the_list.update(keeper.id, f"L{target.number}", {"state": the_list.ItemState.DELIVERED,
                                                               "next_step": "Check the menu."}, source=keeper.name)
         request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item),
                                                       list_page.form_secret(self.root))
@@ -14814,7 +14814,7 @@ addEventListener('DOMContentLoaded', async () => {
                                               unit="", source="nate", state=the_list.ItemState.WORKING)
                 number = destination.number
                 repaired = the_list.update(keeper.id, f"L{number}", {
-                    "state": the_list.ItemState.REPAIRED, "next_step": "Open the menu."
+                    "state": the_list.ItemState.DELIVERED, "next_step": "Open the menu."
                 }, source="dwight")
                 request, token = list_page.signed_item_request(
                     list_page.ListRecord(keeper.id, repaired), list_page.form_secret(self.root))
@@ -14858,7 +14858,7 @@ addEventListener('DOMContentLoaded', async () => {
             _ = the_list.update(keeper.id, identity, {"state": the_list.ItemState.WORKING}, source=keeper.name)
             for words in ("", "\x85", "\x1c\t\u2028\u3000"):
                 with self.subTest(words=words):
-                    repaired = the_list.update(keeper.id, identity, {"state": the_list.ItemState.REPAIRED,
+                    repaired = the_list.update(keeper.id, identity, {"state": the_list.ItemState.DELIVERED,
                                                "next_step": "Check the menu."}, source=keeper.name)
                     request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, repaired),
                                                                   list_page.form_secret(self.root))

@@ -149,9 +149,7 @@ QUEUE_BY_STATE = {
     the_list.ItemState.ANSWERED: question_path.Queue.NEEDS_ME,
     the_list.ItemState.BLOCKED: question_path.Queue.BLOCKED,
     the_list.ItemState.NEEDS_ME: question_path.Queue.NEEDS_ME,
-    the_list.ItemState.REPAIRED: question_path.Queue.NEEDS_ME,
     the_list.ItemState.DELIVERED: question_path.Queue.NEEDS_ME,
-    the_list.ItemState.DONE: question_path.Queue.DONE,
     the_list.ItemState.PAUSED: question_path.Queue.BLOCKED,
     the_list.ItemState.CLOSED: question_path.Queue.CLOSED,
 }
@@ -233,15 +231,14 @@ def list_chip(state: the_list.ItemState, *, parked: bool, open_question: bool,
         return ListChip.PARKED
     if state is the_list.ItemState.SCHEDULED:
         return ListChip.SCHEDULED
-    if state == the_list.ItemState.REPAIRED:
+    if report and state is the_list.ItemState.DELIVERED:
         return ListChip.NEEDS_ME
     if question_item and not parked:
         if state is the_list.ItemState.NEEDS_ME:
             return ListChip.QUESTIONS
         if state is the_list.ItemState.WORKING:
             return ListChip.WORKING
-    base = question_path.Queue.DONE if report and state == the_list.ItemState.DELIVERED else QUEUE_BY_STATE[state]
-    queue = question_path.queue(base, unread_answer=unread_answer or open_ask, later=parked,
+    queue = question_path.queue(QUEUE_BY_STATE[state], unread_answer=unread_answer or open_ask, later=parked,
                                 unread_delivery=unread_delivery, waiting_for_answer=open_question)
     return CHIP_BY_QUEUE[queue]
 
@@ -296,7 +293,6 @@ STATE_TONES = {the_list.ItemState.NEW: "state-new", the_list.ItemState.WORKING: 
                the_list.ItemState.NEEDS_ME: "state-needs-me", the_list.ItemState.BLOCKED: "state-blocked",
                the_list.ItemState.PAUSED: "state-paused", the_list.ItemState.DELIVERED: "state-delivered",
                the_list.ItemState.CLOSED: "state-closed", the_list.ItemState.ANSWERED: "room",
-               the_list.ItemState.REPAIRED: "state-delivered", the_list.ItemState.DONE: "state-closed",
                the_list.ItemState.SCHEDULED: "scheduled"}
 TOP_FLAG = ('<svg class="list-top-flag" viewBox="0 0 16 16" aria-hidden="true" focusable="false">'
             '<path d="M3 1v14h1.7V9.6h3.1l.6 1.4H13V3.4H9.2L8.6 2H4.7V1z"/></svg>')
@@ -325,9 +321,14 @@ def records(*, include_closed: bool = False, sources: list[Path] | None = None,
     return sorted(found, key=lambda entry: the_list.order(entry.item))
 
 
+def awaits_check(item: the_list.ListItem) -> bool:
+    """A Delivered report waits for Works or Not fixed."""
+    return item.state is the_list.ItemState.DELIVERED and isinstance(item.report, the_list.ListReport)
+
+
 def parked_for_delivery(item: the_list.ListItem) -> bool:
     return (item.parked_until is the_list.ParkUntilDelivered.DELIVERED
-            and item.state not in (the_list.ItemState.CLOSED, the_list.ItemState.DONE))
+            and item.state is not the_list.ItemState.CLOSED)
 
 
 def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
@@ -943,7 +944,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
               if entry.item.question_kind is the_list.NoQuestionItem.ORDINARY else '')
     repair = ''
     if isinstance(entry.item.report, the_list.ListReport):
-        repaired = entry.item.state == the_list.ItemState.REPAIRED
+        repaired = entry.item.state is the_list.ItemState.DELIVERED
         if repaired:
             words_label = "Your words about this repair"
         repair = repair_buttons(entry, members, repaired=repaired)
@@ -1236,7 +1237,7 @@ def item_progress(item: the_list.ListItem, names: staff_names.StaffNames, schedu
                 use_repair_step = use_repair_step and "state" not in event.fields and "next_step" not in event.fields
             if not (use_repair_status or use_repair_step):
                 break
-        if item.state is the_list.ItemState.DELIVERED and item.next_step != the_list.NOTHING_OPEN:
+        if item.state is the_list.ItemState.DELIVERED and not awaits_check(item) and item.next_step != the_list.NOTHING_OPEN:
             next_step = ""
             show_next_step = False
     return ListProgress(latest_status, status_time, next_step, repair_producer_html, show_next_step)
@@ -1603,7 +1604,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     question = the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY
     fields = ''.join(
         f'<section class="list-field-{field}"><h3>'
-        + ('How to try' if field == "next_step" and item.state == the_list.ItemState.REPAIRED else FIELD_LABELS[field])
+        + ('How to try' if field == "next_step" and awaits_check(item) else FIELD_LABELS[field])
         + (status_stamp if field == "latest_status" else "") + '</h3>'
         + (progress.next_step_html(link_urls=True) if field == "next_step" else field_html(field, value, today, names))
         + (' · ' + state_stamp if field == "state" and state_stamp else '') + '</section>'
@@ -1899,7 +1900,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     if item.state is the_list.ItemState.CLOSED:
         return closed_detail(entry, today, secret, names, unread_answers, progress, linked_items=linked_items,
                              reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews)
-    waiting = isinstance(visibility, the_list.WaitingForAnswer) and item.state != the_list.ItemState.REPAIRED
+    waiting = isinstance(visibility, the_list.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
     failed = visibility.failed if isinstance(visibility, the_list.QuestionAttention) else NO_FAILED_QUESTIONS
     questions = panel_questions(item, today, unread_answers, failed) if isinstance(schedule, the_list.NoSchedule) else ''
@@ -5980,7 +5981,7 @@ function bindFeedbackForm(form,view=tableView){
     const read=form.querySelector('[value="read"]');
     if(read) read.disabled=true;
    }
-   const repaired=item.dataset.state==='Repaired';
+   const repaired=item.dataset.state==='Delivered';
    const retryRepair=repairRequests.get(key);
    const canReject=Boolean(!closed && notFixed && (repaired || retryRepair));
    if(repairActions) repairActions.hidden=!canReject;

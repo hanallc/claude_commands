@@ -149,11 +149,11 @@ Review files a Change on the List when you send feedback or return the change to
 **Ask showrunner to check** files a Validation on the List for the showrunner.
 These paths save the List number, owner, and producer in one row write.
 The List keeps the report type and shows the original words and picture.
-The state shows when the item entered New, Working, Repaired, or Delivered.
-The producer uses `the_list.py update --state Repaired --next-step "How to try the repair"` after testing.
-Needs me shows the repair instructions and the Works and Not fixed buttons on a Repaired item.
+The state shows when the item entered New, Working, or Delivered.
+The producer uses `the_list.py update --state Delivered --next-step "How to try the repair"` after testing.
+Needs me shows the repair instructions and the Works and Not fixed buttons on a Delivered report.
 An unread answer moves the item to Answers. Mark read returns the item to Needs me for a verdict.
-Works records Delivered after the Undo timer expires.
+Works closes the item after the Undo timer expires.
 Not fixed sends a notice to the owner and producer through the same Undo control.
 The notice includes any words the user enters.
 An empty or blank box sends the notice with no words.
@@ -161,7 +161,7 @@ The box accepts up to 10,000 characters.
 Both verdicts clear the repair instructions from Next step.
 A saved Not fixed verdict puts the item under All and Working while the owner and producer receive the notice.
 The row stays off all chips during Undo. When Undo ends, including when the server rejects Undo, the row returns as Working before the server reply.
-So the row does not come back to Needs me. If the server does not save the verdict, the row returns as Repaired.
+So the row does not come back to Needs me. If the server does not save the verdict, the row returns as Delivered.
 The action releases a direct link that kept the item visible outside the selected filter.
 The browser stores the signed Not fixed request and its hold ID before sending.
 The card keeps Not fixed available after an unknown result, including after a reload.
@@ -1842,7 +1842,7 @@ The log order decides which came first.
 Needs me includes items with an open Go request.
 It also includes each unparked item with an unread delivery release.
 Producer answering includes each unparked item with an open question that waits for the producer.
-This applies in every state except Closed, including Repaired and Scheduled.
+This applies in every state except Closed, including Delivered and Scheduled.
 It also applies to unparked question items with an open follow-up.
 A question item in Working whose filed question still waits for a staff answer also shows there.
 The Producer selection limits which items the chip shows and counts.

@@ -94,9 +94,7 @@ class ItemState(StrEnum):
     SCHEDULED = "Scheduled"
     BLOCKED = "Blocked"
     NEEDS_ME = "Needs me"
-    REPAIRED = "Repaired"
     DELIVERED = "Delivered"
-    DONE = "Done"
     PAUSED = "Paused"
     CLOSED = "Closed"
 
@@ -1040,7 +1038,7 @@ class ListItem:
 
     @property
     def repair_revision(self) -> RepairRevision | NoRepairRevision:
-        if not isinstance(self.report, ListReport) or self.state != ItemState.REPAIRED:
+        if not isinstance(self.report, ListReport) or self.state != ItemState.DELIVERED:
             return NoRepairRevision.ABSENT
         text = json.dumps((str(self.state_entered), self.next_step, self.owner, self.producer), ensure_ascii=False)
         return RepairRevision(hashlib.sha256(text.encode()).hexdigest())
@@ -1846,7 +1844,9 @@ def _field_text(value: object, name: str) -> str:
 
 
 # Records written before item 941 keep the old state names.
-_LEGACY_STATES = {"Waiting for nate": ItemState.NEEDS_ME}
+_LEGACY_STATES = {"Waiting for nate": ItemState.NEEDS_ME, "Repaired": ItemState.DELIVERED, "Done": ItemState.CLOSED}
+# A Done record has no closed time. It reads as Closed at its last update.
+_LEGACY_DONE = "Done"
 
 
 def _item_state(value: str) -> ItemState:
@@ -2076,9 +2076,7 @@ def _validate(item: ListItem) -> None:
                 item.report.kind is not ReportKind.VALIDATION or item.report.submission_scope
                 or start.first_result_index < 0):
             raise ListError("invalid validation log position")
-    if item.state == ItemState.REPAIRED:
-        if not isinstance(item.report, ListReport):
-            raise ListError("only a List report can be Repaired")
+    if item.state == ItemState.DELIVERED and isinstance(item.report, ListReport):
         _line(item.next_step, "how to try the repair")
     for name, value in (("next_step", item.next_step), ("latest_status", item.latest_status),
                         ("evidence", item.evidence), ("done_when", item.done_when)):
@@ -2459,7 +2457,9 @@ def _read_field_change(action: Literal["Added", "Updated", "Parked", "Closed"], 
         case "Parked":
             valid = fields.keys() in ({"parked_until"}, {"parked_until", "schedule", "state"})
         case "Closed":
-            valid = fields.keys() in ({"closing_words"}, {"closing_words", "schedule"})
+            # Works on a Delivered report also writes the fixed Done status.
+            valid = fields.keys() in ({"closing_words"}, {"closing_words", "schedule"},
+                                      {"closing_words", "latest_status", "next_step"})
     if not valid:
         raise ListError(f"invalid fields in a {action} log entry")
     return FieldChange(action, fields)
@@ -2666,6 +2666,9 @@ def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bo
     changes = tuple(_read_log_line(line.removesuffix("\r"), number, read_log_schedule) for line in log_lines)
     tags = (_read_tags(cast(object, json.loads(fields["tags"]))) if "tags" in fields
             else next((event.tags for change in reversed(changes) if isinstance(event := change.what, TagsChanged)), ()))
+    closed, closing_words = time_value(fields["closed"]), fields["closing_words"]
+    if fields["state"] == _LEGACY_DONE:
+        closed, closing_words = time_value(fields["updated"]), _LEGACY_DONE
     return ListItem(number, fields["title"],
                     UnassignedOwner(fields["owner"]) if fields["owner"] in UnassignedOwner else staff.StaffId(fields["owner"]),
                     staff.StaffId(fields.get("producer", store.owner)),
@@ -2674,8 +2677,8 @@ def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bo
                     time_value(fields["unread_since"]), parking_value(fields["parked_until"]),
                     _dependencies(cast(object, json.loads(fields["blocked_by"]))),
                     _related(cast(object, json.loads(fields["related_to"]))), _requester(fields["requested_by"]),
-                    time_value(fields["opened"]), time_value(fields["updated"]), time_value(fields["closed"]),
-                    fields["closing_words"], texts[0], texts[1], texts[2], texts[3], changes,
+                    time_value(fields["opened"]), time_value(fields["updated"]), closed,
+                    closing_words, texts[0], texts[1], texts[2], texts[3], changes,
                     _review_keys(cast(object, json.loads(fields.get("reviews", "[]")))),
                     delivery_state.read_list_questions(fields.get("questions", "[]")), schedule,
                     _read_run_deliveries(fields), list_draft.read_list_draft(fields),
@@ -4677,6 +4680,10 @@ REPORT_WORD_WHITESPACE = ("\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\u00a0\u1680\u2000\u20
                           "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000")
 
 
+# Works on a Delivered report closes it (item 941).
+WORKS_CLOSING_WORDS = "Works"
+
+
 def check_report(keeper: staff.StaffId, identity: str, verdict: ReportVerdict, words: str, *,
                  request: str, revision: RepairRevision | NoRepairRevision) -> ListItem:
     """Save nate's verdict and the pending Not fixed message in one List write."""
@@ -4684,7 +4691,7 @@ def check_report(keeper: staff.StaffId, identity: str, verdict: ReportVerdict, w
         words = words.strip(REPORT_WORD_WHITESPACE)
         if len(words) > 10000:
             raise RepairCheckRefused(request, "Use at most 10,000 characters for Not fixed.")
-    state = ItemState.DELIVERED if verdict is ReportVerdict.WORKS else ItemState.WORKING
+    state = ItemState.CLOSED if verdict is ReportVerdict.WORKS else ItemState.WORKING
 
     def check(item: ListItem, moment: datetime) -> ListItem:
         if not isinstance(revision, RepairRevision) or revision != item.repair_revision:
@@ -4697,13 +4704,14 @@ def check_report(keeper: staff.StaffId, identity: str, verdict: ReportVerdict, w
         facts = DeliveryFacts(item.next_step or item.title, "",
                               f"nate pressed Works on {shown_time(moment, labeled=True)}")
         status = delivery_status(facts, repaired if isinstance(repaired, datetime) else moment)
-        return replace(item, state=state, latest_status=status, next_step=NOTHING_OPEN)
+        return replace(item, state=state, closed=moment, closing_words=WORKS_CLOSING_WORDS, latest_status=status,
+                       next_step=NOTHING_OPEN, parked_until=NoTimestamp.UNSET)
 
     def event(item: ListItem) -> FieldChange:
         if verdict is ReportVerdict.NOT_FIXED:
             return FieldChange("Updated", {"state": state, "next_step": ""})
-        return FieldChange("Updated", {"state": state, "latest_status": item.latest_status,
-                                       "next_step": item.next_step})
+        return FieldChange("Closed", {"closing_words": item.closing_words, "latest_status": item.latest_status,
+                                      "next_step": item.next_step})
 
     action = (PageItemNotice(request, words, ReportVerdict.NOT_FIXED, origin=PageNoticeOrigin.STUDIO)
               if verdict is ReportVerdict.NOT_FIXED else PageRequest(request, ReportVerdict.WORKS, ""))
@@ -5569,7 +5577,7 @@ def delivery_status(facts: DeliveryFacts, live_since: datetime) -> str:
 def delivered_status_lines(item: ListItem) -> tuple[str, ...]:
     """Give the How, Where, When and Proof lines of a scripted Delivered status, or none."""
     first, _, rest = item.latest_status.partition("\n")
-    if item.state not in (ItemState.DELIVERED, ItemState.DONE) or first != DELIVERED_MARK or not rest:
+    if item.state not in (ItemState.DELIVERED, ItemState.CLOSED) or first != DELIVERED_MARK or not rest:
         return ()
     return tuple(rest.splitlines())
 
@@ -5729,7 +5737,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             raise ListError("use close to record closing words and a time")
         if delivery is DeliveryRule.SCRIPTED and item.state is ItemState.DELIVERED:
             raise ListError(FIXED_DELIVERY)
-        if delivery is DeliveryRule.FIXED and state is ItemState.DELIVERED:
+        if delivery is DeliveryRule.FIXED and state is ItemState.DELIVERED and not isinstance(item.report, ListReport):
             if item.state is not ItemState.DELIVERED:
                 raise ListError(DELIVER_COMMAND)
             if (changes.get("latest_status", item.latest_status) != item.latest_status
@@ -5755,10 +5763,10 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         if changed.state is ItemState.SCHEDULED:
             changed = replace(changed, parked_until=NoTimestamp.UNSET)
         if isinstance(item.report, ListReport) and changed.state != item.state:
-            transitions = {ItemState.NEW: ItemState.WORKING, ItemState.WORKING: ItemState.REPAIRED}
+            transitions = {ItemState.NEW: ItemState.WORKING, ItemState.WORKING: ItemState.DELIVERED}
             if changed.state != transitions.get(item.state):
-                raise ListError("Use Works or Not fixed on the List to check a Repaired item.")
-            if changed.state == ItemState.REPAIRED:
+                raise ListError("Use Works or Not fixed on the List to check a Delivered report.")
+            if changed.state == ItemState.DELIVERED:
                 if "next_step" not in changes:
                     raise ListError("Set --next-step to one line on how to try the repair.")
                 changed = replace(changed, parked_until=NoTimestamp.UNSET)
@@ -6048,7 +6056,7 @@ def park(keeper: staff.StaffId, identity: str, until: Parking, *, source: str,
         elif isinstance(notice, PageItemNotice):
             require_active_parking(until, moment)
         _open(item)
-        if until is ParkUntilDelivered.DELIVERED and item.state in (ItemState.DELIVERED, ItemState.DONE):
+        if until is ParkUntilDelivered.DELIVERED and item.state is ItemState.DELIVERED:
             raise ListError("This item is already delivered.")
         schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule)
         if isinstance(schedule, ScheduledSeries):
@@ -7271,10 +7279,11 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
         producer = staff.snapshot().by_id(item.producer)
         producer_name = producer.name if producer is not None else item.producer
         changes: ItemChanges = {}
-        if item.state is not ItemState.REPAIRED and not (
-                item.state is ItemState.DELIVERED and approved and isinstance(item.report, ListReport)):
+        # A Delivered report waits for Works or Not fixed, so a picture answer keeps it as it is.
+        awaits_check = item.state is ItemState.DELIVERED and isinstance(item.report, ListReport)
+        if not awaits_check:
             changes["next_step"] = f"{producer_name}: act on nate's answer to picture {image_id}"
-        keeps_delivery = item.state is ItemState.DELIVERED and approved
+        keeps_delivery = item.state is ItemState.DELIVERED and (approved or awaits_check)
         if item.state in (ItemState.NEEDS_ME, ItemState.DELIVERED) and not keeps_delivery:
             changes["state"] = ItemState.WORKING
         _require_question_move(item, QuestionMove.OTHER, changes.get("state", item.state))
@@ -8022,7 +8031,7 @@ def main(argv: list[str] | None = None) -> int:
             _ = edit_reviews(keeper, identity, resolved, source=source)
         elif name == "add":
             changes = _cli_changes(args, record, add_evidence)
-            if changes.get("state") in (ItemState.DELIVERED, ItemState.DONE):
+            if changes.get("state") is ItemState.DELIVERED:
                 raise ListError(DELIVER_COMMAND)
             number = cast(dict[str, object], vars(args)).get("number")
             if assigned_to is not AllItems.INCLUDED:

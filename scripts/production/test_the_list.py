@@ -4221,6 +4221,18 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = path.write_text(stored.replace(field, 'state: "Waiting for nate"\n', 1))
         self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.NEEDS_ME)
 
+    def test_load_reads_legacy_repaired_as_delivered_and_done_as_closed_at_its_update(self) -> None:
+        item = self.add()
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        stored = path.read_text()
+        field = f'state: {json.dumps(item.state.value)}\n'
+        _ = path.write_text(stored.replace(field, 'state: "Repaired"\n', 1))
+        self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.DELIVERED)
+        _ = path.write_text(stored.replace(field, 'state: "Done"\n', 1))
+        done = the_list.load(MORTY.id, item.id)
+        self.assertEqual((done.state, done.closed, done.closing_words),
+                         (the_list.ItemState.CLOSED, item.updated, "Done"))
+
     def test_load_reads_a_legacy_closed_record_without_an_unread_update(self) -> None:
         item = self.add(changes={"latest_status": "The report is ready.", "next_step": "Review the report.",
                                  "evidence": "The page check passed.", "done_when": "The report closes."})

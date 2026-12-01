@@ -77,9 +77,7 @@ CHIP_AFTER_ANSWER = {
     the_list.ItemState.SCHEDULED: list_page.ListChip.SCHEDULED,
     the_list.ItemState.BLOCKED: list_page.ListChip.BLOCKED,
     the_list.ItemState.NEEDS_ME: list_page.ListChip.NEEDS_ME,
-    the_list.ItemState.REPAIRED: list_page.ListChip.NEEDS_ME,
     the_list.ItemState.DELIVERED: list_page.ListChip.NEEDS_ME,
-    the_list.ItemState.DONE: list_page.ListChip.ALL,
     the_list.ItemState.PAUSED: list_page.ListChip.BLOCKED,
 }
 # Use the natedev font for the layout checks on each machine.
@@ -8766,7 +8764,7 @@ frame.addEventListener('load',async()=>{
         self.assertIn(r"Updated unit: &quot;first\nsecond&quot;", log)
         self.assertIn("next_step: invalid", log)
         self.assertEqual(log.count("<dl>"), 1)
-        self.assertIn("State</dt><dd>Done</dd>", log)
+        self.assertIn("State</dt><dd>Closed</dd>", log)
 
     def long_log_item(self, entries: int = 30) -> the_list.ListItem:
         item = self.add("Long log", number=1, evidence="")
@@ -8975,7 +8973,7 @@ document.body.append(result);
         paused = self.add("Shared documentation structure", the_list.ItemState.PAUSED, number=41)
         removed = self.add("Removed task", number=54)
         waiting = self.add("Remove the mesh code", the_list.ItemState.NEEDS_ME, number=58)
-        done = self.add("Read the delivered page", the_list.ItemState.DONE, number=63)
+        done = self.add("Read the delivered page", the_list.ItemState.DELIVERED, number=63)
         status = self.add("Console status", number=105, owner=OTHER.id, next_check=NOW - timedelta(minutes=10))
         latest = self.add("The List in the console Straße", number=106, next_check=NOW + timedelta(hours=1))
         items = [waiting, status, latest, paused, done, removed]
@@ -9716,11 +9714,13 @@ document.body.append(result);
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_status_counts_partition_all_items(self) -> None:
-        states = (the_list.ItemState.NEW, the_list.ItemState.WORKING, the_list.ItemState.BLOCKED,
-                  the_list.ItemState.NEEDS_ME, the_list.ItemState.DELIVERED, the_list.ItemState.DONE,
-                  the_list.ItemState.PAUSED, the_list.ItemState.CLOSED)
+        # Numbers 6 and 14 held the Done state before item 941 folded it into Closed.
+        states = ((1, the_list.ItemState.NEW), (2, the_list.ItemState.WORKING), (3, the_list.ItemState.BLOCKED),
+                  (4, the_list.ItemState.NEEDS_ME), (5, the_list.ItemState.DELIVERED),
+                  (7, the_list.ItemState.PAUSED), (8, the_list.ItemState.CLOSED))
         for offset in (0, 8):
-            for number, state in enumerate(states, start=1 + offset):
+            for base, state in states:
+                number = base + offset
                 closed = state is the_list.ItemState.CLOSED
                 item = self.add(f"Check {state.value}", the_list.ItemState.WORKING if closed else state, number=number)
                 if offset:
@@ -9782,23 +9782,23 @@ document.body.append(result);
         markup = self.render_card_fixture(root, status=status, include_counts=False).decode()
         controls = markup.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
         # A park at or after the answer reads the answer and puts item 21 in Parked.
-        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["21", "2", "0", "1", "3", "2", "2", "8", "2"])
+        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["19", "2", "0", "1", "3", "2", "2", "7", "2"])
         probe = '''<script>
 const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
 const chips=[...document.querySelectorAll('[data-filter-row="show"] button')];
 const chip=name=>chips.find(button=>button.dataset.filterValue===name);
 const total=document.querySelector('[data-list-count]');
 const entries=[
- ['all',[1,2,3,4,5,6,7,9,10,11,12,13,14,15,17,18,19,20,21,22,23],[1,3,4,6,9,11,13,15,18,19,20,21,22]],
+ ['all',[1,2,3,4,5,7,9,10,11,12,13,15,17,18,19,20,21,22,23],[1,3,4,9,11,13,15,18,19,20,21,22]],
  ['needs-me',[4,5],[4]],['questions',[],[]],['answers',[20],[20]],['producer-answering',[17,18,19],[18,19]],['working',[1,2],[1]],
- ['blocked',[3,7],[3]],['parked',[9,10,11,12,13,14,15,21],[9,11,13,15,21]],
+ ['blocked',[3,7],[3]],['parked',[9,10,11,12,13,15,21],[9,11,13,15,21]],
  ['scheduled',[22,23],[22]],
 ];
 const count=button=>Number(button.dataset.filterCount);
 const visible=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')]
  .map(row=>Number(row.dataset.number)).sort((a,b)=>a-b);
-check(count(chips[0])===1+chips.slice(1).reduce((sum,button)=>sum+count(button),0),
- 'The status counts and the unparked Done item sum to All.');
+check(count(chips[0])===chips.slice(1).reduce((sum,button)=>sum+count(button),0),
+ 'The status counts sum to All.');
 check(total.textContent.endsWith(' · '+count(chips[1])+' need you'),'The total ends with the Needs me count and has no unread count.');
 entries.forEach(([name,all],index)=>{
  const button=chips[index];
@@ -10357,11 +10357,11 @@ window.fetch=(url,options)=>{
                     working = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.WORKING}, source="dwight")
                 self.assertEqual((working.state, working.state_entered),
                                  (the_list.ItemState.WORKING, NOW + timedelta(minutes=1)))
-                with self.assertRaisesRegex(the_list.ListError, "Use Works or Not fixed"):
+                with self.assertRaisesRegex(the_list.ListError, "Set --next-step"):
                     _ = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="dwight")
                 instructions = "Open the menu and count the choices."
                 with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=2)):
-                    repaired = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.REPAIRED,
+                    repaired = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED,
                                                 "next_step": instructions}, source="dwight")
                 page = self.render_card_fixture(root, include_counts=False, query="show=needs-me").decode()
                 self.assertIn(f'<strong>{native.title}</strong>', page)
@@ -10378,7 +10378,7 @@ window.fetch=(url,options)=>{
                                                "The image shows the chooser.", image_id="000000000001", approved=True)
                 after_image = the_list.load(MORTY.id, item.id)
                 self.assertEqual((after_image.state, after_image.next_step, after_image.repair_revision),
-                                 (the_list.ItemState.REPAIRED, instructions, revision))
+                                 (the_list.ItemState.DELIVERED, instructions, revision))
                 words = "The last two choices still disappear."
                 rejected = self.fields(repaired, "not works", words=f"\x85 {words}\x1c\u3000")
                 with patch.object(change_page, "send_to_staff") as send:
@@ -10402,22 +10402,23 @@ window.fetch=(url,options)=>{
                 self.assertEqual(panel.get("next_step_html"), "<p>Check the menu code.</p>")
 
                 with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=3)):
-                    repaired_again = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.REPAIRED,
+                    repaired_again = the_list.update(MORTY.id, item.id, {"state": the_list.ItemState.DELIVERED,
                                                       "next_step": instructions}, source="dwight")
                 with self.assertRaisesRegex(the_list.ListError, "The repair changed"):
                     _ = list_page.submit(root, urlencode(stale))
                 with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=4)):
                     _ = list_page.submit(root, urlencode(self.fields(repaired_again, "works")))
                 delivered = the_list.load(MORTY.id, item.id)
-                self.assertEqual((delivered.state, delivered.state_entered),
-                                 (the_list.ItemState.DELIVERED, NOW + timedelta(minutes=4)))
+                self.assertEqual((delivered.state, delivered.state_entered, delivered.closed, delivered.closing_words),
+                                 (the_list.ItemState.CLOSED, NOW + timedelta(minutes=4), NOW + timedelta(minutes=4),
+                                  the_list.WORKS_CLOSING_WORDS))
                 self.assertEqual(delivered.next_step, the_list.NOTHING_OPEN)
                 live = shown_time(NOW + timedelta(minutes=3), labeled=True)
                 pressed = shown_time(NOW + timedelta(minutes=4), labeled=True)
                 self.assertEqual(delivered.latest_status, f"Done.\nHow: {instructions}\nWhen: Live since {live}.\n"
                                  + f"Proof: nate pressed Works on {pressed}.")
-                self.assertEqual(delivered.log[-1].what, the_list.FieldChange("Updated", {
-                    "state": the_list.ItemState.DELIVERED, "latest_status": delivered.latest_status,
+                self.assertEqual(delivered.log[-1].what, the_list.FieldChange("Closed", {
+                    "closing_words": the_list.WORKS_CLOSING_WORDS, "latest_status": delivered.latest_status,
                     "next_step": the_list.NOTHING_OPEN}))
                 panel = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
                 self.assertEqual(panel.get("next_step_html"), "<p>Nothing is open.</p>")
@@ -10428,11 +10429,9 @@ window.fetch=(url,options)=>{
                 self.assertIn(f'<p><span>Proof</span><span>nate pressed Works on {pressed}.</span></p>', detail)
                 self.assertNotIn('class="list-field-latest_status"', detail)
                 done_page = self.render_card_fixture(root, include_counts=False, query="show=needs-me").decode()
-                row = re.search(r'<tbody data-list-item [^>]+data-number="'+str(destination.number)+r'"[^>]*>', done_page)
-                self.assertIsNotNone(row)
-                assert row is not None
-                self.assertIn(" hidden", row[0])
-                _ = the_list.close(MORTY.id, item.id, "Test finished.", source="nate")
+                # Works closes the item, so the open List has no row for it.
+                self.assertIsNone(re.search(r'<tbody data-list-item [^>]+data-number="'+str(destination.number)+r'"[^>]*>',
+                                            done_page))
 
     def test_repair_feedback_recovers_after_pending_or_partial_delivery(self) -> None:
         root = self.root / "reviews"
@@ -10446,7 +10445,7 @@ window.fetch=(url,options)=>{
                                                    unit="", source="nate")
                 identity = f"L{destination.number}"
                 _ = the_list.update(MORTY.id, identity, {"state": the_list.ItemState.WORKING}, source="dwight")
-                repaired = the_list.update(MORTY.id, identity, {"state": the_list.ItemState.REPAIRED,
+                repaired = the_list.update(MORTY.id, identity, {"state": the_list.ItemState.DELIVERED,
                             "next_step": "Open the menu."}, source="dwight")
                 fields = self.fields(repaired, "not works", words=words)
                 delivery = list_page.submit(root, urlencode(fields))
@@ -14350,7 +14349,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                               expected)
         self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False, open_question=True),
                       list_page.ListChip.ALL)
-        for state in (the_list.ItemState.WORKING, the_list.ItemState.REPAIRED):
+        for state in (the_list.ItemState.WORKING, the_list.ItemState.DELIVERED):
             with self.subTest(parked_state=state):
                 self.assertIs(list_page.list_chip(state, parked=True, open_question=True), list_page.ListChip.PARKED)
                 self.assertIs(list_page.list_chip(state, parked=True, open_question=True, unread_answer=True),
@@ -14397,8 +14396,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                               list_page.ListChip.ANSWERS)
                 self.assertIs(list_page.list_chip(state, parked=False, open_question=False, unread_answer=False),
                               expected)
-        for state, chip in ((the_list.ItemState.REPAIRED, list_page.ListChip.NEEDS_ME),
-                            (the_list.ItemState.DELIVERED, list_page.ListChip.ALL)):
+        for state, chip in ((the_list.ItemState.DELIVERED, list_page.ListChip.NEEDS_ME),):
             with self.subTest(report_state=state):
                 self.assertIs(list_page.list_chip(state, parked=False, open_question=False, report=True,
                                                   unread_answer=True), list_page.ListChip.ANSWERS)
@@ -14411,7 +14409,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         answered = replace(question, answer=question_record.Answer("The check passed.", NOW.isoformat()))
         states = [(state, False, list_page.ListChip.ANSWERS) for state in CHIP_AFTER_ANSWER]
         states.extend(((the_list.ItemState.WORKING, True, list_page.ListChip.NEEDS_ME),
-                       (the_list.ItemState.REPAIRED, True, list_page.ListChip.NEEDS_ME)))
+                       (the_list.ItemState.DELIVERED, True, list_page.ListChip.NEEDS_ME)))
         rows: list[list_page.ListRecord] = []
         expected: dict[list_page.ListChip, list[int]] = {chip: [] for chip in list_page.ListChip}
         pending: list[int] = []
@@ -14421,7 +14419,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 item = replace(item, parked_until=NOW + timedelta(days=1))
             if state is the_list.ItemState.SCHEDULED:
                 item = replace(item, schedule=the_list.ScheduledRun(NOW + timedelta(days=1), "Run the check."))
-            if state is the_list.ItemState.REPAIRED:
+            if state is the_list.ItemState.DELIVERED:
                 item = replace(item, report=the_list.ListReport(the_list.ReportKind.BUG, "L999", "The gate failed."))
             if state is the_list.ItemState.ANSWERED:
                 item = replace(item, native_question=the_list.NativeQuestionItem(
@@ -15471,7 +15469,7 @@ window.fetch=async(_url,options)=>{
                                            unit="", source="nate")
         identity = f"L{destination.number}"
         _ = the_list.update(MORTY.id, identity, {"state": the_list.ItemState.WORKING}, source="dwight")
-        return the_list.update(MORTY.id, identity, {"state": the_list.ItemState.REPAIRED, "next_step": instructions},
+        return the_list.update(MORTY.id, identity, {"state": the_list.ItemState.DELIVERED, "next_step": instructions},
                                source="dwight")
 
     def studio_evaluate(self, expression: str) -> object:
@@ -15525,16 +15523,16 @@ window.fetch=async(_url,options)=>{
     def test_browser_ordinary_question_and_answer_move_between_studio_chips(self) -> None:
         states = the_list.ItemState
         repaired = self.file_repaired_report("Check the repaired menu")
-        items = {state: self.add(f"Check {state.value}", state)
-                 for state in (states.WORKING, states.WAITING_FOR_NATE, states.DELIVERED, states.BLOCKED)}
-        items[states.REPAIRED] = repaired
-        after_read = {states.WORKING: "working", states.WAITING_FOR_NATE: "needs-me",
-                      states.REPAIRED: "needs-me", states.DELIVERED: "needs-me", states.BLOCKED: "blocked"}
+        items = [(state, self.add(f"Check {state.value}", state))
+                 for state in (states.WORKING, states.NEEDS_ME, states.DELIVERED, states.BLOCKED)]
+        items.append((states.DELIVERED, repaired))
+        after_read = {states.WORKING: "working", states.NEEDS_ME: "needs-me",
+                      states.DELIVERED: "needs-me", states.BLOCKED: "blocked"}
         with (patch.object(change_page, "send_question", return_value=question_outcome()) as send,
               patch.object(change_page, "send_to_staff", return_value=None),
               self.studio_review_server() as origin):
-            for state, item in items.items():
-                with self.subTest(state=state):
+            for state, item in items:
+                with self.subTest(state=state, item=item.number):
                     self.open_studio_review_fixture(origin, "?show=all")
                     row = f'document.querySelector(\'[data-number="{item.number}"]\')'
                     form = f'recordDetails({row}).querySelector("[data-feedback-form]")'
@@ -15548,7 +15546,7 @@ window.fetch=async(_url,options)=>{
                     self.studio_click(waiting)
                     self.assertIs(self.studio_evaluate(f'!{row}.hidden && {row}.dataset.state==={json.dumps(state)}'), True)
 
-                    if state is states.WAITING_FOR_NATE:
+                    if state is states.NEEDS_ME:
                         _ = the_list.update(MORTY.id, item.id, {"latest_status": "Review the new result."}, source="morty")
                     self.answer_studio_question(item)
                     _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
@@ -15567,7 +15565,7 @@ window.fetch=async(_url,options)=>{
                     saved = the_list.load(MORTY.id, item.id)
                     self.assertIs(saved.state, state)
                     self.assertFalse(the_list.unread_answer_ids(saved))
-                    if state is states.WAITING_FOR_NATE:
+                    if state is states.NEEDS_ME:
                         self.assertIs(self.studio_evaluate(f'{row}.dataset.unread==="false"'), True)
         self.assertEqual(send.call_count, len(items))
 
@@ -16086,16 +16084,16 @@ window.fetch=async(_url,options)=>{
   check(!form.querySelector('[data-send-status]').textContent.startsWith('Undone.'),'The card reports uncertainty.');
  }else{
   await until(()=>row.getClientRects().length && words===document.activeElement,'Undo did not restore the draft.');
-  check(row.dataset.state==='Repaired' && words.value===text && undos===1,'Undo keeps the Repaired state and words.');
+  check(row.dataset.state==='Delivered' && words.value===text && undos===1,'Undo keeps the Repaired state and words.');
   check(!Object.keys(sessionStorage).some(key=>key.includes('/list-not-fixed-v1/')),
    'Undo before acceptance removes the request from storage.');
   submit('works');
   await until(toast,'Works did not show the Undo toast.');
-  check(toast().textContent.includes('Saved.') && row.dataset.state==='Repaired',
+  check(toast().textContent.includes('Saved.') && row.dataset.state==='Delivered',
    'Works offers Undo before it changes the state.');
   toast().querySelector('button').click();
   await until(()=>row.getClientRects().length && words===document.activeElement,'Undo did not restore the repair.');
-  check(row.dataset.state==='Repaired' && undos===2,'Undo keeps the repair in Needs me.');
+  check(row.dataset.state==='Delivered' && undos===2,'Undo keeps the repair in Needs me.');
   submit('works');
   await until(toast,'Works did not offer Undo again.');
   toast().getAnimations()[0].finish();
@@ -19905,7 +19903,7 @@ try{
   check(document.querySelector('[data-sort="'+column+'"]').parentElement.getAttribute('aria-sort')==='ascending','sort column '+column);
   if(column===1) await refreshOrder('Rows with equal Owner values keep their order after a refresh.');
  }
- show('needs-me');check(visible().length===1 && visible()[0].dataset.number==='58','Needs me');
+ show('needs-me');check(visible().map(row=>row.dataset.number).sort().join()==='58,63','Needs me shows the Needs me and Delivered rows.');
  show('parked');check(visible().length===1 && visible()[0].dataset.number==='41','Parked');
  check(!chip('closed'),'Show has no Closed chip.');
  show('all');check(visible().length===5 && count('all')===5,'All shows and counts every open row.');

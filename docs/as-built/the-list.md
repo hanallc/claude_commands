@@ -16,10 +16,11 @@ Ask a follow-up uses the same route and names its recipient on the button.
 An open follow-up puts the item under Producer answering.
 
 The producer starts work in Working.
-After testing, the producer sets Repaired and records one line on how to check the result.
+After testing, the producer sets Delivered and records one line on how to check the result.
 Needs me shows those instructions with **Works** and **Not fixed**.
-**Works** sets Delivered and writes the fixed Done status.
-How is the repair instruction. When is the time the item became Repaired. Proof is the time nate pressed Works.
+**Works** sets Closed with the closing words `Works` and writes the fixed Done status.
+How is the repair instruction. When is the time the item became Delivered. Proof is the time nate pressed Works.
+A record from before item 941 reads Repaired as Delivered and Done as Closed at its last update.
 **Not fixed** sets Working and sends the user's words to the owner and producer.
 
 Review files a Change when the user sends feedback or returns the change to a team.
