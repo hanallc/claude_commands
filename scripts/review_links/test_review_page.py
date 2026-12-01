@@ -29,7 +29,8 @@ from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import atomic_file, conf, conf_reads, urgency
-from scripts.lib.process_group import stop_process_group
+from scripts.lib.process_group import STOP_WAIT_SECONDS
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.user_zone import user_zone
 import unittest
 from dataclasses import replace
@@ -5237,20 +5238,20 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
             _ = (profile / 'user.js').write_text(FIREFOX_TEST_PREFS)
             environment = {**os.environ, 'MOZ_HEADLESS_WIDTH': '1600', 'MOZ_HEADLESS_HEIGHT': '1100',
                            'XDG_CACHE_HOME': str(profile / 'cache'), 'XDG_STATE_HOME': str(profile / 'state')}
-            with subprocess.Popen(['firefox', '--headless', '--no-remote', '--profile', str(profile),
-                                   '--marionette', 'about:blank'], env=environment, start_new_session=True,
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as browser:
+            with launch(['firefox', '--headless', '--no-remote', '--profile', str(profile),
+                         '--marionette', 'about:blank'], env=environment,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as browser:
                 try:
                     with cls.marionette_commands(browser) as command:
                         yield command
                 finally:
-                    stop_process_group(browser)
+                    browser.stop(STOP_WAIT_SECONDS)
                 if browser.returncode not in (0, -signal.SIGTERM):
                     raise AssertionError(f'Firefox exited with an error: {browser.returncode}')
 
     @staticmethod
     @contextmanager
-    def marionette_commands(browser: subprocess.Popen[bytes]) -> Generator[Callable[..., object]]:
+    def marionette_commands(browser: ManagedProcess[bytes]) -> Generator[Callable[..., object]]:
         output = browser.stdout
         assert output is not None
         descriptor = output.fileno()

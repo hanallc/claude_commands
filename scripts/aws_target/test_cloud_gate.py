@@ -1,6 +1,8 @@
 """Exercise durable cloud gates with private files and a fake AWS transport."""
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
+
 from collections.abc import Callable, Generator, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
@@ -100,7 +102,7 @@ sys.exit(status if status >= 0 else 128 - status)
 WATCHDOG_RESULT_TIMEOUT_SECS = TEST_HANG_GUARD_SECS / 2
 
 
-def stop_trial_group(process: subprocess.Popen[bytes]) -> None:
+def stop_trial_group(process: ManagedProcess[bytes]) -> None:
     if process.poll() is None:
         with suppress(ProcessLookupError):
             send_process_group(process.pid, signal.SIGKILL)
@@ -128,7 +130,7 @@ class CloudGateFixtureWatchdog:
         self.name: str = name
         self.limit_seconds: float = limit_seconds
         self.deadline: float = float('inf')
-        self.trials: dict[subprocess.Popen[bytes], TrialDiagnostics] = {}
+        self.trials: dict[ManagedProcess[bytes], TrialDiagnostics] = {}
         self.trials_lock: threading.Lock = threading.Lock()
 
     @contextmanager
@@ -159,23 +161,22 @@ class CloudGateFixtureWatchdog:
 
     @contextmanager
     def trial(self, command: Sequence[str], *, reap_timeout: float,
-              worker_stacks: tuple[Path, ...] = ()) -> Generator[tuple[subprocess.Popen[bytes], TrialDiagnostics]]:
+              worker_stacks: tuple[Path, ...] = ()) -> Generator[tuple[ManagedProcess[bytes], TrialDiagnostics]]:
         with TemporaryFile() as errors:
             with self.trials_lock:
-                process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                           stderr=errors, start_new_session=True)
+                process = launch_process(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors)
                 diagnostics = TrialDiagnostics(errors, worker_stacks)
                 self.trials[process] = diagnostics
-            try:
-                yield process, diagnostics
-            finally:
-                assert process.stdout is not None
-                with process.stdout, self.trials_lock:
-                    try:
-                        stop_trial_group(process)
-                        _ = process.wait(timeout=reap_timeout)
-                    finally:
-                        del self.trials[process]
+            with process:
+                try:
+                    yield process, diagnostics
+                finally:
+                    with self.trials_lock:
+                        try:
+                            stop_trial_group(process)
+                            _ = process.wait(timeout=reap_timeout)
+                        finally:
+                            del self.trials[process]
 
     def run_trial(self, command: Sequence[str], worker_stacks: tuple[Path, ...]) -> subprocess.CompletedProcess[str]:
         started = time.monotonic()

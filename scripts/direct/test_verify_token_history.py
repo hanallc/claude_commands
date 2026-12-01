@@ -8,6 +8,7 @@ from pathlib import Path
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.direct.recorder_fixture import record_wait_workers
 from scripts.direct.verify_token_wait_test_support import VerifyTokenWaitFixture, VERIFY
+from scripts.lib.process_supervisor import launch
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_pressure_reading
@@ -45,48 +46,38 @@ exit 0
                               "TEST_WAITING": str(waiting),
                               "TEST_WAIT_GATE": str(resume),
                               "UNIT_TOKEN_CLOCK_FILE": str(second_clock)}
-        first = subprocess.Popen(["bash", str(VERIFY), "check", "sample"], cwd=self.root,
-                                 env=first_environment, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, text=True, start_new_session=True)
-        self.started_groups.add(first.pid)
+        first = self.enterContext(launch(["bash", str(VERIFY), "check", "sample"], cwd=self.root,
+                                         env=first_environment, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, text=True))
+        self.wait_for_running(self.root / "running", first)
+        admission.hold_starts()
+        prior_waits = len(self.phase_waits(board))
+        second = self.enterContext(launch(["bash", str(VERIFY), "check", "sample"], cwd=self.root,
+                                          env=second_environment, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, text=True))
         try:
-            self.wait_for_running(self.root / "running", first)
-            admission.hold_starts()
-            prior_waits = len(self.phase_waits(board))
-            second = subprocess.Popen(["bash", str(VERIFY), "check", "sample"], cwd=self.root,
-                                      env=second_environment, stdout=subprocess.PIPE,
-                                      stderr=subprocess.PIPE, text=True, start_new_session=True)
-            self.started_groups.add(second.pid)
-            try:
-                def memory_wait_recorded() -> bool:
-                    return any(row["event_type"] == "wait_started" and row["wait_reason"] == "memory admission"
-                               for row in self.phase_waits(board)[prior_waits:])
+            def memory_wait_recorded() -> bool:
+                return any(row["event_type"] == "wait_started" and row["wait_reason"] == "memory admission"
+                           for row in self.phase_waits(board)[prior_waits:])
 
-                wait_until(lambda: memory_wait_recorded() or second.poll() is not None,
-                           self.root / "history/runs", processes=(second,), watch_writes=True)
-                self.assertTrue(memory_wait_recorded(), "second verify never recorded its memory wait")
-                write_pressure_reading(admission.readings.pressure_path)
-                admission.server.wake_loop()
-                self.wait_for_running(waiting, second)
-                self.assertIsNone(second.poll(), "second verify exited before the token was released")
-                self.assertEqual(len(self.records()), 0)
-                _ = second_clock.write_text("1020\n")
-                _ = (self.root / "release").touch()
-                first_output = first.communicate(timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(first.returncode, 0, first_output)
-                resume.touch()
-                second_output = second.communicate(timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(first.returncode, 0, first_output)
-                self.assertEqual(second.returncode, 0, second_output)
-            finally:
-                if second.poll() is None:
-                    self.end_group(second.pid)
-                    _ = second.communicate()
+            wait_until(lambda: memory_wait_recorded() or second.poll() is not None,
+                       self.root / "history/runs", processes=(second,), watch_writes=True)
+            self.assertTrue(memory_wait_recorded(), "second verify never recorded its memory wait")
+            write_pressure_reading(admission.readings.pressure_path)
+            admission.server.wake_loop()
+            self.wait_for_running(waiting, second)
+            self.assertIsNone(second.poll(), "second verify exited before the token was released")
+            self.assertEqual(len(self.records()), 0)
+            _ = second_clock.write_text("1020\n")
+            _ = (self.root / "release").touch()
+            first_output = first.communicate(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(first.returncode, 0, first_output)
+            resume.touch()
+            second_output = second.communicate(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(first.returncode, 0, first_output)
+            self.assertEqual(second.returncode, 0, second_output)
         finally:
             _ = (self.root / "release").touch()
-            if first.poll() is None:
-                self.end_group(first.pid)
-                _ = first.communicate()
         records = self.records()
         self.assertEqual(len(records), 2)
         first_record = next((record for record in records

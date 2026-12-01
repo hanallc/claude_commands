@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
+
 import json
 import os
 import shlex
@@ -55,7 +57,10 @@ class NotifierTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = write_config_fixture(self.root / "config/user_zone.conf")
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, fixture_zsh_environment())))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **fixture_zsh_environment(),
+            "NOTIFIER_PLATFORM": "linux",
+        })))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         self.owned = OwnedTestProcesses()
         self.addCleanup(self.owned.finish)
@@ -172,7 +177,6 @@ class NotifierTests(unittest.TestCase):
         _ = (self.sessions_dir / "live.json").write_text(json.dumps(record))
 
     def run_cli(self, *args: str, now: int = NOW, send_rc: int = 0) -> subprocess.CompletedProcess[str]:
-        owned = OwnedTestProcesses()
         command = ["zsh", str(SCRIPT), *args]
         environment = self.owned.environment({
             **os.environ,
@@ -193,17 +197,12 @@ class NotifierTests(unittest.TestCase):
                 environment["SHOWN_ZONE"] = ""
             else:
                 environment["SHOWN_ZONE"] = zone.stdout.rstrip("\n") if zone.returncode == 0 else ""
-        child = subprocess.Popen(
-            command,
-            env=environment,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
-        )
-        owned.track(child, group=True)
-        try:
-            output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
-            return subprocess.CompletedProcess(command, child.wait(), output, errors)
-        finally:
-            owned.finish()
+        # A tick can exit before its background jobs finish. Keep ownership until test cleanup.
+        child = self.enterContext(launch_process(
+            command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ))
+        output, errors = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+        return subprocess.CompletedProcess(command, child.wait(), output, errors)
 
     def successful(self, *args: str, now: int = NOW, send_rc: int = 0) -> str:
         result = self.run_cli(*args, now=now, send_rc=send_rc)
@@ -580,7 +579,7 @@ class NotifierTests(unittest.TestCase):
             ["zsh", str(SCRIPT), "tick"],
             env=self.owned.environment({
                 **os.environ,
-                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "PATH": os.pathsep.join((str(fake_bin), str(self.launcher_dir), os.environ["PATH"])),
                 "NOTIFIER_STATE_DIR": str(self.state_dir),
                 "NOTIFIER_SESSIONS_DIR": str(self.sessions_dir),
                 "NOTIFIER_SEND": str(self.fake_send),
@@ -744,7 +743,7 @@ class NotifierTests(unittest.TestCase):
         )
         job.chmod(0o755)
         _ = self.successful("new", "example", "--every", "1", "--run", str(job))
-        tick = subprocess.Popen(
+        tick = self.enterContext(launch_process(
             ["zsh", str(SCRIPT), "tick"],
             env=self.owned.environment({
                 **os.environ,
@@ -753,9 +752,8 @@ class NotifierTests(unittest.TestCase):
                 "NOTIFIER_SESSIONS_DIR": str(self.sessions_dir),
                 "NOTIFIER_NOW_EPOCH": str(MINUTE + 60),
             }),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
-        )
-        self.owned.track(tick, group=True)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ))
         try:
             _, stderr = tick.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(tick.returncode, 0, stderr)

@@ -36,7 +36,7 @@ from scripts.production.staff_test_support import legacy_producer_fixture
 import zlib
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -84,7 +84,8 @@ from scripts.review_links import (
     placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder
-from scripts.lib.process_group import run_process_group, stop_process_group, watch_group_leader_exit
+from scripts.lib.process_group import run_process_group
+from scripts.lib.process_supervisor import launch as launch_process
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -8267,9 +8268,8 @@ addEventListener('DOMContentLoaded', async () => {
     def test_version_notice_probe_closes_firefox_when_watcher_start_fails(self) -> None:
         handler = self.server.RequestHandlerClass
         failure = RuntimeError("The watcher did not start.")
-        process = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
-        self.addCleanup(stop_process_group, process)
-        close = Mock(side_effect=lambda: stop_process_group(process))
+        process = self.enterContext(launch_process([sys.executable, "-c", "pass"]))
+        close = Mock(side_effect=process.close)
         start = Mock(side_effect=failure)
         join = Mock()
         browser = Mock(spec=Firefox, process=process, close=close)
@@ -8289,30 +8289,26 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIs(self.server.RequestHandlerClass, handler)
         join.assert_not_called()
 
-    def test_version_notice_probe_leaves_firefox_unreaped_until_cleanup(self) -> None:
-        process = subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"], start_new_session=True)
-        self.addCleanup(stop_process_group, process)
+    def test_version_notice_probe_reports_the_firefox_exit_status(self) -> None:
+        process = self.enterContext(launch_process([sys.executable, "-c", "raise SystemExit(7)"]))
 
         @contextmanager
         def page(*_args: object, **_kwargs: object) -> Generator[None]:
-            try:
-                yield
-            finally:
-                self.assertIsNone(process.returncode)
-                stop_process_group(process)
+            yield
 
         def open_browser(folder: Path, *, timeout: float) -> SimpleNamespace:
             self.assertEqual(timeout, TEST_HANG_GUARD_SECS)
             _ = (folder / "firefox.log").write_text("fixture exit\n")
-            return SimpleNamespace(process=process, page=page, close=lambda: stop_process_group(process))
+            return SimpleNamespace(process=process, page=page, close=process.close)
 
         with patch.object(sys.modules[__name__], "Firefox", side_effect=open_browser), \
              self.assertRaisesRegex(AssertionError, "Firefox exited with status 7"):
             _ = self.check_version_notice_browser(b"")
 
     def test_late_firefox_watcher_uses_the_exit_event_registered_before_cleanup(self) -> None:
-        process = subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"], start_new_session=True)
-        self.addCleanup(stop_process_group, process)
+        # The workload runs until the browser closes, so the watch registers before the exit.
+        process = self.enterContext(launch_process([sys.executable, "-c", "import sys; sys.stdin.read(); raise SystemExit(7)"],
+                                                   stdin=subprocess.PIPE))
         failure = RuntimeError("The page did not open.")
         event = object()
         operations: list[str] = []
@@ -8342,6 +8338,8 @@ addEventListener('DOMContentLoaded', async () => {
             return SimpleNamespace(start=Mock(), join=join)
 
         def close_browser() -> None:
+            assert process.stdin is not None
+            process.stdin.close()
             self.assertEqual(process.wait(timeout=5), 7)
 
         def open_browser(*_args: object, **_kwargs: object) -> SimpleNamespace:
@@ -8454,7 +8452,7 @@ addEventListener('DOMContentLoaded', async () => {
             started_watcher: threading.Thread | None = None
             browser = Firefox(Path(folder), timeout=TEST_HANG_GUARD_SECS)
             try:
-                wait_for_exit = process_watches.enter_context(watch_group_leader_exit(browser.process))
+                wait_for_exit = process_watches.enter_context(browser.process.exit_watch())
 
                 def watch_exit() -> None:
                     wait_for_exit(inf)
@@ -8485,6 +8483,8 @@ addEventListener('DOMContentLoaded', async () => {
                     state.unlink()
                 run(route)
             except FirefoxExited as error:
+                with suppress(subprocess.TimeoutExpired):
+                    _ = browser.process.wait(TEST_HANG_GUARD_SECS)
                 self.fail(f"Firefox exited with status {browser.process.returncode} {error}")
             finally:
                 self.server.RequestHandlerClass = handler
