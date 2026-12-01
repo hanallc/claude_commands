@@ -1032,7 +1032,7 @@ class PlacementTests(unittest.TestCase):
                     worker = fixture.server.host_targets[("scaler", candidate.destination.target)]
                     assert isinstance(worker, ManualEvidenceWorker)
                     _ = worker.probe_next()
-                    availability.assert_called_once_with(mode=mode)
+                    availability.assert_called_once_with(mode=mode, daily_limit=COUNTED_IN_DAILY_LIMIT)
                     _ = fixture.run_pass()
                     self.assertEqual(assignment_for(fixture, request).destination, candidate.destination)
 
@@ -1048,20 +1048,20 @@ class PlacementTests(unittest.TestCase):
             with mock.patch.object(service, "scaler_provider", return_value=provider):
                 started = fixture.clock.now()
                 evidence = [fixture.read_host_evidence(key) for key in (first, second)]
-                self.assertEqual(availability.call_args_list, [mock.call(mode=SuiteMode.GATE)])
+                self.assertEqual(availability.call_args_list, [mock.call(mode=SuiteMode.GATE, daily_limit=COUNTED_IN_DAILY_LIMIT)])
                 for item in evidence:
                     assert isinstance(item, placement.FreshHostEvidence), item
                     self.assertEqual((item.observed_at, item.eligibility), (started, placement.AllowedHost()))
                 with self.subTest(mode=SuiteMode.TARGETED):
                     _ = fixture.read_host_evidence(targeted)
-                    self.assertEqual(availability.call_args_list[-1], mock.call(mode=SuiteMode.TARGETED))
+                    self.assertEqual(availability.call_args_list[-1], mock.call(mode=SuiteMode.TARGETED, daily_limit=COUNTED_IN_DAILY_LIMIT))
                 availability.reset_mock()
                 fixture.clock.advance(0.5)
                 _ = fixture.read_host_evidence(second)
                 availability.assert_not_called()
                 fixture.clock.advance(0.5)
                 renewed = fixture.read_host_evidence(second)
-                availability.assert_called_once_with(mode=SuiteMode.GATE)
+                availability.assert_called_once_with(mode=SuiteMode.GATE, daily_limit=COUNTED_IN_DAILY_LIMIT)
                 assert isinstance(renewed, placement.FreshHostEvidence), renewed
                 self.assertEqual(renewed.observed_at, fixture.clock.now())
 

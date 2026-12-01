@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import cast, final, override
 from collections.abc import Generator
 from unittest import mock
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_records, placement
 from scripts.build_queue.admission_test_support import only_admitted
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
@@ -306,8 +307,9 @@ class MergeGateSuitesTests(GateSuitesFixture):
                 def route(repo: Path, *, mode: gate.SuiteMode, full: bool,
                           module_time_limit_s: float, selected: gate.AllModules | gate.TreeSelection,
                           gate_job: StepJob | GateJobNotRecorded,
-                          assignment: placement.PlacementAssignment) -> gate.GateRun | str:
+                          assignment: placement.PlacementAssignment, daily_limit: DailyLimitScope) -> gate.GateRun | str:
                     self.assertEqual(assignment, aws.assignment)
+                    self.assertEqual(daily_limit, COUNTED_IN_DAILY_LIMIT)
                     self.assertEqual(gate_job, StepJob("test-affected"))
                     self.assertEqual(repo, self.checkout)
                     self.assertEqual(mode, gate.SuiteMode.TARGETED)
