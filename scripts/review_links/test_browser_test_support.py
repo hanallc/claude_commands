@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import cast
@@ -36,6 +38,25 @@ class SharedBrowserEnvironmentTests(unittest.TestCase):
         self.assertNotEqual(process_cache, cache)
         self.assertEqual([(environment.get("XDG_CACHE_HOME"), environment["TEST_BROWSER_VALUE"]) for environment in environments],
                          [(process_cache, "kept")] * 2)
+
+
+class MarionettePortTests(unittest.TestCase):
+    def test_the_port_wait_reads_the_port_that_firefox_writes_after_it_creates_the_empty_file(self) -> None:
+        # Firefox creates the port file empty and then writes the port. An empty read is not the port.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            port_file = root / "firefox" / "MarionetteActivePort"
+            port_file.parent.mkdir()
+            _ = port_file.write_text("")
+
+            def write_port(_seconds: float) -> None:
+                _ = port_file.write_text("2828")
+
+            with (patch.object(browser_test_support, "group_leader_has_exited", return_value=False),
+                  patch.object(browser_test_support.time, "sleep", side_effect=write_port) as sleep):
+                port = browser_test_support.marionette_port(
+                    root, cast("subprocess.Popen[bytes]", None), time.monotonic() + 30)
+        self.assertEqual((port, sleep.call_count), (2828, 1))
 
 
 

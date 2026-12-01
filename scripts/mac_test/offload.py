@@ -2620,6 +2620,20 @@ def mac_disk_floor(config: OffloadConfig | eligibility.SshProbeSettings) -> floa
             else config.configuration.number("free_floor_gib"))
 
 
+def mac_cleanup_seconds(config: OffloadConfig | eligibility.SshProbeSettings) -> float:
+    """Seconds allowed for one Mac cleanup list or removal over SSH: the floor sweep and the after-run trim."""
+    if isinstance(config, OffloadConfig):
+        settings = eligibility.config_path() if isinstance(config.source, DefaultMacSettings) else config.source
+        return conf.read(settings).number("floor_sweep_timeout_s")
+    return config.configuration.number("floor_sweep_timeout_s")
+
+
+def after_verdict_seconds(config: OffloadConfig, request: OffloadRequest) -> float:
+    """The leftover cleanup time, plus the trim time when the run trims its mirror after the verdict."""
+    trims = not isinstance(request.fetch, FetchFolder) and not uses_target_dir(request.nextest_words)
+    return config.leftover_timeout_s + (mac_cleanup_seconds(config) if trims else 0.0)
+
+
 @dataclass(frozen=True)
 class SweepShort:
     """The Mac remains below the disk minimum after the sweep."""
@@ -2665,11 +2679,7 @@ def ensure_mac_disk_floor(
                 _ = lock.truncate()
                 _ = lock.write(f"floor sweep was interrupted. {MAC_FLOOR_CLEANUP_UNCONFIRMED}")
                 lock.flush()
-                if isinstance(config, OffloadConfig):
-                    settings = eligibility.config_path() if isinstance(config.source, DefaultMacSettings) else config.source
-                    timeout = conf.read(settings).number("floor_sweep_timeout_s")
-                else:
-                    timeout = config.configuration.number("floor_sweep_timeout_s")
+                timeout = mac_cleanup_seconds(config)
                 reserve = min(timeout / 2, config.connect_timeout_s + config.probe_timeout_s)
                 mac_deadline = time.time() + (timeout - reserve)
                 sweep_command = ("~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py "
@@ -2845,12 +2855,16 @@ def runner_values(config: OffloadConfig, target: str) -> dict[str, str]:
             'pinned_target': os.environ.get('BUILDLOG_PINNED_TARGET', '')}
 
 
+def uses_target_dir(words: Sequence[str]) -> bool:
+    return any(word == "--target-dir" or word.startswith("--target-dir=") for word in words)
+
+
 def remote_cleanup_command(config: OffloadConfig, request: OffloadRequest, repository: KnownRepository) -> str:
     """Trim the mirror budget before the run releases its lease.
 
     The cleanup runs after the verdict line. It writes only markers: any other line would clear the verdict.
     """
-    if any(word == "--target-dir" or word.startswith("--target-dir=") for word in request.nextest_words):
+    if uses_target_dir(request.nextest_words):
         return "echo mac_cleanup=skipped"
     from scripts.copies import copies
 
@@ -2927,7 +2941,7 @@ def remote_test_command(
     repo_identity = (f"BUILDLOG_REPO_IDENTITY={shlex.quote(history_key)} "
                      if history_key and history_key != store.UNKNOWN_IDENTITY else "")
     target = shlex.quote(mirror_target(repository, request.target, request.slot))
-    custom_target = any(word == "--target-dir" or word.startswith("--target-dir=") for word in words)
+    custom_target = uses_target_dir(words)
     if isinstance(request.fetch, FetchFolder):
         cleanup_command = "echo mac_cleanup=kept"
     else:
@@ -3674,7 +3688,7 @@ def claimed_run(
         if isinstance(identity, claim_state.ClaimIdentity):
             command = fenced_start_command(identity, request.target, command, scope_key=controller.claim_scope_key)
         arguments = [*ssh_prefix(config), f"(\n{command}\n) 2>&1"]
-        remote_status = (controller.stream_mac_run(arguments, CleanupAfterVerdict(config.leftover_timeout_s))
+        remote_status = (controller.stream_mac_run(arguments, CleanupAfterVerdict(after_verdict_seconds(config, request)))
                          if routed_mac_command else controller.stream_mac_run(arguments))
         if isinstance(remote_status, MacSshDisconnected):
             outage = eligibility.mac_outage_window(config.unreachable_wait_s, remote_status.observed_at,
@@ -3737,7 +3751,7 @@ def claimed_run(
             cleanup_command = copies.remote_use_command(
                 mirror, status_command + "; " + remote_cleanup_command(config, request, repository))
             arguments = [*ssh_prefix(config), f"(\n{after_mac_floor_group(mirror.path, cleanup_command)}\n) 2>&1"]
-            cleanup = (controller.stream_mac_run(arguments, CleanupOnly(config.leftover_timeout_s))
+            cleanup = (controller.stream_mac_run(arguments, CleanupOnly(config.leftover_timeout_s + mac_cleanup_seconds(config)))
                        if routed_mac_command else controller.stream_mac_run(arguments))
             remote_status = replace(remote_status, cleanup=(
                 cleanup.cleanup if isinstance(cleanup, (ReportedMacStatus, MissingMacStatus)) else CleanupUnconfirmed()))

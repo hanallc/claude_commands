@@ -631,6 +631,10 @@ def machine_off_on_purpose(target: str, asking_session: AskingSession | NoAsking
     try:
         configured = target_config.configured_ssh_target(target)
     except ConfigError:
+        scaler = scaler_settings(target)
+        if isinstance(scaler, Path):
+            # The cloud gate has no block and no hold. Only its enabled switch turns it off (List 948).
+            return settings_switch_off(scaler, "enabled")
         # The local target has no block and no settings switch. A hold in force turns it off.
         return local_hold(target)
     try:
@@ -640,13 +644,35 @@ def machine_off_on_purpose(target: str, asking_session: AskingSession | NoAsking
     except StateReadError:
         pass
     switch = "offload" if target_config.uses_legacy_mac_layout(configured.platform) else "enabled"
+    switched = settings_switch_off(configured.settings, switch)
+    return switched if isinstance(switched, OffOnPurpose) else gpu_route_off(configured)
+
+
+@dataclass(frozen=True)
+class NotScaler:
+    """The registry names no scaler target with this name."""
+
+
+def scaler_settings(target: str) -> Path | NotScaler:
+    """Give the settings file of a scaler target. An unreadable registry names no scaler."""
     try:
-        # A missing key reads the committed file, as the router does. A bad value counts as in use.
-        if not conf.read(configured.settings).value(switch, conf.on_off, recover_invalid=False):
+        registered = target_config.read_registered_targets(selected=target, purpose=target_config.RegistryRead.PLACEMENT)
+    except ConfigError:
+        return NotScaler()
+    for found in registered:
+        if isinstance(found, target_config.ScalerTarget) and found.name == target:
+            return found.settings
+    return NotScaler()
+
+
+def settings_switch_off(settings: Path, switch: str) -> OffOnPurpose | MachineInUse:
+    """A missing key reads the committed file, as the router does. A bad value counts as in use."""
+    try:
+        if not conf.read(settings).value(switch, conf.on_off, recover_invalid=False):
             return OffOnPurpose(f"{switch}=off")
     except ConfigError:
         pass
-    return gpu_route_off(configured)
+    return MACHINE_IN_USE
 
 
 def local_hold(target: str) -> OffOnPurpose | MachineInUse:

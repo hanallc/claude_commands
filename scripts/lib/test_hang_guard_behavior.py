@@ -151,6 +151,27 @@ except FixtureHang as error:
         self.assertTrue(any(line.endswith("sleep 60") for line in lines))
 
     @unittest.skipUnless(HAS_PROC, "the process tree reads /proc")
+    def test_process_tree_shows_an_ignored_signal_and_the_wait_channel(self) -> None:
+        child = subprocess.Popen(
+            [sys.executable, "-c", "\n".join(("import signal, time",
+                                              "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+                                              "print('ready', flush=True)", "time.sleep(60)"))],
+            stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        assert child.stdout is not None
+        self.assertEqual(child.stdout.readline(), "ready\n")
+        written = io.StringIO()
+        with redirect_stderr(written):
+            test_hang_guard.write_process_tree("hung fixture")
+        row = next(line.split() for line in written.getvalue().splitlines()
+                   if line.split()[:1] == [str(child.pid)])
+        masks = dict(field.split("=") for field in row[7].split(","))
+        self.assertEqual(sorted(masks), ["blk", "cgt", "ign", "pnd", "shd"])
+        self.assertTrue(int(masks["ign"], 16) & (1 << (signal.SIGTERM - 1)), row)
+        self.assertNotEqual(row[6], "-", row)
+
+    @unittest.skipUnless(HAS_PROC, "the process tree reads /proc")
     def test_process_tree_names_an_orphan_that_keeps_a_group_of_the_tree(self) -> None:
         command = ["sh", "-c", '(sleep 60 & echo "$!"); echo ready; read -r stop']
         leader: subprocess.Popen[str] = subprocess.Popen(

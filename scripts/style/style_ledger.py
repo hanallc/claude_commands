@@ -18,6 +18,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import uuid
@@ -3078,6 +3079,7 @@ class Ledger:
                  common_directory: Path | UnresolvedGitCommonDirectory = _UNRESOLVED_GIT_COMMON_DIRECTORY) -> None:
         self.repo: Path = repo
         self._reader_source: style_config.ReaderSource = style_config.refill_reader()
+        self._membership_source: style_config.ReaderSource = style_config.refill_membership()
         self._reader_word_class: style_reader.NameWordClass = style_reader.names_word_class(self._search_locale())
         self._maintain_judgments: bool = access == LedgerAccess.READ_WRITE
         self._maintaining_cell: bool = False
@@ -9218,6 +9220,12 @@ class Ledger:
                 # Keep a legacy successful listed view until its tip or rule inputs change.
                 self._listed_site_observation = observation
                 return
+        if self._membership_source == style_config.ReaderSource.RUST:
+            listed = self._rust_listed_sites(tip, checkout, pins)
+            with self._connection:
+                self._store_listed_sites(tip, definitions, listed)
+            self._listed_site_observation = observation
+            return
 
         # Pre-filter rules share the Rust and generator path universe.
         sites: set[ListedSite] = set()
@@ -9257,18 +9265,37 @@ class Ledger:
                     sites.add(ListedSite(definition.rule_id, candidate.file, tip.crate(candidate.file),
                                          candidate.line, candidate.text))
             facts.finish()
-            blobs = {rule.rule_id: rule.blob for rule in definitions}
-            _ = self._connection.execute("DELETE FROM listed_rules WHERE tip=?", (tip.commit,))
-            _ = self._connection.executemany(
-                "INSERT INTO listed_rules(rule,rule_blob,tip) VALUES (?,?,?)",
-                [(rule.rule_id, rule.blob, tip.commit) for rule in definitions],
-            )
-            _ = self._connection.executemany(
-                "INSERT INTO listed_sites(rule,rule_blob,tip,path,line,text) VALUES (?,?,?,?,?,?)",
-                [(site.rule, blobs[site.rule], tip.commit, site.path, site.line, site.text)
-                 for site in sorted(sites, key=lambda site: (site.rule, site.path, site.line, site.text))],
-            )
+            self._store_listed_sites(tip, definitions, sites)
         self._listed_site_observation = observation
+
+    def _rust_listed_sites(self, tip: RepositoryTip, checkout: Path,
+                           pins: tuple[tuple[str, str], ...]) -> set[ListedSite]:
+        """Take every listing rule's sites from `cargo style sites --all` at the tip that Python resolved."""
+        try:
+            listed = style_reader.read_listed_rules(self.repo, self.database, checkout, tip.commit)
+        except style_reader.ReaderError as error:
+            raise LedgerError(f"cargo style sites: {error}") from error
+        if listed.tip != tip.commit:
+            raise LedgerError(f"cargo style sites listed tip {listed.tip}, but the refill reads {tip.commit}")
+        if listed.rule_pins != dict(pins) or set(listed.sites) != set(listed.rule_pins):
+            raise LedgerError(f"cargo style sites listed rules {sorted(listed.rule_pins.items())}, "
+                              + f"but the refill reads {list(pins)}")
+        return {ListedSite(rule, site.path, tip.crate(site.path), site.line, site.text)
+                for rule, rows in listed.sites.items() for site in rows}
+
+    def _store_listed_sites(self, tip: RepositoryTip, definitions: Sequence[Rule], sites: set[ListedSite]) -> None:
+        """Replace the listed markers and sites of `tip`; the caller holds the transaction."""
+        blobs = {rule.rule_id: rule.blob for rule in definitions}
+        _ = self._connection.execute("DELETE FROM listed_rules WHERE tip=?", (tip.commit,))
+        _ = self._connection.executemany(
+            "INSERT INTO listed_rules(rule,rule_blob,tip) VALUES (?,?,?)",
+            [(rule.rule_id, rule.blob, tip.commit) for rule in definitions],
+        )
+        _ = self._connection.executemany(
+            "INSERT INTO listed_sites(rule,rule_blob,tip,path,line,text) VALUES (?,?,?,?,?,?)",
+            [(site.rule, blobs[site.rule], tip.commit, site.path, site.line, site.text)
+             for site in sorted(sites, key=lambda site: (site.rule, site.path, site.line, site.text))],
+        )
 
     def _listed_sites(self, rule: str, tip: RepositoryTip) -> tuple[ListedSite, ...]:
         rows = cast(list[tuple[str, int, str]], self._connection.execute(
@@ -10085,6 +10112,24 @@ def _upsert_split(connection: sqlite3.Connection, unit: str, split: RecordedSpli
         + "structure=excluded.structure,other=excluded.other",
         (unit, split.measured_at, split.ready, split.changed, split.structure, split.other),
     )
+
+
+def atomic_write(path: Path, data: bytes) -> None:
+    """Replace the file with the data in one rename, so a reader sees the old or the new bytes only."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as temporary:
+        staged = Path(temporary.name)
+        try:
+            _ = temporary.write(data)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def publication_path(repo: Path, name: str) -> Path:
