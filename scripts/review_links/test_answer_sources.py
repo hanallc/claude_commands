@@ -1503,6 +1503,31 @@ class AnswerSourceTests(unittest.TestCase):
                 self.assertEqual(fields.get("question_source_key"), key if isinstance(kind, the_list.QuestionItemKind)
                                  else None)
 
+    def test_question_rules_follow_the_current_type(self) -> None:
+        key = "submission/question/request"
+        asked = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "initial",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which plan?", START, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.QuestionWithoutAnswer.OPEN)
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (asked,), asked.question,
+                                          linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=MEMBERS)
+        item = the_list.load(row.keeper, f"L{row.number}")
+        self.assertEqual((item.question_kind, item.state), (the_list.QuestionItemKind.FROM_NATE, the_list.ItemState.WORKING))
+        changes: the_list.ItemChanges = {"item_type": the_list.ItemType.ENHANCEMENT}
+        typed = the_list.update(row.keeper, item.id, changes, source="morty")
+        self.assertIs(typed.question_kind, the_list.NoQuestionItem.ORDINARY)
+        self.assertIsInstance(typed.native_question, the_list.NativeQuestionItem)
+        answered = replace(asked, answer=list_exchange.ExchangeAnswer("Plan A.", FIRST_REPLY, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            _ = the_list.file_exchanges(source, (answered,), asked.question,
+                                        linked=investigation.ListDestination(row.keeper, row.number), owner=OWNER.id,
+                                        members=MEMBERS)
+        self.assertIs(the_list.load(row.keeper, item.id).state, the_list.ItemState.WORKING)
+        read = the_list.mark_read(row.keeper, item.id, source="nate")
+        self.assertIs(read.state, the_list.ItemState.WORKING)
+        _ = the_list.close(row.keeper, item.id, "Plan A shipped.", source="nate")
+        self.assertIs(the_list.reopen(row.keeper, item.id, source="nate").state, the_list.ItemState.NEW)
+
     def test_morty_can_close_the_working_question_morty_asked(self) -> None:
         key = "question/staff/morty.md"
         exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",

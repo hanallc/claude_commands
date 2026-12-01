@@ -1017,11 +1017,14 @@ class ListItem:
 
     @property
     def question_kind(self) -> QuestionItemKind | NoQuestionItem:
+        """Question rules follow the current type: a work type keeps the question record but drops its rules."""
+        if work_type(self):
+            return NoQuestionItem.ORDINARY
         return self.native_question.kind if isinstance(self.native_question, NativeQuestionItem) else self.native_question
 
     @property
     def unread_at(self) -> Timestamp:
-        if isinstance(self.native_question, NativeQuestionItem) and self.unread_since is NoTimestamp.UNSET:
+        if isinstance(self.question_kind, QuestionItemKind) and self.unread_since is NoTimestamp.UNSET:
             return max((change.time for change in _unread_question_replies(self)), default=NoTimestamp.UNSET)
         return self.unread_since
 
@@ -2177,6 +2180,11 @@ def _review_keys(value: object) -> tuple[str, ...]:
     if any(not isinstance(entry, str) for entry in entries):
         raise ListError("reviews must be a list of keys")
     return tuple(cast(list[str], entries))
+
+
+def work_type(item: ListItem) -> bool:
+    """Check if a producer gave the item a work type; then question rules do not apply."""
+    return isinstance(item.item_type, ItemType) and item.item_type is not ItemType.QUESTION
 
 
 def item_type(item: ListItem) -> ItemType | NoItemType:
@@ -3830,7 +3838,7 @@ def _acknowledged_replies(item: ListItem) -> frozenset[UnreadAnswerId]:
 
 def _file_question_kind(item: ListItem, before: ListItem, filing: QuestionFiling,
                         origin: NativeQuestionItem | NoQuestionItem) -> ListItem:
-    if not isinstance(origin, NativeQuestionItem):
+    if not isinstance(origin, NativeQuestionItem) or work_type(item):
         return item
     marks = _acknowledged_replies(before)
     item = replace(item, native_question=origin, legacy_read_replies=marks, keyless_question_kind=NoQuestionItem.ORDINARY)
@@ -3860,6 +3868,8 @@ def project_question_migration(item: ListItem, exchanges: tuple[list_exchange.Fi
                 and isinstance(submission_question, NativeQuestionItem)
                 and submission_question in native_question_origins(item.filed_exchanges)):
             return _file_question_kind(item, item, QuestionFiling.HISTORY, submission_question)
+        return item
+    if work_type(item):
         return item
     if (origin.kind is QuestionItemKind.FROM_NATE and item.state is ItemState.CLOSED
             and any(isinstance(answer, str) or answer.source_key == origin.source_key for answer in unread_answer_ids(item))):
@@ -3895,6 +3905,8 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
     origin = item.native_question
     if origin is NoQuestionItem.ORDINARY:
         return _file_question_kind(changed, item, filing, submission_question)
+    if work_type(item):
+        return changed
     native = question_item_exchanges(changed)
     if not any(exchange.source_key == origin.source_key for exchange in exchanges):
         return changed
@@ -4774,7 +4786,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             changed = _settle_run_confirmations(changed, moment)
         entries: list[ItemChange] = []
         schedule_changed = _schedule_fields(item.schedule) != _schedule_fields(changed.schedule)
-        reads_question = question_move is QuestionMove.READ and isinstance(item.native_question, NativeQuestionItem)
+        reads_question = question_move is QuestionMove.READ and isinstance(item.question_kind, QuestionItemKind)
         if changed != item or schedule_changed or reads_question:
             tags_changed = changed.tags != item.tags
             tags_only = tags_changed and not schedule_changed and not reads_question and replace(changed, tags=item.tags) == item
@@ -4797,7 +4809,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             stays_unread = unread(changed) if callable(unread) else unread
             # A question made a work item drops its unread mark with its question kind.
             keep_reply_update = (not reads_question and question_move is not QuestionMove.MAKE_WORK_ITEM
-                                 and isinstance(item.native_question, NativeQuestionItem)
+                                 and isinstance(item.question_kind, QuestionItemKind)
                                  and bool(unread_answer_ids(item)))
             unread_since = (item.unread_since if tags_only or type_only or keep_reply_update and not stays_unread
                             else moment if stays_unread else NoTimestamp.UNSET)
@@ -6899,7 +6911,7 @@ def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
 
 def unread_answer_ids(item: ListItem, *, linked_answers: Iterable[UnreadAnswerId] = ()) -> frozenset[UnreadAnswerId]:
     """Find replies that still need acknowledgment."""
-    question = isinstance(item.native_question, NativeQuestionItem)
+    question = isinstance(item.question_kind, QuestionItemKind)
     read_times: list[datetime] = []
     answers = set(linked_answers)
     changes = _unread_question_replies(item) if question else _unread_changes(item, include_park_receipts=True)
@@ -7070,7 +7082,7 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
 
     def stays_unread(changed: ListItem) -> bool:
         # Another open ask or an unread change other than an ask or a Go keeps the item unread.
-        if isinstance(changed.native_question, NativeQuestionItem) and unread_answer_ids(changed):
+        if isinstance(changed.question_kind, QuestionItemKind) and unread_answer_ids(changed):
             return True
         return bool(answerable_asks(changed, staff.snapshot())) or any(
             not isinstance(change.what, (AskOpened, GoGiven, GoStateChanged)) for change in _unread_changes(changed))

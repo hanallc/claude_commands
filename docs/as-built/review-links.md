@@ -3033,6 +3033,9 @@ The item becomes an ordinary item in **Working**, and its unread mark clears.
 Bug and Enhancement put the kind before the title, for example `Bug: <title>`.
 Investigation, Proposal and Efficiency add the tag of the same name.
 The save sends no message. `the_list.make_work_item` refuses a closed item and an item that is not a question.
+Question rules follow the item's current type (List 1102).
+An item with a type other than Question keeps its question record but follows the ordinary item rules.
+An answer does not set **Answered**, and **Mark read** does not close it. A reopen passes.
 An open follow-up keeps an unparked question item under **Working** until it gets a reply.
 A question item in **Working** that waits for its first reply also stays under **Working**.
 A closed staff question with an open follow-up files in **Working**.
