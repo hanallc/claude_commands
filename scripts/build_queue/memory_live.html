@@ -2138,7 +2138,9 @@ function stepTooltip(key, data) {
   const title = group ? field(row.name, group.text, 'title')
     : stepTitle(row, row.kind === 'mac-unavailable' ? row.status : [state, duration].filter(Boolean).join(' '));
   const rows = [title];
-  if (row.changes && !unavailable) rows.push(...detailRows('Work', row.about));
+  // Each gate job carries a changes value. It is empty when the job only tests, and then the Changes line stays hidden.
+  const gateJob = typeof row.changes === 'string';
+  if (gateJob && !unavailable) rows.push(...detailRows('Work', row.about));
   else if (row.about) rows.push(field('', row.about, 'caption'));
   if (row.changes) rows.push(field('Changes', row.changes));
   const detail = waiting ? '' : visibleDetail(row);
